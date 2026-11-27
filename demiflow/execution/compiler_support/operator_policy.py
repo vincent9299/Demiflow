@@ -11,6 +11,7 @@ constructed here.
 from __future__ import annotations
 
 import dis
+import sys
 from pathlib import PurePath, PurePosixPath, PureWindowsPath, PosixPath, WindowsPath
 from types import FunctionType, ModuleType
 
@@ -148,6 +149,28 @@ def classify_operator_state(target, *, phase, ownership="none"):
     return StatePolicy("auto_json", _resolved_ownership("auto_json", ownership), True, None)
 
 
+def _plain_arrow_schema(value):
+    """An IPC-pinned schema can be shared; Python extension types can own mutable state."""
+    arrow = sys.modules.get('pyarrow.lib')
+    if arrow is None or type(value) is not arrow.Schema:
+        return False
+
+    # Inspect only native type descriptors. Metadata remains in the sealed
+    # program. Limit traversal and use the existing private path on overflow.
+    remaining = 1024
+
+    def plain(dtype, depth):
+        nonlocal remaining
+        remaining -= 1
+        if remaining < 0 or depth > 32 or isinstance(dtype, arrow.BaseExtensionType):
+            return False
+        if isinstance(dtype, arrow.DictionaryType):
+            return plain(dtype.value_type, depth + 1)
+        return all(plain(dtype.field(i).type, depth + 1) for i in range(dtype.num_fields))
+
+    return all(plain(field.type, 0) for field in value)
+
+
 def function_fields(function):
     """Describe only direct function-owned data, without invoking user code.
 
@@ -179,7 +202,8 @@ def function_fields(function):
             fields[name] = value
         elif name in written_cells:
             return {}, 'task function rebinds a non-JSON closure cell: ' + name
-        elif type(value) in immutable or inspect.isclass(value) or type(value) is ModuleType:
+        elif (type(value) in immutable or inspect.isclass(value) or type(value) is ModuleType
+              or _plain_arrow_schema(value)):
             continue  # Sealed immutable dependency, never overwritten by restore.
         elif inspect.isfunction(value) and not value.__closure__ and not value.__defaults__ and not value.__dict__:
             continue
@@ -262,7 +286,7 @@ def _resident_slots(target, *, call_args=(), call_kwargs=None, task_private=Fals
             return None  # The cloned function self-reference is rebound, not serialized.
         mutable = type(value) in (list, dict)
         if not (mutable or written or attribute):
-            if dependency(value):
+            if dependency(value) or _plain_arrow_schema(value):
                 return None
         valid, reason = _json_fields(value, 1 << 30)
         if not valid:
