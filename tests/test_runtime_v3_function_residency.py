@@ -121,6 +121,37 @@ def test_residency_slots_preserve_readonly_dependencies_and_partial_state(tmp_pa
     assert second({})['count'] == 2
 
 
+def test_arrow_schema_is_a_declaration_only_while_its_binding_and_types_are_immutable():
+    import pyarrow as pa
+
+    class StatefulType(pa.ExtensionType):
+        def __init__(self):
+            self.state = []
+            super().__init__(pa.int64(), 'demiflow.test.stateful')
+
+        def __arrow_ext_serialize__(self):
+            return b''
+
+        @classmethod
+        def __arrow_ext_deserialize__(cls, storage_type, serialized):
+            return cls()
+
+    def reader(schema):
+        return lambda row: schema.field('value')
+
+    plain = pa.schema([('value', pa.list_(pa.int64()))], metadata={b'seq': b'1'})
+    assert function_residency_kind(reader(plain)) == 'none'
+    extension = StatefulType()
+    for dtype in (extension, pa.list_(extension), pa.dictionary(pa.int32(), extension)):
+        assert function_residency_kind(reader(pa.schema([('value', dtype)]))) == 'nonrecoverable'
+
+    def rebind(value):
+        nonlocal plain
+        plain = value
+
+    assert function_residency_kind(rebind) == 'nonrecoverable'
+
+
 def test_residency_unsupported_alias_global_cycle_and_resource_are_not_stateless():
     shared = []
     value = [shared,shared]
