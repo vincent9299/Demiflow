@@ -220,3 +220,231 @@ def test_ensure_gitignore_env_idempotent(tmp_path):
     gi = (tmp_path / '.gitignore').read_text(encoding='utf-8')
     assert gi.splitlines().count('.env') == 1
     assert gi.splitlines().count('.env.local') == 1
+
+
+def test_runtime_env_exports_and_thin_compat_reexports():
+    import ast
+    from demiflow.forge import dependencies as compat_deps, project_env as compat_dotenv
+    from demiflow.forge.runtime import env as runtime_env
+
+    expected_exports = {
+        'declaration', 'binding', 'inspect_dependencies', 'validate_package_source',
+        'vendor', 'remove', 'verify', 'list_dependencies', 'install', 'install_dependencies',
+        'redact_declaration_text', 'redact_dependency_urls', 'module_files',
+        'MAX_DOTENV_BYTES', 'declared_prompt_env_names', 'ensure_gitignore_env',
+        'find_hardcoded_secret_line', 'is_placeholder_or_empty', 'load_project_env', 'parse_dotenv',
+        'ENVIRONMENT', 'FORMAT', 'PythonSources', 'SharedSourceImports', 'SharedSources',
+        '_probe_runtime_dirs', 'bound_files', 'create_dependency_snapshot', 'current_environment',
+        'deployment_modules', 'import_bootstrap', 'install_bound_imports', 'interpreter_identity',
+        'launch_confined_python', 'package_parts', 'probe_environment', 'read_sealed',
+        'read_source_bytes', 'sealed_root', 'source_digest', 'validate_python_executable',
+        'verify_interpreter',
+    }
+    missing = {name for name in expected_exports if not hasattr(runtime_env, name)}
+    assert not missing, f'Missing exports in demiflow.forge.runtime.env: {sorted(missing)}'
+    assert runtime_env.install_dependencies is runtime_env.install
+    assert hasattr(compat_deps, '_scan_package')
+    assert compat_deps.vendor is runtime_env.vendor
+    assert compat_dotenv.parse_dotenv is runtime_env.parse_dotenv
+
+    env_dir = Path(runtime_env.__file__).resolve().parent
+    forbidden_prefixes = (
+        'demiflow.forge.development',
+        'demiflow.forge.review',
+        'demiflow.forge.runs',
+        'demiflow.workbench',
+    )
+    for py_file in sorted(env_dir.glob('*.py')):
+        tree = ast.parse(py_file.read_text(encoding='utf-8'), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith(forbidden_prefixes), (py_file.name, alias.name)
+            elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                assert not node.module.startswith(forbidden_prefixes), (py_file.name, node.module)
+
+
+def test_a_class_only_pyproject_declaration_verify_and_list_dependencies(tmp_path, monkeypatch):
+    import sys
+    from demiflow.forge.runtime import env as runtime_env
+    from demiflow.forge.runtime.env import interpreter as env_interpreter
+
+    root = tmp_path / 'a_only_proj'
+    initialize_project(root)
+    (root / 'pyproject.toml').write_text(
+        '[project]\n'
+        'name = "a-only-proj"\n'
+        'version = "0.1.0"\n'
+        'dependencies = ["definitely-missing-a-dep-t047>=9.9.0"]\n',
+        encoding='utf-8',
+    )
+
+    decl = runtime_env.declaration(root)
+    assert decl is not None
+    assert decl['packages'] == {}
+    assert decl['requirements'] == ['definitely-missing-a-dep-t047>=9.9.0']
+
+    orig_probe = env_interpreter.probe_environment
+
+    def forbid_implicit_host_python(*args, **kwargs):
+        raise AssertionError('Must not fall back to host sys.executable when python=None')
+
+    monkeypatch.setattr(env_interpreter, 'probe_environment', forbid_implicit_host_python)
+    inspected = runtime_env.inspect_dependencies(root, check_environment=True)
+    assert inspected['declared'] is True
+    assert inspected['environment_skipped'] is True
+    assert any('--python' in note for note in inspected['skipped_checks'])
+
+    verified_no_py = runtime_env.verify(root)
+    assert verified_no_py['status'] == 'passed'
+    assert verified_no_py['dependencies']['environment_skipped'] is True
+    assert verified_no_py['dependencies']['packages'] == {}
+    assert verified_no_py['dependencies']['requirements'] == ['definitely-missing-a-dep-t047>=9.9.0']
+    assert any('--python' in note for note in verified_no_py['skipped_checks'])
+
+    listed_no_py = runtime_env.list_dependencies(root)
+    assert listed_no_py['status'] == 'passed'
+    assert listed_no_py['declared'] is True
+    assert listed_no_py['dependencies']['environment_skipped'] is True
+    assert listed_no_py['dependencies']['packages'] == {}
+    assert listed_no_py['dependencies']['requirements'] == ['definitely-missing-a-dep-t047>=9.9.0']
+    assert any('--python' in note for note in listed_no_py['skipped_checks'])
+
+    monkeypatch.setattr(env_interpreter, 'probe_environment', orig_probe)
+    verified_py = runtime_env.verify(root, python=sys.executable)
+    assert verified_py['status'] == 'failed'
+    assert verified_py['dependencies']['environment_skipped'] is False
+    assert any(d['code'] == 'missing_requirement' and 'definitely-missing-a-dep-t047' in d['detail']
+               for d in verified_py['diagnostics'])
+
+    listed_py = runtime_env.list_dependencies(root, python=sys.executable)
+    assert listed_py['dependencies']['environment_skipped'] is False
+    assert any('definitely-missing-a-dep-t047' in item['detail']
+               for item in listed_py['dependencies']['missing_requirements'])
+
+    with pytest.raises(ForgeError):
+        runtime_env.install_dependencies(root, None)
+
+
+def test_pep420_namespace_subpackage_vendor_exempt_tmpdir_and_import_bootstrap(tmp_path):
+    import os
+    import subprocess
+    import sys
+    from demiflow.forge.runtime.env import (
+        import_bootstrap,
+        inspect_dependencies,
+        module_files,
+        vendor,
+        verify,
+    )
+
+    root = tmp_path / 'pep420_proj'
+    initialize_project(root)
+    (root / 'pyproject.toml').write_text(
+        '[tool.demiflow.packages]\n'
+        'ns_pkg = {source = "vendored", path = "packages/ns_pkg"}\n',
+        encoding='utf-8',
+    )
+
+    # Place package inside simulated sandbox $TMPDIR beneath a host-denied state root
+    host_state = tmp_path / 'demiflow-main-preview-state'
+    sandbox_tmp = host_state / 's1' / 'provider' / 'tmp'
+    pkg_src = sandbox_tmp / 'ns_pkg_src'
+    (pkg_src / 'sub' / 'deep').mkdir(parents=True)
+    (pkg_src / '__init__.py').write_text('ROOT_TAG = "top"\n', encoding='utf-8')
+    # Subdirectories `sub/` and `sub/deep/` intentionally omit `__init__.py` (PEP 420)
+    (pkg_src / 'sub' / 'ops.py').write_text(
+        'from .. import ROOT_TAG\n'
+        'from .deep import leaf\n'
+        'def compute(val: int) -> str:\n'
+        '    return f"{ROOT_TAG}:{leaf.BIAS + val}"\n',
+        encoding='utf-8',
+    )
+    (pkg_src / 'sub' / 'deep' / 'leaf.py').write_text('BIAS = 40\n', encoding='utf-8')
+
+    other_allowed = tmp_path / 'other_allowed'
+    other_allowed.mkdir()
+
+    vendored = vendor(
+        root,
+        'ns_pkg',
+        pkg_src,
+        allowed_roots=(other_allowed,),
+        denied_paths=(host_state,),
+        exempt_roots=(sandbox_tmp,),
+    )
+    assert vendored['status'] == 'vendored'
+    assert vendored['file_count'] == 3
+    assert (root / 'packages/ns_pkg/__init__.py').is_file()
+    assert not (root / 'packages/ns_pkg/sub/__init__.py').exists()
+    assert not (root / 'packages/ns_pkg/sub/deep/__init__.py').exists()
+    assert verify(root)['status'] == 'passed'
+
+    # Also test runtime import_bootstrap against an external copy so we verify external parent is never on sys.path
+    ext_parent = tmp_path / 'external_container'
+    ext_pkg = ext_parent / 'ns_pkg'
+    (ext_pkg / 'sub' / 'deep').mkdir(parents=True)
+    for rel in ('__init__.py', 'sub/ops.py', 'sub/deep/leaf.py'):
+        (ext_pkg / rel).write_bytes((root / 'packages/ns_pkg' / rel).read_bytes())
+    (ext_parent / 'unlisted_sibling.py').write_text('SECRET = 1\n', encoding='utf-8')
+
+    inspected = inspect_dependencies(root)
+    ext_pkg_entry = {**inspected['packages']['ns_pkg'], 'path': str(ext_pkg)}
+    modules = module_files(root, {'ns_pkg': ext_pkg_entry})
+    assert set(modules) == {'ns_pkg', 'ns_pkg.sub.ops', 'ns_pkg.sub.deep.leaf'}
+
+    platform_root = Path(__file__).resolve().parents[1]
+    boot_dir = import_bootstrap(tmp_path / 'bootstrap', modules, platform_root=platform_root)
+    site_text = (boot_dir / 'sitecustomize.py').read_text(encoding='utf-8')
+    assert 'forge/runtime/env/interpreter.py' in site_text
+
+    env = dict(os.environ)
+    env['PYTHONPATH'] = os.pathsep.join((str(boot_dir), str(platform_root)))
+    check_code = (
+        'import sys\n'
+        'import ns_pkg.sub\n'
+        'from ns_pkg.sub import ops\n'
+        'from ns_pkg.sub.deep import leaf\n'
+        'assert ops.compute(2) == "top:42"\n'
+        'assert leaf.BIAS == 40\n'
+        f'assert {str(ext_parent)!r} not in sys.path\n'
+        f'assert {str(ext_parent.resolve())!r} not in sys.path\n'
+        'try:\n'
+        '    import unlisted_sibling\n'
+        'except ModuleNotFoundError:\n'
+        '    pass\n'
+        'else:\n'
+        '    raise AssertionError("External parent leaked onto sys.path")\n'
+    )
+    proc = subprocess.run(
+        [sys.executable, '-B', '-c', check_code],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+
+
+def test_probe_environment_disables_tree_rss_limit_when_sandbox_active(monkeypatch):
+    import sys
+    from demiflow.forge import platform_worker
+    from demiflow.forge.runtime.env import probe_environment
+
+    observed_limits: list = []
+    orig_capture = platform_worker.capture
+
+    def spy_capture(*args, **kwargs):
+        observed_limits.append(kwargs.get('tree_rss_limit'))
+        return orig_capture(*args, **kwargs)
+
+    monkeypatch.setattr(platform_worker, 'capture', spy_capture)
+
+    monkeypatch.delenv('DEMIFLOW_FORGE_SANDBOX_ACTIVE', raising=False)
+    probe_environment(sys.executable, {'requirements': [], 'packages': {}}, identity_only=True, confined=False)
+    assert observed_limits[-1] == 512 * 1024**2
+
+    monkeypatch.setenv('DEMIFLOW_FORGE_SANDBOX_ACTIVE', '1')
+    probe_environment(sys.executable, {'requirements': [], 'packages': {}}, identity_only=True, confined=False)
+    assert observed_limits[-1] is None
