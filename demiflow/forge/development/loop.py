@@ -19,7 +19,6 @@ from uuid import uuid4
 
 from ..platform import content_digest
 from ..platform_environment import read_bounded
-from ..project_rules import diagnostic
 from ..review import MAX_GOAL_BYTES, MAX_REVIEW_CALLS, REVIEW_SECONDS, review_project
 from ..runtime import session as _session_mod
 from ..runtime.session import (
@@ -31,8 +30,8 @@ from ..runtime.session import (
     TurnResult,
 )
 from ..runtime.session.contracts import AgentEvent
-from ..schema import ForgeError, canonical
-from .check import check_project, quick_check_file, result as check_result
+from ..schema import ForgeError, canonical, diagnostic
+from .check import check_project, quick_check_file, register_flow, result as check_result
 from .guard import (
     apply_control_writes,
     capture_protected_files,
@@ -280,7 +279,7 @@ def build_development_callbacks(
     on_quick_check: Callable[[str, list[dict[str, Any]]], None] | None = None,
     check_cancel: Callable[[], None] | None = None,
 ) -> SessionCallbacks:
-    """Build standard Forge `SessionCallbacks` (`on_pre_tool` + `on_post_write`) for developer turns."""
+    """Build standard Forge `SessionCallbacks` (`on_pre_tool`, `on_post_write`, checked `register_flow`) for developer turns."""
     root_path = Path(root).absolute()
 
     def _current_authorized() -> Sequence[str]:
@@ -341,6 +340,7 @@ def build_development_callbacks(
         on_pre_tool=on_pre_tool,
         on_post_write=on_post_write,
         check_cancel=check_cancel,
+        register_flow=register_flow,
     )
 
 

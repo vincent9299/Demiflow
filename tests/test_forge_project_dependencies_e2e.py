@@ -22,7 +22,8 @@ from demiflow.forge import dependencies as deps
 from demiflow.cli import main as demiflow_cli
 from demiflow.forge.context import build_context, render_context
 from demiflow.forge.pipeline_check import check_project
-from demiflow.forge.project import initialize_project, register_flow
+from demiflow.forge.project import initialize_project
+from demiflow.forge.development.check import register_flow
 from demiflow.forge.review_evidence import capture_evidence, verify_evidence
 from demiflow.forge.runtime.env.interpreter import (
     ENVIRONMENT as SHARED_SOURCES_ENV,
@@ -291,8 +292,9 @@ def test_sandbox_landlock_live_local_ref_and_bridge_vendor_remove(tmp_path):
     if sys.platform != 'linux' or landlock_abi() < 1 or not backend_readiness()['available']:
         pytest.skip('Linux Landlock sandbox required')
 
-    from demiflow.forge.runtime.sandbox.server import BridgeServer
+    from demiflow.forge.runtime.env import python_runtime_dirs, validate_python_executable
     from demiflow.forge.runtime.sandbox import default_runtime_paths
+    from demiflow.forge.runtime.session.handle import _SessionBridgeServer
 
     root = _init_pipeline_project(tmp_path / 'proj')
     (root / 'packages').mkdir(exist_ok=True)
@@ -323,7 +325,7 @@ def test_sandbox_landlock_live_local_ref_and_bridge_vendor_remove(tmp_path):
         def require_active(self):
             return None
 
-    bridge = BridgeServer(
+    bridge = _SessionBridgeServer(
         _ActiveTurn(),
         project_root=root,
         allowed_read_roots=(shared_root,),
@@ -353,7 +355,10 @@ def test_sandbox_landlock_live_local_ref_and_bridge_vendor_remove(tmp_path):
         read_paths=(str(root.resolve()), str(shared_root.resolve())),
         write_paths=(str((root / 'flows').resolve()), str((root / 'tests').resolve()), str(toml_path.resolve())),
         runtime_paths=tuple(sorted({
-            *default_runtime_paths(executable=sys.executable, project_python=sys.executable),
+            *default_runtime_paths(
+                executable=sys.executable,
+                extra_paths=python_runtime_dirs(validate_python_executable(sys.executable)),
+            ),
             str(sdk_root),
             *(str(p) for p in shims.runtime_paths),
         })),
@@ -1450,7 +1455,8 @@ def test_visibility_decoupled_from_dependencies_and_no_workbench_read_roots_conf
     """Visibility belongs strictly to the sandbox; Workbench needs no read_roots config and pyproject.toml never flips read_policy."""
     import threading
     from urllib import error as urlerror, request as urlreq
-    from demiflow.forge.runtime.sandbox.server import BridgeServer
+    from demiflow.forge.runtime.env import python_runtime_dirs, validate_python_executable
+    from demiflow.forge.runtime.session.handle import _SessionBridgeServer
     from demiflow.forge.runtime.sandbox import (
         SandboxShims,
         backend_readiness,
@@ -1475,8 +1481,10 @@ def test_visibility_decoupled_from_dependencies_and_no_workbench_read_roots_conf
     ):
         rt = default_runtime_paths(
             executable=provider_cfg['executable'],
-            project_python=proj_cfg.get('python'),
-            extra_paths=extra_runtime_paths,
+            extra_paths=(
+                *(python_runtime_dirs(validate_python_executable(proj_cfg['python'])) if proj_cfg.get('python') else ()),
+                *extra_runtime_paths,
+            ),
         )
         return build_development_sandbox_spec(
             proj_cfg['root'],
@@ -1553,7 +1561,7 @@ def test_visibility_decoupled_from_dependencies_and_no_workbench_read_roots_conf
                 return None
 
         before_guard = capture_protected_files(proj)
-        bridge = BridgeServer(_Active(), project_root=proj, allowed_read_roots=None, denied_paths=(secret_state,))
+        bridge = _SessionBridgeServer(_Active(), project_root=proj, allowed_read_roots=None, denied_paths=(secret_state,))
         shims = SandboxShims(
             wb_project, execution_mode='restricted', project_python=sys.executable,
             allowed_read_roots=None, denied_paths=(secret_state,),

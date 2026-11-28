@@ -30,6 +30,7 @@ from demiflow.forge.development import (
 from demiflow.forge.development.state import claim_writer, start_writer, writer_key
 from demiflow.forge.process import descendants, process_identity
 from demiflow.forge.runtime import session as _session_mod
+from demiflow.forge.runtime.env import python_runtime_dirs, validate_python_executable
 from demiflow.forge.runtime.sandbox import (
     build_development_sandbox_spec,
     default_runtime_paths,
@@ -445,8 +446,8 @@ class Service:
             )
             rt_paths = default_runtime_paths(
                 executable=config['executable'],
-                project_python=proj_py,
                 extra_paths=(
+                    *(python_runtime_dirs(validate_python_executable(proj_py)) if proj_py else ()),
                     *adapter_rt,
                     *((config['node'],) if config.get('node') else ()),
                 ),

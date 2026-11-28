@@ -269,11 +269,11 @@ def development_read_scope(root, *, read_roots=(), denied_paths=(), private_home
     return authorized_read_roots(root, read_roots=read_roots, denied_paths=denied_paths, private_home=private_home)
 
 
-def default_runtime_paths(*, executable: str | Path | None = None, project_python: str | Path | None = None,
-                          extra_paths=()) -> tuple[str, ...]:
-    """Minimal read-only runtime directories required to run Python/Node tools inside the sandbox."""
-    from demiflow.forge.runtime.env import _probe_runtime_dirs, validate_python_executable
+def default_runtime_paths(*, executable: str | Path | None = None, extra_paths=()) -> tuple[str, ...]:
+    """Minimal read-only runtime directories required to run Python/Node tools inside the sandbox.
 
+    A project Python's own runtime roots come from `runtime.env.python_runtime_dirs` via `extra_paths`.
+    """
     dirs: set[Path] = {
         CODE_ROOT,  # demiflow repo / installed root
         Path(sys.prefix).resolve(),
@@ -292,14 +292,6 @@ def default_runtime_paths(*, executable: str | Path | None = None, project_pytho
                     dirs.add(exe.parent.parent)
             else:
                 dirs.add(exe)
-    if project_python:
-        try:
-            interp = validate_python_executable(project_python)
-            dirs.update(_probe_runtime_dirs(interp))
-        except Exception:
-            p = Path(project_python)
-            if p.exists():
-                dirs.add(p.parent.resolve())
     for raw in (extra_paths or ()):
         p = Path(raw).resolve()
         if p.exists() and p != Path('/'):

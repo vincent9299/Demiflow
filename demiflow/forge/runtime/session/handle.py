@@ -41,6 +41,13 @@ from demiflow.forge.runtime.sandbox import (
     default_runtime_paths,
     model_channel_capabilities,
 )
+from demiflow.forge.runtime.env import (
+    deployment_modules,
+    python_runtime_dirs,
+    remove as remove_package,
+    validate_python_executable,
+    vendor as vendor_package,
+)
 from demiflow.forge.runtime.sandbox.policy import default_private_read_paths
 from demiflow.forge.schema import ForgeError, digest
 from .contracts import (
@@ -68,6 +75,14 @@ def _normalize_python_path(project_python: Path | str | None) -> Path | None:
     if not raw:
         return None
     return Path(raw).absolute()
+
+
+def _deployment_shared_sources(root: Path) -> dict[str, str] | None:
+    """Host-deployed shared Python source map for this project; an unreadable deployment map shares nothing."""
+    try:
+        return deployment_modules(root)
+    except (ForgeError, OSError):
+        return None
 
 
 def _compute_compatibility_fingerprint(options: SessionOptions, agent_name: str) -> str:
@@ -100,6 +115,7 @@ def _merge_callbacks(
         on_pre_tool=override.on_pre_tool or base.on_pre_tool,
         on_post_write=override.on_post_write or base.on_post_write,
         check_cancel=override.check_cancel or base.check_cancel,
+        register_flow=override.register_flow or base.register_flow,
     )
 
 
@@ -150,11 +166,47 @@ def _normalize_intercept_request(payload: dict[str, Any]) -> ToolInterceptReques
 
 
 class _SessionBridgeServer(BridgeServer):
-    """`BridgeServer` extension dispatching optional caller-injected `bridge_handlers`."""
+    """`BridgeServer` extension dispatching `forge/dep` through `runtime.env` plus caller-injected `bridge_handlers`."""
 
-    def __init__(self, extra_handlers: dict[str, Callable[..., Any]] | None = None, **kwargs: Any) -> None:
-        self._extra_handlers: dict[str, Callable[..., Any]] = dict(extra_handlers or {})
-        super().__init__(None, **kwargs)
+    def __init__(
+        self,
+        input_access: Any = None,
+        *,
+        extra_handlers: dict[str, Callable[..., Any]] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self.bind_handlers(extra_handlers)
+        super().__init__(input_access, **kwargs)
+
+    def bind_handlers(self, handlers: dict[str, Callable[..., Any]] | None) -> None:
+        self._extra_handlers: dict[str, Callable[..., Any]] = {'forge/dep': self._dependency_request, **dict(handlers or {})}
+
+    def _dependency_request(self, params: Any) -> dict[str, Any]:
+        """Run an offline `forge dep vendor|remove` with this turn's project and read scope."""
+        with self.lock:
+            if self.project_root is None:
+                raise ForgeError('Dependency updates require an active editable project turn', code='operation_rejected')
+            if type(params) is not dict or params.get('action') not in {'vendor', 'remove'}:
+                raise ForgeError('Unsupported restricted dependency operation', code='invalid_request')
+            name = params.get('name')
+            if not isinstance(name, str) or not name:
+                raise ForgeError('Package name is required', code='invalid_request')
+            if params['action'] == 'vendor':
+                source = params.get('source')
+                if not isinstance(source, str) or not source:
+                    raise ForgeError('Vendor source directory is required', code='invalid_request')
+                answer = vendor_package(
+                    self.project_root,
+                    name,
+                    Path(source).absolute(),
+                    allowed_roots=self.allowed_read_roots,
+                    denied_paths=self.denied_paths,
+                    exempt_roots=(self.private_home,) if self.private_home is not None else (),
+                )
+            else:
+                answer = remove_package(self.project_root, name)
+            self.authorized_layout_paths.update({'packages', f'packages/{name}'})
+            return answer
 
     def dispatch(self, method: str, params: Any, active: Any) -> Any:
         custom = self._extra_handlers.get(method)
@@ -285,10 +337,10 @@ class _ManagedAgentSession(ManagedSession):
         mapping = dict(handlers or {})
         self._bridge_handlers = mapping
         with self._bridge.lock:
-            self._bridge._extra_handlers = {
+            self._bridge.bind_handlers({
                 k: v for k, v in mapping.items()
                 if k not in {'delivery_review', 'forge/review', 'catalog', 'forge/projects'}
-            }
+            })
 
     def is_compatible(self, options: SessionOptions) -> bool:
         if self._closed or self._terminated_processes:
@@ -466,6 +518,7 @@ class _ManagedAgentSession(ManagedSession):
             catalog=catalog,
             allowed_read_roots=self._allowed_read_roots,
             denied_paths=self._effective_denied,
+            register_flow=effective_callbacks.register_flow,
         )
         self._shims.set_control_binding(self._bridge.token, turn_id, epoch)
         if self._model_channel is not None:
@@ -851,6 +904,7 @@ def open_session(
         else:
             allowed_read_roots = None
 
+        interpreter = validate_python_executable(project_python_path) if project_python_path is not None else None
         shims = SandboxShims(
             {
                 'root': str(project_root),
@@ -860,7 +914,8 @@ def open_session(
                 'dev_network': bool(options.direct_network),
             },
             execution_mode=options.mode,
-            project_python=str(project_python_path) if project_python_path is not None else None,
+            project_python=interpreter['path'] if interpreter is not None else None,
+            shared_sources=_deployment_shared_sources(project_root) if interpreter is not None else None,
             input_access=True,
             allowed_read_roots=allowed_read_roots,
             denied_paths=filtered_denied,
@@ -882,8 +937,8 @@ def open_session(
         )
         rt_paths = default_runtime_paths(
             executable=cfg.get('executable') or (launch_spec.command[0] if launch_spec.command else None),
-            project_python=project_python_path,
             extra_paths=(
+                *(python_runtime_dirs(interpreter) if interpreter is not None else ()),
                 *adapter.runtime_paths(cfg),
                 *launch_spec.runtime_paths,
                 *shims.runtime_paths,

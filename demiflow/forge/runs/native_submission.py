@@ -157,7 +157,8 @@ def prepare(root, entry, *, parameters, limits, metadata, explicit_limits=None, 
 
 
 def verify_shared_sources(binding, *, sealed_packages=()):
-    from demiflow.forge.runtime.env import bound_files, source_digest
+    from demiflow.forge.project_io import source_digest
+    from demiflow.forge.runtime.env import bound_files
     for name, origin, _, digest in bound_files(binding):
         if name not in sealed_packages and source_digest(origin) != digest:
             raise ForgeError('Native prepared shared source changed: ' + name, code='conflict')
@@ -165,7 +166,7 @@ def verify_shared_sources(binding, *, sealed_packages=()):
 
 def verify_basis(root, manifest, report, *, sealed_packages=()):
     from demiflow.forge import audit
-    from demiflow.forge.runtime.env import source_digest
+    from demiflow.forge.project_io import source_digest
     root, workspace, platform = ws.load_workspace(root)
     audit.require_scope(ws.check_change_scope(root), expected_scope=manifest.get('change_scope'))
     binding = report['binding']

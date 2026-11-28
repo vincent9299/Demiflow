@@ -360,7 +360,9 @@ def test_sandbox_shims_enforce_python_isolation_and_run_forge_cli_and_pytest_in_
     # 2. With explicitly configured project Python: test inside real Landlock + seccomp sandbox!
     if not backend_readiness()['available']:
         pytest.skip('Linux Landlock/seccomp sandbox unavailable')
-    shims = SandboxShims(project_dict, execution_mode='restricted', project_python=sys.executable, input_access=True)
+    from demiflow.forge.runtime.env import deployment_modules
+    shims = SandboxShims(project_dict, execution_mode='restricted', project_python=sys.executable,
+                         shared_sources=deployment_modules(proj), input_access=True)
     private_home = tmp_path / 'sandbox_home'
     private_home.mkdir(mode=0o700)
     (private_home / 'tmp').mkdir(mode=0o700)

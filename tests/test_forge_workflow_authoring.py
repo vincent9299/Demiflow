@@ -6,7 +6,8 @@ import pytest
 
 from demiflow.forge.context import build_context
 from demiflow.forge.development import assess_turn, has_code_changes
-from demiflow.forge.project import load_project, register_workflow
+from demiflow.forge.project import load_project
+from demiflow.forge.project_workspace import register_workflow
 from demiflow.forge.project_guard import capture_protected_files, enforce_protected_files
 from demiflow.forge.review_evidence import capture_evidence, review_units, verify_evidence
 from demiflow.forge.schema import ForgeError

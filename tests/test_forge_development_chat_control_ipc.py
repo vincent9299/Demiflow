@@ -10,6 +10,7 @@ from demiflow.forge.control_client import call
 from demiflow.forge.runtime.sandbox.inputs import InputAccess
 from demiflow.forge.runtime.sandbox.policy import authorize_external_path
 from demiflow.forge.runtime.sandbox.server import BridgeServer
+from demiflow.forge.runtime.session.handle import _SessionBridgeServer
 
 
 def _make_turn_store(state_root: Path):
@@ -119,7 +120,7 @@ def test_bridge_server_allows_private_home_tmpdir_staging_for_dep_vendor(tmp_pat
         store, turn['id'], dict(root=root), tmp_path,
         denied_paths=(state_root,), runtime_paths=(), private_home=priv_home, deadline=time.time() + 20,
     )
-    channel = BridgeServer(
+    channel = _SessionBridgeServer(
         access,
         project_root=root,
         allowed_read_roots=(str(root),),

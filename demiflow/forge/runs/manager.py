@@ -18,7 +18,8 @@ import time
 import uuid
 
 from demiflow.forge import project_workspace as ws
-from demiflow.forge.runtime.env import bound_files, sealed_root, source_digest
+from demiflow.forge.project_io import source_digest
+from demiflow.forge.runtime.env import bound_files, sealed_root
 from demiflow.forge.process import process_identity
 from demiflow.forge.runs.authority import LocalAuthority
 from demiflow.forge.runs.admission import inputs as admit_inputs
@@ -1336,7 +1337,7 @@ def worker_environment(target, limits=None, credential_names=(), *, native_execu
             if len(abs_target.parents) >= 3 and abs_target.parent.name == 'runs' and abs_target.parents[1].name == '.forge':
                 env_root = abs_target.parents[2]
         if env_root is not None:
-            from demiflow.forge.runtime.env import load_project_env
+            from demiflow.forge.project_io import load_project_env
             project_env = load_project_env(env_root)
     for name in credential_names:
         if not re.fullmatch(r'[A-Z_][A-Z0-9_]{0,127}', name) or name in result or name in {'HOME', 'LD_PRELOAD', 'LD_LIBRARY_PATH'} or name.startswith(('PYTHON', 'DEMIFLOW_', 'CUDA_')):

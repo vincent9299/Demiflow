@@ -1,4 +1,4 @@
-"""Single-project workspace controls, change-scope verification, and inspection publication.
+"""Single-project workspace controls, controlled layout operations, change-scope verification, and inspection publication.
 
 Shared by Forge independent runs and Workbench without any Workbench imports.
 """
@@ -13,7 +13,7 @@ import shutil
 
 from demiflow.forge import index
 from demiflow.forge import operation_budget
-from demiflow.forge.io import no_symlinks
+from demiflow.forge.io import ensure_directory, no_symlinks
 from demiflow.forge.platform import bounded_json, content_digest
 from demiflow.forge.platform_environment import read_bounded
 from demiflow.forge.platform_snapshot import build_snapshot, check_snapshot
@@ -27,12 +27,17 @@ from demiflow.forge.project import (
     location_root,
     project_name,
     save_project as save_workspace_control,
+    slim_project_manifest,
     validate_entry,
     validate_parameter_path,
 )
-from demiflow.forge.project_bindings import table_binding as local_table_binding, table_identity
-from demiflow.forge.project_io import control_lock, identifier, read_control, relative_path, write_control
-from demiflow.forge.runtime.env import source_digest
+from demiflow.forge.project_bindings import (
+    resolve_arguments, resolve_flow_resources, table_binding as local_table_binding, table_identity,
+)
+from demiflow.forge.project_io import (
+    control_lock, declared_prompt_env_names, ensure_gitignore_env, identifier, load_project_env, read_control,
+    relative_path, safe_path, source_digest, write_control,
+)
 from demiflow.forge.schema import ForgeError
 
 
@@ -264,17 +269,24 @@ def publish_inspection(root, value, snapshot, report, *, save=True):
     return report
 
 
-DEPENDENCIES_UNSET = object()
+def inspect_variant(root, control, entry, parameters, catalog, *, table_resolver, limits=None,
+                    exclude=(), table_describer=None):
+    """Produce the sole native report used by both authoring and local run preparation."""
+    from demiflow.forge.flow_check import FlowChecker
+
+    args, tables, targets, controls = resolve_arguments(
+        root, control, parameters, table_resolver=table_resolver, table_describer=table_describer)
+    def resources(tree, references, bindings):
+        return resolve_flow_resources(root, tree, references, bindings, control=control)
+    report = FlowChecker(root, catalog, tables, targets, limits=limits, exclude=exclude,
+                         resource_resolver=resources).inspect(entry, args)
+    report['binding'].update(controls=controls, parameters=parameters)
+    return report
 
 
-def inspect_flow(root, entry, *, table_resolver, params, save=True, limits=None, shared_sources=None,
-                 dependencies=DEPENDENCIES_UNSET, allowed_roots=None, denied_paths=()):
-    from demiflow.forge.pipeline_check import inspect_variant
-
+def inspect_flow(root, entry, *, table_resolver, params, dependencies, save=True, limits=None, shared_sources=None):
+    """Inspect and publish one flow variant; `dependencies` is the caller's current project dependency binding or None."""
     root, value, snapshot = load_workspace(root)
-    if dependencies is DEPENDENCIES_UNSET:
-        from demiflow.forge.runtime.env import binding as dependency_binding
-        dependencies = dependency_binding(root, allowed_roots=allowed_roots, denied_paths=denied_paths)
     snapshot = current_platform_snapshot(snapshot)
     path = validate_parameter_path(root, params) if isinstance(params, str) else None
     parameters = read_control(path) if path else params
@@ -304,7 +316,8 @@ def verify_declared_entry(root, control, entry):
     return target, symbol
 
 
-def report_status(root, digest, *, table_resolver, platform_check=True, verify_dependencies=False, allowed_roots=None, denied_paths=()):
+def report_status(root, digest, *, table_resolver, platform_check=True, dependency_binding=None):
+    """Verify a published report; `dependency_binding` returns the caller's live project dependency binding."""
     from demiflow.errors import DemiflowError
     from demiflow.lance.preview import describe_table
 
@@ -329,11 +342,9 @@ def report_status(root, digest, *, table_resolver, platform_check=True, verify_d
         if len(checks) < 256:
             checks.append(dict(kind=kind, subject=subject, outcome=outcome, reason_code=code))
 
-    if verify_dependencies and 'project_dependencies' in binding:
-        from demiflow.forge.runtime.env import binding as dependency_binding
-
+    if dependency_binding is not None and 'project_dependencies' in binding:
         def current_dependency_digest():
-            live = dependency_binding(root, allowed_roots=allowed_roots, denied_paths=denied_paths)
+            live = dependency_binding()
             return live['digest'] if live else None
 
         check('dependency', 'project_dependencies', current_dependency_digest, binding['project_dependencies'],
@@ -383,3 +394,254 @@ def report_status(root, digest, *, table_resolver, platform_check=True, verify_d
                 platform_checked=platform_check, platform_provenance=provenance,
                 verification=dict(complete=complete, checks=checks, check_count=total, truncated=total > len(checks)))
 
+
+def register_workflow(root, path, *, authorize=None):
+    """Validate and register a workflows/*.json file in workspace.json['workflows']."""
+    from demiflow.forge.workflow import (
+        MAX_WORKFLOW_BYTES, MAX_WORKFLOWS_PER_PROJECT, validate_workflow, validate_workflow_path,
+    )
+    root, value = load_workspace_control(root)
+    if value['format'] != FORMAT_V3:
+        raise ForgeError('Workflow registration requires a v3 project', code='invalid_request')
+    target = validate_workflow_path(root, path)
+    rel = target.relative_to(root).as_posix()
+    spec = validate_workflow(root, rel, control=value)
+    if spec['status'] != 'passed':
+        detail = '; '.join(item['detail'][:256] for item in spec['diagnostics'][:4])
+        raise ForgeError('Workflow registration requires a valid workflow definition: ' + detail,
+                         code='operation_rejected')
+    manifest = root / 'workspace.json'
+    with control_lock(root):
+        if authorize is not None:
+            authorize()
+        _, current = load_workspace_control(root)
+        try:
+            raw = read_bounded(validate_workflow_path(root, rel), MAX_WORKFLOW_BYTES)
+        except (OSError, ValueError) as exc:
+            raise ForgeError('Workflow changed before registration', code='inputs_changed') from exc
+        if current != value or hashlib.sha256(raw).hexdigest() != spec['digest']:
+            raise ForgeError('Project declaration or workflow changed before registration', code='inputs_changed')
+        existing = list(current.get('workflows') or ())
+        already = rel in existing
+        if not already:
+            if len(existing) >= MAX_WORKFLOWS_PER_PROJECT:
+                raise ForgeError('Registered workflow count exceeds the project limit', code='resource_limit')
+            expected = content_digest(current)
+            current['workflows'] = [*existing, rel]
+            bounded_json(current, 1024**2)
+            save_workspace_control(root, current, expected=expected)
+        return dict(
+            status='unchanged' if already else 'registered',
+            role='workflow',
+            root=str(root),
+            path=rel,
+            name=spec['name'],
+            registered=True,
+            workflow_digest=spec['digest'],
+            manifest_sha256=hashlib.sha256(read_bounded(manifest, 1024**2)).hexdigest(),
+            diagnostics=[],
+        )
+
+
+_STANDARD_PROJECT_DIRS = frozenset({
+    'flows', 'operators', 'prompts', 'configs', 'workflows', 'data', 'logs', 'tests', 'docs',
+})
+_MOVE_DEST_DIRS = frozenset({
+    'flows', 'operators', 'prompts', 'configs', 'workflows', 'tests', 'docs',
+})
+_PROTECTED_TOP_DIRS = frozenset({'.forge', '.git', '.venv', 'runs', 'data', 'logs', 'packages'})
+_PROTECTED_ROOT_FILES = frozenset({'workspace.json', 'AGENTS.md', 'PIPELINE_SPEC.md', 'README.md'})
+_PROTECTED_DATA_SUFFIXES = frozenset({'.lance', '.parquet', '.arrow', '.db', '.sqlite', '.sqlite3', '.ipynb'})
+
+
+def _registered_control_paths(root: Path) -> set[str]:
+    try:
+        _, value = load_workspace_control(root)
+    except Exception:
+        return set()
+    entries = value.get('entries') or {}
+    used = {e.partition(':')[0] for e in entries}
+    for plist in entries.values():
+        used.update(plist)
+    for wf in value.get('workflows') or ():
+        used.add(wf)
+    return used
+
+
+def _validate_tree_mutable(root: Path, rel: str, target: Path, *, allow_ipynb_move: bool, registered: set[str]):
+    parts = Path(rel).parts
+    if not parts or any(p.startswith('.') for p in parts):
+        raise ForgeError(f'Protected or hidden path cannot be modified: {rel}', code='operation_rejected')
+    top = parts[0]
+    if top in _PROTECTED_TOP_DIRS or top == 'notebooks':
+        raise ForgeError(f'Protected project directory cannot be modified: {rel}', code='operation_rejected')
+    if len(parts) == 1 and top in _PROTECTED_ROOT_FILES:
+        raise ForgeError(f'Protected root file cannot be modified: {rel}', code='operation_rejected')
+    if rel in registered:
+        raise ForgeError(f'Registered entry or bound parameter cannot be moved/removed directly: {rel}', code='conflict')
+    if target.is_symlink():
+        raise ForgeError(f'Symbolic link cannot be moved/removed: {rel}', code='operation_rejected')
+    if target.is_file():
+        suf = target.suffix.lower()
+        if suf in _PROTECTED_DATA_SUFFIXES and not (allow_ipynb_move and suf == '.ipynb'):
+            raise ForgeError(f'Protected data file cannot be deleted: {rel}', code='operation_rejected')
+        return
+    if target.is_dir():
+        count = 0
+        stack = [target]
+        while stack:
+            cur = stack.pop()
+            for child in cur.iterdir():
+                count += 1
+                if count > 4096:
+                    raise ForgeError(f'Directory tree exceeds modification budget: {rel}', code='resource_limit')
+                if child.is_symlink():
+                    raise ForgeError(f'Directory contains symbolic link: {rel}', code='operation_rejected')
+                child_rel = child.relative_to(root).as_posix()
+                if child_rel in registered:
+                    raise ForgeError(f'Directory contains registered entry or parameter: {child_rel}', code='conflict')
+                suf = child.suffix.lower()
+                if suf in _PROTECTED_DATA_SUFFIXES and not (allow_ipynb_move and suf == '.ipynb'):
+                    raise ForgeError(f'Directory contains protected data file: {child_rel}', code='operation_rejected')
+                if child.is_dir():
+                    stack.append(child)
+
+
+def run_project_layout(project_root, arguments, *, allowed_roots=None, denied_paths=()):
+    """Execute controlled project layout & manifest operations (CLI and sandbox control channel)."""
+    from demiflow.forge.io import atomic_write_text
+
+    if type(arguments) is not dict:
+        raise ForgeError('Invalid project layout arguments', code='invalid_request')
+    action = arguments.get('action')
+    root = Path(project_root).absolute()
+    if action == 'ensure_dirs':
+        dirs = arguments.get('dirs')
+        if not isinstance(dirs, list) or not dirs or len(dirs) > 16:
+            raise ForgeError('ensure_dirs requires a non-empty list of standard directory names', code='invalid_request')
+        created, existing = [], []
+        for item in dirs:
+            if not isinstance(item, str) or item not in (_STANDARD_PROJECT_DIRS | {'notebooks'}):
+                raise ForgeError(f'Directory not in standard Forge layout: {item!r}', code='invalid_request')
+            target = safe_path(root, item, missing=True)
+            if target.exists():
+                if not target.is_dir():
+                    raise ForgeError(f'Path exists and is not a directory: {item}', code='conflict')
+                existing.append(item)
+            else:
+                ensure_directory(target)
+                created.append(item)
+        return dict(status='ok', action='ensure_dirs', created=created, existing=existing)
+    if action == 'register_workflow':
+        wf_path = arguments.get('path')
+        if not isinstance(wf_path, str) or not wf_path:
+            raise ForgeError('register_workflow requires path (e.g. workflows/demo.json)', code='invalid_request')
+        return register_workflow(root, wf_path)
+    if action == 'bind_params':
+        entry = arguments.get('entry')
+        params = arguments.get('params')
+        old_params = arguments.get('old_params')
+        if not isinstance(entry, str) or not isinstance(params, str):
+            raise ForgeError('bind_params requires entry and params', code='invalid_request')
+        validate_entry(root, entry)
+        param_file = validate_parameter_path(root, params)
+        if not param_file.is_file():
+            raise ForgeError(f'Parameter file does not exist: {params}', code='not_found')
+        with control_lock(root):
+            _, value = load_workspace_control(root)
+            expected = content_digest(value)
+            entries = value.get('entries') or {}
+            if entry not in entries:
+                raise ForgeError(f'Entry is not registered in workspace.json: {entry}', code='not_found')
+            bound = list(entries[entry])
+            if old_params is not None:
+                if old_params not in bound:
+                    raise ForgeError(f'old_params not bound to {entry}: {old_params}', code='not_found')
+                bound = [params if p == old_params else p for p in bound]
+                bound = list(dict.fromkeys(bound))
+            else:
+                bound = [params]
+            value['entries'][entry] = bound
+            save_workspace_control(root, value, expected=expected)
+        return dict(status='updated', entry=entry, params=bound)
+    if action == 'move_path':
+        src_raw = arguments.get('src')
+        dst_raw = arguments.get('dst')
+        if not isinstance(src_raw, str) or not src_raw or not isinstance(dst_raw, str) or not dst_raw:
+            raise ForgeError('move_path requires non-empty relative src and dst paths', code='invalid_request')
+        src_path = safe_path(root, src_raw, missing=False)
+        dst_path = safe_path(root, dst_raw, missing=True)
+        src_rel = src_path.relative_to(root).as_posix()
+        dst_rel = dst_path.relative_to(root).as_posix()
+        src_parts = Path(src_rel).parts
+        dst_parts = Path(dst_rel).parts
+        allowed_dest = _MOVE_DEST_DIRS | {'notebooks'}
+        if len(dst_parts) < 2 or dst_parts[0] not in allowed_dest or any(p.startswith('.') for p in dst_parts):
+            raise ForgeError(f'move_path destination must be inside a standard role directory: {dst_rel}', code='invalid_request')
+        if src_parts and src_parts[0] == 'notebooks':
+            raise ForgeError(f'Files already inside notebooks/ cannot be moved out: {src_rel}', code='operation_rejected')
+        has_nb = src_path.suffix.lower() == '.ipynb' or (
+            src_path.is_dir() and any(p.suffix.lower() == '.ipynb' for p in src_path.rglob('*.ipynb'))
+        )
+        if has_nb and dst_parts[0] != 'notebooks':
+            raise ForgeError(f'ipynb files may only be moved into notebooks/: {src_rel} -> {dst_rel}', code='operation_rejected')
+        if dst_path.exists() or dst_path.is_symlink():
+            raise ForgeError(f'move_path destination already exists: {dst_rel}', code='conflict')
+        if src_path == dst_path or src_path in dst_path.parents:
+            raise ForgeError('move_path source and destination overlap', code='invalid_request')
+        with control_lock(root):
+            registered = _registered_control_paths(root)
+            _validate_tree_mutable(root, src_rel, src_path, allow_ipynb_move=True, registered=registered)
+            ensure_directory(dst_path.parent)
+            shutil.move(str(src_path), str(dst_path))
+        return dict(status='moved', src=src_rel, dst=dst_rel)
+    if action == 'remove_path':
+        raw_paths = arguments.get('paths')
+        if not isinstance(raw_paths, list) or not raw_paths or len(raw_paths) > 64:
+            raise ForgeError('remove_path requires a non-empty list of 1..64 relative paths', code='invalid_request')
+        targets = []
+        for item in raw_paths:
+            if not isinstance(item, str) or not item:
+                raise ForgeError('remove_path entries must be non-empty relative path strings', code='invalid_request')
+            target = safe_path(root, item, missing=False)
+            targets.append((target.relative_to(root).as_posix(), target))
+        removed = []
+        with control_lock(root):
+            registered = _registered_control_paths(root)
+            for rel, target in targets:
+                _validate_tree_mutable(root, rel, target, allow_ipynb_move=False, registered=registered)
+            for rel, target in targets:
+                if target.is_dir():
+                    shutil.rmtree(target)
+                elif target.exists():
+                    target.unlink()
+                removed.append(rel)
+        return dict(status='removed', removed=removed)
+    if action == 'sync_env_example':
+        extra = arguments.get('variables')
+        names = set(declared_prompt_env_names(root))
+        if extra is not None:
+            if not isinstance(extra, list) or len(extra) > 64:
+                raise ForgeError('sync_env_example variables must be a list of at most 64 env variable names', code='invalid_request')
+            for item in extra:
+                if not isinstance(item, str) or not re.fullmatch(r'[A-Z_][A-Z0-9_]{0,127}', item.strip()):
+                    raise ForgeError(f'Invalid environment variable name: {item!r}', code='invalid_request')
+                names.add(item.strip())
+        example_path = root / '.env.example'
+        if example_path.is_symlink():
+            raise ForgeError('.env.example must be a regular file, not a symlink', code='operation_rejected')
+        if example_path.is_file():
+            names.update(load_project_env(root, filename='.env.example', allow_empty=True).keys())
+        sorted_names = sorted(names)
+        lines = [
+            '# Project runtime environment template (copy to .env locally; never commit real secrets)',
+            *(f'{name}=' for name in sorted_names),
+        ]
+        content = '\n'.join(lines) + '\n'
+        with control_lock(root):
+            atomic_write_text(example_path, content)
+            gi_updated = ensure_gitignore_env(root)
+        return dict(status='synced', path='.env.example', variables=sorted_names, gitignore_updated=gi_updated)
+    if action == 'slim_manifest':
+        return slim_project_manifest(root)
+    raise ForgeError('Unsupported project layout action', code='invalid_request')

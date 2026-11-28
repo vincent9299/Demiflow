@@ -16,6 +16,7 @@ from ..project_io import decode_control
 from ..review import MAX_REVIEW_SECONDS, REVIEW_SECONDS
 from ..runtime import session as _session_mod
 from ..runtime.context import assemble_context
+from ..runtime.env import python_runtime_dirs, validate_python_executable
 from ..runtime.sandbox import (
     backend_readiness,
     build_development_sandbox_spec,
@@ -180,7 +181,6 @@ def _run_cli_session(
 
         py_str = str(project_python.absolute()) if project_python is not None else None
         if py_str:
-            from ..runtime.env import validate_python_executable
             py_str = validate_python_executable(py_str)['path']
         raw_read_roots = tuple(Path(p).resolve() for p in read_roots)
         settings = dict(providers.get(selected_agent) or {})
@@ -265,8 +265,7 @@ def _run_cli_session(
             )
             rt_paths = default_runtime_paths(
                 executable=binding['executable'],
-                project_python=py_str,
-                extra_paths=adapter_rt,
+                extra_paths=(*(python_runtime_dirs(validate_python_executable(py_str)) if py_str else ()), *adapter_rt),
             )
             spec_denied = tuple(p for p in forbidden_inputs if p != Path(priv_home).resolve(strict=False))
             author_spec = build_development_sandbox_spec(

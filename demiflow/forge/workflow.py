@@ -22,8 +22,7 @@ from .platform import content_digest
 from .platform_environment import read_bounded
 from .project import load_project, validate_entry, validate_parameter_path
 from .project_io import relative_path
-from .project_rules import diagnostic
-from .schema import ForgeError
+from .schema import ForgeError, diagnostic
 
 WORKFLOW_FORMAT = 'demiflow_workflow_v1'
 MAX_WORKFLOW_BYTES = 256 * 1024

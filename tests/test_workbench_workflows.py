@@ -16,7 +16,8 @@ from demiflow.execution.contracts.training import FitResult, ProjectObject, Trai
 from demiflow.execution.journal.run_journal import RunJournal
 from demiflow.execution.journal.run_reader import read_run
 from demiflow.forge.platform import content_digest
-from demiflow.forge.project import initialize_project, register_flow
+from demiflow.forge.project import initialize_project
+from demiflow.forge.development.check import register_flow
 from demiflow.forge.workflow import WORKFLOW_FORMAT
 from demiflow.workbench.projects import registry as console
 from demiflow.forge.runs import manager as runs

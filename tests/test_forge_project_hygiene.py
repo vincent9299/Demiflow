@@ -3,7 +3,9 @@ import json
 import pytest
 
 from demiflow.forge.pipeline_check import check_project
-from demiflow.forge.project import initialize_project, register_flow, run_project_layout as _run_project_layout
+from demiflow.forge.project import initialize_project
+from demiflow.forge.project_workspace import run_project_layout as _run_project_layout
+from demiflow.forge.development.check import register_flow
 
 
 def _make_clean_project(root):
@@ -450,7 +452,7 @@ def test_single_entry_and_path_checks_enforce_df02_import_boundaries(tmp_path):
 
 def test_incremental_paths_check_ignores_filtered_benign_diagnostics_on_unrelated_flows(tmp_path):
     """Unrelated flows whose only diagnostics are filtered by _keep_diagnostic must not emit false FL-10."""
-    from demiflow.forge import pipeline_check, project
+    from demiflow.forge import pipeline_check
     root = tmp_path / 'inc_fl10_proj'
     initialize_project(root, name='inc_fl10_proj')
     (root / 'flows').mkdir(exist_ok=True)
@@ -470,8 +472,8 @@ def test_incremental_paths_check_ignores_filtered_benign_diagnostics_on_unrelate
     )
     (root / 'configs' / 'changed.json').write_text('{}\n', encoding='utf-8')
     (root / 'configs' / 'unrelated.json').write_text('{"approved": false}\n', encoding='utf-8')
-    project.register_flow(root, 'flows/changed.py:run', params='configs/changed.json')
-    project.register_flow(root, 'flows/unrelated.py:run', params='configs/unrelated.json')
+    register_flow(root, 'flows/changed.py:run', params='configs/changed.json')
+    register_flow(root, 'flows/unrelated.py:run', params='configs/unrelated.json')
 
     report = pipeline_check.check_project(root, paths=['flows/changed.py'], include_hygiene=True)
     assert report['status'] == 'passed', report

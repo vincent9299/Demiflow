@@ -9,38 +9,12 @@ from hashlib import sha256
 from pathlib import Path
 import re
 
-from demiflow.forge.platform import PUBLIC_MODULES, content_digest
+from demiflow.forge.platform import SDK_MODULES, content_digest, discover_public_sdk_modules
 from demiflow.forge.platform_environment import read_bounded
+from demiflow.forge.project import ROLE_DIRS
 from demiflow.forge.schema import ForgeError
 
 FORGE_ROOT = Path(__file__).resolve().parents[2]
-_SDK_ROOT = FORGE_ROOT.parent
-
-
-def discover_public_sdk_modules(*, include_unlisted: bool = False) -> tuple[str, ...]:
-    """Return active public SDK modules, including `demiflow.training` whenever public."""
-    candidates = (
-        'demiflow.data',
-        'demiflow.training',
-        'demiflow.execution',
-        'demiflow.operator_llm',
-        'demiflow.objects',
-        'demiflow.agent',
-    )
-    active: list[str] = []
-    for mod in candidates:
-        if mod in PUBLIC_MODULES:
-            active.append(mod)
-            continue
-        if include_unlisted:
-            rel = mod.removeprefix('demiflow.').replace('.', '/')
-            if (_SDK_ROOT / f'{rel}.py').is_file() or (_SDK_ROOT / rel / '__init__.py').is_file():
-                active.append(mod)
-    return tuple(active)
-
-
-SDK_MODULES = discover_public_sdk_modules(include_unlisted=False)
-ROLE_DIRS = ('flows', 'operators', 'prompts', 'configs', 'workflows')
 ALLOWED_ROOT_DIRS = frozenset({
     'flows', 'operators', 'prompts', 'configs', 'workflows',
     'notebooks', 'data', 'logs', 'docs', 'tests', 'runs',

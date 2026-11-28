@@ -352,6 +352,7 @@ def _install_legacy_bridge_shim(monkeypatch):
 
 def test_forge_unifies_configs_role_and_keeps_legacy_parameters_compatible(tmp_path):
     from demiflow.forge import pipeline_check, project
+    from demiflow.forge.development.check import register_flow
     from demiflow.forge.project_rules import ROLE_DIRS
     from demiflow.forge.runs import manager as run_manager
 
@@ -360,7 +361,7 @@ def test_forge_unifies_configs_role_and_keeps_legacy_parameters_compatible(tmp_p
     project.initialize_project(proj, name='Demo')
     (proj / 'flows').mkdir()
     (proj / 'flows/demo.py').write_text('from demiflow import data\ndef run():\n    return data.range(2).count()\n')
-    reg = project.register_flow(proj, 'flows/demo.py:run')
+    reg = register_flow(proj, 'flows/demo.py:run')
     assert reg['params'] == 'configs/demo.json'
     assert (proj / 'configs/demo.json').is_file()
     # Discovery surfaces configs/ JSON files
@@ -377,7 +378,7 @@ def test_forge_unifies_configs_role_and_keeps_legacy_parameters_compatible(tmp_p
     (proj / 'flows/legacy.py').write_text('from demiflow import data\ndef run():\n    return data.range(1).count()\n')
     (proj / 'parameters').mkdir()
     (proj / 'parameters/legacy.json').write_text('{"format":"demiflow_forge_flow_parameters_v2","arguments":{}}\n')
-    reg_legacy = project.register_flow(proj, 'flows/legacy.py:run', params='parameters/legacy.json')
+    reg_legacy = register_flow(proj, 'flows/legacy.py:run', params='parameters/legacy.json')
     assert reg_legacy['params'] == 'parameters/legacy.json'
 
 
@@ -409,7 +410,9 @@ def test_manage_project_layout_bridge_tool(tmp_path):
     from types import SimpleNamespace
     import pytest
     from demiflow.forge.control_client import call
-    from demiflow.forge.project import initialize_project, run_project_layout as _run_project_layout
+    from demiflow.forge.development.check import register_flow
+    from demiflow.forge.project import initialize_project
+    from demiflow.forge.project_workspace import run_project_layout as _run_project_layout
     from demiflow.forge.runtime.sandbox.server import BridgeServer
     from demiflow.forge.schema import ForgeError
 
@@ -433,11 +436,7 @@ def test_manage_project_layout_bridge_tool(tmp_path):
     (root / 'parameters').mkdir()
     (root / 'parameters' / 'legacy.json').write_text('{"format": "demiflow_forge_flow_parameters_v2", "arguments": {}}\n')
 
-    reg = _run_project_layout(root, {
-        'action': 'register_flow',
-        'entry': 'flows/alpha.py:run',
-        'params': 'configs/alpha.json',
-    })
+    reg = register_flow(root, 'flows/alpha.py:run', params='configs/alpha.json')
     assert reg['params'] == 'configs/alpha.json'
 
     rebound = _run_project_layout(root, {
@@ -508,7 +507,8 @@ def test_store_replay_before_sequence_compacted_window(tmp_path, monkeypatch):
 
 def test_flow_check_allows_config_expr_and_ancestor_prefixed_imports(tmp_path):
     from demiflow.forge.pipeline_check import check_project
-    from demiflow.forge.project import initialize_project, register_flow
+    from demiflow.forge.project import initialize_project
+    from demiflow.forge.development.check import register_flow
 
     (tmp_path / 'pipelines').mkdir()
     outer = tmp_path / 'pipelines' / 'demo_pkg'
@@ -738,7 +738,8 @@ def test_manage_project_layout_bind_table_and_pow_encode(tmp_path):
     import lance
     import pyarrow as pa
     from demiflow.forge.pipeline_check import check_project
-    from demiflow.forge.project import initialize_project, run_project_layout as _run_project_layout
+    from demiflow.forge.project import initialize_project
+    from demiflow.forge.project_workspace import run_project_layout as _run_project_layout
     from demiflow.forge.project_bindings import bind_table
     from demiflow.forge.schema import ForgeError
 
@@ -1358,7 +1359,8 @@ def test_check_project_memoizes_table_describer_and_allows_high_budget(tmp_path)
     import time
     from demiflow.forge import operation_budget
     from demiflow.forge.pipeline_check import CHECK_SECONDS, MAX_VARIANTS, check_project
-    from demiflow.forge.project import initialize_project, register_flow
+    from demiflow.forge.project import initialize_project
+    from demiflow.forge.development.check import register_flow
 
     assert operation_budget.OPERATION_SECONDS == 60
     assert CHECK_SECONDS >= 180
@@ -1497,6 +1499,7 @@ def test_project_root_dev_mode_protects_dotenv_denies_host_secrets_and_removes_c
         default_private_read_paths,
         default_runtime_paths,
     )
+    from demiflow.forge.runtime.env import python_runtime_dirs, validate_python_executable
 
     assert build_sandbox_spec is build_development_sandbox_spec
 
@@ -1527,7 +1530,7 @@ def test_project_root_dev_mode_protects_dotenv_denies_host_secrets_and_removes_c
         proj,
         private_home=home,
         extra_private_read_paths=(custom_agent_priv,),
-        runtime_paths=default_runtime_paths(project_python=sys.executable),
+        runtime_paths=default_runtime_paths(extra_paths=python_runtime_dirs(validate_python_executable(sys.executable))),
         seconds=20,
     )
     assert spec.write_policy == 'project_root'
@@ -1543,7 +1546,7 @@ def test_project_root_dev_mode_protects_dotenv_denies_host_secrets_and_removes_c
         private_home=home,
         readonly=True,
         extra_private_read_paths=(custom_agent_priv,),
-        runtime_paths=default_runtime_paths(project_python=sys.executable),
+        runtime_paths=default_runtime_paths(extra_paths=python_runtime_dirs(validate_python_executable(sys.executable))),
         seconds=20,
     )
     assert ro_spec.read_policy == 'scoped'
@@ -1597,6 +1600,7 @@ def test_review_sandbox_spec_reads_project_sources_and_blocks_writes_and_dotenv(
         build_review_sandbox_spec,
         default_runtime_paths,
     )
+    from demiflow.forge.runtime.env import python_runtime_dirs, validate_python_executable
 
     proj = tmp_path / 'cand_proj'
     initialize_project(proj, name='review_cand')
@@ -1626,7 +1630,7 @@ def test_review_sandbox_spec_reads_project_sources_and_blocks_writes_and_dotenv(
         author_spec = build_development_sandbox_spec(
             proj,
             private_home=author_home,
-            runtime_paths=default_runtime_paths(project_python=sys.executable),
+            runtime_paths=default_runtime_paths(extra_paths=python_runtime_dirs(validate_python_executable(sys.executable))),
             seconds=30,
         )
         review_spec = build_review_sandbox_spec(

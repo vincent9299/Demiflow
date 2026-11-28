@@ -4,19 +4,19 @@ import keyword
 import os
 from pathlib import Path
 import re
-import sys
 import uuid
 
 from .io import directory_handle, ensure_directory, no_symlinks, publish_bytes
-from .platform import bounded_json, content_digest, module_scope
+from .platform import SDK_MODULES as MODULES, bounded_json, content_digest, module_scope
 from .platform_environment import read_bounded
 from .platform_snapshot import build_snapshot, load_snapshot, snapshot_complete, write_snapshot
 from .project_io import (
-    control_lock, identifier, publish_project_control, read_control, relative_path, write_control,
+    control_lock, ensure_gitignore_env, identifier, publish_project_control, read_control, relative_path,
+    write_control,
 )
-from .runtime.context.rules_meta import ROLE_DIRS, SDK_MODULES as MODULES
 from .schema import ForgeError
 
+ROLE_DIRS = ('flows', 'operators', 'prompts', 'configs', 'workflows')
 FORMAT = "demiflow_forge_workspace_v1"
 FORMAT_V2 = "demiflow_forge_workspace_v2"
 FORMAT_V3 = "demiflow_forge_workspace_v3"
@@ -194,15 +194,6 @@ def load_project(root):
     return root, value
 
 
-def _publish_control(path, raw, *, create=False):
-    guard = sys.modules.get('demiflow.forge.project_guard')
-    if guard is not None:
-        publisher = getattr(guard, '_control_publisher', None)
-        if publisher is not None and publisher.get() is not None:
-            return guard.publish_project_control(path, raw, create=create)
-    return publish_project_control(path, raw, create=create)
-
-
 def save_project(root, value, *, expected=None, create=False):
     """Persist workspace declaration, splitting Forge internal state to .forge/state.json for slim projects."""
     root = Path(root).absolute()
@@ -216,7 +207,7 @@ def save_project(root, value, *, expected=None, create=False):
     if not slim:
         if expected is not None and content_digest(read_control(manifest)) != expected:
             raise ForgeError('Control changed; refresh before replacing', code='conflict')
-        _publish_control(manifest, bounded_json(value, 8 * 1024**2), create=create or expected is None)
+        publish_project_control(manifest, bounded_json(value, 8 * 1024**2), create=create or expected is None)
         return
     if expected is not None:
         if create:
@@ -246,8 +237,8 @@ def save_project(root, value, *, expected=None, create=False):
     if isinstance(audit_val, dict) and (audit_val.get("reports") or audit_val.get("change_scope") is not None):
         state_doc["audit"] = audit_val
     ensure_directory(root / ".forge")
-    _publish_control(no_symlinks(state_file), bounded_json(state_doc, 8 * 1024**2), create=create)
-    _publish_control(no_symlinks(manifest), bounded_json(ws_doc, 8 * 1024**2), create=create)
+    publish_project_control(no_symlinks(state_file), bounded_json(state_doc, 8 * 1024**2), create=create)
+    publish_project_control(no_symlinks(manifest), bounded_json(ws_doc, 8 * 1024**2), create=create)
 
 
 def _referenced_location_ids(root, value):
@@ -331,8 +322,8 @@ def slim_project_manifest(root):
             )
         removed_fields = sorted(set(raw_ws) - set(ws_doc))
         ensure_directory(root / ".forge")
-        _publish_control(no_symlinks(state_file), bounded_json(state_doc, 8 * 1024**2), create=False)
-        _publish_control(no_symlinks(manifest), bounded_json(ws_doc, 8 * 1024**2), create=False)
+        publish_project_control(no_symlinks(state_file), bounded_json(state_doc, 8 * 1024**2), create=False)
+        publish_project_control(no_symlinks(manifest), bounded_json(ws_doc, 8 * 1024**2), create=False)
         return dict(
             status='slimmed',
             manifest_path='workspace.json',
@@ -358,8 +349,6 @@ def load_project_snapshot(root):
     return root, value, snapshot
 
 
-_EMPTY_PARAMS = {}
-_LEGACY_EMPTY_PARAMS = {'format': 'demiflow_forge_flow_parameters_v2', 'arguments': {}}
 _PROMPT_BYTES = 1024**2
 
 
@@ -474,7 +463,6 @@ def initialize_project(root, *, name=None, existing=False, extras=None, modules=
         save_project(root, value, create=True)
         created.append(STATE_PATH)
         if not existing:
-            from .runtime.env import ensure_gitignore_env
             if ensure_gitignore_env(root):
                 created.append('.gitignore')
         return _init_result(root, value, [*created, 'workspace.json'])
@@ -577,328 +565,3 @@ def create_role_file(root, role, name, *, content=None, actor=False):
     publish_bytes(target, raw)
     return dict(status='created', root=str(root), role=role, path=relative, created_paths=[relative],
                 diagnostics=[], **result)
-
-
-def register_flow(root, entry, *, params=None, authorize=None, table_resolver=None,
-                  python=None, allowed_roots=None, denied_paths=()):
-    """Publish a checked binding only while its file and declaration evidence still matches."""
-    from .pipeline_check import check_project, verify_check_inputs
-    root, value = load_project(root)
-    if value['format'] != FORMAT_V3:
-        raise ForgeError('Flow registration requires a v3 project', code='invalid_request')
-    source, _ = validate_entry(root, entry)
-    bound = value['entries'].get(entry, [])
-    if bound:
-        if params is None and len(bound) == 1:
-            params = bound[0]
-        if params not in bound:
-            raise ForgeError('Choose an existing parameter binding for this entry', code='conflict')
-    elif len(value['entries']) >= 256:
-        raise ForgeError('Registered entry count exceeds the project limit', code='resource_limit')
-    selected = params if params is not None else f'configs/{source.stem}.json'
-    parameter_file = validate_parameter_path(root, selected)
-    if params is None and any(selected in items for items in value['entries'].values()):
-        raise ForgeError('Default parameter path is bound to another entry', code='conflict')
-
-    check = check_project(root, entry=entry, params=params, table_resolver=table_resolver,
-                          python=python, allowed_roots=allowed_roots, denied_paths=denied_paths)
-    if (check['status'] != 'passed' or check['native_flow']['status'] != 'passed'
-            or check['project_layout']['status'] != 'passed' or len(check['entries']) != 1
-            or check['entries'][0]['entry'] != entry or check['entries'][0]['status'] != 'checked'):
-        detail = '; '.join(item['detail'][:256] for item in check['diagnostics'][:4])
-        kind = 'inspection_incomplete' if check['status'] in ('incomplete', 'not_applicable') else 'operation_rejected'
-        raise ForgeError('Flow registration requires a verified native flow and project layout: ' + detail, code=kind)
-
-    manifest = root / 'workspace.json'
-    with control_lock(root):
-        if authorize is not None:
-            authorize()
-        verify_check_inputs(root, check['basis'], allowed_roots=allowed_roots, denied_paths=denied_paths)
-        if load_project(root)[1] != value:
-            raise ForgeError('Project declaration changed before registration', code='inputs_changed')
-        created = []
-        if not bound:
-            expected = content_digest(value)
-            value['entries'][entry] = [selected]
-            bounded_json(value, 1024**2)
-            if params is None:
-                if no_symlinks(parameter_file).exists():
-                    if read_control(parameter_file, 65536) not in (_EMPTY_PARAMS, _LEGACY_EMPTY_PARAMS):
-                        raise ForgeError('Default parameter file has different contents', code='conflict')
-                else:
-                    ensure_directory(parameter_file.parent)
-                    write_control(parameter_file, _EMPTY_PARAMS, create=True)
-                    created.append(selected)
-                # Publishing the default may involve a durable write. Confirm its bytes
-                # and all checked inputs before recording the binding.
-                verify_check_inputs(root, check['basis'], allowed_roots=allowed_roots, denied_paths=denied_paths)
-                if read_control(parameter_file, 65536) not in (_EMPTY_PARAMS, _LEGACY_EMPTY_PARAMS):
-                    raise ForgeError('Default parameter file changed during registration', code='inputs_changed')
-            save_project(root, value, expected=expected)
-        return dict(status='unchanged' if bound else 'registered', role='flow', root=str(root),
-                    path=source.relative_to(root).as_posix(), entry=entry, params=selected,
-                    registered=True, created_paths=created, check_digest=check['check_digest'],
-                    manifest_sha256=sha256(read_bounded(manifest, 1024**2)).hexdigest(), diagnostics=[])
-
-
-def register_workflow(root, path, *, authorize=None):
-    """Validate and register a workflows/*.json file in workspace.json['workflows']."""
-    from .workflow import MAX_WORKFLOW_BYTES, MAX_WORKFLOWS_PER_PROJECT, validate_workflow, validate_workflow_path
-    root, value = load_project(root)
-    if value['format'] != FORMAT_V3:
-        raise ForgeError('Workflow registration requires a v3 project', code='invalid_request')
-    target = validate_workflow_path(root, path)
-    rel = target.relative_to(root).as_posix()
-    spec = validate_workflow(root, rel, control=value)
-    if spec['status'] != 'passed':
-        detail = '; '.join(item['detail'][:256] for item in spec['diagnostics'][:4])
-        raise ForgeError('Workflow registration requires a valid workflow definition: ' + detail,
-                         code='operation_rejected')
-    manifest = root / 'workspace.json'
-    with control_lock(root):
-        if authorize is not None:
-            authorize()
-        _, current = load_project(root)
-        try:
-            raw = read_bounded(validate_workflow_path(root, rel), MAX_WORKFLOW_BYTES)
-        except (OSError, ValueError) as exc:
-            raise ForgeError('Workflow changed before registration', code='inputs_changed') from exc
-        if current != value or sha256(raw).hexdigest() != spec['digest']:
-            raise ForgeError('Project declaration or workflow changed before registration', code='inputs_changed')
-        existing = list(current.get('workflows') or ())
-        already = rel in existing
-        if not already:
-            if len(existing) >= MAX_WORKFLOWS_PER_PROJECT:
-                raise ForgeError('Registered workflow count exceeds the project limit', code='resource_limit')
-            expected = content_digest(current)
-            current['workflows'] = [*existing, rel]
-            bounded_json(current, 1024**2)
-            save_project(root, current, expected=expected)
-        return dict(
-            status='unchanged' if already else 'registered',
-            role='workflow',
-            root=str(root),
-            path=rel,
-            name=spec['name'],
-            registered=True,
-            workflow_digest=spec['digest'],
-            manifest_sha256=sha256(read_bounded(manifest, 1024**2)).hexdigest(),
-            diagnostics=[],
-        )
-
-
-_STANDARD_PROJECT_DIRS = frozenset({
-    'flows', 'operators', 'prompts', 'configs', 'workflows', 'data', 'logs', 'tests', 'docs',
-})
-_MOVE_DEST_DIRS = frozenset({
-    'flows', 'operators', 'prompts', 'configs', 'workflows', 'tests', 'docs',
-})
-_PROTECTED_TOP_DIRS = frozenset({'.forge', '.git', '.venv', 'runs', 'data', 'logs', 'packages'})
-_PROTECTED_ROOT_FILES = frozenset({'workspace.json', 'AGENTS.md', 'PIPELINE_SPEC.md', 'README.md'})
-_PROTECTED_DATA_SUFFIXES = frozenset({'.lance', '.parquet', '.arrow', '.db', '.sqlite', '.sqlite3', '.ipynb'})
-
-
-def _registered_control_paths(root: Path) -> set[str]:
-    try:
-        _, value = load_project(root)
-    except Exception:
-        return set()
-    entries = value.get('entries') or {}
-    used = {e.partition(':')[0] for e in entries}
-    for plist in entries.values():
-        used.update(plist)
-    for wf in value.get('workflows') or ():
-        used.add(wf)
-    return used
-
-
-def _validate_tree_mutable(root: Path, rel: str, target: Path, *, allow_ipynb_move: bool, registered: set[str]):
-    from .runtime.sandbox.common import reject
-
-    parts = Path(rel).parts
-    if not parts or any(p.startswith('.') for p in parts):
-        reject(f'Protected or hidden path cannot be modified: {rel}', 'operation_rejected')
-    top = parts[0]
-    if top in _PROTECTED_TOP_DIRS or top == 'notebooks':
-        reject(f'Protected project directory cannot be modified: {rel}', 'operation_rejected')
-    if len(parts) == 1 and top in _PROTECTED_ROOT_FILES:
-        reject(f'Protected root file cannot be modified: {rel}', 'operation_rejected')
-    if rel in registered:
-        reject(f'Registered entry or bound parameter cannot be moved/removed directly: {rel}', 'conflict')
-    if target.is_symlink():
-        reject(f'Symbolic link cannot be moved/removed: {rel}', 'operation_rejected')
-    if target.is_file():
-        suf = target.suffix.lower()
-        if suf in _PROTECTED_DATA_SUFFIXES and not (allow_ipynb_move and suf == '.ipynb'):
-            reject(f'Protected data file cannot be deleted: {rel}', 'operation_rejected')
-        return
-    if target.is_dir():
-        count = 0
-        stack = [target]
-        while stack:
-            cur = stack.pop()
-            for child in cur.iterdir():
-                count += 1
-                if count > 4096:
-                    reject(f'Directory tree exceeds modification budget: {rel}', 'resource_limit')
-                if child.is_symlink():
-                    reject(f'Directory contains symbolic link: {rel}', 'operation_rejected')
-                child_rel = child.relative_to(root).as_posix()
-                if child_rel in registered:
-                    reject(f'Directory contains registered entry or parameter: {child_rel}', 'conflict')
-                suf = child.suffix.lower()
-                if suf in _PROTECTED_DATA_SUFFIXES and not (allow_ipynb_move and suf == '.ipynb'):
-                    reject(f'Directory contains protected data file: {child_rel}', 'operation_rejected')
-                if child.is_dir():
-                    stack.append(child)
-
-
-def run_project_layout(project_root, arguments, *, allowed_roots=None, denied_paths=()):
-    """Execute controlled project layout & manifest operations (CLI and sandbox control channel)."""
-    import shutil
-    from .io import atomic_write_text
-    from .runtime.sandbox.common import reject, safe_path
-
-    if type(arguments) is not dict:
-        reject('Invalid project layout arguments', 'invalid_request')
-    action = arguments.get('action')
-    root = Path(project_root).absolute()
-    if action == 'ensure_dirs':
-        dirs = arguments.get('dirs')
-        if not isinstance(dirs, list) or not dirs or len(dirs) > 16:
-            reject('ensure_dirs requires a non-empty list of standard directory names', 'invalid_request')
-        created, existing = [], []
-        for item in dirs:
-            if not isinstance(item, str) or item not in (_STANDARD_PROJECT_DIRS | {'notebooks'}):
-                reject(f'Directory not in standard Forge layout: {item!r}', 'invalid_request')
-            target = safe_path(root, item, missing=True)
-            if target.exists():
-                if not target.is_dir():
-                    reject(f'Path exists and is not a directory: {item}', 'conflict')
-                existing.append(item)
-            else:
-                ensure_directory(target)
-                created.append(item)
-        return dict(status='ok', action='ensure_dirs', created=created, existing=existing)
-    if action == 'register_flow':
-        entry = arguments.get('entry')
-        params = arguments.get('params')
-        if not isinstance(entry, str) or not entry:
-            reject('register_flow requires entry (e.g. flows/demo.py:run)', 'invalid_request')
-        if params is not None and not isinstance(params, str):
-            reject('params must be a relative JSON path', 'invalid_request')
-        return register_flow(root, entry, params=params, allowed_roots=allowed_roots, denied_paths=denied_paths)
-    if action == 'register_workflow':
-        wf_path = arguments.get('path')
-        if not isinstance(wf_path, str) or not wf_path:
-            reject('register_workflow requires path (e.g. workflows/demo.json)', 'invalid_request')
-        return register_workflow(root, wf_path)
-    if action == 'bind_params':
-        entry = arguments.get('entry')
-        params = arguments.get('params')
-        old_params = arguments.get('old_params')
-        if not isinstance(entry, str) or not isinstance(params, str):
-            reject('bind_params requires entry and params', 'invalid_request')
-        validate_entry(root, entry)
-        param_file = validate_parameter_path(root, params)
-        if not param_file.is_file():
-            reject(f'Parameter file does not exist: {params}', 'not_found')
-        with control_lock(root):
-            _, value = load_project(root)
-            expected = content_digest(value)
-            entries = value.get('entries') or {}
-            if entry not in entries:
-                reject(f'Entry is not registered in workspace.json: {entry}', 'not_found')
-            bound = list(entries[entry])
-            if old_params is not None:
-                if old_params not in bound:
-                    reject(f'old_params not bound to {entry}: {old_params}', 'not_found')
-                bound = [params if p == old_params else p for p in bound]
-                bound = list(dict.fromkeys(bound))
-            else:
-                bound = [params]
-            value['entries'][entry] = bound
-            save_project(root, value, expected=expected)
-        return dict(status='updated', entry=entry, params=bound)
-    if action == 'move_path':
-        src_raw = arguments.get('src')
-        dst_raw = arguments.get('dst')
-        if not isinstance(src_raw, str) or not src_raw or not isinstance(dst_raw, str) or not dst_raw:
-            reject('move_path requires non-empty relative src and dst paths', 'invalid_request')
-        src_path = safe_path(root, src_raw, missing=False)
-        dst_path = safe_path(root, dst_raw, missing=True)
-        src_rel = src_path.relative_to(root).as_posix()
-        dst_rel = dst_path.relative_to(root).as_posix()
-        src_parts = Path(src_rel).parts
-        dst_parts = Path(dst_rel).parts
-        allowed_dest = _MOVE_DEST_DIRS | {'notebooks'}
-        if len(dst_parts) < 2 or dst_parts[0] not in allowed_dest or any(p.startswith('.') for p in dst_parts):
-            reject(f'move_path destination must be inside a standard role directory: {dst_rel}', 'invalid_request')
-        if src_parts and src_parts[0] == 'notebooks':
-            reject(f'Files already inside notebooks/ cannot be moved out: {src_rel}', 'operation_rejected')
-        has_nb = src_path.suffix.lower() == '.ipynb' or (
-            src_path.is_dir() and any(p.suffix.lower() == '.ipynb' for p in src_path.rglob('*.ipynb'))
-        )
-        if has_nb and dst_parts[0] != 'notebooks':
-            reject(f'ipynb files may only be moved into notebooks/: {src_rel} -> {dst_rel}', 'operation_rejected')
-        if dst_path.exists() or dst_path.is_symlink():
-            reject(f'move_path destination already exists: {dst_rel}', 'conflict')
-        if src_path == dst_path or src_path in dst_path.parents:
-            reject('move_path source and destination overlap', 'invalid_request')
-        with control_lock(root):
-            registered = _registered_control_paths(root)
-            _validate_tree_mutable(root, src_rel, src_path, allow_ipynb_move=True, registered=registered)
-            ensure_directory(dst_path.parent)
-            shutil.move(str(src_path), str(dst_path))
-        return dict(status='moved', src=src_rel, dst=dst_rel)
-    if action == 'remove_path':
-        raw_paths = arguments.get('paths')
-        if not isinstance(raw_paths, list) or not raw_paths or len(raw_paths) > 64:
-            reject('remove_path requires a non-empty list of 1..64 relative paths', 'invalid_request')
-        targets = []
-        for item in raw_paths:
-            if not isinstance(item, str) or not item:
-                reject('remove_path entries must be non-empty relative path strings', 'invalid_request')
-            target = safe_path(root, item, missing=False)
-            targets.append((target.relative_to(root).as_posix(), target))
-        removed = []
-        with control_lock(root):
-            registered = _registered_control_paths(root)
-            for rel, target in targets:
-                _validate_tree_mutable(root, rel, target, allow_ipynb_move=False, registered=registered)
-            for rel, target in targets:
-                if target.is_dir():
-                    shutil.rmtree(target)
-                elif target.exists():
-                    target.unlink()
-                removed.append(rel)
-        return dict(status='removed', removed=removed)
-    if action == 'sync_env_example':
-        from .runtime.env import declared_prompt_env_names, ensure_gitignore_env, load_project_env
-        extra = arguments.get('variables')
-        names = set(declared_prompt_env_names(root))
-        if extra is not None:
-            if not isinstance(extra, list) or len(extra) > 64:
-                reject('sync_env_example variables must be a list of at most 64 env variable names', 'invalid_request')
-            for item in extra:
-                if not isinstance(item, str) or not re.fullmatch(r'[A-Z_][A-Z0-9_]{0,127}', item.strip()):
-                    reject(f'Invalid environment variable name: {item!r}', 'invalid_request')
-                names.add(item.strip())
-        example_path = root / '.env.example'
-        if example_path.is_symlink():
-            reject('.env.example must be a regular file, not a symlink', 'operation_rejected')
-        if example_path.is_file():
-            names.update(load_project_env(root, filename='.env.example', allow_empty=True).keys())
-        sorted_names = sorted(names)
-        lines = [
-            '# Project runtime environment template (copy to .env locally; never commit real secrets)',
-            *(f'{name}=' for name in sorted_names),
-        ]
-        content = '\n'.join(lines) + '\n'
-        with control_lock(root):
-            atomic_write_text(example_path, content)
-            gi_updated = ensure_gitignore_env(root)
-        return dict(status='synced', path='.env.example', variables=sorted_names, gitignore_updated=gi_updated)
-    if action == 'slim_manifest':
-        return slim_project_manifest(root)
-    reject('Unsupported project layout action', 'invalid_request')

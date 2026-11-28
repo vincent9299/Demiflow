@@ -6,6 +6,7 @@ import pytest
 import yaml
 
 from demiflow.forge import pipeline_check, project
+from demiflow.forge.development import check as development_check
 from demiflow.forge.schema import ForgeError
 from test_map_prompt_async import PACK
 
@@ -36,16 +37,16 @@ def test_interrupted_registration_rechecks_and_completes(candidate, monkeypatch)
             raise OSError('interrupted')
         return write(path, *args, **kwargs)
     with monkeypatch.context() as patch:
-        patch.setattr(project, 'write_control', before_manifest)
+        patch.setattr(development_check, 'write_control', before_manifest)
         with pytest.raises(OSError, match='interrupted'):
-            project.register_flow(candidate, 'flows/counts.py:run')
+            development_check.register_flow(candidate, 'flows/counts.py:run')
     default = candidate / 'configs/counts.json'
     assert json.loads(default.read_bytes()) == {'format': 'demiflow_forge_flow_parameters_v2', 'arguments': {}}
     assert project.load_project(candidate)[1]['entries'] == {}
-    assert project.register_flow(candidate, 'flows/counts.py:run')['status'] == 'registered'
-    assert project.register_flow(candidate, 'flows/counts.py:run')['status'] == 'unchanged'
+    assert development_check.register_flow(candidate, 'flows/counts.py:run')['status'] == 'registered'
+    assert development_check.register_flow(candidate, 'flows/counts.py:run')['status'] == 'unchanged'
     with pytest.raises(ForgeError, match='existing parameter binding'):
-        project.register_flow(candidate, 'flows/counts.py:run', params='configs/different.json')
+        development_check.register_flow(candidate, 'flows/counts.py:run', params='configs/different.json')
 
 
 def test_registration_rejects_changes_to_checked_source(candidate, monkeypatch):
@@ -55,9 +56,9 @@ def test_registration_rejects_changes_to_checked_source(candidate, monkeypatch):
         assert result['status'] == 'passed'
         (candidate / 'flows/counts.py').write_text('def run():\n    pass\n')
         return result
-    monkeypatch.setattr(pipeline_check, 'check_project', concurrent_edit)
+    monkeypatch.setattr(development_check, 'check_project', concurrent_edit)
     with pytest.raises(ForgeError) as error:
-        project.register_flow(candidate, 'flows/counts.py:run')
+        development_check.register_flow(candidate, 'flows/counts.py:run')
     assert error.value.code == 'inputs_changed'
     assert project.load_project(candidate)[1]['entries'] == {}
     assert not (candidate / 'parameters').exists()
@@ -121,7 +122,7 @@ def test_renew_authorization_before_first_publication(candidate):
     def revoked():
         raise ForgeError('Not authorized')
     with pytest.raises(ForgeError, match='Not authorized'):
-        project.register_flow(candidate, 'flows/counts.py:run', authorize=revoked)
+        development_check.register_flow(candidate, 'flows/counts.py:run', authorize=revoked)
     assert not (candidate / 'parameters').exists()
     assert project.load_project(candidate)[1]['entries'] == {}
 
