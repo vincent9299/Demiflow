@@ -635,7 +635,7 @@ class PythonSources(importlib.abc.MetaPathFinder):
 
 
 def install_bound_imports(modules: dict, *, project_roots=(), project_package=()) -> SharedSourceImports:
-    """Install the exact-name loader from a trusted immutable module inventory (sealed run / Notebook snapshot)."""
+    """Install the exact-name loader from a trusted immutable module inventory (sealed run or inspection snapshot)."""
     paths = {name: Path(row['path']) for name, row in modules.items()}
 
     def read(name: str) -> bytes:

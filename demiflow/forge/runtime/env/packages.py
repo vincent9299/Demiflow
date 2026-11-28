@@ -56,7 +56,7 @@ _RESERVED = frozenset({
 })
 _IGNORED_DIRS = frozenset({'__pycache__'})
 _PRIVATE_SEGMENTS = frozenset({
-    '.ssh', '.codex', '.codex-home', '.config', '.aws', '.azure', '.kube',
+    '.ssh', '.config', '.aws', '.azure', '.kube',
     '.git', '.gnupg', '.netrc', '.npmrc', '.pypirc', '.git-credentials',
     '.env', 'access.token', 'auth.json', 'credentials.json',
 })
@@ -72,9 +72,15 @@ def _is_within(path: Path, root: Path) -> bool:
     return path == root or path.is_relative_to(root)
 
 
+def _agent_private_paths() -> tuple[Path, ...]:
+    from demiflow.forge.runtime.agents import all_agent_private_paths
+    return all_agent_private_paths()
+
+
 def _has_private_segment(path: Path) -> bool:
+    private_names = _PRIVATE_SEGMENTS | {p.name for p in _agent_private_paths() if p.name.startswith('.')}
     return any(
-        part in _PRIVATE_SEGMENTS or part.startswith('.env.')
+        part in private_names or part.startswith('.env.')
         or (part.startswith('demiflow-') and '-preview-' in part)
         for part in path.parts
     )
@@ -136,7 +142,7 @@ def authorize_external_path(
         raise ForgeError('External dependency path must be a clean absolute path', code='operation_rejected')
     if target == Path('/') or target == root or root.is_relative_to(target) or target.is_relative_to(root):
         raise ForgeError('External dependency path must be a specific directory outside the project', code='operation_rejected')
-    private = _canonical_roots(denied_paths)
+    private = _canonical_roots((*(denied_paths or ()), *_agent_private_paths()))
     exempt = _effective_exempt_roots(exempt_roots)
     granted = _canonical_roots(allowed_roots) if allowed_roots is not None else None
 

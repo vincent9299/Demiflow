@@ -101,7 +101,7 @@ def _visible_root_entries(project_root: Path) -> set[str]:
         return _root_entry_names(project_root)
     except ImportError:
         from demiflow.forge.source_snapshot import IGNORED_DIRS
-        skip = {'workspace.json', 'AGENTS.md', 'PIPELINE_SPEC.md', 'notebooks', 'data_tools'}
+        skip = {'workspace.json', 'AGENTS.md', 'PIPELINE_SPEC.md'}
         return {
             entry.name for entry in Path(project_root).iterdir()
             if not entry.name.startswith('.') and entry.name not in IGNORED_DIRS
