@@ -39,7 +39,7 @@ from demiflow.forge.runtime.sandbox import (
 from demiflow.forge.runtime.session import ManagedSession, SessionOptions
 from demiflow.forge.runtime.session.contracts import AgentEvent
 from demiflow.forge.schema import ForgeError
-from demiflow.resources.process_observation import descendants, unit_stopped
+from demiflow.resources.process_observation import unit_stopped
 from demiflow.workbench.conversations.common import (
     digest,
     directory_bytes,
@@ -105,24 +105,17 @@ def _effective_project_python(project: dict[str, Any]) -> str | None:
 
 
 def _automatic_approval(project: dict[str, Any], request: dict[str, Any], *, assurance: str) -> bool:
+    """Pre-approve a tool, command or file write inside an enforced pipeline scope; never questions or escalation."""
     if not request.get('allow_once'):
         return False
     if project.get('kind') != 'pipeline' or assurance != 'enforced':
         return False
-    method = str(request.get('method') or '')
-    if method.endswith('requestUserInput') or method == 'item/permissions/requestApproval':
-        return False
-    if method in {'item/fileChange/requestApproval', 'item/commandExecution/requestApproval', 'session/request_permission'}:
-        return True
-    return False
+    return request.get('kind') in {'command', 'file_write', 'tool'}
 
 
 def _validate_input_answer(request: dict[str, Any], answer: Any) -> None:
-    params = request.get('params') if isinstance(request.get('params'), dict) else {}
-    questions = params.get('questions') if isinstance(params.get('questions'), list) else request.get('questions')
-    method = str(request.get('method') or '')
-    if isinstance(questions, list) or method.endswith('requestUserInput'):
-        q_ids = {q['id'] for q in (questions or ()) if isinstance(q, dict) and isinstance(q.get('id'), str)}
+    if request.get('kind') == 'input':
+        q_ids = {q['id'] for q in request.get('questions') or () if isinstance(q, dict) and isinstance(q.get('id'), str)}
         if type(answer) is not dict or not answer or (q_ids and set(answer) != q_ids):
             reject('Please provide answers for every requested question', 'invalid_request')
         if any(not isinstance(v, str) for v in answer.values()):
@@ -141,8 +134,8 @@ class _TurnWorkerProcess:
         self._controller = controller
 
     @property
-    def pid(self) -> int:
-        return self._controller.supervisor_pid or os.getpid()
+    def pid(self) -> int | None:
+        return self._controller.supervisor_pid
 
     def poll(self) -> int | None:
         return None if not self._controller.finished.is_set() else 0
@@ -172,20 +165,7 @@ class _ActiveTurnController:
     def bind_session(self, handle: ManagedSession) -> int:
         with self.lock:
             self.session = handle
-            pid = None
-            for attr in ('supervisor_pid', 'pid'):
-                v = getattr(handle, attr, None)
-                if isinstance(v, int) and v > 0:
-                    pid = v
-                    break
-            if pid is None:
-                for p_attr in ('process', '_process', '_supervisor'):
-                    proc = getattr(handle, p_attr, None)
-                    v = getattr(proc, 'pid', None)
-                    if isinstance(v, int) and v > 0:
-                        pid = v
-                        break
-            self.supervisor_pid = pid or os.getpid()
+            self.supervisor_pid = handle.supervisor_pid
             already_cancelled = self.cancelled
         if already_cancelled:
             try:
@@ -1054,13 +1034,11 @@ class Service:
             now = time.monotonic()
             if now - last_sample >= 0.2:
                 last_sample = now
-                sup_pid = ctrl.supervisor_pid
-                if sup_pid and sup_pid != os.getpid() and Path(f'/proc/{sup_pid}').exists():
-                    rows = descendants(sup_pid, include_owner=True)
-                    rss = sum(r['rss_bytes'] for r in rows.values())
-                    peaks['rss_bytes'] = max(peaks['rss_bytes'], rss)
-                    peaks['processes'] = max(peaks['processes'], len(rows))
-                    if rss > limits.rss_bytes or len(rows) > limits.processes:
+                if ctrl.session is not None:
+                    usage = ctrl.session.tree_usage()
+                    peaks['rss_bytes'] = max(peaks['rss_bytes'], usage['rss_bytes'])
+                    peaks['processes'] = max(peaks['processes'], usage['processes'])
+                    if usage['rss_bytes'] > limits.rss_bytes or usage['processes'] > limits.processes:
                         reject('Development process tree exceeded sampled budget', 'resource_limit')
                 exe_map = {k: v.get('executable') for k, v in policy.providers.items()}
                 used = directory_bytes(home, provider_executables=exe_map)
@@ -1186,6 +1164,16 @@ class Service:
                         provider_turn=str(payload.get('turn_id') or sid_native or tid),
                     )
                     self.notify()
+                elif ev.kind == 'turn.started':
+                    # The provider accepted the prompt: the dispatch is acknowledged even if the turn breaks later.
+                    flush_events()
+                    self.store.update(
+                        tid,
+                        delivery='not_applicable' if compact else 'acknowledged',
+                        dispatch='acknowledged',
+                        **({'provider_turn': str(payload['turn_id'])} if payload.get('turn_id') else {}),
+                    )
+                    self.notify()
                 elif ev.kind in {'message.delta', 'message.completed', 'output.delta'}:
                     emit_event(ev.kind, payload)
                 elif ev.kind == 'item.updated':
@@ -1218,8 +1206,7 @@ class Service:
                         return
                     key = self.store.request(tid, payload)
                     ctrl.outstanding_requests[key] = payload
-                    is_q = str(payload.get('method') or '').endswith('requestUserInput')
-                    self.store.update(tid, state='waiting_input' if is_q else 'waiting_approval')
+                    self.store.update(tid, state='waiting_input' if payload.get('kind') == 'input' else 'waiting_approval')
                     self.notify()
                     while key in ctrl.outstanding_requests:
                         check_cancel_and_budgets()

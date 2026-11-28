@@ -286,31 +286,36 @@ class CodexProtocol:
                 )
                 reject('Unsupported provider permission/input request: ' + method)
             allowed = self.approvable(method, params)
-            kind = (
-                'command'
-                if method == 'item/commandExecution/requestApproval'
-                else 'file_write'
-                if method == 'item/fileChange/requestApproval'
-                else 'other'
-            )
+            # Client-agnostic request kinds: the session and its callers decide by kind only.
+            kind = {
+                'item/tool/requestUserInput': 'input',
+                'item/permissions/requestApproval': 'permission',
+                'item/commandExecution/requestApproval': 'command',
+                'item/fileChange/requestApproval': 'file_write',
+            }[method]
             paths: list[str] = []
             if kind == 'file_write':
                 item = self.items.get(params.get('itemId', ''), {})
                 paths = [c.get('path', '') for c in item.get('changes', []) if c.get('path')]
-            return [(
-                'approval.requested',
-                dict(
-                    request_id=str(event['id']),
-                    rpc_id=event['id'],
-                    method=method,
-                    kind=kind,
-                    command=params.get('command') if kind == 'command' else None,
-                    cwd=params.get('cwd'),
-                    paths=paths,
-                    params=params,
-                    allow_once=allowed,
-                ),
-            )]
+            request = dict(
+                request_id=str(event['id']),
+                rpc_id=event['id'],
+                method=method,
+                kind=kind,
+                command=params.get('command') if kind == 'command' else None,
+                cwd=params.get('cwd'),
+                paths=paths,
+                params=params,
+                allow_once=allowed,
+            )
+            if kind == 'input':
+                request['questions'] = [
+                    dict(id=q['id'], question=str(q.get('question') or ''), options=list(q.get('options') or ()))
+                    for q in params.get('questions') or () if isinstance(q, dict) and isinstance(q.get('id'), str)
+                ]
+            if kind == 'permission':
+                request['reason'] = params.get('reason')
+            return [('approval.requested', request)]
         if method == 'turn/started':
             actual = params['turn']['id']
             if self.turn and self.turn != actual:
@@ -726,7 +731,8 @@ class CodexSessionDriver(AgentSessionDriver):
         submission_id = f'turn-{self._turn_seq}'
         start_key = self._protocol.start(text(prompt, 512 * 1024), submission_id)
         started_resp = self._wait_rpc(start_key, timeout=30.0, deadline=deadline, check_cancel=check_cancel)
-        self._protocol.started(started_resp)
+        # The provider accepted this turn: callers record the dispatch as acknowledged.
+        self._emit('turn.started', {'turn_id': self._protocol.started(started_resp)})
 
         answer_blocks: dict[str, str] = {}
         changed_files: list[str] = []

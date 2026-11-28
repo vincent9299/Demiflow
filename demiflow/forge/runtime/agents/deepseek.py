@@ -544,7 +544,8 @@ class DeepSeekProtocol:
                     request_id=str(event['id']),
                     rpc_id=event['id'],
                     method=method,
-                    kind='other',
+                    kind='tool',
+                    tool=dict(title=item.get('title') or item.get('kind'), arguments=item.get('rawInput')) if item else None,
                     params=dict(params, known_tool=item),
                     allow_once=allowed,
                 ),
@@ -801,6 +802,9 @@ class DeepSeekCompactProtocol(DeepSeekProtocol):
         return dict(status='completed')
 
 
+_TURN_ACTIVITY = frozenset({'message.delta', 'message.completed', 'item.updated', 'tool.started', 'tool.completed', 'file.changed'})
+
+
 class DeepSeekSessionDriver(AgentSessionDriver):
     """`AgentSessionDriver` wrapping `DeepSeekProtocol` over an ACP `Transport`."""
 
@@ -970,6 +974,7 @@ class DeepSeekSessionDriver(AgentSessionDriver):
         changed_files: list[str] = []
         latest_usage: dict[str, Any] = {}
         completed = False
+        accepted = False
         outcome: dict[str, Any] = {'status': 'failed'}
 
         while not completed:
@@ -987,6 +992,10 @@ class DeepSeekSessionDriver(AgentSessionDriver):
             while self._transport.events:
                 raw_event = self._transport.pop()
                 for kind, data in self._protocol.event(raw_event):
+                    if not accepted and kind in _TURN_ACTIVITY:
+                        # The prompt's first message or tool activity is the provider's acceptance of the turn.
+                        accepted = True
+                        self._emit('turn.started', {'turn_id': self._protocol.turn})
                     if kind == 'approval.requested':
                         if not self._cancel_requested:
                             self._dispatch_approval(data)

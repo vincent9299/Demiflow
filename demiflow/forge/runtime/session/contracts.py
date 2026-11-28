@@ -22,7 +22,7 @@ SessionMode = Literal['restricted', 'trusted_local']
 class ToolInterceptRequest:
     """Normalized pre-tool request passed to `SessionCallbacks.on_pre_tool`."""
 
-    kind: str  # 'command' | 'file_write' | 'other'
+    kind: str  # 'command' | 'file_write' | 'tool' | 'input' | 'permission' | 'other'
     command: str | None = None
     paths: tuple[str, ...] = ()
     request_id: str = ''
@@ -110,6 +110,15 @@ class ManagedSession(ABC):
     def compatibility_fingerprint(self) -> str:
         """Digest of project, role, python, agent, and effective sandbox permissions."""
 
+    @property
+    @abstractmethod
+    def supervisor_pid(self) -> int:
+        """PID of the dedicated subreaper that owns this session's whole process tree."""
+
+    @abstractmethod
+    def tree_usage(self) -> dict[str, int]:
+        """Sampled `rss_bytes` and `processes` of this session's process tree, subreaper included."""
+
     def is_compatible(self, options: SessionOptions) -> bool:
         """Return True if this live session handle matches `options` without restart."""
         return False
@@ -136,7 +145,7 @@ class ManagedSession(ABC):
         raise NotImplementedError
 
     def approve(self, request_id: str, decision: dict[str, Any]) -> None:
-        """Deliver manual approval/rejection for a pending tool request."""
+        """Deliver the caller's decision for a pending request (an approval, or the answers to an `input` request)."""
 
     @abstractmethod
     def close(self) -> CleanupStatus:

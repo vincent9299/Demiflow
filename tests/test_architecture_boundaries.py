@@ -380,6 +380,7 @@ def test_v113_no_compatibility_shim_modules_remain_under_forge():
         for node in ast.walk(tree):
             if isinstance(node, ast.Assign) and any(
                 isinstance(t, ast.Subscript) and isinstance(t.value, ast.Attribute) and t.value.attr == 'modules'
+                and isinstance(t.value.value, ast.Name) and t.value.value.id == 'sys'
                 for t in node.targets
             ):
                 rewrites.append(f'{rel}:{node.lineno}: rewrites sys.modules')

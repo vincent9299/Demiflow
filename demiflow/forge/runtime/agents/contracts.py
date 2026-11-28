@@ -22,6 +22,7 @@ AgentEventKind = Literal[
     'file.changed',
     'approval.requested',
     'usage.observed',
+    'turn.started',
     'turn.completed',
     'error',
 ]

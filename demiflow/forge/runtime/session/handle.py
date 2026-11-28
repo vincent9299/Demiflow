@@ -52,6 +52,7 @@ from demiflow.forge.runtime.env import (
 from demiflow.forge.runtime.sandbox.backends import backend_readiness
 from demiflow.forge.runtime.sandbox.policy import default_private_read_paths
 from demiflow.forge.schema import ForgeError, digest
+from demiflow.resources.process_observation import descendants
 from .contracts import (
     CleanupStatus,
     ManagedSession,
@@ -138,6 +139,10 @@ def _extract_paths_from_payload(payload: dict[str, Any]) -> tuple[str, ...]:
     return tuple(collected)
 
 
+# Requests only the caller can decide (answers to questions, permission escalation); never pre-tool interception.
+_CALLER_DECIDED_KINDS = frozenset({'input', 'permission'})
+
+
 def _normalize_intercept_request(payload: dict[str, Any]) -> ToolInterceptRequest:
     request_id = str(payload.get('request_id') or payload.get('id') or payload.get('call_id') or '')
     raw_cmd = payload.get('command')
@@ -150,7 +155,7 @@ def _normalize_intercept_request(payload: dict[str, Any]) -> ToolInterceptReques
     paths = _extract_paths_from_payload(payload)
     raw_kind = payload.get('kind')
     method_hint = str(payload.get('method') or '').lower()
-    if raw_kind in ('command', 'file_write', 'other'):
+    if raw_kind in ('command', 'file_write', 'tool', 'input', 'permission', 'other'):
         kind = str(raw_kind)
     elif command is not None or 'command' in method_hint:
         kind = 'command'
@@ -338,6 +343,14 @@ class _ManagedAgentSession(ManagedSession):
     def cleanup_status(self) -> CleanupStatus:
         return self._cleanup_status
 
+    @property
+    def supervisor_pid(self) -> int:
+        return self._supervisor.subreaper_pid
+
+    def tree_usage(self) -> dict[str, int]:
+        rows = descendants(self._supervisor.subreaper_pid, include_owner=True)
+        return {'rss_bytes': sum(row['rss_bytes'] for row in rows.values()), 'processes': len(rows)}
+
     def update_bridge_handlers(self, handlers: dict[str, Callable[..., Any]] | None) -> None:
         mapping = dict(handlers or {})
         self._bridge_handlers = mapping
@@ -395,7 +408,8 @@ class _ManagedAgentSession(ManagedSession):
             if req.request_id and req.request_id in self._handled_approval_ids:
                 return
             pre_hook = self._active_callbacks.on_pre_tool
-            if self._adapter.capabilities.supports_pre_tool_approval and pre_hook is not None:
+            if (req.kind not in _CALLER_DECIDED_KINDS and self._adapter.capabilities.supports_pre_tool_approval
+                    and pre_hook is not None):
                 if req.request_id:
                     self._handled_approval_ids.add(req.request_id)
                 decision_obj = pre_hook(req)
@@ -427,13 +441,16 @@ class _ManagedAgentSession(ManagedSession):
         req = _normalize_intercept_request(raw_request)
         if req.request_id:
             self._handled_approval_ids.add(req.request_id)
+        caller_decides = req.kind in _CALLER_DECIDED_KINDS
         pre_hook = self._active_callbacks.on_pre_tool
-        if self._adapter.capabilities.supports_pre_tool_approval and pre_hook is not None:
+        if not caller_decides and self._adapter.capabilities.supports_pre_tool_approval and pre_hook is not None:
             decision_obj: ToolInterceptDecision = pre_hook(req)
             return asdict(decision_obj)
 
-        # No synchronous on_pre_tool hook: emit approval.requested and wait for external approve().
-        self._emit_event(AgentEvent('approval.requested', dict(raw_request)))
+        # Caller-decided requests already reached the caller as `approval.requested`; otherwise there is
+        # no synchronous on_pre_tool hook: emit approval.requested. Either way wait for approve().
+        if not caller_decides:
+            self._emit_event(AgentEvent('approval.requested', dict(raw_request)))
         if not req.request_id:
             return {'allow': False, 'reason': 'Missing request_id for manual approval', 'guidance': ''}
         with self._approval_cond:

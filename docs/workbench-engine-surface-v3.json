@@ -351,12 +351,13 @@
       "descendants": [
         "demiflow/workbench/analysis/trusted_local.py",
         "demiflow/workbench/analysis/trusted_runner.py",
-        "demiflow/workbench/conversations/service.py",
+        "demiflow/workbench/conversations/worker.py",
         "demiflow/workbench/reader.py",
         "demiflow/workbench/runs/worker.py"
       ],
       "drain_owned": [
         "demiflow/workbench/analysis/trusted_runner.py",
+        "demiflow/workbench/conversations/worker.py",
         "demiflow/workbench/runs/worker.py"
       ],
       "inherited_unit": [
@@ -365,10 +366,12 @@
       "require_pidfds": [
         "demiflow/workbench/analysis/runtime.py",
         "demiflow/workbench/analysis/trusted_local.py",
+        "demiflow/workbench/conversations/worker.py",
         "demiflow/workbench/runs/manager.py"
       ],
       "signal_owned": [
         "demiflow/workbench/analysis/trusted_runner.py",
+        "demiflow/workbench/conversations/worker.py",
         "demiflow/workbench/reader.py",
         "demiflow/workbench/runs/worker.py"
       ],

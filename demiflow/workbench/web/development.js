@@ -534,14 +534,15 @@ SOFTWARE.
     }
     function pending(request){
       if(state.pending.has(request.id))return;state.pending.add(request.id);
-      const card=el('section',undefined,'development-input');card.dataset.request=request.id;card.append(el('h3',request.request.method.endsWith('requestUserInput')?'需要你的回答':'操作许可'));
-      const fields=new Map(),r=request.request;
-      if(r.method.endsWith('requestUserInput')){
-        for(const q of r.params.questions){const label=el('label',q.question),answer=el('textarea');answer.rows=2;answer.setAttribute('aria-label',q.question);label.append(answer);card.append(label);fields.set(q.id,answer);if(q.options?.length)card.append(el('p',q.options.map(o=>o.label+': '+o.description).join('；'),'muted'));}
-      }else {const tool=r.params.known_tool;card.append(el('pre',tool?JSON.stringify({tool:tool.title||tool.kind,arguments:tool.rawInput},null,2):r.params.command||r.params.reason||'请求增加操作权限；本部署不允许扩权。'));}
-      const submit=el('button',r.method.endsWith('requestUserInput')?'提交回答':'允许一次','development-input-confirm'),deny=el('button','拒绝','development-input-deny');submit.disabled=!r.allow_once;
+      const r=request.request,asks=r.kind==='input';
+      const card=el('section',undefined,'development-input');card.dataset.request=request.id;card.append(el('h3',asks?'需要你的回答':'操作许可'));
+      const fields=new Map();
+      if(asks){
+        for(const q of r.questions){const label=el('label',q.question),answer=el('textarea');answer.rows=2;answer.setAttribute('aria-label',q.question);label.append(answer);card.append(label);fields.set(q.id,answer);if(q.options?.length)card.append(el('p',q.options.map(o=>o.label+': '+o.description).join('；'),'muted'));}
+      }else card.append(el('pre',r.tool?JSON.stringify({tool:r.tool.title,arguments:r.tool.arguments},null,2):r.command||r.reason||'请求增加操作权限；本部署不允许扩权。'));
+      const submit=el('button',asks?'提交回答':'允许一次','development-input-confirm'),deny=el('button','拒绝','development-input-deny');submit.disabled=!r.allow_once;
       async function respond(answer){submit.disabled=deny.disabled=true;try{await api('dev-input',{}, {session_id:state.session.id,turn_id:state.session.turn.id,pending_request_id:request.id,expected_digest:request.digest,answer});card.replaceChildren(el('p','回答已保存，等待代理接收。'));}catch(e){error(card,e);submit.disabled=!r.allow_once;deny.disabled=false;}}
-      submit.onclick=()=>respond(r.method.endsWith('requestUserInput')?Object.fromEntries([...fields].map(([k,v])=>[k,v.value])):'allow_once');deny.onclick=()=>respond('deny');card.append(submit);if(!r.method.endsWith('requestUserInput'))card.append(deny);pendingHost.append(card);
+      submit.onclick=()=>respond(asks?Object.fromEntries([...fields].map(([k,v])=>[k,v.value])):'allow_once');deny.onclick=()=>respond('deny');card.append(submit);if(!asks)card.append(deny);pendingHost.append(card);
     }
     function applySession(current){
       state.session=current;chat.updateSession(current);renderConversations();availability();
