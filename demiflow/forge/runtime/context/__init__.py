@@ -1,72 +1,111 @@
-"""Shared Engineering & SDK Context assembly (`runtime.context`)."""
+"""Shared Engineering & SDK Context assembly (`demiflow.forge.runtime.context`)."""
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Any, Literal, Sequence
-
-from demiflow.forge.api_reference import (
+from .assemble import (
+    ContextLimits,
+    Limits,
+    assemble,
+    assemble_context,
+    authoritative_source_paths,
+)
+from .facts import (
+    CONTEXT_BYTES,
+    CONTEXT_TOPICS,
+    FILE_BYTES,
+    SECTION_TOPICS,
+    SOURCE_LIMIT,
+    build_context,
+    collect_input_table_facts,
+    collect_project_facts,
+    flow_summary,
+    render_context,
+)
+from .rules_meta import (
+    ALLOWED_ROOT_DIRS,
+    FORGE_ROOT,
+    GUIDE_DIGEST,
+    GUIDE_RESOURCE,
+    REVIEW_GUIDE_DIGEST,
+    REVIEW_GUIDE_RESOURCE,
+    ROLE_DIRS,
+    ROLE_TOPICS,
+    RULES_ID,
+    SDK_MODULES,
+    SKILL_RESOURCE,
+    TOPICS,
+    guidance,
+    read_authoring_guide_text,
+    read_review_guide_text,
+    read_skill_text,
+)
+from .sdk import (
+    DATASET,
+    ESSENTIAL,
     MODULES,
     REFERENCE_BYTES,
+    SDK_ROOT,
+    SOURCE_EXCERPT_BYTES,
     api_markdown,
     build_reference,
     discover_project_sdk_symbols,
     flow_api_summaries,
     module_symbol_index,
+    normalize_api_selectors,
     render_reference,
+    resolve_api_symbol,
     sdk_identity,
     select_apis,
 )
-from demiflow.forge.context import (
-    assemble,
-    authoritative_source_paths,
-    build_context,
-    flow_summary,
-    render_context,
-)
-from demiflow.forge.project_rules import (
-    GUIDE_DIGEST,
-    GUIDE_RESOURCE,
-    ROLE_DIRS,
-    ROLE_TOPICS,
-    RULES_ID,
-    TOPICS,
-    guidance,
-)
 
-REVIEW_GUIDE = Path(__file__).resolve().parents[2] / 'standards' / 'pipeline-review.md'
+REVIEW_GUIDE = FORGE_ROOT / REVIEW_GUIDE_RESOURCE
 
-
-def collect_project_facts(
-    root: str | Path,
-    *,
-    python: str | Path | None = None,
-    allowed_roots: Sequence[Path] | None = None,
-    denied_paths: Sequence[Path] = (),
-) -> dict[str, Any]:
-    return build_context(root, python=python, allowed_roots=allowed_roots, denied_paths=denied_paths)
-
-
-def assemble_context(
-    root: str | Path,
-    *,
-    role: Literal['developer', 'readonly'] = 'developer',
-    goal: str = '',
-    python: str | Path | None = None,
-    include_overview: bool = True,
-    allowed_roots: Sequence[Path] | None = None,
-    denied_paths: Sequence[Path] = (),
-    extra_notes: Sequence[str] = (),
-) -> dict[str, Any]:
-    facts = collect_project_facts(
-        root, python=python, allowed_roots=allowed_roots, denied_paths=denied_paths
-    )
-    guide_text = REVIEW_GUIDE.read_text(encoding='utf-8') if role == 'readonly' and REVIEW_GUIDE.is_file() else ''
-    overview = render_context(facts) if include_overview else ''
-    parts = [p for p in (overview, guide_text, *extra_notes) if p]
-    return {
-        'text': '\n\n'.join(parts),
-        'facts': facts,
-        'rules_id': RULES_ID,
-        'guide_digest': GUIDE_DIGEST,
-        'sdk': {'identity': sdk_identity()},
-    }
+__all__ = [
+    'ALLOWED_ROOT_DIRS',
+    'CONTEXT_BYTES',
+    'CONTEXT_TOPICS',
+    'ContextLimits',
+    'DATASET',
+    'ESSENTIAL',
+    'FILE_BYTES',
+    'FORGE_ROOT',
+    'GUIDE_DIGEST',
+    'GUIDE_RESOURCE',
+    'Limits',
+    'MODULES',
+    'REFERENCE_BYTES',
+    'REVIEW_GUIDE',
+    'REVIEW_GUIDE_DIGEST',
+    'REVIEW_GUIDE_RESOURCE',
+    'ROLE_DIRS',
+    'ROLE_TOPICS',
+    'RULES_ID',
+    'SDK_MODULES',
+    'SDK_ROOT',
+    'SECTION_TOPICS',
+    'SKILL_RESOURCE',
+    'SOURCE_EXCERPT_BYTES',
+    'SOURCE_LIMIT',
+    'TOPICS',
+    'api_markdown',
+    'assemble',
+    'assemble_context',
+    'authoritative_source_paths',
+    'build_context',
+    'build_reference',
+    'collect_input_table_facts',
+    'collect_project_facts',
+    'discover_project_sdk_symbols',
+    'flow_api_summaries',
+    'flow_summary',
+    'guidance',
+    'module_symbol_index',
+    'normalize_api_selectors',
+    'read_authoring_guide_text',
+    'read_review_guide_text',
+    'read_skill_text',
+    'render_context',
+    'render_reference',
+    'resolve_api_symbol',
+    'sdk_identity',
+    'select_apis',
+]

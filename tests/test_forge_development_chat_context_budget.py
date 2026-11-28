@@ -3,7 +3,7 @@ import hashlib
 import pytest
 
 from demiflow.forge.context import assemble
-from demiflow.workbench.conversations.policy import Limits
+from demiflow.forge.runtime.context import Limits
 from demiflow.forge.schema import ForgeError
 
 

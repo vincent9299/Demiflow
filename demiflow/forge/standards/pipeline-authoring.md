@@ -4,7 +4,7 @@
 
 ### DF-01
 
-先确认任务范围、入口、已有定义和受影响的调用方，再编写代码。以所选项目中的源码、参数和测试以及当前 SDK 为依据。
+先确认任务范围、入口、已有定义和受影响的调用方，再编写代码。以所选项目中的源码、参数和测试以及当前 SDK 为依据；按需通过 `demiflow forge context --root . --api SYM1 --api SYM2` 精确查询公开 SDK 签名与关联回调契约，通过 `demiflow forge input --table <表路径> --root .` 核实固定输入表结构与样本，严禁全盘盲搜平台源码或凭内部私有实现猜测接口。
 
 ### DF-02
 
@@ -44,9 +44,9 @@ Flow 显式选择本次使用的上游产物、Prompt 和业务要求的版本�
 
 ### 建议与示例
 
-最小接线示例：从 `demiflow.data` 导入 `from_items`，在 Flow 入口返回 `from_items([{'id': 1}]).count()`。需要筛选时把业务判断写成普通谓词，在 Flow 中用 Dataset.filter 接入。具体签名取自本次 SDK 查询。
+最小接线示例：从 `demiflow.data` 导入 `from_items`，在 Flow 入口返回 `from_items([{'id': 1}]).count()`。需要筛选时把业务判断写成普通谓词，在 Flow 中用 Dataset.filter 接入。具体签名与关联回调公开契约取自 `demiflow forge context --root . --api SYM1 --api SYM2` 查询（查询 `Dataset.fit`、`ModelSelection.predict`、`Dataset.reduce_by_key`、`Dataset.map_prompt_async` 等符号会自动附带回调契约），禁止全盘盲搜平台源码。
 
-现有项目先核对入口职责、参数、实际输入输出及相关测试。改动公开契约时同步维护已有说明。需求与平台约束冲突时说明冲突点。遇到当前 SDK 缺失的能力，记录所缺能力及证据。平台工程契约的 FE-01 至 FE-07 给出编排、职责、资源与交付依据。
+现有项目先核对入口职责、参数、实际输入输出（可用 `demiflow forge input --table <表路径> --root .` 查看输入表 Schema 与有界样本）及相关测试。改动公开契约时同步维护已有说明。需求与平台约束冲突时说明冲突点。遇到当前 SDK 缺失的能力，记录所缺能力及证据，切勿导入 `demiflow.execution.*` 等内部模块绕过。平台工程契约的 FE-01 至 FE-07 给出编排、职责、资源与交付依据。
 
 ## flow
 
