@@ -6,6 +6,7 @@ this module has zero knowledge of a browser, conversation database, or specific 
 from __future__ import annotations
 
 from contextlib import nullcontext
+from dataclasses import replace
 from hashlib import sha256
 import json
 import os
@@ -681,13 +682,16 @@ def build_session_reviewer(
     providers_config: dict[str, dict[str, Any]] | None = None,
     read_roots: Sequence[str | Path] = (),
     denied_paths: Sequence[str | Path] = (),
-    author_sandbox_spec: Any = None,
+    grant: SessionOptions | None = None,
     model_channel_config: dict[str, Any] | None = None,
     default_timeout: float = float(REVIEW_SECONDS),
     check_cancel: Callable[[], None] | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> Callable[..., dict[str, Any]]:
-    """Construct a read-only `runtime.session` reviewer callback with zero client-specific hardcoding."""
+    """Construct a read-only `runtime.session` reviewer callback with zero client-specific hardcoding.
+
+    `grant`: the author session's options; the review then runs read-only under the same granted facts.
+    """
 
     def _reviewer(prompt: str, *, timeout: float | None = None) -> dict[str, Any]:
         eff_timeout = float(default_timeout if timeout is None else timeout)
@@ -722,17 +726,21 @@ def build_session_reviewer(
                     'detail': REVIEW_PROGRESS_TEXT,
                 })
 
-        opts = SessionOptions(
+        opts = replace(
+            grant if grant is not None else SessionOptions(project_root=Path(root).absolute()),
             project_root=Path(root).absolute(),
             role='readonly',
             mode=mode,  # type: ignore[arg-type]
             agent=selected_agent,
             agent_config=cfg,
             providers_config=providers,
+            project_python=None,
             read_roots=tuple(Path(p) for p in read_roots),
             denied_paths=tuple(Path(p) for p in denied_paths),
-            author_sandbox_spec=author_sandbox_spec,
-            model_channel_config=model_channel_config or (cfg if (mode == 'restricted' and author_sandbox_spec is not None) else None),
+            extra_env={},
+            resume_session_id=None,
+            bridge_handlers={},
+            model_channel_config=model_channel_config or (cfg if mode == 'restricted' else None),
             turn_timeout_seconds=eff_timeout,
             direct_network=False,
         )

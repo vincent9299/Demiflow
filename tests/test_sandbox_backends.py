@@ -307,38 +307,27 @@ def test_static_check_drops_op06_and_denoises_incomplete_op03(tmp_path):
     assert hard['diagnostic_count'] == 1
 
 
-def test_reviewer_strips_deleted_author_runtime_paths(tmp_path):
+def test_review_spec_strips_deleted_runtime_paths(tmp_path):
     from demiflow.forge.runtime.sandbox.policy import build_review_sandbox_spec
 
     stale = tmp_path / 'demiflow-dev-shims-gone'
     existing = tmp_path / 'existing-runtime'
     existing.mkdir()
-    author_home = tmp_path / 'author-home'
-    author_home.mkdir(mode=0o700)
     review_home = tmp_path / 'review-home'
     review_home.mkdir(mode=0o700)
 
-    author_spec = SandboxSpec(
-        read_paths=(str(tmp_path),),
-        write_paths=(),
-        runtime_paths=(str(existing), str(stale)),
-        protected_paths=(),
-        denied_paths=(),
-        private_home=str(author_home),
-        role='developer',
-        seconds=30,
-    )
     spec = build_review_sandbox_spec(
-        author_spec,
         private_home=review_home,
+        project_root=tmp_path,
         seconds=60,
+        extra_runtime_paths=(existing, stale),
         direct_network=False,
     )
     assert str(existing.resolve()) in spec.runtime_paths
     assert str(stale) not in spec.runtime_paths
 
 
-def test_reviewer_resets_developer_sandbox_policies_for_readonly_review(tmp_path):
+def test_review_spec_is_strictly_readonly_and_denies_the_author_home(tmp_path):
     from demiflow.forge.runtime.sandbox import build_review_sandbox_spec, sandbox
     from demiflow.forge.runtime.sandbox.backends import validate_spec_portable
 
@@ -351,24 +340,12 @@ def test_reviewer_resets_developer_sandbox_policies_for_readonly_review(tmp_path
     review_home = tmp_path / 'review-home'
     review_home.mkdir(mode=0o700)
 
-    author_spec = SandboxSpec(
-        read_paths=(str(project_dir),),
-        write_paths=(str(project_dir),),
-        runtime_paths=(),
-        protected_paths=(),
-        denied_paths=(),
-        private_home=str(author_home),
-        cwd=str(project_dir),
-        role='developer',
-        read_policy='inherit_os',
-        write_policy='project_root',
-        direct_network=True,
-        seconds=0,
-    )
+    # The review session is granted the project read-only; the author's HOME is denied by its caller.
     spec = build_review_sandbox_spec(
-        author_spec,
         private_home=review_home,
+        project_root=project_dir,
         seconds=60,
+        denied_paths=(author_home,),
         direct_network=False,
     )
     validate_spec_portable(spec, [sys.executable, '-V'], {}, str(review_home))
@@ -1618,12 +1595,7 @@ def test_project_root_dev_mode_protects_dotenv_denies_host_secrets_and_removes_c
 
 def test_review_sandbox_spec_reads_project_sources_and_blocks_writes_and_dotenv(tmp_path):
     from demiflow.forge.project import initialize_project
-    from demiflow.forge.runtime.sandbox import (
-        SandboxShims,
-        build_development_sandbox_spec,
-        build_review_sandbox_spec,
-        default_runtime_paths,
-    )
+    from demiflow.forge.runtime.sandbox import SandboxShims, build_review_sandbox_spec
     from demiflow.forge.runtime.env import python_runtime_dirs, validate_python_executable
 
     proj = tmp_path / 'cand_proj'
@@ -1651,16 +1623,11 @@ def test_review_sandbox_spec_reads_project_sources_and_blocks_writes_and_dotenv(
         assert bad_cmd.returncode == 2
         assert '只读沙箱仅放行只读' in bad_cmd.stderr
 
-        author_spec = build_development_sandbox_spec(
-            proj,
-            private_home=author_home,
-            runtime_paths=default_runtime_paths(extra_paths=python_runtime_dirs(validate_python_executable(sys.executable))),
-            seconds=30,
-        )
         review_spec = build_review_sandbox_spec(
-            author_spec,
             private_home=review_home,
-            extra_runtime_paths=ro_shims.runtime_paths,
+            project_root=proj,
+            extra_runtime_paths=(*python_runtime_dirs(validate_python_executable(sys.executable)), *ro_shims.runtime_paths),
+            denied_paths=(author_home,),
             seconds=20,
         )
         assert review_spec.role == 'readonly'

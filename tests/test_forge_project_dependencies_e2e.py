@@ -1456,13 +1456,16 @@ for line in sys.stdin:
 
     rev_home = wb_state / 'rev'
     rev_home.mkdir(mode=0o700)
-    rev_spec = build_review_sandbox_spec(wb_spec, private_home=rev_home)
+    # The Workbench review session gets the same host facts: its state root is denied, its own HOME inside it is not.
+    rev_spec = build_review_sandbox_spec(private_home=rev_home, project_root=proj, denied_paths=(wb_state,),
+                                         host_state_root=wb_state)
     assert rev_spec.role == 'readonly'
     assert rev_spec.read_policy == 'scoped'
     assert rev_spec.write_paths == ()
     # v1.13: the read-only reviewer reads the candidate in place (no write grant) and never the author's private home.
     assert str(proj.resolve()) in rev_spec.read_paths
-    assert str(priv_home) in rev_spec.denied_paths
+    assert rev_spec.host_state_root == str(wb_state) and str(wb_state) in rev_spec.denied_paths
+    assert priv_home.is_relative_to(wb_state) and not rev_home.resolve().is_relative_to(priv_home)
 
 
 def test_workbench_run_prepare_preserves_operator_graph_source_locations(tmp_path, monkeypatch):

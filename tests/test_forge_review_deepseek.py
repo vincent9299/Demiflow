@@ -4,7 +4,6 @@ from __future__ import annotations
 import ast
 import json
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -59,7 +58,6 @@ def test_default_path_calls_run_session_once_with_readonly_role_and_options(tmp_
     (root / 'README.md').write_text('# Clean Flow\nStrips whitespace from items.\n', encoding='utf-8')
 
     captured_calls: list[tuple[SessionOptions, str, SessionCallbacks | None]] = []
-    fake_spec = SimpleNamespace(role='developer')
     allowed_dir = tmp_path / 'shared_read'
     allowed_dir.mkdir()
     denied_dir = tmp_path / 'denied_secret'
@@ -109,7 +107,6 @@ def test_default_path_calls_run_session_once_with_readonly_role_and_options(tmp_
         project_python='/opt/venv/bin/python',
         allowed_roots=(str(allowed_dir),),
         denied_paths=(str(denied_dir),),
-        author_sandbox_spec=fake_spec,
         model_channel_config={'socket_path': '/tmp/model.sock'},
         budget={'calls': 10, 'seconds': 120.0},
     )
@@ -125,7 +122,6 @@ def test_default_path_calls_run_session_once_with_readonly_role_and_options(tmp_
     assert opts.project_python == Path('/opt/venv/bin/python')
     assert opts.read_roots == (allowed_dir,)
     assert opts.denied_paths == (denied_dir,)
-    assert opts.author_sandbox_spec is fake_spec
     assert opts.model_channel_config == {'socket_path': '/tmp/model.sock'}
     assert 0 < opts.turn_timeout_seconds <= 120.0
     assert 'demiflow forge context --root .' in prompt

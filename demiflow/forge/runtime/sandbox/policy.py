@@ -476,33 +476,10 @@ def build_development_sandbox_spec(
 build_sandbox_spec = build_development_sandbox_spec
 
 
-def _infer_review_project_root(author_spec: SandboxSpec | None, project_root: str | Path | None) -> Path | None:
-    if project_root is not None:
-        return Path(project_root).absolute()
-    if author_spec is None:
-        return None
-    if getattr(author_spec, 'cwd', None):
-        cand = Path(author_spec.cwd).absolute()
-        if cand != Path(author_spec.private_home).absolute() and cand.is_dir():
-            return cand
-    if author_spec.write_policy == 'project_root' and author_spec.write_paths:
-        cand = Path(author_spec.write_paths[0]).absolute()
-        if cand.is_dir():
-            return cand
-    for raw in author_spec.read_paths:
-        if raw.startswith(('/etc/', '/usr/', '/dev/', '/lib')):
-            continue
-        cand = Path(raw).absolute()
-        if cand.is_dir():
-            return cand
-    return None
-
-
 def build_review_sandbox_spec(
-    author_spec: SandboxSpec | None = None,
     *,
     private_home: str | Path,
-    project_root: str | Path | None = None,
+    project_root: str | Path,
     read_roots=(),
     seconds: float = 120,
     extra_runtime_paths=(),
@@ -510,6 +487,8 @@ def build_review_sandbox_spec(
     denied_paths=(),
     extra_private_read_paths=(),
     direct_network: bool = False,
+    host_state_root: str | Path | None = None,
+    extra_protected=(),
     rss_bytes: int = 2 * 1024**3,
     processes: int = 32,
     file_bytes: int = 64 * 1024**2,
@@ -518,28 +497,22 @@ def build_review_sandbox_spec(
     """Build the single canonical strictly read-only Forge SandboxSpec for independent review."""
     home_path = Path(private_home).absolute()
     home_str = str(home_path)
-    inferred_root = _infer_review_project_root(author_spec, project_root)
+    review_root = Path(project_root).absolute()
 
     effective_host_state = None
-    if author_spec is not None and author_spec.host_state_root is not None:
-        if home_path.resolve(strict=False).is_relative_to(Path(author_spec.host_state_root).resolve(strict=False)):
-            effective_host_state = author_spec.host_state_root
+    if host_state_root is not None and home_path.resolve(strict=False).is_relative_to(
+            Path(host_state_root).resolve(strict=False)):
+        effective_host_state = str(host_state_root)
 
     state_or_home = Path(effective_host_state) if effective_host_state is not None else home_path
     denied_items: list[Path] = [
-        *(Path(p) for p in (author_spec.denied_paths if author_spec is not None else ())),
-        *(([Path(author_spec.private_home)] if author_spec is not None and author_spec.private_home else [])),
         *(Path(p) for p in (denied_paths or ())),
         *(Path.home() / name for name in ACCOUNT_PRIVATE_PATHS),
         *(SYSTEM_PRIVATE_PATHS if os.name == 'posix' else ()),
-        *_demiflow_denied_paths(
-            anchors=(inferred_root,) if inferred_root is not None else (),
-            exempt=(state_or_home, *((inferred_root,) if inferred_root is not None else ())),
-        ),
+        *_demiflow_denied_paths(anchors=(review_root,), exempt=(state_or_home, review_root)),
         *(Path(p) if Path(p).is_absolute() else Path(p).absolute() for p in (extra_private_read_paths or ()) if p),
     ]
-    # Remove effective_host_state's own mismatch if author_spec had a different host_state_root not containing home_path,
-    # and never deny the reviewer's own private_home.
+    # Never deny the reviewer's own private home, nor a denied ancestor of it other than the host state root.
     cleaned_denied: list[Path] = []
     home_res = home_path.resolve(strict=False)
     state_res = Path(effective_host_state).resolve(strict=False) if effective_host_state is not None else None
@@ -551,21 +524,15 @@ def build_review_sandbox_spec(
             continue
         cleaned_denied.append(Path(item))
 
-    protected_items: list[Path] = []
-    if author_spec is not None:
-        for p in author_spec.protected_paths:
-            if p != author_spec.credential_read_path:
-                protected_items.append(Path(p))
-    if inferred_root is not None and inferred_root.is_dir():
-        protected_items.extend(inferred_root / name for name in PROTECTED_PROJECT_NAMES)
-        proj_prot, proj_denied = _project_private_entries(inferred_root)
+    protected_items: list[Path] = [Path(p) for p in (extra_protected or ())]
+    read_items: list[Path] = []
+    if review_root.is_dir():
+        protected_items.extend(review_root / name for name in PROTECTED_PROJECT_NAMES)
+        proj_prot, proj_denied = _project_private_entries(review_root)
         protected_items.extend(proj_prot)
         cleaned_denied.extend(proj_denied)
-
-    read_items: list[Path] = []
-    if inferred_root is not None and inferred_root.is_dir():
         for granted_str in authorized_read_roots(
-            inferred_root, read_roots=read_roots, denied_paths=cleaned_denied, private_home=home_path,
+            review_root, read_roots=read_roots, denied_paths=cleaned_denied, private_home=home_path,
         ):
             gp = Path(granted_str)
             if gp.exists():
@@ -574,17 +541,6 @@ def build_review_sandbox_spec(
         for raw in (read_roots or ()):
             if raw and Path(raw).exists():
                 read_items.append(Path(raw).absolute())
-
-    if author_spec is not None:
-        net_only = set(DIRECT_NETWORK_READ_PATHS) - {'/etc/ssl/openssl.cnf'}
-        for p in author_spec.read_paths:
-            if p == author_spec.credential_read_path:
-                continue
-            if not direct_network and p in net_only:
-                continue
-            cand = Path(p)
-            if cand.exists():
-                read_items.append(cand)
 
     for p in (extra_read_paths or ()):
         cand = Path(p)
@@ -605,11 +561,6 @@ def build_review_sandbox_spec(
         [p for p in cleaned_denied if state_res is None or p.resolve(strict=False) != state_res],
     )
 
-    base_runtime = default_runtime_paths(extra_paths=extra_runtime_paths)
-    merged_runtime = [
-        *(p for p in (author_spec.runtime_paths if author_spec is not None else ()) if Path(p).exists()),
-        *(p for p in base_runtime if Path(p).exists()),
-    ]
     # Strip any runtime path overlapping a denied path.
     denied_res = [
         p.resolve(strict=False)
@@ -618,8 +569,8 @@ def build_review_sandbox_spec(
     ]
     safe_runtime = [
         str(Path(p).absolute())
-        for p in merged_runtime
-        if not any(_is_within(Path(p).resolve(strict=False), d) for d in denied_res)
+        for p in default_runtime_paths(extra_paths=extra_runtime_paths)
+        if Path(p).exists() and not any(_is_within(Path(p).resolve(strict=False), d) for d in denied_res)
     ]
 
     return SandboxSpec(
@@ -631,13 +582,13 @@ def build_review_sandbox_spec(
         credential_read_path=None,
         host_state_root=effective_host_state,
         private_home=home_str,
-        cwd=str(inferred_root) if inferred_root is not None else home_str,
+        cwd=str(review_root),
         role='readonly',
         seconds=seconds,
-        rss_bytes=author_spec.rss_bytes if author_spec is not None else rss_bytes,
-        processes=author_spec.processes if author_spec is not None else processes,
-        file_bytes=author_spec.file_bytes if author_spec is not None else file_bytes,
-        private_bytes=author_spec.private_bytes if author_spec is not None else private_bytes,
+        rss_bytes=rss_bytes,
+        processes=processes,
+        file_bytes=file_bytes,
+        private_bytes=private_bytes,
         direct_network=bool(direct_network),
         read_policy='scoped',
         write_policy='scoped',

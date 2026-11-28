@@ -277,7 +277,6 @@ def review_project(
     agent_config: dict[str, Any] | None = None,
     providers_config: dict[str, dict[str, Any]] | None = None,
     project_python: str | Path | None = None,
-    author_sandbox_spec: Any = None,
     model_channel_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run an independent read-only review over a fixed candidate and bind ``evidence_id``."""
@@ -376,7 +375,6 @@ def review_project(
             project_python=Path(project_python) if project_python else None,
             read_roots=tuple(Path(p) for p in (allowed_roots or ())),
             denied_paths=tuple(Path(p) for p in (denied_paths or ())),
-            author_sandbox_spec=author_sandbox_spec,
             model_channel_config=model_channel_config,
             turn_timeout_seconds=remaining_seconds,
         )

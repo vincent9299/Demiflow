@@ -29,13 +29,7 @@ from demiflow.forge.development import (
 )
 from demiflow.forge.development.state import claim_writer, start_writer, writer_key
 from demiflow.forge.process import process_identity
-from demiflow.forge.runtime import session as _session_mod
-from demiflow.forge.runtime.env import python_runtime_dirs, validate_python_executable
-from demiflow.forge.runtime.sandbox import (
-    build_development_sandbox_spec,
-    default_runtime_paths,
-    development_read_scope,
-)
+from demiflow.forge.runtime.sandbox import development_read_scope
 from demiflow.forge.runtime.session import ManagedSession, SessionOptions
 from demiflow.forge.runtime.session.contracts import AgentEvent
 from demiflow.forge.schema import ForgeError
@@ -53,7 +47,7 @@ from demiflow.workbench.conversations.common import (
     wire,
 )
 from demiflow.workbench.conversations.existing_http import ExistingHTTP, FORMAT as EXISTING_HTTP_FORMAT
-from demiflow.workbench.conversations.policy import Deployment, POLICY_BYTES, proxy_environment, turn_deadline
+from demiflow.workbench.conversations.policy import Deployment, POLICY_BYTES, turn_deadline
 from demiflow.workbench.conversations.store import StorageUnavailable, Store, finished
 from demiflow.workbench.conversations.warm_pool import (
     WARM_SANDBOX_SECONDS,
@@ -407,13 +401,9 @@ class Service:
             deployment.mode == 'restricted'
             and (deployment.direct_model or (not readonly and bool(project.get('dev_network', False))))
         )
-        active_cred = None
-        if direct_network and deployment.direct_model and config.get('native_credentials'):
-            cred_path = Path(config['native_credentials']).resolve()
-            if cred_path.is_file():
-                active_cred = cred_path
 
-        sandbox_spec = None
+        # What this deployment grants the session; runtime.session derives the OS sandbox from it.
+        grant: dict[str, Any] = {}
         sandbox_deadline = 0.0
         if deployment.mode == 'restricted':
             limits = deployment.limits
@@ -428,46 +418,17 @@ class Service:
                 created = turn_created if turn_created is not None else time.time()
                 dur = max(0.1, created + (limits.turn_seconds or 3600) - time.time())
                 spec_seconds = min(86400, max(0.1, dur))
-
-            rt_fn = getattr(_session_mod, 'session_agent_runtime_paths', None)
-            registered_agents = tuple(getattr(_session_mod, 'list_session_agents', lambda: ())())
-            adapter_rt = (
-                tuple(rt_fn(provider_name, config))
-                if (callable(rt_fn) and provider_name in registered_agents)
-                else ()
-            )
-            rt_paths = default_runtime_paths(
-                executable=config['executable'],
-                extra_paths=(
-                    *(python_runtime_dirs(validate_python_executable(proj_py)) if proj_py else ()),
-                    *adapter_rt,
-                    *((config['node'],) if config.get('node') else ()),
-                ),
-            )
             from demiflow.forge.runtime.context import authoritative_source_paths
-            auth_sources = [] if readonly else [p for p in authoritative_source_paths(project) if Path(p).is_file()]
-            extra_protected = [Path(p) for p in auth_sources if Path(p).name in {'AGENTS.md', 'PIPELINE_SPEC.md'}]
-            denied_for_spec = [
-                p for p in source_denied
-                if active_cred is None or Path(p).resolve(strict=False) != active_cred
-            ]
-            sandbox_spec = build_development_sandbox_spec(
-                root,
-                writes=project['writes'],
-                protected=project.get('protected', ()),
-                read_roots=project.get('read_roots') or (),
+            auth_sources = () if readonly else tuple(Path(p) for p in authoritative_source_paths(project) if Path(p).is_file())
+            grant = dict(
+                writes=tuple(project['writes']),
+                protected=tuple(project.get('protected', ())),
                 extra_read_paths=auth_sources,
-                runtime_paths=rt_paths,
-                denied_paths=denied_for_spec,
-                private_home=provider_home,
+                extra_protected=tuple(p for p in auth_sources if p.name in {'AGENTS.md', 'PIPELINE_SPEC.md'}),
+                project_kind=project.get('kind', 'pipeline'),
+                project_phase=project.get('phase', 'implementation'),
                 host_state_root=self.root if provider_home.is_relative_to(self.root) else None,
-                kind=project.get('kind', 'pipeline'),
-                phase=project.get('phase', 'implementation'),
-                readonly=readonly,
-                direct_network=direct_network,
-                active_credential_path=active_cred,
-                extra_protected=extra_protected,
-                seconds=spec_seconds,
+                sandbox_seconds=spec_seconds,
                 rss_bytes=limits.rss_bytes,
                 processes=limits.processes,
                 file_bytes=min(64 * 1024**2, limits.provider_bytes),
@@ -480,7 +441,6 @@ class Service:
             deployment.mode == 'trusted_local' or direct_network
         ):
             extra_env[config['credential_env']] = os.environ[config['credential_env']]
-        extra_env.update(proxy_environment(config))
 
         turn_timeout = float(deployment.limits.turn_seconds) if deployment.limits.turn_seconds > 0 else 86400.0
         options = SessionOptions(
@@ -495,7 +455,7 @@ class Service:
             denied_paths=source_denied,
             extra_env=extra_env,
             resume_session_id=saved_provider_session or None,
-            author_sandbox_spec=sandbox_spec,
+            **grant,
             model_channel_config=(
                 config if (deployment.mode == 'restricted' and not direct_network) else None
             ),
@@ -1309,7 +1269,7 @@ class Service:
                     providers_config=policy.providers,
                     read_roots=options.read_roots,
                     denied_paths=source_denied,
-                    author_sandbox_spec=options.author_sandbox_spec,
+                    grant=options,
                     default_timeout=float(forge_opts.get('budget', {}).get('seconds', limits.review_seconds)),
                     check_cancel=check_cancel_and_budgets,
                     on_event=_on_progress,

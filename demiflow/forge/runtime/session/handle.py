@@ -6,7 +6,7 @@ check/review policy and zero Web warm-pool (`prewarm` is owned elsewhere).
 """
 from __future__ import annotations
 
-from dataclasses import asdict, replace
+from dataclasses import asdict
 import math
 import os
 from pathlib import Path
@@ -98,6 +98,15 @@ def _compute_compatibility_fingerprint(options: SessionOptions, agent_name: str)
         'read_roots': sorted({str(Path(p).resolve()) for p in (options.read_roots or ()) if p}),
         'denied_paths': sorted({str(Path(p).absolute()) for p in (options.denied_paths or ()) if p}),
         'direct_network': bool(options.direct_network),
+        # The granted permissions the sandbox is derived from.
+        'writes': sorted(options.writes),
+        'protected': sorted(options.protected),
+        'extra_protected': sorted({str(Path(p).absolute()) for p in options.extra_protected}),
+        'extra_read_paths': sorted({str(Path(p).absolute()) for p in options.extra_read_paths}),
+        'project_kind': options.project_kind,
+        'project_phase': options.project_phase,
+        'host_state_root': str(Path(options.host_state_root).absolute()) if options.host_state_root else None,
+        'limits': [options.rss_bytes, options.processes, options.file_bytes, options.private_bytes],
     }
     return digest(payload)
 
@@ -1012,45 +1021,40 @@ def open_session(
             for bad_key in _FORBIDDEN_SANDBOX_ENV_KEYS:
                 spawn_env.pop(bad_key, None)
             if options.role == 'developer':
-                if isinstance(options.author_sandbox_spec, SandboxSpec):
-                    base_spec = options.author_sandbox_spec
-                    priv_res = Path(launch_spec.private_home).resolve(strict=False)
-                    state_res = (
-                        Path(base_spec.host_state_root).resolve(strict=False)
-                        if base_spec.host_state_root is not None else None
-                    )
-                    merged_denied = tuple(sorted({
-                        *base_spec.denied_paths,
-                        *(
-                            str(Path(p).absolute())
-                            for p in effective_denied
-                            if Path(p).resolve(strict=False) != priv_res
-                            and not (
-                                priv_res.is_relative_to(Path(p).resolve(strict=False))
-                                and (state_res is None or Path(p).resolve(strict=False) != state_res)
-                            )
-                        ),
-                    }))
-                    spec = replace(
-                        base_spec,
-                        read_paths=tuple(sorted({*base_spec.read_paths, *(str(p) for p in shims.read_paths)})),
-                        runtime_paths=tuple(sorted({*base_spec.runtime_paths, *rt_paths})),
-                        denied_paths=merged_denied,
-                        private_home=str(launch_spec.private_home),
-                    )
-                else:
-                    spec = build_development_sandbox_spec(
-                        project_root,
-                        read_roots=options.read_roots,
-                        extra_read_paths=shims.read_paths,
-                        runtime_paths=rt_paths,
-                        denied_paths=effective_denied,
-                        private_home=launch_spec.private_home,
-                        readonly=False,
-                        direct_network=bool(options.direct_network),
-                        active_credential_path=active_cred,
-                        seconds=0,
-                    )
+                priv_res = Path(launch_spec.private_home).resolve(strict=False)
+                state_res = (
+                    Path(options.host_state_root).resolve(strict=False) if options.host_state_root is not None else None
+                )
+                spec = build_development_sandbox_spec(
+                    project_root,
+                    writes=options.writes,
+                    protected=options.protected,
+                    read_roots=options.read_roots,
+                    extra_read_paths=(*options.extra_read_paths, *shims.read_paths),
+                    runtime_paths=rt_paths,
+                    # Never deny the agent's own HOME, nor a denied ancestor of it other than the host state root.
+                    denied_paths=tuple(
+                        p for p in effective_denied
+                        if Path(p).resolve(strict=False) != priv_res
+                        and not (
+                            priv_res.is_relative_to(Path(p).resolve(strict=False))
+                            and (state_res is None or Path(p).resolve(strict=False) != state_res)
+                        )
+                    ),
+                    private_home=launch_spec.private_home,
+                    host_state_root=options.host_state_root,
+                    kind=options.project_kind,
+                    phase=options.project_phase,
+                    readonly=False,
+                    direct_network=bool(options.direct_network),
+                    active_credential_path=active_cred,
+                    extra_protected=options.extra_protected,
+                    seconds=options.sandbox_seconds,
+                    rss_bytes=options.rss_bytes,
+                    processes=options.processes,
+                    file_bytes=options.file_bytes,
+                    private_bytes=options.private_bytes,
+                )
             else:
                 readonly_denied = (*default_private_read_paths(), *effective_denied)
                 readonly_reads = (
@@ -1067,14 +1071,19 @@ def open_session(
                     max(30.0, float(options.turn_timeout_seconds or 120.0) + 15.0),
                 )
                 spec = build_review_sandbox_spec(
-                    options.author_sandbox_spec if isinstance(options.author_sandbox_spec, SandboxSpec) else None,
                     private_home=launch_spec.private_home,
                     project_root=project_root,
                     seconds=review_seconds,
                     extra_runtime_paths=rt_paths,
-                    extra_read_paths=readonly_reads,
+                    extra_read_paths=(*readonly_reads, *options.extra_read_paths),
                     denied_paths=readonly_denied,
                     direct_network=bool(options.direct_network),
+                    host_state_root=options.host_state_root,
+                    extra_protected=options.extra_protected,
+                    rss_bytes=options.rss_bytes,
+                    processes=options.processes,
+                    file_bytes=options.file_bytes,
+                    private_bytes=options.private_bytes,
                 )
 
         starting = True  # a SubreaperSupervisor() that raises may already have started the subreaper

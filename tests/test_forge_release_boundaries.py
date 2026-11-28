@@ -102,7 +102,7 @@ def test_default_terminal_requires_the_restricted_backend(tmp_path, monkeypatch)
     from demiflow.forge import development
     from demiflow.forge.development import cli as dev_cli_mod
     root = project(tmp_path)
-    monkeypatch.setattr(dev_cli_mod, 'backend_readiness', lambda: {'available': False})
+    monkeypatch.setattr(dev_cli_mod, 'sandbox_readiness', lambda: {'available': False})
     def dispatch(*args, **kwargs):
         pytest.fail('An unavailable isolation backend must stop before author dispatch')
     monkeypatch.setattr(dev_cli_mod, 'run_development', dispatch)
@@ -143,10 +143,10 @@ def test_restricted_terminal_network_is_off_without_a_model_channel(tmp_path, mo
     def fake_open_author_session(opts, *, callbacks=None, **kwargs):
         assert opts.model_channel_config is None
         assert not declaration.exists()
-        seen.append(opts.author_sandbox_spec)
+        seen.append(opts)
         return _FakeSession()
 
-    monkeypatch.setattr(dev_cli_mod, 'backend_readiness', lambda: {'available': True})
+    monkeypatch.setattr(dev_cli_mod, 'sandbox_readiness', lambda: {'available': True})
     monkeypatch.setattr(dev_cli_mod, 'open_author_session', fake_open_author_session)
     # Admission asks the offline executable for its version.
     codex = tmp_path / 'codex'
@@ -156,13 +156,13 @@ def test_restricted_terminal_network_is_off_without_a_model_channel(tmp_path, mo
         '--executable',str(codex),'--python',sys.executable,'--goal','check','--json',
         *(['--read-root', str(reference)] if limited else [])])
     assert result.exit_code == 0, result.output
-    spec, = seen
-    assert not spec.direct_network and spec.read_policy == ('scoped' if limited else 'inherit_os')
-    assert spec.write_policy == 'project_root'
-    assert str(root.resolve()) in spec.write_paths
-    assert {str(credential), str(reviewer)} <= set(spec.denied_paths)
-    if limited:
-        assert str(reference) in spec.read_paths
+    # The terminal states the facts; runtime.session derives the project-root write sandbox from them.
+    opts, = seen
+    assert opts.mode == 'restricted' and opts.role == 'developer' and not opts.direct_network
+    assert tuple(Path(p) for p in opts.read_roots) == ((reference,) if limited else ())
+    assert (opts.project_kind, opts.project_phase, opts.writes) == ('pipeline', 'implementation', ())
+    assert opts.sandbox_seconds > 0
+    assert {credential.resolve(), reviewer.resolve()} <= {Path(p).resolve() for p in opts.denied_paths}
     assert not declaration.exists()
     receipt, = json.loads(result.output)['history']
     assert receipt['review'] is None and receipt['author']['completed']

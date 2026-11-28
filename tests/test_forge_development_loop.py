@@ -816,26 +816,20 @@ def test_cli_keeps_writer_admission_while_author_cleanup_is_unconfirmed(cli_proj
         claim_writer(root, 'another-owner', unit, dict(device=info.st_dev, inode=info.st_ino))
 
 
-def test_build_session_reviewer_passes_original_sandbox_spec_and_streams_review_progress(tmp_path, monkeypatch):
+def test_build_session_reviewer_runs_readonly_under_the_author_grant_and_streams_review_progress(tmp_path, monkeypatch):
     from demiflow.forge.development import build_session_reviewer
     from demiflow.forge.runtime import session as session_mod
-    from demiflow.forge.runtime.sandbox import SandboxSpec
-    from demiflow.forge.runtime.session import TurnResult
+    from demiflow.forge.runtime.session import SessionOptions, TurnResult
     from demiflow.forge.runtime.session.contracts import AgentEvent
 
     proj = tmp_path / 'rev_proj'
     proj.mkdir()
-    priv_home = tmp_path / 'author_home'
-    priv_home.mkdir(mode=0o700)
-    author_spec = SandboxSpec(
-        read_paths=(str(proj),),
-        write_paths=(str(proj),),
-        runtime_paths=('/usr', '/lib'),
-        protected_paths=(),
-        denied_paths=(),
-        private_home=str(priv_home),
-        role='developer',
-        seconds=120,
+    # The author session's grant: the review must keep these facts but not its native session or handlers.
+    grant = SessionOptions(
+        project_root=proj, role='developer', mode='restricted', agent='author-agent',
+        agent_config={'model': 'author-model'}, resume_session_id='author-native',
+        bridge_handlers={'forge/review': lambda params: params}, extra_env={'AUTHOR_ONLY': '1'},
+        host_state_root=tmp_path, extra_read_paths=(proj / 'AGENTS.md',), rss_bytes=1024**3, processes=12,
     )
     captured_opts = []
     progress_seen = []
@@ -858,14 +852,18 @@ def test_build_session_reviewer_passes_original_sandbox_spec_and_streams_review_
         mode='restricted',
         agent='reviewer-agent',
         agent_config={'executable': '/bin/echo', 'model': 'rev-model'},
-        author_sandbox_spec=author_spec,
+        grant=grant,
         on_event=lambda ev: progress_seen.append(ev),
     )
     out = reviewer('Review evidence payload')
     assert out['report'] == {'checks': [], 'findings': [], 'gaps': []}
     assert len(captured_opts) == 1
-    assert captured_opts[0].role == 'readonly'
-    assert captured_opts[0].author_sandbox_spec is author_spec
+    review_opts = captured_opts[0]
+    assert (review_opts.role, review_opts.agent, review_opts.project_python) == ('readonly', 'reviewer-agent', None)
+    assert (review_opts.host_state_root, review_opts.extra_read_paths, review_opts.rss_bytes, review_opts.processes) == (
+        tmp_path, (proj / 'AGENTS.md',), 1024**3, 12)
+    assert review_opts.resume_session_id is None and review_opts.bridge_handlers == {} and review_opts.extra_env == {}
+    assert not review_opts.direct_network and review_opts.model_channel_config == review_opts.agent_config
     assert len(progress_seen) == 2
     assert all(ev.get('type') == 'review.progress' and ev.get('phase') == 'inspecting' for ev in progress_seen)
     assert 'Inspecting operators/value.py' in progress_seen[0]['detail']

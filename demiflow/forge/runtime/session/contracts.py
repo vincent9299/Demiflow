@@ -65,7 +65,19 @@ class SessionOptions:
     denied_paths: tuple[Path, ...] = ()
     extra_env: dict[str, str] = field(default_factory=dict)
     resume_session_id: str | None = None
-    author_sandbox_spec: Any = None
+    # What the caller grants this session; runtime.session derives the OS sandbox from these facts.
+    writes: tuple[str, ...] = ()
+    protected: tuple[str, ...] = ()
+    extra_protected: tuple[Path, ...] = ()
+    extra_read_paths: tuple[Path, ...] = ()
+    project_kind: str = 'pipeline'
+    project_phase: str = 'implementation'
+    host_state_root: Path | None = None
+    sandbox_seconds: float = 0.0  # sandbox lifetime; 0 is unbounded
+    rss_bytes: int = 2 * 1024**3
+    processes: int = 32
+    file_bytes: int = 64 * 1024**2
+    private_bytes: int = 256 * 1024**2
     model_channel_config: dict[str, Any] | None = None
     bridge_handlers: dict[str, Callable[..., Any]] = field(default_factory=dict)
     turn_timeout_seconds: float = 1800.0

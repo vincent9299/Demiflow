@@ -15,21 +15,16 @@ from ..platform_environment import read_bounded
 from ..project_io import decode_control
 from ..review import MAX_REVIEW_SECONDS, REVIEW_SECONDS
 from ..runtime.context import assemble_context
-from ..runtime.env import python_runtime_dirs, validate_python_executable
-from ..runtime.sandbox import (
-    backend_readiness,
-    build_development_sandbox_spec,
-    default_private_read_paths,
-    default_runtime_paths,
-    development_read_scope,
-)
+from ..runtime.env import validate_python_executable
 from ..runtime.session import (
     SessionOptions,
     all_session_private_paths,
+    host_private_read_paths,
     list_session_agents,
     resolve_session_agent,
+    sandbox_readiness,
     session_agent_private_paths,
-    session_agent_runtime_paths,
+    session_read_scope,
     validate_session_agent,
 )
 from ..runtime.session.contracts import AgentEvent
@@ -195,7 +190,7 @@ def _run_cli_session(
                 providers_for_review.setdefault(rev_key, review_cfg)
 
         if execution_mode == 'restricted':
-            if not backend_readiness().get('available'):
+            if not sandbox_readiness().get('available'):
                 raise ForgeError(
                     'Restricted forge session needs an available OS sandbox. Configure the backend or explicitly select --mode trusted_local.',
                     code='operation_rejected',
@@ -234,12 +229,12 @@ def _run_cli_session(
                     denied.append(Path(cfg_file).resolve())
             denied.extend(all_session_private_paths(providers))
             forbidden_inputs = tuple(
-                dict.fromkeys(Path(p).resolve(strict=False) for p in (*denied, priv_home, *default_private_read_paths()))
+                dict.fromkeys(Path(p).resolve(strict=False) for p in (*denied, priv_home, *host_private_read_paths()))
             )
             if any(root.resolve().is_relative_to(p) or p.is_relative_to(root.resolve()) for p in forbidden_inputs):
                 raise ForgeError('Project source overlaps private author or host settings', code='operation_rejected')
 
-            allowed_roots = development_read_scope(
+            allowed_roots = session_read_scope(
                 root,
                 read_roots=tuple(str(p) for p in raw_read_roots),
                 denied_paths=forbidden_inputs,
@@ -251,26 +246,6 @@ def _run_cli_session(
                 model_settings=content_digest(dict(providers=providers, review=review_cfg)),
                 home=str(priv_home),
             )
-            adapter_rt = session_agent_runtime_paths(selected_agent, {**settings, 'executable': binding['executable']})
-            rt_paths = default_runtime_paths(
-                executable=binding['executable'],
-                extra_paths=(*(python_runtime_dirs(validate_python_executable(py_str)) if py_str else ()), *adapter_rt),
-            )
-            spec_denied = tuple(p for p in forbidden_inputs if p != Path(priv_home).resolve(strict=False))
-            author_spec = build_development_sandbox_spec(
-                root,
-                writes=(),
-                protected=(),
-                read_roots=tuple(str(p) for p in raw_read_roots),
-                runtime_paths=rt_paths,
-                denied_paths=spec_denied,
-                private_home=priv_home,
-                kind='pipeline',
-                phase='implementation',
-                readonly=False,
-                direct_network=False,
-                seconds=min(86400, max(1, int(timeout))),
-            )
             author_cfg = dict(settings)
             author_cfg.setdefault('executable', binding['executable'])
             author_cfg['_session_home'] = str(priv_home)
@@ -278,9 +253,8 @@ def _run_cli_session(
                 author_cfg.setdefault('model', binding['model'])
         else:
             binding = agent_binding(selected_agent, executable, profile, model, settings=settings, restricted=False)
-            forbidden_inputs = default_private_read_paths()
-            allowed_roots = development_read_scope(root, read_roots=tuple(str(p) for p in raw_read_roots))
-            author_spec = None
+            forbidden_inputs = host_private_read_paths()
+            allowed_roots = session_read_scope(root, read_roots=tuple(str(p) for p in raw_read_roots))
             author_cfg = dict(settings)
             author_cfg['executable'] = binding['executable']
             if not settings:
@@ -356,7 +330,7 @@ def _run_cli_session(
                     denied_paths=tuple(Path(p) for p in forbidden_inputs if Path(p) != Path(priv_home).resolve(strict=False)) if execution_mode == 'restricted' else tuple(Path(p) for p in forbidden_inputs),
                     extra_env=extra_env,
                     resume_session_id=session,
-                    author_sandbox_spec=author_spec,
+                    sandbox_seconds=min(86400, max(1, int(timeout))) if execution_mode == 'restricted' else 0.0,
                     model_channel_config=settings if (execution_mode == 'restricted' and settings) else None,
                     turn_timeout_seconds=max(0.1, remaining),
                     direct_network=False,
@@ -426,7 +400,6 @@ def _run_cli_session(
             providers_config=providers_for_review,
             read_roots=raw_read_roots,
             denied_paths=forbidden_inputs,
-            author_sandbox_spec=author_spec,
             default_timeout=float(review_timeout),
         )
 

@@ -364,7 +364,6 @@ def test_untrusted_home_link_poison_is_rejected_before_trusted_adapter(scope, tm
             mode='restricted',
             agent='poison_spy',
             agent_config={'_session_home': spec.private_home, 'executable': sys.executable},
-            author_sandbox_spec=spec,
         ))
     assert rejected.value.cleanup == 'complete'  # rejected before anything was launched
     assert not calls

@@ -13,6 +13,12 @@ from demiflow.forge.runtime.agents import (
     list_adapters,
     resolve_default_agent,
 )
+from demiflow.forge.runtime.sandbox.backends import backend_readiness
+from demiflow.forge.runtime.sandbox.model_channel import capabilities as _model_channel_capabilities
+from demiflow.forge.runtime.sandbox.policy import (
+    default_private_read_paths as _host_private_read_paths,
+    development_read_scope as _development_read_scope,
+)
 from .contracts import (
     AgentEvent,
     CleanupStatus,
@@ -82,6 +88,28 @@ def session_agent_runtime_paths(name: str, config: dict[str, Any]) -> tuple[str,
     return ()
 
 
+# Facts about the OS sandbox sessions run under, for callers that size or describe a session.
+
+def sandbox_readiness() -> dict[str, Any]:
+    """Readiness of the OS sandbox backend restricted sessions launch through."""
+    return backend_readiness()
+
+
+def session_read_scope(root, *, read_roots=(), denied_paths=()) -> tuple[str, ...] | None:
+    """Read scope of a developer session on `root` (None: the session inherits OS read permissions)."""
+    return _development_read_scope(root, read_roots=read_roots, denied_paths=denied_paths)
+
+
+def host_private_read_paths() -> tuple[Path, ...]:
+    """Host-private paths every session denies unless explicitly granted."""
+    return tuple(_host_private_read_paths())
+
+
+def model_channel_readiness(name: str, config: dict[str, Any]) -> dict[str, Any]:
+    """Whether the fixed model channel can serve the named agent's configuration (no credential reads)."""
+    return _model_channel_capabilities(name, config)
+
+
 def is_session_helper_symlink(
     relative: Path,
     target: Path,
@@ -109,14 +137,18 @@ __all__ = [
     'ToolInterceptRequest',
     'TurnResult',
     'all_session_private_paths',
+    'host_private_read_paths',
     'is_session_helper_symlink',
     'list_session_agents',
+    'model_channel_readiness',
     'open_session',
     'resolve_session_agent',
     'run_session_once',
+    'sandbox_readiness',
     'session_agent_capabilities',
     'session_agent_private_paths',
     'session_agent_runtime_paths',
     'session_agent_settings',
+    'session_read_scope',
     'validate_session_agent',
 ]
