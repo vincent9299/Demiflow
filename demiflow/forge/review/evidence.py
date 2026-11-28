@@ -29,9 +29,8 @@ from demiflow.forge.source_snapshot import SOURCE_BYTES
 MAX_FILES = 256
 FILE_BYTES = SOURCE_BYTES
 TOTAL_BYTES = 8 * 1024**2
-UNIT_FILES = 48
-UNIT_BYTES = 224 * 1024
-MAX_UNITS = 32
+UNIT_FILES = MAX_FILES
+UNIT_BYTES = TOTAL_BYTES
 SCAN_BYTES = 16 * 1024**2
 INDEX_BYTES = 2 * 1024**2
 MAX_WORKFLOW_BYTES = 256 * 1024
@@ -1563,60 +1562,13 @@ def verify_evidence(root, captured, *, exclude=(), prior_sources=None, allowed_r
 
 
 def review_units(captured) -> list[dict]:
-    """Partition a fixed candidate without dropping a target or splitting its dependency closure."""
-    files = captured['files']
-    targets = {name for name, item in files.items() if item['role'] == 'target'}
-    attachments = {name for name, item in files.items() if item['role'] == 'evidence'}
-    grouped = {name for group in captured.get('groups', ()) for name in group}
-    attachments.update(files.keys() - grouped - targets)
-    units: list[set[str]] = []
-    covered: set[str] = set()
-    sizes = {name: evidence_file_size(item) for name, item in files.items()}
-
-    def fits(names):
-        return len(names) <= UNIT_FILES and sum(sizes[name] for name in names) <= UNIT_BYTES
-
-    def add(names):
-        names = set(names) & files.keys() | attachments
-        if not fits(names):
-            raise ForgeError('A Flow dependency closure exceeds one review unit; narrow or simplify the source: '
-                             + ', '.join(sorted(names)[:4]), code='resource_limit')
-        units.append(names)
-        covered.update(names & targets)
-
-    # Flow groups precede individual target closures. Shared sources remain in
-    # every affected Flow; unregistered sources and deleted files remain targets.
-    for index, group in enumerate(captured.get('groups', ())):
-        names = set(group) & files.keys()
-        if index >= captured.get('required_groups', len(captured['scope']['entries'])) and not (names & (targets - covered)):
-            continue
-        add(names)
-    for name in sorted(targets - covered):
-        add({name})
-    # Pack independent tiny groups while retaining every dependency and an
-    # achievable number of cited targets. Large Flow groups stay intact.
-    packed: list[set[str]] = []
-    for names in units:
-        if packed and fits(packed[-1] | names) and len((packed[-1] | names) & targets) <= 12:
-            packed[-1].update(names)
-        else:
-            packed.append(set(names))
-    if len(packed) > MAX_UNITS:
-        raise ForgeError('Review unit count exceeds the delivery budget', code='resource_limit')
-    result = []
-    for names in packed:
-        unit = dict(scope=captured['scope'], files={name: files[name] for name in sorted(names)},
-                    gaps=captured['gaps'], identity=captured['identity'])
-        if 'dependencies' in captured:
-            unit['dependencies'] = captured['dependencies']
-        result.append(unit)
-    return result
+    """Single-candidate compatibility wrapper (source sharding is abolished)."""
+    return [captured]
 
 
 __all__ = [
     'FILE_BYTES',
     'MAX_FILES',
-    'MAX_UNITS',
     'REVIEWABLE_ROOT_FILES',
     'REVIEWABLE_ROOTS',
     'TOTAL_BYTES',
