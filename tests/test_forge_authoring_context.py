@@ -321,12 +321,9 @@ def test_project_and_rules_meta_decoupled_without_upward_imports():
     assert proc.returncode == 0, proc.stderr
     assert 'data_tools' not in ROLE_DIRS
 
-    # Stage-2 zero-hit guard on runtime.context & facade files for retired literals.
-    checked_files = [
-        *(repo / 'demiflow' / 'forge' / 'runtime' / 'context').glob('*.py'),
-        repo / 'demiflow' / 'forge' / 'context.py',
-        repo / 'demiflow' / 'forge' / 'api_reference.py',
-    ]
+    # Stage-2 zero-hit guard on runtime.context for retired literals (its old facades are deleted).
+    checked_files = list((repo / 'demiflow' / 'forge' / 'runtime' / 'context').glob('*.py'))
+    assert checked_files and not (repo / 'demiflow' / 'forge' / 'context.py').exists()
     for path in checked_files:
         content = path.read_text(encoding='utf-8')
         for retired in ('data_tools', 'dataskill', 'notebook_guidance'):
