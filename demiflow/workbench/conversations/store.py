@@ -537,6 +537,17 @@ class Store:
         }
         return goal, sources
 
+    def last_review(self, session):
+        """The conversation's latest review verdict and the basis it rests on (None before any review)."""
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT json_extract(result,'$.review') FROM turns
+                WHERE session=? AND json_extract(result,'$.review') IS NOT NULL
+                ORDER BY created DESC,id DESC LIMIT 1""",
+                (session,),
+            ).fetchone()
+        return json.loads(row[0]) if row else None
+
     def recent_review(self, session):
         """Bound the last host report included as evidence in a subsequent author turn."""
         with self.connect() as db:
@@ -914,6 +925,9 @@ class Store:
                         for kind, data in report_events(review):
                             self._event(db, turn['session'], tid, turn['epoch'], kind, data)
                         result['pipeline_review'] = review['status']
+                        # What the verdict rests on, so an unchanged candidate can keep a passing review.
+                        result['review'] = dict(review_id=review.get('review_id'), status=review['status'],
+                                                basis=review.get('basis'))
                     checks = result.get('pipeline_checks')
                     if checks and len(wire(checks)) > 8000:
                         compact_checks = dict(checks)

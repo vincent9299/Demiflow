@@ -1311,6 +1311,8 @@ class Service:
                     submission=tid,
                     timeout_seconds=max(0.1, deadline - time.time()) if deadline != float('inf') else None,
                     inspect=coding is not None,
+                    previous_review=self.store.last_review(session_id),
+                    reviewer_identity=dict(provider=review_agent, model=(policy.providers.get(review_agent) or {}).get('model')),
                 )
                 flush_events()
                 t_res = turn_outcome['turn_result']

@@ -416,6 +416,10 @@ def _run_cli_session(
             project_python=py_str,
             allowed_roots=allowed_roots,
             denied_paths=forbidden_inputs,
+            reviewer_identity=(
+                dict(provider=review_agent_name, model=(providers_for_review.get(review_agent_name) or {}).get('model'))
+                if review_agent_name else None
+            ),
         )
 
 

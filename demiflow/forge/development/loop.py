@@ -492,7 +492,8 @@ def assess_turn(root, *, author, goal, changes=(), prior_sources=None, selection
                 auto_review=False, round=0, budget=None, reference=None, exclude=(),
                 reviewer=None, check_cancel=None, source_current=None, protected_violations=(),
                 project_python=None, submission=None, on_review=None, inspect=True, on_budget=None, observations=None,
-                allowed_roots=None, denied_paths=(), on_progress=None, require_candidate=False):
+                allowed_roots=None, denied_paths=(), on_progress=None, require_candidate=False,
+                previous_review=None, reviewer_identity=None):
     """Finish one engineering interval and produce a durable, candidate-bound next action.
 
     Serializes post-turn gate: protected-file violations -> `check_project` -> `review_project`.
@@ -588,6 +589,8 @@ def assess_turn(root, *, author, goal, changes=(), prior_sources=None, selection
                 allowed_roots=allowed_roots,
                 denied_paths=denied_paths,
                 on_event=on_progress,
+                previous=previous_review,
+                reviewer_identity=reviewer_identity,
             )
         except (OSError, ValueError, RecursionError) as exc:
             receipt['review'] = dict(
@@ -852,8 +855,13 @@ def run_development_turn(
     timeout_seconds: float | None = None,
     inspect: bool = True,
     require_candidate: bool = False,
+    previous_review: dict[str, Any] | None = None,
+    reviewer_identity: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Execute an author turn on a `ManagedSession` followed by guard, static check, review, and rework."""
+    """Execute an author turn on a `ManagedSession` followed by guard, static check, review, and rework.
+
+    `previous_review` (with `reviewer_identity`) lets an unchanged candidate keep its passing review.
+    """
     from ..runtime.context.sdk import sdk_identity
     from ..source_snapshot import capture, differences, read_source
 
@@ -1037,6 +1045,8 @@ def run_development_turn(
                 denied_paths=denied_paths,
                 on_progress=on_progress,
                 require_candidate=require_candidate,
+                previous_review=previous_review,
+                reviewer_identity=reviewer_identity,
             )
             current_budget = dict(receipt['budget'])
             if receipt.get('feedback'):
@@ -1112,7 +1122,7 @@ def run_development_turn(
 
 def run_development(store, *, goal, binding, author, reviewer, auto_review=True,
                     seconds=3600, review_seconds=REVIEW_SECONDS, resume=False, project_python=None,
-                    allowed_roots=None, denied_paths=(), author_controls=None):
+                    allowed_roots=None, denied_paths=(), author_controls=None, reviewer_identity=None):
     """Drive the complete CLI engineering loop, persisting before every author send."""
     import fcntl
     from ..source_snapshot import IGNORED_DIRS, capture, differences, read_source
@@ -1332,6 +1342,8 @@ def run_development(store, *, goal, binding, author, reviewer, auto_review=True,
                 on_budget=save_budget,
                 allowed_roots=allowed_roots,
                 denied_paths=denied_paths,
+                previous_review=next((r['review'] for r in reversed(state['history']) if r.get('review')), None),
+                reviewer_identity=reviewer_identity,
             )
             state['budget'] = dict(receipt['budget'])
             state['history'].append(receipt)

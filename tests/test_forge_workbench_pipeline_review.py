@@ -19,7 +19,6 @@ from demiflow.forge.review import (
     MAX_REVIEW_SECONDS,
     REVIEW_SECONDS,
     ReviewFormatError,
-    recent_review,
     render_review,
     report_events,
     review_project,
@@ -28,6 +27,7 @@ import demiflow.forge.review.service as review_service
 from demiflow.forge.runtime.agents.contracts import AgentEvent
 from demiflow.forge.runtime.session import SessionCallbacks, SessionOptions, TurnResult
 from demiflow.forge.schema import ForgeError
+from demiflow.workbench.conversations.store import Store
 from demiflow.forge.source_snapshot import capture, differences
 
 
@@ -90,7 +90,6 @@ def test_forge_review_public_exports_and_thin_evidence_forwarding():
         'review_project',
         'render_review',
         'report_events',
-        'recent_review',
         'DeliveryReview',
         'ReviewFormatError',
         'REVIEW_SECONDS',
@@ -236,14 +235,14 @@ def test_observed_changes_review_report_events_and_recent_review_projection(tmp_
         store.event('turn-1', kind, data, session='sess-a')
     store.save_turn('turn-1', 'sess-a', 100.0, {'pipeline_review': report['status'], 'review_reason': '发现阻断项'})
 
-    summary = recent_review(store, 'sess-a')
+    summary = Store.recent_review(store, 'sess-a')
     assert summary is not None
     assert summary['turn_id'] == 'turn-1' and summary['status'] == 'invalid'
     assert summary['details'][0] == '发现阻断项'
     # `checks` events are excluded from recent_review; `findings` detail is retained
     assert any(isinstance(d, dict) and d.get('field') == 'findings' for d in summary['details'])
     assert not any(isinstance(d, dict) and d.get('field') == 'checks' for d in summary['details'])
-    assert recent_review(store, 'other-session') is None
+    assert Store.recent_review(store, 'other-session') is None
 
 
 def test_report_events_chunks_large_material_and_recent_review_caps_notes(tmp_path):
@@ -281,7 +280,7 @@ def test_report_events_chunks_large_material_and_recent_review_caps_notes(tmp_pa
     for kind, data in events:
         store.event('turn-cap', kind, data, session='sess-cap')
     store.save_turn('turn-cap', 'sess-cap', 200.0, {'pipeline_review': 'incomplete'})
-    capped = recent_review(store, 'sess-cap')
+    capped = Store.recent_review(store, 'sess-cap')
     assert capped is not None
     assert capped['details'][-1] == '其余依据见会话中的完整评审。'
     assert len(capped['details']) == 7  # 6 items + truncation notice

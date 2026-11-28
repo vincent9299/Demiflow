@@ -47,6 +47,32 @@ def response_for(prompt, *, blocker=False):
                 report=dict(checks=checks, findings=findings, gaps=[]))
 
 
+def test_unchanged_candidate_keeps_its_passing_review_and_anything_else_is_reviewed_again(tmp_path):
+    (tmp_path / 'operators').mkdir()
+    source = tmp_path / 'operators' / 'value.py'
+    source.write_text('def run(row): return row\n')
+    calls = []
+
+    def reviewer(prompt):
+        calls.append(prompt)
+        return response_for(prompt)
+
+    identity = dict(provider='fixture', model='deterministic')
+    review = dict(goal='Keep value', paths=('operators/value.py',), reviewer=reviewer)
+    first = review_project(tmp_path, **review, reviewer_identity=identity)
+    assert first['status'] == 'passed' and first['basis']['reviewer'] == identity and len(calls) == 1
+    kept = review_project(tmp_path, **review, previous=first, reviewer_identity=identity)
+    assert (kept['status'], kept['reused_from'], kept['evidence_id']) == ('passed', first['review_id'], first['evidence_id'])
+    assert len(calls) == 1
+    # A changed requirement or reviewer, a previous verdict that did not pass, or a changed candidate: review again.
+    review_project(tmp_path, **dict(review, goal='Keep value exactly'), previous=first, reviewer_identity=identity)
+    review_project(tmp_path, **review, previous=first, reviewer_identity=dict(identity, model='other-model'))
+    review_project(tmp_path, **review, previous=dict(first, status='invalid'), reviewer_identity=identity)
+    source.write_text('def run(row): return dict(row)\n')
+    changed = review_project(tmp_path, **review, previous=first, reviewer_identity=identity)
+    assert len(calls) == 5 and 'reused_from' not in changed and changed['evidence_id'] != first['evidence_id']
+
+
 def test_twenty_eight_targets_all_receive_citations_and_one_candidate(tmp_path):
     (tmp_path / 'operators').mkdir()
     paths = [f'operators/p{i}.py' for i in range(28)]

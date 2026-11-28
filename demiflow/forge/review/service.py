@@ -25,7 +25,7 @@ from demiflow.forge.runtime.session import (
     SessionOptions,
     run_session_once,
 )
-from demiflow.forge.schema import ForgeError
+from demiflow.forge.schema import ForgeError, digest
 
 from .citations import (
     MAX_REPORT_BYTES,
@@ -278,8 +278,15 @@ def review_project(
     providers_config: dict[str, dict[str, Any]] | None = None,
     project_python: str | Path | None = None,
     model_channel_config: dict[str, Any] | None = None,
+    previous: dict[str, Any] | None = None,
+    reviewer_identity: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Run an independent read-only review over a fixed candidate and bind ``evidence_id``."""
+    """Run an independent read-only review over a fixed candidate and bind ``evidence_id``.
+
+    ``basis`` records everything the verdict rests on (candidate evidence, requirement, rules, guide,
+    check observations, reviewer). When ``previous`` passed on an identical basis the candidate is
+    unchanged, so that review stands and is referenced instead of being repeated.
+    """
     root = Path(root).absolute()
     if not isinstance(goal, str) or not goal.strip() or len(goal.encode('utf-8')) > MAX_GOAL_BYTES:
         raise ForgeError('请提供 1 至 131072 字节的完整业务目标。', code='invalid_request')
@@ -471,7 +478,20 @@ def review_project(
             evidence_id=captured['identity'],
             sources=[dict(path=name, role=item['role']) for name, item in captured['files'].items()],
             gaps=list(captured['gaps']),
+            basis=dict(
+                evidence_id=captured['identity'],
+                goal=sha256(goal.strip().encode('utf-8')).hexdigest(),
+                rules_id=RULES_ID,
+                guide_digest=guide_digest,
+                observations=digest(sanitized_obs),
+                reviewer=dict(reviewer_identity) if reviewer_identity is not None else None,
+            ),
         )
+        if (captured['files'] and reviewer_identity is not None and previous is not None
+                and previous.get('status') == 'passed' and previous.get('basis') == report['basis']):
+            report.update(status='passed', current=True, complete=True, reviewer=dict(reviewer_identity),
+                          reused_from=previous.get('review_id'))
+            return report
         if not captured['files']:
             report['gaps'].append('没有可供评审的源码，请选择入口或变更文件。')
         else:

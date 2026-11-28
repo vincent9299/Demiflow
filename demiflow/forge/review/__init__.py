@@ -2,7 +2,6 @@
 from .citations import (
     DeliveryReview,
     ReviewFormatError,
-    recent_review,
     render_review,
     report_events,
 )
@@ -21,7 +20,6 @@ __all__ = [
     'MAX_REVIEW_SECONDS',
     'REVIEW_SECONDS',
     'ReviewFormatError',
-    'recent_review',
     'render_review',
     'report_events',
     'review_project',

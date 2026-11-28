@@ -384,33 +384,6 @@ def report_events(report: dict[str, Any]):
     yield 'review.completed', completed
 
 
-def recent_review(store: Any, session: str) -> dict[str, Any] | None:
-    """Bound the latest session review report included as context in a subsequent author turn."""
-    with store.connect() as db:
-        row = db.execute(
-            """SELECT id,json_extract(result,'$.pipeline_review'),
-            json_extract(result,'$.review_reason') FROM turns
-            WHERE session=? AND json_extract(result,'$.pipeline_review') IS NOT NULL
-            ORDER BY created DESC,id DESC LIMIT 1""",
-            (session,),
-        ).fetchone()
-        if not row:
-            return None
-        notes: list[Any] = [row[2]] if row[2] else []
-        for event in db.execute(
-            """SELECT json_extract(body,'$.data') FROM events
-            WHERE turn=? AND json_extract(body,'$.type')='review.detail'
-            AND json_extract(body,'$.data.field')!='checks' ORDER BY sequence""",
-            (row[0],),
-        ):
-            item = json.loads(event[0])
-            if len(notes) >= 6 or len(_wire([*notes, item])) > 6144:
-                notes.append('其余依据见会话中的完整评审。')
-                break
-            notes.append(item)
-        return {'turn_id': row[0], 'status': row[1], 'details': notes}
-
-
 __all__ = [
     'DeliveryReview',
     'MAX_REPORT_BYTES',
@@ -424,7 +397,6 @@ __all__ = [
     '_text',
     'extract_report_object',
     'missing_target_citations',
-    'recent_review',
     'render_review',
     'report_events',
 ]
