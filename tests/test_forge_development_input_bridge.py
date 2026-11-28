@@ -34,7 +34,7 @@ def test_restricted_cli_reads_external_input_without_user_path_or_registration(t
         config = json.loads(path.read_text())
         config['projects'][workspace]['kind'] = 'pipeline'
         # Explicitly exercise sandbox-level scoped reads (independent of pyproject.toml)
-        # so native CLI cannot read external inputs directly while the read_input bridge can.
+        # so the native CLI cannot read external inputs directly while `demiflow forge input` can.
         config['projects'][workspace]['read_roots'] = [str(scoped_placeholder)]
         domain.chmod(0o700)
         executable = host / 'input-provider'

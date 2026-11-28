@@ -16,7 +16,6 @@ import stat
 import tempfile
 import threading
 import time
-from types import SimpleNamespace
 from typing import Any, Callable
 
 from demiflow.forge.runtime.agents import (
@@ -179,11 +178,14 @@ class _SessionBridgeServer(BridgeServer):
         self,
         input_access: Any = None,
         *,
+        private_home: str | Path | None = None,
         extra_handlers: dict[str, Callable[..., Any]] | None = None,
         **kwargs: Any,
     ) -> None:
+        """`private_home`: the agent's private HOME; packages it stages there (its $TMPDIR) may be vendored."""
         self.bind_handlers(extra_handlers)
         super().__init__(input_access, **kwargs)
+        self.private_home = Path(private_home).resolve() if private_home is not None else None
 
     def bind_handlers(self, handlers: dict[str, Callable[..., Any]] | None) -> None:
         self._extra_handlers: dict[str, Callable[..., Any]] = {'forge/dep': self._dependency_request, **dict(handlers or {})}
@@ -357,7 +359,7 @@ class _ManagedAgentSession(ManagedSession):
         with self._bridge.lock:
             self._bridge.bind_handlers({
                 k: v for k, v in mapping.items()
-                if k not in {'delivery_review', 'forge/review', 'catalog', 'forge/projects'}
+                if k not in {'forge/review', 'forge/projects'}
             })
 
     def is_compatible(self, options: SessionOptions) -> bool:
@@ -516,11 +518,8 @@ class _ManagedAgentSession(ManagedSession):
                 raise TimeoutError(f'Agent session turn exceeded timeout ({effective_timeout}s)')
 
         handlers = self._bridge_handlers
-        raw_review = handlers.get('delivery_review') or handlers.get('forge/review')
-        delivery_review = (
-            raw_review if (raw_review is None or hasattr(raw_review, 'request')) else SimpleNamespace(request=raw_review)
-        )
-        catalog = handlers.get('catalog') or handlers.get('forge/projects')
+        delivery_review = handlers.get('forge/review')
+        catalog = handlers.get('forge/projects')
 
         input_access = InputAccess(
             None,
@@ -929,9 +928,9 @@ def open_session(
 
         extra_bridge = {
             k: v for k, v in (options.bridge_handlers or {}).items()
-            if k not in {'delivery_review', 'forge/review', 'catalog', 'forge/projects'}
+            if k not in {'forge/review', 'forge/projects'}
         }
-        bridge = _SessionBridgeServer(extra_handlers=extra_bridge)
+        bridge = _SessionBridgeServer(private_home=agent_home, extra_handlers=extra_bridge)
         denied_candidates.append(bridge.directory)
 
         filtered_denied = tuple(

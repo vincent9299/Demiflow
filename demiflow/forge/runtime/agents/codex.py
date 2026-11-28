@@ -584,12 +584,7 @@ class CodexSessionDriver(AgentSessionDriver):
             'readonly' if launch_spec.env.get('DEMIFLOW_AGENT_ROLE') == 'readonly' else 'developer'
         )
         limits = config.get('_limits') or _TransportLimits()
-        if hasattr(process, 'request') and hasattr(process, 'send') and hasattr(process, 'poll'):
-            self._transport = process
-            self._owns_transport = False
-        else:
-            self._transport = Transport(process, limits, acp=False)
-            self._owns_transport = True
+        self._transport = Transport(process, limits, acp=False)
 
         project_scope = dict(config.get('_project_scope') or {})
         project_scope['root'] = str(launch_spec.cwd)
@@ -641,7 +636,7 @@ class CodexSessionDriver(AgentSessionDriver):
             if response is not None:
                 return response
             if self._transport.closed:
-                stderr_tail = bytes(getattr(self._transport, 'stderr', b'')).decode('utf-8', 'replace').strip()[-400:]
+                stderr_tail = bytes(self._transport.stderr).decode('utf-8', 'replace').strip()[-400:]
                 detail = 'Codex stdout closed before RPC acknowledgement'
                 if stderr_tail:
                     detail += ': ' + ' '.join(stderr_tail.splitlines()[-3:])[:320]
@@ -797,8 +792,8 @@ class CodexSessionDriver(AgentSessionDriver):
                     pass
 
             if self._transport.closed and not completed:
-                rc = self._process.poll() if hasattr(self._process, 'poll') else None
-                stderr_tail = bytes(getattr(self._transport, 'stderr', b'')).decode('utf-8', 'replace').strip()[-400:]
+                rc = self._process.poll()
+                stderr_tail = bytes(self._transport.stderr).decode('utf-8', 'replace').strip()[-400:]
                 detail = 'Codex connection lost'
                 if rc is not None:
                     detail += f' (exit={rc})'
@@ -842,11 +837,10 @@ class CodexSessionDriver(AgentSessionDriver):
         if self._closed:
             return
         self._closed = True
-        if self._owns_transport:
-            try:
-                self._transport.close()
-            except Exception:
-                pass
+        try:
+            self._transport.close()
+        except Exception:
+            pass
 
 
 class CodexAdapter(AgentAdapter):
@@ -1171,7 +1165,7 @@ class CodexAdapter(AgentAdapter):
                 transport.close()
             except Exception:
                 pass
-            if hasattr(process, 'poll') and process.poll() is None:
+            if process.poll() is None:
                 try:
                     process.terminate()
                     process.wait(timeout=3)

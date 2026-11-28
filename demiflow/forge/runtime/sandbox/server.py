@@ -26,7 +26,7 @@ class BridgeServer:
     """
 
     def __init__(self, input_access, *, delivery_review=None, project_root=None, protected_snapshot=None,
-                 catalog=None, allowed_read_roots=None, denied_paths=(), private_home=None, register_flow=None):
+                 catalog=None, allowed_read_roots=None, denied_paths=(), register_flow=None):
         self.lock = threading.Lock()
         self.input_access = input_access
         self.catalog = catalog
@@ -36,8 +36,6 @@ class BridgeServer:
         self.project_root = Path(project_root).absolute() if project_root is not None else None
         self.allowed_read_roots = allowed_read_roots
         self.denied_paths = tuple(denied_paths or ())
-        eff_home = private_home if private_home is not None else getattr(input_access, 'private_home', None)
-        self.private_home = Path(eff_home).resolve() if eff_home is not None else None
         self.token = secrets.token_urlsafe(32)
         self.directory = Path(tempfile.mkdtemp(prefix='demiflow-dev-control-'))
         self.path = self.directory / 'bridge.sock'
@@ -65,7 +63,6 @@ class BridgeServer:
             self.register_flow = None
             self.allowed_read_roots = None
             self.denied_paths = ()
-            self.private_home = None
             paths = sorted(self.authorized_layout_paths)
             self.authorized_layout_paths.clear()
             return paths
@@ -100,7 +97,7 @@ class BridgeServer:
         self.authorized_layout_paths.update(recorded)
 
     def set_turn(self, input_access, *, delivery_review=None, project_root=None, protected_snapshot=None,
-                 catalog=None, allowed_read_roots=None, denied_paths=(), private_home=None, register_flow=None):
+                 catalog=None, allowed_read_roots=None, denied_paths=(), register_flow=None):
         with self.lock:
             self.input_access = input_access
             self.protected_snapshot = self._control_snapshot(project_root, protected_snapshot)
@@ -110,8 +107,6 @@ class BridgeServer:
             self.project_root = Path(project_root).absolute() if project_root is not None else None
             self.allowed_read_roots = allowed_read_roots
             self.denied_paths = tuple(denied_paths or ())
-            eff_home = private_home if private_home is not None else getattr(input_access, 'private_home', None)
-            self.private_home = Path(eff_home).resolve() if eff_home is not None else None
             self.count = 0
             if input_access is not None:
                 self.authorized_layout_paths.clear()
@@ -160,7 +155,7 @@ class BridgeServer:
                     reject('Independent review is not available on this turn', 'operation_rejected')
                 if type(params) is not dict:
                     reject('Invalid forge/review parameters', 'invalid_request')
-                return self.delivery_review.request(params)
+                return self.delivery_review(params)
             if method == 'forge/projects':
                 if self.catalog is None:
                     reject('Registered project catalog is not configured on this host', 'operation_rejected')

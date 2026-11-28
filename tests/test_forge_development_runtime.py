@@ -1394,6 +1394,41 @@ def test_session_registry_helpers_and_cross_turn_update_bridge_handlers(
         assert r2_rev.session_id == r0.session_id
 
 
+def test_session_vendors_a_package_staged_in_the_agents_private_home(
+    mock_agent_env: dict[str, Path], tmp_path: Path,
+) -> None:
+    """`forge dep vendor` accepts a package the agent staged in its own private HOME (which holds its $TMPDIR)
+    although the host denies the state area around that HOME: the session hands its bridge the agent's HOME."""
+    from demiflow.forge.project import initialize_project
+
+    root = tmp_path / 'vendor-project'
+    initialize_project(root, name='vendor_tmpdir_session')
+    (root / 'pyproject.toml').write_text(
+        '[tool.demiflow.packages]\nhelper_pkg = {source = "vendored", path = "packages/helper_pkg"}\n',
+        encoding='utf-8',
+    )
+    state_root = tmp_path / 'state'
+    home = state_root / 'turns' / 't1' / 'provider'
+    home.mkdir(parents=True, mode=0o700)
+    # Opening the session clears HOME/tmp, so stage beside it as the agent would during its turn.
+    staged = home / 'staging' / 'helper_pkg'
+    staged.mkdir(parents=True)
+    (staged / '__init__.py').write_text('VALUE = 7\n', encoding='utf-8')
+    options = SessionOptions(
+        project_root=root,
+        role='developer',
+        mode='trusted_local',
+        agent='mock_agent_cli',
+        agent_config={'session_id': 'sess-vendor', 'model': 'mock-v1', '_session_home': str(home)},
+        denied_paths=(state_root,),
+    )
+    with open_session(options) as session:
+        turn = session.send_turn(json.dumps({'kind': 'call_bridge', 'method': 'forge/dep', 'params': {
+            'action': 'vendor', 'name': 'helper_pkg', 'source': str(staged)}}))
+    assert 'error' not in json.loads(turn.output_text), turn.output_text
+    assert (root / 'packages' / 'helper_pkg' / '__init__.py').read_text(encoding='utf-8') == 'VALUE = 7\n'
+
+
 def test_runtime_session_strict_architecture_boundaries() -> None:
     """Verify `demiflow/forge/runtime/session/` respects all import and client-neutrality red lines."""
     session_dir = Path(agents_registry.__file__).resolve().parent.parent / 'session'

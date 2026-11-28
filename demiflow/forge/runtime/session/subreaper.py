@@ -328,8 +328,9 @@ class _SubreaperDaemon:
             'pid': proc.pid,
             'pgid': pgid,
             'has_stdin': bool(stdin_pipe and len(fds) == 3),
-            'execution_assurance': getattr(proc, 'execution_assurance', 'trusted_local'),
-            'execution_evidence': getattr(proc, 'execution_evidence', None),
+            # Every launch path above states its own assurance; none is assumed.
+            'execution_assurance': proc.execution_assurance,
+            'execution_evidence': proc.execution_evidence,
         }
         return reply, fds, streams
 
