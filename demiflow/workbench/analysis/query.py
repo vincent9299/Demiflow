@@ -3,64 +3,226 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import fcntl
+import json
 import os
 from pathlib import Path
 import re
 import tempfile
 import time
+import uuid
 
 from demiflow.forge.io import no_symlinks
 from demiflow.forge.schema import ForgeError
 from demiflow.workbench.analysis import contracts as c
 from demiflow.workbench.analysis.arrow_bridge import schema_description
 from demiflow.workbench.analysis.arrow_bridge import schema_digest
-from demiflow.workbench.analysis.job_context import current
 from demiflow.workbench.analysis.job_context import job_path
 from demiflow.workbench.analysis.resource_profile import profile
 from demiflow.workbench.analysis.result_transfer import send_result
 from demiflow.workbench.analysis.sandbox import require_job
 
-NATIVE_OPTIONS = profile()[0]["native_options"]
-NATIVE_CAPACITY = profile()[0]["native_session"]["slot_capacity"]
+_PROFILE = profile()[0]
+NATIVE_OPTIONS = _PROFILE["native_options"]
+NATIVE_SESSION = _PROFILE["native_session"]
 _OBJECT = re.compile(r"o[0-9a-f]{32}\Z")
+_RECORD_BYTES = 4096
+
+
+def _cgroup_levels():
+    """This process's cgroup v2 directory and its visible ancestors, detected from /proc."""
+    try:
+        with open("/proc/self/cgroup", encoding="utf-8") as stream:
+            own = next((line[3:].rstrip("\n") for line in stream if line.startswith("0::")), None)
+        with open("/proc/self/mountinfo", encoding="utf-8") as stream:
+            mounts = [line.split(" - ", 1) for line in stream]
+    except (OSError, UnicodeError):
+        return []
+    for left, right in (mount for mount in mounts if own is not None and len(mount) == 2):
+        root, point = left.split()[3:5]
+        prefix = root.rstrip("/")
+        if right.split(" ", 1)[0] != "cgroup2" or not (own == root or own.startswith(prefix + "/")):
+            continue
+        base = Path(point)
+        directory = base / own[len(prefix):].lstrip("/")
+        return [directory, *(parent for parent in directory.parents if parent.is_relative_to(base))]
+    return []
+
+
+def _cgroup_memory(levels):
+    """(working set, limit) of every memory-limited level; clean inactive file cache is reclaimable."""
+    limited = []
+    for directory in levels:
+        try:
+            raw = (directory / "memory.max").read_text().strip()
+            if raw == "max":
+                continue
+            limit, charged = int(raw), int((directory / "memory.current").read_text())
+        except (OSError, ValueError):
+            continue
+        reclaimable = 0
+        try:
+            stats = {key: int(value) for key, value in
+                     (line.split() for line in (directory / "memory.stat").read_text().splitlines())}
+            reclaimable = max(0, stats["inactive_file"] - stats["file_dirty"] - stats["file_writeback"])
+        except (OSError, ValueError, KeyError):
+            pass
+        limited.append((max(0, charged - reclaimable), limit))
+    return limited
+
+
+def _cpu_capacity(levels):
+    """CPUs this process may use: its affinity, narrowed by any cgroup cpu.max quota."""
+    available = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+    for directory in levels:
+        try:
+            quota, period = (directory / "cpu.max").read_text().split()
+            if quota != "max":
+                available = min(available, max(1, int(quota) // int(period)))
+        except (OSError, ValueError):
+            continue
+    return available
+
+
+def _slot_capacity():
+    """Slot count and per-slot capacity that every user of the slot directory must share."""
+    slots, capacity = NATIVE_SESSION["max_concurrent"], NATIVE_SESSION["slot_capacity"]
+    if (type(slots) is not int or slots < 1 or type(capacity) is not dict
+            or set(capacity) != {"max_rss_bytes_per_slot", "threads_per_slot"}
+            or any(type(value) is not int or value < 1 for value in capacity.values())
+            or capacity["max_rss_bytes_per_slot"] < NATIVE_OPTIONS["max_rss_bytes"]
+            or capacity["threads_per_slot"] < NATIVE_OPTIONS["threads"]):
+        c.reject("Invalid native analysis slot capacity")
+    return dict(slots=slots, **capacity)
 
 
 @contextmanager
-def native_slot(resource_directory=None):
-    """Acquire the bounded single-slot native analysis lock without Engine coupling."""
-    import pyarrow as pa
-
-    threads = int(NATIVE_OPTIONS.get("threads", 1))
-    pa.set_cpu_count(threads)
-    pa.set_io_thread_count(threads)
-    slots_dir = Path(
-        job_path("/var/lib/demiflow-analysis/native-slots")
-        if resource_directory is None
-        else resource_directory
-    )
-    no_symlinks(slots_dir)
-    if current() is not None or not str(slots_dir).startswith("/var/lib/"):
-        slots_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
-    elif not slots_dir.is_dir():
-        c.reject("Native analysis slot directory is unavailable", code="operation_rejected")
-    lock_path = no_symlinks(slots_dir / "slot-0.lock")
-    deadline = time.monotonic() + float(NATIVE_OPTIONS.get("admission_timeout_s", 2))
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+def _exclusive(path):
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    c.reject("Native analysis slot admission timed out", code="busy")
-                time.sleep(0.02)
-        try:
-            yield NATIVE_OPTIONS
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
     finally:
         os.close(fd)
+
+
+def _read_record(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        raw = stream.read(_RECORD_BYTES + 1)
+    if len(raw) > _RECORD_BYTES:
+        raise ValueError("Native slot record exceeds its bound")
+    return json.loads(raw)
+
+
+def _write_record(path, value):
+    temporary = path.with_suffix(".tmp")
+    fd = os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        json.dump(value, stream)
+    os.replace(temporary, path)
+
+
+def _reservation(slots, slot, capacity):
+    """RSS a busy slot still reserves. Only a live lease authenticates a smaller record."""
+    fallback = (capacity["max_rss_bytes_per_slot"], NATIVE_OPTIONS["cgroup_headroom_bytes"])
+    try:
+        record = _read_record(slots / f"slot-{slot}.json")
+        rss, headroom = record["max_rss_bytes"], record["cgroup_headroom_bytes"]
+        if type(rss) is not int or not 0 < rss <= fallback[0] or type(headroom) is not int or headroom <= 0:
+            return fallback
+        lease = os.open(slots / f"slot-{slot}.lease", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return rss, headroom
+        finally:
+            os.close(lease)
+        return fallback[0], max(fallback[1], headroom)
+    except (OSError, ValueError, KeyError, TypeError):
+        return fallback
+
+
+def _admit(slots, capacity, levels):
+    """One pass under capacity.lock: take a free slot only if its reservation fits every memory limit."""
+    with _exclusive(slots / "capacity.lock"):
+        free, reserved, headroom = [], 0, NATIVE_OPTIONS["cgroup_headroom_bytes"]
+        try:
+            for slot in range(capacity["slots"]):
+                fd = os.open(slots / f"slot-{slot}.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    os.close(fd)
+                    rss, extra = _reservation(slots, slot, capacity)
+                    reserved, headroom = reserved + rss, max(headroom, extra)
+                    continue
+                free.append((slot, fd))
+            # Live RSS may be counted twice: deliberately conservative admission.
+            needed = reserved + NATIVE_OPTIONS["max_rss_bytes"] + headroom
+            if not free or any(used + needed >= limit for used, limit in _cgroup_memory(levels)):
+                return None
+            slot, fd = free.pop(0)
+            lease = os.open(slots / f"slot-{slot}.lease", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            try:
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _write_record(slots / f"slot-{slot}.json", dict(
+                    max_rss_bytes=NATIVE_OPTIONS["max_rss_bytes"], cgroup_headroom_bytes=NATIVE_OPTIONS["cgroup_headroom_bytes"],
+                    pid=os.getpid(), token=uuid.uuid4().hex))
+            except BaseException:
+                os.close(lease)
+                os.close(fd)
+                raise
+            return slot, fd, lease
+        finally:
+            for _, other in free:
+                os.close(other)
+
+
+@contextmanager
+def native_slot():
+    """Admit one native caller through the shared slot directory, without Engine coupling.
+
+    Slot root, count and per-slot capacity come from the resource profile; CPU and
+    memory allowances are detected from this process's affinity and cgroup.
+    """
+    import pyarrow as pa
+
+    capacity, levels = _slot_capacity(), _cgroup_levels()
+    if capacity["threads_per_slot"] * capacity["slots"] > _cpu_capacity(levels):
+        c.reject("Native analysis slots exceed the CPU allowance", code="resource_limit")
+    reservation = capacity["max_rss_bytes_per_slot"] * capacity["slots"] + NATIVE_OPTIONS["cgroup_headroom_bytes"]
+    if any(reservation >= limit for _, limit in _cgroup_memory(levels)):
+        c.reject("Native analysis slot reservations exceed the memory allowance", code="resource_limit")
+    pa.set_cpu_count(NATIVE_OPTIONS["threads"])
+    pa.set_io_thread_count(NATIVE_OPTIONS["threads"])
+    slots = no_symlinks(Path(job_path(NATIVE_SESSION["resource_directory"])))
+    slots.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with _exclusive(slots / "capacity.lock"):
+        recorded = slots / "capacity.json"
+        if not recorded.exists():
+            _write_record(recorded, capacity)
+        else:
+            try:
+                existing = _read_record(recorded)
+            except (OSError, ValueError):
+                existing = None
+            if existing != capacity:
+                c.reject("Native analysis slot directory has a different slot capacity", code="conflict")
+    deadline = time.monotonic() + NATIVE_OPTIONS["admission_timeout_s"]
+    while (admitted := _admit(slots, capacity, levels)) is None:
+        if time.monotonic() >= deadline:
+            c.reject("Native analysis slot admission timed out", code="busy")
+        time.sleep(0.05)
+    slot, lock, lease = admitted
+    try:
+        yield NATIVE_OPTIONS
+    finally:
+        try:
+            with _exclusive(slots / "capacity.lock"):
+                (slots / f"slot-{slot}.json").unlink(missing_ok=True)
+        finally:
+            os.close(lease)
+            os.close(lock)
 
 
 def query_config(value):
@@ -94,8 +256,6 @@ def run_query(config):
     import pyarrow as pa
 
     scratch_root = no_symlinks(Path(job_path("/scratch/native")))
-    if current() is not None or not str(scratch_root).startswith("/scratch/"):
-        scratch_root.mkdir(parents=True, mode=0o700, exist_ok=True)
     with native_slot(), tempfile.TemporaryDirectory(prefix="demiflow-query-", dir=str(scratch_root)) as temp_dir:
         work = Path(temp_dir)
         spill = work / "spill"
