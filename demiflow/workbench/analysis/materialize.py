@@ -20,8 +20,6 @@ from demiflow.workbench.analysis.arrow_bridge import ArrowBudget
 from demiflow.workbench.analysis.arrow_bridge import decoded_batches
 from demiflow.workbench.analysis.arrow_bridge import schema_description
 from demiflow.workbench.analysis.arrow_bridge import schema_digest
-from demiflow.workbench.analysis.query import NATIVE_OPTIONS
-from demiflow.workbench.analysis.query import NATIVE_CAPACITY
 from demiflow.workbench.analysis.result_transfer import send_result
 
 _INPUT = re.compile(r"i[0-9a-f]{32}\Z")
