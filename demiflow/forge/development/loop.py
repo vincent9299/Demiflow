@@ -694,9 +694,11 @@ def build_session_reviewer(
     """Construct a read-only `runtime.session` reviewer callback with zero client-specific hardcoding.
 
     `grant`: the author session's options; the review then runs read-only under the same granted facts.
+    A call's `lease_fd` is the turn's unit lease: the review session's subreaper holds it until the
+    review's process tree is reaped, so the turn's unit is released only after the review has stopped.
     """
 
-    def _reviewer(prompt: str, *, timeout: float | None = None) -> dict[str, Any]:
+    def _reviewer(prompt: str, *, timeout: float | None = None, lease_fd: int | None = None) -> dict[str, Any]:
         eff_timeout = float(default_timeout if timeout is None else timeout)
         if eff_timeout <= 0:
             raise ForgeError('Independent review budget exhausted', code='resource_limit')
@@ -751,7 +753,7 @@ def build_session_reviewer(
             on_event=_forward_review_event if on_event is not None else None,
             check_cancel=check_cancel,
         )
-        res = _session_mod.run_session_once(opts, prompt, callbacks=review_cb)
+        res = _session_mod.run_session_once(opts, prompt, callbacks=review_cb, lease_fd=lease_fd)
         return {
             'provider': res.agent_name or selected_agent,
             'model': res.model or str(cfg.get('model') or 'reviewer'),
@@ -1321,7 +1323,7 @@ def run_development(store, *, goal, binding, author, reviewer, auto_review=True,
                 remaining = review_deadline - time.time()
                 if remaining <= 0:
                     raise ForgeError('Independent review budget exhausted', code='resource_limit')
-                return reviewer(prompt, timeout=remaining)
+                return reviewer(prompt, timeout=remaining, lease_fd=fd)
 
             options = state['feedback']['options'] if state['round'] else dict(auto_review=state['auto_review'], selection=None)
             receipt = assess_turn(

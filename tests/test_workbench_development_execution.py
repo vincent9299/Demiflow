@@ -21,6 +21,7 @@ from demiflow.forge.runtime.agents import (
     AgentLaunchSpec,
     AgentSessionDriver,
     AgentSettings,
+    AgentTurnOutput,
     registry as agents_registry,
 )
 from demiflow.forge.runtime.sandbox import sandbox as linux_sandbox
@@ -28,7 +29,7 @@ from demiflow.forge.runtime.session import SessionOptions, open_session
 from demiflow.forge.runtime.session.subreaper import SubreaperSupervisor
 from demiflow.forge.schema import ForgeError
 from demiflow.resources.process_observation import UNIT_ENV, unit_stopped
-from demiflow.forge.development import execution_facts
+from demiflow.forge.development import build_session_reviewer, execution_facts
 from demiflow.workbench.conversations.policy import Deployment
 from demiflow.workbench.conversations.service import Service
 
@@ -368,3 +369,46 @@ def test_spawn_failure_has_no_retry_or_fallback(tmp_path, monkeypatch):
     assert adapter.calls == ['validate', 'prepare']
     assert spawns == [([missing], 'trusted_local')]  # one attempt: no retry, other mode, command or agent
     assert len(subreapers) == 1 and not _alive(subreapers[0])
+
+
+class _ReviewAdapter(_Adapter):
+    """Answers one review turn; while it runs, `during` inspects the session's processes."""
+
+    def __init__(self, command, during):
+        super().__init__(command=command)
+        self.during = during
+
+    def create_driver(self, process, launch_spec, config, *, saved_session_id=None,
+                      on_event=None, on_approval=None):
+        self.processes.append(process)
+        during = self.during
+
+        class Review(_Driver):
+            def send_turn(self, prompt, *, deadline=None, check_cancel=None):
+                during()
+                return AgentTurnOutput(session_id=self.session_id, output_text='{"checks": [], "findings": [], "gaps": []}')
+
+        return Review()
+
+
+def test_independent_review_runs_inside_the_turn_unit_until_its_tree_is_reaped(tmp_path, monkeypatch):
+    """As on main: the turn's unit is released only after its independent review stopped too."""
+    root = tmp_path / 'project'
+    root.mkdir()
+    subreapers, _ = _record_launches(monkeypatch)
+    lease_path, lease, lease_identity = _unit(tmp_path)
+    held, observable = [], Path('/proc/self/fd').is_dir()  # descriptor tables are observable here
+    adapter = _register(monkeypatch, _ReviewAdapter(
+        command=[sys.executable, '-I', '-B', '-c', 'import time; time.sleep(60)'],
+        during=lambda: held.append(_holds(subreapers[-1], lease_identity) if observable else True)))
+    reviewer = build_session_reviewer(root, mode='trusted_local', agent=adapter.name, agent_config={'model': 'fake'})
+    try:
+        assert reviewer('Review the evidence', lease_fd=lease)['report'] == {'checks': [], 'findings': [], 'gaps': []}
+        assert not unit_stopped(lease_path, lease_identity)  # the host still holds the turn
+    finally:
+        os.close(lease)
+    assert held == [True]  # the review's subreaper held the turn's lease while it reviewed
+    assert unit_stopped(lease_path, lease_identity)  # released once the review's tree was reaped
+    assert len(subreapers) == 1 and not _alive(subreapers[0])
+    process, = adapter.processes
+    assert process.poll() is not None

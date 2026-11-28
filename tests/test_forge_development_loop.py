@@ -867,10 +867,12 @@ def test_build_session_reviewer_runs_readonly_under_the_author_grant_and_streams
         host_state_root=tmp_path, extra_read_paths=(proj / 'AGENTS.md',), rss_bytes=1024**3, processes=12,
     )
     captured_opts = []
+    captured_leases = []
     progress_seen = []
 
-    def _fake_run_once(opts, prompt, *, callbacks=None):
+    def _fake_run_once(opts, prompt, *, callbacks=None, lease_fd=None):
         captured_opts.append(opts)
+        captured_leases.append(lease_fd)
         if callbacks is not None and callbacks.on_event is not None:
             callbacks.on_event(AgentEvent('tool.started', {'title': 'Inspecting operators/value.py'}))
             callbacks.on_event(AgentEvent('message.delta', {'text': '{"checks": []'}))
@@ -890,9 +892,9 @@ def test_build_session_reviewer_runs_readonly_under_the_author_grant_and_streams
         grant=grant,
         on_event=lambda ev: progress_seen.append(ev),
     )
-    out = reviewer('Review evidence payload')
+    out = reviewer('Review evidence payload', lease_fd=7)  # the turn's unit lease reaches the review session
     assert out['report'] == {'checks': [], 'findings': [], 'gaps': []}
-    assert len(captured_opts) == 1
+    assert len(captured_opts) == 1 and captured_leases == [7]
     review_opts = captured_opts[0]
     assert (review_opts.role, review_opts.agent, review_opts.project_python) == ('readonly', 'reviewer-agent', None)
     assert (review_opts.host_state_root, review_opts.extra_read_paths, review_opts.rss_bytes, review_opts.processes) == (

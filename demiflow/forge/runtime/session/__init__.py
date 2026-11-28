@@ -38,8 +38,10 @@ def run_session_once(
     prompt: str,
     *,
     callbacks: SessionCallbacks | None = None,
+    lease_fd: int | None = None,
 ) -> TurnResult:
-    session = open_session(options, callbacks=callbacks)
+    """One turn in a fresh session; `lease_fd` is the caller's unit lease, as for `open_session`."""
+    session = open_session(options, callbacks=callbacks, lease_fd=lease_fd)
     try:
         result = session.send_turn(prompt, callbacks=callbacks)
     finally:

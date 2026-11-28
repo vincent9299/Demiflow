@@ -1252,8 +1252,9 @@ def test_run_session_once_readonly_enforces_sandbox_and_timeout_kills_process_tr
     # Capture host descendant PIDs under the session's dedicated subreaper as soon as the tree spawns.
     orig_open = open_session
 
-    def _tracking_open(opts: SessionOptions, callbacks: SessionCallbacks | None = None) -> ManagedSession:
-        sess = orig_open(opts, callbacks=callbacks)
+    def _tracking_open(opts: SessionOptions, callbacks: SessionCallbacks | None = None, *,
+                       lease_fd: int | None = None) -> ManagedSession:
+        sess = orig_open(opts, callbacks=callbacks, lease_fd=lease_fd)
         sub_pid = sess._supervisor.subreaper_pid  # type: ignore[attr-defined]
 
         def _wrapped_event(ev: AgentEvent) -> None:

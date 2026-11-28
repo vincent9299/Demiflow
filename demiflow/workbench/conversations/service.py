@@ -1246,7 +1246,8 @@ class Service:
                     self.notify()
 
                 review_agent = next((n for n in policy.providers if n != session_row['provider']), session_row['provider'])
-                reviewer_fn = build_session_reviewer(
+                # The review runs inside this turn's unit: the turn is released only after it stopped.
+                reviewer_fn = partial(build_session_reviewer(
                     project['root'],
                     mode=policy.mode,
                     agent=review_agent,
@@ -1258,7 +1259,7 @@ class Service:
                     default_timeout=float(forge_opts.get('budget', {}).get('seconds', limits.review_seconds)),
                     check_cancel=check_cancel_and_budgets,
                     on_event=_on_progress,
-                )
+                ), lease_fd=lease_fd)
 
                 def _on_review_started() -> None:
                     flush_events()
