@@ -1,4 +1,4 @@
-"""Adapter-backed fixed model channel bridge and JS asset locator (`runtime.agents.model_bridge`).
+"""Adapter-backed fixed model channel bridge (`runtime.agents.model_bridge`).
 
 Bridges `demiflow.forge.runtime.sandbox.model_channel.ModelChannel` with registered
 `AgentAdapter` plugins (`adapter.launch_model_broker`) without exposing client-specific
@@ -19,18 +19,6 @@ from demiflow.forge.runtime.sandbox.model_channel import (
     capabilities as _sandbox_model_capabilities,
     proxy_environment,
 )
-
-ASSETS_DIR: Path = Path(__file__).resolve().parent / 'assets'
-
-
-def asset_path(name: str) -> Path:
-    """Resolve a bundled runtime asset under `demiflow/forge/runtime/agents/assets/`."""
-    if not isinstance(name, str) or not name or '/' in name or '\\' in name or name in {'.', '..'}:
-        reject('Invalid agent runtime asset name', 'invalid_request')
-    path = ASSETS_DIR / name
-    if not path.is_file():
-        reject(f'Missing agent runtime asset: {name}', 'inspection_incomplete')
-    return path
 
 
 def quota_path_for_turn(state_dir: str | Path, owner_id: str) -> tuple[Path, str]:
@@ -157,9 +145,7 @@ def start_model_broker(
 
 
 __all__ = [
-    'ASSETS_DIR',
     'ModelBroker',
-    'asset_path',
     'build_rpc_launcher',
     'capabilities',
     'model_channel_capabilities',

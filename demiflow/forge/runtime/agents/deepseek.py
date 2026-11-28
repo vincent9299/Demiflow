@@ -32,8 +32,20 @@ from .contracts import (
     AgentSessionDriver,
     AgentTurnOutput,
 )
-from .model_bridge import ASSETS_DIR, asset_path
 from .versions import is_qualified
+
+ASSETS_DIR: Path = Path(__file__).resolve().parent / 'assets'
+
+
+def asset_path(name: str) -> Path:
+    """Resolve a bundled runtime asset under `demiflow/forge/runtime/agents/assets/`."""
+    if not isinstance(name, str) or not name or '/' in name or '\\' in name or name in {'.', '..'}:
+        reject('Invalid agent runtime asset name', 'invalid_request')
+    path = ASSETS_DIR / name
+    if not path.is_file():
+        reject(f'Missing agent runtime asset: {name}', 'inspection_incomplete')
+    return path
+
 
 METRIC_FORMAT = 'demiflow_native_metrics_v1'
 
@@ -1329,6 +1341,7 @@ class DeepSeekAdapter(AgentAdapter):
 
 
 __all__ = [
+    'ASSETS_DIR',
     'DISABLED_PLUGINS',
     'DeepSeekAdapter',
     'DeepSeekCompactProtocol',
@@ -1336,5 +1349,6 @@ __all__ = [
     'DeepSeekSessionDriver',
     'METRIC_FORMAT',
     'READONLY_SYSTEM_INSTRUCTIONS',
+    'asset_path',
     'validate_metric',
 ]
