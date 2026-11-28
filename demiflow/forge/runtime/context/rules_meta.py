@@ -15,7 +15,10 @@ from demiflow.forge.project import ROLE_DIRS
 from demiflow.forge.schema import ForgeError
 
 FORGE_ROOT = Path(__file__).resolve().parents[2]
-ALLOWED_ROOT_DIRS = frozenset({*ROLE_DIRS, 'data', 'logs', 'docs', 'tests', 'runs'})
+ALLOWED_ROOT_DIRS = frozenset({
+    'flows', 'operators', 'prompts', 'configs', 'workflows',
+    'notebooks', 'data', 'logs', 'docs', 'tests', 'runs',
+})
 ROLE_TOPICS = {'flows': 'flow', 'operators': 'operator', 'prompts': 'prompt', 'workflows': 'workflow'}
 TOPICS = tuple(ROLE_TOPICS.values())
 GUIDE_RESOURCE = 'standards/pipeline-authoring.md'

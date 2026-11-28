@@ -16,7 +16,7 @@ from .project_io import (
 )
 from .schema import ForgeError
 
-ROLE_DIRS = ('flows', 'operators', 'prompts', 'configs', 'data_tools', 'notebooks', 'workflows')
+ROLE_DIRS = ('flows', 'operators', 'prompts', 'configs', 'workflows')
 FORMAT = "demiflow_forge_workspace_v1"
 FORMAT_V2 = "demiflow_forge_workspace_v2"
 FORMAT_V3 = "demiflow_forge_workspace_v3"

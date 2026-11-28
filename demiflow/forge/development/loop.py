@@ -66,7 +66,7 @@ _SHELL_MUTATE_VERBS = frozenset({
 
 def has_code_changes(changes):
     """True when at least one non-documentation business code/config file changed."""
-    code_dirs = {'flows', 'operators', 'prompts', 'data_tools', 'configs', 'parameters', 'tests', 'src', 'lib', 'packages'}
+    code_dirs = {'flows', 'operators', 'prompts', 'configs', 'parameters', 'tests', 'src', 'lib', 'packages'}
     code_exts = {'.py', '.yaml', '.yml', '.json', '.toml', '.js', '.ts'}
     for change in changes or ():
         rel = str(change.get('path') or '').lstrip('/')

@@ -40,7 +40,7 @@ TEXT_SUFFIXES = {'.py', '.yaml', '.yml', '.json', '.md', '.txt', '.toml', '.rst'
 BULK_ROOTS = {'runs', 'outputs', 'artifacts', 'data', 'datasets', 'build', 'dist', 'venv'}
 SKIP_DIRS = {'__pycache__', 'node_modules'}
 REVIEWABLE_ROOTS = frozenset({
-    'flows', 'operators', 'prompts', 'data_tools', 'configs', 'parameters', 'workflows', 'tests', 'docs',
+    'flows', 'operators', 'prompts', 'configs', 'parameters', 'workflows', 'tests', 'docs',
 })
 REVIEWABLE_ROOT_FILES = frozenset({'README.md', 'pyproject.toml'})
 PRIVATE_PART = re.compile(

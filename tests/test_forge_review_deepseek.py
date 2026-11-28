@@ -18,8 +18,7 @@ REVIEW_DIR = Path(review_service.__file__).resolve().parent
 
 
 def test_review_subpackage_enforces_zero_subprocess_and_zero_client_hardcoding():
-    # data_tools/ is not retired: it is a live project role the reviewer reads and cites (REVIEWABLE_ROOTS).
-    forbidden_tokens = ('deepseek', 'codex', 'dsh')
+    forbidden_tokens = ('deepseek', 'codex', 'dsh', 'data_tools')
     allowed_forge_prefixes = (
         'demiflow.forge.review',
         'demiflow.forge.runtime.context',
@@ -48,8 +47,6 @@ def test_review_subpackage_enforces_zero_subprocess_and_zero_client_hardcoding()
                 assert node.module != 'subprocess' and not node.module.startswith('subprocess.')
                 if node.module.startswith('demiflow.'):
                     assert node.module.startswith(allowed_forge_prefixes), (path.name, node.module)
-    from demiflow.forge.review.evidence import REVIEWABLE_ROOTS
-    assert 'data_tools' in REVIEWABLE_ROOTS
 
 
 def test_default_path_calls_run_session_once_with_readonly_role_and_options(tmp_path, monkeypatch):

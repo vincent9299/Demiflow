@@ -51,8 +51,8 @@ _PACKAGE_ROOT = Path(__file__).resolve().parents[3]
 _SKIPPED_ENV_CHECK_NOTE = '未提供 --python，已跳过 A 类环境包版本与已安装模块撞名核验。'
 
 _RESERVED = frozenset({
-    'demiflow', 'flows', 'operators', 'data_tools', 'tests', 'prompts', 'configs',
-    'packages', 'notebooks', 'workflows', 'sitecustomize', 'usercustomize',
+    'demiflow', 'flows', 'operators', 'tests', 'prompts', 'configs',
+    'packages', 'workflows', 'sitecustomize', 'usercustomize',
 })
 _IGNORED_DIRS = frozenset({'__pycache__'})
 _PRIVATE_SEGMENTS = frozenset({

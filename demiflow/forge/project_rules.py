@@ -29,15 +29,15 @@ _ARCHIVE_SUFFIXES = frozenset({'.tar', '.gz', '.tgz', '.bz2', '.xz', '.zip', '.7
 _DOCS_DISALLOWED_SUFFIXES = frozenset({'.py', '.sh', '.yaml', '.yml'}) | _ARCHIVE_SUFFIXES
 _DOCS_DISALLOWED_SUBDIRS = frozenset({
     'flows', 'operators', 'configs', 'parameters', 'prompts',
-    'data_tools', 'scripts', 'root-scripts',
+    'scripts', 'root-scripts',
 })
 _OUTPUT_ARG_KEYS = frozenset({
     'output_directory', 'output_dir', 'output_path', 'output_root',
     'output', 'target_dir', 'target', 'destination', 'destinations',
 })
 _INTERACTIVE_UI_MODULES = frozenset({'IPython', 'ipywidgets'})
-_LOCAL_CODE_PACKAGES = frozenset({'flows', 'operators', 'data_tools', 'tests'})
-_PIPELINE_ROLE_SEGMENTS = frozenset({'flows', 'operators', 'data_tools'})
+_LOCAL_CODE_PACKAGES = frozenset({'flows', 'operators', 'tests'})
+_PIPELINE_ROLE_SEGMENTS = frozenset({'flows', 'operators'})
 _INTERNAL_DEMIFLOW_SUBPACKAGES = frozenset({'workbench', 'forge', 'services'})
 _SITE_DIR_MARKERS = ('site-packages', 'dist-packages', 'lib-dynload')
 
@@ -369,7 +369,7 @@ def _boundary_import_issues(root: Path, path: Path, *, check_cross_project: bool
     return sdk_issues, cross_issues
 
 
-_BOUNDARY_IMPORT_DIRS = frozenset(('flows', 'operators', 'data_tools', 'tests'))
+_BOUNDARY_IMPORT_DIRS = frozenset(('flows', 'operators', 'tests'))
 
 
 def _boundary_import_diagnostics(root: Path, rel: str, *, check_cross_project: bool = True,
@@ -1543,16 +1543,13 @@ def check_project_hygiene(root: Path, control: dict, *, checked_sources: dict, p
     corpus = ''
     if not structural_only:
         # Build bounded text corpus from active checked sources, bound parameters, and
-        # declared operators/data_tools so prompts/configs used on alternate branches are
-        # never falsely flagged as unused.
+        # declared operators so prompts/configs used on alternate branches are never
+        # falsely flagged as unused.
         corpus_sources = set(active_sources)
         for rel in _iter_tree_files(root, 'operators', exclude=exclude):
             if rel.endswith('.py') and Path(rel).name != '__init__.py':
                 if rel in checked_sources or _has_declared_export(root / rel, '__demiflow_operators__'):
                     corpus_sources.add(rel)
-        for rel in _iter_tree_files(root, 'data_tools', exclude=exclude):
-            if rel.endswith('.py') and Path(rel).name != '__init__.py':
-                corpus_sources.add(rel)
         corpus_chunks = []
         corpus_budget = 4 * 1024 * 1024
         for rel in sorted(corpus_sources):
@@ -1587,12 +1584,12 @@ def check_project_hygiene(root: Path, control: dict, *, checked_sources: dict, p
             elif suffix in _ROOT_CONFIG_SUFFIXES and name != 'workspace.json':
                 add('root_config', name, '根目录散落配置文件；按 DF-02 规范业务与部署配置应统一放入 configs/ 目录。')
             elif suffix == '.py' and name != '__init__.py' and name not in registered_flows and name not in checked_sources:
-                add('root_script', name, '根目录散落 Python 脚本；请按职责迁入 flows/、operators/、data_tools/ 或清理废弃脚本。')
+                add('root_script', name, '根目录散落 Python 脚本；请按职责迁入 flows/、operators/、tests/ 或清理废弃脚本。')
             elif suffix in _ARCHIVE_SUFFIXES:
                 add('root_archive', name, '根目录存在压缩归档包；废弃代码或旧配置请直接清理，不要在项目内保留源码/配置打包归档。')
         elif item.is_dir():
             if name != 'parameters' and name not in ALLOWED_ROOT_DIRS and not (name == 'packages' and packages_approved):
-                add('root_dir', name, f'根目录存在非规范顶层目录 {name}/；按 DF-02 规范根目录仅允许标准目录（flows/、operators/、prompts/、configs/、data_tools/、notebooks/、workflows/、data/、logs/、docs/、tests/、runs/），请按职责归位或清理。')
+                add('root_dir', name, f'根目录存在非规范顶层目录 {name}/；按 DF-02 规范根目录仅允许标准目录（flows/、operators/、prompts/、configs/、workflows/、notebooks/、data/、logs/、docs/、tests/、runs/），请按职责归位或清理。')
 
     # 2. Deprecated parameters/ directory: unbound legacy files or empty leftover directory.
     param_dir = root / 'parameters'
@@ -1638,10 +1635,10 @@ def check_project_hygiene(root: Path, control: dict, *, checked_sources: dict, p
         if p.name == '__init__.py' or p.suffix == '.pyc':
             continue
         if p.suffix != '.py':
-            add('orphan_operators', rel, 'operators/ 仅存放 Python 算子模块；查看器模板请随工具迁入 data_tools/，配置请迁入 configs/。')
+            add('orphan_operators', rel, 'operators/ 仅存放 Python 算子模块；配置请迁入 configs/，非算子资源请归位或清理。')
             continue
         if _imports_interactive_ui(root / rel):
-            add('notebook_tool_in_operators', rel, 'operators/ 模块导入了 Notebook 交互库（IPython/ipywidgets），属于 Notebook 查看/分析/标注工具；按 DF-02 规范请迁入 data_tools/。')
+            add('interactive_ui_in_operators', rel, 'operators/ 模块导入了交互式界面库（IPython/ipywidgets）；算子目录仅存放纯数据计算模块。')
             continue
         # OP-L2: Private utility modules (operators/_*.py) — no 1:1 shadow mirrors and pure leaf utilities only.
         if p.stem.startswith('_'):
@@ -1753,13 +1750,10 @@ def check_project_hygiene(root: Path, control: dict, *, checked_sources: dict, p
                            line=first_line)
             )
         if not structural_only and rel not in checked_sources and not _has_declared_export(root / rel, '__demiflow_operators__'):
-            add('orphan_operators', rel, 'operators/ 模块未被已登记 Flow 使用且未声明 __demiflow_operators__；若为 Notebook 查看/分析/标注工具请迁入 data_tools/，若为废弃代码请清理。')
+            add('orphan_operators', rel, 'operators/ 模块未被已登记 Flow 使用且未声明 __demiflow_operators__；若为复用算子请声明，若为废弃代码请清理。')
 
-    # 5. data_tools/*.py automatically exposes top-level public callables as 'tool';
-    # explicit __demiflow_data_tools__ is optional (used for finer role tags).
-
-    # 5b. Public DemiFlow SDK & project self-containment boundary across code dirs.
-    for code_dir in ('flows', 'operators', 'data_tools', 'tests'):
+    # 5. Public DemiFlow SDK & project self-containment boundary across code dirs.
+    for code_dir in ('flows', 'operators', 'tests'):
         check_cross = code_dir != 'tests'
         for rel in _iter_tree_files(root, code_dir, exclude=exclude):
             p = Path(rel)

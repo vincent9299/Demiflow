@@ -444,10 +444,10 @@ def register_workflow(root, path, *, authorize=None):
 
 
 _STANDARD_PROJECT_DIRS = frozenset({
-    'flows', 'operators', 'prompts', 'configs', 'data_tools', 'workflows', 'data', 'logs', 'tests', 'docs',
+    'flows', 'operators', 'prompts', 'configs', 'workflows', 'data', 'logs', 'tests', 'docs',
 })
 _MOVE_DEST_DIRS = frozenset({
-    'flows', 'operators', 'prompts', 'configs', 'data_tools', 'workflows', 'tests', 'docs',
+    'flows', 'operators', 'prompts', 'configs', 'workflows', 'tests', 'docs',
 })
 _PROTECTED_TOP_DIRS = frozenset({'.forge', '.git', '.venv', 'runs', 'data', 'logs', 'packages'})
 _PROTECTED_ROOT_FILES = frozenset({'workspace.json', 'AGENTS.md', 'PIPELINE_SPEC.md', 'README.md'})
