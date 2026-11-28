@@ -123,6 +123,7 @@ GET_FIELDS = {
     'project-sample': ({'id', 'expected', 'version', 'binding'}, {'columns', 'offset', 'limit', 'row_id'}),
     'project-table-profile': ({'id','expected','version','binding','columns'},set()),
     'project-status': (set(), set()),
+    'audit': (set(), set()),
     'context': (set(), set()), 'changes': (set(), set()),
     'reports': (set(), {'offset', 'limit', 'cursor'}),
     'run-snapshot': ({'run_id'}, {'attempt','revision'}),
@@ -163,6 +164,7 @@ POST_FIELDS = {
     'project-dev-network': ({'workspace_id', 'expected', 'enabled'}, set()),
     'flow-register': ({'entry'}, {'params'}),
     'project-check': (set(), set()),
+    'audit-check': ({'kind', 'expected_policy'}, {'digest'}),
     'inspect': ({'entry', 'params'}, set()),
     'plan-preview': ({'entry', 'params'}, set()),
     'plan-pipeline-source': ({'basis'}, set()),
@@ -731,7 +733,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ForgeError('Capabilities accepts no query', code='invalid_request')
                 self._send(dict(contract=HTTP_CONTRACT, web_enabled=not self.server.api_only,
                     operations={'GET': sorted({*GET_FIELDS,'development-settings'}), 'POST': sorted(POST_FIELDS)},
-                    permissions={'read': True, 'inspect': True, 'runs': self.server.enable_runs,
+                    permissions={'read': True, 'inspect': True, 'audit_check': True, 'runs': self.server.enable_runs,
                                  'run_submit':self.server.enable_runs,'run_control':self.server.enable_runs or self.server.control_only,'attach':self.server.enable_runs,
                                  'project_manage': self.server.registry is not None, 'project_check': True},
                     workbench_permissions={k:self.server.permission_ceiling()[k] for k in console.CAPABILITIES},
@@ -740,7 +742,7 @@ class Handler(BaseHTTPRequestHandler):
                     analysis_connected=self.server.analysis is not None,
                     analysis_execution_profile=self.server.analysis_execution_profile(),
                     analysis_features={'annotation_definitions':True,'case_cursor':True,'catalog_profile':True,'case_media':getattr(self.server.analysis,'features',{}).get('case_media') is True,'annotation_media_basis':getattr(self.server.analysis,'features',{}).get('annotation_media_basis') is True,'case_output_groups':getattr(self.server.analysis,'features',{}).get('case_output_groups') is True,'case_review_filter':getattr(self.server.analysis,'features',{}).get('case_review_filter') is True,'notebook_history':getattr(self.server.analysis,'features',{}).get('notebook_history') is True},
-                    runtime_contract='demiflow_forge_runtime_v1',
+                    audit_contract='demiflow_forge_audit_status_v1', runtime_contract='demiflow_forge_runtime_v1',
                     limits=dict(body_bytes=BODY_BYTES, response_bytes=RESPONSE_BYTES, path_bytes=8192,
                                 page_items=100, requests=10, workers=2, queue=8, worker_wait_seconds=5)))
                 return
@@ -888,6 +890,8 @@ class Handler(BaseHTTPRequestHandler):
                         row_id=int(query['row_id']) if 'row_id' in query else None)
                 elif url.path == '/api/changes':
                     value = project_ops.workspace_changes(root)
+                elif url.path == '/api/audit':
+                    value = api.audit_status(root)
                 elif url.path == '/api/reports':
                     value = api.list_reports(root, offset=int(query.get('offset', 0)), limit=int(query.get('limit', 20)), cursor=query.get('cursor'))
                 elif name in run_http.HTTP_GET:
@@ -1116,7 +1120,7 @@ class Handler(BaseHTTPRequestHandler):
                         'config_write' if name in {'flow-register','parameter-preview','parameters-update','flow-arguments-save','project-file-save','project-file-create'} else
                         'run_control' if name in {'run-cancel','run-reconcile','run-request-reconcile','workflow-cancel','workflow-reconcile'} else
                         'attach' if name=='run-attach' else 'run_submit')
-            if name not in {'inspect','plan-preview','plan-node-detail','plan-pipeline-source','project-check','run-admission'} and not permissions[permission]:
+            if name not in {'inspect','plan-preview','plan-node-detail','plan-pipeline-source','audit-check','project-check','run-admission'} and not permissions[permission]:
                 label = {'config_write': '文件与配置写入', 'run_submit': '管线运行', 'run_control': '管线停止与控制',
                          'attach': '保留结果为输入', 'analysis_execute': '运行 Notebook',
                          'analysis_write': '保存 Notebook', 'case_annotate': 'Case 标注'}.get(permission, permission)
@@ -1184,6 +1188,10 @@ class Handler(BaseHTTPRequestHandler):
                     authority = for_http(self.server, urlsplit(self.path).path, root, 'read')
                     authority.require(root, 'read')
                     value = project_ops.check_project(root, authority=authority.bootstrap())
+                elif name == 'audit-check':
+                    authority = run_authority(self.server, self.path, root, 'read')
+                    value = project_ops.audit_check(root, kind=request['kind'], expected_policy=request['expected_policy'],
+                                                    report_digest=request.get('digest'), authority=authority.bootstrap())
                 elif name in {'workflow-start', 'workflow-cancel', 'workflow-resume', 'workflow-reconcile'}:
                     from demiflow.workbench.workflows import manager as wf_mgr
                     inv = self.server.inventory()
