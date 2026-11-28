@@ -316,9 +316,23 @@ def test_project_and_rules_meta_decoupled_without_upward_imports():
     assert proc.returncode == 0, proc.stderr
     assert 'data_tools' not in ROLE_DIRS
 
+    # Stage-2 zero-hit guard on runtime.context & facade files for retired literals.
+    checked_files = [
+        *(repo / 'demiflow' / 'forge' / 'runtime' / 'context').glob('*.py'),
+        repo / 'demiflow' / 'forge' / 'context.py',
+        repo / 'demiflow' / 'forge' / 'api_reference.py',
+    ]
+    for path in checked_files:
+        content = path.read_text(encoding='utf-8')
+        for retired in ('data_tools', 'dataskill', 'notebook_guidance'):
+            assert retired not in content, f'{retired} found in {path}'
+
 
 def test_multi_symbol_and_related_callback_contracts_reflection(tmp_path, reference, monkeypatch):
     from dataclasses import dataclass
+    import sys
+    import types
+    from typing import Protocol
 
     # 1. Multi-symbol select_apis and build_context (comma-separated, list, unqualified names).
     rows_csv = select_apis(reference, api='Dataset.fit, ModelSelection.predict')
@@ -343,6 +357,11 @@ def test_multi_symbol_and_related_callback_contracts_reflection(tmp_path, refere
     multi_md = render_context(ctx_multi)
     assert '关联公开契约：' in multi_md
 
+    # Base Dataset.fit Markdown includes untruncated trainer callback documentation on TrainingRecipe.
+    base_fit = select_apis(reference, ['Dataset.fit'])
+    base_fit_md = api_markdown(base_fit)
+    assert 'report_snapshot' in base_fit_md and 'reconcile' in base_fit_md and 'model_dir' in base_fit_md
+
     # 2. P1-2: Each of the 4 callback-bearing APIs attaches public callback contracts automatically
     #    whether queried with or without module prefix.
     for query, expected_contract in (
@@ -359,9 +378,17 @@ def test_multi_symbol_and_related_callback_contracts_reflection(tmp_path, refere
         md = api_markdown(single)
         assert expected_contract in md
 
-    # 3. Reflective extraction of ManagedFitContext / FitRequest / FitResult when exported in public SDK
-    #    (zero hardcoded private module paths).
+    # 3. Two-hop reflective extraction across a lazy `demiflow.training` public facade and `TrainingRecipe`
+    #    type annotations (Dataset.fit -> TrainingRecipe -> TrainerProtocol -> FitRequest / ManagedFitContext /
+    #    FitResult / unseeded CheckpointArtifact), with zero hardcoded internal private paths.
     import demiflow.data as data_mod
+
+    @dataclass(frozen=True)
+    class CheckpointArtifact:
+        """Unseeded 3rd-hop artifact contract referenced by FitResult."""
+        step: int
+        model_format: str
+        files: dict
 
     @dataclass(frozen=True)
     class FitRequest:
@@ -375,11 +402,14 @@ def test_multi_symbol_and_related_callback_contracts_reflection(tmp_path, refere
         """Public training result summarizing delivered checkpoints."""
         instance_id: str
         fit_key: str
-        snapshots: tuple
+        snapshots: tuple[CheckpointArtifact, ...]
         final_step: int
 
     class ManagedFitContext:
         """Managed training worker context exposing model_dir and snapshot reporting."""
+        work_dir: str
+        model_dir: str
+
         def report_snapshot(self, snapshot=None, *, step=None, files=None, resume_files=None):
             """Report a saved optimizer step checkpoint inside model_dir."""
 
@@ -389,21 +419,50 @@ def test_multi_symbol_and_related_callback_contracts_reflection(tmp_path, refere
         def check_cancelled(self):
             """Raise if the managed training job was cancelled or timed out."""
 
-    for cls in (FitRequest, FitResult, ManagedFitContext):
-        cls.__module__ = 'demiflow.data'
-        monkeypatch.setattr(data_mod, cls.__name__, cls, raising=False)
-    monkeypatch.setattr(data_mod, '__all__', [*data_mod.__all__, 'FitRequest', 'FitResult', 'ManagedFitContext'])
+    class TrainerProtocol(Protocol):
+        """Two-hop callback protocol referenced on TrainingRecipe.trainer."""
+        def __call__(self, request: FitRequest, context: ManagedFitContext) -> FitResult: ...
 
-    fit_rows = select_apis(reference, api='Dataset.fit')
+    lazy_exports = {
+        'FitRequest': FitRequest,
+        'FitResult': FitResult,
+        'ManagedFitContext': ManagedFitContext,
+        'TrainerProtocol': TrainerProtocol,
+        'CheckpointArtifact': CheckpointArtifact,
+    }
+    for cls in lazy_exports.values():
+        cls.__module__ = 'demiflow.training'
+
+    def _lazy_getattr(name):
+        if name not in lazy_exports:
+            raise AttributeError(name)
+        return lazy_exports[name]
+
+    training_mod = types.ModuleType('demiflow.training')
+    training_mod.__all__ = list(lazy_exports)
+    training_mod.__getattr__ = _lazy_getattr  # Simulates lazy _EXPORTS facade
+    monkeypatch.setitem(sys.modules, 'demiflow.training', training_mod)
+    monkeypatch.setitem(data_mod.TrainingRecipe.__annotations__, 'trainer', 'TrainerProtocol')
+
+    fit_rows = select_apis(reference, ['Dataset.fit'])
     assert len(fit_rows) == 1
     fit_related = {c['id']: c for c in fit_rows[0]['related_contracts']}
-    for pub_id in ('demiflow.data:ManagedFitContext', 'demiflow.data:FitRequest', 'demiflow.data:FitResult'):
+    for pub_id in (
+        'demiflow.training:ManagedFitContext',
+        'demiflow.training:FitRequest',
+        'demiflow.training:FitResult',
+        'demiflow.training:TrainerProtocol',
+        'demiflow.training:CheckpointArtifact',
+        'demiflow.data:TrainingRecipe',
+        'demiflow.data:PredictorSpec',
+    ):
         assert pub_id in fit_related, fit_related.keys()
-    assert any(m.startswith('report_snapshot(') for m in fit_related['demiflow.data:ManagedFitContext'].get('members', ()))
-    req_fields = {f['name'] for f in fit_related['demiflow.data:FitRequest'].get('fields', ())}
+    assert any(m.startswith('report_snapshot(') for m in fit_related['demiflow.training:ManagedFitContext'].get('members', ()))
+    req_fields = {f['name'] for f in fit_related['demiflow.training:FitRequest'].get('fields', ())}
     assert {'project_id', 'inputs', 'semantics'} <= req_fields
     fit_md = api_markdown(fit_rows)
-    assert 'ManagedFitContext' in fit_md and 'report_snapshot(' in fit_md and 'FitRequest' in fit_md and 'FitResult' in fit_md
+    for expected_token in ('ManagedFitContext', 'report_snapshot(', 'FitRequest', 'FitResult', 'CheckpointArtifact'):
+        assert expected_token in fit_md
 
 
 def test_collect_project_facts_and_role_based_assemble_context(tmp_path, reference):

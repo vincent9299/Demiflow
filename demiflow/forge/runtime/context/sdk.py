@@ -2,18 +2,30 @@
 from __future__ import annotations
 
 import ast
+from collections import deque
 import dataclasses
 from hashlib import sha256
 import importlib
 import inspect
 from pathlib import Path
 import re
+import sys
+import typing
 from typing import Any, Sequence
 
-from demiflow.forge.platform import PUBLIC_MODULES, _origin, _public_export, _signature, content_digest, discover_catalog
+from demiflow.forge.platform import (
+    LIMITS,
+    PUBLIC_MODULES,
+    _origin,
+    _signature,
+    content_digest,
+    discover_catalog,
+    inspect_modules,
+    limits_with,
+)
 from demiflow.forge.platform_environment import read_bounded
 from demiflow.forge.schema import ForgeError, canonical
-from .rules_meta import SDK_MODULES
+from .rules_meta import SDK_MODULES, discover_public_sdk_modules
 
 MODULES = SDK_MODULES
 REFERENCE_BYTES = 2 * 1024**2
@@ -33,20 +45,26 @@ _PROJECT_SCAN_DIRS = ('flows', 'operators')
 _PROJECT_SCAN_MAX_FILES = 64
 _PROJECT_SCAN_MAX_BYTES = 512 * 1024
 
-# Priority public contract names for high-value callback-bearing flow APIs (P1-2).
-# Actual resolution is 100% reflective against the loaded public SDK catalogue & PUBLIC_MODULES.__all__,
+# Priority public contract names for callback-bearing flow APIs (P1-2).
+# Resolution is 100% reflective against public SDK modules (`__all__` & inspected catalogue)
+# plus 2-hop type/annotation/docstring traversal (e.g. Dataset.fit -> TrainingRecipe -> trainer contracts),
 # with zero hardcoded internal/private module paths.
 _RELATED_CONTRACT_SEEDS: dict[str, tuple[str, ...]] = {
     'Dataset.fit': (
-        'ManagedFitContext', 'FitRequest', 'FitResult', 'TrainingSnapshotRef',
-        'FixedDatasetRef', 'TrainingRecipe', 'PredictorSpec', 'FitRef', 'ModelSelection',
+        'ManagedFitContext', 'FitContext', 'TrainerContext',
+        'FitRequest', 'FitResult', 'TrainingSnapshotRef',
+        'FixedDatasetRef', 'ProjectObject', 'CheckpointSpec',
+        'TrainingRecipe', 'PredictorSpec', 'FitRef', 'ModelSelection',
     ),
     'MaterializedDataset.fit': (
-        'ManagedFitContext', 'FitRequest', 'FitResult', 'TrainingSnapshotRef',
-        'FixedDatasetRef', 'TrainingRecipe', 'PredictorSpec', 'FitRef', 'ModelSelection',
+        'ManagedFitContext', 'FitContext', 'TrainerContext',
+        'FitRequest', 'FitResult', 'TrainingSnapshotRef',
+        'FixedDatasetRef', 'ProjectObject', 'CheckpointSpec',
+        'TrainingRecipe', 'PredictorSpec', 'FitRef', 'ModelSelection',
     ),
     'ModelSelection.predict': (
-        'PredictorSpec', 'PredictorContext', 'TrainingSnapshotRef', 'ModelSelection', 'FitRef',
+        'PredictorSpec', 'PredictorContext', 'ModelSnapshot',
+        'TrainingSnapshotRef', 'ProjectObject', 'ModelSelection', 'FitRef',
     ),
     'Dataset.reduce_by_key': (
         'ReducerContext', 'ReduceSpec', 'AggregateFnV2',
@@ -73,6 +91,13 @@ _RELATED_CONTRACT_SEEDS: dict[str, tuple[str, ...]] = {
     ),
 }
 
+# Public domain modules whose `__all__` contract classes belong to a flow API's callback surface.
+_RELATED_PUBLIC_DOMAIN_MODULES: dict[str, tuple[str, ...]] = {
+    'Dataset.fit': ('demiflow.training',),
+    'MaterializedDataset.fit': ('demiflow.training',),
+    'ModelSelection.predict': ('demiflow.training',),
+}
+
 _CALLBACK_PORT_HINTS: dict[tuple[str, str], str] = {
     ('Dataset.reduce_by_key', 'reducer'): (
         'reducer(accumulator, row, **fn_kwargs) -> accumulator：按分组键保序折叠行；'
@@ -92,7 +117,8 @@ _CALLBACK_PORT_HINTS: dict[tuple[str, str], str] = {
 
 _EXCLUDED_CONTRACT_TOKENS = frozenset({
     'Dataset', 'MaterializedDataset', 'Any', 'Callable', 'Mapping', 'Sequence',
-    'Optional', 'Iterable', 'Iterator', 'Path', 'PurePosixPath', 'Object', 'Dict', 'List', 'Tuple',
+    'Optional', 'Iterable', 'Iterator', 'Path', 'PurePosixPath', 'Object',
+    'Dict', 'List', 'Tuple', 'Protocol', 'TypeAlias', 'Union', 'Literal',
 })
 
 
@@ -244,9 +270,19 @@ def sdk_identity(catalog):
 
 
 def build_reference():
-    catalog = discover_catalog(MODULES, limits={'timeout_seconds': 30, 'catalog_bytes': REFERENCE_BYTES})
+    scoped = tuple(m for m in MODULES if m in PUBLIC_MODULES)
+    catalog = discover_catalog(scoped, limits={'timeout_seconds': 30, 'catalog_bytes': REFERENCE_BYTES})
     if not catalog['inspection_complete']:
         raise ForgeError('Native SDK API catalogue is incomplete', code='resource_limit')
+    # If a newly introduced public top-level SDK module (such as `demiflow.training`) exists
+    # under SDK_ROOT with `__all__` before `PUBLIC_MODULES` is updated, include its public symbols.
+    extra_public = [m for m in discover_public_sdk_modules(include_unlisted=True) if m not in catalog['modules']]
+    if extra_public:
+        extra_cat = inspect_modules(extra_public, SDK_ROOT, limits_with({'catalog_bytes': REFERENCE_BYTES}))
+        if extra_cat.get('inspection_complete'):
+            merged_mods = sorted({*catalog['modules'], *extra_cat['modules']})
+            merged_objs = sorted([*catalog['objects'], *extra_cat['objects']], key=lambda entry: entry['id'])
+            catalog = {**catalog, 'modules': merged_mods, 'objects': merged_objs}
     return dict(catalog=catalog, catalog_id=content_digest(catalog), sdk_revision=sdk_identity(catalog))
 
 
@@ -258,26 +294,81 @@ def _first_doc_line(text, limit=120):
     return ''
 
 
-def _resolve_live_public_object(mod_name: str, sym_name: str):
-    """Safely resolve a top-level exported object strictly from PUBLIC_MODULES (`__all__`)."""
-    if mod_name not in PUBLIC_MODULES or '.' in sym_name or sym_name.startswith('_'):
+def _is_public_sdk_module_name(mod_name: str) -> bool:
+    return mod_name in PUBLIC_MODULES or mod_name in MODULES or mod_name == 'demiflow.training'
+
+
+def _iter_public_sdk_modules(catalog: dict | None = None) -> tuple[str, ...]:
+    """Yield ordered public SDK module names (`MODULES`, `demiflow.training`, `PUBLIC_MODULES`, and public top facades)."""
+    ordered: list[str] = []
+
+    def add(name: str):
+        if name and name not in ordered and _is_public_sdk_module_name(name):
+            ordered.append(name)
+
+    for m in discover_public_sdk_modules(include_unlisted=True):
+        add(m)
+    if catalog:
+        for m in catalog.get('modules', ()):
+            add(m)
+    for m in PUBLIC_MODULES:
+        if m != 'demiflow':
+            add(m)
+    # Support dynamically loaded or monkeypatched public `demiflow.<facade>` modules with explicit `__all__`.
+    for loaded_name, loaded_mod in list(sys.modules.items()):
+        if loaded_mod is None or not _is_public_sdk_module_name(loaded_name):
+            continue
+        if isinstance(vars(loaded_mod).get('__all__'), (list, tuple)):
+            add(loaded_name)
+    add('demiflow')
+    return tuple(ordered)
+
+
+def _import_verified_public_module(mod_name: str):
+    if not _is_public_sdk_module_name(mod_name):
         return None
     try:
         module = importlib.import_module(mod_name)
-        mod_file = vars(module).get('__file__')
-        if not mod_file or Path(mod_file).is_symlink() or not Path(mod_file).resolve().is_relative_to(SDK_ROOT):
+    except Exception:
+        return None
+    mod_file = vars(module).get('__file__')
+    if mod_file:
+        try:
+            p = Path(mod_file)
+            if p.is_symlink() or not p.resolve().is_relative_to(SDK_ROOT):
+                return None
+        except OSError:
             return None
-        exported = vars(module).get('__all__')
-        if not isinstance(exported, (list, tuple)) or sym_name not in exported:
+    return module
+
+
+def _resolve_live_public_object(mod_name: str, sym_name: str):
+    """Safely resolve an exported object from a public SDK module (`__all__`), supporting lazy `__getattr__`."""
+    if not sym_name or sym_name.startswith('_'):
+        return None
+    module = _import_verified_public_module(mod_name)
+    if module is None:
+        return None
+    top_name, _, member = sym_name.partition('.')
+    exported = vars(module).get('__all__')
+    if not isinstance(exported, (list, tuple)) or top_name not in exported:
+        return None
+    try:
+        obj = getattr(module, top_name, None)
+        if obj is None:
             return None
-        return _public_export(module, sym_name, SDK_ROOT)
+        if member:
+            if '.' in member or member.startswith('_'):
+                return None
+            obj = getattr(obj, member, None)
+        return obj
     except Exception:
         return None
 
 
 def _public_symbol_directory(catalog: dict, by_id: dict[str, dict]) -> dict[str, str]:
     """Map short public symbol names (`TrainingRecipe`, `ManagedFitContext`, ...) to canonical `module:Symbol` IDs."""
-    mod_order = (*MODULES, *(m for m in PUBLIC_MODULES if m not in MODULES and m != 'demiflow'), 'demiflow')
+    mod_order = _iter_public_sdk_modules(catalog)
     rank = {m: i for i, m in enumerate(mod_order)}
     mapping: dict[str, tuple[int, str]] = {}
 
@@ -294,18 +385,12 @@ def _public_symbol_directory(catalog: dict, by_id: dict[str, dict]) -> dict[str,
         if sym not in mapping or prio < mapping[sym][0]:
             mapping[sym] = (prio, sym_id)
 
-    # Also reflect live __all__ exports across PUBLIC_MODULES (zero private module imports)
-    # so newly exported callback contracts (e.g. ManagedFitContext, FitRequest, FitResult, VLLMService)
-    # are discovered even if outside cached 5-module test fixtures.
     for mod_name in mod_order:
-        if mod_name not in PUBLIC_MODULES:
+        module = _import_verified_public_module(mod_name)
+        if module is None:
             continue
-        try:
-            module = importlib.import_module(mod_name)
-            exported = vars(module).get('__all__')
-            if not isinstance(exported, (list, tuple)):
-                continue
-        except Exception:
+        exported = vars(module).get('__all__')
+        if not isinstance(exported, (list, tuple)):
             continue
         prio = rank.get(mod_name, 999)
         for name in exported:
@@ -330,8 +415,8 @@ def _clean_type_label(raw: Any) -> str:
     return text[:120]
 
 
-def _reflect_public_contract(sym_id: str, by_id: dict[str, dict], *, doc_limit: int = 360) -> dict | None:
-    """Build a compact public contract descriptor (signature, fields, public members, docstring) via reflection."""
+def _reflect_public_contract(sym_id: str, by_id: dict[str, dict], *, doc_limit: int = 960) -> dict | None:
+    """Build a public contract descriptor (signature, fields, public members, docstring) via reflection."""
     mod_name, _, sym_name = sym_id.partition(':')
     cat_item = by_id.get(sym_id)
     live_obj = _resolve_live_public_object(mod_name, sym_name)
@@ -384,24 +469,40 @@ def _reflect_public_contract(sym_id: str, by_id: dict[str, dict], *, doc_limit: 
                     'type': _clean_type_label(f.type),
                     'required': req,
                 })
-        elif parameters:
-            for p in parameters[:20]:
-                name = p.get('name', '')
-                if not name or name in {'self', 'cls'} or name.startswith('_'):
+        else:
+            # Also reflect Protocol / plain class type annotations (e.g. FitContext.work_dir, FitContext.model_dir).
+            ann_fields: dict[str, Any] = {}
+            for cls in reversed(type.__getattribute__(live_obj, '__mro__')[:4]):
+                if cls in (object, typing.Generic) or getattr(cls, '__name__', '') == 'Protocol':
                     continue
-                entry: dict[str, Any] = {'name': name, 'required': bool(p.get('required', False))}
-                if p.get('annotation'):
-                    entry['type'] = _clean_type_label(p['annotation'])
-                fields.append(entry)
+                cls_ann = type.__getattribute__(cls, '__dict__').get('__annotations__')
+                if isinstance(cls_ann, dict):
+                    ann_fields.update(cls_ann)
+            if ann_fields:
+                for a_name, a_type in list(ann_fields.items())[:20]:
+                    if a_name.startswith('_'):
+                        continue
+                    fields.append({'name': a_name, 'type': _clean_type_label(a_type), 'required': True})
+            elif parameters:
+                for p in parameters[:20]:
+                    name = p.get('name', '')
+                    if not name or name in {'self', 'cls'} or name.startswith('_'):
+                        continue
+                    entry: dict[str, Any] = {'name': name, 'required': bool(p.get('required', False))}
+                    if p.get('annotation'):
+                        entry['type'] = _clean_type_label(p['annotation'])
+                    fields.append(entry)
 
-        # Reflect own public methods and properties (e.g. report_snapshot, report_progress, fit_key, select)
+        # Reflect own public methods and properties (including `__call__` on callback Protocols).
         seen_members: set[str] = set()
         for cls in type.__getattribute__(live_obj, '__mro__')[:4]:
-            if cls is object:
+            if cls in (object, typing.Generic) or getattr(cls, '__name__', '') == 'Protocol':
                 continue
             ns = type.__getattribute__(cls, '__dict__')
             for m_name, m_val in ns.items():
-                if m_name.startswith('_') or m_name in seen_members:
+                if m_name in seen_members:
+                    continue
+                if m_name != '__call__' and m_name.startswith('_'):
                     continue
                 seen_members.add(m_name)
                 if isinstance(m_val, property):
@@ -430,7 +531,6 @@ def _reflect_public_contract(sym_id: str, by_id: dict[str, dict], *, doc_limit: 
                 entry['type'] = _clean_type_label(p['annotation'])
             fields.append(entry)
 
-    # Also pick up catalog member records when live_obj wasn't imported (e.g. synthetic catalog in tests)
     if not members and '.' not in sym_name:
         prefix = f'{sym_id}.'
         for sub_id, sub_item in sorted(by_id.items()):
@@ -496,51 +596,164 @@ def _extract_referenced_tokens(text: str) -> list[str]:
     return tokens
 
 
+def _extract_live_object_tokens(live_obj: Any) -> list[str]:
+    """Extract all type/contract identifier names from a live public class/callable's annotations, fields, and methods."""
+    if live_obj is None:
+        return []
+    chunks: list[str] = []
+
+    def visit_annotation(ann: Any, depth: int = 0):
+        if ann is None or depth > 6:
+            return
+        if isinstance(ann, str):
+            chunks.append(ann)
+            return
+        if isinstance(ann, type):
+            name = getattr(ann, '__name__', '')
+            if name and name[0].isupper():
+                chunks.append(name)
+            return
+        chunks.append(str(ann))
+        for arg in typing.get_args(ann):
+            if isinstance(arg, (list, tuple)):
+                for sub in arg:
+                    visit_annotation(sub, depth + 1)
+            else:
+                visit_annotation(arg, depth + 1)
+
+    if isinstance(live_obj, type):
+        raw_doc = type.__getattribute__(live_obj, '__dict__').get('__doc__')
+        if isinstance(raw_doc, str):
+            chunks.append(raw_doc)
+        if dataclasses.is_dataclass(live_obj):
+            for f in dataclasses.fields(live_obj)[:24]:
+                visit_annotation(f.type)
+        for cls in type.__getattribute__(live_obj, '__mro__')[:4]:
+            if cls in (object, typing.Generic):
+                continue
+            ns = type.__getattribute__(cls, '__dict__')
+            cls_ann = ns.get('__annotations__')
+            if isinstance(cls_ann, dict):
+                for v in cls_ann.values():
+                    visit_annotation(v)
+            for m_name, m_val in ns.items():
+                if m_name != '__call__' and m_name.startswith('_'):
+                    continue
+                fn = m_val.__func__ if isinstance(m_val, (staticmethod, classmethod)) else m_val
+                if callable(fn):
+                    m_doc = getattr(fn, '__doc__', None)
+                    if isinstance(m_doc, str):
+                        chunks.append(m_doc)
+                    fn_ann = getattr(fn, '__annotations__', None)
+                    if isinstance(fn_ann, dict):
+                        for v in fn_ann.values():
+                            visit_annotation(v)
+                    try:
+                        chunks.append(str(inspect.signature(fn, eval_str=False, follow_wrapped=False)))
+                    except (TypeError, ValueError):
+                        pass
+    elif callable(live_obj):
+        c_doc = getattr(live_obj, '__doc__', None)
+        if isinstance(c_doc, str):
+            chunks.append(c_doc)
+        fn_ann = getattr(live_obj, '__annotations__', None)
+        if isinstance(fn_ann, dict):
+            for v in fn_ann.values():
+                visit_annotation(v)
+        try:
+            chunks.append(str(inspect.signature(live_obj, eval_str=False, follow_wrapped=False)))
+        except (TypeError, ValueError):
+            pass
+
+    return _extract_referenced_tokens('\n'.join(chunks))
+
+
 def _related_public_contracts(symbol_id: str, item: dict, catalog: dict, by_id: dict[str, dict],
                               *, exclude_ids: set[str], budget_bytes: int) -> list[dict]:
-    """Reflectively discover and format callback & value public contracts for an explicit --api query."""
+    """Reflectively discover and format 1-hop & 2-hop callback/value public contracts for an explicit --api query."""
     if budget_bytes <= 256:
         return []
     short_sym = symbol_id.partition(':')[2]
     is_seeded = short_sym in _RELATED_CONTRACT_SEEDS
     semantics = item.get('native_semantics') or {}
     ports = semantics.get('callable_ports') or ()
-    # Attach related contracts for seeded flow APIs and callable-bearing flow operations,
-    # keeping plain leaf class queries (e.g. ObjectRef, RunContext) concise.
     if not is_seeded and not ports:
         return []
 
     pub_dir = _public_symbol_directory(catalog, by_id)
     candidate_ids: list[str] = []
 
-    def add_candidate_name(name: str):
-        resolved = pub_dir.get(name)
-        if resolved and resolved != symbol_id and resolved not in candidate_ids:
-            candidate_ids.append(resolved)
+    def add_candidate_id(resolved: str | None) -> bool:
+        if not resolved or resolved == symbol_id or resolved in candidate_ids:
+            return False
+        candidate_ids.append(resolved)
+        return True
 
-    # 1. Seeded priority callback contract names (resolved reflectively against public SDK).
+    def add_candidate_name(name: str) -> str | None:
+        resolved = pub_dir.get(name)
+        if add_candidate_id(resolved):
+            return resolved
+        return pub_dir.get(name)
+
+    # 1. Domain-specific public module exports (e.g. `demiflow.training.__all__` for Dataset.fit / predict).
+    for dom_mod in _RELATED_PUBLIC_DOMAIN_MODULES.get(short_sym, ()):
+        module = _import_verified_public_module(dom_mod)
+        exported = vars(module).get('__all__') if module is not None else None
+        if isinstance(exported, (list, tuple)):
+            for exp_name in exported:
+                if isinstance(exp_name, str) and not exp_name.startswith('_') and not exp_name.endswith(('Error', 'Warning')):
+                    add_candidate_id(pub_dir.get(exp_name) or f'{dom_mod}:{exp_name}')
+
+    # 2. Seeded priority callback contract names (resolved reflectively against public SDK).
     for name in _RELATED_CONTRACT_SEEDS.get(short_sym, ()):
         add_candidate_name(name)
 
-    # 2. Reflective scan of target signature, parameter/return annotations, and docstring.
-    sig_text = (item.get('signature') or {}).get('text') or ''
-    doc_text = (item.get('documentation') or {}).get('text') or ''
-    for tok in _extract_referenced_tokens(sig_text + '\n' + doc_text):
-        add_candidate_name(tok)
-        if '.' in tok:
-            add_candidate_name(tok.split('.', 1)[0])
+    # 3. True multi-hop BFS reflective traversal over signatures, live annotations, fields, methods, and docstrings
+    #    (Hop 0: Dataset.fit -> Hop 1: TrainingRecipe -> Hop 2: TrainerProtocol / trainer -> Hop 3: FitRequest / ManagedFitContext / FitResult / TrainingSnapshotRef).
+    max_hops = 3
+    queue: deque[tuple[str, int]] = deque([(symbol_id, 0)])
+    for cid in list(candidate_ids):
+        queue.append((cid, 1))
+    visited_hops: set[str] = set()
 
-    # 3. One-hop reflective expansion on directly referenced value-contract classes
-    #    (e.g. Dataset.fit -> TrainingRecipe -> trainer annotations/docstring -> ManagedFitContext/FitRequest/FitResult).
-    initial_snapshot = list(candidate_ids)
-    for cid in initial_snapshot[:4]:
-        c_item = by_id.get(cid)
-        if c_item is None or c_item.get('kind') != 'class':
+    while queue:
+        cur_id, depth = queue.popleft()
+        if cur_id in visited_hops or depth > max_hops:
             continue
-        c_sig = (c_item.get('signature') or {}).get('text') or ''
-        c_doc = (c_item.get('documentation') or {}).get('text') or ''
-        for tok in _extract_referenced_tokens(c_sig + '\n' + c_doc):
-            add_candidate_name(tok)
+        visited_hops.add(cur_id)
+
+        tokens: list[str] = []
+        c_item = by_id.get(cur_id)
+        if c_item is not None:
+            if depth > 0 and c_item.get('kind') not in {'class', 'function', 'method'}:
+                continue
+            c_sig = (c_item.get('signature') or {}).get('text') or ''
+            c_doc = (c_item.get('documentation') or {}).get('text') or ''
+            tokens.extend(_extract_referenced_tokens(c_sig + '\n' + c_doc))
+
+        mod_part, _, sym_part = cur_id.partition(':')
+        live_obj = _resolve_live_public_object(mod_part, sym_part)
+        if live_obj is not None:
+            for tok in _extract_live_object_tokens(live_obj):
+                if tok not in tokens:
+                    tokens.append(tok)
+
+        if depth == max_hops:
+            continue
+
+        for tok in tokens:
+            for variant in ((tok, tok.split('.', 1)[0]) if '.' in tok else (tok,)):
+                resolved = add_candidate_name(variant)
+                if resolved and resolved not in visited_hops:
+                    queue.append((resolved, depth + 1))
+
+    # Avoid redundant `Class.method` entries when the owning `Class` contract is already included.
+    class_set = {cid for cid in candidate_ids if '.' not in cid.partition(':')[2]}
+    filtered_candidates = [
+        cid for cid in candidate_ids
+        if '.' not in cid.partition(':')[2]
+        or f"{cid.partition(':')[0]}:{cid.partition(':')[2].split('.', 1)[0]}" not in class_set
+    ]
 
     contracts: list[dict] = []
     remaining = budget_bytes
@@ -566,19 +779,25 @@ def _related_public_contracts(symbol_id: str, item: dict, catalog: dict, by_id: 
             remaining -= size
             contracts.append(port_row)
 
-    # 5. Resolved public SDK contract classes/functions.
-    for cid in candidate_ids:
+    # 5. Resolved public SDK contract classes/protocols/functions.
+    for cid in filtered_candidates:
         if cid in exclude_ids and len(exclude_ids) > 1:
             continue
-        reflected = _reflect_public_contract(cid, by_id, doc_limit=360)
+        reflected = _reflect_public_contract(cid, by_id, doc_limit=1100)
         if reflected is None:
             continue
         size = len(canonical(reflected)) + 1
         if size > remaining:
-            continue
+            # Retry with compact doc limit when tight on budget so trailing contracts still fit.
+            reflected = _reflect_public_contract(cid, by_id, doc_limit=360)
+            if reflected is None:
+                continue
+            size = len(canonical(reflected)) + 1
+            if size > remaining:
+                continue
         remaining -= size
         contracts.append(reflected)
-        if len(contracts) >= 8:
+        if len(contracts) >= 14:
             break
 
     return contracts
@@ -612,7 +831,7 @@ def select_apis(reference, api=None, *, apis=None, extra_apis=(), maximum=20 * 1
 
     if explicit:
         target_symbols = tuple(dict.fromkeys(resolve_api_symbol(sel, catalog, by_id) for sel in selectors))
-        per_doc_limit = max(1200, (maximum // max(1, len(target_symbols))) // 2)
+        per_doc_limit = max(1200, min(6000, (maximum // max(1, len(target_symbols))) // 2))
     else:
         target_symbols = ESSENTIAL
         per_doc_limit = 720
@@ -632,7 +851,7 @@ def select_apis(reference, api=None, *, apis=None, extra_apis=(), maximum=20 * 1
 
     if explicit:
         requested_set = set(target_symbols)
-        per_contract_budget = max(512, remaining // max(1, len(rows)))
+        per_contract_budget = max(512, (remaining - 64) // max(1, len(rows)))
         for row in rows:
             symbol = row['id']
             related = _related_public_contracts(
@@ -641,13 +860,13 @@ def select_apis(reference, api=None, *, apis=None, extra_apis=(), maximum=20 * 1
                 catalog,
                 by_id,
                 exclude_ids=requested_set,
-                budget_bytes=min(remaining, per_contract_budget, 8 * 1024),
+                budget_bytes=min(max(0, remaining - 64), per_contract_budget, 12 * 1024),
             )
+            while related and len(canonical(related)) + 32 > remaining:
+                related.pop()
             if related:
-                extra_size = len(canonical(related)) + 32
-                if extra_size <= remaining:
-                    row['related_contracts'] = related
-                    remaining -= extra_size
+                row['related_contracts'] = related
+                remaining -= len(canonical(related)) + 32
     elif extra_apis:
         extra_doc_limit = min(max(maximum // 4, 2048), 2800)
         allowed_modules = set(catalog.get('modules', ()))
@@ -693,7 +912,7 @@ def api_markdown(apis):
                         f"{f['name']}"
                         + (f": {f['type']}" if f.get('type') else '')
                         + ('' if f.get('required') else '?')
-                        for f in rel['fields'][:12]
+                        for f in rel['fields'][:14]
                     ]
                     facts += '\n      字段契约：' + '、'.join(f_parts)
                 if rel.get('members'):
@@ -701,7 +920,7 @@ def api_markdown(apis):
                 if rel.get('documentation'):
                     first_lines = ' '.join(line.strip() for line in rel['documentation'].splitlines() if line.strip())
                     if first_lines:
-                        facts += '\n      说明：' + first_lines[:280] + ('…' if len(first_lines) > 280 else '')
+                        facts += '\n      说明：' + first_lines[:900] + ('…' if len(first_lines) > 900 else '')
         rows.append(facts)
     return '\n\n'.join(rows)
 
@@ -713,7 +932,9 @@ def module_symbol_index(reference):
         return {}
     essential = set(ESSENTIAL)
     by_id = {item['id']: item for item in catalog['objects']}
-    grouped = {mod: [] for mod in MODULES if mod in catalog.get('modules', ())}
+    cat_modules = tuple(catalog.get('modules', ()))
+    ordered_mods = tuple(dict.fromkeys((*MODULES, *(m for m in cat_modules if m not in MODULES))))
+    grouped = {mod: [] for mod in ordered_mods if mod in cat_modules}
     for item in catalog['objects']:
         if item.get('origin', {}).get('kind') != 'platform':
             continue
@@ -742,7 +963,7 @@ def flow_api_summaries(reference, *, exclude_ids=(), maximum=8 * 1024):
         return []
     excluded = set(exclude_ids)
     by_id = {item['id']: item for item in catalog['objects']}
-    allowed_modules = set(MODULES)
+    allowed_modules = {*MODULES, *catalog.get('modules', ())}
     rows, remaining = [], maximum
     for item in sorted(catalog['objects'], key=lambda entry: entry['id']):
         if item.get('origin', {}).get('kind') != 'platform':
@@ -776,7 +997,7 @@ def discover_project_sdk_symbols(root, reference, *, exclude=()):
     if not root.is_dir():
         return ()
     essential = set(ESSENTIAL)
-    allowed_modules = {mod for mod in MODULES if mod in catalog.get('modules', ())}
+    allowed_modules = set(catalog.get('modules', ()))
     by_id = {item['id']: item for item in catalog['objects']}
     valid_ids = set()
     method_candidates = {}

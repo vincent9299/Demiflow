@@ -1,7 +1,4 @@
-"""Role-based engineering context assembly for developer and readonly review sessions (`runtime.context.assemble`).
-
-Zero Notebook / Cell / data_tools / dataskill concepts.
-"""
+"""Role-based engineering context assembly for developer and readonly review sessions (`runtime.context.assemble`)."""
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass

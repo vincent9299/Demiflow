@@ -1,7 +1,6 @@
 """Shared project, input-table, dependency, rule, and SDK context facts (`runtime.context.facts`).
 
-Zero Notebook / Cell / data_tools / dataskill concepts and zero upward imports
-into `pipeline_check`, `development`, `project_rules`, or `workbench`.
+Zero upward imports into `pipeline_check`, `development`, `project_rules`, or `workbench`.
 """
 from __future__ import annotations
 
