@@ -1,25 +1,25 @@
 """Packaged authoring rules and independent source-layout diagnostics."""
 import ast
-from hashlib import sha256
 import importlib.util
 import json
 from pathlib import Path
 import re
 import sys
 
-from .platform import content_digest
 from .platform_environment import read_bounded
+from .runtime.context.rules_meta import (
+    ALLOWED_ROOT_DIRS,
+    GUIDE_DIGEST,
+    GUIDE_RESOURCE,
+    ROLE_DIRS,
+    ROLE_TOPICS,
+    RULES_ID,
+    TOPICS,
+    guidance,
+)
 from .schema import ForgeError
 
 
-ROLE_DIRS = ('flows', 'operators', 'prompts', 'configs', 'workflows')
-ALLOWED_ROOT_DIRS = frozenset({
-    'flows', 'operators', 'prompts', 'configs', 'workflows',
-    'notebooks', 'data', 'logs', 'docs', 'tests', 'runs',
-})
-ROLE_TOPICS = {'flows': 'flow', 'operators': 'operator', 'prompts': 'prompt', 'workflows': 'workflow'}
-TOPICS = tuple(ROLE_TOPICS.values())
-GUIDE_RESOURCE = 'standards/pipeline-authoring.md'
 _IGNORED_NAMES = frozenset({
     '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache',
     '.ipynb_checkpoints', '.DS_Store',
@@ -40,40 +40,6 @@ _LOCAL_CODE_PACKAGES = frozenset({'flows', 'operators', 'tests'})
 _PIPELINE_ROLE_SEGMENTS = frozenset({'flows', 'operators'})
 _INTERNAL_DEMIFLOW_SUBPACKAGES = frozenset({'workbench', 'forge', 'services'})
 _SITE_DIR_MARKERS = ('site-packages', 'dist-packages', 'lib-dynload')
-
-
-def _read_guide():
-    path = Path(__file__).parent / GUIDE_RESOURCE
-    raw = read_bounded(path, 64 * 1024)
-    sections = re.split(r'^## (\w+)\s*$', raw.decode(), flags=re.MULTILINE)
-    if tuple(sections[1::2]) != ('core', *TOPICS):
-        raise ForgeError('Authoring guide has invalid topic headings')
-    rules, notes = [], []
-    for topic, body in zip(sections[1::2], sections[2::2]):
-        items = re.split(r'^### ([^\n]+)$', body, flags=re.MULTILINE)
-        for heading, text in zip(items[1::2], items[2::2]):
-            source = f'{GUIDE_RESOURCE}#{topic}'
-            if heading == '建议与示例':
-                notes.append(dict(topic=topic, text=text.strip(), source=source))
-            elif re.fullmatch(r'DF-\d{2}', heading):
-                if any(rule['id'] == heading for rule in rules):
-                    raise ForgeError('Duplicate authoring rule: ' + heading)
-                rules.append(dict(topic=topic, id=heading, text=text.strip(), source=source))
-            else:
-                raise ForgeError('Unknown authoring guide heading: ' + heading)
-    return rules, notes, sha256(raw).hexdigest()
-
-
-_RULES, _NOTES, GUIDE_DIGEST = _read_guide()
-RULES_ID = content_digest([(item['id'], item['text']) for item in _RULES])
-
-
-def guidance(*, topics=()):
-    selected = {'core', *topics}
-    if selected.difference(('core', *TOPICS)):
-        raise ForgeError('Unknown authoring topic', code='invalid_request')
-    return ([dict(item) for item in _RULES if item['topic'] in selected],
-            [dict(item) for item in _NOTES if item['topic'] in selected])
 
 
 def diagnostic(rule, path, detail, *, line=None, status='invalid'):
@@ -1747,11 +1713,12 @@ def check_project_hygiene(root: Path, control: dict, *, checked_sources: dict, p
         if missing_param_docs:
             first_line, first_name, first_params = missing_param_docs[0]
             p_list = ', '.join(first_params[:3]) + ('…' if len(first_params) > 3 else '')
+            sample_param = first_params[0]
             extra = f' 等 {len(missing_param_docs)} 个算子' if len(missing_param_docs) > 1 else ''
             inspected.add(rel)
             by_category.setdefault('missing_operator_param_description', []).append(
                 diagnostic('DF-02', rel,
-                           f'公开算子 {first_name} 的参数 {p_list} 缺少语义说明{extra}；按 DF-02/OP-P1 规范，非数据行参数须在 docstring 的 Args:/参数: 段逐个写清中文业务含义，供工作台接口面板直接展示。',
+                           f'公开算子 {first_name} 的参数 {p_list} 缺少语义说明{extra}；按 DF-02/OP-P1 规范，非数据行参数须在 docstring 的 Args:/参数: 段逐个写清中文业务含义（示例：`Args:\\n    {sample_param}: 该参数的中文业务含义。`），供工作台接口面板直接展示。',
                            line=first_line)
             )
         stale_param_docs = _stale_operator_param_docs(root / rel)
@@ -1762,7 +1729,7 @@ def check_project_hygiene(root: Path, control: dict, *, checked_sources: dict, p
             inspected.add(rel)
             by_category.setdefault('stale_operator_param_description', []).append(
                 diagnostic('DF-02', rel,
-                           f'公开算子 {first_name} 的 docstring Args:/参数: 段残留已不存在的参数 {p_list}{extra}；按 DF-02/OP-P1 规范，参数变更后须同步更新或删除过期参数说明，确保与函数签名一致。',
+                           f'公开算子 {first_name} 的 docstring Args:/参数: 段残留已不存在的参数 {p_list}{extra}；按 DF-02/OP-P1 规范，参数变更后须同步更新或删除过期参数说明，确保与当前函数签名一致。',
                            line=first_line)
             )
         # OP-E1: Mandatory minimal input -> output example + AST field-flow drift guard.
@@ -1773,7 +1740,7 @@ def check_project_hygiene(root: Path, control: dict, *, checked_sources: dict, p
             inspected.add(rel)
             by_category.setdefault('missing_operator_example', []).append(
                 diagnostic('DF-02', rel,
-                           f'公开算子 {first_name} 缺少输入输出变换示例{extra}；按 DF-02/OP-E1 规范，须在 docstring 的 Example:/示例: 段补充 1 条最小「输入: ...」「输出: ...」对比样例（仅列关键变化字段，支持行变换、展开列表或过滤布尔值），供工作台接口面板直观展示。',
+                           f'公开算子 {first_name} 缺少输入输出变换示例{extra}；按 DF-02/OP-E1 规范，须在 docstring 的 Example:/示例: 段补充 1 条最小「输入: ...」「输出: ...」对比样例（示例：`Example:\\n    输入: {{"id": 1}}\\n    输出: {{"id": 1, "score": 0.9}}` 或 `{{"id": 1}} -> {{"id": 1, "score": 0.9}}`；仅列关键变化字段，支持行变换、展开列表或过滤布尔值），供工作台接口面板直观展示。',
                            line=first_line)
             )
         stale_examples = _stale_operator_example_docs(root / rel)
@@ -1783,7 +1750,7 @@ def check_project_hygiene(root: Path, control: dict, *, checked_sources: dict, p
             inspected.add(rel)
             by_category.setdefault('stale_operator_example', []).append(
                 diagnostic('DF-02', rel,
-                           f'公开算子 {first_name} 的变换示例与当前代码不一致（{first_reason}）{extra}；按 DF-02/OP-E1 规范，代码字段变更后须同步更新 docstring 的 Example:/示例: 段。',
+                           f'公开算子 {first_name} 的变换示例与当前代码不一致（{first_reason}）{extra}；按 DF-02/OP-E1 规范，代码字段变更后须同步更新 docstring 的 Example:/示例: 段（示例输出字段须与代码真实产出字段一致）。',
                            line=first_line)
             )
         if not structural_only and rel not in checked_sources and not _has_declared_export(root / rel, '__demiflow_operators__'):

@@ -4,18 +4,17 @@ import keyword
 import os
 from pathlib import Path
 import re
+import sys
 import uuid
 
-from .api_reference import MODULES
-from .project_io import publish_project_control
 from .io import directory_handle, ensure_directory, no_symlinks, publish_bytes
 from .platform import bounded_json, content_digest, module_scope
 from .platform_environment import read_bounded
 from .platform_snapshot import build_snapshot, load_snapshot, snapshot_complete, write_snapshot
 from .project_io import (
-    control_lock, identifier, read_control, relative_path, write_control,
+    control_lock, identifier, publish_project_control, read_control, relative_path, write_control,
 )
-from .project_rules import ROLE_DIRS
+from .runtime.context.rules_meta import ROLE_DIRS, SDK_MODULES as MODULES
 from .schema import ForgeError
 
 FORMAT = "demiflow_forge_workspace_v1"
@@ -195,6 +194,15 @@ def load_project(root):
     return root, value
 
 
+def _publish_control(path, raw, *, create=False):
+    guard = sys.modules.get('demiflow.forge.project_guard')
+    if guard is not None:
+        publisher = getattr(guard, '_control_publisher', None)
+        if publisher is not None and publisher.get() is not None:
+            return guard.publish_project_control(path, raw, create=create)
+    return publish_project_control(path, raw, create=create)
+
+
 def save_project(root, value, *, expected=None, create=False):
     """Persist workspace declaration, splitting Forge internal state to .forge/state.json for slim projects."""
     root = Path(root).absolute()
@@ -208,7 +216,7 @@ def save_project(root, value, *, expected=None, create=False):
     if not slim:
         if expected is not None and content_digest(read_control(manifest)) != expected:
             raise ForgeError('Control changed; refresh before replacing', code='conflict')
-        publish_project_control(manifest, bounded_json(value, 8 * 1024**2), create=create or expected is None)
+        _publish_control(manifest, bounded_json(value, 8 * 1024**2), create=create or expected is None)
         return
     if expected is not None:
         if create:
@@ -237,8 +245,8 @@ def save_project(root, value, *, expected=None, create=False):
     if isinstance(audit_val, dict) and (audit_val.get("reports") or audit_val.get("change_scope") is not None):
         state_doc["audit"] = audit_val
     ensure_directory(root / ".forge")
-    publish_project_control(no_symlinks(state_file), bounded_json(state_doc, 8 * 1024**2), create=create)
-    publish_project_control(no_symlinks(manifest), bounded_json(ws_doc, 8 * 1024**2), create=create)
+    _publish_control(no_symlinks(state_file), bounded_json(state_doc, 8 * 1024**2), create=create)
+    _publish_control(no_symlinks(manifest), bounded_json(ws_doc, 8 * 1024**2), create=create)
 
 
 def _referenced_location_ids(root, value):
@@ -322,8 +330,8 @@ def slim_project_manifest(root):
             )
         removed_fields = sorted(set(raw_ws) - set(ws_doc))
         ensure_directory(root / ".forge")
-        publish_project_control(no_symlinks(state_file), bounded_json(state_doc, 8 * 1024**2), create=False)
-        publish_project_control(no_symlinks(manifest), bounded_json(ws_doc, 8 * 1024**2), create=False)
+        _publish_control(no_symlinks(state_file), bounded_json(state_doc, 8 * 1024**2), create=False)
+        _publish_control(no_symlinks(manifest), bounded_json(ws_doc, 8 * 1024**2), create=False)
         return dict(
             status='slimmed',
             manifest_path='workspace.json',

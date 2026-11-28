@@ -6,6 +6,8 @@ OPERATOR_EXPORT = '__demiflow_operators__'
 EXPORT_FIELDS = {'operators': OPERATOR_EXPORT}
 DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 
+__all__ = ['DEFINITIONS', 'EXPORT_FIELDS', 'OPERATOR_EXPORT', 'exports']
+
 
 def exports(tree, field):
     """An absent declaration is legacy. An explicit empty list exports nothing."""
