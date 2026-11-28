@@ -110,6 +110,13 @@ def build_oci_command(runtime: str, image: str, command, *, spec, env, cwd,
 
 class ContainerOciBackend:
     name = 'container_oci'
+    CAPABILITIES = dict(
+        filesystem_boundary=True,
+        control_channel_relay=False,
+        model_channel_relay=False,
+        lease_fd=False,
+        missing_path_deny_under_rw=False,
+    )
 
     def __init__(self, *, image: str | None = None):
         self._image = image
@@ -126,6 +133,11 @@ class ContainerOciBackend:
         )
 
     def launch(self, command, *, spec, env, cwd, lease_fd=None, control_socket=None, model_socket=None):
+        if control_socket is not None or model_socket is not None or lease_fd is not None:
+            raise RuntimeError(
+                'OCI container backend does not wire host control_socket, model_socket, or lease_fd into the container; '
+                'cannot guarantee enforced channel/lease isolation'
+            )
         runtime = detect_oci_runtime()
         if not runtime:
             raise RuntimeError('No OCI container runtime (docker/podman) found on PATH')
@@ -140,8 +152,14 @@ class ContainerOciBackend:
             close_fds=True,
             start_new_session=True,
         )
-        proc.execution_assurance = 'enforced'
-        proc.execution_evidence = dict(self.identity(), runtime=runtime, execution_id=secrets.token_hex(16))
+        proc.execution_assurance = 'partial'
+        proc.execution_evidence = dict(
+            self.identity(),
+            runtime=runtime,
+            enforced=False,
+            capabilities=dict(self.CAPABILITIES),
+            execution_id=secrets.token_hex(16),
+        )
         return proc
 
     def readiness(self) -> dict:
@@ -152,10 +170,12 @@ class ContainerOciBackend:
                 return dict(_PROBE)
             result = dict(
                 available=False,
+                enforced=False,
                 backend=ident['backend'],
                 image=self.image,
                 implementation=ident['implementation'],
                 identity_model='oci_rootless_readonly_container',
+                capabilities=dict(self.CAPABILITIES),
                 reason='',
             )
             runtime = detect_oci_runtime()
@@ -206,8 +226,12 @@ class ContainerOciBackend:
                             proc.kill(); proc.communicate(timeout=5)
                     if proc.returncode != 0 or out.strip() != b'ready' or readonly.read_text() != 'preserve':
                         raise RuntimeError('OCI probe failed: ' + err.decode(errors='replace')[:256])
-                    result.update(available=True, runtime=runtime,
-                                  reason='OCI 容器沙箱可用：根文件系统只读、项目目录内原生全权限、未挂载目录物理不可见。')
+                    result.update(
+                        available=True,
+                        enforced=False,
+                        runtime=runtime,
+                        reason='OCI 容器文件系统挂载隔离可用，但尚未接入宿主 control_socket/model_socket/lease_fd 与未创建路径遮蔽，不提供完整 enforced 保证。',
+                    )
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                 result['reason'] = 'OCI 容器沙箱不可用：' + type(exc).__name__ + ': ' + str(exc)[:256]
             _PROBE = result

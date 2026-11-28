@@ -46,34 +46,42 @@ OPTION_FIELDS = {'provider', 'model', 'reasoningEffort', 'messages', 'system', '
 
 
 def plugin_path(name):
+    asset = Path(__file__).resolve().parents[1] / 'agents' / 'assets' / name
+    if asset.is_file():
+        return asset
     return Path(__file__).with_name(name)
 
 
 def capabilities(name, config):
     """No authentication reads or network access during capability discovery."""
-    if name == 'deepseek':
-        executable = Path(config.get('executable', '')).resolve()
-        route = config.get('model_provider', 'deepseek-official')
-        authenticated = bool(config.get('native_credentials')) if route == 'deepseek-account' else bool(
+    if not isinstance(config, dict):
+        return dict(available=False, reason='不支持此模型通道')
+    raw_exec = config.get('executable', '')
+    if config.get('node') or config.get('native_credentials') or config.get('model_provider') or (
+        isinstance(raw_exec, str) and raw_exec.endswith('.js')
+    ):
+        executable = Path(raw_exec).resolve() if raw_exec else Path('')
+        route = config.get('model_provider', '')
+        authenticated = bool(config.get('native_credentials')) if route.endswith('-account') else bool(
             config.get('credential_env') and os.environ.get(config['credential_env']))
         installed = (executable.name == 'bin.js' and executable.is_file() and
                      Path(config.get('node', '')).is_file() and authenticated)
         return dict(available=installed, reason='' if installed else '受限执行需要已核验的 Harness 安装')
-    if name == 'codex':
+    if config.get('base_url') or config.get('credential_env'):
         url = urllib.parse.urlsplit(config.get('base_url', ''))
         available = bool(config.get('credential_env') and os.environ.get(config['credential_env']) and
             url.scheme in {'https', 'http'} and url.hostname and not url.username and not url.password and
             not url.query and not url.fragment and
             (url.scheme == 'https' or url.hostname in {'localhost', '127.0.0.1', '::1'}))
-        return dict(available=available, reason='' if available else '受限 Codex 尚未配置固定模型通道')
-    return dict(available=False, reason='不支持此模型通道')
+        return dict(available=available, reason='' if available else '受限客户端尚未配置固定模型通道')
+    return dict(available=False, reason='尚未配置固定模型通道')
 
 
 def validate_options(value, config, *, resolve=False):
     if type(value) is not dict or value.keys() - OPTION_FIELDS:
         reject('Unsupported model request fields')
-    route = config.get('model_provider', 'deepseek-official')
-    if value.get('provider') != route or value.get('model') != config['model']:
+    route = config.get('model_provider')
+    if (route is not None and value.get('provider') != route) or value.get('model') != config['model']:
         reject('Model route cannot change within a development task')
     if resolve:
         if set(value) != {'provider', 'model'}: reject('Invalid model metadata request')
@@ -224,13 +232,14 @@ class ModelChannel:
         self.home = Path(home); self.home.mkdir(parents=True, mode=0o700, exist_ok=True)
         self.child_config = {k: v for k, v in self.config.items()
                              if k not in {'native_credentials', 'credential_env', 'base_url', 'inherit_proxy'}}
+        self._rpc_mode = rpc_launch is not None
         try:
             if quota is not None:
                 self.quota = _Quota(*quota, self.maximum)
-            if self.name == 'deepseek':
+            if self._rpc_mode:
                 command, env = rpc_launch(dict(self.config, _model_broker=True, _request_seconds=self.request_seconds),
                                           self.home, str(self.home))
-                from demiflow.forge.native_exec import launch_command
+                from .native_exec import launch_command
                 self.process = subprocess.Popen(launch_command(command),
                     cwd=self.home, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     close_fds=True, start_new_session=True)
@@ -242,11 +251,13 @@ class ModelChannel:
                     self._init_thread.start()
                 else:
                     try:
-                        self._finish_deepseek_handshake()
+                        self._finish_rpc_handshake()
                     finally:
                         self._initializing = False
                     self._ready.set()
             else:
+                if 'base_url' not in self.config:
+                    reject('RPC model channel requires an explicit rpc_launch callback')
                 url = urllib.parse.urlsplit(self.config['base_url'])
                 if (url.username or url.password or url.query or url.fragment or not url.hostname or
                         url.scheme not in {'https', 'http'} or url.scheme == 'http' and url.hostname not in {'localhost', '127.0.0.1', '::1'}):
@@ -263,15 +274,17 @@ class ModelChannel:
         except BaseException:
             self.close(); raise
 
-    def _finish_deepseek_handshake(self):
+    def _finish_rpc_handshake(self):
         reply = self._rpc('initialize', {}, lambda _: None, timeout=30, allow_init=True)
         expected = dict(protocol='demiflow-model-channel-v1',
-            provider=self.config.get('model_provider', 'deepseek-official'), model=self.config['model'])
+            provider=self.config.get('model_provider'), model=self.config['model'])
+        if expected['provider'] is None and isinstance(reply, dict):
+            expected['provider'] = reply.get('provider')
         if reply != expected: reject('Native model broker handshake differs')
 
     def _run_handshake(self):
         try:
-            self._finish_deepseek_handshake()
+            self._finish_rpc_handshake()
         except BaseException as exc:
             self._init_error = exc
         finally:
@@ -396,7 +409,7 @@ class ModelChannel:
         environment = dict(PATH='/usr/bin:/bin',LANG='C.UTF-8',
             DEMIFLOW_UPSTREAM_TOKEN=os.environ[self.config['credential_env']], **proxy_environment(self.config))
         self._check()
-        from demiflow.forge.native_exec import launch_command
+        from .native_exec import launch_command
         process = subprocess.Popen(launch_command([sys.executable,
             '-I','-B',str(Path(__file__).with_name('model_http.py'))]), cwd=self.home, env=environment,
             stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,close_fds=True,start_new_session=True)
@@ -458,8 +471,8 @@ class ModelChannel:
                         if self.idle or self.quota is None:
                             reject('Development model channel is idle', 'conflict')
                         self.quota.charge(connections=1)
-                    client.settimeout(.2 if self.name == 'deepseek' else 5)
-                    if self.name == 'deepseek': self._handle_json(client)
+                    client.settimeout(.2 if self._rpc_mode else 5)
+                    if self._rpc_mode: self._handle_json(client)
                     else: Handler(client, ('127.0.0.1', 0), self)
                 except BaseException as exc:
                     safe = str(exc) if isinstance(exc, (TimeoutError, ConnectionError, PermissionError)) or getattr(exc, 'code', None) else ''
@@ -501,13 +514,15 @@ class ModelChannel:
         if not self.thread or not self.thread.is_alive(): shutil.rmtree(self.socket_dir, ignore_errors=True)
 
 
-def local_channel(provider, config, state_dir, owner, *, home, deadline, request_seconds):
+def local_channel(provider, config, state_dir, owner, *, home, deadline, request_seconds, rpc_launch=None):
     """Bind a standalone Forge native client to the same restricted provider transport as a hosted turn."""
-    from demiflow.forge.review_deepseek import prepare_launch
-
-    def launch_model(settings, directory, cwd):
-        return prepare_launch(settings, directory, broker=True)
-
-    return ModelChannel(provider, config, home, deadline=deadline, maximum=16 * 1024**2,
-                        quota=(Path(state_dir) / 'model-budget.json', owner),
-                        rpc_launch=launch_model, request_seconds=request_seconds)
+    return ModelChannel(
+        provider,
+        config,
+        home,
+        deadline=deadline,
+        maximum=16 * 1024**2,
+        quota=(Path(state_dir) / 'model-budget.json', owner),
+        rpc_launch=rpc_launch,
+        request_seconds=request_seconds,
+    )

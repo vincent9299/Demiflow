@@ -24,7 +24,7 @@ class BridgeServer:
     """
 
     def __init__(self, input_access, *, delivery_review=None, project_root=None, protected_snapshot=None,
-                 catalog=None, allowed_read_roots=None, denied_paths=()):
+                 catalog=None, allowed_read_roots=None, denied_paths=(), private_home=None):
         self.lock = threading.Lock()
         self.input_access = input_access
         self.catalog = catalog
@@ -33,6 +33,8 @@ class BridgeServer:
         self.project_root = Path(project_root).absolute() if project_root is not None else None
         self.allowed_read_roots = allowed_read_roots
         self.denied_paths = tuple(denied_paths or ())
+        eff_home = private_home if private_home is not None else getattr(input_access, 'private_home', None)
+        self.private_home = Path(eff_home).resolve() if eff_home is not None else None
         self.token = secrets.token_urlsafe(32)
         self.directory = Path(tempfile.mkdtemp(prefix='demiflow-dev-control-'))
         self.path = self.directory / 'bridge.sock'
@@ -59,6 +61,7 @@ class BridgeServer:
             self.input_access = self.catalog = self.delivery_review = self.project_root = self.protected_snapshot = None
             self.allowed_read_roots = None
             self.denied_paths = ()
+            self.private_home = None
             paths = sorted(self.authorized_layout_paths)
             self.authorized_layout_paths.clear()
             return paths
@@ -93,7 +96,7 @@ class BridgeServer:
         self.authorized_layout_paths.update(recorded)
 
     def set_turn(self, input_access, *, delivery_review=None, project_root=None, protected_snapshot=None,
-                 catalog=None, allowed_read_roots=None, denied_paths=()):
+                 catalog=None, allowed_read_roots=None, denied_paths=(), private_home=None):
         with self.lock:
             self.input_access = input_access
             self.protected_snapshot = self._control_snapshot(project_root, protected_snapshot)
@@ -102,6 +105,8 @@ class BridgeServer:
             self.project_root = Path(project_root).absolute() if project_root is not None else None
             self.allowed_read_roots = allowed_read_roots
             self.denied_paths = tuple(denied_paths or ())
+            eff_home = private_home if private_home is not None else getattr(input_access, 'private_home', None)
+            self.private_home = Path(eff_home).resolve() if eff_home is not None else None
             self.count = 0
             if input_access is not None:
                 self.authorized_layout_paths.clear()
@@ -135,15 +140,42 @@ class BridgeServer:
                 if not isinstance(pkg_name, str) or not pkg_name:
                     reject('Package name is required', 'invalid_request')
                 if action == 'vendor':
+                    import inspect
+                    from .policy import authorize_external_path
                     source_raw = params.get('source')
                     if not isinstance(source_raw, str) or not source_raw:
                         reject('Vendor source directory is required', 'invalid_request')
+                    exempt = (self.private_home,) if self.private_home is not None else ()
+                    source_path = authorize_external_path(
+                        self.project_root,
+                        Path(source_raw).absolute(),
+                        allowed_roots=self.allowed_read_roots,
+                        denied_paths=self.denied_paths,
+                        exempt_paths=exempt,
+                    )
+                    vendor_kwargs = dict(
+                        allowed_roots=self.allowed_read_roots,
+                        denied_paths=self.denied_paths,
+                    )
+                    if 'exempt_paths' in inspect.signature(dep_vendor).parameters:
+                        vendor_kwargs['exempt_paths'] = exempt
+                    elif self.private_home is not None and (
+                        source_path == self.private_home or source_path.is_relative_to(self.private_home)
+                    ):
+                        if self.allowed_read_roots is not None:
+                            vendor_kwargs['allowed_roots'] = (*self.allowed_read_roots, str(self.private_home))
+                        vendor_kwargs['denied_paths'] = tuple(
+                            d for d in self.denied_paths
+                            if not (
+                                self.private_home == Path(d).resolve(strict=False)
+                                or self.private_home.is_relative_to(Path(d).resolve(strict=False))
+                            )
+                        )
                     answer = dep_vendor(
                         self.project_root,
                         pkg_name,
-                        Path(source_raw),
-                        allowed_roots=self.allowed_read_roots,
-                        denied_paths=self.denied_paths,
+                        source_path,
+                        **vendor_kwargs,
                     )
                     self.authorized_layout_paths.update({'packages', f'packages/{pkg_name}'})
                 else:

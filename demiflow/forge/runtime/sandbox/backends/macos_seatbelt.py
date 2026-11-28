@@ -91,6 +91,11 @@ def build_seatbelt_profile(spec, *, validated: dict | None = None) -> str:
     for path in data['denied_paths']:
         lines.append(_rule_for_path('file-read*', path, allow=False))
         lines.append(_rule_for_path('file-write*', path, allow=False))
+    if data['write_policy'] == 'project_root':
+        for path in data['write_paths']:
+            env_literal = path.rstrip('/') + '/.env'
+            lines.append(f'(deny file-read* (literal {_sb_quote(env_literal)}))')
+            lines.append(f'(deny file-write* (literal {_sb_quote(env_literal)}))')
     if data.get('host_state_root'):
         lines.append(_rule_for_path('file-read*', data['private_home'], allow=True))
         lines.append(_rule_for_path('file-write*', data['private_home'], allow=True))
@@ -110,6 +115,14 @@ def build_seatbelt_profile(spec, *, validated: dict | None = None) -> str:
 
 class MacosSeatbeltBackend:
     name = 'macos_seatbelt'
+    CAPABILITIES = dict(
+        filesystem_boundary=True,
+        control_channel_relay=False,
+        model_channel_relay=False,
+        lease_fd=True,
+        pid_namespace=False,
+        network_namespace=False,
+    )
 
     def identity(self) -> dict:
         return dict(
@@ -118,10 +131,21 @@ class MacosSeatbeltBackend:
         )
 
     def launch(self, command, *, spec, env, cwd, lease_fd=None, control_socket=None, model_socket=None, stdin=subprocess.PIPE):
+        if control_socket is not None or model_socket is not None:
+            raise RuntimeError(
+                'macOS Seatbelt backend does not wire isolated control_socket or model_socket relays; '
+                'cannot guarantee enforced channel isolation'
+            )
         if platform.system() != 'Darwin':
             raise RuntimeError('macOS Seatbelt sandbox backend requires macOS (Darwin)')
         if not Path(_SANDBOX_EXEC).is_file():
             raise RuntimeError('macOS sandbox-exec binary is unavailable')
+        pass_fds = ()
+        if lease_fd is not None:
+            if type(lease_fd) is not int or lease_fd < 3:
+                raise ValueError('Invalid sandbox lease descriptor')
+            os.fstat(lease_fd)
+            pass_fds = (lease_fd,)
         data = validate_spec_portable(spec, command, env, cwd)
         profile = build_seatbelt_profile(spec, validated=data)
         proc = subprocess.Popen(
@@ -132,10 +156,16 @@ class MacosSeatbeltBackend:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             close_fds=True,
+            pass_fds=pass_fds,
             start_new_session=True,
         )
-        proc.execution_assurance = 'enforced'
-        proc.execution_evidence = dict(self.identity(), execution_id=secrets.token_hex(16))
+        proc.execution_assurance = 'partial'
+        proc.execution_evidence = dict(
+            self.identity(),
+            enforced=False,
+            capabilities=dict(self.CAPABILITIES),
+            execution_id=secrets.token_hex(16),
+        )
         return proc
 
     def readiness(self) -> dict:
@@ -146,13 +176,15 @@ class MacosSeatbeltBackend:
                 return dict(_PROBE)
             result = dict(
                 available=False,
+                enforced=False,
                 backend=ident['backend'],
                 implementation=ident['implementation'],
                 identity_model='macos_seatbelt_invoking_user',
+                capabilities=dict(self.CAPABILITIES),
                 reason='',
             )
             if platform.system() != 'Darwin':
-                result['reason'] = 'macOS Seatbelt 沙箱仅在 macOS 上可用。'
+                result['reason'] = 'macOS Seatbelt 沙箱仅在 macOS 上可用（未接入受控 control/model socket 隔离中继）。'
                 _PROBE = result
                 return dict(result)
             if not Path(_SANDBOX_EXEC).is_file():
@@ -199,7 +231,11 @@ class MacosSeatbeltBackend:
                             proc.kill(); proc.communicate(timeout=5)
                     if proc.returncode != 0 or out.strip() != b'ready' or readonly.read_text() != 'preserve':
                         raise RuntimeError('Seatbelt probe failed: ' + err.decode(errors='replace')[:256])
-                    result.update(available=True, reason='macOS Seatbelt 目录边界沙箱可用，项目可写目录内支持完整原生权限。')
+                    result.update(
+                        available=True,
+                        enforced=False,
+                        reason='macOS Seatbelt 目录边界可用，但尚未接入 control_socket/model_socket 隔离中继与 PID/Net 命名空间，不提供完整 enforced 保证。',
+                    )
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                 result['reason'] = 'macOS Seatbelt 沙箱探测未通过：' + type(exc).__name__ + ': ' + str(exc)[:256]
             _PROBE = result

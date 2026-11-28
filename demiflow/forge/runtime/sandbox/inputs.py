@@ -19,12 +19,12 @@ import tempfile
 import time
 
 if __package__ in {None, ''}:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
 
 from demiflow.forge.runtime.sandbox.common import integer, reject, wire
 from demiflow.forge.schema import ForgeError
 
-_PRIVATE = {'.ssh', '.codex', '.codex-home', '.config', '.aws', '.azure', '.kube',
+_PRIVATE = {'.ssh', '.config', '.aws', '.azure', '.kube',
             '.git', '.gnupg', '.netrc', '.npmrc', '.pypirc', '.git-credentials',
             '.env', 'access.token', 'auth.json', 'credentials.json'}
 _SYSTEM = tuple(Path(p) for p in ('/proc', '/sys', '/dev', '/run', '/etc/shadow',
@@ -95,11 +95,17 @@ class InputAccess:
 
     def __init__(self, store, tid, project, scratch, *, denied_paths,
                  runtime_paths, deadline=None, epoch=None, check_active=None,
+                 exempt_paths=(), private_home=None,
                  rss_bytes=768 * 1024**2, processes=24):
         self.store, self.tid = store, tid
         self.root = Path(project['root']).absolute()
         self.project = project
         self.scratch = Path(scratch)
+        self.private_home = Path(private_home).resolve() if private_home is not None else None
+        raw_exempt = (*(exempt_paths or ()), *((self.private_home,) if self.private_home is not None else ()))
+        self.exempt = tuple(dict.fromkeys(
+            q for p in raw_exempt if p for q in (Path(p).absolute(), Path(p).resolve())
+        ))
         self.denied = tuple(dict.fromkeys((*_SYSTEM,
             *(q for p in denied_paths for q in (Path(p).absolute(), Path(p).resolve())))))
         self.runtime = tuple(str(p) for p in runtime_paths)
@@ -129,6 +135,14 @@ class InputAccess:
             reject('Input access belongs to an inactive development turn', 'conflict')
 
     def _allowed(self, path):
+        if any(_within(path, sys_dir) for sys_dir in _SYSTEM):
+            return False
+        matched_exempt = next((ex for ex in self.exempt if _within(path, ex)), None)
+        if matched_exempt is not None:
+            rel = Path(*path.relative_to(matched_exempt).parts) if path != matched_exempt else Path('.')
+            if rel != Path('.') and _private(rel):
+                return False
+            return not any(_within(path, denied) and not _within(matched_exempt, denied) for denied in self.denied)
         return not _private(path) and not any(_within(path, denied) for denied in self.denied)
 
     def _path(self, value):

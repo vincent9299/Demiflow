@@ -125,10 +125,18 @@ def validate_spec_portable(spec, command, env, cwd) -> dict:
             if any(_contains(allowed, prot) or _contains(prot, allowed) for prot in protected_paths):
                 raise ValueError('Sandbox write scope overlaps a protected read-only path')
         if any((_contains(allowed, den) or _contains(den, allowed))
-               and not (den == state and _contains(spec.private_home, allowed)) for den in denied_paths):
+               and not (den == state and _contains(spec.private_home, allowed))
+               and not (spec.write_policy == 'project_root' and allowed != spec.private_home
+                        and allowed != den and _contains(allowed, den)
+                        and not Path(den).is_dir()
+                        and (Path(den).is_file() or Path(den).name == '.env' or Path(den).name.startswith('.env.')))
+               for den in denied_paths):
             raise ValueError('Sandbox write scope overlaps a denied path')
 
     environment = dict(env, HOME=spec.private_home, TMPDIR=spec.private_home)
+    environment.setdefault('PYTEST_ADDOPTS', '-s -p no:cacheprovider')
+    sep = '\\' if '\\' in spec.private_home and '/' not in spec.private_home else '/'
+    environment.setdefault('DEMIFLOW_RESOURCE_ROOT', spec.private_home.rstrip('/\\') + sep + 'resources')
     if not spec.direct_network:
         for key in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'NO_PROXY', 'no_proxy'):
             environment.pop(key, None)

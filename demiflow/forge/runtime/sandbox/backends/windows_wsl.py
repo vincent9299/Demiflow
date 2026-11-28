@@ -67,6 +67,12 @@ def build_wsl_spec_payload(spec, command, env, cwd, *, validated: dict | None = 
 
 class WindowsWslBackend:
     name = 'windows_wsl'
+    CAPABILITIES = dict(
+        filesystem_boundary=True,
+        control_channel_relay=False,
+        model_channel_relay=False,
+        lease_fd=False,
+    )
 
     def identity(self) -> dict:
         return dict(
@@ -75,13 +81,18 @@ class WindowsWslBackend:
         )
 
     def launch(self, command, *, spec, env, cwd, lease_fd=None, control_socket=None, model_socket=None):
+        if control_socket is not None or model_socket is not None or lease_fd is not None:
+            raise RuntimeError(
+                'Windows WSL2 backend does not bridge host control_socket, model_socket, or lease_fd across Win32/WSL2; '
+                'cannot guarantee enforced channel/lease isolation'
+            )
         if platform.system() != 'Windows':
             raise RuntimeError('Windows WSL sandbox backend requires Windows')
         wsl = detect_wsl()
         if not wsl:
             raise RuntimeError('wsl.exe not found; install WSL2 or Docker Desktop for restricted mode on Windows')
         payload = build_wsl_spec_payload(spec, command, env, cwd)
-        wsl_code_root = windows_to_wsl_path(str(Path(__file__).resolve().parents[4]))
+        wsl_code_root = windows_to_wsl_path(str(Path(__file__).resolve().parents[5]))
         runner = (
             'import json, sys; '
             f'sys.path.insert(0, {wsl_code_root!r}); '
@@ -105,8 +116,13 @@ class WindowsWslBackend:
             stderr=subprocess.PIPE,
             close_fds=True,
         )
-        proc.execution_assurance = 'enforced'
-        proc.execution_evidence = dict(self.identity(), execution_id=secrets.token_hex(16))
+        proc.execution_assurance = 'partial'
+        proc.execution_evidence = dict(
+            self.identity(),
+            enforced=False,
+            capabilities=dict(self.CAPABILITIES),
+            execution_id=secrets.token_hex(16),
+        )
         return proc
 
     def readiness(self) -> dict:
@@ -117,13 +133,15 @@ class WindowsWslBackend:
                 return dict(_PROBE)
             result = dict(
                 available=False,
+                enforced=False,
                 backend=ident['backend'],
                 implementation=ident['implementation'],
                 identity_model='windows_wsl2_linux_landlock',
+                capabilities=dict(self.CAPABILITIES),
                 reason='',
             )
             if platform.system() != 'Windows':
-                result['reason'] = 'Windows WSL2 沙箱仅在 Windows 上可用。'
+                result['reason'] = 'Windows WSL2 沙箱仅在 Windows 上可用（未桥接宿主 control/model socket 与 lease_fd）。'
                 _PROBE = result
                 return dict(result)
             wsl = detect_wsl()
@@ -132,7 +150,7 @@ class WindowsWslBackend:
                 _PROBE = result
                 return dict(result)
             try:
-                wsl_code_root = windows_to_wsl_path(str(Path(__file__).resolve().parents[4]))
+                wsl_code_root = windows_to_wsl_path(str(Path(__file__).resolve().parents[5]))
                 probe = subprocess.run(
                     [wsl, '--', 'python3', '-I', '-B', '-c',
                      f'import json, sys; sys.path.insert(0, {wsl_code_root!r}); '
@@ -145,8 +163,12 @@ class WindowsWslBackend:
                 inner = json.loads(probe.stdout)
                 if not inner.get('available'):
                     raise RuntimeError(inner.get('reason') or 'WSL2 Linux Landlock probe failed')
-                result.update(available=True, inner_backend=inner.get('backend'),
-                              reason='Windows WSL2 + Linux Landlock 沙箱可用。')
+                result.update(
+                    available=True,
+                    enforced=False,
+                    inner_backend=inner.get('backend'),
+                    reason='Windows WSL2 沙箱可用，但尚未桥接宿主 control_socket/model_socket/lease_fd 及 DrvFS 完整元数据语义，不提供完整 enforced 保证。',
+                )
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                 result['reason'] = 'Windows WSL2 沙箱不可用：' + type(exc).__name__ + ': ' + str(exc)[:256]
             _PROBE = result
