@@ -830,10 +830,14 @@ def test_deepseek_tool_call_clips_oversized_write_payload(monkeypatch):
     from demiflow.forge.runtime.sandbox.common import wire
     from demiflow.forge.runtime.agents.deepseek import DeepSeekProtocol
 
-    adapter = DeepSeekProtocol.__new__(DeepSeekProtocol)
-    adapter.thread = 'sess-1'
-    adapter.items = {}
-    adapter.message_kind = None
+    class _Transport:
+        def send(self, message):
+            pass
+
+        def request(self, method, params):
+            return {}
+
+    adapter = DeepSeekProtocol(_Transport(), {}, {'root': '/tmp'}, saved_session='sess-1')
     big_content = 'x' * 50000
     events = adapter.event({
         'method': 'session/update',
