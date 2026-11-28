@@ -394,7 +394,7 @@ def test_model_placeholder_requires_actual_fixed_channel(scope):
 
 
 def test_execution_receipt_is_actual_launch_unique_and_version_bound(scope):
-    from demiflow.forge.sandbox.sandbox import execution_identity
+    from demiflow.forge.runtime.sandbox.sandbox import execution_identity
     spec, source, _, _ = scope
     identities = []
     for _ in range(2):
@@ -536,7 +536,7 @@ def observer():
     # PID 1 normally runs as an isolated script with its own module search path.
     with pytest.MonkeyPatch.context() as isolated:
         isolated.setattr(sys, 'path', list(sys.path))
-        from demiflow.forge.sandbox import sandbox_child
+        from demiflow.forge.runtime.sandbox import sandbox_child
     return sandbox_child
 
 

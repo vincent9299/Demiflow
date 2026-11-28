@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from demiflow import data
-from demiflow.forge.api_reference import build_reference
+from demiflow.forge.runtime.context.sdk import build_reference
 from demiflow.forge.pipeline_check import check_project
 from demiflow.forge.project import (
     STATE_PATH,

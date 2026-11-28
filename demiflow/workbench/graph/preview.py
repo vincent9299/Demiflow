@@ -101,7 +101,7 @@ def preview(root, *, entry, params=None, table_resolver=None, source_modules=Non
     from demiflow.workbench.projects.discovery import discover
     from demiflow.forge.pipeline_policy import limits_with
     from demiflow.forge.runtime.env import PythonSources, SharedSources
-    from demiflow.forge.readonly_guard import enter_readonly
+    from demiflow.forge.runtime.sandbox.readonly_guard import enter_readonly
 
     root, control, _ = ws.load_workspace(root)
     project = discover(root, control)

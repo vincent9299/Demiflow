@@ -425,7 +425,7 @@ def candidate_identity(snapshot):
 
 def dependency_candidate_digest(root, *, allowed_roots=None, denied_paths=()):
     """Current content digest for declared project dependencies, including external local_ref trees."""
-    from ..dependencies import declaration, inspect_dependencies
+    from demiflow.forge.runtime.env.packages import declaration, inspect_dependencies
     if declaration(root) is None:
         return None
     inspected = inspect_dependencies(
@@ -441,7 +441,7 @@ def dependency_candidate_digest(root, *, allowed_roots=None, denied_paths=()):
 
 def feedback_current(root, options, author, *, allowed_roots=None, denied_paths=()):
     """Recheck the original author, project source tree, and declared dependencies before feedback transport."""
-    from ..dependencies import declaration
+    from demiflow.forge.runtime.env.packages import declaration
     from ..source_snapshot import capture
     expected = options.get('author') or {}
     if any(expected.get(key) != author.get(key) for key in ('provider', 'session')):

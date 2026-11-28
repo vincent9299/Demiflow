@@ -6,13 +6,13 @@ from pathlib import Path
 
 import pytest
 
-from demiflow.forge.api_reference import build_reference
+from demiflow.forge.runtime.context.sdk import build_reference
 from demiflow.forge.pipeline_check import check_project
 from demiflow.forge.project import initialize_project, load_project
 from demiflow.forge.development.check import register_flow
 from demiflow.forge.project_rules import _stale_operator_example_docs, check_project_hygiene
 from demiflow.forge.development import build_rework_prompt
-from demiflow.forge.project_guard import capture_protected_files, enforce_protected_files
+from demiflow.forge.development.guard import capture_protected_files, enforce_protected_files
 
 
 @pytest.fixture(scope='module')

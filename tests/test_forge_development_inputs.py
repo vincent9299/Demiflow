@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from demiflow.forge.schema import ForgeError
-from demiflow.forge.sandbox.inputs import InputAccess
+from demiflow.forge.runtime.sandbox.inputs import InputAccess
 
 
 @pytest.fixture
@@ -212,8 +212,8 @@ def test_native_lance_rejects_aliases_before_returning_data(access, alias_kind):
 
 @pytest.mark.parametrize('stop', [False, True])
 def test_native_timeout_or_stop_kills_its_owned_process_and_removes_private_home(access, monkeypatch, stop):
-    from demiflow.forge.sandbox import inputs
-    from demiflow.forge.sandbox import sandbox
+    from demiflow.forge.runtime.sandbox import inputs
+    from demiflow.forge.runtime.sandbox import sandbox
     api, root, _, _, turn = access
     path = root / 'waiting.parquet'
     path.write_bytes(b'not read by the fixed test sleeper')

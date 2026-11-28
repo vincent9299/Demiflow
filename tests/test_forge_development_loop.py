@@ -142,7 +142,7 @@ def test_explanatory_json_fence_is_unambiguous_and_multiple_objects_are_rejected
 
 
 def test_different_operation_directories_share_physical_writer_admission(tmp_path):
-    from demiflow.forge.development_state import claim_writer, retire_writer, start_writer
+    from demiflow.forge.development.state import claim_writer, retire_writer, start_writer
     root = tmp_path / 'project'
     child = root / 'nested'
     child.mkdir(parents=True)
@@ -408,7 +408,7 @@ def test_cli_never_replays_a_sent_but_unacknowledged_prompt(cli_project, tmp_pat
 
 def test_guard_keeps_native_forge_registration_then_restores_last_authorized_version(cli_project, tmp_path, monkeypatch):
     from demiflow.forge.development.check import register_flow
-    from demiflow.forge.project_guard import (
+    from demiflow.forge.development.guard import (
         CONTROL_ENV,
         apply_control_writes,
         capture_protected_files,
@@ -456,7 +456,7 @@ def test_manual_verified_blocker_carries_scope_to_recheck_even_with_auto_review_
 
 def test_guard_only_cli_repair_keeps_static_check_policy(cli_project, tmp_path):
     from demiflow.forge.development import run_development
-    from demiflow.forge.development_state import DevelopmentState
+    from demiflow.forge.development.state import DevelopmentState
     root, _, _ = cli_project
     calls = []
 

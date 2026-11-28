@@ -11,7 +11,7 @@ import pytest
 from click.testing import CliRunner
 
 from demiflow.cli import main
-from demiflow.forge import dependencies as deps
+from demiflow.forge.runtime.env import packages as deps
 from demiflow.forge.project import initialize_project
 from demiflow.forge.development.check import register_flow
 from demiflow.forge.schema import ForgeError
@@ -224,9 +224,9 @@ def test_readonly_planning_then_edit_in_same_restricted_conversation(tmp_path, m
 
 @pytest.mark.parametrize('scoped', (False, True))
 def test_private_paths_and_public_project_commands(tmp_path, monkeypatch, scoped):
-    from demiflow.forge.sandbox.policy import build_development_sandbox_spec, default_runtime_paths
+    from demiflow.forge.runtime.sandbox.policy import build_development_sandbox_spec, default_runtime_paths
     from demiflow.forge.runtime.env import python_runtime_dirs, validate_python_executable
-    from demiflow.forge.sandbox.sandbox import backend_readiness, launch_sandbox
+    from demiflow.forge.runtime.sandbox.sandbox import backend_readiness, launch_sandbox
 
     if sys.platform != 'linux' or not backend_readiness()['available']:
         pytest.skip('Requires the Linux development sandbox')

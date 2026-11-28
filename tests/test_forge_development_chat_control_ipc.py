@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from demiflow.forge.control_client import call
+from demiflow.forge.runtime.sandbox.control_client import call
 from demiflow.forge.runtime.sandbox.inputs import InputAccess
 from demiflow.forge.runtime.sandbox.policy import authorize_external_path
 from demiflow.forge.runtime.sandbox.server import BridgeServer

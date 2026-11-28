@@ -18,14 +18,14 @@ from test_forge_runtime_review_fixes import control_fixture
 def test_forge_imports_without_product_or_interactive_runtime():
     root = Path(__file__).resolve().parents[1]
     result = subprocess.run([sys.executable, '-I', '-B', '-c',
-        'import sys;sys.path.insert(0,sys.argv[1]);import demiflow.forge.cli;import demiflow.forge.api_reference;import demiflow.forge.pipeline_check;'
+        'import sys;sys.path.insert(0,sys.argv[1]);import demiflow.forge.cli;import demiflow.forge.runtime.context.sdk;import demiflow.forge.pipeline_check;'
         'assert not any(n.startswith(("demiflow.workbench", "jupyter", "ipykernel")) for n in sys.modules)', str(root)],
         capture_output=True, text=True, timeout=20)
     assert result.returncode == 0, result.stderr
 
 
 def test_forge_guidance_and_check_use_the_same_public_catalogue(tmp_path):
-    from demiflow.forge.api_reference import build_reference, render_reference
+    from demiflow.forge.runtime.context.sdk import build_reference, render_reference
     from demiflow.forge.pipeline_check import check_project
 
     flows = tmp_path / 'flows'
@@ -193,34 +193,16 @@ def _resolve_imported_modules(py_path: Path, repo: Path) -> list[tuple[int, str]
     return resolved
 
 
-# Retired compatibility re-export modules and the formal modules they forward to.
-_FORGE_SHIM_TARGETS = {
-    'demiflow.forge.api_reference': 'demiflow.forge.runtime.context.sdk',
-    'demiflow.forge.context': 'demiflow.forge.runtime.context',
-    'demiflow.forge.control_client': 'demiflow.forge.runtime.sandbox.control_client',
-    'demiflow.forge.dependencies': 'demiflow.forge.runtime.env.packages',
-    'demiflow.forge.development_cli': 'demiflow.forge.development.cli',
-    'demiflow.forge.development_state': 'demiflow.forge.development.state',
-    'demiflow.forge.native_exec': 'demiflow.forge.runtime.sandbox.native_exec',
-    'demiflow.forge.project_env': 'demiflow.forge.project_io',
-    'demiflow.forge.project_guard': 'demiflow.forge.development.guard',
-    'demiflow.forge.readonly_guard': 'demiflow.forge.runtime.sandbox.readonly_guard',
-    'demiflow.forge.review_evidence': 'demiflow.forge.review.evidence',
-    'demiflow.forge.sandbox': 'demiflow.forge.runtime.sandbox',
-}
+# Retired compatibility re-export modules under demiflow/forge (deleted; callers use formal paths).
+_RETIRED_FORGE_MODULES = ('api_reference', 'context', 'control_client', 'dependencies', 'development_cli',
+                          'development_state', 'native_exec', 'project_env', 'project_guard', 'readonly_guard',
+                          'review_evidence', 'sandbox')
 _PROJECT_LAYER = ('project', 'project_io', 'project_workspace', 'workflow', 'project_bindings', 'index')
 _STATIC_CHECK = ('demiflow.forge.pipeline_check', 'demiflow.forge.project_rules')
 
 
-def _real_module(name: str) -> str:
-    for shim, target in _FORGE_SHIM_TARGETS.items():
-        if name == shim or name.startswith(shim + '.'):
-            return target + name[len(shim):]
-    return name
-
-
 def _imported_modules(py_path: Path, repo: Path) -> list[tuple[int, str]]:
-    """Module- and function-level imports plus literal `importlib`/`__import__` imports, shims resolved."""
+    """Module- and function-level imports plus literal `importlib`/`__import__` imports."""
     import ast
     found = list(_resolve_imported_modules(py_path, repo))
     tree = ast.parse(py_path.read_text(encoding='utf-8'), filename=str(py_path))
@@ -232,7 +214,7 @@ def _imported_modules(py_path: Path, repo: Path) -> list[tuple[int, str]]:
         target = node.args[0]
         if name in {'import_module', '__import__'} and isinstance(target, ast.Constant) and isinstance(target.value, str):
             found.append((node.lineno, target.value))
-    return [(lineno, _real_module(mod)) for lineno, mod in found]
+    return found
 
 
 def _import_violations(files, repo: Path, forbidden, label: str) -> list[str]:
@@ -380,14 +362,21 @@ def test_v113_no_compatibility_shim_modules_remain_under_forge():
     """Retired re-export modules are deleted; callers use the formal module paths (passes after shim removal)."""
     import ast
     repo = Path(__file__).resolve().parents[1]
+    forge = repo / 'demiflow' / 'forge'
     remaining = sorted(
-        name for name in _FORGE_SHIM_TARGETS
-        if (repo / (name.replace('.', '/') + '.py')).exists() or (repo / name.replace('.', '/') / '__init__.py').exists()
+        name for name in _RETIRED_FORGE_MODULES
+        if (forge / (name + '.py')).exists() or any((forge / name).glob('*.py'))
     )
+    retired = tuple('demiflow.forge.' + name for name in _RETIRED_FORGE_MODULES)
     rewrites = []
-    for pf in sorted((repo / 'demiflow' / 'forge').rglob('*.py')):
-        tree = ast.parse(pf.read_text(encoding='utf-8'), filename=str(pf))
+    for pf in sorted([*(repo / 'demiflow').rglob('*.py'), *(repo / 'tests').rglob('*.py')]):
         rel = pf.relative_to(repo).as_posix()
+        for lineno, mod in _resolve_imported_modules(pf, repo):
+            if any(mod == name or mod.startswith(name + '.') for name in retired):
+                rewrites.append(f'{rel}:{lineno}: imports retired {mod}')
+        if not rel.startswith('demiflow/forge/'):
+            continue
+        tree = ast.parse(pf.read_text(encoding='utf-8'), filename=str(pf))
         for node in ast.walk(tree):
             if isinstance(node, ast.Assign) and any(
                 isinstance(t, ast.Subscript) and isinstance(t.value, ast.Attribute) and t.value.attr == 'modules'
@@ -423,11 +412,11 @@ def test_v113_unidirectional_acyclic_dag():
     violations: list[str] = []
     upper_prefixes = (
         'demiflow.forge.development',
-        'demiflow.forge.development_cli',
-        'demiflow.forge.development_state',
-        'demiflow.forge.project_guard',
+        'demiflow.forge.development.cli',
+        'demiflow.forge.development.state',
+        'demiflow.forge.development.guard',
         'demiflow.forge.review',
-        'demiflow.forge.review_evidence',
+        'demiflow.forge.review.evidence',
         'demiflow.forge.runs',
         'demiflow.workbench',
     )
@@ -467,13 +456,13 @@ def test_v113_unidirectional_acyclic_dag():
     # 4. forge.runs: zero imports of development, review, runtime.agents, runtime.session
     runs_forbidden = (
         'demiflow.forge.development',
-        'demiflow.forge.development_cli',
-        'demiflow.forge.development_state',
+        'demiflow.forge.development.cli',
+        'demiflow.forge.development.state',
         'demiflow.forge.pipeline_check',
-        'demiflow.forge.project_guard',
+        'demiflow.forge.development.guard',
         'demiflow.forge.project_rules',
         'demiflow.forge.review',
-        'demiflow.forge.review_evidence',
+        'demiflow.forge.review.evidence',
         'demiflow.forge.runtime.agents',
         'demiflow.forge.runtime.session',
         'demiflow.forge.cli',
@@ -587,15 +576,15 @@ def test_v113_domain_decoupling_and_retired_residue():
         'demiflow.forge.project',
         'demiflow.forge.cli',
         'demiflow.forge.pipeline_check',
-        'demiflow.forge.development_cli',
-        'demiflow.forge.development_state',
-        'demiflow.forge.project_guard',
-        'demiflow.forge.review_evidence',
-        'demiflow.forge.context',
-        'demiflow.forge.api_reference',
-        'demiflow.forge.dependencies',
-        'demiflow.forge.project_env',
-        'demiflow.forge.sandbox',
+        'demiflow.forge.development.cli',
+        'demiflow.forge.development.state',
+        'demiflow.forge.development.guard',
+        'demiflow.forge.review.evidence',
+        'demiflow.forge.runtime.context',
+        'demiflow.forge.runtime.context.sdk',
+        'demiflow.forge.runtime.env.packages',
+        'demiflow.forge.project_io',
+        'demiflow.forge.runtime.sandbox',
     )
     nb_violations: list[str] = []
     for pf in sorted((repo / 'demiflow' / 'workbench' / 'notebooks').rglob('*.py')):

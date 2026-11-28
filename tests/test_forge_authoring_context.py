@@ -5,8 +5,8 @@ import json
 
 import pytest
 
-from demiflow.forge.api_reference import build_reference
-from demiflow.forge.context import assemble, build_context, render_context
+from demiflow.forge.runtime.context.sdk import build_reference
+from demiflow.forge.runtime.context import assemble, build_context, render_context
 from demiflow.forge.runtime.context import (
     Limits,
     ROLE_DIRS,

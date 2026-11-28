@@ -26,7 +26,7 @@ def start(store, service, workspace, root, sid, revision=0, text='Keep the origi
 
 
 def test_project_root_write_policy_requires_no_synthetic_pyproject_placeholder(tmp_path):
-    from demiflow.forge.sandbox import build_development_sandbox_spec
+    from demiflow.forge.runtime.sandbox import build_development_sandbox_spec
 
     project = tmp_path / 'empty_project'
     project.mkdir()
@@ -136,7 +136,7 @@ def test_removing_queued_feedback_records_cancellation_once(tmp_path):
 
 
 def test_new_turn_recovers_committed_but_unretired_writer(tmp_path, monkeypatch):
-    from demiflow.forge.development_state import claim_writer, start_writer, retire_writer
+    from demiflow.forge.development.state import claim_writer, start_writer, retire_writer
     with app(tmp_path) as (server, workspace, root), (tmp_path/'old.unit').open('wb') as unit:
         service = server.development; store = service.store
         sid = service.create_project(workspace, root, 'new', 'codex')['id']
@@ -160,7 +160,7 @@ def test_new_turn_recovers_committed_but_unretired_writer(tmp_path, monkeypatch)
 
 @pytest.mark.parametrize('state,cleanup', [('completed','unknown'), ('running','complete')])
 def test_writer_recovery_requires_both_terminal_and_cleanup(tmp_path, state, cleanup):
-    from demiflow.forge.development_state import claim_writer, retire_writer
+    from demiflow.forge.development.state import claim_writer, retire_writer
     with app(tmp_path) as (server, workspace, root), (tmp_path/'unknown.unit').open('wb') as unit:
         service = server.development; store = service.store
         sid = service.create_project(workspace, root, 'new', 'codex')['id']

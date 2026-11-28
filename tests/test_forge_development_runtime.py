@@ -1400,7 +1400,7 @@ def test_runtime_session_strict_architecture_boundaries() -> None:
     forbidden_prefixes = (
         'demiflow.forge.development',
         'demiflow.forge.pipeline_check',
-        'demiflow.forge.project_guard',
+        'demiflow.forge.development.guard',
         'demiflow.forge.review',
         'demiflow.forge.runs',
         'demiflow.workbench',

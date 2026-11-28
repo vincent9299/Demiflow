@@ -303,8 +303,8 @@ def test_sandbox_shims_enforce_python_isolation_and_run_forge_cli_and_pytest_in_
     import os
     import subprocess
     import sys
-    from demiflow.forge.sandbox.sandbox import SandboxSpec, backend_readiness, launch_sandbox
-    from demiflow.forge.sandbox.sandbox_shims import SandboxShims
+    from demiflow.forge.runtime.sandbox.sandbox import SandboxSpec, backend_readiness, launch_sandbox
+    from demiflow.forge.runtime.sandbox.sandbox_shims import SandboxShims
 
     # Build a nested repo layout: repo/shared_mod.py (declared shared), repo/sibling/secret.txt (blocked),
     # repo/pytest.ini (blocked parent ini), and repo/subpkg/my_pipe/ (the project root).

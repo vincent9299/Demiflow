@@ -18,13 +18,13 @@ import lance
 import pytest
 
 import demiflow
-from demiflow.forge import dependencies as deps
+from demiflow.forge.runtime.env import packages as deps
 from demiflow.cli import main as demiflow_cli
-from demiflow.forge.context import build_context, render_context
+from demiflow.forge.runtime.context import build_context, render_context
 from demiflow.forge.pipeline_check import check_project
 from demiflow.forge.project import initialize_project
 from demiflow.forge.development.check import register_flow
-from demiflow.forge.review_evidence import capture_evidence, verify_evidence
+from demiflow.forge.review.evidence import capture_evidence, verify_evidence
 from demiflow.forge.runtime.env.interpreter import (
     ENVIRONMENT as SHARED_SOURCES_ENV,
     FORMAT as SHARED_SOURCES_FORMAT,

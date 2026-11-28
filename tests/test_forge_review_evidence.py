@@ -3,7 +3,7 @@ import subprocess
 
 import pytest
 
-from demiflow.forge.review_evidence import FILE_BYTES, capture_evidence, verify_evidence
+from demiflow.forge.review.evidence import FILE_BYTES, capture_evidence, verify_evidence
 from demiflow.forge.schema import ForgeError
 
 
@@ -189,7 +189,7 @@ def test_git_untracked_link_is_never_opened_as_review_source(tmp_path):
 
 
 def test_vendored_dependencies_can_be_added_one_at_a_time_and_reject_reverse_imports(tmp_path):
-    from demiflow.forge.dependencies import inspect_dependencies, vendor
+    from demiflow.forge.runtime.env.packages import inspect_dependencies, vendor
     from demiflow.forge.schema import ForgeError
 
     root = tmp_path / 'project_fixture'

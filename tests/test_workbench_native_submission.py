@@ -168,7 +168,7 @@ def test_native_stop_resume_keeps_original_run_and_stage_receipts(root, tmp_path
     prepare_python = None
     if vendored:
         import sys
-        from demiflow.forge.dependencies import vendor
+        from demiflow.forge.runtime.env.packages import vendor
 
         seed = tmp_path / 'vendor-seed'
         (seed / 'nested').mkdir(parents=True)
@@ -253,7 +253,7 @@ def test_project_dependency_preview_and_native_run_use_the_locked_package(root, 
     import site
     import sys
     import venv
-    from demiflow.forge.dependencies import binding
+    from demiflow.forge.runtime.env.packages import binding
     from demiflow.workbench.graph.preview import preview
 
     venv_path = tmp_path / 'project-python'

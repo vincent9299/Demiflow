@@ -222,9 +222,9 @@ def test_ensure_gitignore_env_idempotent(tmp_path):
     assert gi.splitlines().count('.env.local') == 1
 
 
-def test_runtime_env_exports_and_thin_compat_reexports():
+def test_runtime_env_and_project_io_exports():
     import ast
-    from demiflow.forge import dependencies as compat_deps, project_env as compat_dotenv, project_io
+    from demiflow.forge import project_io
     from demiflow.forge.runtime import env as runtime_env
 
     expected_exports = {
@@ -248,9 +248,6 @@ def test_runtime_env_exports_and_thin_compat_reexports():
     }
     assert not {name for name in project_owned if not hasattr(project_io, name)}
     assert runtime_env.install_dependencies is runtime_env.install
-    assert hasattr(compat_deps, '_scan_package')
-    assert compat_deps.vendor is runtime_env.vendor
-    assert compat_dotenv.parse_dotenv is project_io.parse_dotenv
 
     env_dir = Path(runtime_env.__file__).resolve().parent
     forbidden_prefixes = (

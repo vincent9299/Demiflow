@@ -88,7 +88,7 @@ def test_guided_browser_reports_independent_pipeline_checks(tmp_path, browser):
 
 
 def test_new_root_flow_is_reported_without_guessing_from_function_names(tmp_path):
-    from demiflow.forge.api_reference import build_reference
+    from demiflow.forge.runtime.context.sdk import build_reference
     from demiflow.forge.pipeline_check import check_project
 
     (tmp_path / 'misplaced.py').write_text(

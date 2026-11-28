@@ -440,7 +440,7 @@ def test_automatic_project_skips_pycache_without_exploding_writes(tmp_path, monk
 def test_manage_project_layout_bridge_tool(tmp_path):
     from types import SimpleNamespace
     import pytest
-    from demiflow.forge.control_client import call
+    from demiflow.forge.runtime.sandbox.control_client import call
     from demiflow.forge.development.check import register_flow
     from demiflow.forge.project import initialize_project
     from demiflow.forge.project_workspace import run_project_layout as _run_project_layout
@@ -576,7 +576,7 @@ def test_flow_check_allows_config_expr_and_ancestor_prefixed_imports(tmp_path):
 
 
 def test_tree_usage_tolerates_missing_and_transient_files(tmp_path, monkeypatch):
-    from demiflow.forge.sandbox import sandbox_native
+    from demiflow.forge.runtime.sandbox import sandbox_native
 
     root = tmp_path / 'work'
     root.mkdir()
@@ -1057,7 +1057,7 @@ def test_linux_landlock_inherit_os_reads_external_and_urandom_while_blocking_wri
 
 def test_project_root_write_policy_cross_platform_and_forge_protected_hook(tmp_path):
     from demiflow.forge.development import build_rework_prompt
-    from demiflow.forge.project_guard import capture_protected_files, enforce_protected_files
+    from demiflow.forge.development.guard import capture_protected_files, enforce_protected_files
 
     proj = tmp_path / 'empty_proj'
     (proj / '.forge').mkdir(parents=True)
@@ -1159,8 +1159,8 @@ def test_project_root_write_policy_cross_platform_and_forge_protected_hook(tmp_p
 
 def test_unlimited_dev_turn_seconds_and_sandbox_seconds_zero(tmp_path, monkeypatch):
     import math
-    from demiflow.forge.sandbox.sandbox import SandboxSpec, backend_readiness, launch_sandbox
-    from demiflow.forge.sandbox.backends import validate_spec_portable
+    from demiflow.forge.runtime.sandbox.sandbox import SandboxSpec, backend_readiness, launch_sandbox
+    from demiflow.forge.runtime.sandbox.backends import validate_spec_portable
 
     # Default turn_seconds is 0 (no 15-min wall-clock cutoff); explicit positive values still work.
     from demiflow.workbench.conversations.policy import Limits, turn_deadline
@@ -1226,7 +1226,7 @@ def test_sandbox_sample_ignores_exiting_process_lookup_error(monkeypatch):
     import builtins
     import errno
     import time
-    from demiflow.forge.sandbox import sandbox_child
+    from demiflow.forge.runtime.sandbox import sandbox_child
 
     real_open = builtins.open
 
@@ -1703,15 +1703,7 @@ def test_review_sandbox_spec_reads_project_sources_and_blocks_writes_and_dotenv(
         ro_shims.close()
 
 
-def test_non_linux_backends_honest_capabilities_and_module_reexports(tmp_path):
-    from demiflow.forge import control_client, native_exec, readonly_guard
-    from demiflow.forge.runtime import sandbox as rt_sandbox
-    from demiflow.forge import sandbox as compat_sandbox
-
-    assert control_client.call is rt_sandbox.call is compat_sandbox.call
-    assert native_exec.launch_command is rt_sandbox.launch_command is compat_sandbox.launch_command
-    assert readonly_guard.enter_readonly is rt_sandbox.enter_readonly is compat_sandbox.enter_readonly
-
+def test_non_linux_backends_report_honest_capabilities(tmp_path):
     spec = _sample_spec(tmp_path)
     for backend_name in ('macos_seatbelt', 'container_oci', 'windows_wsl'):
         backend = select_backend(backend_name)

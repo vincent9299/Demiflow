@@ -4,9 +4,9 @@ import sys
 
 import pytest
 
-from demiflow.forge.sandbox.policy import build_development_sandbox_spec
-from demiflow.forge.sandbox.sandbox import backend_readiness, launch_sandbox, specification
-from demiflow.forge.sandbox.backends.container_oci import build_oci_command
+from demiflow.forge.runtime.sandbox.policy import build_development_sandbox_spec
+from demiflow.forge.runtime.sandbox.sandbox import backend_readiness, launch_sandbox, specification
+from demiflow.forge.runtime.sandbox.backends.container_oci import build_oci_command
 
 
 def test_oci_masks_nested_private_paths_under_a_readable_project(tmp_path):
@@ -55,7 +55,7 @@ def test_oci_project_root_write_mounts_project_rw_and_protected_ro(tmp_path):
 def test_empty_project_allows_mkdir_atomic_pyproject_and_blocks_external_writes(tmp_path, monkeypatch):
     if sys.platform != 'linux' or not backend_readiness()['available']:
         pytest.skip('Requires the Linux development sandbox')
-    from demiflow.forge.project_guard import capture_protected_files, enforce_protected_files
+    from demiflow.forge.development.guard import capture_protected_files, enforce_protected_files
 
     project = tmp_path / 'empty_project'
     project.mkdir()

@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from demiflow.forge.api_reference import build_reference
+from demiflow.forge.runtime.context.sdk import build_reference
 from demiflow.forge.pipeline_check import check_project, verify_check_inputs
 from demiflow.forge.project import initialize_project
 from demiflow.forge.schema import ForgeError

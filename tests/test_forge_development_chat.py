@@ -958,7 +958,7 @@ def test_json_depth_duplicate_and_capacity(tmp_path):
 
 
 def test_source_bytes_notebook_symlink_and_context_overflow(tmp_path):
-    from demiflow.forge.context import assemble
+    from demiflow.forge.runtime.context import assemble
     from demiflow.workbench.conversations.common import snapshot
 
     root, path, value = configuration(tmp_path)
