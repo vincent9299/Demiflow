@@ -388,7 +388,7 @@ def test_forge_unifies_configs_role_and_keeps_legacy_parameters_compatible(tmp_p
     from demiflow.forge.project_rules import ROLE_DIRS
     from demiflow.forge.runs import manager as run_manager
 
-    assert {'flows', 'operators', 'prompts', 'configs', 'workflows'}.issubset(ROLE_DIRS)
+    assert {'flows', 'operators', 'prompts', 'configs', 'data_tools', 'notebooks', 'workflows'}.issubset(ROLE_DIRS)
     proj = tmp_path / 'proj'
     project.initialize_project(proj, name='Demo')
     (proj / 'flows').mkdir()
@@ -396,12 +396,15 @@ def test_forge_unifies_configs_role_and_keeps_legacy_parameters_compatible(tmp_p
     reg = register_flow(proj, 'flows/demo.py:run')
     assert reg['params'] == 'configs/demo.json'
     assert (proj / 'configs/demo.json').is_file()
-    # Discovery surfaces configs/ JSON files
+    (proj / 'notebooks').mkdir()
+    (proj / 'notebooks/explore.ipynb').write_text('{"cells":[],"metadata":{},"nbformat":4,"nbformat_minor":5}\n')
+    # Discovery surfaces configs/ JSON and notebooks/ ipynb files
     disc = project.discover_project_sources(proj, include_roles=True)
     assert 'configs/demo.json' in disc['roles']['configs']
-    # Standalone configs JSON validates cleanly
+    assert 'notebooks/explore.ipynb' in disc['roles']['notebooks']
+    # Standalone configs JSON and notebooks ipynb validate cleanly
     (proj / 'configs/extra.json').write_text('{"items": [1, 2]}\n')
-    chk = pipeline_check.check_project(proj, paths=('configs/extra.json',))
+    chk = pipeline_check.check_project(proj, paths=('configs/extra.json', 'notebooks/explore.ipynb'))
     assert chk['status'] == 'passed', chk
     # Visible logs/<run_id>/attempt-1 path
     run_dir = run_manager.directory(proj, 'r' + 'a' * 24)

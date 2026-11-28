@@ -14,6 +14,7 @@ def _make_clean_project(root):
     (root / 'operators').mkdir(exist_ok=True)
     (root / 'prompts').mkdir(exist_ok=True)
     (root / 'configs').mkdir(exist_ok=True)
+    (root / 'data_tools').mkdir(exist_ok=True)
     (root / 'notebooks').mkdir(exist_ok=True)
     (root / 'data').mkdir(exist_ok=True)
     (root / 'runs' / 'historical_20260101').mkdir(parents=True, exist_ok=True)
@@ -44,6 +45,11 @@ def _make_clean_project(root):
         '        输出: {"id": 1}\n'
         '    """\n'
         '    return row\n'
+    )
+    (root / 'data_tools' / 'viewer.py').write_text(
+        '__demiflow_data_tools__ = {"show": "view"}\n'
+        'def show(rows):\n'
+        '    return rows\n'
     )
     (root / 'notebooks' / 'explore.ipynb').write_text('{"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}\n')
     (root / 'flows' / 'demo.py').write_text(
@@ -83,7 +89,6 @@ def test_messy_project_fails_every_df02_hygiene_category(tmp_path):
     (root / 'flows' / 'dead_flow.py').write_text('def run():\n    return 1\n')
     (root / 'operators' / 'notebook_helper.py').write_text('def view_it():\n    return 1\n')
     (root / 'operators' / 'template.html').write_text('<div>hi</div>\n')
-    (root / 'data_tools').mkdir(exist_ok=True)
     (root / 'data_tools' / 'undeclared.py').write_text('def helper():\n    return 1\n')
     (root / 'configs' / 'unused_exp.json').write_text('{"x": 1}\n')
     (root / 'configs' / 'old_batch').mkdir()
@@ -108,7 +113,9 @@ def test_messy_project_fails_every_df02_hygiene_category(tmp_path):
     assert 'flows/dead_flow.py' in flagged_paths
     assert 'operators/notebook_helper.py' in flagged_paths
     assert 'operators/template.html' in flagged_paths
-    assert 'data_tools' in flagged_paths
+    # data_tools/ is a standard directory role; a module without __demiflow_data_tools__ exposes its
+    # public callables as tools and is not clutter.
+    assert not any(p == 'data_tools' or p.startswith('data_tools/') for p in flagged_paths)
     assert 'configs/unused_exp.json' in flagged_paths
     assert 'configs/old_batch' in flagged_paths  # collapsed to directory
     assert 'prompts/obsolete.yaml' in flagged_paths
@@ -380,6 +387,12 @@ def test_hygiene_flags_internal_demiflow_and_cross_project_imports(tmp_path):
         'def view(row):\n'
         '    return x\n'
     )
+    (root / 'data_tools' / 'cross_tool.py').write_text(
+        'from pipelines.sibling_proj.operators import x\n'
+        '__demiflow_data_tools__ = {"view": "view"}\n'
+        'def view():\n'
+        '    return x\n'
+    )
 
     report = check_project(root)
     assert report['status'] == 'failed'
@@ -391,6 +404,7 @@ def test_hygiene_flags_internal_demiflow_and_cross_project_imports(tmp_path):
     assert 'tests/test_bad_sdk.py' in flagged and 'demiflow.execution.plan_capture' in flagged['tests/test_bad_sdk.py']
     assert 'operators/cross_op.py' in flagged and 'other_domain.sub.operators.helper' in flagged['operators/cross_op.py']
     assert 'operators/cross_op2.py' in flagged and 'pipelines.sibling_proj.operators' in flagged['operators/cross_op2.py']
+    assert 'data_tools/cross_tool.py' in flagged and 'pipelines.sibling_proj.operators' in flagged['data_tools/cross_tool.py']
     assert 'operators/clean_sdk.py' not in flagged
 
 

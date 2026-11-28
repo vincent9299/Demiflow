@@ -26,7 +26,7 @@ def start(store, service, workspace, root, sid, revision=0, text='Keep the origi
 
 
 def test_project_root_write_policy_requires_no_synthetic_pyproject_placeholder(tmp_path):
-    from demiflow.forge.sandbox import build_development_sandbox_spec
+    from demiflow.forge.runtime.sandbox.policy import build_development_sandbox_spec
 
     project = tmp_path / 'empty_project'
     project.mkdir()
@@ -38,7 +38,8 @@ def test_project_root_write_policy_requires_no_synthetic_pyproject_placeholder(t
     assert not (project / 'pyproject.toml').exists()
     assert str((project / '.forge').resolve()) in spec.protected_paths
     assert str((project / 'packages').resolve()) in spec.protected_paths
-    assert str((project / 'data_tools').resolve()) in spec.protected_paths
+    # v1.13: data_tools/ is a project directory role inside the project-root write scope, not a protected path.
+    assert str((project / 'data_tools').resolve()) not in spec.protected_paths
 
 
 def test_large_goal_and_diagnostics_commit_without_losing_terminal(tmp_path):

@@ -57,7 +57,8 @@ def automatic_project(root):
     from demiflow.forge.project_rules import ROLE_DIRS
     root = Path(root).absolute()
     root_identity(root)
-    watch = sorted({*_SOURCE_FILES, *_SOURCE_DIRS, *ROLE_DIRS} - {'packages'})
+    # Notebook-owned roles (data_tools/, notebooks/) and managed packages are not development source work.
+    watch = sorted({*_SOURCE_FILES, *_SOURCE_DIRS, *ROLE_DIRS} - {'data_tools', 'notebooks', 'packages'})
     writes = [name for name in watch if not (root / name).is_symlink()
               and ((root / name).is_file() if name in _SOURCE_FILES else (root / name).is_dir())]
     return dict(
