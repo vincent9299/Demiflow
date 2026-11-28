@@ -2,13 +2,14 @@
 
 The caller is the trusted controller. Source scope, executable dependencies and
 protected paths are explicit. Host UID mapping is retained, all capabilities
-are dropped, and PID/network namespaces plus Landlock/seccomp enforce access.
+are dropped, and user/network namespaces plus Landlock/seccomp enforce access.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 import fcntl
 import ctypes
+import functools
 import hashlib
 import json
 import math
@@ -17,6 +18,7 @@ from pathlib import Path
 import platform
 import secrets
 import select
+import shutil
 import socket
 import stat
 import subprocess
@@ -41,7 +43,21 @@ def implementation_digest():
 
 def execution_identity():
     """Bounded identity for receipt verification; never runs a capability probe."""
-    return dict(backend='linux-user-pid-net-landlock-seccomp-v1', implementation=implementation_digest())
+    return dict(backend='linux-user-net-landlock-seccomp-v2', implementation=implementation_digest())
+
+
+@functools.cache
+def _unshare():
+    """util-linux unshare from the host's absolute PATH entries, resolved once.
+
+    The launcher executes exactly this file and every write scope is checked
+    against it, so a sandbox can never plant the binary a later launch runs.
+    """
+    path = os.pathsep.join(entry for entry in os.get_exec_path() if os.path.isabs(entry))
+    found = shutil.which('unshare', path=path)
+    if found is None:
+        raise RuntimeError('The Linux sandbox requires util-linux unshare on the host PATH')
+    return os.path.realpath(found)
 
 
 @dataclass(frozen=True)
@@ -127,10 +143,12 @@ def specification(spec, command, env, cwd):
     # The control plane must never execute modules writable by this domain on
     # a later launch/gate. Platform development therefore needs a separate,
     # read-only installed control plane, not the checkout being edited.
-    system_protected = _paths([str(Path(__file__).resolve().parents[3]), sys.executable,
-                               sys.prefix, sys.base_prefix, '/usr', '/lib', '/lib64'])
-    # These are fixed launcher dependencies, not additional child read grants.
-    # In particular /usr owns unshare and /lib* own its loader/native libraries.
+    # The launcher's own dependencies, not additional child read grants: this
+    # interpreter and its prefixes, the resolved unshare, and whichever
+    # conventional system roots holding their loader/native libraries exist.
+    system_protected = _paths([path for path in (str(Path(__file__).resolve().parents[3]), sys.executable,
+                                                 sys.prefix, sys.base_prefix, _unshare(), '/usr', '/lib', '/lib64')
+                               if os.path.exists(path)])
     if len(spec.denied_paths) > 4096:
         raise ValueError('Sandbox denied path inventory exceeds admission budget')
     denied = _paths(spec.denied_paths, existing=False)
@@ -320,7 +338,7 @@ def launch_sandbox(command, *, spec, env, cwd, lease_fd=None, control_socket=Non
         entry_args = [sys.executable, '-I', '-B', str(Path(__file__).with_name('sandbox_entry.py'))]
         if spec.direct_network:
             entry_args.append('--allow-net')
-        entry_args.extend((str(os.getpid()), str(fd), str(status_write)))
+        entry_args.extend((_unshare(), str(os.getpid()), str(fd), str(status_write)))
         process = _SandboxPopen(entry_args, cwd=cwd,
             env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}, stdin=stdin,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True, pass_fds=inherited, start_new_session=True)
@@ -365,48 +383,64 @@ def backend_readiness():
     with _PROBE_LOCK:
         if _PROBE is not None and _PROBE['implementation'] == identity:
             return dict(_PROBE)
+        from .sandbox_native import landlock_abi
+        abi = landlock_abi() if platform.system() == 'Linux' else 0
         result = dict(available=False, enforced=False, implementation=identity,
-            backend='linux-user-pid-net-landlock-seccomp-v1', host_uid=os.getuid(),
+            backend='linux-user-net-landlock-seccomp-v2', host_uid=os.getuid(),
             identity_model='invoking_host_uid_with_zero_capabilities',
             capabilities=dict(
                 filesystem_boundary=True,
                 control_channel_relay=True,
                 model_channel_relay=True,
                 lease_fd=True,
-                pid_namespace=True,
+                landlock_abi=abi,
+                pid_namespace=False,
                 network_namespace=True,
+                # Outside the project, writes, creation and deletion are always
+                # denied; these report what the detected kernel adds or lacks.
+                outside_truncate='landlock' if abi >= 3 else 'seccomp',
+                outside_metadata=False,
+                cross_directory_rename=abi >= 2,
+                signal_isolation=abi >= 6,
+                host_identity='root' if os.getuid() == 0 else 'user',
             ),
             reason='')
         try:
             with tempfile.TemporaryDirectory(prefix='forge-sandbox-readiness-') as base:
                 root = Path(base)
                 home = root / 'home'; home.mkdir(mode=0o700)
-                source = root / 'source'; source.mkdir()
-                readonly = root / 'readonly'; readonly.write_text('preserve')
+                project = root / 'project'; project.mkdir()
+                outside = root / 'outside'; outside.write_text('preserve')
                 control = root / 'control'; control.write_text('secret')
-                spec = SandboxSpec(read_paths=(str(readonly),), write_paths=(str(source),),
-                    runtime_paths=('/usr', '/lib', '/lib64'), protected_paths=(str(readonly),),
-                    denied_paths=(str(control),), private_home=str(home), seconds=3)
-                code = '''import json,os,pathlib,socket,sys
-source,readonly,control=sys.argv[1:]
-pathlib.Path(source,'ok').write_text('allowed')
-assert pathlib.Path(readonly).read_text()=='preserve'
-for operation in (lambda:pathlib.Path(control).read_text(),lambda:os.truncate(readonly,0),
- lambda:os.chmod(readonly,0o777),lambda:os.open(readonly,os.O_RDONLY|os.O_TRUNC),
- lambda:pathlib.Path('/proc/self/environ').read_bytes(),lambda:socket.socket(socket.AF_UNIX)):
+                interpreter = Path(sys.executable).resolve()
+                # The development policy: OS reads, project-root writes, denied
+                # private paths. Runtime grants cover this host's interpreter.
+                spec = SandboxSpec(read_paths=(str(project),), write_paths=(str(project),),
+                    runtime_paths=tuple({str(interpreter.parent), str(Path(sys.prefix).resolve()),
+                                         str(Path(sys.base_prefix).resolve())}),
+                    protected_paths=(), denied_paths=(str(control),), private_home=str(home), seconds=3,
+                    read_policy='inherit_os', write_policy='project_root')
+                code = '''import os,pathlib,socket,sys
+project,outside,control=sys.argv[1:]
+pathlib.Path(project,'ok').write_text('allowed')
+assert pathlib.Path(outside).read_text()=='preserve'
+for operation in (lambda:pathlib.Path(outside).write_text('changed'),lambda:os.truncate(outside,0),
+ lambda:os.open(outside,os.O_RDONLY|os.O_TRUNC),lambda:pathlib.Path(control).read_text(),
+ lambda:socket.socket(socket.AF_UNIX)):
  try:operation()
  except OSError:continue
  raise RuntimeError('Required boundary operation was allowed')
 print('ready')
 '''
-                process = launch_sandbox(['/usr/bin/python3', '-I', '-B', '-c', code,
-                    str(source), str(readonly), str(control)], spec=spec, env={}, cwd=source)
+                process = launch_sandbox([str(interpreter), '-I', '-B', '-c', code,
+                    str(project), str(outside), str(control)], spec=spec, env={}, cwd=project)
                 try:
                     stdout, stderr = process.communicate(timeout=5)
                 finally:
                     if process.poll() is None:
                         process.kill(); process.communicate(timeout=5)
-                if process.returncode != 0 or stdout != b'ready\n' or readonly.read_text() != 'preserve':
+                if (process.returncode != 0 or stdout != b'ready\n' or outside.read_text() != 'preserve'
+                        or control.read_text() != 'secret' or (project / 'ok').read_text() != 'allowed'):
                     raise RuntimeError('Confinement behavior probe failed')
                 result.update(available=True, enforced=True,
                               reason='实际进程外边界可用；宿主 UID 保持映射，全部能力已清零，模型出口仍需任务绑定服务。')

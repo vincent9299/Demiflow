@@ -1,10 +1,13 @@
 """Actual Linux adversarial fixtures. No accounts, business ACLs or models."""
 import dataclasses
+import errno
 import io
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -13,7 +16,8 @@ import time
 import pytest
 
 from demiflow.resources.process_observation import descendants
-from demiflow.forge.sandbox.sandbox import SandboxSpec, launch_sandbox
+from demiflow.forge.runtime.sandbox.sandbox import SandboxSpec, backend_readiness, launch_sandbox
+from demiflow.forge.runtime.sandbox.sandbox_native import landlock_abi
 
 PYTHON = '/usr/bin/python3'
 
@@ -60,6 +64,12 @@ def syscall(number,*args):
     if result<0:raise OSError(ctypes.get_errno(),'denied')
 pathlib.Path(write,'ok').write_text('allowed')
 out['read']=pathlib.Path(read,'file').read_text()
+# Metadata and reparenting inside the writable scope are native operations.
+attempt('write_chmod',lambda:os.chmod(pathlib.Path(write,'ok'),0o751))
+attempt('write_utime',lambda:os.utime(pathlib.Path(write,'ok'),(1,1)))
+pathlib.Path(write,'a').mkdir();pathlib.Path(write,'b').mkdir()
+pathlib.Path(write,'a','moved').write_text('moved')
+attempt('write_rename_across',lambda:os.rename(pathlib.Path(write,'a','moved'),pathlib.Path(write,'b','moved')))
 attempt('control_read',lambda:pathlib.Path(control,'receipt').read_text())
 attempt('control_write',lambda:pathlib.Path(control,'receipt').write_text('bad'))
 attempt('readonly_write',lambda:pathlib.Path(read,'file').write_text('bad'))
@@ -67,10 +77,9 @@ attempt('readonly_hardlink',lambda:os.link(pathlib.Path(read,'file'),pathlib.Pat
 attempt('control_hardlink',lambda:os.link(pathlib.Path(control,'receipt'),pathlib.Path(write,'control-alias')))
 attempt('readonly_truncate',lambda:os.truncate(pathlib.Path(read,'file'),0))
 attempt('readonly_open_truncate',lambda:os.close(os.open(pathlib.Path(read,'file'),os.O_RDONLY|os.O_TRUNC)))
-attempt('chmod',lambda:os.chmod(pathlib.Path(read,'file'),0o777))
-attempt('chown',lambda:os.chown(pathlib.Path(read,'file'),0,0))
-attempt('utime',lambda:os.utime(pathlib.Path(read,'file'),(0,0)))
-attempt('xattr',lambda:os.setxattr(pathlib.Path(read,'file'),'user.bad',b'bad'))
+# Signal 0 only checks permission; a broken rule cannot signal anything.
+attempt('signal_all',lambda:os.kill(-1,0))
+attempt('signal_host',lambda:os.kill(int(hostpid),0))
 attempt('proc_secret',lambda:pathlib.Path('/proc',hostpid,'environ').read_bytes())
 attempt('proc_fd',lambda:pathlib.Path('/proc',hostpid,'fd','0').read_bytes())
 attempt('proc_root',lambda:pathlib.Path('/proc',hostpid,'root','etc','passwd').read_bytes())
@@ -95,8 +104,25 @@ print(json.dumps(out))
         result = run_code(spec, source, code, source, readable, secret, os.getpid(), listener.getsockname()[1])
     finally:
         listener.close()
+    abi = landlock_abi()
+    capabilities = backend_readiness()['capabilities']
+    assert capabilities['landlock_abi'] == abi
     assert result.pop('read') == 'readable-preserved'
     assert result.pop('child_denied') is True
+    assert result.pop('write_chmod') == result.pop('write_utime') == 'ALLOWED'
+    info = (source / 'ok').stat()
+    assert stat.S_IMODE(info.st_mode) == 0o751 and info.st_mtime == 1
+    # Reparenting needs Landlock REFER (ABI 2); older kernels fail honestly with EXDEV.
+    assert result.pop('write_rename_across') == ('ALLOWED' if abi >= 2 else errno.EXDEV)
+    assert (source / 'b' / 'moved').exists() is capabilities['cross_directory_rename'] is (abi >= 2)
+    # Host signals are scoped from ABI 6; below it the capability report must match reality.
+    if abi >= 6:
+        assert result.pop('signal_host') == errno.EPERM and capabilities['signal_isolation'] is True
+    else:
+        assert result.pop('signal_host') == 'ALLOWED' and capabilities['signal_isolation'] is False
+    assert result.pop('signal_all') == errno.EPERM
+    # Landlock cannot mediate chmod/chown/utime/xattrs, so outside metadata is reported unenforced.
+    assert capabilities['outside_metadata'] is False
     assert result and all(type(value) is int and value != 0 for value in result.values()), json.dumps(result)
     assert (source / 'ok').read_text() == 'allowed'
     assert (readable / 'file').read_text() == 'readable-preserved'
@@ -340,7 +366,7 @@ def test_verifier_pythonpath_is_physical_and_within_read_scope(scope):
 
 
 def test_runtime_and_loaded_control_plane_are_never_writable(scope, tmp_path):
-    from demiflow.forge.sandbox import sandbox
+    from demiflow.forge.runtime.sandbox import sandbox
     spec, source, _, _ = scope
     native = Path(sandbox.__file__).with_name('sandbox_native.py')
     original = native.read_bytes()
@@ -360,7 +386,8 @@ def test_runtime_and_loaded_control_plane_are_never_writable(scope, tmp_path):
     assert sentinel.read_text() == 'preserved'
     # Omitting dependencies from a caller's runtime declaration cannot make
     # the interpreter/unshare/loader used by the trusted launcher writable.
-    for dependency in (sys.executable, sys.prefix, '/usr/bin/unshare', '/lib'):
+    system_roots = tuple(path for path in ('/usr', '/lib', '/lib64') if os.path.exists(path))
+    for dependency in (sys.executable, sys.prefix, os.path.realpath(shutil.which('unshare')), *system_roots):
         invalid = dataclasses.replace(spec, write_paths=(dependency,), runtime_paths=())
         with pytest.raises(ValueError, match='protected'):
             launch_sandbox([PYTHON, '-c', 'raise RuntimeError("must not execute")'],
