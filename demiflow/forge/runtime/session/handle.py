@@ -48,6 +48,7 @@ from demiflow.forge.runtime.env import (
     validate_python_executable,
     vendor as vendor_package,
 )
+from demiflow.forge.runtime.sandbox.backends import backend_readiness
 from demiflow.forge.runtime.sandbox.policy import default_private_read_paths
 from demiflow.forge.schema import ForgeError, digest
 from .contracts import (
@@ -799,6 +800,11 @@ def open_session(
             if type(lease_fd) is not int or lease_fd < 3:
                 raise ForgeError('Invalid development process lease descriptor', code='invalid_request')
             os.fstat(lease_fd)
+        if options.mode == 'restricted':
+            # The backend the session subreaper will launch through; refuse before any preparation.
+            readiness = backend_readiness()
+            if not readiness['available']:
+                raise ForgeError(f"Restricted sandbox is unavailable: {readiness['reason']}", code='operation_rejected')
 
         project_root = Path(options.project_root).resolve()
         if not project_root.is_dir():

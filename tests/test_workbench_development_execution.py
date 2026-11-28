@@ -188,7 +188,7 @@ def test_unavailable_mode_rejects_before_adapter_preparation_or_spawn(tmp_path, 
 
 
 def test_restricted_without_ready_sandbox_fails_closed_before_spawn(tmp_path, monkeypatch):
-    # The session primitive does not read readiness; Workbench admission does, before any lease or launch.
+    # Workbench admission refuses before any lease or launch (the session primitive refuses too, below).
     adapter = _register(monkeypatch, _Adapter(trace=tmp_path / 'credential-copy'))
     _sandbox_readiness(monkeypatch, available=False)
     spawned = _forbid_spawn(monkeypatch)
@@ -209,6 +209,22 @@ def test_restricted_without_ready_sandbox_fails_closed_before_spawn(tmp_path, mo
     assert spawned == [] and not {'prepare', 'driver'} & set(adapter.calls)
     assert not (tmp_path / 'credential-copy').exists()
     assert list((tmp_path / 'state').rglob('*.unit')) == []
+
+
+def test_restricted_open_refuses_an_unready_sandbox_before_any_preparation(tmp_path, monkeypatch):
+    root, state = tmp_path / 'project', tmp_path / 'state'
+    root.mkdir()
+    state.mkdir()
+    adapter = _register(monkeypatch, _Adapter(trace=state / 'credential-copy'))
+    _sandbox_readiness(monkeypatch, available=False)  # the backend selection the launch itself uses
+    spawned = _forbid_spawn(monkeypatch)
+    monkeypatch.setattr(tempfile, 'tempdir', str(state))  # where session scratch would be created
+    with pytest.raises(ForgeError, match='fixture sandbox unavailable') as refused:
+        open_session(SessionOptions(project_root=root, mode='restricted', agent=adapter.name,
+                                    agent_config={'_session_home': str(state / 'home')}))
+    assert refused.value.cleanup == 'complete'
+    assert adapter.calls == [] and spawned == []
+    assert list(state.iterdir()) == [] and list(root.iterdir()) == []
 
 
 def test_restricted_projection_follows_sandbox_readiness_not_caller_claims(tmp_path, monkeypatch):
