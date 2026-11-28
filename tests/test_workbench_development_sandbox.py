@@ -332,7 +332,7 @@ def test_untrusted_home_link_poison_is_rejected_before_trusted_adapter(scope, tm
             raise AssertionError('Poisoned HOME reached driver creation')
 
     monkeypatch.setitem(agents_registry._ADAPTERS, 'poison_spy', _PoisonSpyAdapter())
-    with pytest.raises(ValueError, match='link alias'):
+    with pytest.raises(ValueError, match='link alias') as rejected:
         open_session(SessionOptions(
             project_root=source,
             mode='restricted',
@@ -340,6 +340,7 @@ def test_untrusted_home_link_poison_is_rejected_before_trusted_adapter(scope, tm
             agent_config={'_session_home': spec.private_home, 'executable': sys.executable},
             author_sandbox_spec=spec,
         ))
+    assert rejected.value.cleanup == 'complete'  # rejected before anything was launched
     assert not calls
     assert (secret / 'receipt').read_text() == 'authoritative-preserved'
 

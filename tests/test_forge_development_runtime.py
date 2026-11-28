@@ -885,6 +885,70 @@ def test_close_nested_inside_its_own_shutdown_reports_unconfirmed(
     assert session.close() == 'complete'
 
 
+def _unconfirmed_shutdowns(monkeypatch: pytest.MonkeyPatch) -> None:
+    from demiflow.forge.runtime.session.subreaper import SubreaperSupervisor
+    real_shutdown = SubreaperSupervisor.shutdown
+
+    def unconfirmed(self: Any, **kwargs: Any) -> str:
+        real_shutdown(self, **kwargs)
+        return 'unconfirmed'  # as if a descendant outlived the reap deadline
+
+    monkeypatch.setattr(SubreaperSupervisor, 'shutdown', unconfirmed)
+
+
+def test_failed_open_reports_the_observed_cleanup_on_the_raised_error(
+    mock_agent_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller holding a writer lease may release it only when the failed launch was reaped."""
+    from demiflow.forge.runtime.session import handle
+    from demiflow.forge.runtime.session.subreaper import SubreaperSupervisor
+
+    options = SessionOptions(
+        project_root=mock_agent_env['project'],
+        role='developer',
+        mode='trusted_local',
+        agent='mock_agent_cli',
+        agent_config={'session_id': 'sess-failed-open', 'model': 'mock-v1'},
+    )
+    with pytest.raises(ForgeError) as invalid:
+        open_session(replace(options, role='bogus'))
+    assert invalid.value.cleanup == 'complete'  # nothing was started
+
+    def failed_handshake(self: Any, *, saved_session_id: str | None = None) -> str:
+        raise ForgeError('Injected native handshake failure', code='operation_failed')
+
+    subreapers: list[int] = []
+    real_init = SubreaperSupervisor.__init__
+
+    def recorded_init(self: Any) -> None:
+        real_init(self)
+        subreapers.append(self.subreaper_pid)
+
+    monkeypatch.setattr(_MockSessionDriver, 'start_or_resume', failed_handshake)
+    monkeypatch.setattr(SubreaperSupervisor, '__init__', recorded_init)
+    with pytest.raises(ForgeError, match='Injected native handshake failure') as reaped:
+        open_session(options)
+    assert reaped.value.cleanup == 'complete' and len(subreapers) == 1 and not _pid_alive(subreapers[0])
+
+    roots: list[str] = []
+    real_mkdtemp = handle.tempfile.mkdtemp
+
+    def recorded_mkdtemp(**kwargs: Any) -> str:
+        path = real_mkdtemp(**kwargs)
+        if kwargs.get('prefix') == 'demiflow-session-':
+            roots.append(path)
+        return path
+
+    monkeypatch.setattr(handle.tempfile, 'mkdtemp', recorded_mkdtemp)
+    _unconfirmed_shutdowns(monkeypatch)
+    with pytest.raises(ForgeError, match='Injected native handshake failure') as unknown:
+        open_session(options)
+    assert unknown.value.cleanup == 'unconfirmed'
+    assert len(roots) == 1 and Path(roots[0]).is_dir()  # kept while unconfirmed, as close() does
+    shutil.rmtree(roots[0])
+
+
 @pytest.mark.parametrize('mode', ['trusted_local', 'restricted'])
 def test_open_session_reuses_same_process_and_session_id_across_multiple_turns(
     mock_agent_env: dict[str, Path],
