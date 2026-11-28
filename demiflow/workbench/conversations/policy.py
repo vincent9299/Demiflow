@@ -193,13 +193,11 @@ class Deployment:
 
         if type(self.providers) is not dict or not 1 <= len(self.providers) <= 8:
             reject('Configure at least one development provider')
-        list_fn = getattr(_session_mod, 'list_session_agents', lambda: ())
-        val_fn = getattr(_session_mod, 'validate_session_agent', None)
-        registered_adapters = set(list_fn())
+        registered_adapters = set(_session_mod.list_session_agents())
         for name, provider in self.providers.items():
             if type(name) is not str or not name or type(provider) is not dict:
                 reject('Unsupported provider')
-            if registered_adapters and name not in registered_adapters:
+            if name not in registered_adapters:
                 reject('Unsupported provider: ' + name)
             req_prov = {'executable', 'version', 'model'}
             opt_prov = {'model_provider', 'base_url', 'credential_env', 'native_credentials', 'inherit_proxy', 'effort', 'node'}
@@ -227,8 +225,7 @@ class Deployment:
                     root = Path(project['root'])
                     if root == credential or root in credential.parents:
                         reject('Native credentials must be outside development projects')
-            if name in registered_adapters and callable(val_fn):
-                val_fn(name, provider)
+            _session_mod.validate_session_agent(name, provider)
 
         self._host_budget()
         self.runtime_partition = self.validate_runtime()
@@ -332,16 +329,6 @@ class Deployment:
         except ValueError:
             permitted = False
         execution = execution_facts(self.mode)
-        list_fn = getattr(_session_mod, 'list_session_agents', lambda: ())
-        caps_fn = getattr(_session_mod, 'session_agent_capabilities', None)
-        registered_adapters = set(list_fn())
-
-        def _cap_flag(caps_obj, attr: str, default: bool) -> bool:
-            if caps_obj is None:
-                return default
-            if isinstance(caps_obj, dict):
-                return bool(caps_obj.get(attr, default))
-            return bool(getattr(caps_obj, attr, default))
 
         providers = []
         for name, config in self.providers.items():
@@ -356,10 +343,10 @@ class Deployment:
                 model = model_channel_capabilities(name, config)
             ready = execution['available'] and (self.mode != 'restricted' or model['available'])
             reason = model['reason'] if self.mode == 'restricted' and not model['available'] else ''
-            adapter_caps = caps_fn(name) if (name in registered_adapters and callable(caps_fn)) else None
-            compaction = ('native' if _cap_flag(adapter_caps, 'supports_compact', True) else 'unsupported')
-            input_req = ('supported' if _cap_flag(adapter_caps, 'supports_pre_tool_approval', False) else 'unsupported')
-            replay_cap = ('supported' if _cap_flag(adapter_caps, 'supports_resume', False) else 'unsupported')
+            caps = _session_mod.session_agent_capabilities(name)
+            compaction = 'native' if caps is not None and caps.supports_compact else 'unsupported'
+            input_req = 'supported' if caps is not None and caps.supports_pre_tool_approval else 'unsupported'
+            replay_cap = 'supported' if caps is not None and caps.supports_resume else 'unsupported'
             providers.append(dict(
                 id=name,
                 version=config['version'],
