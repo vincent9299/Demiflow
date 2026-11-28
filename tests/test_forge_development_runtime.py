@@ -1226,3 +1226,33 @@ def test_runtime_session_strict_architecture_boundaries() -> None:
             lowered = source.lower()
             assert 'codex' not in lowered, f'Hardcoded client name in {py_file.name}'
             assert 'deepseek' not in lowered, f'Hardcoded client name in {py_file.name}'
+
+
+def test_session_control_channel_registers_flow_through_development_callback(mock_agent_env: dict[str, Path]) -> None:
+    """`forge register` over the session control channel runs `development`'s check-gated registration callback."""
+    from demiflow.forge.development import build_development_callbacks
+    from demiflow.forge.project import initialize_project, load_project
+
+    root = mock_agent_env['project']
+    initialize_project(root, existing=True)
+    (root / 'flows').mkdir()
+    (root / 'flows' / 'demo.py').write_text(
+        'from demiflow import data\n\ndef run():\n    return data.range(2).count()\n', encoding='utf-8')
+    options = SessionOptions(
+        project_root=root,
+        role='developer',
+        mode='restricted',
+        agent='mock_agent_cli',
+        bridge_handlers={},
+    )
+    request = json.dumps({'kind': 'call_bridge', 'method': 'forge/layout',
+                          'params': {'action': 'register_flow', 'entry': 'flows/demo.py:run'}})
+    with open_session(options) as session:
+        without_callback = json.loads(session.send_turn(request).output_text)
+        assert 'not available' in without_callback['error']['message']
+        assert load_project(root)[1]['entries'] == {}
+        turn = session.send_turn(request, callbacks=build_development_callbacks(root))
+    answer = json.loads(turn.output_text)['result']
+    assert answer['status'] == 'registered' and answer['params'] == 'configs/demo.json'
+    assert load_project(root)[1]['entries'] == {'flows/demo.py:run': ['configs/demo.json']}
+    assert 'configs/demo.json' in turn.authorized_paths
