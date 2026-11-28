@@ -17,7 +17,7 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from sandbox_native import drop_capabilities, landlock, prctl, seccomp, tree_usage
+from sandbox_native import drop_capabilities, landlock, prctl, seccomp, serve_open_notify, tree_usage
 from sandbox_relay import loopback, namespace_channel, namespace_listener
 
 
@@ -146,11 +146,23 @@ def main():
         if endpoint is None:
             raise RuntimeError('Model endpoint placeholder requires the fixed model channel')
         spec['command'] = [argument.replace(placeholder, endpoint) for argument in spec['command']]
+    write_roots = [p for p in spec['write_paths'] if p not in (spec['private_home'], '/dev/null')]
+    use_open_notify = bool(
+        write_roots and (
+            spec.get('write_policy') == 'project_root'
+            or any(d == w or d.startswith(w + '/') for w in write_roots for d in spec['denied_paths'])
+        )
+    )
+    notif_parent, notif_child = (
+        socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM) if use_open_notify else (None, None)
+    )
     read_error, write_error = os.pipe2(os.O_CLOEXEC)
     child = os.fork()
     if child == 0:
         try:
             os.close(read_error)
+            if notif_parent is not None:
+                notif_parent.close()
             os.chdir(spec['cwd'])
             rlimits = [
                 (resource.RLIMIT_NOFILE, 2048),
@@ -163,17 +175,41 @@ def main():
                 _, hard = resource.getrlimit(kind)
                 cap = cap if hard == resource.RLIM_INFINITY else min(cap, hard)
                 resource.setrlimit(kind, (cap, cap))
-            close_except({0, 1, 2, write_error})
+            keep_fds = {0, 1, 2, write_error}
+            if notif_child is not None:
+                keep_fds.add(notif_child.fileno())
+            close_except(keep_fds)
             landlock(spec['read_paths'], spec['write_paths'], spec['runtime_paths'], spec['identities'],
                      read_policy=spec['read_policy'], traversal_paths=spec['traversal_paths'],
                      denied_paths=spec['denied_paths'], credential_read_path=spec['credential_read_path'])
             drop_capabilities()
-            seccomp(direct_network=bool(spec.get('direct_network', False)), verifier=spec.get('role') == 'verifier')
+            seccomp(direct_network=bool(spec.get('direct_network', False)),
+                    verifier=spec.get('role') == 'verifier',
+                    notify_sock=notif_child)
+            if notif_child is not None:
+                notif_child.close()
             os.execve(spec['command'][0], spec['command'], spec['env'])
         except BaseException as error:
             os.write(write_error, (type(error).__name__ + ': ' + str(error))[:2048].encode())
             os._exit(126)
     os.close(write_error)
+    if notif_child is not None:
+        notif_child.close()
+    if notif_parent is not None:
+        notif_parent.settimeout(spec['admission_seconds'])
+        try:
+            msg, recv_fds, _, _ = socket.recv_fds(notif_parent, 1, 1)
+        except OSError:
+            msg, recv_fds = b'', []
+        finally:
+            notif_parent.close()
+        if recv_fds:
+            threading.Thread(
+                target=serve_open_notify,
+                args=(recv_fds[0], host_pid, write_roots, spec['denied_paths']),
+                kwargs={'enforce_dotenv': spec.get('write_policy') == 'project_root'},
+                daemon=True,
+            ).start()
     if not select.select([read_error], [], [], spec['admission_seconds'])[0]:
         raise RuntimeError('Sandbox child confinement timed out')
     failure = os.read(read_error, 2049)

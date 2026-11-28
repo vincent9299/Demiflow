@@ -12,7 +12,6 @@ import time
 import pytest
 
 from demiflow.forge.source_snapshot import capture, differences
-from demiflow.workbench.conversations.execution import execution_facts
 from demiflow.forge.sandbox.sandbox import SandboxSpec, backend_readiness, launch_sandbox
 from demiflow.forge.sandbox.backends import (
     select_backend,
@@ -143,11 +142,12 @@ def test_windows_wsl_path_translation_and_payload(tmp_path):
 
 
 def test_linux_landlock_execution_facts_and_deepseek_chmod_enosys_shim(tmp_path):
-    facts = execution_facts('restricted')
-    if not backend_readiness()['available']:
+    facts = backend_readiness()
+    if not facts['available']:
         pytest.skip('Linux Landlock sandbox unavailable')
     assert facts['available'] is True
-    assert facts['filesystem_enforcement'] == 'landlock_seccomp'
+    assert facts['enforced'] is True
+    assert facts['backend'] == 'linux-user-pid-net-landlock-seccomp-v1'
 
     node = Path('/yzp/zhaozy/yangzepeng/0905/.dsh/node/bin/node')
     if not node.is_file():
@@ -155,7 +155,7 @@ def test_linux_landlock_execution_facts_and_deepseek_chmod_enosys_shim(tmp_path)
         if not found:
             pytest.skip('node binary unavailable')
         node = Path(found)
-    stdio_cjs = Path(__file__).resolve().parents[1] / 'demiflow/workbench/conversations/deepseek_stdio.cjs'
+    stdio_cjs = Path(__file__).resolve().parents[1] / 'demiflow/forge/runtime/agents/assets/deepseek_stdio.cjs'
     proj = tmp_path / 'proj'
     (proj / 'configs').mkdir(parents=True)
     home = tmp_path / 'home'
@@ -260,15 +260,16 @@ def test_static_check_drops_op06_and_denoises_incomplete_op03(tmp_path):
     assert hard['diagnostic_count'] == 1
 
 
-def test_reviewer_strips_deleted_author_runtime_paths(tmp_path, monkeypatch):
-    from demiflow.workbench.conversations import pipeline_review
+def test_reviewer_strips_deleted_author_runtime_paths(tmp_path):
+    from demiflow.forge.runtime.sandbox.policy import build_review_sandbox_spec
+
     stale = tmp_path / 'demiflow-dev-shims-gone'
     existing = tmp_path / 'existing-runtime'
     existing.mkdir()
     author_home = tmp_path / 'author-home'
-    author_home.mkdir()
-    scratch = tmp_path / 'scratch' / 'work'
-    scratch.mkdir(parents=True)
+    author_home.mkdir(mode=0o700)
+    review_home = tmp_path / 'review-home'
+    review_home.mkdir(mode=0o700)
 
     author_spec = SandboxSpec(
         read_paths=(str(tmp_path),),
@@ -280,48 +281,28 @@ def test_reviewer_strips_deleted_author_runtime_paths(tmp_path, monkeypatch):
         role='developer',
         seconds=30,
     )
-    captured = {}
-
-    class DummyBroker:
-        socket_path = str(tmp_path / 'sock')
-        child_config = {'model': 'deepseek-chat'}
-        failure = None
-        def close(self):
-            pass
-
-    class DummyDeployment:
-        mode = 'restricted'
-        providers = {'deepseek': {'model': 'deepseek-chat', 'credential_env': 'KEY', 'model_provider': 'deepseek-official', 'executable': sys.executable}}
-
-    monkeypatch.setattr('demiflow.workbench.conversations.model_broker.start_model_broker', lambda *a, **kw: DummyBroker())
-    def fake_launch(**kw):
-        captured['spec'] = kw['sandbox_spec']
-        return object()
-    monkeypatch.setattr('demiflow.workbench.conversations.execution.launch_provider', fake_launch)
-    monkeypatch.setattr('demiflow.forge.review_deepseek.collect_review', lambda *a, **kw: {'status': 'passed'})
-
-    out = pipeline_review.run_deployment_reviewer(
-        'prompt', deployment=DummyDeployment(), turn={'id': 't1'},
-        session={'id': 's1', 'provider': 'deepseek'}, scratch=scratch,
-        broker_home=tmp_path / 'broker', author_spec=author_spec,
-        lease_fd=None, deadline=time.time()+1800, check_cancel=lambda: None,
+    spec = build_review_sandbox_spec(
+        author_spec,
+        private_home=review_home,
+        seconds=60,
+        direct_network=False,
     )
-    assert out == {'status': 'passed'}
-    assert str(existing) in captured['spec'].runtime_paths
-    assert str(stale) not in captured['spec'].runtime_paths
+    assert str(existing.resolve()) in spec.runtime_paths
+    assert str(stale) not in spec.runtime_paths
 
 
-def test_reviewer_resets_developer_sandbox_policies_for_readonly_review(tmp_path, monkeypatch):
-    from demiflow.workbench.conversations import pipeline_review
-    from demiflow.forge.sandbox import sandbox
-    from demiflow.forge.sandbox.backends import validate_spec_portable
+def test_reviewer_resets_developer_sandbox_policies_for_readonly_review(tmp_path):
+    from demiflow.forge.runtime.sandbox import build_review_sandbox_spec, sandbox
+    from demiflow.forge.runtime.sandbox.backends import validate_spec_portable
 
     project_dir = tmp_path / 'proj'
     project_dir.mkdir()
+    (project_dir / 'flows').mkdir()
+    (project_dir / 'flows' / 'demo.py').write_text('def run(): return 1\n', encoding='utf-8')
     author_home = tmp_path / 'author-home'
     author_home.mkdir(mode=0o700)
-    scratch = tmp_path / 'scratch' / 'work'
-    scratch.mkdir(parents=True)
+    review_home = tmp_path / 'review-home'
+    review_home.mkdir(mode=0o700)
 
     author_spec = SandboxSpec(
         read_paths=(str(project_dir),),
@@ -330,54 +311,43 @@ def test_reviewer_resets_developer_sandbox_policies_for_readonly_review(tmp_path
         protected_paths=(),
         denied_paths=(),
         private_home=str(author_home),
+        cwd=str(project_dir),
         role='developer',
         read_policy='inherit_os',
         write_policy='project_root',
         direct_network=True,
         seconds=0,
     )
-    captured = {}
-
-    class DummyBroker:
-        socket_path = str(tmp_path / 'sock')
-        child_config = {'model': 'deepseek-chat'}
-        failure = None
-
-        def close(self):
-            pass
-
-    class DummyDeployment:
-        mode = 'restricted'
-        providers = {'deepseek': {'model': 'deepseek-chat', 'credential_env': 'KEY', 'model_provider': 'deepseek-official', 'executable': sys.executable}}
-
-    monkeypatch.setattr('demiflow.workbench.conversations.model_broker.start_model_broker', lambda *a, **kw: DummyBroker())
-
-    def fake_launch(**kw):
-        import sys
-        spec = kw['sandbox_spec']
-        captured['spec'] = spec
-        # Validate against BOTH Linux sandbox specification and portable backend invariants
-        # while temporary private_home still exists.
-        validate_spec_portable(spec, [sys.executable, '-V'], {}, str(kw['home']))
-        sandbox.specification(spec, [sys.executable, '-V'], {}, str(kw['home']))
-        return object()
-
-    monkeypatch.setattr('demiflow.workbench.conversations.execution.launch_provider', fake_launch)
-    monkeypatch.setattr('demiflow.forge.review_deepseek.collect_review', lambda *a, **kw: {'status': 'passed'})
-
-    out = pipeline_review.run_deployment_reviewer(
-        'prompt', deployment=DummyDeployment(), turn={'id': 't1'},
-        session={'id': 's1', 'provider': 'deepseek'}, scratch=scratch,
-        broker_home=tmp_path / 'broker', author_spec=author_spec,
-        lease_fd=None, deadline=time.time()+1800, check_cancel=lambda: None,
+    spec = build_review_sandbox_spec(
+        author_spec,
+        private_home=review_home,
+        seconds=60,
+        direct_network=False,
     )
-    assert out == {'status': 'passed'}
-    spec = captured['spec']
+    validate_spec_portable(spec, [sys.executable, '-V'], {}, str(review_home))
+    sandbox.specification(spec, [sys.executable, '-V'], {}, str(review_home))
     assert spec.role == 'readonly'
     assert spec.read_policy == 'scoped'
     assert spec.write_policy == 'scoped'
     assert spec.direct_network is False
     assert spec.write_paths == ()
+    assert str(project_dir.resolve()) in spec.read_paths
+    assert str(author_home.resolve()) in spec.denied_paths
+
+
+def _install_legacy_bridge_shim(monkeypatch):
+    """Allow legacy Workbench conversation tests to run before/after Workbench migrates off `forge.bridge`."""
+    import sys as _sys
+    from demiflow.forge import sandbox as _compat_sandbox
+    from demiflow.forge.runtime.sandbox import common as _common, inputs as _inputs, model_channel as _mc, server as _srv, transport as _tr
+
+    if 'demiflow.forge.bridge' not in _sys.modules:
+        monkeypatch.setitem(_sys.modules, 'demiflow.forge.bridge', _compat_sandbox)
+        monkeypatch.setitem(_sys.modules, 'demiflow.forge.bridge.common', _common)
+        monkeypatch.setitem(_sys.modules, 'demiflow.forge.bridge.inputs', _inputs)
+        monkeypatch.setitem(_sys.modules, 'demiflow.forge.bridge.model_channel', _mc)
+        monkeypatch.setitem(_sys.modules, 'demiflow.forge.bridge.server', _srv)
+        monkeypatch.setitem(_sys.modules, 'demiflow.forge.bridge.transport', _tr)
 
 
 def test_forge_unifies_configs_role_and_keeps_legacy_parameters_compatible(tmp_path):
@@ -385,7 +355,7 @@ def test_forge_unifies_configs_role_and_keeps_legacy_parameters_compatible(tmp_p
     from demiflow.forge.project_rules import ROLE_DIRS
     from demiflow.forge.runs import manager as run_manager
 
-    assert {'flows', 'operators', 'prompts', 'configs', 'data_tools', 'notebooks'}.issubset(ROLE_DIRS)
+    assert {'flows', 'operators', 'prompts', 'configs', 'workflows'}.issubset(ROLE_DIRS)
     proj = tmp_path / 'proj'
     project.initialize_project(proj, name='Demo')
     (proj / 'flows').mkdir()
@@ -395,10 +365,9 @@ def test_forge_unifies_configs_role_and_keeps_legacy_parameters_compatible(tmp_p
     assert (proj / 'configs/demo.json').is_file()
     (proj / 'notebooks').mkdir()
     (proj / 'notebooks/explore.ipynb').write_text('{"cells":[],"metadata":{},"nbformat":4,"nbformat_minor":5}\n')
-    # Discovery surfaces configs/ JSON and notebooks/ ipynb files
+    # Discovery surfaces configs/ JSON files
     disc = project.discover_project_sources(proj, include_roles=True)
     assert 'configs/demo.json' in disc['roles']['configs']
-    assert 'notebooks/explore.ipynb' in disc['roles']['notebooks']
     # Standalone configs JSON and notebooks ipynb validate cleanly
     (proj / 'configs/extra.json').write_text('{"items": [1, 2]}\n')
     chk = pipeline_check.check_project(proj, paths=('configs/extra.json', 'notebooks/explore.ipynb'))
@@ -414,7 +383,8 @@ def test_forge_unifies_configs_role_and_keeps_legacy_parameters_compatible(tmp_p
     assert reg_legacy['params'] == 'parameters/legacy.json'
 
 
-def test_automatic_project_skips_pycache_without_exploding_writes(tmp_path):
+def test_automatic_project_skips_pycache_without_exploding_writes(tmp_path, monkeypatch):
+    _install_legacy_bridge_shim(monkeypatch)
     from demiflow.workbench.conversations.global_settings import automatic_project
 
     root = tmp_path / 'proj'
@@ -438,17 +408,27 @@ def test_automatic_project_skips_pycache_without_exploding_writes(tmp_path):
 
 
 def test_manage_project_layout_bridge_tool(tmp_path):
+    from types import SimpleNamespace
     import pytest
-    from demiflow.forge.project import initialize_project
+    from demiflow.forge.control_client import call
+    from demiflow.forge.project import initialize_project, run_project_layout as _run_project_layout
+    from demiflow.forge.runtime.sandbox.server import BridgeServer
     from demiflow.forge.schema import ForgeError
-    from demiflow.forge.bridge.tools import run_project_layout as _run_project_layout
 
     root = tmp_path / 'demo_proj'
     initialize_project(root)
-    ensured = _run_project_layout(root, {'action': 'ensure_dirs', 'dirs': ['flows', 'configs', 'data_tools', 'data', 'logs']})
-    assert ensured['status'] == 'ok'
-    for name in ('flows', 'configs', 'data_tools', 'data', 'logs'):
-        assert (root / name).is_dir()
+    active = SimpleNamespace(tid='t-layout', epoch='e-layout', require_active=lambda: None)
+    bridge = BridgeServer(active, project_root=root)
+    try:
+        ensured = call(
+            str(bridge.path), bridge.token, 't-layout', 'e-layout',
+            'forge/layout', {'action': 'ensure_dirs', 'dirs': ['flows', 'configs', 'data', 'logs']},
+        )
+        assert ensured['status'] == 'ok'
+        for name in ('flows', 'configs', 'data', 'logs'):
+            assert (root / name).is_dir()
+    finally:
+        bridge.close()
 
     (root / 'flows' / 'alpha.py').write_text('from demiflow import data\ndef run():\n    return data.range(10).count()\n')
     (root / 'configs' / 'alpha.json').write_text('{"format": "demiflow_forge_flow_parameters_v2", "arguments": {}}\n')
@@ -493,7 +473,8 @@ def test_changes_capture_ignores_lance_and_runtime_artifacts(tmp_path):
     assert list(snap.keys()) == ['flows/main.py']
 
 
-def test_store_replay_before_sequence_compacted_window(tmp_path):
+def test_store_replay_before_sequence_compacted_window(tmp_path, monkeypatch):
+    _install_legacy_bridge_shim(monkeypatch)
     from demiflow.workbench.conversations.policy import Limits
     from demiflow.workbench.conversations.store import Store
 
@@ -736,7 +717,7 @@ def test_flow_check_project_confined_static_config_read_and_security_boundary(tm
 def test_deepseek_stdio_exdev_rename_is_atomic(tmp_path):
     import subprocess
     from pathlib import Path
-    shim = Path(__file__).resolve().parents[1] / 'demiflow/workbench/conversations/deepseek_stdio.cjs'
+    shim = Path(__file__).resolve().parents[1] / 'demiflow/forge/runtime/agents/assets/deepseek_stdio.cjs'
     src = tmp_path / 'src.txt'
     dst = tmp_path / 'dst.txt'
     src.write_text('new-content')
@@ -759,10 +740,9 @@ def test_manage_project_layout_bind_table_and_pow_encode(tmp_path):
     import lance
     import pyarrow as pa
     from demiflow.forge.pipeline_check import check_project
-    from demiflow.forge.project import initialize_project
+    from demiflow.forge.project import initialize_project, run_project_layout as _run_project_layout
     from demiflow.forge.project_bindings import bind_table
     from demiflow.forge.schema import ForgeError
-    from demiflow.forge.bridge.tools import PROJECT_LAYOUT_TOOL, run_project_layout as _run_project_layout
 
     ext = tmp_path / 'external_inputs'
     ext.mkdir()
@@ -774,9 +754,8 @@ def test_manage_project_layout_bind_table_and_pow_encode(tmp_path):
     for d in ('flows', 'configs'):
         (proj / d).mkdir(exist_ok=True)
 
-    # bind_table is retired from manage_project_layout so dev assistants cannot recreate tables/.
-    assert 'bind_table' not in PROJECT_LAYOUT_TOOL['inputSchema']['properties']['action']['enum']
-    with pytest.raises(ForgeError, match='Unsupported manage_project_layout action'):
+    # bind_table is retired from run_project_layout so dev assistants cannot recreate tables/.
+    with pytest.raises(ForgeError, match='Unsupported project layout action'):
         _run_project_layout(proj, {'action': 'bind_table', 'alias': 'items_in', 'path': str(tbl), 'version': 1})
     assert not (proj / 'tables').exists()
 
@@ -815,9 +794,13 @@ def test_manage_project_layout_bind_table_and_pow_encode(tmp_path):
     assert legacy_report['entries'][0]['status'] == 'checked', legacy_report
 
 
-def test_deepseek_tool_call_clips_oversized_write_payload():
-    from demiflow.workbench.conversations.deepseek import DeepSeek
-    from demiflow.workbench.conversations.common import wire
+def test_deepseek_tool_call_clips_oversized_write_payload(monkeypatch):
+    _install_legacy_bridge_shim(monkeypatch)
+    from demiflow.forge.runtime.sandbox.common import wire
+    try:
+        from demiflow.workbench.conversations.deepseek import DeepSeek
+    except ModuleNotFoundError:
+        pytest.skip('workbench.conversations.deepseek migrated into runtime.agents')
 
     adapter = DeepSeek.__new__(DeepSeek)
     adapter.thread = 'sess-1'
@@ -1139,23 +1122,30 @@ def test_project_root_write_policy_cross_platform_and_forge_protected_hook(tmp_p
     assert (proj / 'AGENTS.md').read_text(encoding='utf-8') == '# Rules\n'
     assert (proj / '.env.example').is_file()
     rework = build_rework_prompt(None, None, project_root=proj, protected_violations=violations)
-    assert rework is not None and '.env' in rework and '受保护文件钩子' in rework
+    assert rework is not None and '.env' in rework and ('受保护文件拦截' in rework or '受保护文件钩子' in rework)
 
 
-def test_unlimited_dev_turn_seconds_and_sandbox_seconds_zero(tmp_path):
+def test_unlimited_dev_turn_seconds_and_sandbox_seconds_zero(tmp_path, monkeypatch):
     import math
-    from demiflow.workbench.conversations.policy import Limits, turn_deadline
+    from types import SimpleNamespace
+    from demiflow.forge.runtime.sandbox.model_broker import _default_turn_deadline
     from demiflow.forge.sandbox.sandbox import SandboxSpec, backend_readiness, launch_sandbox
     from demiflow.forge.sandbox.backends import validate_spec_portable
 
     # Default turn_seconds is 0 (no 15-min wall-clock cutoff); explicit positive values still work.
-    default_limits = Limits.parse({})
-    assert default_limits.turn_seconds == 0
-    assert math.isinf(turn_deadline({'created': 1000.0}, default_limits))
-
-    finite_limits = Limits.parse({'turn_seconds': 45})
-    assert finite_limits.turn_seconds == 45
-    assert turn_deadline({'created': 1000.0}, finite_limits) == 1045.0
+    assert math.isinf(_default_turn_deadline({'created': 1000.0}, SimpleNamespace(turn_seconds=0)))
+    assert _default_turn_deadline({'created': 1000.0}, SimpleNamespace(turn_seconds=45)) == 1045.0
+    _install_legacy_bridge_shim(monkeypatch)
+    try:
+        from demiflow.workbench.conversations.policy import Limits, turn_deadline
+        default_limits = Limits.parse({})
+        assert default_limits.turn_seconds == 0
+        assert math.isinf(turn_deadline({'created': 1000.0}, default_limits))
+        finite_limits = Limits.parse({'turn_seconds': 45})
+        assert finite_limits.turn_seconds == 45
+        assert turn_deadline({'created': 1000.0}, finite_limits) == 1045.0
+    except ModuleNotFoundError:
+        pass
 
     proj = tmp_path / 'proj'
     home = tmp_path / 'home'
@@ -1296,7 +1286,8 @@ def test_sandbox_sample_ignores_exiting_process_lookup_error(monkeypatch):
         sandbox_child.sample(100, 1, files=False, deadline=time.monotonic() + 5)
 
 
-def test_store_replay_preserves_prior_turns_past_4096_and_during_active_turn(tmp_path):
+def test_store_replay_preserves_prior_turns_past_4096_and_during_active_turn(tmp_path, monkeypatch):
+    _install_legacy_bridge_shim(monkeypatch)
     from demiflow.workbench.conversations.policy import Limits
     from demiflow.workbench.conversations.store import Store
 
@@ -1429,3 +1420,259 @@ def test_check_project_memoizes_table_describer_and_allows_high_budget(tmp_path)
     with operation_budget.scope(deadline=time.monotonic() + 2) as outer:
         with operation_budget.scope(deadline=time.monotonic() + 300, max_seconds=300) as inner:
             assert inner <= outer + 1e-6
+
+
+def test_seccomp_minimal_blacklist_allows_ftruncate_symlink_and_denies_path_truncate(tmp_path):
+    if not backend_readiness()['available']:
+        pytest.skip('Linux Landlock sandbox unavailable')
+
+    home = tmp_path / 'home'
+    home.mkdir(mode=0o700)
+    proj = tmp_path / 'proj'
+    proj.mkdir()
+    readonly = tmp_path / 'readonly.txt'
+    readonly.write_text('immutable-data', encoding='utf-8')
+
+    spec = SandboxSpec(
+        read_paths=(str(readonly), str(proj)),
+        write_paths=(str(proj),),
+        runtime_paths=('/usr', '/lib', '/lib64'),
+        protected_paths=(str(readonly),),
+        denied_paths=(),
+        private_home=str(home),
+        role='developer',
+        seconds=15,
+    )
+    script = (
+        'import errno, os, pathlib, socket, sys\n'
+        'proj, ro = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])\n'
+        '# 1. ftruncate(fd) on writable FD succeeds\n'
+        'target = proj / "trunc_ok.txt"\n'
+        'fd = os.open(target, os.O_CREAT | os.O_RDWR, 0o600)\n'
+        'os.write(fd, b"1234567890")\n'
+        'os.ftruncate(fd, 4)\n'
+        'os.close(fd)\n'
+        'assert target.read_bytes() == b"1234"\n'
+        '# 2. symlink inside writable dir and anonymous socketpair succeed\n'
+        'link_p = proj / "sym_ok"\n'
+        'os.symlink(target, link_p)\n'
+        'assert link_p.read_bytes() == b"1234"\n'
+        's1, s2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)\n'
+        's1.close(); s2.close()\n'
+        '# 3. Default env injections present\n'
+        'assert os.environ.get("PYTEST_ADDOPTS") == "-s -p no:cacheprovider"\n'
+        'assert os.environ.get("DEMIFLOW_RESOURCE_ROOT") == str(pathlib.Path(os.environ["HOME"]) / "resources")\n'
+        '# 4. Pathname truncate, O_RDONLY|O_TRUNC, AF_UNIX socket, and chmod->ENOSYS remain blocked\n'
+        'for fn in (\n'
+        '    lambda: os.truncate(ro, 0),\n'
+        '    lambda: os.open(ro, os.O_RDONLY | os.O_TRUNC),\n'
+        '    lambda: socket.socket(socket.AF_UNIX, socket.SOCK_STREAM),\n'
+        '):\n'
+        '    try:\n'
+        '        fn()\n'
+        '        raise RuntimeError("Forbidden syscall succeeded")\n'
+        '    except OSError:\n'
+        '        pass\n'
+        'try:\n'
+        '    os.chmod(ro, 0o777)\n'
+        '    raise RuntimeError("chmod succeeded")\n'
+        'except OSError as exc:\n'
+        '    assert exc.errno == errno.ENOSYS\n'
+        'print("SECCOMP_MINIMAL_OK")\n'
+    )
+    proc = launch_sandbox(
+        ['/usr/bin/python3', '-I', '-B', '-c', script, str(proj), str(readonly)],
+        spec=spec,
+        env={'PATH': '/usr/bin:/bin'},
+        cwd=str(proj),
+    )
+    out, err = proc.communicate(timeout=15)
+    assert proc.returncode == 0, f'out={out!r} err={err!r}'
+    assert out.strip() == b'SECCOMP_MINIMAL_OK'
+    assert readonly.read_text(encoding='utf-8') == 'immutable-data'
+
+
+def test_project_root_dev_mode_denies_dotenv_reads_allows_dotenv_example_and_removes_client_hardcoding(tmp_path, monkeypatch):
+    from demiflow.forge.runtime.sandbox import (
+        build_development_sandbox_spec,
+        build_sandbox_spec,
+        default_private_read_paths,
+        default_runtime_paths,
+    )
+
+    assert build_sandbox_spec is build_development_sandbox_spec
+
+    fake_home = tmp_path / 'fake_account'
+    fake_home.mkdir()
+    monkeypatch.setenv('HOME', str(fake_home))
+    monkeypatch.setenv('CODEX_HOME', str(fake_home / '.codex'))
+    monkeypatch.setenv('DSH_HOME', str(fake_home / '.dsh'))
+    custom_agent_priv = tmp_path / 'custom-agent-secrets'
+
+    base_priv = default_private_read_paths()
+    assert not any('.codex' in str(p) or '.dsh' in str(p) for p in base_priv)
+    ext_priv = default_private_read_paths(extra_private_read_paths=(custom_agent_priv,))
+    assert custom_agent_priv.absolute() in ext_priv
+
+    proj = tmp_path / 'dev_proj'
+    proj.mkdir()
+    (proj / '.env').write_text('REAL_API_KEY=sk-live-secret\n', encoding='utf-8')
+    (proj / '.env.local').write_text('LOCAL_SECRET=hidden\n', encoding='utf-8')
+    (proj / '.env.sample').write_text('SAMPLE_SECRET=also-denied\n', encoding='utf-8')
+    (proj / '.env.example').write_text('REAL_API_KEY=\n', encoding='utf-8')
+    home = tmp_path / 'dev_home'
+    home.mkdir(mode=0o700)
+
+    spec = build_development_sandbox_spec(
+        proj,
+        private_home=home,
+        extra_private_read_paths=(custom_agent_priv,),
+        runtime_paths=default_runtime_paths(project_python=sys.executable),
+        seconds=20,
+    )
+    assert spec.write_policy == 'project_root'
+    assert str((proj / '.env').resolve()) in spec.denied_paths
+    assert str((proj / '.env.local').resolve()) in spec.denied_paths
+    assert str((proj / '.env.sample').resolve()) in spec.denied_paths
+    assert str((proj / '.env.example').resolve()) not in spec.denied_paths
+    assert str(custom_agent_priv.resolve()) in spec.denied_paths
+
+    if not backend_readiness()['available']:
+        pytest.skip('Linux Landlock sandbox unavailable')
+
+    script = (
+        'import os, pathlib, sys\n'
+        'proj = pathlib.Path(sys.argv[1])\n'
+        'assert (proj / ".env.example").read_text() == "REAL_API_KEY=\\n"\n'
+        '(proj / "flows").mkdir()\n'
+        '(proj / "flows" / "pipeline.py").write_text("X = 1\\n")\n'
+        'assert (proj / "flows" / "pipeline.py").read_text() == "X = 1\\n"\n'
+        'os.link(proj / ".env", proj / "hl_env")\n'
+        '(proj / "sl_env").symlink_to(proj / ".env")\n'
+        'for denied_target in (proj / ".env", proj / ".env.local", proj / ".env.sample", proj / "hl_env", proj / "sl_env"):\n'
+        '    try:\n'
+        '        denied_target.read_text()\n'
+        '        raise RuntimeError(f"Secret file was readable: {denied_target}")\n'
+        '    except OSError:\n'
+        '        pass\n'
+        'print("DOTENV_DENIED_OK")\n'
+    )
+    proc = launch_sandbox(
+        ['/usr/bin/python3', '-I', '-B', '-c', script, str(proj)],
+        spec=spec,
+        env={'PATH': '/usr/bin:/bin'},
+        cwd=str(proj),
+    )
+    out, err = proc.communicate(timeout=15)
+    assert proc.returncode == 0, f'out={out!r} err={err!r}'
+    assert out.strip() == b'DOTENV_DENIED_OK'
+    assert (proj / '.env').read_text(encoding='utf-8') == 'REAL_API_KEY=sk-live-secret\n'
+
+
+def test_review_sandbox_spec_reads_project_sources_and_blocks_writes_and_dotenv(tmp_path):
+    from demiflow.forge.project import initialize_project
+    from demiflow.forge.runtime.sandbox import (
+        SandboxShims,
+        build_development_sandbox_spec,
+        build_review_sandbox_spec,
+        default_runtime_paths,
+    )
+
+    proj = tmp_path / 'cand_proj'
+    initialize_project(proj, name='review_cand')
+    (proj / 'flows').mkdir(exist_ok=True)
+    (proj / 'flows' / 'cand.py').write_text('def run():\n    return 42\n', encoding='utf-8')
+    (proj / '.env').write_text('SECRET_TOKEN=xyz\n', encoding='utf-8')
+    (proj / '.env.example').write_text('SECRET_TOKEN=\n', encoding='utf-8')
+    author_home = tmp_path / 'author_home'
+    author_home.mkdir(mode=0o700)
+    (author_home / 'private_note.txt').write_text('author-only', encoding='utf-8')
+    review_home = tmp_path / 'review_home'
+    review_home.mkdir(mode=0o700)
+
+    ro_shims = SandboxShims({'root': str(proj)}, execution_mode='restricted', project_python=sys.executable, readonly=True)
+    try:
+        assert (ro_shims.bin / 'demiflow').is_file()
+        assert not (ro_shims.bin / 'python').exists()
+        assert not (ro_shims.bin / 'pytest').exists()
+        bad_cmd = subprocess.run(
+            [str(ro_shims.bin / 'demiflow'), 'forge', 'layout', 'ensure-dirs', '--root', str(proj), 'flows'],
+            capture_output=True,
+            text=True,
+        )
+        assert bad_cmd.returncode == 2
+        assert '只读沙箱仅放行只读' in bad_cmd.stderr
+
+        author_spec = build_development_sandbox_spec(
+            proj,
+            private_home=author_home,
+            runtime_paths=default_runtime_paths(project_python=sys.executable),
+            seconds=30,
+        )
+        review_spec = build_review_sandbox_spec(
+            author_spec,
+            private_home=review_home,
+            extra_runtime_paths=ro_shims.runtime_paths,
+            seconds=20,
+        )
+        assert review_spec.role == 'readonly'
+        assert review_spec.write_paths == ()
+        assert str(proj.resolve()) in review_spec.read_paths
+        assert str((proj / '.env').resolve()) in review_spec.denied_paths
+        assert str(author_home.resolve()) in review_spec.denied_paths
+
+        if backend_readiness()['available']:
+            script = (
+                'import os, pathlib, sys\n'
+                'proj, author_home = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])\n'
+                'assert "return 42" in (proj / "flows" / "cand.py").read_text()\n'
+                'assert (proj / ".env.example").read_text() == "SECRET_TOKEN=\\n"\n'
+                'scratch = pathlib.Path(os.environ["HOME"]) / "review_scratch.txt"\n'
+                'scratch.write_text("ok")\n'
+                'for forbidden in (\n'
+                '    lambda: (proj / ".env").read_text(),\n'
+                '    lambda: (author_home / "private_note.txt").read_text(),\n'
+                '    lambda: (proj / "flows" / "cand.py").write_text("tampered"),\n'
+                '    lambda: (proj / "injected.py").write_text("bad"),\n'
+                '):\n'
+                '    try:\n'
+                '        forbidden()\n'
+                '        raise RuntimeError("Forbidden review action succeeded")\n'
+                '    except OSError:\n'
+                '        pass\n'
+                'print("REVIEW_SANDBOX_OK")\n'
+            )
+            proc = launch_sandbox(
+                ['/usr/bin/python3', '-I', '-B', '-c', script, str(proj), str(author_home)],
+                spec=review_spec,
+                env={'PATH': f'{ro_shims.bin}:/usr/bin:/bin'},
+                cwd=str(review_home),
+            )
+            out, err = proc.communicate(timeout=15)
+            assert proc.returncode == 0, f'out={out!r} err={err!r}'
+            assert out.strip() == b'REVIEW_SANDBOX_OK'
+    finally:
+        ro_shims.close()
+
+
+def test_non_linux_backends_honest_capabilities_and_module_reexports(tmp_path):
+    from demiflow.forge import control_client, native_exec, readonly_guard
+    from demiflow.forge.runtime import sandbox as rt_sandbox
+    from demiflow.forge import sandbox as compat_sandbox
+
+    assert control_client.call is rt_sandbox.call is compat_sandbox.call
+    assert native_exec.launch_command is rt_sandbox.launch_command is compat_sandbox.launch_command
+    assert readonly_guard.enter_readonly is rt_sandbox.enter_readonly is compat_sandbox.enter_readonly
+    assert rt_sandbox.ModelBroker is compat_sandbox.ModelBroker
+    assert rt_sandbox.start_model_broker is compat_sandbox.start_model_broker
+
+    spec = _sample_spec(tmp_path)
+    for backend_name in ('macos_seatbelt', 'container_oci', 'windows_wsl'):
+        backend = select_backend(backend_name)
+        info = backend.readiness()
+        assert info['enforced'] is False
+        assert info['capabilities']['control_channel_relay'] is False
+        assert info['capabilities']['model_channel_relay'] is False
+        with pytest.raises(RuntimeError, match='control_socket|model_socket'):
+            backend.launch(['/bin/true'], spec=spec, env={}, cwd=str(tmp_path), control_socket='/tmp/fake.sock')
+

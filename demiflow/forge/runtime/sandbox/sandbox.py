@@ -64,6 +64,7 @@ class SandboxSpec:
     traversal_paths: tuple[str, ...] = ()
     credential_read_path: str | None = None
     host_state_root: str | None = None
+    cwd: str | None = None
 
 
 SPEC_BYTES = 2 * 1024 * 1024
@@ -126,7 +127,7 @@ def specification(spec, command, env, cwd):
     # The control plane must never execute modules writable by this domain on
     # a later launch/gate. Platform development therefore needs a separate,
     # read-only installed control plane, not the checkout being edited.
-    system_protected = _paths([str(Path(__file__).resolve().parents[2]), sys.executable,
+    system_protected = _paths([str(Path(__file__).resolve().parents[3]), sys.executable,
                                sys.prefix, sys.base_prefix, '/usr', '/lib', '/lib64'])
     # These are fixed launcher dependencies, not additional child read grants.
     # In particular /usr owns unshare and /lib* own its loader/native libraries.
@@ -158,7 +159,11 @@ def specification(spec, command, env, cwd):
             raise ValueError('Device paths cannot be supplied as sandbox scopes')
     for allowed in write + traversal:
         if any((_contains(allowed, forbidden) or _contains(forbidden, allowed))
-               and not (forbidden == state and _contains(home, allowed)) for forbidden in denied):
+               and not (forbidden == state and _contains(home, allowed))
+               and not (spec.write_policy == 'project_root' and allowed in write and allowed != home
+                        and allowed != forbidden and _contains(allowed, forbidden)
+                        and not Path(forbidden).is_dir() and Path(forbidden).is_file())
+               for forbidden in denied):
             raise ValueError('Sandbox allowlist overlaps a protected path')
     for allowed in runtime + (read if spec.read_policy == 'scoped' else []):
         if allowed != credential and any(_contains(forbidden, allowed)
@@ -187,7 +192,7 @@ def specification(spec, command, env, cwd):
                             count += 1
                             if count > 4096:
                                 raise ValueError('Writable tree scope inventory exceeds budget')
-                            if value != home and entry.name in {'.git', '.forge', '.codex', '.dsh', 'AGENTS.md'}:
+                            if value != home and entry.name in {'.git', '.forge', 'AGENTS.md'}:
                                 raise ValueError('Writable tree contains protected development metadata')
                             info = entry.stat(follow_symlinks=False)
                             if stat.S_ISLNK(info.st_mode) or stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
@@ -210,6 +215,8 @@ def specification(spec, command, env, cwd):
             if entry != physical or not any(_contains(parent, physical) for parent in read + runtime):
                 raise ValueError('Verifier PYTHONPATH must use physically scoped read/runtime paths')
     environment = dict(env, HOME=home, TMPDIR=home)
+    environment.setdefault('PYTEST_ADDOPTS', '-s -p no:cacheprovider')
+    environment.setdefault('DEMIFLOW_RESOURCE_ROOT', os.path.join(home, 'resources'))
     if not spec.direct_network:
         for name in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'NO_PROXY', 'no_proxy'):
             environment.pop(name, None)
@@ -332,9 +339,18 @@ def backend_readiness():
     with _PROBE_LOCK:
         if _PROBE is not None and _PROBE['implementation'] == identity:
             return dict(_PROBE)
-        result = dict(available=False, implementation=identity,
+        result = dict(available=False, enforced=False, implementation=identity,
             backend='linux-user-pid-net-landlock-seccomp-v1', host_uid=os.getuid(),
-            identity_model='invoking_host_uid_with_zero_capabilities', reason='')
+            identity_model='invoking_host_uid_with_zero_capabilities',
+            capabilities=dict(
+                filesystem_boundary=True,
+                control_channel_relay=True,
+                model_channel_relay=True,
+                lease_fd=True,
+                pid_namespace=True,
+                network_namespace=True,
+            ),
+            reason='')
         try:
             with tempfile.TemporaryDirectory(prefix='forge-sandbox-readiness-') as base:
                 root = Path(base)
@@ -366,7 +382,8 @@ print('ready')
                         process.kill(); process.communicate(timeout=5)
                 if process.returncode != 0 or stdout != b'ready\n' or readonly.read_text() != 'preserve':
                     raise RuntimeError('Confinement behavior probe failed')
-                result.update(available=True, reason='实际进程外边界可用；宿主 UID 保持映射，全部能力已清零，模型出口仍需任务绑定服务。')
+                result.update(available=True, enforced=True,
+                              reason='实际进程外边界可用；宿主 UID 保持映射，全部能力已清零，模型出口仍需任务绑定服务。')
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
             result['reason'] = '受限执行启动关闭：' + type(error).__name__ + ': ' + str(error)[:512]
         _PROBE = result

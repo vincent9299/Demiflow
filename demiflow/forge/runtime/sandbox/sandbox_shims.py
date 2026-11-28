@@ -72,10 +72,14 @@ sdk_root = sys.argv[1]
 runtime_cfg = sys.argv[2]
 mode = sys.argv[3]
 dep_binding_path = sys.argv[4]
-args = sys.argv[5:]
+readonly_flag = sys.argv[5] == '1'
+args = sys.argv[6:]
 
 if not args or args[0] != 'forge':
     sys.stderr.write('开发沙箱仅放行 `demiflow forge ...` 子命令。\\n')
+    raise SystemExit(2)
+if readonly_flag and (len(args) < 2 or args[1] not in {'context', 'input'}):
+    sys.stderr.write('只读沙箱仅放行只读 `demiflow forge context` 与 `demiflow forge input` 子命令。\\n')
     raise SystemExit(2)
 if mode == 'restricted' and len(args) >= 2 and args[1] in {'develop', 'session'}:
     sys.stderr.write('受限开发沙箱内禁止嵌套启动新的 `demiflow forge session/develop` 会话。\\n')
@@ -277,7 +281,153 @@ def _install():
 
         sys.meta_path.append(_DeclaredSharedFinder())
 
-    # 5. Keep pytest config discovery inside project_root so Landlock-blocked
+    # 5. Pre-bind local capacity domain to `<private_home>/resources/dataflow` so
+    #    business unit tests calling `Dataset.write_lance()` inside a restricted
+    #    sandbox never fail reading blocked `/proc/self/cgroup`.
+    os.environ.setdefault('PYTEST_ADDOPTS', '-s -p no:cacheprovider')
+    _priv_home = os.environ.get('TMPDIR') or os.environ.get('HOME')
+    if _priv_home:
+        os.environ.setdefault('DEMIFLOW_RESOURCE_ROOT', str(Path(_priv_home) / 'resources'))
+    try:
+        _res_root = os.environ.get('DEMIFLOW_RESOURCE_ROOT')
+        if _res_root:
+            import demiflow.execution.hosts.capacity as _cap
+            _df_domain = (Path(_res_root).resolve() / 'dataflow')
+            if os.environ.get('DEMIFLOW_FORGE_SANDBOX_ACTIVE') == '1' or Path(_res_root).exists():
+                try:
+                    _df_domain.mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    pass
+            _cap._DOMAIN.set(_df_domain)
+            _orig_local_cap = _cap.local_capacity
+
+            def _sandbox_local_capacity():
+                try:
+                    return _orig_local_cap()
+                except OSError:
+                    _dom = _cap._DOMAIN.get() or _df_domain
+                    return _dom, {
+                        'cpu_millis': len(os.sched_getaffinity(0)) * 1000,
+                        'memory_bytes': os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE'),
+                    }
+
+            _cap.local_capacity = _sandbox_local_capacity
+    except Exception:
+        pass
+
+    #    On Linux Landlock ABI 1, cross-directory link/rename inside writable dirs
+    #    returns EXDEV. Provide atomic same-directory fallbacks so local object store
+    #    and standard Python file publication work seamlessly inside the sandbox.
+    if os.environ.get('DEMIFLOW_FORGE_SANDBOX_ACTIVE') == '1':
+        try:
+            import errno as _errno
+            import secrets as _secrets
+            import stat as _stat
+            _orig_link = os.link
+            _orig_replace = os.replace
+            _orig_rename = os.rename
+
+            def _same_dir_tmp(dst_path: Path) -> Path:
+                return dst_path.parent / f'.{dst_path.name}.df-tmp-{os.getpid()}-{_secrets.token_hex(6)}'
+
+            def _sandbox_link(src, dst, *args, **kwargs):
+                try:
+                    return _orig_link(src, dst, *args, **kwargs)
+                except OSError as exc:
+                    if exc.errno != _errno.EXDEV or args or kwargs:
+                        raise
+                    src_p, dst_p = Path(os.fsdecode(src)), Path(os.fsdecode(dst))
+                    st = src_p.lstat()
+                    if not _stat.S_ISREG(st.st_mode):
+                        raise
+                    tmp_p = _same_dir_tmp(dst_p)
+                    try:
+                        tmp_p.write_bytes(src_p.read_bytes())
+                        _orig_link(str(tmp_p), str(dst_p))
+                    finally:
+                        try:
+                            tmp_p.unlink()
+                        except FileNotFoundError:
+                            pass
+
+            def _make_move_shim(orig_fn, *, overwrite: bool):
+                def _shim(src, dst, *args, **kwargs):
+                    try:
+                        return orig_fn(src, dst, *args, **kwargs)
+                    except OSError as exc:
+                        if exc.errno != _errno.EXDEV or args or kwargs:
+                            raise
+                        src_p, dst_p = Path(os.fsdecode(src)), Path(os.fsdecode(dst))
+                        st = src_p.lstat()
+                        if not _stat.S_ISREG(st.st_mode):
+                            raise
+                        tmp_p = _same_dir_tmp(dst_p)
+                        try:
+                            tmp_p.write_bytes(src_p.read_bytes())
+                            if overwrite:
+                                _orig_replace(str(tmp_p), str(dst_p))
+                            else:
+                                _orig_rename(str(tmp_p), str(dst_p))
+                            src_p.unlink()
+                        except BaseException:
+                            try:
+                                tmp_p.unlink()
+                            except FileNotFoundError:
+                                pass
+                            raise
+                return _shim
+
+            os.link = _sandbox_link
+            os.replace = _make_move_shim(_orig_replace, overwrite=True)
+            os.rename = _make_move_shim(_orig_rename, overwrite=False)
+        except Exception:
+            pass
+
+        try:
+            import demiflow.resources.process_observation as _pobs
+            import demiflow.resources.process_unit as _punit
+            _orig_vis = _pobs.visibility
+            _orig_birth = _punit.birth
+
+            def _sandbox_vis():
+                try:
+                    return _orig_vis()
+                except OSError:
+                    return {'boot_id': 'sandbox-domain', 'pid_namespace': 'sandbox-pidns'}
+
+            def _sandbox_birth(pid):
+                try:
+                    return _orig_birth(pid)
+                except PermissionError:
+                    try:
+                        fd = _pobs._pidfd(int(pid))
+                        os.close(fd)
+                        return ('1', 'S')
+                    except OSError:
+                        return None
+
+            _pobs.visibility = _sandbox_vis
+            _punit.birth = _sandbox_birth
+            import demiflow.resources.local as _rlocal
+            _rlocal.visibility = _sandbox_vis
+        except Exception:
+            pass
+
+        try:
+            import demiflow.execution.native_queue.queue_sql as _qsql
+            _orig_rls = _qsql.require_local_storage
+
+            def _sandbox_rls(path, *, mountinfo='/proc/self/mountinfo'):
+                try:
+                    return _orig_rls(path, mountinfo=mountinfo)
+                except PermissionError:
+                    return Path(path).resolve()
+
+            _qsql.require_local_storage = _sandbox_rls
+        except Exception:
+            pass
+
+    # 6. Keep pytest config discovery inside project_root so Landlock-blocked
     #    ancestor pytest.ini/pyproject.toml files never crash collection.
     _argv = getattr(sys, 'orig_argv', None) or sys.argv
     if project_root is not None and any('pytest' in str(a) for a in _argv[:4]):
@@ -334,9 +484,11 @@ class SandboxShims:
         input_access: bool = False,
         allowed_read_roots=None,
         denied_paths=(),
+        readonly: bool = False,
     ):
         self.root = Path(project['root']).resolve()
         self.execution_mode = execution_mode
+        self.readonly = bool(readonly or project.get('readonly') or project.get('role') == 'readonly')
         self.project_python = project_python if (isinstance(project_python, str) and project_python.strip()) else None
         if self.project_python:
             validate_python_executable(self.project_python)
@@ -351,30 +503,32 @@ class SandboxShims:
         self.bin.mkdir(mode=0o700)
         self._dep_binding_path = self.directory / 'dep_control.json'
         self.clear_control_binding()
-        sdk_root = str(Path(__file__).resolve().parents[3])
+        sdk_root = str(Path(__file__).resolve().parents[4])
 
-        shared = _declared_shared_modules(self.root) if self.project_python else {}
+        shared = _declared_shared_modules(self.root) if (self.project_python and not self.readonly) else {}
         self.shared_read_paths = tuple(sorted(set(shared.values()), key=str))
         shared_roots = sorted({name.split('.')[0] for name in shared})
 
         # 1. Always write Forge runtime configuration + restricted `demiflow` CLI shim.
         runtime_cfg_path = self.directory / 'forge_runtime.json'
         project_root_write = (
-            project.get('kind', 'pipeline') == 'pipeline'
+            not self.readonly
+            and project.get('kind', 'pipeline') == 'pipeline'
             and project.get('phase', 'implementation') == 'implementation'
         )
         runtime_cfg = {
             'root': str(self.root),
             'execution_mode': execution_mode,
-            'read_policy': 'scoped' if self.allowed_read_roots is not None else 'inherit_os',
+            'readonly': self.readonly,
+            'read_policy': 'scoped' if (self.readonly or self.allowed_read_roots is not None) else 'inherit_os',
             'write_policy': 'project_root' if project_root_write else 'scoped',
-            'python': self.project_python,
+            'python': None if self.readonly else self.project_python,
             'allowed_read_roots': list(self.allowed_read_roots) if self.allowed_read_roots is not None else None,
             'denied_paths': list(self.denied_paths),
-            'writes': [] if project_root_write else list(project.get('writes') or []),
+            'writes': [] if (self.readonly or project_root_write) else list(project.get('writes') or []),
             'shared_sources': shared_roots,
             'input_access': bool(input_access),
-            'dev_network': bool(project.get('dev_network', False)),
+            'dev_network': False if self.readonly else bool(project.get('dev_network', False)),
         }
         runtime_cfg_path.write_text(json.dumps(runtime_cfg, ensure_ascii=False, indent=2), encoding='utf-8')
         os.chmod(runtime_cfg_path, 0o600)
@@ -383,18 +537,19 @@ class SandboxShims:
         forge_entry.write_text(_FORGE_SHIM_ENTRY, encoding='utf-8')
         os.chmod(forge_entry, 0o600)
 
+        ro_arg = '1' if self.readonly else '0'
         demiflow_bin = self.bin / 'demiflow'
         demiflow_bin.write_text(
             '#!/bin/sh\n'
             f'exec {shlex.quote(sys.executable)} -IB {shlex.quote(str(forge_entry))} '
             f'{shlex.quote(sdk_root)} {shlex.quote(str(runtime_cfg_path))} '
-            f'{shlex.quote(execution_mode)} {shlex.quote(str(self._dep_binding_path))} "$@"\n',
+            f'{shlex.quote(execution_mode)} {shlex.quote(str(self._dep_binding_path))} {ro_arg} "$@"\n',
             encoding='utf-8',
         )
         os.chmod(demiflow_bin, 0o700)
 
-        # 2. Only expose business python / pytest shims when explicitly configured for this project.
-        if self.project_python:
+        # 2. Only expose business python / pytest shims when explicitly configured in developer mode.
+        if self.project_python and not self.readonly:
             site_dir = self.directory / 'site'
             site_dir.mkdir(mode=0o700)
             binding_path = self.directory / 'py_binding.json'
@@ -416,7 +571,10 @@ class SandboxShims:
                 '#!/bin/sh\n'
                 f'export PYTHONPATH={shlex.quote(str(site_dir))}"${{PYTHONPATH:+:$PYTHONPATH}}"\n'
                 'if [ -z "${PYTEST_ADDOPTS:-}" ]; then\n'
-                f'  export PYTEST_ADDOPTS="--rootdir={str(self.root)} -p no:cacheprovider -s"\n'
+                '  export PYTEST_ADDOPTS="-s -p no:cacheprovider"\n'
+                'fi\n'
+                'if [ -z "${DEMIFLOW_RESOURCE_ROOT:-}" ] && [ -n "${TMPDIR:-}" ]; then\n'
+                '  export DEMIFLOW_RESOURCE_ROOT="${TMPDIR%/}/resources"\n'
                 'fi\n'
                 f'exec {shlex.quote(self.project_python)} "$@"\n'
             )

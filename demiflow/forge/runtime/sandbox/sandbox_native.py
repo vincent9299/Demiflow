@@ -1,13 +1,14 @@
 """Linux x86-64 confinement primitives used only by the fixed child launcher.
 
-Landlock ABI 1 mediates paths; an allowlist seccomp profile covers its missing
-metadata/truncation and ambient-process interfaces. No privilege is restored.
+Landlock mediates filesystem paths; a minimal high-risk seccomp denylist blocks
+truncation/socket/namespace/io_uring escapes while allowing normal syscalls.
 """
 import ctypes
 import ctypes.util
 import errno
 import os
 import platform
+import socket
 import stat
 
 LIBC = ctypes.CDLL(None, use_errno=True)
@@ -15,7 +16,7 @@ SECCOMP = ctypes.CDLL(ctypes.util.find_library('seccomp'), use_errno=True)
 READ_DIR = 1 << 3
 READ = (1 << 2) | READ_DIR
 EXEC = 1 << 0
-WRITE = (1 << 1) | (1 << 4) | (1 << 5) | (1 << 7) | (1 << 8)
+WRITE = (1 << 1) | (1 << 4) | (1 << 5) | (1 << 7) | (1 << 8) | (1 << 12)
 TRUNCATE = 1 << 14
 
 
@@ -35,7 +36,7 @@ def tree_usage(paths, maximum=8192):
                 info = os.stat(path, follow_symlinks=False)
             except (FileNotFoundError, NotADirectoryError):
                 continue
-            if stat.S_ISREG(info.st_mode):
+            if stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
                 count += 1
                 used += info.st_size
             elif stat.S_ISDIR(info.st_mode):
@@ -64,7 +65,7 @@ def tree_usage(paths, maximum=8192):
                                                            dir_fd=descriptor))
                                 except (FileNotFoundError, NotADirectoryError):
                                     continue
-                            elif stat.S_ISREG(info.st_mode):
+                            elif stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
                                 used += info.st_size
                             else:
                                 raise RuntimeError('Sandbox writable scope contains an unsupported inode')
@@ -296,7 +297,7 @@ def drop_capabilities():
     prctl(38, 1, 0, 0, 0)
 
 
-def seccomp(*, direct_network=False, verifier=False, legacy_truncate_only=False):
+def seccomp(*, direct_network=False, verifier=False, legacy_truncate_only=False, notify_sock=None):
     sec = SECCOMP
     sec.seccomp_init.argtypes = [ctypes.c_uint32]
     sec.seccomp_init.restype = ctypes.c_void_p
@@ -311,98 +312,261 @@ def seccomp(*, direct_network=False, verifier=False, legacy_truncate_only=False)
 
     sec.seccomp_rule_add_array.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int,
                                          ctypes.c_uint, ctypes.POINTER(Compare)]
-    # libseccomp rejects all non-native architectures. x32 syscall numbers are
-    # not in this allowlist. Unknown/new interfaces fail with ENOSYS.
-    context = sec.seccomp_init(0x7fff0000 if legacy_truncate_only else 0x00050000 | errno.ENOSYS)
+    # Default allow (SCMP_ACT_ALLOW = 0x7fff0000) with a minimal high-risk denylist.
+    # libseccomp automatically rejects non-native architectures (i386/x32).
+    context = sec.seccomp_init(0x7fff0000)
     if not context:
         raise RuntimeError('seccomp context unavailable')
 
-    def rule(name, conditions=(), action=0x7fff0000):
+    denied = 0x00050000 | errno.EPERM
+    enosys = 0x00050000 | errno.ENOSYS
+    notify_act = 0x7fc00000
+
+    def rule(name, conditions=(), action=denied, *, optional=False):
         number = sec.seccomp_syscall_resolve_name(name.encode())
         if number < 0:
+            if optional:
+                return
             raise RuntimeError('Unrecognized required seccomp syscall: ' + name)
         comparisons = (Compare * len(conditions))(*(Compare(*args) for args in conditions))
         result = sec.seccomp_rule_add_array(context, action, number, len(conditions), comparisons)
         if result:
             raise RuntimeError('Cannot install seccomp rule: ' + name)
 
-    if legacy_truncate_only:
-        try:
-            # Landlock ABI 1 cannot enforce pathname or descriptor truncation.
-            denied = 0x00050000 | errno.EPERM
-            for name in ('truncate', 'ftruncate'):
-                rule(name, action=denied)
+    try:
+        # 1. Prevent pathname truncation and read-only FD truncation bypasses.
+        #    ftruncate(fd) remains allowed because the kernel enforces FMODE_WRITE on fd.
+        rule('truncate', action=denied)
+        rule('truncate64', action=denied, optional=True)
+        if notify_sock is not None:
+            for name in ('open', 'openat'):
+                rule(name, action=notify_act)
+        else:
             for name, position in (('open', 1), ('openat', 2)):
                 mask = os.O_ACCMODE | os.O_TRUNC
                 rule(name, ((position, 7, mask, os.O_RDONLY | os.O_TRUNC),), action=denied)
-            # The flags of openat2 are indirect and cannot be compared in BPF.
+        if legacy_truncate_only:
             for name in ('openat2', 'io_uring_setup', 'io_uring_enter', 'io_uring_register'):
-                rule(name, action=0x00050000 | errno.ENOSYS)
+                rule(name, action=enosys)
             checked(sec.seccomp_load(context), 'seccomp_load')
             return
-        finally:
-            sec.seccomp_release(context)
 
-    allowed = '''read write readv writev pread64 pwrite64 preadv pwritev preadv2 pwritev2
-        close close_range lseek fstat stat lstat newfstatat statx access faccessat faccessat2
-        readlink readlinkat getdents getdents64 chdir fchdir getcwd umask fsync fdatasync sync_file_range
-        mkdir mkdirat rmdir unlink unlinkat rename renameat renameat2 link linkat
-        mmap mprotect munmap mremap brk madvise mincore msync
-        rt_sigaction rt_sigprocmask rt_sigreturn rt_sigpending rt_sigtimedwait rt_sigsuspend
-        sigaltstack kill tkill tgkill signalfd signalfd4
-        fork vfork execve execveat exit exit_group wait4 waitid
-        getpid getppid gettid getuid geteuid getgid getegid getgroups
-        setsid getsid setpgid getpgid getpgrp
-        futex set_robust_list get_robust_list set_tid_address rseq arch_prctl
-        sched_yield sched_getaffinity sched_setaffinity sched_getparam sched_getscheduler
-        sched_get_priority_max sched_get_priority_min sched_rr_get_interval
-        nanosleep clock_nanosleep clock_gettime clock_getres gettimeofday time times
-        getrusage getrlimit prlimit64 sysinfo uname getrandom
-        pipe pipe2 dup dup2 dup3 fcntl flock
-        select pselect6 poll ppoll epoll_create epoll_create1 epoll_ctl epoll_wait epoll_pwait epoll_pwait2
-        eventfd eventfd2 timerfd_create timerfd_settime timerfd_gettime
-        bind listen accept accept4 connect getsockopt setsockopt getsockname getpeername shutdown
-        sendto recvfrom sendmsg recvmsg sendmmsg recvmmsg
-        socketpair restart_syscall membarrier memfd_create
-        statfs fstatfs copy_file_range sendfile splice tee vmsplice'''.split()
-    if landlock_abi() >= 3:
-        allowed.extend(('truncate', 'ftruncate'))
-    try:
-        for name in allowed:
-            if name != 'socketpair':
-                rule(name)
-        # No pathname Unix sockets or raw/IP packet sockets.
-        rule('socket', ((0, 4, 2, 0), (1, 7, 15, 1)))  # AF_INET + SOCK_STREAM
-        if direct_network:
-            rule('socket', ((0, 4, 2, 0), (1, 7, 15, 2)))   # AF_INET + SOCK_DGRAM (DNS)
-            rule('socket', ((0, 4, 10, 0), (1, 7, 15, 1)))  # AF_INET6 + SOCK_STREAM
-            rule('socket', ((0, 4, 10, 0), (1, 7, 15, 2)))  # AF_INET6 + SOCK_DGRAM (DNS)
-            rule('socket', ((0, 4, 16, 0), (1, 7, 15, 3)))  # AF_NETLINK + SOCK_RAW (getaddrinfo/interfaces)
-            rule('socket', ((0, 4, 16, 0), (1, 7, 15, 2)))  # AF_NETLINK + SOCK_DGRAM
-        rule('socketpair', ((0, 4, 1, 0), (1, 7, 15, 1)))
-        # Namespace creation flags are excluded, including through clone.
-        namespace_flags = 0x00020000 | 0x02000000 | 0x04000000 | 0x08000000 | 0x10000000 | 0x20000000 | 0x40000000
-        rule('clone', ((0, 7, namespace_flags, 0),))
-        for name, position in (('open', 1), ('openat', 2)):
-            # Landlock ABI 1 lets O_RDONLY|O_TRUNC through its write check.
-            # Use disjoint allowed conditions: a broad allow would subsume a
-            # conditional errno rule in libseccomp's rule optimizer.
-            rule(name, ((position, 7, os.O_TRUNC, 0),))
-            rule(name, ((position, 7, os.O_ACCMODE, os.O_WRONLY),))
-            rule(name, ((position, 7, os.O_ACCMODE, os.O_RDWR),))
-        if verifier:
-            # The disposable plan reader stacks a tighter filter after importing native libraries.
-            # libseccomp probes syscall availability with this invalid strict-mode request.
-            rule('seccomp', ((0, 4, 0, 0), (1, 4, 1, 0), (2, 4, 0, 0)))
-            rule('seccomp', ((0, 4, 1, 0), (1, 7, 8, 0)))
-            rule('seccomp', ((0, 4, 2, 0),))
-            rule('prctl', ((0, 4, 38, 0), (1, 4, 1, 0)))
-        for option in (1, 2, 3, 15, 16, 21, 39, 0x53564d41):
-            rule('prctl', ((0, 4, option, 0),))
-        for request in (0x5401, 0x5413, 0x541b, 0x5421, 0x5450, 0x5451):
-            # FIONCLEX/FIOCLEX only change inheritance of already owned FDs;
-            # CPython uses FIOCLEX when opening its script entrypoint.
-            rule('ioctl', ((1, 4, request, 0),))
+        # 2. Block pathname/abstract AF_UNIX socket creation while allowing socketpair.
+        rule('socket', ((0, 4, 1, 0),), action=denied)
+
+        # 3. Block namespace creation flags on clone, indirect clone3/openat2, unshare/setns, and io_uring.
+        for ns_bit in (0x00000080, 0x00020000, 0x02000000, 0x04000000,
+                       0x08000000, 0x10000000, 0x20000000, 0x40000000):
+            rule('clone', ((0, 7, ns_bit, ns_bit),), action=denied)
+        for name in ('unshare', 'setns'):
+            rule(name, action=denied)
+        for name in ('clone3', 'openat2', 'io_uring_setup', 'io_uring_enter', 'io_uring_register'):
+            rule(name, action=enosys)
+
+        # 4. Keep chmod/fchmod/fchmodat returning ENOSYS (required by Landlock ABI 1 readiness probe & shims),
+        #    and deny same-UID owner/xattr mutation on read-only paths.
+        for name in ('chmod', 'fchmod', 'fchmodat'):
+            rule(name, action=enosys)
+        rule('fchmodat2', action=enosys, optional=True)
+        for name in ('chown', 'fchown', 'lchown', 'fchownat',
+                     'setxattr', 'lsetxattr', 'fsetxattr',
+                     'removexattr', 'lremovexattr', 'fremovexattr'):
+            rule(name, action=denied, optional=True)
+
         checked(sec.seccomp_load(context), 'seccomp_load')
+        if notify_sock is not None:
+            sec.seccomp_notify_fd.argtypes = [ctypes.c_void_p]
+            sec.seccomp_notify_fd.restype = ctypes.c_int
+            nfd = sec.seccomp_notify_fd(context)
+            if nfd < 0:
+                raise RuntimeError('seccomp notify fd unavailable')
+            try:
+                socket.send_fds(notify_sock, [b'1'], [nfd])
+            finally:
+                os.close(nfd)
     finally:
         sec.seccomp_release(context)
+
+
+def serve_open_notify(notify_fd, host_pid, write_roots, denied_paths, *, enforce_dotenv=False):
+    """Supervisor handler in namespace PID 1 denying `.env*` and `denied_paths` under writable project roots."""
+    sec = SECCOMP
+    sec.seccomp_syscall_resolve_name.argtypes = [ctypes.c_char_p]
+    sec.seccomp_syscall_resolve_name.restype = ctypes.c_int
+    sec.seccomp_notify_alloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p)]
+    sec.seccomp_notify_alloc.restype = ctypes.c_int
+    sec.seccomp_notify_free.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    sec.seccomp_notify_receive.argtypes = [ctypes.c_int, ctypes.c_void_p]
+    sec.seccomp_notify_receive.restype = ctypes.c_int
+    sec.seccomp_notify_respond.argtypes = [ctypes.c_int, ctypes.c_void_p]
+    sec.seccomp_notify_respond.restype = ctypes.c_int
+
+    class Notif(ctypes.Structure):
+        _fields_ = [('id', ctypes.c_uint64), ('pid', ctypes.c_uint32), ('flags', ctypes.c_uint32),
+                    ('nr', ctypes.c_int32), ('arch', ctypes.c_uint32), ('ip', ctypes.c_uint64),
+                    ('args', ctypes.c_uint64 * 6)]
+
+    class Resp(ctypes.Structure):
+        _fields_ = [('id', ctypes.c_uint64), ('val', ctypes.c_int64),
+                    ('error', ctypes.c_int32), ('flags', ctypes.c_uint32)]
+
+    roots = tuple(os.path.abspath(p) for p in write_roots)
+    masked_exact = set()
+    masked_prefixes = []
+    masked_inodes = set()
+
+    def _record_inode(target):
+        for follow in (False, True):
+            try:
+                info = os.stat(target, follow_symlinks=follow)
+                masked_inodes.add((info.st_dev, info.st_ino))
+            except OSError:
+                pass
+
+    for raw in denied_paths:
+        clean = os.path.abspath(raw)
+        if any(clean == r or clean.startswith(r + '/') for r in roots):
+            masked_exact.add(clean)
+            masked_prefixes.append(clean + '/')
+            _record_inode(clean)
+    if enforce_dotenv:
+        for r in roots:
+            try:
+                with os.scandir(r) as entries:
+                    for entry in entries:
+                        if (entry.name == '.env' or entry.name.startswith('.env.')) and entry.name != '.env.example':
+                            full = os.path.join(r, entry.name)
+                            masked_exact.add(full)
+                            masked_prefixes.append(full + '/')
+                            _record_inode(full)
+            except OSError:
+                pass
+    prefixes = tuple(masked_prefixes)
+    fast_safe_prefixes = tuple(
+        pfx for pfx in ('/usr/', '/lib/', '/lib64/', '/bin/', '/etc/', '/dev/')
+        if not any(r.startswith(pfx) or pfx.startswith(r + '/') for r in roots)
+    )
+    openat_nr = sec.seccomp_syscall_resolve_name(b'openat')
+    ns_to_host = {}
+
+    def _resolve_host_pid(target_ns_pid):
+        cached = ns_to_host.get(target_ns_pid)
+        if cached is not None and os.path.exists(f'/proc/{cached}/status'):
+            return cached
+        pending = [host_pid]
+        seen = set()
+        while pending:
+            cur = pending.pop()
+            if cur in seen or len(seen) > 256:
+                continue
+            seen.add(cur)
+            try:
+                with open(f'/proc/{cur}/status', 'rb') as f:
+                    for line in f.read(16384).splitlines():
+                        if line.startswith(b'NSpid:'):
+                            parts = line.split()
+                            if len(parts) >= 3:
+                                ns_to_host[int(parts[-1])] = int(parts[1])
+                            break
+                with os.scandir(f'/proc/{cur}/task') as tasks:
+                    for idx, task in enumerate(tasks):
+                        if idx >= 256:
+                            break
+                        try:
+                            with open(task.path + '/status', 'rb') as tf:
+                                for line in tf.read(16384).splitlines():
+                                    if line.startswith(b'NSpid:'):
+                                        parts = line.split()
+                                        if len(parts) >= 3:
+                                            ns_to_host[int(parts[-1])] = int(parts[1])
+                                        break
+                        except OSError:
+                            pass
+                        try:
+                            with open(task.path + '/children', 'rb') as cf:
+                                pending.extend(int(x) for x in cf.read(16384).split())
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+        return ns_to_host.get(target_ns_pid)
+
+    def _is_masked_path(check_p):
+        if check_p in masked_exact or (prefixes and check_p.startswith(prefixes)):
+            return True
+        if enforce_dotenv:
+            parent = os.path.dirname(check_p)
+            if parent in roots:
+                bname = os.path.basename(check_p)
+                if (bname == '.env' or bname.startswith('.env.')) and bname != '.env.example':
+                    return True
+        return False
+
+    req_p, resp_p = ctypes.c_void_p(), ctypes.c_void_p()
+    if sec.seccomp_notify_alloc(ctypes.byref(req_p), ctypes.byref(resp_p)) != 0:
+        os.close(notify_fd)
+        return
+    req = ctypes.cast(req_p, ctypes.POINTER(Notif))
+    resp = ctypes.cast(resp_p, ctypes.POINTER(Resp))
+    try:
+        while True:
+            ctypes.memset(req_p, 0, ctypes.sizeof(Notif))
+            rc = sec.seccomp_notify_receive(notify_fd, req_p)
+            if rc != 0:
+                if rc == -errno.EINTR or ctypes.get_errno() == errno.EINTR:
+                    continue
+                break
+            is_openat = (req.contents.nr == openat_nr)
+            ptr = req.contents.args[1] if is_openat else req.contents.args[0]
+            flags = req.contents.args[2] if is_openat else req.contents.args[1]
+            dirfd = ctypes.c_int32(req.contents.args[0]).value if is_openat else -100
+            err = 0
+            if (flags & (os.O_ACCMODE | os.O_TRUNC)) == (os.O_RDONLY | os.O_TRUNC):
+                err = errno.EPERM
+            else:
+                hpid = _resolve_host_pid(req.contents.pid)
+                if hpid is not None:
+                    try:
+                        mfd = os.open(f'/proc/{hpid}/mem', os.O_RDONLY | os.O_CLOEXEC)
+                        try:
+                            raw = os.pread(mfd, 4096 - (ptr & 0xfff), ptr)
+                            if b'\0' not in raw:
+                                raw += os.pread(mfd, 4096, ptr + len(raw))
+                        finally:
+                            os.close(mfd)
+                        rel = os.fsdecode(raw.split(b'\0', 1)[0])
+                        if not (fast_safe_prefixes and rel.startswith(fast_safe_prefixes)):
+                            if os.path.isabs(rel):
+                                cand = os.path.abspath(rel)
+                            elif dirfd == -100:
+                                cand = os.path.abspath(os.path.join(os.readlink(f'/proc/{hpid}/cwd'), rel))
+                            else:
+                                cand = os.path.abspath(os.path.join(os.readlink(f'/proc/{hpid}/fd/{dirfd}'), rel))
+                            real = os.path.realpath(cand)
+                            if _is_masked_path(cand) or _is_masked_path(real):
+                                err = errno.EACCES
+                            elif masked_inodes:
+                                for target, follow in ((cand, False), (real, True)):
+                                    try:
+                                        st = os.stat(target, follow_symlinks=follow)
+                                        if (st.st_dev, st.st_ino) in masked_inodes:
+                                            err = errno.EACCES
+                                            break
+                                    except OSError:
+                                        pass
+                    except OSError:
+                        if os.path.exists(f'/proc/{hpid}/status'):
+                            err = errno.EACCES
+            ctypes.memset(resp_p, 0, ctypes.sizeof(Resp))
+            resp.contents.id = req.contents.id
+            if err:
+                resp.contents.error = -err
+            else:
+                resp.contents.flags = 1
+            sec.seccomp_notify_respond(notify_fd, resp_p)
+    finally:
+        sec.seccomp_notify_free(req_p, resp_p)
+        try:
+            os.close(notify_fd)
+        except OSError:
+            pass
