@@ -7,6 +7,7 @@ from typing import Any
 
 from demiflow.forge.runtime.agents import (
     AgentCapabilities,
+    AgentSettings,
     all_agent_private_paths,
     get_adapter,
     list_adapters,
@@ -57,6 +58,11 @@ def all_session_private_paths(
 def session_agent_private_paths(name: str, config: dict[str, Any] | None = None) -> tuple[str, ...]:
     """Host-private paths declared by the named agent for its configuration."""
     return tuple(str(p) for p in get_adapter(name).default_private_read_paths(config))
+
+
+def session_agent_settings(name: str) -> AgentSettings:
+    """Connection-setting facts declared by the named agent: label, efforts, default endpoint, API-key route."""
+    return get_adapter(name).settings
 
 
 def session_agent_capabilities(name: str) -> AgentCapabilities | None:
@@ -111,5 +117,6 @@ __all__ = [
     'session_agent_capabilities',
     'session_agent_private_paths',
     'session_agent_runtime_paths',
+    'session_agent_settings',
     'validate_session_agent',
 ]

@@ -49,6 +49,8 @@ from .state import (
     writer_domain,
     writer_key,
 )
+# Hosts read the agents' declared connection-setting facts here; runtime.session backs it.
+from ..runtime.session import session_agent_settings
 
 __all__ = [
     'CHECK_SECONDS',
@@ -89,6 +91,7 @@ __all__ = [
     'root_entry_names',
     'run_development',
     'run_development_turn',
+    'session_agent_settings',
     'start_writer',
     'verify_check_inputs',
     'writer_domain',

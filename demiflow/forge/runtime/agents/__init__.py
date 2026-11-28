@@ -14,6 +14,7 @@ from .contracts import (
     AgentLaunchSpec,
     AgentRole,
     AgentSessionDriver,
+    AgentSettings,
     AgentTurnOutput,
 )
 from .deepseek import (
@@ -52,6 +53,7 @@ __all__ = [
     'AgentLaunchSpec',
     'AgentRole',
     'AgentSessionDriver',
+    'AgentSettings',
     'AgentTurnOutput',
     'CodexAdapter',
     'CodexCompactProtocol',

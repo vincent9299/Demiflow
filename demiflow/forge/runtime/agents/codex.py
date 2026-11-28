@@ -27,6 +27,7 @@ from .contracts import (
     AgentLaunchSpec,
     AgentRole,
     AgentSessionDriver,
+    AgentSettings,
     AgentTurnOutput,
 )
 from .versions import is_qualified, matches_user_agent, qualified_versions
@@ -854,6 +855,7 @@ class CodexAdapter(AgentAdapter):
         supports_steer=True,
         uses_rpc_model_broker=False,
     )
+    settings = AgentSettings(label='Codex', efforts=('low', 'medium', 'high', 'xhigh'))
 
     def default_private_read_paths(self, config: dict[str, Any] | None = None) -> tuple[Path, ...]:
         # The effective Codex home comes first: it holds the native login and configuration.
@@ -913,7 +915,7 @@ class CodexAdapter(AgentAdapter):
                 reject('Codex configuration requires non-empty model', 'invalid_request')
             text(model, 128)
         effort = config.get('effort', 'xhigh')
-        if effort not in {'low', 'medium', 'high', 'xhigh'}:
+        if effort not in self.settings.efforts:
             reject('Unsupported Codex reasoning effort', 'invalid_request')
         return {
             'agent': self.name,

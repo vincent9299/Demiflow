@@ -501,3 +501,104 @@ def test_automatic_scope_allows_more_than_128_split_writable_paths(tmp_path):
         assert launched['source_roots'] == [] and str(big.resolve()) in launched['write_paths']
     finally:
         service.close()
+
+
+CODEX = dict(version='0.164.0', model='fixture', effort='xhigh')
+DEEPSEEK = dict(version='0.2.1-rc.2', model='fixture')
+
+
+def agent_settings(tmp_path, providers):
+    """Global settings over a deployment whose provider templates are `providers`, in this order."""
+    root, path, config = configuration(tmp_path)
+    executable = config['providers']['codex']['executable']
+    config['providers'] = {name: dict(template, executable=executable) for name, template in providers.items()}
+    path.write_text(json.dumps(config))
+    service = Service(path)
+    settings = GlobalSettings(service, lambda: {'projects': {'wfixture': {'root': str(root)}}})
+    service.settings = settings
+    return root, service, settings
+
+
+def account_route(tmp_path):
+    """DeepSeek template on the account route, signed in through a native login file."""
+    login = tmp_path / 'native-login.yaml'
+    login.write_text('fixture: login\n')
+    login.chmod(0o600)
+    return dict(DEEPSEEK, model_provider='deepseek-account', native_credentials=str(login))
+
+
+@pytest.mark.parametrize('first, login, endpoint', [
+    ('deepseek', False, 'https://api.deepseek.com'),
+    ('deepseek', True, ''),
+    ('codex', False, ''),
+])
+def test_api_key_setup_prefills_the_agent_default_endpoint(tmp_path, first, login, endpoint):
+    templates = {'deepseek': account_route(tmp_path) if login else DEEPSEEK, 'codex': CODEX}
+    _, service, settings = agent_settings(tmp_path, {first: templates[first], **templates})
+    try:
+        current = settings.public()
+        assert (current['provider'], current['authentication']) == (first, 'login' if login else 'api_key')
+        assert current['base_url'] == endpoint
+        request = payload(settings)
+        request.update(provider=first, base_url='https://models.example/v1')
+        assert settings.save(request)['base_url'] == 'https://models.example/v1'
+    finally:
+        service.close()
+
+
+def test_api_key_on_the_account_route_switches_to_the_official_route_and_launches(tmp_path):
+    from demiflow.forge.runtime.agents import get_adapter
+    root, service, settings = agent_settings(tmp_path, {'deepseek': account_route(tmp_path), 'codex': CODEX})
+    try:
+        request = payload(settings)
+        request.update(provider='deepseek', base_url='https://api.deepseek.com')
+        settings.save(request)
+        # The launch reads the bound connection; the account route would demand a native login file.
+        deployment, _, _ = settings.binding('wfixture', root)
+        launch = get_adapter('deepseek').prepare_launch(
+            deployment.providers['deepseek'], home=tmp_path / 'agent-home', cwd=root)
+        assert launch.agent_name == 'deepseek'
+        config = settings.value['config']
+        assert config['model_provider'] == 'deepseek-official' and 'native_credentials' not in config
+        # Signing in again keeps the template's account route.
+        request = payload(settings)
+        request.update(provider='deepseek', authentication='login', api_key='')
+        settings.save(request)
+        config = settings.value['config']
+        assert config['model_provider'] == 'deepseek-account' and config['native_credentials']
+        assert 'credential_env' not in config and 'base_url' not in config
+        # An agent without an API-key route keeps its configuration route-free.
+        settings.save(payload(settings))
+        assert settings.value['provider'] == 'codex' and 'model_provider' not in settings.value['config']
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize('provider, supported, unsupported', [
+    ('codex', ('low', 'medium', 'high', 'xhigh'), ('off', 'max')),
+    ('deepseek', ('off', 'low', 'high', 'max'), ('medium', 'xhigh')),
+])
+def test_save_accepts_only_the_selected_agent_reasoning_efforts(tmp_path, provider, supported, unsupported):
+    _, service, settings = agent_settings(tmp_path, {'codex': CODEX, 'deepseek': DEEPSEEK})
+    try:
+        for effort in unsupported:
+            request = payload(settings)
+            request.update(provider=provider, effort=effort)
+            with pytest.raises(ForgeError, match='推理强度不受此代理支持') as rejected:
+                settings.save(request)
+            assert rejected.value.code == 'invalid_request' and not settings.path.exists()
+        for effort in supported:
+            request = payload(settings)
+            request.update(provider=provider, effort=effort)
+            assert settings.save(request)['effort'] == effort
+    finally:
+        service.close()
+
+
+def test_provider_labels_are_each_agent_display_name(tmp_path):
+    _, service, settings = agent_settings(tmp_path, {'codex': CODEX, 'deepseek': DEEPSEEK})
+    try:
+        labels = {row['id']: row['label'] for row in settings.public()['providers']}
+        assert labels == {'codex': 'Codex', 'deepseek': 'DeepSeek'}
+    finally:
+        service.close()
