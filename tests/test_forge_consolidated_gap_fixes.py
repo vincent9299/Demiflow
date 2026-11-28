@@ -97,17 +97,8 @@ def test_preexisting_empty_packages_is_kept(tmp_path):
 
 
 def _visible_root_entries(project_root: Path) -> set[str]:
-    try:
-        from demiflow.workbench.conversations.worker import _root_entry_names
-        return _root_entry_names(project_root)
-    except ImportError:
-        from demiflow.forge.source_snapshot import IGNORED_DIRS
-        skip = {'workspace.json', 'AGENTS.md', 'PIPELINE_SPEC.md'}
-        return {
-            entry.name for entry in Path(project_root).iterdir()
-            if not entry.name.startswith('.') and entry.name not in IGNORED_DIRS
-            and entry.name not in skip and not entry.is_symlink()
-        }
+    from demiflow.forge.development.loop import root_entry_names
+    return root_entry_names(project_root)
 
 
 def test_root_entry_names_reports_new_visible_entries(tmp_path):

@@ -382,21 +382,6 @@ def test_reviewer_resets_developer_sandbox_policies_for_readonly_review(tmp_path
     assert str(author_home.resolve()) in spec.denied_paths
 
 
-def _install_legacy_bridge_shim(monkeypatch):
-    """Allow legacy Workbench conversation tests to run before/after Workbench migrates off `forge.bridge`."""
-    import sys as _sys
-    from demiflow.forge import sandbox as _compat_sandbox
-    from demiflow.forge.runtime.sandbox import common as _common, inputs as _inputs, model_channel as _mc, server as _srv, transport as _tr
-
-    if 'demiflow.forge.bridge' not in _sys.modules:
-        monkeypatch.setitem(_sys.modules, 'demiflow.forge.bridge', _compat_sandbox)
-        monkeypatch.setitem(_sys.modules, 'demiflow.forge.bridge.common', _common)
-        monkeypatch.setitem(_sys.modules, 'demiflow.forge.bridge.inputs', _inputs)
-        monkeypatch.setitem(_sys.modules, 'demiflow.forge.bridge.model_channel', _mc)
-        monkeypatch.setitem(_sys.modules, 'demiflow.forge.bridge.server', _srv)
-        monkeypatch.setitem(_sys.modules, 'demiflow.forge.bridge.transport', _tr)
-
-
 def test_forge_unifies_configs_role_and_keeps_legacy_parameters_compatible(tmp_path):
     from demiflow.forge import pipeline_check, project
     from demiflow.forge.development.check import register_flow
@@ -430,7 +415,6 @@ def test_forge_unifies_configs_role_and_keeps_legacy_parameters_compatible(tmp_p
 
 
 def test_automatic_project_skips_pycache_without_exploding_writes(tmp_path, monkeypatch):
-    _install_legacy_bridge_shim(monkeypatch)
     from demiflow.workbench.conversations.global_settings import automatic_project
 
     root = tmp_path / 'proj'
@@ -518,7 +502,6 @@ def test_changes_capture_ignores_lance_and_runtime_artifacts(tmp_path):
 
 
 def test_store_replay_before_sequence_compacted_window(tmp_path, monkeypatch):
-    _install_legacy_bridge_shim(monkeypatch)
     from demiflow.workbench.conversations.policy import Limits
     from demiflow.workbench.conversations.store import Store
 
@@ -844,14 +827,10 @@ def test_manage_project_layout_bind_table_and_pow_encode(tmp_path):
 
 
 def test_deepseek_tool_call_clips_oversized_write_payload(monkeypatch):
-    _install_legacy_bridge_shim(monkeypatch)
     from demiflow.forge.runtime.sandbox.common import wire
-    try:
-        from demiflow.workbench.conversations.deepseek import DeepSeek
-    except ModuleNotFoundError:
-        pytest.skip('workbench.conversations.deepseek migrated into runtime.agents')
+    from demiflow.forge.runtime.agents.deepseek import DeepSeekProtocol
 
-    adapter = DeepSeek.__new__(DeepSeek)
+    adapter = DeepSeekProtocol.__new__(DeepSeekProtocol)
     adapter.thread = 'sess-1'
     adapter.items = {}
     adapter.message_kind = None
@@ -1184,17 +1163,13 @@ def test_unlimited_dev_turn_seconds_and_sandbox_seconds_zero(tmp_path, monkeypat
     # Default turn_seconds is 0 (no 15-min wall-clock cutoff); explicit positive values still work.
     assert math.isinf(_default_turn_deadline({'created': 1000.0}, SimpleNamespace(turn_seconds=0)))
     assert _default_turn_deadline({'created': 1000.0}, SimpleNamespace(turn_seconds=45)) == 1045.0
-    _install_legacy_bridge_shim(monkeypatch)
-    try:
-        from demiflow.workbench.conversations.policy import Limits, turn_deadline
-        default_limits = Limits.parse({})
-        assert default_limits.turn_seconds == 0
-        assert math.isinf(turn_deadline({'created': 1000.0}, default_limits))
-        finite_limits = Limits.parse({'turn_seconds': 45})
-        assert finite_limits.turn_seconds == 45
-        assert turn_deadline({'created': 1000.0}, finite_limits) == 1045.0
-    except ModuleNotFoundError:
-        pass
+    from demiflow.workbench.conversations.policy import Limits, turn_deadline
+    default_limits = Limits.parse({})
+    assert default_limits.turn_seconds == 0
+    assert math.isinf(turn_deadline({'created': 1000.0}, default_limits))
+    finite_limits = Limits.parse({'turn_seconds': 45})
+    assert finite_limits.turn_seconds == 45
+    assert turn_deadline({'created': 1000.0}, finite_limits) == 1045.0
 
     proj = tmp_path / 'proj'
     home = tmp_path / 'home'
@@ -1336,7 +1311,6 @@ def test_sandbox_sample_ignores_exiting_process_lookup_error(monkeypatch):
 
 
 def test_store_replay_preserves_prior_turns_past_4096_and_during_active_turn(tmp_path, monkeypatch):
-    _install_legacy_bridge_shim(monkeypatch)
     from demiflow.workbench.conversations.policy import Limits
     from demiflow.workbench.conversations.store import Store
 
