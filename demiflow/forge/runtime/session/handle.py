@@ -40,6 +40,7 @@ from demiflow.forge.runtime.sandbox import (
     build_review_sandbox_spec,
     default_runtime_paths,
     model_channel_capabilities,
+    proxy_environment,
 )
 from demiflow.forge.runtime.env import (
     deployment_modules,
@@ -231,6 +232,7 @@ class _ManagedAgentSession(ManagedSession):
         adapter: AgentAdapter,
         config: dict[str, Any],
         launch_cfg: dict[str, Any],
+        proxy_environment: dict[str, str],
         launch_spec: AgentLaunchSpec,
         sandbox_spec: SandboxSpec | None,
         fingerprint: str,
@@ -254,6 +256,7 @@ class _ManagedAgentSession(ManagedSession):
         self._adapter = adapter
         self._config = config
         self._launch_cfg = launch_cfg
+        self._proxy_environment = proxy_environment
         self._launch_spec = launch_spec
         self._sandbox_spec = sandbox_spec
         self._fingerprint = fingerprint
@@ -680,6 +683,7 @@ class _ManagedAgentSession(ManagedSession):
                 cwd=self._project_root,
                 session_id=sid,
                 launch_fn=_launch_compact,
+                proxy_environment=self._proxy_environment,
             )
         finally:
             if self._model_channel is not None:
@@ -863,7 +867,9 @@ def open_session(
                 rpc_launch = None
                 if adapter.capabilities.uses_rpc_model_broker:
                     def _rpc_launch(settings: dict[str, Any], directory: str | Path, root_str: str | Path) -> tuple[list[str], dict[str, str]]:
-                        res = adapter.launch_model_broker(settings, Path(directory), Path(root_str))
+                        # The broker runs on the host and reaches the upstream model through the proxies its settings opt into.
+                        res = adapter.launch_model_broker(settings, Path(directory), Path(root_str),
+                                                          proxy_environment=proxy_environment(settings))
                         if res is None:
                             raise ForgeError(
                                 f'Adapter {agent_name!r} declared uses_rpc_model_broker without launch_model_broker',
@@ -885,6 +891,7 @@ def open_session(
                 )
                 denied_candidates.append(model_channel.socket_dir)
 
+        client_proxies: dict[str, str] = {}
         if model_channel is not None:
             model_boundary: dict[str, Any] | None = dict(model_channel.child_config['_boundary'])
             launch_cfg = {
@@ -900,6 +907,8 @@ def open_session(
         else:
             model_boundary = None
             launch_cfg = dict(cfg)
+            # Without a fixed model channel the client reaches its model through the host proxies it opts into.
+            client_proxies = proxy_environment(cfg)
 
         extra_bridge = {
             k: v for k, v in (options.bridge_handlers or {}).items()
@@ -955,6 +964,7 @@ def open_session(
             project_python=project_python_path,
             shim_bin=shims.bin,
             model_boundary=model_boundary,
+            proxy_environment=client_proxies,
         )
 
         effective_denied = tuple(
@@ -1074,6 +1084,7 @@ def open_session(
             adapter=adapter,
             config=cfg,
             launch_cfg=launch_cfg,
+            proxy_environment=client_proxies,
             launch_spec=launch_spec,
             sandbox_spec=spec,
             fingerprint=fingerprint,

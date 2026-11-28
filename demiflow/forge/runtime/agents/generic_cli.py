@@ -15,9 +15,8 @@ import time
 import uuid
 from typing import Any, Callable
 
-from demiflow.forge.runtime.sandbox.common import decode, reject, text, wire
-from demiflow.forge.runtime.sandbox.model_channel import proxy_environment
-from demiflow.forge.schema import ForgeError
+from demiflow.forge.schema import ForgeError, reject, text
+from demiflow.forge.wire import decode, wire
 
 from .contracts import (
     AgentAdapter,
@@ -670,6 +669,7 @@ class GenericCliAdapter(AgentAdapter):
         project_python: Path | None = None,
         shim_bin: Path | None = None,
         model_boundary: dict[str, Any] | None = None,
+        proxy_environment: dict[str, str] | None = None,
     ) -> AgentLaunchSpec:
         if role not in ('developer', 'readonly'):
             reject('Unsupported agent role', 'invalid_request')
@@ -721,7 +721,7 @@ class GenericCliAdapter(AgentAdapter):
             env['OPENAI_API_KEY'] = boundary['token']
             env['OPENAI_BASE_URL'] = 'http://__DEMIFLOW_MODEL_ENDPOINT__/v1'
         else:
-            env.update(proxy_environment(clean_cfg))
+            env.update(proxy_environment or {})
             if clean_cfg.get('base_url'):
                 env['OPENAI_BASE_URL'] = str(clean_cfg['base_url'])
             if clean_cfg.get('credential_env'):

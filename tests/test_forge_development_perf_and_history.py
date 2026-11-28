@@ -140,7 +140,9 @@ def _fixture_model_broker(tmp_path, monkeypatch, name, driver_source):
 
 def test_model_broker_deferred_handshake_overlaps_and_propagates_errors(tmp_path, monkeypatch):
     import math
-    from demiflow.forge.runtime.agents import quota_path_for_turn, start_model_broker
+    from demiflow.forge.runtime.agents import get_adapter
+    from demiflow.forge.runtime.sandbox.model_channel import ModelChannel
+    from test_forge_development_model_broker import turn_quota
 
     config = _fixture_model_broker(tmp_path, monkeypatch, 'slow_llm.cjs', '''
 const plugin=require(process.argv[2]);
@@ -154,8 +156,9 @@ setTimeout(() => {
     state = tmp_path / 'session'
     home = state / 'control/turn-defer/model'
     t0 = time.monotonic()
-    channel = start_model_broker('deepseek', dict(config, native_credentials='/not-exposed'), home, deadline=math.inf,
-                                 quota=quota_path_for_turn(state, 'turn'), defer_handshake=True)
+    channel = ModelChannel('deepseek', dict(config, native_credentials='/not-exposed'), home, deadline=math.inf,
+                           quota=turn_quota(state, 'turn'), defer_handshake=True,
+                           rpc_launch=get_adapter('deepseek').launch_model_broker)
     try:
         # Constructor returns before the 150ms delayed Node handshake completes.
         assert time.monotonic() - t0 < 0.14
@@ -168,8 +171,9 @@ setTimeout(() => {
 
 def test_model_broker_coalesces_many_deltas_without_20k_frame_limit(tmp_path, monkeypatch):
     import math
-    from demiflow.forge.runtime.agents import ModelBroker, quota_path_for_turn
-    from test_forge_development_model_broker import exchange, options
+    from demiflow.forge.runtime.agents import get_adapter
+    from demiflow.forge.runtime.sandbox.model_channel import ModelChannel
+    from test_forge_development_model_broker import exchange, options, turn_quota
 
     config = _fixture_model_broker(tmp_path, monkeypatch, 'llm_many.cjs', '''
 const plugin=require(process.argv[2]);
@@ -182,8 +186,8 @@ plugin.apply({effect(){},llm:{
 }}, {provider:'fixture',model:'fixture-model',reasoningEffort:'high'});
 ''')
     state = tmp_path / 'session'
-    channel = ModelBroker('deepseek', config, state / 'control/turn-many/model', deadline=math.inf,
-                          quota=quota_path_for_turn(state, 'turnmany'))
+    channel = ModelChannel('deepseek', config, state / 'control/turn-many/model', deadline=math.inf,
+                           quota=turn_quota(state, 'turnmany'), rpc_launch=get_adapter('deepseek').launch_model_broker)
     try:
         rows = exchange(channel, 'stream', options())
         assert rows[-1] == {'done': True}

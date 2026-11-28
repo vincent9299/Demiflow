@@ -234,9 +234,9 @@ def register(main: click.Group) -> None:
     @json_option
     def context(root, paths, topic, api, sources, as_json):
         """Read coding rules, SDK signatures and facts about this project."""
-        from .context import build_context, render_context
-        _output(root, as_json, lambda: build_context(root, paths=paths, topic=topic, api=api or None,
-                                                     sources=sources), render_context)
+        from .runtime.context import build_context, render_context
+        _output(root, as_json, lambda: build_context(root, paths=paths, topic=topic, api=api or None, sources=sources,
+                                                     runtime_config=read_runtime_config(root)), render_context)
 
     @forge.command()
     @root_option

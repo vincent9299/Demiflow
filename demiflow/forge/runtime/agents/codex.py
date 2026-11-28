@@ -15,10 +15,9 @@ import subprocess
 import time
 from typing import Any, Callable
 
-from demiflow.forge.runtime.sandbox.common import reject, safe_path, text, wire
-from demiflow.forge.runtime.sandbox.model_channel import proxy_environment
-from demiflow.forge.runtime.sandbox.transport import Transport
-from demiflow.forge.schema import ForgeError
+from demiflow.forge.project_io import safe_path
+from demiflow.forge.schema import ForgeError, reject, text
+from demiflow.forge.wire import Transport, wire
 
 from .contracts import (
     AgentAdapter,
@@ -934,6 +933,7 @@ class CodexAdapter(AgentAdapter):
         project_python: Path | None = None,
         shim_bin: Path | None = None,
         model_boundary: dict[str, Any] | None = None,
+        proxy_environment: dict[str, str] | None = None,
     ) -> AgentLaunchSpec:
         if role not in ('developer', 'readonly'):
             reject('Unsupported agent role', 'invalid_request')
@@ -988,7 +988,7 @@ class CodexAdapter(AgentAdapter):
         if role == 'readonly':
             env['DEMIFLOW_READONLY'] = '1'
         if boundary is None:
-            env.update(proxy_environment(clean_cfg))
+            env.update(proxy_environment or {})
         if clean_cfg.get('node'):
             env['PATH'] = str(Path(clean_cfg['node']).parent) + ':' + env['PATH']
 
@@ -1111,9 +1111,11 @@ class CodexAdapter(AgentAdapter):
         cwd: Path,
         session_id: str,
         launch_fn: Callable[..., Any],
+        proxy_environment: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         sid = text(session_id, 256)
-        launch_spec = self.prepare_launch(config, home=Path(home), cwd=Path(cwd), role='readonly')
+        launch_spec = self.prepare_launch(config, home=Path(home), cwd=Path(cwd), role='readonly',
+                                          proxy_environment=proxy_environment)
         process = launch_fn(launch_spec.command, launch_spec.env, launch_spec.cwd)
         limits = config.get('_limits') or _TransportLimits()
         transport = Transport(process, limits, acp=False)

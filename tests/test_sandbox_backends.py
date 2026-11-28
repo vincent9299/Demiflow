@@ -827,8 +827,8 @@ def test_manage_project_layout_bind_table_and_pow_encode(tmp_path):
 
 
 def test_deepseek_tool_call_clips_oversized_write_payload(monkeypatch):
-    from demiflow.forge.runtime.sandbox.common import wire
     from demiflow.forge.runtime.agents.deepseek import DeepSeekProtocol
+    from demiflow.forge.wire import wire
 
     class _Transport:
         def send(self, message):
@@ -1159,14 +1159,10 @@ def test_project_root_write_policy_cross_platform_and_forge_protected_hook(tmp_p
 
 def test_unlimited_dev_turn_seconds_and_sandbox_seconds_zero(tmp_path, monkeypatch):
     import math
-    from types import SimpleNamespace
-    from demiflow.forge.runtime.sandbox.model_broker import _default_turn_deadline
     from demiflow.forge.sandbox.sandbox import SandboxSpec, backend_readiness, launch_sandbox
     from demiflow.forge.sandbox.backends import validate_spec_portable
 
     # Default turn_seconds is 0 (no 15-min wall-clock cutoff); explicit positive values still work.
-    assert math.isinf(_default_turn_deadline({'created': 1000.0}, SimpleNamespace(turn_seconds=0)))
-    assert _default_turn_deadline({'created': 1000.0}, SimpleNamespace(turn_seconds=45)) == 1045.0
     from demiflow.workbench.conversations.policy import Limits, turn_deadline
     default_limits = Limits.parse({})
     assert default_limits.turn_seconds == 0
@@ -1715,8 +1711,6 @@ def test_non_linux_backends_honest_capabilities_and_module_reexports(tmp_path):
     assert control_client.call is rt_sandbox.call is compat_sandbox.call
     assert native_exec.launch_command is rt_sandbox.launch_command is compat_sandbox.launch_command
     assert readonly_guard.enter_readonly is rt_sandbox.enter_readonly is compat_sandbox.enter_readonly
-    assert rt_sandbox.ModelBroker is compat_sandbox.ModelBroker
-    assert rt_sandbox.start_model_broker is compat_sandbox.start_model_broker
 
     spec = _sample_spec(tmp_path)
     for backend_name in ('macos_seatbelt', 'container_oci', 'windows_wsl'):

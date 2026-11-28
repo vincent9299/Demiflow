@@ -690,6 +690,7 @@ class _MockCliAdapter(AgentAdapter):
         project_python: Path | None = None,
         shim_bin: Path | None = None,
         model_boundary: dict[str, Any] | None = None,
+        proxy_environment: dict[str, str] | None = None,
     ) -> AgentLaunchSpec:
         script = Path(home) / 'mock_cli_entry.py'
         script.write_text(_MOCK_CLI_SOURCE, encoding='utf-8')
@@ -730,8 +731,9 @@ class _MockCliAdapter(AgentAdapter):
         cwd: Path,
         session_id: str,
         launch_fn: Any,
+        proxy_environment: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        _ = (config, home, cwd)
+        _ = (config, home, cwd, proxy_environment)
         proc = launch_fn([
             sys.executable, '-I', '-B', '-c',
             f'import json; print(json.dumps({{"compacted": True, "session_id": {session_id!r}}}))',
@@ -1021,6 +1023,41 @@ def test_open_session_reuses_same_process_and_session_id_across_multiple_turns(
         compacted = session.compact()
         assert compacted == {'compacted': True, 'session_id': f'sess-multi-{mode}'}
     assert get_child_subreaper() == 0
+
+
+@pytest.mark.parametrize('mode, opted_in, handed', [
+    ('trusted_local', True, {'HTTPS_PROXY': 'http://fixture-proxy.invalid:8080'}),
+    ('trusted_local', False, {}),
+    ('restricted', True, {}),
+])
+def test_session_hands_the_client_only_its_opted_in_host_proxies(
+    mock_agent_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    opted_in: bool,
+    handed: dict[str, str],
+) -> None:
+    """`runtime.session` computes the client's proxy environment and hands it to the adapter's launch."""
+    for name in ('HTTP_PROXY', 'http_proxy', 'https_proxy', 'NO_PROXY', 'no_proxy'):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('HTTPS_PROXY', 'http://fixture-proxy.invalid:8080')
+    seen: list[Any] = []
+    prepare = _MockCliAdapter.prepare_launch
+
+    def recording(self: _MockCliAdapter, config: dict[str, Any], **kwargs: Any) -> AgentLaunchSpec:
+        seen.append(kwargs.get('proxy_environment'))
+        return prepare(self, config, **kwargs)
+
+    monkeypatch.setattr(_MockCliAdapter, 'prepare_launch', recording)
+    options = SessionOptions(
+        project_root=mock_agent_env['project'],
+        role='developer',
+        mode=mode,  # type: ignore[arg-type]
+        agent='mock_agent_cli',
+        agent_config={'session_id': f'sess-proxy-{mode}', 'model': 'mock-v1', 'inherit_proxy': opted_in},
+    )
+    with open_session(options):
+        assert seen == [handed]
 
 
 def test_is_compatible_rejects_project_python_read_roots_and_closed_handle(

@@ -21,8 +21,8 @@ import time
 if __package__ in {None, ''}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
 
-from demiflow.forge.runtime.sandbox.common import integer, reject, wire
-from demiflow.forge.schema import ForgeError
+from demiflow.forge.schema import ForgeError, integer, reject
+from demiflow.forge.wire import wire
 
 _PRIVATE = {'.ssh', '.config', '.aws', '.azure', '.kube',
             '.git', '.gnupg', '.netrc', '.npmrc', '.pypirc', '.git-credentials',

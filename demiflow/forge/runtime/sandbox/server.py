@@ -10,7 +10,8 @@ import socket
 import tempfile
 import threading
 
-from .common import decode, reject, wire
+from demiflow.forge.schema import reject
+from demiflow.forge.wire import decode, wire
 
 
 class BridgeServer:

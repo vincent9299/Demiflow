@@ -1,4 +1,4 @@
-"""Fixed model channel protocol and shared-turn quotas via `runtime.agents.model_bridge`."""
+"""Fixed model channel protocol and shared-turn quotas: the sandbox `ModelChannel` serving an adapter's model broker."""
 from __future__ import annotations
 
 import json
@@ -11,17 +11,15 @@ import time
 
 import pytest
 
-from demiflow.forge.runtime.agents import (
-    DeepSeekAdapter,
-    ModelBroker,
-    asset_path,
-    get_adapter,
-    model_channel_capabilities,
-    quota_path_for_turn,
-    start_model_broker,
-)
+from demiflow.forge.runtime.agents import DeepSeekAdapter, asset_path, get_adapter
 from demiflow.forge.runtime.sandbox import model_channel as channel_module
+from demiflow.forge.runtime.sandbox.model_channel import ModelChannel
 from demiflow.forge.schema import ForgeError
+
+
+def turn_quota(state_dir, owner):
+    """One root turn's `(budget file, owner)` model quota."""
+    return Path(state_dir) / f'{owner}.model-budget.json', owner
 
 
 def options():
@@ -72,23 +70,24 @@ plugin.apply({effect(){},llm:{
     state_dir = tmp_path / 'session'
     state_dir.mkdir(parents=True, exist_ok=True)
 
-    def start(epoch: str = 'first', turn_id: str = 'turn', quota_turn: str | None = None) -> ModelBroker:
+    def start(epoch: str = 'first', turn_id: str = 'turn', quota_turn: str | None = None) -> ModelChannel:
         home = state_dir / 'control' / f'turn-{epoch}' / 'model'
         owner = quota_turn or turn_id
-        return start_model_broker(
+        return ModelChannel(
             'deepseek',
             provider_cfg,
             home,
             deadline=math.inf,
             maximum=16 * 1024**2,
             stderr_bytes=256 * 1024,
-            quota=quota_path_for_turn(state_dir, owner),
+            quota=turn_quota(state_dir, owner),
+            rpc_launch=adapter.launch_model_broker,
         )
 
     return start
 
 
-def exchange(channel: ModelBroker, method: str, value: dict, token: str | None = None):
+def exchange(channel: ModelChannel, method: str, value: dict, token: str | None = None):
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(5)
         client.connect(str(channel.socket_path))
@@ -110,7 +109,7 @@ def test_native_metadata_and_stream_are_fixed_and_hide_credentials(native):
     try:
         assert 'native_credentials' not in channel.child_config
         assert channel.child_config['_boundary']['token'] == channel.token
-        assert channel.model_boundary == {'token': channel.token}
+        assert channel.child_config['_boundary'] == {'token': channel.token}
         rows = exchange(channel, 'resolve', dict(provider='fixture', model='fixture-model'))
         assert rows[-1] == {'done': True}
         assert rows[0]['value']['defaultMaxTokens'] == 65536
@@ -184,7 +183,7 @@ def test_new_feedback_turn_and_warm_handoff_keep_original_quota(native, tmp_path
     try:
         assert exchange(second, 'stream', options())[-1].get('error')
         second.park_idle()
-        second.begin_turn(math.inf, quota_path_for_turn(tmp_path / 'session', 'original'))
+        second.bind_turn(math.inf, turn_quota(tmp_path / 'session', 'original'))
         assert exchange(second, 'stream', options())[-1].get('error')
         assert second.quota.value['requests'] == 1
     finally:
@@ -215,15 +214,15 @@ def test_quota_rejects_overlapping_owner_corruption_and_alias(tmp_path):
 
 
 def test_capabilities_do_not_infer_codex_or_generic_cli_app_auth(monkeypatch):
-    assert not model_channel_capabilities('codex', {})['available']
-    assert not model_channel_capabilities('generic_cli', {})['available']
+    assert not channel_module.capabilities('codex', {})['available']
+    assert not channel_module.capabilities('generic_cli', {})['available']
     monkeypatch.setenv('FIXED_MODEL_TEST_KEY', 'fixture')
     config = dict(base_url='https://example.invalid/v1', credential_env='FIXED_MODEL_TEST_KEY')
-    assert model_channel_capabilities('codex', config)['available']
-    assert model_channel_capabilities('generic_cli', config)['available']
+    assert channel_module.capabilities('codex', config)['available']
+    assert channel_module.capabilities('generic_cli', config)['available']
     config['base_url'] = 'http://example.invalid/v1'
-    assert not model_channel_capabilities('codex', config)['available']
-    assert not model_channel_capabilities('generic_cli', config)['available']
+    assert not channel_module.capabilities('codex', config)['available']
+    assert not channel_module.capabilities('generic_cli', config)['available']
 
 
 @pytest.mark.parametrize(
@@ -308,13 +307,13 @@ def test_http_cancel_drains_blocked_upstream_and_releases_quota(tmp_path, monkey
     state_dir = tmp_path / 'session'
     state_dir.mkdir(parents=True, exist_ok=True)
     output_budget = 16 * 1024**2
-    channel = ModelBroker(
+    channel = ModelChannel(
         'codex',
         config,
         state_dir / 'control/turn-first/model',
         deadline=time.time() + 120,
         maximum=output_budget,
-        quota=quota_path_for_turn(state_dir, 'turn'),
+        quota=turn_quota(state_dir, 'turn'),
     )
     client = socket.socket(socket.AF_UNIX)
     try:

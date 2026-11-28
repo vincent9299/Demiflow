@@ -60,7 +60,7 @@ class _Adapter(AgentAdapter):
         return {}
 
     def prepare_launch(self, config, *, home, cwd, role='developer', project_python=None,
-                       shim_bin=None, model_boundary=None):
+                       shim_bin=None, model_boundary=None, proxy_environment=None):
         self.calls.append('prepare')
         if self.command is None:
             self.trace.write_text('must not happen')  # as a profile or credential copy would

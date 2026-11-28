@@ -360,17 +360,19 @@ def build_context(
     python=None,
     allowed_roots=None,
     denied_paths=(),
+    runtime_config=None,
 ):
+    """Collect bounded context facts; a caller inside a sandbox passes that sandbox's `runtime_config` binding,
+    whose read scope then applies and whose execution facts are reported."""
     from demiflow.forge.project import discover_project_sources, load_project
     from demiflow.forge.runtime.env import inspect_dependencies, redact_dependency_urls
-    from demiflow.forge.runtime.sandbox import read_runtime_config
     from demiflow.forge.workflow import discover_workflows
 
     root = Path(root).absolute()
     if '..' in root.parts:
         raise ForgeError('Project root must be normalized', code='invalid_request')
     no_symlinks(root)
-    runtime = read_runtime_config(root) if allowed_roots is None else {}
+    runtime = runtime_config or {}
     if runtime:
         allowed_roots = runtime.get('allowed_read_roots')
         denied_paths = (*denied_paths, *(runtime.get('denied_paths') or ()))

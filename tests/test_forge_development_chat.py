@@ -101,8 +101,8 @@ if __name__ == '__main__' and len(sys.argv) >= 3 and sys.argv[1].isdigit():
 
 import pytest
 
-from demiflow.forge.runtime.sandbox.transport import decode
 from demiflow.forge.schema import ForgeError
+from demiflow.forge.wire import decode
 from demiflow.workbench.conversations.common import root_identity
 from demiflow.workbench.conversations.policy import Deployment, Limits
 from demiflow.workbench.conversations.service import Service, connect

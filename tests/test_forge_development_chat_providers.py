@@ -26,14 +26,14 @@ from demiflow.forge.runtime.agents import (
     is_qualified,
     list_adapters,
     matches_user_agent,
-    proxy_environment,
     qualified_versions,
     register_adapter,
     resolve_default_agent,
 )
 from demiflow.forge.runtime.agents.registry import _ADAPTERS
-from demiflow.forge.runtime.sandbox.transport import Transport
+from demiflow.forge.runtime.sandbox.model_channel import proxy_environment
 from demiflow.forge.schema import ForgeError
+from demiflow.forge.wire import Transport
 
 
 @dataclass(frozen=True)
@@ -612,6 +612,36 @@ def test_proxy_opt_in_and_console_diagnostics_do_not_pollute_acp(monkeypatch):
     assert result.stderr == b'native catalog diagnostic\n'
 
 
+def test_adapters_apply_only_the_proxy_environment_handed_over_by_the_session(tmp_path, monkeypatch):
+    """Clients and the model broker take the proxies `runtime.session` computed; adapters never read host proxies."""
+    monkeypatch.setenv('HTTPS_PROXY', 'http://host-proxy.invalid:8080')
+    handed = {'HTTPS_PROXY': 'http://session-proxy.invalid:8080'}
+    project = tmp_path / 'project'
+    project.mkdir()
+    generic_cli = tmp_path / 'fake-agent'
+    generic_cli.write_text(f'#!{sys.executable}\n')
+    generic_cli.chmod(0o700)
+    configs = (
+        (CodexAdapter(), dict(executable=str(_make_fake_codex_executable(tmp_path)), version='0.164.0', model='fixture')),
+        (GenericCliAdapter(), dict(executable=str(generic_cli), model='fixture')),
+        (DeepSeekAdapter(), dict(executable=sys.executable, version='0.2.1-rc.2', model='fixture')),
+    )
+    for adapter, config in configs:
+        direct = adapter.prepare_launch(dict(config, inherit_proxy=True), home=tmp_path / adapter.name / 'direct',
+                                        cwd=project, proxy_environment=handed)
+        assert direct.env['HTTPS_PROXY'] == 'http://session-proxy.invalid:8080'
+        bare = adapter.prepare_launch(dict(config, inherit_proxy=True), home=tmp_path / adapter.name / 'bare', cwd=project)
+        assert 'HTTPS_PROXY' not in bare.env
+    for adapter, config in configs[:2]:
+        channel = adapter.prepare_launch(dict(config), home=tmp_path / adapter.name / 'channel', cwd=project,
+                                         model_boundary={'token': 'a' * 64}, proxy_environment=handed)
+        assert 'HTTPS_PROXY' not in channel.env
+    _, broker_env = DeepSeekAdapter().launch_model_broker(
+        dict(configs[2][1], inherit_proxy=True), tmp_path / 'broker', project, proxy_environment=handed)
+    assert broker_env['HTTPS_PROXY'] == 'http://session-proxy.invalid:8080'
+    assert broker_env['NODE_USE_ENV_PROXY'] == '1'
+
+
 def test_generic_cli_adapter_jsonl_and_plaintext_drivers(tmp_path):
     adapter = get_adapter('generic_cli')
     assert isinstance(adapter, GenericCliAdapter)
@@ -837,10 +867,10 @@ def test_runtime_agents_strict_dependency_isolation():
     pkg_dir = Path(agents_pkg.__file__).resolve().parent
     allowed_prefixes = (
         'demiflow.forge.runtime.agents',
-        'demiflow.forge.runtime.sandbox.common',
-        'demiflow.forge.runtime.sandbox.transport',
-        'demiflow.forge.runtime.sandbox.model_channel',
+        'demiflow.forge.io',
+        'demiflow.forge.project_io',
         'demiflow.forge.schema',
+        'demiflow.forge.wire',
     )
     for py_file in sorted(pkg_dir.glob('*.py')):
         tree = ast.parse(py_file.read_text(encoding='utf-8'), filename=str(py_file))

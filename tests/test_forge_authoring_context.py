@@ -86,7 +86,8 @@ def test_context_and_workbench_read_same_project_and_protect_paths(tmp_path, ref
 def test_restricted_context_uses_only_the_turns_dependency_read_scope(tmp_path, reference, monkeypatch):
     from click.testing import CliRunner
     from demiflow.cli import main
-    from demiflow.forge.sandbox.common import digest
+    from demiflow.forge.runtime.sandbox import read_runtime_config
+    from demiflow.forge.wire import digest
 
     root = tmp_path / 'project'
     root.mkdir()
@@ -126,11 +127,15 @@ def test_restricted_context_uses_only_the_turns_dependency_read_scope(tmp_path, 
     assert set(facts['project_dependencies']['packages']) == {'approved_lib'}
     assert 'denied_paths' not in facts['environment']
     assert 'allowed_read_roots' not in facts['environment']
+    # The in-sandbox caller passes its sandbox binding; runtime.context reads no ambient binding itself.
+    assert set(build_context(root, reference=reference)['project_dependencies']['packages']) == {allowed.name, private.name}
     config.write_text(json.dumps(dict(root=str(root), execution_mode='restricted')))
-    assert build_context(root, reference=reference)['project_dependencies']['packages'] == {}
+    bound = build_context(root, reference=reference, runtime_config=read_runtime_config(root))
+    assert bound['project_dependencies']['packages'] == {}
+    assert bound['environment']['execution_mode'] == 'restricted'
     config.write_text(json.dumps(dict(root=str(tmp_path / 'another-project'), execution_mode='restricted')))
     with pytest.raises(ForgeError, match='another project.*demiflow forge projects'):
-        build_context(root, reference=reference)
+        read_runtime_config(root)
 
 
 def test_skill_and_guide_are_distinct_installable_resources():

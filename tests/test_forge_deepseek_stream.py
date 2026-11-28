@@ -12,8 +12,8 @@ import time
 import pytest
 
 from demiflow.forge.runtime.agents import DeepSeekAdapter, DeepSeekProtocol, asset_path
-from demiflow.forge.runtime.sandbox.transport import Transport
 from demiflow.forge.schema import ForgeError
+from demiflow.forge.wire import Transport
 from test_forge_development_chat_providers import Wire
 
 PLUGIN = asset_path('deepseek_stream.cjs')

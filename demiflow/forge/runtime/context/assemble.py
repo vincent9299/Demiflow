@@ -6,7 +6,10 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any, Literal, Sequence
 
-from demiflow.forge.schema import ForgeError
+from demiflow.forge.io import read_file
+from demiflow.forge.project_io import safe_path
+from demiflow.forge.schema import ForgeError, integer, reject
+from demiflow.forge.wire import digest, wire
 from .facts import build_context, collect_project_facts, render_context
 from .rules_meta import (
     GUIDE_DIGEST,
@@ -51,8 +54,6 @@ class ContextLimits:
 
     @classmethod
     def parse(cls, value: dict[str, Any]) -> ContextLimits:
-        from demiflow.forge.runtime.sandbox.common import integer, reject
-
         defaults = asdict(cls())
         if type(value) is not dict or value.keys() - defaults.keys():
             reject('Unknown development resource limit', 'invalid_request')
@@ -95,8 +96,6 @@ _READONLY_EXECUTION_GUIDE = (
 
 def authoritative_source_paths(project):
     """Resolve authoritative AGENTS.md and explicit project source paths for a coding session."""
-    from demiflow.forge.runtime.sandbox.common import safe_path
-
     root = Path(project['root'])
     paths = []
     parents = reversed((root, *root.parents)) if project['kind'] == 'platform' else (root,)
@@ -132,8 +131,6 @@ def assemble(
     denied_paths=(),
 ):
     """Assemble authoritative project guidance, Turn-1 overview (P1-1), Forge Skill, and SDK manifest."""
-    from demiflow.forge.runtime.sandbox.common import digest, read_file, reject, wire
-
     if limits is None:
         limits = ContextLimits()
     root = Path(project['root'])

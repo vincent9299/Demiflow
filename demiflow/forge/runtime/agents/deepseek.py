@@ -17,10 +17,9 @@ from pathlib import Path
 import time
 from typing import Any, Callable
 
-from demiflow.forge.runtime.sandbox.common import read_file, reject, text, wire
-from demiflow.forge.runtime.sandbox.model_channel import proxy_environment
-from demiflow.forge.runtime.sandbox.transport import Transport
-from demiflow.forge.schema import ForgeError
+from demiflow.forge.io import read_file
+from demiflow.forge.schema import ForgeError, reject, text
+from demiflow.forge.wire import Transport, wire
 
 from .contracts import (
     AgentAdapter,
@@ -171,6 +170,7 @@ def _build_deepseek_launch(
     project_python: Path | None = None,
     shim_bin: Path | None = None,
     model_boundary: dict[str, Any] | None = None,
+    proxy_environment: dict[str, str] | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     home = Path(home)
     root_str = str(root)
@@ -380,7 +380,7 @@ def _build_deepseek_launch(
         env['PATH'] = str(Path(eff_shim)) + ':' + env['PATH']
 
     if boundary is None:
-        env.update(proxy_environment(clean_cfg))
+        env.update(proxy_environment or {})
         if clean_cfg.get('inherit_proxy'):
             env['NODE_USE_ENV_PROXY'] = '1'
 
@@ -1198,6 +1198,7 @@ class DeepSeekAdapter(AgentAdapter):
         project_python: Path | None = None,
         shim_bin: Path | None = None,
         model_boundary: dict[str, Any] | None = None,
+        proxy_environment: dict[str, str] | None = None,
     ) -> AgentLaunchSpec:
         if role not in ('developer', 'readonly'):
             reject('Unsupported agent role', 'invalid_request')
@@ -1217,6 +1218,7 @@ class DeepSeekAdapter(AgentAdapter):
             project_python=project_python,
             shim_bin=shim_bin,
             model_boundary=model_boundary,
+            proxy_environment=proxy_environment,
         )
         _, clean_cfg, _ = _extract_boundary(config, model_boundary)
         return AgentLaunchSpec(
@@ -1236,10 +1238,13 @@ class DeepSeekAdapter(AgentAdapter):
         config: dict[str, Any],
         home: Path,
         root: Path,
+        *,
+        proxy_environment: dict[str, str] | None = None,
     ) -> tuple[list[str], dict[str, str]]:
-        """Launch RPC model broker process (`deepseek_model_broker.cjs`) for `ModelBroker`."""
+        """Launch the RPC model broker process (`deepseek_model_broker.cjs`) behind the fixed model channel."""
         broker_cfg = dict(config, _model_broker=True)
-        return _build_deepseek_launch(broker_cfg, Path(home), Path(root), role='developer')
+        return _build_deepseek_launch(broker_cfg, Path(home), Path(root), role='developer',
+                                      proxy_environment=proxy_environment)
 
     def create_driver(
         self,
@@ -1268,10 +1273,12 @@ class DeepSeekAdapter(AgentAdapter):
         cwd: Path,
         session_id: str,
         launch_fn: Callable[..., Any],
+        proxy_environment: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         sid = text(session_id, 256)
         compact_cfg = dict(config, _compaction=True)
-        launch_spec = self.prepare_launch(compact_cfg, home=Path(home), cwd=Path(cwd), role='readonly')
+        launch_spec = self.prepare_launch(compact_cfg, home=Path(home), cwd=Path(cwd), role='readonly',
+                                          proxy_environment=proxy_environment)
         process = launch_fn(launch_spec.command, launch_spec.env, launch_spec.cwd)
         limits = config.get('_limits') or _TransportLimits()
         transport = Transport(process, limits, acp=True)

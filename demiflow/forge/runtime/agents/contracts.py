@@ -149,16 +149,26 @@ class AgentAdapter(ABC):
         project_python: Path | None = None,
         shim_bin: Path | None = None,
         model_boundary: dict[str, Any] | None = None,
+        proxy_environment: dict[str, str] | None = None,
     ) -> AgentLaunchSpec:
-        """Materialize private HOME config (with inner sandbox disabled) and return launch spec."""
+        """Materialize private HOME config (with inner sandbox disabled) and return launch spec.
+
+        Without a fixed model channel the client process gets exactly the host proxy variables
+        `runtime.session` hands over in `proxy_environment`; adapters never read host proxies.
+        """
 
     def launch_model_broker(
         self,
         config: dict[str, Any],
         home: Path,
         root: Path,
+        *,
+        proxy_environment: dict[str, str] | None = None,
     ) -> tuple[list[str], dict[str, str]] | None:
-        """Optional RPC model broker launch hook when `capabilities.uses_rpc_model_broker` is True."""
+        """Optional RPC model broker launch hook when `capabilities.uses_rpc_model_broker` is True.
+
+        The broker runs on the host and reaches the upstream model with `proxy_environment`.
+        """
         return None
 
     @abstractmethod
@@ -182,6 +192,7 @@ class AgentAdapter(ABC):
         cwd: Path,
         session_id: str,
         launch_fn: Callable[..., Any],
+        proxy_environment: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Compact native session history when `capabilities.supports_compact` is True."""
         raise NotImplementedError(f'{self.name} does not support native session compaction')

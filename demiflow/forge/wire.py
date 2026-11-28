@@ -1,15 +1,65 @@
-"""One bounded stdio reader; independent RPC responses and server requests."""
+"""Bounded JSON wire frames shared by Forge protocols: encoding, digest, strict decoding and the stdio JSON-RPC transport.
+
+The sandbox control channel and model channel, the agent client drivers, and the engineering context use
+the same frames; callers own their protocol and lifecycle semantics.
+"""
 from __future__ import annotations
 
 from collections import deque
+import hashlib
 import os
 import selectors
 import time
 
-from .common import decode, reject, wire
+from demiflow.agent_transport import encode, strict_json
+from demiflow.forge.schema import ForgeError, reject
+
+
+def wire(value, maximum=1024 * 1024):
+    try:
+        return encode(value, maximum)
+    except ValueError as exc:
+        raise ForgeError(str(exc), code='resource_limit') from exc
+
+
+def digest(value):
+    return hashlib.sha256(wire(value)).hexdigest()
+
+
+def decode(raw):
+    """Bound lexical nesting/container count before strict JSON parsing."""
+    depth = count = 0
+    quoted = escaped = False
+    for char in raw:
+        if quoted:
+            if escaped:
+                escaped = False
+            elif char == 92:
+                escaped = True
+            elif char == 34:
+                quoted = False
+        elif char == 34:
+            quoted = True
+        elif char in (91, 123):
+            depth += 1
+            count += 1
+            if depth > 64:
+                reject('Provider JSON nesting exceeds budget', 'resource_limit')
+        elif char in (93, 125):
+            depth -= 1
+        elif char in (44, 58):
+            count += 1
+        if count > 50000:
+            reject('Provider JSON structure exceeds budget', 'resource_limit')
+    value = strict_json(raw)
+    if type(value) is not dict:
+        reject('Provider frame is not an object')
+    return value
 
 
 class Transport:
+    """One bounded stdio reader; independent RPC responses and server requests."""
+
     def __init__(self, process, limits, *, acp=False):
         self.process, self.limits, self.acp = process, limits, acp
         self.selector = selectors.DefaultSelector()

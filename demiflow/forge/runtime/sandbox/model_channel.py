@@ -25,8 +25,8 @@ import time
 from types import SimpleNamespace
 import urllib.parse
 
-from .common import reject, wire
-from .transport import Transport, decode
+from demiflow.forge.schema import reject
+from demiflow.forge.wire import Transport, decode, wire
 
 PROXY_ENVIRONMENT = ('HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'NO_PROXY', 'no_proxy')
 
