@@ -1489,7 +1489,7 @@ def test_workbench_run_prepare_preserves_operator_graph_source_locations(tmp_pat
 
 def test_http_routing_owned_by_workbench_not_forge():
     """Forge run_tools owns semantic specs only; Workbench owns HTTP routing & query decoding."""
-    from demiflow.forge.sandbox import run_tools
+    from demiflow.forge.runs import tools as run_tools
     from demiflow.workbench.runs import http as wb_http
 
     for forbidden in ('HTTP_GET', 'HTTP_POST', 'http_arguments'):

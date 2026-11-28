@@ -19,10 +19,10 @@ from ..runtime.env import python_runtime_dirs, validate_python_executable
 from ..runtime.sandbox import (
     backend_readiness,
     build_development_sandbox_spec,
+    default_private_read_paths,
     default_runtime_paths,
     development_read_scope,
 )
-from ..runtime.sandbox.policy import default_private_read_paths
 from ..runtime.session import (
     SessionOptions,
     all_session_private_paths,

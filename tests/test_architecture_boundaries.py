@@ -8,7 +8,7 @@ import sys
 import pytest
 from click.testing import CliRunner
 
-from demiflow.forge.runtime.sandbox import run_tools as tools
+from demiflow.forge.runs import tools
 from demiflow.forge.schema import ForgeError
 from demiflow.forge.runs import context
 
@@ -159,7 +159,7 @@ def test_forge_bridge_and_runtime_import_with_workbench_blocked():
         'import demiflow.forge.runtime.session\n'
         'import demiflow.forge.development\n'
         'import demiflow.forge.review\n'
-        'from demiflow.forge.runtime.sandbox.run_tools import describe\n'
+        'from demiflow.forge.runs.tools import describe\n'
         'assert len(describe()) == 7\n'
         'assert not any(m == "demiflow.workbench" or m.startswith("demiflow.workbench.") for m in sys.modules)\n'
     )

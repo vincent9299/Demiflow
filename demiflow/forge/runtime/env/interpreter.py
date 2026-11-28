@@ -627,6 +627,22 @@ class PythonSources(importlib.abc.MetaPathFinder):
             if source_digest(self.root / name) != digest:
                 raise ForgeError('Source changed during plan construction', code='conflict')
 
+    def install_readonly(self):
+        """Install these loaders for one plan construction, then irreversibly enter the sandbox's read-only guard.
+
+        Only for a disposable construction worker: from here on it cannot write files, use the network or start
+        processes. The guard is loaded before any project finder is installed.
+        """
+        from demiflow.forge.runtime.sandbox import enter_readonly
+
+        sys.dont_write_bytecode = True
+        sys.path.insert(0, str(self.root))
+        sys.meta_path.insert(0, self)
+        if self.shared_imports is not None:
+            sys.meta_path.insert(0, self.shared_imports)
+        os.chdir(self.root)
+        enter_readonly()
+
 
 def install_bound_imports(modules: dict, *, project_roots=(), project_package=()) -> SharedSourceImports:
     """Install the exact-name loader from a trusted immutable module inventory (sealed run or inspection snapshot)."""

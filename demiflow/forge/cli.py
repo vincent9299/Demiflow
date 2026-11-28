@@ -28,7 +28,7 @@ def _sandbox_control_call(root: Path, method: str, params: dict):
         raise ForgeError('Invalid host control channel binding', code='operation_rejected') from exc
     if not token or not tid or not epoch:
         raise ForgeError('Active host control channel is inactive', code='operation_rejected')
-    from .control_client import call
+    from .runtime.sandbox import call
     try:
         return call('', token, tid, epoch, method, params)
     except ValueError as exc:
@@ -84,7 +84,7 @@ def _describe_project_table(root: Path, table_spec: str, table_version: int | No
     from .platform_worker import describe_fixed_table
     from .project import load_project
     from .project_bindings import table_binding
-    from .runtime.sandbox.policy import default_private_read_paths
+    from .runtime.sandbox import default_private_read_paths
 
     root_abs = Path(root).absolute()
     cfg = read_runtime_config(root_abs)
@@ -560,8 +560,7 @@ def register(main: click.Group) -> None:
             if forwarded is not None:
                 return forwarded
             import tempfile
-            from .runtime.sandbox.inputs import InputAccess
-            from .runtime.sandbox.policy import default_private_read_paths, default_runtime_paths
+            from .runtime.sandbox import InputAccess, default_private_read_paths, default_runtime_paths
             with tempfile.TemporaryDirectory(prefix='demiflow-cli-input-') as scratch:
                 access = InputAccess(
                     None, 'cli', {'root': str(Path(root).absolute())}, scratch,

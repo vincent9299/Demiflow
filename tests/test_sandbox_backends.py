@@ -1728,7 +1728,8 @@ def test_non_linux_backends_honest_capabilities_and_module_reexports(tmp_path):
         with pytest.raises(RuntimeError, match='control_socket|model_socket'):
             backend.launch(['/bin/true'], spec=spec, env={}, cwd=str(tmp_path), control_socket='/tmp/fake.sock')
 
-    from demiflow.forge.runtime.sandbox import policy as rt_policy, run_tools
+    from demiflow.forge.runs import tools as run_tools
+    from demiflow.forge.runtime.sandbox import policy as rt_policy
     from demiflow.forge.schema import ForgeError
 
     assert 'data_tools' not in rt_policy.PROTECTED_PROJECT_NAMES

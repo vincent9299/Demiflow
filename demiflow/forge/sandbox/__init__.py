@@ -15,7 +15,6 @@ for _sub in (
     'native_exec',
     'policy',
     'readonly_guard',
-    'run_tools',
     'sandbox',
     'sandbox_child',
     'sandbox_entry',

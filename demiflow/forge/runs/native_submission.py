@@ -27,7 +27,6 @@ def inspect_submission(root, *, table_resolver, entry, parameters, limits, expli
     from contextlib import redirect_stdout
     from demiflow.execution.host.inspection import capture_managed_pipeline, native_submission_view
     from demiflow.forge.pipeline_policy import native_limits
-    from demiflow.forge.readonly_guard import enter_readonly
     from demiflow.forge.runs.inspector import material_observer
     from demiflow.forge.runtime.env import PythonSources, SharedSources
     root, control, platform = ws.load_workspace(root)
@@ -38,11 +37,6 @@ def inspect_submission(root, *, table_resolver, entry, parameters, limits, expli
     arguments, tables, targets, _ = resolve_arguments(root, control, parameters, table_resolver=table_resolver)
     if targets:
         raise ForgeError('Native admission cannot mix implicit and explicit output grants')
-    sys.dont_write_bytecode = True
-    sys.path[:0] = [str(root)]
-    sys.meta_path.insert(0, sources)
-    sys.meta_path.insert(0, shared.importer)
-    os.chdir(root)
     reads = set()
     managed_paths = set(shared.paths.values())
     tracking = [False]
@@ -57,7 +51,7 @@ def inspect_submission(root, *, table_resolver, entry, parameters, limits, expli
                     raise ForgeError('Native source resource closure exceeds budget')
                 reads.add(path)
     sys.addaudithook(opened)
-    enter_readonly()
+    sources.install_readonly()
     tracking[0] = True
     try:
         with redirect_stdout(_Discard()):

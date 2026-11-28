@@ -377,11 +377,11 @@ def test_retired_routes_and_interfaces_cleaned_up(native_project):
 
     from demiflow.workbench.runs import http as run_http
     http_src = Path(run_http.__file__).read_text(encoding='utf-8')
-    assert 'demiflow.forge.runtime.sandbox.run_tools' in http_src
+    assert 'demiflow.forge.runs.tools' in http_src
     assert 'demiflow.forge.bridge' not in http_src
 
     api_src = (REPO_ROOT / 'demiflow/workbench/api.py').read_text(encoding='utf-8')
-    assert 'from demiflow.forge.runtime.sandbox.run_tools import describe' in api_src
+    assert 'from demiflow.forge.runs.tools import describe' in api_src
     assert 'demiflow.forge.bridge' not in api_src
     for dead in ('data-tool-write',):
         assert dead not in api_src, dead

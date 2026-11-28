@@ -1,9 +1,9 @@
-"""Agent-facing run.* operation and tool contracts owned by Forge.
+"""Agent-facing run.* operation and tool contracts owned by `forge.runs`.
 
 Pure schema, argument validation, permission semantics, and tool dispatch contract.
-Execution authority and actual run execution are provided by the host (Forge runs
-or Workbench runs) via explicit callback without reverse imports. HTTP routing and
-query-string decoding belong exclusively to Workbench.
+Execution authority and actual run execution are provided by the caller (the Forge
+run commands or Workbench runs) via explicit callback; this module imports no run
+domain code. HTTP routing and query-string decoding belong exclusively to Workbench.
 """
 from __future__ import annotations
 
