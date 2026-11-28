@@ -302,21 +302,6 @@ def _run_cli_session(
         )
 
         def author_fn(proj_root, prompt, *, binding, session, lease_fd, deadline, notify, control_path=None):
-            remaining = deadline - time.time()
-            if remaining <= 0:
-                raise ForgeError('Development deadline exhausted', code='resource_limit')
-            expected_binding = {k: v for k, v in binding.items() if k != 'execution'}
-            current_binding = agent_binding(
-                binding['provider'],
-                binding['executable'],
-                binding.get('profile'),
-                binding.get('model'),
-                settings=settings,
-                restricted=(execution_mode == 'restricted'),
-            )
-            if current_binding != expected_binding:
-                raise ForgeError('Original author configuration changed before dispatch', code='conflict')
-
             bound_sid = session
             acknowledged = False
             outcome = dict(
@@ -326,9 +311,6 @@ def _run_cli_session(
                 session=session,
                 provider=binding['provider'],
             )
-            extra_env: dict[str, str] = {}
-            if control_path is not None:
-                extra_env[CONTROL_ENV] = str(control_path)
 
             def _on_event(ev: AgentEvent) -> None:
                 nonlocal bound_sid, acknowledged
@@ -343,28 +325,57 @@ def _run_cli_session(
                     acknowledged = True
                     notify({'delivery': 'acknowledged'})
 
-            full_prompt = prompt if (session or not ctx_bundle.get('text')) else f"{ctx_bundle['text']}\n\n## 当前工程目标\n{prompt}"
-            opts = SessionOptions(
-                project_root=Path(proj_root).absolute(),
-                role='developer',
-                mode=execution_mode,  # type: ignore[arg-type]
-                agent=binding['provider'],
-                agent_config=author_cfg,
-                providers_config=providers,
-                project_python=Path(py_str) if py_str else None,
-                read_roots=raw_read_roots,
-                denied_paths=tuple(Path(p) for p in forbidden_inputs if Path(p) != Path(priv_home).resolve(strict=False)) if execution_mode == 'restricted' else tuple(Path(p) for p in forbidden_inputs),
-                extra_env=extra_env,
-                resume_session_id=session,
-                author_sandbox_spec=author_spec,
-                model_channel_config=settings if (execution_mode == 'restricted' and settings) else None,
-                turn_timeout_seconds=max(0.1, remaining),
-                direct_network=False,
-            )
-            callbacks = build_development_callbacks(proj_root, on_event=_on_event)
-            managed = None
+            # 1. Preparation launches nothing: a failure here leaves no author process behind.
+            try:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    raise ForgeError('Development deadline exhausted', code='resource_limit')
+                expected_binding = {k: v for k, v in binding.items() if k != 'execution'}
+                current_binding = agent_binding(
+                    binding['provider'],
+                    binding['executable'],
+                    binding.get('profile'),
+                    binding.get('model'),
+                    settings=settings,
+                    restricted=(execution_mode == 'restricted'),
+                )
+                if current_binding != expected_binding:
+                    raise ForgeError('Original author configuration changed before dispatch', code='conflict')
+                extra_env: dict[str, str] = {}
+                if control_path is not None:
+                    extra_env[CONTROL_ENV] = str(control_path)
+                full_prompt = prompt if (session or not ctx_bundle.get('text')) else f"{ctx_bundle['text']}\n\n## 当前工程目标\n{prompt}"
+                opts = SessionOptions(
+                    project_root=Path(proj_root).absolute(),
+                    role='developer',
+                    mode=execution_mode,  # type: ignore[arg-type]
+                    agent=binding['provider'],
+                    agent_config=author_cfg,
+                    providers_config=providers,
+                    project_python=Path(py_str) if py_str else None,
+                    read_roots=raw_read_roots,
+                    denied_paths=tuple(Path(p) for p in forbidden_inputs if Path(p) != Path(priv_home).resolve(strict=False)) if execution_mode == 'restricted' else tuple(Path(p) for p in forbidden_inputs),
+                    extra_env=extra_env,
+                    resume_session_id=session,
+                    author_sandbox_spec=author_spec,
+                    model_channel_config=settings if (execution_mode == 'restricted' and settings) else None,
+                    turn_timeout_seconds=max(0.1, remaining),
+                    direct_network=False,
+                )
+                callbacks = build_development_callbacks(proj_root, on_event=_on_event)
+            except (OSError, ValueError, KeyboardInterrupt) as exc:
+                outcome.update(reason=str(exc)[:1024] or 'Author interval not started', cleanup='complete')
+                return outcome
+
+            # 2. A failed launch carries runtime.session's observed cleanup of what it started.
             try:
                 managed = open_author_session(opts, callbacks=callbacks)
+            except (OSError, ValueError, KeyboardInterrupt) as exc:
+                outcome.update(reason=str(exc)[:1024] or 'Author launch failed', session=bound_sid, cleanup=exc.cleanup)
+                return outcome
+
+            # 3. The turn; only a confirmed close proves that the session's process tree is gone.
+            try:
                 # Opening binds the native session only; the prompt is transmitted by the turn.
                 notify({'delivery': 'sending'})
                 turn_res = managed.send_turn(full_prompt, callbacks=callbacks, timeout_seconds=max(0.1, deadline - time.time()))
@@ -397,10 +408,7 @@ def _run_cli_session(
                     session=bound_sid,
                 )
             finally:
-                # Only a confirmed close of the launched session proves that its process tree is gone.
-                # A failed launch reports no cleanup result to this host, so it stays unconfirmed.
-                closed = managed.close() if managed is not None else None
-                outcome['cleanup'] = 'complete' if closed == 'complete' else 'unconfirmed'
+                outcome['cleanup'] = 'complete' if managed.close() == 'complete' else 'unconfirmed'
             return outcome
 
         review_agent_name = None

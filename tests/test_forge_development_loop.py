@@ -745,6 +745,39 @@ def test_assessment_requires_acknowledged_input_and_confirmed_or_live_author(tmp
     assert ('reason' in receipt) is not assessed
 
 
+@pytest.mark.parametrize('stage, cleanup', [('launch', 'complete'), ('launch', 'unconfirmed'), ('prepare', 'complete')])
+def test_cli_releases_writer_after_a_failed_start_only_on_confirmed_cleanup(cli_project, tmp_path, monkeypatch, stage, cleanup):
+    from click.testing import CliRunner
+    from demiflow.cli import main
+    from demiflow.forge.development import cli as dev_cli_mod
+    from demiflow.forge.development.state import claim_writer
+
+    root, author, _ = cli_project
+
+    def failed(*args, **kwargs):
+        error = ForgeError('Injected start failure', code='inspection_incomplete')
+        if stage == 'launch':
+            error.cleanup = cleanup  # runtime.session reports the observed cleanup of a failed launch
+        raise error
+
+    monkeypatch.setattr(dev_cli_mod, 'open_author_session' if stage == 'launch' else 'build_development_callbacks', failed)
+    result = CliRunner().invoke(main, ['forge', 'develop', '--root', str(root), '--state-dir', str(tmp_path / 'state'),
+                                       '--executable', str(author), '--mode', 'trusted_local', '--goal', 'Do the work',
+                                       '--no-review', '--json'])
+    receipt = json.loads(result.output)
+    assert receipt['status'] == 'incomplete' and receipt['phase'] == 'finished' and receipt['delivery'] == 'prepared'
+    assert receipt['author']['cleanup'] == cleanup and not receipt['author']['acknowledged']
+    unit = tmp_path / 'other.unit'
+    unit.touch(mode=0o600)
+    info = unit.stat()
+    identity = dict(device=info.st_dev, inode=info.st_ino)
+    if cleanup == 'complete':
+        claim_writer(root, 'next-owner', unit, identity)
+    else:
+        with pytest.raises(ForgeError, match='active or unresolved'):
+            claim_writer(root, 'next-owner', unit, identity)
+
+
 def test_cli_keeps_writer_admission_while_author_cleanup_is_unconfirmed(cli_project, tmp_path):
     from demiflow.forge.development import run_development
     from demiflow.forge.development.state import DevelopmentState, claim_writer
