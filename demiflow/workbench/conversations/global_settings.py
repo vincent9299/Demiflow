@@ -46,14 +46,22 @@ def _provider_label(provider_id: str) -> str:
     return provider_id[:1].upper() + provider_id[1:] if provider_id else 'Agent'
 
 
+_SOURCE_FILES = ('README.md', 'pyproject.toml')
+_SOURCE_DIRS = ('tests', 'docs', 'parameters', 'configs', 'src', 'lib')
+
+
 def automatic_project(root):
-    """Grant source work within the selected project; OS read/write scope is derived by Forge sandbox."""
+    """Grant source work within the selected project; OS read/write scope is derived by Forge sandbox.
+
+    Entries are probed by their fixed names only. Workbench never scans the project to
+    generate write permissions; the Forge sandbox derives the OS write scope.
+    """
     from demiflow.forge.project_rules import ROLE_DIRS
     root = Path(root).absolute()
     root_identity(root)
-    role_candidates = sorted((set(ROLE_DIRS) | {'tests', 'docs', 'parameters', 'configs', 'src', 'lib'}) - {'packages'})
-    writes = [d for d in role_candidates if (root / d).is_dir() and not (root / d).is_symlink()]
-    watch = sorted({'README.md', 'pyproject.toml', 'tests', 'docs', 'parameters', 'configs', 'src', 'lib', *ROLE_DIRS})
+    watch = sorted({*_SOURCE_FILES, *_SOURCE_DIRS, *ROLE_DIRS} - {'packages'})
+    writes = [name for name in watch if not (root / name).is_symlink()
+              and ((root / name).is_file() if name in _SOURCE_FILES else (root / name).is_dir())]
     return dict(
         root=str(root),
         kind='pipeline',
@@ -216,9 +224,7 @@ class GlobalSettings:
             self.value = value
             self._load_secret(value)
             self.bindings.clear()
-            warm_pool = getattr(self.service, 'warm_pool', None)
-            if warm_pool is not None:
-                warm_pool.close_idle()
+            self.service.warm_pool.close_idle()
             return self.public()
 
     def binding(self, workspace, root, *, seal=False):
