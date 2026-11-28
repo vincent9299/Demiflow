@@ -48,6 +48,7 @@ from demiflow.forge.runtime.env import (
     validate_python_executable,
     vendor as vendor_package,
 )
+from demiflow.forge.runtime.sandbox.backends import backend_readiness
 from demiflow.forge.runtime.sandbox.policy import default_private_read_paths
 from demiflow.forge.schema import ForgeError, digest
 from .contracts import (
@@ -769,8 +770,14 @@ def _validate_agent_home(home: Path, adapter: AgentAdapter, executable: str | No
 def open_session(
     options: SessionOptions,
     callbacks: SessionCallbacks | None = None,
+    *,
+    lease_fd: int | None = None,
 ) -> ManagedSession:
     """Open a managed, sandboxed Coding Agent session supervised by a dedicated subreaper.
+
+    `lease_fd` is the caller's unit lease. The session subreaper holds it until it has reaped
+    its whole process tree and exited (the agent never inherits it), so its release proves
+    that no process of this session runs any more, even if the caller dies.
 
     Every exception raised here carries `cleanup`, with `close()`'s meaning: 'complete' when
     nothing was started under the session subreaper or it confirmed reaping everything,
@@ -789,6 +796,15 @@ def open_session(
             raise ForgeError(f'Unsupported session role: {options.role!r}', code='invalid_request')
         if options.mode not in ('restricted', 'trusted_local'):
             raise ForgeError(f'Unsupported session mode: {options.mode!r}', code='invalid_request')
+        if lease_fd is not None:
+            if type(lease_fd) is not int or lease_fd < 3:
+                raise ForgeError('Invalid development process lease descriptor', code='invalid_request')
+            os.fstat(lease_fd)
+        if options.mode == 'restricted':
+            # The backend the session subreaper will launch through; refuse before any preparation.
+            readiness = backend_readiness()
+            if not readiness['available']:
+                raise ForgeError(f"Restricted sandbox is unavailable: {readiness['reason']}", code='operation_rejected')
 
         project_root = Path(options.project_root).resolve()
         if not project_root.is_dir():
@@ -1037,7 +1053,7 @@ def open_session(
                 )
 
         starting = True  # a SubreaperSupervisor() that raises may already have started the subreaper
-        supervisor = SubreaperSupervisor()
+        supervisor = SubreaperSupervisor(lease_fd=lease_fd)
         process = supervisor.spawn(
             launch_spec.command,
             env=spawn_env,

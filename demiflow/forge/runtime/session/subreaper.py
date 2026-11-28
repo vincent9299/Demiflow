@@ -420,7 +420,9 @@ class _SubreaperDaemon:
                 else:
                     _send_frame(self._sock, {'ok': False, 'error': f'Unknown subreaper op: {op!r}'})
         finally:
-            self._terminate_and_reap_all(grace_seconds=0.05, reap_timeout=2.0)
+            # Exiting releases the unit lease this process may hold: only after every descendant is reaped.
+            while self._terminate_and_reap_all(grace_seconds=0.05, reap_timeout=2.0) != 'complete':
+                pass
             try:
                 self._sock.close()
             except OSError:
@@ -538,7 +540,8 @@ class SupervisedProcess:
 class SubreaperSupervisor:
     """Parent-side RPC client owning one dedicated `subreaper` child process."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, lease_fd: int | None = None) -> None:
+        """`lease_fd`: a unit lease the subreaper holds until it has reaped its whole tree and exits."""
         self._lock = threading.Lock()
         self._closed = False
         self._last_cleanup: CleanupStatus = 'active'
@@ -557,12 +560,13 @@ class SubreaperSupervisor:
 
         try:
             self._proc = subprocess.Popen(
-                [sys.executable, '-B', '-m', 'demiflow.forge.runtime.session.subreaper', str(child_sock.fileno())],
+                [sys.executable, '-B', '-m', 'demiflow.forge.runtime.session.subreaper', str(child_sock.fileno()),
+                 *(() if lease_fd is None else (str(lease_fd),))],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 env=env,
-                pass_fds=(child_sock.fileno(),),
+                pass_fds=(child_sock.fileno(), *(() if lease_fd is None else (lease_fd,))),
                 close_fds=True,
                 start_new_session=True,
             )
@@ -737,11 +741,13 @@ class SubreaperSupervisor:
                 try:
                     self._proc.wait(timeout=3.0)
                 except subprocess.TimeoutExpired:
-                    self._proc.kill()
-                    try:
-                        self._proc.wait(timeout=2.0)
-                    except subprocess.TimeoutExpired:
-                        cleanup = 'unconfirmed'
+                    if cleanup == 'complete':  # its tree is reaped: a subreaper that stays is merely stuck
+                        self._proc.kill()
+                        try:
+                            self._proc.wait(timeout=2.0)
+                        except subprocess.TimeoutExpired:
+                            cleanup = 'unconfirmed'
+                    # otherwise it keeps reaping and exits (releasing any lease) once its tree is gone
                 if self._proc.stderr is not None:
                     try:
                         self._proc.stderr.close()
@@ -753,10 +759,13 @@ class SubreaperSupervisor:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
-    if len(args) != 1:
-        sys.stderr.write('Usage: python -B -m demiflow.forge.runtime.session.subreaper <socket_fd>\n')
+    if len(args) not in (1, 2):
+        sys.stderr.write('Usage: python -B -m demiflow.forge.runtime.session.subreaper <socket_fd> [<lease_fd>]\n')
         return 2
     fd = int(args[0])
+    if len(args) == 2:
+        # Held, never used, until this process exits; spawned children close it (close_fds).
+        os.set_inheritable(int(args[1]), False)
     sock = socket.socket(fileno=fd)
     daemon = _SubreaperDaemon(sock)
     return daemon.run()

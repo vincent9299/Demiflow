@@ -4,12 +4,14 @@ v1.13 launches third-party agents only through `forge.runtime.session` (one dedi
 subreaper per session); Workbench derives its execution facts and start admission from
 the sandbox backend's own readiness (`conversations.policy`).
 """
+import fcntl
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 import pytest
 
@@ -25,7 +27,7 @@ from demiflow.forge.runtime.sandbox import sandbox as linux_sandbox
 from demiflow.forge.runtime.session import SessionOptions, open_session
 from demiflow.forge.runtime.session.subreaper import SubreaperSupervisor
 from demiflow.forge.schema import ForgeError
-from demiflow.resources.process_observation import UNIT_ENV
+from demiflow.resources.process_observation import UNIT_ENV, unit_stopped
 from demiflow.workbench.conversations.policy import Deployment, execution_facts
 from demiflow.workbench.conversations.service import Service
 
@@ -96,8 +98,8 @@ def _record_launches(monkeypatch):
     subreapers, spawns = [], []
     real_init, real_spawn = SubreaperSupervisor.__init__, SubreaperSupervisor.spawn
 
-    def init(self):
-        real_init(self)
+    def init(self, **kwargs):
+        real_init(self, **kwargs)
         subreapers.append(self.subreaper_pid)
 
     def spawn(self, command, **kwargs):
@@ -148,6 +150,26 @@ def _alive(pid):
     return True
 
 
+def _unit(tmp_path):
+    """A turn's unit lease, held as Service._dispatch_turn holds it."""
+    path = tmp_path / 'turn.unit'
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_SH)
+    info = os.fstat(fd)
+    return path, fd, dict(device=info.st_dev, inode=info.st_ino)
+
+
+def _holds(pid, identity):
+    for entry in Path(f'/proc/{pid}/fd').iterdir():
+        try:
+            info = entry.stat()
+        except FileNotFoundError:
+            continue
+        if dict(device=info.st_dev, inode=info.st_ino) == identity:
+            return True
+    return False
+
+
 @pytest.mark.parametrize('mode', ['unknown', None, {}, True])
 def test_unavailable_mode_rejects_before_adapter_preparation_or_spawn(tmp_path, monkeypatch, mode):
     root, state = tmp_path / 'project', tmp_path / 'state'
@@ -166,7 +188,7 @@ def test_unavailable_mode_rejects_before_adapter_preparation_or_spawn(tmp_path, 
 
 
 def test_restricted_without_ready_sandbox_fails_closed_before_spawn(tmp_path, monkeypatch):
-    # The session primitive does not read readiness; Workbench admission does, before any lease or launch.
+    # Workbench admission refuses before any lease or launch (the session primitive refuses too, below).
     adapter = _register(monkeypatch, _Adapter(trace=tmp_path / 'credential-copy'))
     _sandbox_readiness(monkeypatch, available=False)
     spawned = _forbid_spawn(monkeypatch)
@@ -187,6 +209,22 @@ def test_restricted_without_ready_sandbox_fails_closed_before_spawn(tmp_path, mo
     assert spawned == [] and not {'prepare', 'driver'} & set(adapter.calls)
     assert not (tmp_path / 'credential-copy').exists()
     assert list((tmp_path / 'state').rglob('*.unit')) == []
+
+
+def test_restricted_open_refuses_an_unready_sandbox_before_any_preparation(tmp_path, monkeypatch):
+    root, state = tmp_path / 'project', tmp_path / 'state'
+    root.mkdir()
+    state.mkdir()
+    adapter = _register(monkeypatch, _Adapter(trace=state / 'credential-copy'))
+    _sandbox_readiness(monkeypatch, available=False)  # the backend selection the launch itself uses
+    spawned = _forbid_spawn(monkeypatch)
+    monkeypatch.setattr(tempfile, 'tempdir', str(state))  # where session scratch would be created
+    with pytest.raises(ForgeError, match='fixture sandbox unavailable') as refused:
+        open_session(SessionOptions(project_root=root, mode='restricted', agent=adapter.name,
+                                    agent_config={'_session_home': str(state / 'home')}))
+    assert refused.value.cleanup == 'complete'
+    assert adapter.calls == [] and spawned == []
+    assert list(state.iterdir()) == [] and list(root.iterdir()) == []
 
 
 def test_restricted_projection_follows_sandbox_readiness_not_caller_claims(tmp_path, monkeypatch):
@@ -256,14 +294,20 @@ def test_trusted_local_exec_preserves_stdio_and_inherits_nothing_else(tmp_path, 
         adapter = _register(monkeypatch, _Adapter(
             command=[sys.executable, '-I', '-B', '-c', _CHILD, str(unrelated.fileno()), '; echo not-a-shell'],
             env=source_env))
+        lease_path, lease, lease_identity = _unit(tmp_path)
         session = open_session(SessionOptions(project_root=root, mode='trusted_local', agent=adapter.name,
-                                              agent_config={'model': 'fake'}))
+                                              agent_config={'model': 'fake'}), lease_fd=lease)
+        os.close(lease)  # as a host that dies here: only the dedicated subreaper holds the lease now
         try:
+            if Path('/proc/self/fd').is_dir():  # descriptor tables are observable here
+                assert _holds(subreapers[0], lease_identity)
+            assert not unit_stopped(lease_path, lease_identity)
             process, = adapter.processes
             stdout, stderr = process.communicate(b'provider-input', timeout=10)
         finally:
             cleanup = session.close()
     assert cleanup == 'complete'
+    assert unit_stopped(lease_path, lease_identity)  # released by the subreaper's exit, after its tree
     assert process.returncode == 0, stderr.decode()
     assert adapter.configs == [{'model': 'fake'}]
     result = json.loads(stdout)
@@ -278,6 +322,36 @@ def test_trusted_local_exec_preserves_stdio_and_inherits_nothing_else(tmp_path, 
     assert result['argument'] == '; echo not-a-shell'
     assert stderr == b'provider-stderr'
     assert source_env == {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'EXPLICIT': 'kept'}  # no UNIT_ENV either
+
+
+def test_lease_is_released_only_after_the_tree_is_reaped_even_if_its_owner_vanishes(tmp_path):
+    lease_path, lease, identity = _unit(tmp_path)
+    supervisor = SubreaperSupervisor(lease_fd=lease)
+    os.close(lease)
+    tree = ('import subprocess,sys,time;child=subprocess.Popen([sys.executable,"-I","-B","-c",'
+            '"import os,time;os.setsid();time.sleep(60)"]);print(child.pid,flush=True);time.sleep(60)')
+    process = supervisor.spawn([sys.executable, '-I', '-B', '-c', tree], env={'PATH': '/usr/bin:/bin'},
+                               cwd=tmp_path, mode='trusted_local')
+    tree_pids = [process.pid, int(process.stdout.readline())]
+    assert not unit_stopped(lease_path, identity)
+    supervisor._sock.close()  # the owner vanishes: its subreaper sees EOF and reaps the whole tree
+    deadline = time.monotonic() + 20
+    while not unit_stopped(lease_path, identity):
+        assert time.monotonic() < deadline
+        time.sleep(.01)
+    assert not any(_alive(pid) for pid in tree_pids)  # free only once nothing of the tree runs
+    process.close_streams()
+    supervisor.shutdown()
+
+
+def test_invalid_lease_descriptor_is_refused_before_launch(tmp_path, monkeypatch):
+    root = tmp_path / 'project'
+    root.mkdir()
+    adapter = _register(monkeypatch, _Adapter(trace=tmp_path / 'credential-copy'))
+    spawned = _forbid_spawn(monkeypatch)
+    with pytest.raises(ForgeError, match='lease descriptor') as refused:
+        open_session(SessionOptions(project_root=root, mode='trusted_local', agent=adapter.name), lease_fd=2)
+    assert refused.value.cleanup == 'complete' and adapter.calls == [] and spawned == []
 
 
 def test_spawn_failure_has_no_retry_or_fallback(tmp_path, monkeypatch):

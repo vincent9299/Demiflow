@@ -757,6 +757,7 @@ def open_author_session(
     callbacks: SessionCallbacks | None = None,
     protected_snapshot: dict[str, tuple[bytes, int]] | None = None,
     authorized_paths: Callable[[], Sequence[str]] | Sequence[str] = (),
+    lease_fd: int | None = None,
 ) -> ManagedSession:
     """Open a persistent or single-turn `ManagedSession` with Forge engineering hooks attached."""
     eff_callbacks = callbacks
@@ -771,7 +772,7 @@ def open_author_session(
             check_cancel=eff_callbacks.check_cancel if eff_callbacks else None,
         )
         eff_callbacks = built
-    return _session_mod.open_session(options, callbacks=eff_callbacks)
+    return _session_mod.open_session(options, callbacks=eff_callbacks, lease_fd=lease_fd)
 
 
 def compact_author_session(

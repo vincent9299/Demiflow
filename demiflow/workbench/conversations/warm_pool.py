@@ -367,6 +367,7 @@ class WarmPool:
         operation: str = 'message',
         sandbox_deadline: float = 0.0,
         min_remaining: float = 60.0,
+        lease_fd: int | None = None,
     ) -> tuple[ManagedSession, WarmEntry, bool, bool]:
         """Return `(handle, entry, warm_reused, standby_prewarmed)`, rebuilding on fingerprint mismatch."""
         self.evict_expired(min_remaining=min_remaining)
@@ -411,7 +412,7 @@ class WarmPool:
                     self.entries.pop(session_id, None)
             self._retire_entry(candidate)
 
-        handle = open_author_session(options, callbacks=callbacks)
+        handle = open_author_session(options, callbacks=callbacks, lease_fd=lease_fd)
         entry = WarmEntry(
             session_id=session_id,
             policy_hash=policy_hash,
