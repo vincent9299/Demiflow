@@ -7,7 +7,7 @@ import click
 
 from .platform_cli import register as register_platform
 from .review import MAX_REVIEW_SECONDS, REVIEW_SECONDS
-from .sandbox import read_runtime_config
+from .runtime.sandbox import read_runtime_config
 from .schema import ForgeError
 
 
@@ -78,13 +78,69 @@ def _output(root, as_json, operation, render=None):
         raise click.exceptions.Exit(code)
 
 
+def _describe_project_table(root: Path, table_spec: str, table_version: int | None) -> dict:
+    """Describe a fixed Lance table by declared `tables/<alias>.json` or physical `.lance` path (`P1-3`)."""
+    from .io import no_symlinks
+    from .platform_worker import describe_fixed_table
+    from .project import load_project
+    from .project_bindings import table_binding
+    from .runtime.sandbox.policy import default_private_read_paths
+
+    root_abs = Path(root).absolute()
+    cfg = read_runtime_config(root_abs)
+    denied = tuple(Path(p).resolve(strict=False) for p in (*(cfg.get('denied_paths') or ()), *default_private_read_paths()))
+    alias_file = root_abs / 'tables' / f'{table_spec}.json'
+    pinned_version = table_version
+    if '/' not in table_spec and not table_spec.endswith('.lance') and alias_file.is_file():
+        _, control = load_project(root_abs)
+        _, ref, uri = table_binding(root_abs, control, table_spec)
+        if pinned_version is None:
+            pinned_version = ref.lance_version
+    else:
+        cand = Path(table_spec)
+        uri = (cand if cand.is_absolute() else (root_abs / cand)).absolute()
+        no_symlinks(uri)
+        if uri.suffix != '.lance' or not uri.is_dir():
+            raise ForgeError('Fixed table must be a declared table alias or an existing .lance directory.', code='invalid_request')
+
+    uri_resolved = uri.resolve(strict=False)
+    if any(uri_resolved == bad or uri_resolved.is_relative_to(bad) or bad.is_relative_to(uri_resolved) for bad in denied):
+        raise ForgeError('Table path belongs to a protected host control area.', code='operation_rejected')
+
+    if cfg.get('execution_mode') == 'restricted':
+        forwarded = _sandbox_control_call(root_abs, 'forge/input', {'action': 'inspect', 'path': str(uri), 'limit': 0})
+        if forwarded is not None:
+            return {
+                'status': 'ok',
+                'action': 'describe_table',
+                'table': table_spec,
+                'uri': str(uri),
+                'version': forwarded.get('version'),
+                'row_count': forwarded.get('row_count'),
+                'schema': forwarded.get('schema', []),
+            }
+
+    metadata = describe_fixed_table(uri, pinned_version)
+    return {
+        'status': 'ok',
+        'action': 'describe_table',
+        'table': table_spec,
+        'uri': str(uri),
+        'version': metadata['version'],
+        'row_count': metadata['row_count'],
+        'schema_hash': metadata.get('schema_hash'),
+        'schema': metadata.get('fields', {}),
+        'fields': metadata.get('fields', {}),
+    }
+
+
 def register(main: click.Group) -> None:
     @main.group(cls=_ForgeCommands)
     def forge():
         """Develop a project and inspect the current SDK."""
 
     register_platform(forge)
-    from .development_cli import register as register_development
+    from .development.cli import register as register_development
     register_development(forge, _output)
     root_option = click.option('--root', required=True, type=click.Path(path_type=Path, file_okay=False))
     json_option = click.option('--json', 'as_json', is_flag=True, help='Return one JSON document.')
@@ -194,6 +250,29 @@ def register(main: click.Group) -> None:
         _output(root, as_json, lambda: initialize_project(root, name=name, existing=existing,
                                                           extras=extras or None))
 
+    @forge.command('register')
+    @root_option
+    @click.option('--entry', default=None, help='Register a Flow entry FILE:FUNCTION.')
+    @click.option('--params', default=None, help='Optional parameter file bound to --entry.')
+    @click.option('--workflow', 'workflow_path', default=None, help='Register a declarative workflows/<name>.json.')
+    @json_option
+    def register_entry_cmd(root, entry, params, workflow_path, as_json):
+        """Register a verified Flow entry or Workflow declaration in workspace.json."""
+        from .project import register_flow, register_workflow
+        def perform():
+            if bool(entry) == bool(workflow_path) or (workflow_path and params is not None):
+                raise ForgeError('Choose --entry FILE:FUNCTION [--params FILE] or --workflow workflows/<name>.json.',
+                                 code='invalid_request')
+            if entry:
+                payload = {'action': 'register_flow', 'entry': entry}
+                if params is not None:
+                    payload['params'] = params
+                forwarded = _sandbox_control_call(root, 'forge/layout', payload)
+                return forwarded if forwarded is not None else register_flow(root, entry, params=params)
+            forwarded = _sandbox_control_call(root, 'forge/layout', {'action': 'register_workflow', 'path': workflow_path})
+            return forwarded if forwarded is not None else register_workflow(root, workflow_path)
+        _output(root, as_json, perform)
+
     @forge.group()
     def add():
         """Create a standard source file or register a completed flow/workflow."""
@@ -247,16 +326,36 @@ def register(main: click.Group) -> None:
                 return forwarded
             if not goal.strip():
                 raise ForgeError('Standalone review requires --goal.', code='invalid_request')
-            from .review import review_project
-            from .review_deepseek import run_reviewer
             from time import monotonic
-            deadline = monotonic() + timeout
+            from . import review as review_mod
+            from .development.cli import _load_review_fallback_config
+            from .development.loop import build_session_reviewer
+            from .review import review_project
 
-            def reviewer(prompt):
-                remaining = deadline - monotonic()
-                if remaining <= 0:
-                    raise ForgeError('DeepSeek 评审已超时。', code='inspection_incomplete')
-                return run_reviewer(prompt, timeout=remaining)
+            deadline = monotonic() + timeout
+            review_fn = getattr(review_mod, 'run_reviewer', None)
+            if callable(review_fn):
+                def reviewer(prompt):
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        raise ForgeError('独立评审已超时。', code='inspection_incomplete')
+                    return review_fn(prompt, timeout=remaining)
+            else:
+                fallback_cfg = _load_review_fallback_config() or {}
+                rev_agent = fallback_cfg.get('provider')
+                base_reviewer = build_session_reviewer(
+                    root,
+                    mode='trusted_local',
+                    agent=rev_agent,
+                    agent_config=fallback_cfg if fallback_cfg else None,
+                    providers_config={rev_agent or 'reviewer': fallback_cfg} if fallback_cfg else {},
+                    default_timeout=float(timeout),
+                )
+                def reviewer(prompt):
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        raise ForgeError('独立评审已超时。', code='inspection_incomplete')
+                    return base_reviewer(prompt, timeout=remaining)
 
             return review_project(
                 root, goal=goal, entry=entry, params=params, paths=paths, base=base, evidence=evidence,
@@ -282,9 +381,9 @@ def register(main: click.Group) -> None:
     @json_option
     def prompt(name, root, source, as_json):
         """Validate and create a native Prompt or Agent definition."""
+        from .platform_environment import read_bounded
         from .project import create_role_file
         from .project_io import relative_path
-        from .platform_environment import read_bounded
         def perform():
             maximum = 1024**2
             if source == '-':
@@ -424,7 +523,11 @@ def register(main: click.Group) -> None:
 
     @forge.command('input')
     @root_option
-    @click.argument('action', type=click.Choice(('list', 'find', 'read', 'inspect')))
+    @click.argument('action', required=False, type=click.Choice(('list', 'find', 'read', 'inspect')))
+    @click.option('--table', 'table_spec', default=None,
+                  help='Fixed Lance table alias (tables/<alias>.json) or .lance path to describe schema/version/rows.')
+    @click.option('--version', 'table_version', type=click.IntRange(min=1), default=None,
+                  help='Optional pinned Lance version when --table points to a .lance directory.')
     @click.option('--path', default=None)
     @click.option('--pattern', default=None)
     @click.option('--depth', type=int, default=None)
@@ -433,9 +536,17 @@ def register(main: click.Group) -> None:
     @click.option('--limit', type=int, default=None)
     @click.option('--column', 'columns', multiple=True)
     @json_option
-    def read_input_cmd(root, action, path, pattern, depth, offset, byte_count, limit, columns, as_json):
+    def read_input_cmd(root, action, table_spec, table_version, path, pattern, depth, offset, byte_count, limit, columns, as_json):
         """Read or sample bounded input files/tables through the session input channel."""
         def perform():
+            if table_spec is not None:
+                if action not in (None, 'inspect') or any(v is not None for v in (path, pattern, depth, offset, byte_count, limit)) or columns:
+                    raise ForgeError('Use --table [ALIAS_OR_LANCE_DIR] [--version N] without directory/text flags.',
+                                     code='invalid_request')
+                return _describe_project_table(root, table_spec, table_version)
+            if action is None:
+                raise ForgeError('Choose an input action (list, find, read, inspect) or pass --table.',
+                                 code='invalid_request')
             payload = {'action': action}
             if path is not None:
                 payload['path'] = path
@@ -454,9 +565,9 @@ def register(main: click.Group) -> None:
             forwarded = _sandbox_control_call(root, 'forge/input', payload)
             if forwarded is not None:
                 return forwarded
+            import tempfile
             from .runtime.sandbox.inputs import InputAccess
             from .runtime.sandbox.policy import default_private_read_paths, default_runtime_paths
-            import tempfile
             with tempfile.TemporaryDirectory(prefix='demiflow-cli-input-') as scratch:
                 access = InputAccess(
                     None, 'cli', {'root': str(Path(root).absolute())}, scratch,
@@ -477,7 +588,7 @@ def register(main: click.Group) -> None:
     @json_option
     def check(root, paths, entry, params, python, as_json):
         """Check native flow wiring, project layout, and dependencies without executing user code."""
-        from .pipeline_check import check_project
+        from .development.check import check_project
         def perform():
             if paths and entry or params and not entry:
                 raise ForgeError('Use --path or --entry [--params].', code='invalid_request')
