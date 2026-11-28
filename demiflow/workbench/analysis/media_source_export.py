@@ -8,13 +8,13 @@ import os
 from pathlib import Path
 import resource
 import stat
+from urllib.parse import unquote
 from urllib.parse import urlsplit
 
 from demiflow.workbench.projects import workspace as ws
 from demiflow.workbench import catalog as table_view
 from demiflow.forge.io import no_symlinks
 from demiflow.objects import local_object_uri
-from demiflow.objects import _local_path
 from demiflow.workbench.analysis import contracts as c
 from demiflow.workbench.analysis.source_export import fixed_input
 from demiflow.workbench.analysis.registered_media import source_witness
@@ -22,6 +22,35 @@ from demiflow.workbench.analysis.filesystem_identity import identity
 
 MIB=1024*1024
 CONTROL={'.forge','.git','.codex','.codex-home','.ssh','.config'}
+
+
+def _file_uri_path(uri):
+    parsed=urlsplit(uri)
+    if parsed.scheme!='file' or parsed.netloc not in {'','localhost'} or parsed.query or parsed.fragment:
+        raise ValueError('Expected a local file URI')
+    path=Path(unquote(parsed.path))
+    if not path.is_absolute():
+        raise ValueError('File URI must be absolute')
+    return path
+
+
+def _open_lance_readonly(uri,version):
+    import lance
+    table_root=no_symlinks(Path(uri))
+    if not table_root.is_absolute() or not table_root.is_dir():
+        raise ValueError('Media table must be an absolute local directory')
+    for sub in ('_versions','data','_deletions','_indices'):
+        child=no_symlinks(table_root/sub)
+        if child.exists() and not child.is_dir():
+            raise ValueError('Invalid media table layout')
+    if version is not None:
+        for name in (f'{version}.manifest',f'{2**64-1-version:020d}.manifest'):
+            manifest=no_symlinks(table_root/'_versions'/name)
+            if manifest.exists():
+                info=manifest.stat()
+                if not stat.S_ISREG(info.st_mode) or info.st_size>64*MIB:
+                    raise ValueError('Media table manifest exceeds budget')
+    return lance.dataset(str(table_root),version=version)
 
 
 def _public_path(root,path):
@@ -70,7 +99,7 @@ def _selection(root,*, table_resolver,source_locator,source_snapshot,case_key,fi
         ref=resolution.ref
     elif ref.lance_version!=version:c.reject('Media table authority changed',code='conflict')
     from demiflow.lance import preview
-    snapshot=preview._open(uri,version)
+    snapshot=_open_lance_readonly(uri,version)
     path=[field] if field in snapshot.schema.names else field.split('.')
     choices=[item for item in control.get('display',{}).get('fields',[]) if item['kind'] in {'image','audio','video'} and item['path']==path]
     if len(choices)!=1:c.reject('Media field requires one explicit public resource declaration',code='operation_rejected')
@@ -87,7 +116,7 @@ def _selection(root,*, table_resolver,source_locator,source_snapshot,case_key,fi
     value,expected=table_view.at(rows[0],path),table_view.at(rows[0],hashes)
     c.text(value,'declared media path',4096);c.sha(expected,'declared media content')
     if not urlsplit(value).scheme:value=(base/value).as_uri()
-    target=_local_path(local_object_uri(dict(uri=value,sha256=expected),root=base,relocations=declared.get('relocations',[])))
+    target=_file_uri_path(local_object_uri(dict(uri=value,sha256=expected),root=base,relocations=declared.get('relocations',[])))
     _public_path(root,target)
     mime=declared.get('mime')
     if mime is None:mime={'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.gif':'image/gif','.webp':'image/webp'}.get(target.suffix.lower())

@@ -5,6 +5,9 @@ This adapter supplies unavailable labels, declared-view fallback, bounded graph
 rendering and occurrence-based observation joins; it never invents history.
 """
 
+from pathlib import Path
+
+from demiflow.execution.host.inspection import PlanContractError, read_action_plan, read_verified_identity_bridge, resolve_local_artifact
 from demiflow.forge.platform import bounded_json
 from demiflow.forge.schema import ForgeError
 
@@ -44,12 +47,20 @@ def _bridge_unavailable(reason, detail):
     return dict(available=False, reason=reason, detail=detail)
 
 
+def _local_run_directory(target):
+    path = Path(target)
+    if any(parent.is_symlink() for parent in (path, *path.parents)):
+        return path
+    resolved = resolve_local_artifact(path)
+    return path if any(parent.is_symlink() for parent in (resolved, *resolved.parents)) else resolved
+
+
 def read_sealed_plan(target, action_id):
-    from demiflow.execution.host.inspection import read_action_plan, PlanContractError
     if type(action_id) is not str or not 1 <= len(action_id) <= 128:
         return _unavailable(action_id, 'invalid_action_id', 'action id is not a bounded string')
     try:
-        result = read_action_plan(target, action_id, max_bytes=MAX_SEALED_PLAN_BYTES)
+        resolved = _local_run_directory(target)
+        result = read_action_plan(resolved, action_id, max_bytes=MAX_SEALED_PLAN_BYTES)
         return dict(available=True, **result) if result is not None else _unavailable(action_id, NO_FACTS, NO_FACTS_DETAIL)
     except PlanContractError as exc:
         reason = {'unsafe_artifact':'sealed_plan_carrier_unsafe', 'artifact_too_large':'sealed_plan_carrier_oversize',
@@ -60,9 +71,9 @@ def read_sealed_plan(target, action_id):
 
 
 def read_identity_bridge(target, action_id, *, dag_id, report_digest):
-    from demiflow.execution.host.inspection import read_verified_identity_bridge, PlanContractError
     try:
-        result = read_verified_identity_bridge(target, action_id, expected_dag_id=dag_id,
+        resolved = _local_run_directory(target)
+        result = read_verified_identity_bridge(resolved, action_id, expected_dag_id=dag_id,
                     expected_report_digest=report_digest, max_bytes=MAX_IDENTITY_BRIDGE_BYTES)
         return dict(available=True, **result) if result is not None else _bridge_unavailable(NO_BRIDGE, NO_BRIDGE_DETAIL)
     except PlanContractError as exc:

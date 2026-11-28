@@ -1,27 +1,16 @@
-"""Project-scoped Jupyter Kernel launcher with optional Landlock read-only confinement.
+"""Project-scoped native Jupyter Kernel launcher.
 
-Jupyter Server stays on the workbench Python; the Kernel runs on the project's
-configured Python without silently falling back to the workbench environment.
-When sandbox mode is ``readonly``, Linux Landlock enforces filesystem read-only
-isolation on the project root, data locations, and Python prefixes while leaving
-local ZMQ loopback communication intact.
+Jupyter Server runs on the workbench Python; each Kernel runs directly on the
+project's explicitly registered Python executable without inheriting or falling
+back to the host interpreter, and with zero Forge sandbox or runtime coupling.
 """
 from __future__ import annotations
 
-import ctypes
 import json
 import os
 from pathlib import Path
-import platform
 import subprocess
 import sys
-
-READ = (1 << 2) | (1 << 3)
-EXEC = 1 << 0
-WRITE = (1 << 1) | (1 << 4) | (1 << 5) | (1 << 7) | (1 << 8)
-FILE_READ = 1 << 2
-FILE_WRITE = 1 << 1
-FILE_EXEC = 1 << 0
 
 
 def _fail(message: str) -> None:
@@ -30,28 +19,28 @@ def _fail(message: str) -> None:
     raise SystemExit(1)
 
 
-def _python_prefixes(python_path: str) -> list[str]:
-    paths: list[Path] = []
-    for raw in (Path(python_path), Path(python_path).resolve()):
-        if raw.exists():
-            paths.append(raw.parent)
-            if raw.parent.name in {'bin', 'Scripts'} and raw.parent.parent not in {Path('/'), Path('/usr')}:
-                paths.append(raw.parent.parent)
-    result: list[str] = []
-    for candidate in paths:
-        try:
-            resolved = candidate.resolve(strict=True)
-        except OSError:
-            continue
-        if resolved != Path('/'):
-            result.append(str(resolved))
-    return sorted(set(result))
+def _validate_project_python(target_python: object) -> tuple[str, Path]:
+    if not isinstance(target_python, str) or not target_python.strip():
+        _fail(
+            '当前项目尚未配置业务 Python 环境（Notebook 内核不继承平台 Python）。'
+            '请在「项目设置」中指定该项目的独立 Python 解释器（需安装 ipykernel）。'
+        )
+    cleaned = target_python.strip()
+    py_path = Path(cleaned)
+    if (
+        not py_path.is_absolute()
+        or '..' in py_path.parts
+        or not py_path.is_file()
+        or not os.access(py_path, os.X_OK)
+    ):
+        _fail(f'项目配置的 Python 解释器不可用: {target_python}。请在「项目设置」中重新配置。')
+    return cleaned, py_path
 
 
-def _check_ipykernel(python_path: str, *, env, prefix=()) -> None:
+def _check_ipykernel(python_path: str, *, env: dict[str, str]) -> None:
     try:
         probe = subprocess.run(
-            [*prefix, python_path, '-I', '-B', '-c', 'from importlib.util import find_spec; assert find_spec("ipykernel")'],
+            [python_path, '-I', '-B', '-c', 'from importlib.util import find_spec; assert find_spec("ipykernel")'],
             env=env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
@@ -70,200 +59,25 @@ def _check_ipykernel(python_path: str, *, env, prefix=()) -> None:
         )
 
 
-def _apply_landlock(*, read_paths: list[str], exec_paths: list[str], write_paths: list[str], require_truncate=False) -> None:
-    if platform.system() != 'Linux' or platform.machine() != 'x86_64':
-        _fail('Notebook 内核只读沙箱需要 Linux x86-64 Landlock 支持。')
-    libc = ctypes.CDLL(None, use_errno=True)
-
-    def checked(result: int, label: str) -> int:
-        if result < 0:
-            raise OSError(ctypes.get_errno(), label)
-        return result
-
-    abi = checked(libc.syscall(444, 0, 0, 1), 'Landlock unavailable')
-    if abi < 1:
-        _fail('当前 Linux 内核不支持 Landlock ABI 1，无法启用只读沙箱。')
-
-    truncate_guard = None
-    if require_truncate and abi < 3:
-        from demiflow.forge.sandbox.sandbox_native import seccomp
-        truncate_guard = seccomp
-    truncate = 1 << 14 if require_truncate and abi >= 3 else 0
-
-    class Rules(ctypes.Structure):
-        _fields_ = [('handled', ctypes.c_uint64)]
-
-    class PathRule(ctypes.Structure):
-        _pack_ = 1
-        _fields_ = [('access', ctypes.c_uint64), ('fd', ctypes.c_int32)]
-
-    rules = Rules(((1 << 13) - 1) | truncate)
-    ruleset = checked(libc.syscall(444, ctypes.byref(rules), ctypes.sizeof(rules), 0), 'Landlock ruleset')
-    try:
-        groups = (
-            (read_paths, READ, FILE_READ),
-            (exec_paths, READ | EXEC, FILE_READ | FILE_EXEC),
-            (write_paths, READ | WRITE | truncate, FILE_READ | FILE_WRITE | truncate),
-        )
-        for group_paths, dir_rights, file_rights in groups:
-            seen: set[str] = set()
-            for raw in group_paths:
-                if not raw:
-                    continue
-                try:
-                    resolved = str(Path(raw).resolve(strict=True))
-                except OSError:
-                    continue
-                if resolved in seen:
-                    continue
-                if resolved == '/' and group_paths is not read_paths:
-                    continue
-                seen.add(resolved)
-                is_dir = os.path.isdir(resolved)
-                access = dir_rights if is_dir else file_rights
-                fd = os.open(resolved, os.O_PATH | os.O_CLOEXEC | os.O_NOFOLLOW)
-                try:
-                    attr = PathRule(access, fd)
-                    checked(libc.syscall(445, ruleset, 1, ctypes.byref(attr), 0), f'Landlock rule: {resolved}')
-                finally:
-                    os.close(fd)
-        checked(libc.prctl(38, 1, 0, 0, 0), 'PR_SET_NO_NEW_PRIVS')
-        checked(libc.syscall(446, ruleset, 0), 'Landlock restrict_self')
-    finally:
-        os.close(ruleset)
-    if truncate_guard is not None:
-        truncate_guard(legacy_truncate_only=True)
-
-
-def _dependency_snapshot(config, root, code_root, python):
-    """Freeze live verified pyproject.toml source bytes at kernel start (old kernels keep launch version)."""
-    sys.path.insert(0, code_root)
-    from demiflow.forge.dependencies import binding
-    from demiflow.forge.runtime import create_dependency_snapshot
-    from demiflow.forge.schema import ForgeError
-
-    try:
-        bound = binding(
-            root,
-            python=python,
-            allowed_roots=config.get('allowed_read_roots'),
-            denied_paths=config.get('denied_paths') or (),
-            verify_files=True,
-            check_imports=True,
-            require_python=True,
-            require_environment=True,
-            confined=True if config.get('sandbox_mode') == 'readonly' else None,
-        )
-    except (OSError, ValueError, ForgeError) as exc:
-        _fail(f'项目依赖核验失败：{exc}')
-    if bound is None:
-        return None
-    directory = Path(config['runtime_dir']).parent / 'dependency-kernels'
-    try:
-        snapshot, bootstrap = create_dependency_snapshot(directory, Path(root), bound, platform_root=code_root)
-    except (OSError, ValueError, ForgeError) as exc:
-        _fail(f'无法固定 Notebook 依赖快照：{exc}')
-    return snapshot, bootstrap, bound['environment']['interpreter']['prefix']
-
-
-def main() -> None:
-    if len(sys.argv) < 3:
-        _fail('Missing kernel config or connection file')
-    config_path = Path(sys.argv[1])
-    connection_file = sys.argv[2]
-    config = json.loads(config_path.read_text(encoding='utf-8'))
-
-    if config.get('dependency_error'):
-        _fail(config['dependency_error'])
-    target_python = config.get('python')
-    if not target_python:
-        _fail('当前项目尚未配置业务 Python 环境（Notebook 内核不继承平台 Python）。请在「项目设置」中指定该项目的独立 Python 解释器（需安装 ipykernel）。')
-    py_path = Path(target_python)
-    if not py_path.is_absolute() or not py_path.is_file() or not os.access(py_path, os.X_OK):
-        _fail(f'项目配置的 Python 解释器不可用: {target_python}。请在「项目设置」中重新配置。')
-
-    root = str(Path(config['root']).resolve(strict=True))
-    code_root = str(Path(config['code_root']).resolve(strict=True))
-    want_deps = bool(config.get('dependencies_active') or config.get('dependency_lock'))
-    if not want_deps and (Path(root) / 'pyproject.toml').is_file():
-        sys.path.insert(0, code_root)
-        from demiflow.forge.dependencies import declaration
-        try:
-            want_deps = declaration(root) is not None
-        except Exception as exc:
-            _fail(f'项目 pyproject.toml 依赖声明无效：{exc}')
-    dependency = _dependency_snapshot(config, root, code_root, target_python) if want_deps else None
-    tmp_dir = Path(config['tmp_dir'])
+def _controlled_env(*, py_path: Path, root: str, code_root: str, tmp_dir: Path) -> dict[str, str]:
     home_dir = tmp_dir / 'home'
     mpl_dir = tmp_dir / 'matplotlib'
     ipy_dir = tmp_dir / 'ipython'
     for directory in (tmp_dir, home_dir, mpl_dir, ipy_dir):
         directory.mkdir(parents=True, mode=0o700, exist_ok=True)
 
-    sandbox_mode = config.get('sandbox_mode', 'off')
-    if sandbox_mode not in {'readonly', 'off'}:
-        _fail(f'不支持的 Notebook 沙箱模式: {sandbox_mode}')
-
-    if sandbox_mode == 'readonly':
-        # Grant read-only traversal/reads across '/' so Path.resolve(), Lance
-        # preview symlink checks, and read-only external inputs work, while
-        # denying ALL writes everywhere except tmp_dir, standard /dev nodes,
-        # and explicitly whitelisted project subdirectories.
-        read_paths = [
-            '/',
-            root,
-            config['runtime_dir'],
-            '/etc',
-            '/proc',
-            '/sys',
-            *config.get('locations', ()),
-        ]
-        if dependency:
-            read_paths = [root, config['runtime_dir'], str(dependency[0]), '/etc/ssl', '/etc/ld.so.cache',
-                          *config.get('locations', ())]
-        exec_paths = [
-            '/usr',
-            '/bin',
-            '/sbin',
-            '/lib',
-            '/lib64',
-            code_root,
-            *_python_prefixes(target_python),
-            *_python_prefixes(sys.executable),
-        ]
-        write_paths = [
-            str(tmp_dir),
-            '/dev/null',
-            '/dev/zero',
-            '/dev/urandom',
-            '/dev/random',
-            '/dev/shm',
-        ]
-        for rel in (config.get('write_paths') or ('data', 'notebooks')):
-            candidate = (Path(root) / rel).resolve()
-            if not candidate.is_relative_to(Path(root)):
-                _fail(f'无效的允许写入路径: {rel}')
-            if dependency:
-                protected = (Path(root) / 'packages', Path(root) / 'pyproject.toml',
-                             Path(root) / '.forge', dependency[0], Path(dependency[2]))
-                if any(candidate.is_relative_to(path) or path.is_relative_to(candidate) for path in protected):
-                    _fail('Notebook write scope overlaps project dependencies')
-            candidate.mkdir(parents=True, exist_ok=True)
-            write_paths.append(str(candidate))
-        if platform.system() == 'Linux':
-            _apply_landlock(read_paths=read_paths, exec_paths=exec_paths, write_paths=write_paths,
-                            require_truncate=dependency is not None)
-        elif platform.system() != 'Darwin':
-            _fail('当前操作系统不支持原生 Notebook 只读内核沙箱（请使用 Linux、macOS 或 WSL2/容器环境）。')
-
-    env = dict(os.environ) if dependency is None else {
-        key: os.environ[key] for key in ('LANG', 'LC_ALL', 'TZ') if key in os.environ
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(('DEMIFLOW_FORGE_', 'JUPYTER_TOKEN'))
+        and key != 'DEMIFLOW_EXECUTION_UNIT_FD'
     }
     existing_py_path = env.get('PYTHONPATH', '')
-    env['PYTHONPATH'] = (os.pathsep.join((str(dependency[1]), code_root)) if dependency
-                         else f'{existing_py_path}:{code_root}' if existing_py_path else code_root)
+    parts = [part for part in existing_py_path.split(os.pathsep) if part]
+    if code_root not in parts:
+        parts.append(code_root)
+    env['PYTHONPATH'] = os.pathsep.join(parts)
     env['DEMIFLOW_NOTEBOOK_ROOT'] = root
-    env['DEMIFLOW_NOTEBOOK_SANDBOX'] = sandbox_mode
     env['HOME'] = str(home_dir)
     env['TMPDIR'] = str(tmp_dir)
     env['TEMP'] = str(tmp_dir)
@@ -276,31 +90,33 @@ def main() -> None:
     env['PYTHONDONTWRITEBYTECODE'] = '1'
     py_bin = str(py_path.parent)
     env['PATH'] = f'{py_bin}:{env.get("PATH", "/usr/bin:/bin")}'
+    return env
+
+
+def main() -> None:
+    if len(sys.argv) < 3:
+        _fail('Missing kernel config or connection file')
+    config_path = Path(sys.argv[1])
+    connection_file = sys.argv[2]
+    try:
+        config = json.loads(config_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as exc:
+        _fail(f'无法读取内核配置文件: {exc}')
+
+    target_python, py_path = _validate_project_python(config.get('python'))
+    try:
+        root = str(Path(config['root']).resolve(strict=True))
+        code_root = str(Path(config['code_root']).resolve(strict=True))
+    except (KeyError, OSError, TypeError) as exc:
+        _fail(f'项目工作目录或代码目录无效: {exc}')
+
+    tmp_dir = Path(config['tmp_dir'])
+    env = _controlled_env(py_path=py_path, root=root, code_root=code_root, tmp_dir=tmp_dir)
 
     os.chdir(root)
-    kernel_cmd = [target_python, '-m', 'ipykernel_launcher', '-f', connection_file]
-    prefix = []
-    if sandbox_mode == 'readonly' and platform.system() == 'Darwin':
-        if not Path('/usr/bin/sandbox-exec').is_file():
-            _fail('macOS Notebook 只读沙箱需要 /usr/bin/sandbox-exec。')
-        sys.path.insert(0, code_root)
-        from demiflow.forge.sandbox import SandboxSpec
-        from demiflow.forge.sandbox.backends.macos_seatbelt import build_seatbelt_profile
-
-        spec = SandboxSpec(
-            read_paths=tuple(p for p in read_paths if p != '/' and Path(p).exists()),
-            write_paths=tuple(p for p in write_paths if p not in {'/dev/null', '/dev/zero', '/dev/urandom', '/dev/random', '/dev/shm'} and Path(p).exists()),
-            runtime_paths=tuple(p for p in exec_paths if Path(p).exists()),
-            protected_paths=(),
-            denied_paths=(),
-            private_home=str(tmp_dir),
-            direct_network=False,
-        )
-        profile = build_seatbelt_profile(spec)
-        prefix = ['/usr/bin/sandbox-exec', '-p', profile]
-    _check_ipykernel(target_python, env=env, prefix=prefix)
-    command = [*prefix, *kernel_cmd]
-    os.execve(command[0], command, env)
+    _check_ipykernel(target_python, env=env)
+    command = [target_python, '-m', 'ipykernel_launcher', '-f', connection_file]
+    os.execve(target_python, command, env)
 
 
 if __name__ == '__main__':

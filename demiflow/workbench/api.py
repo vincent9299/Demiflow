@@ -123,7 +123,6 @@ GET_FIELDS = {
     'project-sample': ({'id', 'expected', 'version', 'binding'}, {'columns', 'offset', 'limit', 'row_id'}),
     'project-table-profile': ({'id','expected','version','binding','columns'},set()),
     'project-status': (set(), set()),
-    'audit': (set(), set()),
     'context': (set(), set()), 'changes': (set(), set()),
     'reports': (set(), {'offset', 'limit', 'cursor'}),
     'run-snapshot': ({'run_id'}, {'attempt','revision'}),
@@ -149,7 +148,6 @@ GET_FIELDS = {
 POST_FIELDS = {
     'development-settings': ({'expected','provider','model','effort','authentication','base_url','api_key'}, set()),
     'notebook-open': (set(), {'create'}),
-    'data-tool-write': ({'path', 'source'}, set()),
     'flow-arguments-save': ({'entry', 'revision', 'source_sha256', 'arguments'}, set()),
     'project-file-save': ({'path', 'text'}, {'expected_sha256'}),
     'project-file-create': ({'path'}, {'text'}),
@@ -165,7 +163,6 @@ POST_FIELDS = {
     'project-dev-network': ({'workspace_id', 'expected', 'enabled'}, set()),
     'flow-register': ({'entry'}, {'params'}),
     'project-check': (set(), set()),
-    'audit-check': ({'kind', 'expected_policy'}, {'digest'}),
     'inspect': ({'entry', 'params'}, set()),
     'plan-preview': ({'entry', 'params'}, set()),
     'plan-pipeline-source': ({'basis'}, set()),
@@ -387,14 +384,14 @@ class WorkspaceServer(ThreadingHTTPServer):
         """Effective project source access for this host's previews, checks and kernels."""
         service = self.development
         if service is None:
-            from demiflow.forge.sandbox.policy import default_private_read_paths
+            from demiflow.forge.runtime.sandbox.policy import default_private_read_paths
             return None, (*self.private_paths, *default_private_read_paths())
         from demiflow.workbench.conversations.common import root_identity
         deployment = service.deployment
         extras = (service.policy_path, service.token_file) if service.remote else service.input_denied_paths
         denied = deployment.private_paths(*self.private_paths, *extras)
         project = deployment.explicit_project(workspace, root_identity(root))
-        from demiflow.forge.sandbox import development_read_scope
+        from demiflow.forge.runtime.sandbox import development_read_scope
         return development_read_scope(root, read_roots=(project or {}).get('read_roots'), denied_paths=denied), denied
 
     def analysis_execution_profile(self):
@@ -671,14 +668,6 @@ class Handler(BaseHTTPRequestHandler):
             if sha_val is not None and (type(sha_val) is not str or (sha_val and not re.fullmatch(r'[0-9a-f]{64}', sha_val))):
                 raise ForgeError('Invalid expected_sha256 field', code='invalid_request')
             return request
-        if name == 'data-tool-write':
-            path_val = request.get('path')
-            source_val = request.get('source')
-            if type(path_val) is not str or not path_val.strip() or len(path_val.encode()) > 128:
-                raise ForgeError('Invalid path field', code='invalid_request')
-            if type(source_val) is not str or not source_val.strip() or len(source_val.encode()) > 65536:
-                raise ForgeError('Invalid source field', code='invalid_request')
-            return request
         if name == 'project-file-create':
             path_val = request.get('path')
             text_val = request.get('text')
@@ -742,7 +731,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ForgeError('Capabilities accepts no query', code='invalid_request')
                 self._send(dict(contract=HTTP_CONTRACT, web_enabled=not self.server.api_only,
                     operations={'GET': sorted({*GET_FIELDS,'development-settings'}), 'POST': sorted(POST_FIELDS)},
-                    permissions={'read': True, 'inspect': True, 'audit_check': True, 'runs': self.server.enable_runs,
+                    permissions={'read': True, 'inspect': True, 'runs': self.server.enable_runs,
                                  'run_submit':self.server.enable_runs,'run_control':self.server.enable_runs or self.server.control_only,'attach':self.server.enable_runs,
                                  'project_manage': self.server.registry is not None, 'project_check': True},
                     workbench_permissions={k:self.server.permission_ceiling()[k] for k in console.CAPABILITIES},
@@ -751,7 +740,7 @@ class Handler(BaseHTTPRequestHandler):
                     analysis_connected=self.server.analysis is not None,
                     analysis_execution_profile=self.server.analysis_execution_profile(),
                     analysis_features={'annotation_definitions':True,'case_cursor':True,'catalog_profile':True,'case_media':getattr(self.server.analysis,'features',{}).get('case_media') is True,'annotation_media_basis':getattr(self.server.analysis,'features',{}).get('annotation_media_basis') is True,'case_output_groups':getattr(self.server.analysis,'features',{}).get('case_output_groups') is True,'case_review_filter':getattr(self.server.analysis,'features',{}).get('case_review_filter') is True,'notebook_history':getattr(self.server.analysis,'features',{}).get('notebook_history') is True},
-                    audit_contract='demiflow_forge_audit_status_v1', runtime_contract='demiflow_forge_runtime_v1',
+                    runtime_contract='demiflow_forge_runtime_v1',
                     limits=dict(body_bytes=BODY_BYTES, response_bytes=RESPONSE_BYTES, path_bytes=8192,
                                 page_items=100, requests=10, workers=2, queue=8, worker_wait_seconds=5)))
                 return
@@ -806,7 +795,7 @@ class Handler(BaseHTTPRequestHandler):
                                         attempt=int(query['attempt']) if 'attempt' in query else None,
                                         authority=run_authority(self.server, self.path, root, 'read'))
                 elif url.path == '/api/run-tools':
-                    from demiflow.forge.bridge.run_tools import describe
+                    from demiflow.forge.runtime.sandbox.run_tools import describe
                     value = describe()
                 elif url.path == '/api/graph':
                     from demiflow.workbench.graph.model import get
@@ -899,8 +888,6 @@ class Handler(BaseHTTPRequestHandler):
                         row_id=int(query['row_id']) if 'row_id' in query else None)
                 elif url.path == '/api/changes':
                     value = project_ops.workspace_changes(root)
-                elif url.path == '/api/audit':
-                    value = api.audit_status(root)
                 elif url.path == '/api/reports':
                     value = api.list_reports(root, offset=int(query.get('offset', 0)), limit=int(query.get('limit', 20)), cursor=query.get('cursor'))
                 elif name in run_http.HTTP_GET:
@@ -1115,15 +1102,6 @@ class Handler(BaseHTTPRequestHandler):
                 key = self.path.split('/')[3] if self.path.startswith('/api/workspaces/') else next(iter(self.server.single['projects']))
                 open_notebook(self, key, create=create)
                 return
-            if name == 'data-tool-write':
-                if not permissions.get('analysis_write'):
-                    raise PermissionError('此项目未开启 Notebook / 数据写入权限，无法写入 data_tools。')
-                request = self._body(name)
-                from demiflow.workbench.projects import definitions
-                with self._work():
-                    value = definitions.write_data_tool(root, path=request['path'], source=request['source'])
-                self._send(value)
-                return
             if name in {'project-create', 'project-register', 'project-remove', 'project-permissions','project-capabilities'}:
                 raise ForgeError('Project management requires a console endpoint', code='invalid_request')
             if name in development_http.POST_FIELDS:
@@ -1138,10 +1116,10 @@ class Handler(BaseHTTPRequestHandler):
                         'config_write' if name in {'flow-register','parameter-preview','parameters-update','flow-arguments-save','project-file-save','project-file-create'} else
                         'run_control' if name in {'run-cancel','run-reconcile','run-request-reconcile','workflow-cancel','workflow-reconcile'} else
                         'attach' if name=='run-attach' else 'run_submit')
-            if name not in {'inspect','plan-preview','plan-node-detail','plan-pipeline-source','audit-check','project-check','run-admission'} and not permissions[permission]:
+            if name not in {'inspect','plan-preview','plan-node-detail','plan-pipeline-source','project-check','run-admission'} and not permissions[permission]:
                 label = {'config_write': '文件与配置写入', 'run_submit': '管线运行', 'run_control': '管线停止与控制',
                          'attach': '保留结果为输入', 'analysis_execute': '运行 Notebook',
-                         'analysis_write': '保存 Notebook 与数据工具', 'case_annotate': 'Case 标注'}.get(permission, permission)
+                         'analysis_write': '保存 Notebook', 'case_annotate': 'Case 标注'}.get(permission, permission)
                 raise PermissionError(f'当前项目未开启「{label}」权限，请在右上角「项目设置」中开启。')
             request = self._body(name)
             if name == 'plan-pipeline-source':
@@ -1206,10 +1184,6 @@ class Handler(BaseHTTPRequestHandler):
                     authority = for_http(self.server, urlsplit(self.path).path, root, 'read')
                     authority.require(root, 'read')
                     value = project_ops.check_project(root, authority=authority.bootstrap())
-                elif name == 'audit-check':
-                    authority = run_authority(self.server, self.path, root, 'read')
-                    value = project_ops.audit_check(root, kind=request['kind'], expected_policy=request['expected_policy'],
-                                                    report_digest=request.get('digest'), authority=authority.bootstrap())
                 elif name in {'workflow-start', 'workflow-cancel', 'workflow-resume', 'workflow-reconcile'}:
                     from demiflow.workbench.workflows import manager as wf_mgr
                     inv = self.server.inventory()

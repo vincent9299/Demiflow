@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 import re
 from types import MappingProxyType
 
-from demiflow.forge.bridge.run_tools import OPERATIONS, OperationSpec
+from demiflow.forge.runtime.sandbox.run_tools import OPERATIONS, OperationSpec
 from demiflow.forge.schema import ForgeError
 
 
