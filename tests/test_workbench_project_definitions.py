@@ -174,22 +174,35 @@ def test_invalid_operator_exports_report_the_module(project,declaration):
     assert not any(d['symbol']=='ready' for d in index['definitions'])
 
 
-def test_data_tool_authoring_checks_exports_without_a_flow(project):
+def test_data_tools_leave_forge_and_the_panel_follows_their_vendored_package(project, tmp_path):
+    """v1.13 (owner decision 2): Forge no longer knows data_tools/. Existing tools move into the vendored
+    source package `data_tools`, so Notebooks keep `from data_tools...` and the read-only panel lists them."""
+    import shutil
     from demiflow.forge.pipeline_check import check_project
+    from demiflow.forge.runtime.env import packages
+    def stray(): return [d for d in check_project(project)['project_layout']['diagnostics'] if d['path']=='data_tools']
+    def listed(): return [(i['path'],i['symbol'],i['module'],i['origin']) for i in definitions.catalog(project,data_tools=True)['definitions']]
     directory=project/'data_tools'
     directory.mkdir()
     source=directory/'review.py'
-    path=source.relative_to(project).as_posix()
-    def check():
-        return check_project(project, paths=[path])
-    source.write_text('__demiflow_data_tools__ = ["review"]\ndef review():\n    pass\n')
-    valid=check()
-    assert valid['native_flow']['status']=='not_applicable'
-    assert valid['project_layout']['status']=='passed'
-    assert valid['definitions']==[dict(path=path,symbols=['review'],roles={'review':'view'},scope='definition')]
-    assert path in valid['basis']['sources']
     source.write_text('__demiflow_data_tools__ = ["typo"]\n')
-    assert check()['project_layout']['status']=='failed'
+    assert [d['path'] for d in definitions.catalog(project,data_tools=True)['diagnostics']]==['data_tools/review.py']
+    source.write_text('__demiflow_data_tools__ = ["review"]\ndef review():\n    pass\n')
+    assert listed()==[('data_tools/review.py','review','data_tools.review','project')]
+    assert [d['rule'] for d in stray()]==['DF-02']
+    staged=tmp_path/'staged'/'data_tools'
+    staged.mkdir(parents=True)
+    (staged/'__init__.py').write_text('')
+    shutil.copy(source,staged/'review.py')
+    pyproject=project/'pyproject.toml'
+    pyproject.write_text((pyproject.read_text() if pyproject.exists() else '')
+        +'\n[tool.demiflow.packages]\ndata_tools = {source = "vendored", path = "packages/data_tools"}\n')
+    assert packages.vendor(project,'data_tools',staged,allowed_roots=(tmp_path/'staged',))['status']=='vendored'
+    shutil.rmtree(directory)
+    assert not stray()
+    assert listed()==[('packages/data_tools/review.py','review','data_tools.review','project')]
+    item=definitions.catalog(project,data_tools=True)['definitions'][0]
+    assert definitions.read(project,data_tools=True,id=item['id'])['source'].startswith('def review')
 
 
 def test_malformed_presets_do_not_hide_the_annotation_tool(project):

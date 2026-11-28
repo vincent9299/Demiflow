@@ -188,7 +188,10 @@ def catalog(root, *, data_tools=False, include_platform=False):
     root, control, snapshot = ws.load_workspace(root)
     items, diagnostics, sources, total = [], [], {}, 0
     if data_tools:
-        groups = [(root, 'data_tool', [{'path': 'data_tools'}])]
+        # Existing data tools migrate into the vendored source package `data_tools`, still imported as
+        # `data_tools.*`; the read-only panel lists that package, or the old directory until it moves.
+        vendored = (root / 'packages' / 'data_tools').is_dir()
+        groups = [(root, 'data_tool', [{'path': 'packages/data_tools' if vendored else 'data_tools'}])]
         if include_platform:
             groups.append((PLATFORM_ROOT, 'data_tool', [
                 {'path': 'demiflow/workbench/notebooks/data.py'},
@@ -211,8 +214,9 @@ def catalog(root, *, data_tools=False, include_platform=False):
                     item.update(id=content_digest([relative, kind, item['symbol']]), path=relative,
                                 sha256=content_digest(item['source']), file_sha256=sources[relative])
                     if data_tools:
-                        item.update(origin='platform' if base == PLATFORM_ROOT else 'project',
-                                    module=_module_name(relative))
+                        project_tool = base != PLATFORM_ROOT
+                        importable = path.relative_to(root / 'packages') if project_tool and vendored else relative
+                        item.update(origin='project' if project_tool else 'platform', module=_module_name(importable))
                     item.pop('source')
                     item.pop('module_summary', None)
                     # Large Prompt bodies belong to the selected detail, never the index.
