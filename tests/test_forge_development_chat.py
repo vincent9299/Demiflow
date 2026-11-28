@@ -1360,3 +1360,24 @@ def test_automatic_grant_observes_and_reviews_edits_to_existing_root_files(tmp_p
         assert (auto / 'execute.py').read_text() == 'print("edited")\n'
     finally:
         service.close()
+
+
+def test_restart_records_unknown_cleanup_for_sessions_parked_by_a_dead_host(tmp_path):
+    root, path, _ = configuration(tmp_path)
+    service = Service(path)
+    sid = service.create('wfixture', root, 'parked', 'codex')['id']
+    turn, _ = service.store.submit('wfixture', sid, 's', 0, 'normal', root_identity(root), service.policy_hash)
+    service.store.update(turn['id'], launch_phase='claimed')
+    # The host parked this turn's live session and then died without closing it.
+    service.store.finish_provider(turn['id'], state='completed', cleanup='active', result=dict(cleanup='active'))
+    service.close()
+    service = Service(path)
+    try:
+        saved = service.store.turn(turn['id'])
+        assert saved['state'] == 'completed' and saved['cleanup'] == 'unknown'
+        assert json.loads(saved['result'])['cleanup'] == 'unknown'
+        assert not service.recover('wfixture', root, sid, 1)['recovery']['can_continue']
+        with pytest.raises(ForgeError, match='writer'):
+            service.start('wfixture', root, sid, 'next', 1, 'normal')
+    finally:
+        service.close()
