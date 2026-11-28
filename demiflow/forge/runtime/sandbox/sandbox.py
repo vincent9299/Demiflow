@@ -253,32 +253,51 @@ def specification(spec, command, env, cwd):
 
 
 class _SandboxPopen(subprocess.Popen):
-    """Ensure host kill()/terminate() reaps every descendant of the subreaper supervisor."""
+    """The sandbox supervisor: subreaper of every sandbox process, killing its domain on exit.
 
-    def _signal_domain(self, sig):
-        import signal as _signal
-        from demiflow.forge.process import descendants
-        for _ in range(2):
-            for child_pid in reversed(descendants(self.pid)):
-                try:
-                    os.kill(child_pid, sig)
-                except OSError:
-                    pass
-        try:
-            os.kill(self.pid, _signal.SIGKILL if sig == _signal.SIGKILL else sig)
-        except OSError:
-            pass
+    `cleanup` is 'active' until the supervisor exits, then 'complete' only when the
+    supervisor confirmed an empty domain (otherwise it exits 125 with a stderr marker;
+    125 also covers its limit stops) or kill() observed one while the supervisor still
+    lived; otherwise 'unconfirmed'. On SIGTERM (terminate) the supervisor kills, reaps
+    and reports its domain itself.
+    """
 
-    def terminate(self):
-        import signal as _signal
-        if self.poll() is None:
-            self._signal_domain(_signal.SIGTERM)
-        super().terminate()
+    _domain_empty = False
+
+    @property
+    def cleanup(self):
+        if self.returncode is None:
+            return 'active'
+        if self._domain_empty or (self.returncode >= 0 and self.returncode != 125):
+            return 'complete'
+        return 'unconfirmed'
 
     def kill(self):
+        """Let the supervisor stop its domain; force it only when it does not exit in time."""
         import signal as _signal
-        if self.poll() is None:
-            self._signal_domain(_signal.SIGKILL)
+        import time as _time
+        from demiflow.resources.process_observation import descendants, signal_owned
+        if self.poll() is not None:
+            return
+        self.send_signal(_signal.SIGTERM)
+        try:
+            self.wait(timeout=3)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        deadline = _time.monotonic() + 2
+        try:
+            # Orphans stay in the supervisor's tree only while it lives: empty the tree first.
+            while self.poll() is None:
+                signal_owned(self.pid, _signal.SIGKILL)
+                if all(row['state'] == 'Z' for row in descendants(self.pid).values()) and self.poll() is None:
+                    self._domain_empty = True
+                    break
+                if _time.monotonic() >= deadline:
+                    break
+                _time.sleep(.01)
+        except (OSError, RuntimeError):
+            pass  # a tree the host cannot observe leaves `cleanup` unconfirmed
         super().kill()
 
 

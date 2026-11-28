@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import shutil
 import stat
 import sys
 import threading
@@ -814,6 +815,73 @@ def test_subreaper_keeps_main_process_clean_and_reaps_orphan_grandchildren(mock_
     assert not _pid_alive(child_pid)
     assert not _pid_alive(subreaper_pid)
     # Idempotent close returns the confirmed cleanup status.
+    assert session.close() == 'complete'
+
+
+def test_concurrent_close_returns_the_one_observed_shutdown_result(
+    mock_agent_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A racing close() waits for the in-flight shutdown and never answers 'complete' by itself."""
+    session = open_session(SessionOptions(
+        project_root=mock_agent_env['project'],
+        role='developer',
+        mode='trusted_local',
+        agent='mock_agent_cli',
+        agent_config={'session_id': 'sess-close-race', 'model': 'mock-v1'},
+    ))
+    supervisor = session._supervisor  # type: ignore[attr-defined]
+    real_shutdown = supervisor.shutdown
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_unconfirmed_shutdown(**kwargs: Any) -> str:
+        entered.set()
+        assert release.wait(10)
+        real_shutdown(**kwargs)
+        return 'unconfirmed'  # as if a descendant outlived the reap deadline
+
+    monkeypatch.setattr(supervisor, 'shutdown', slow_unconfirmed_shutdown)
+    results: list[str] = []
+    first = threading.Thread(target=lambda: results.append(session.close()))
+    first.start()
+    try:
+        assert entered.wait(10)
+        second = threading.Thread(target=lambda: results.append(session.close()))
+        second.start()
+        second.join(0.3)
+        assert second.is_alive() and results == []
+    finally:
+        release.set()
+        first.join(10)
+    second.join(10)
+    assert results == ['unconfirmed', 'unconfirmed']
+    assert session.close() == 'unconfirmed'
+    assert session.cleanup_status == 'unconfirmed'
+    shutil.rmtree(session._temp_root, ignore_errors=True)  # type: ignore[attr-defined]  # kept while unconfirmed
+
+
+def test_close_nested_inside_its_own_shutdown_reports_unconfirmed(
+    mock_agent_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = open_session(SessionOptions(
+        project_root=mock_agent_env['project'],
+        role='developer',
+        mode='trusted_local',
+        agent='mock_agent_cli',
+        agent_config={'session_id': 'sess-close-nested', 'model': 'mock-v1'},
+    ))
+    driver = session._driver  # type: ignore[attr-defined]
+    real_close = driver.close
+    nested: list[str] = []
+
+    def close_from_inside() -> None:
+        nested.append(session.close())  # same thread: no shutdown result exists yet
+        real_close()
+
+    monkeypatch.setattr(driver, 'close', close_from_inside)
+    assert session.close() == 'complete'
+    assert nested == ['unconfirmed']
     assert session.close() == 'complete'
 
 

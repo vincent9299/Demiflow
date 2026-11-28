@@ -28,7 +28,7 @@ from demiflow.forge.development import (
     run_development_turn,
 )
 from demiflow.forge.development.state import claim_writer, start_writer, writer_key
-from demiflow.forge.process import descendants, process_identity
+from demiflow.forge.process import process_identity
 from demiflow.forge.runtime import session as _session_mod
 from demiflow.forge.runtime.sandbox import (
     build_development_sandbox_spec,
@@ -38,7 +38,7 @@ from demiflow.forge.runtime.sandbox import (
 from demiflow.forge.runtime.session import ManagedSession, SessionOptions
 from demiflow.forge.runtime.session.contracts import AgentEvent
 from demiflow.forge.schema import ForgeError
-from demiflow.resources.process_observation import unit_stopped
+from demiflow.resources.process_observation import descendants, unit_stopped
 from demiflow.workbench.conversations.common import (
     digest,
     directory_bytes,

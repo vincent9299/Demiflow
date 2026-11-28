@@ -26,7 +26,8 @@ LEAVES = {'resources', '_compat'}    # import no other demiflow package
 # (importer package, imported package) -> most private-name imports allowed.
 # 'root' is the top-level modules of ``demiflow/`` (errors, objects, cli, ...).
 PRIVATE_IMPORT_BUDGET = {
-    ('execution', 'lance'): 10, ('workbench', 'resources'): 4,
+    # ('workbench', 'resources') counts the reader's pidfd stop (_pidfd/_signal_fd) again, as on main (budget 8).
+    ('execution', 'lance'): 10, ('workbench', 'resources'): 6,
     ('execution', 'planning'): 5, ('execution', 'root'): 4, ('root', 'operator_llm'): 3,
     ('data', 'root'): 3, ('execution', 'operator_llm'): 3, ('execution', 'resources'): 3,
     ('data', 'execution'): 2, ('execution', 'services'): 2,

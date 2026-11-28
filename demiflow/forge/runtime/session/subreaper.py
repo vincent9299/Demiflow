@@ -715,7 +715,7 @@ class SubreaperSupervisor:
             if self._closed:
                 return self._last_cleanup if self._last_cleanup != 'active' else 'complete'
             self._closed = True
-            cleanup: CleanupStatus = 'unconfirmed'
+            cleanup: CleanupStatus = 'unconfirmed'  # also when the subreaper already exited unasked
             try:
                 if self._proc.poll() is None:
                     self._sock.settimeout(max(10.0, grace_seconds + reap_timeout + 5.0))
@@ -727,8 +727,6 @@ class SubreaperSupervisor:
                     reply, _ = _recv_frame(self._sock, max_fds=0)
                     if isinstance(reply, dict) and reply.get('cleanup') in ('complete', 'unconfirmed'):
                         cleanup = reply['cleanup']
-                else:
-                    cleanup = self._last_cleanup if self._last_cleanup in ('complete', 'unconfirmed') else 'complete'
             except (OSError, ValueError):
                 cleanup = self._last_cleanup if self._last_cleanup == 'complete' else 'unconfirmed'
             finally:
