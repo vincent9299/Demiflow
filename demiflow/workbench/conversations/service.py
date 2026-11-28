@@ -1223,6 +1223,7 @@ class Service:
                 operation=operation,
                 sandbox_deadline=sandbox_deadline,
                 min_remaining=min_rem,
+                lease_fd=lease_fd,
             )
             sup_pid = ctrl.bind_session(managed_session)
             self.store.claim_worker(tid, ctrl.epoch, unit_ident, process_identity(sup_pid))

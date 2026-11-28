@@ -6,6 +6,7 @@ from __future__ import annotations
 import ast
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -51,6 +52,7 @@ from demiflow.forge.runtime.session import (
 )
 from demiflow.forge.runtime.session.subreaper import _descendant_pids, get_child_subreaper
 from demiflow.forge.schema import ForgeError
+from demiflow.resources.process_observation import unit_stopped
 from demiflow.workbench.projects import registry as console
 from test_forge_run_faults import _first_committed, _slow
 from test_forge_runs import base, root, wait
@@ -788,7 +790,13 @@ def test_subreaper_keeps_main_process_clean_and_reaps_orphan_grandchildren(mock_
         agent='mock_agent_cli',
         agent_config={'session_id': 'sess-reap-check', 'model': 'mock-v1'},
     )
-    session = open_session(options)
+    lease_path = mock_agent_env['project'].parent / 'turn.unit'
+    lease = os.open(lease_path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    fcntl.flock(lease, fcntl.LOCK_SH)  # the caller's unit lease, as a Workbench turn holds it
+    info = os.fstat(lease)
+    lease_identity = dict(device=info.st_dev, inode=info.st_ino)
+    session = open_session(options, lease_fd=lease)
+    os.close(lease)  # from here only the dedicated subreaper holds it
     assert isinstance(session, ManagedSession)
     # Main process MUST still have PR_GET_CHILD_SUBREAPER == 0 while session is active.
     assert get_child_subreaper() == 0
@@ -807,9 +815,11 @@ def test_subreaper_keeps_main_process_clean_and_reaps_orphan_grandchildren(mock_
     assert _pid_alive(child_pid)
     # The orphaned detached grandchild must be reparented to the dedicated subreaper, NOT main process or init.
     assert _proc_ppid(grandchild_pid) == subreaper_pid
+    assert not unit_stopped(lease_path, lease_identity)  # an orphan still runs, so the lease is held
 
     cleanup = session.close()
     assert cleanup == 'complete'
+    assert unit_stopped(lease_path, lease_identity)  # released with the subreaper, after its whole tree
     assert get_child_subreaper() == 0
     assert not _pid_alive(grandchild_pid)
     assert not _pid_alive(child_pid)
@@ -921,8 +931,8 @@ def test_failed_open_reports_the_observed_cleanup_on_the_raised_error(
     subreapers: list[int] = []
     real_init = SubreaperSupervisor.__init__
 
-    def recorded_init(self: Any) -> None:
-        real_init(self)
+    def recorded_init(self: Any, **kwargs: Any) -> None:
+        real_init(self, **kwargs)
         subreapers.append(self.subreaper_pid)
 
     monkeypatch.setattr(_MockSessionDriver, 'start_or_resume', failed_handshake)
