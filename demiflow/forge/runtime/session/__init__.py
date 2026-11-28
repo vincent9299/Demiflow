@@ -32,12 +32,12 @@ def run_session_once(
     *,
     callbacks: SessionCallbacks | None = None,
 ) -> TurnResult:
-    with open_session(options, callbacks=callbacks) as session:
+    session = open_session(options, callbacks=callbacks)
+    try:
         result = session.send_turn(prompt, callbacks=callbacks)
-    if result.cleanup == 'active':
-        cleanup = getattr(session, 'cleanup_status', 'complete')
-        return replace(result, cleanup=cleanup)
-    return result
+    finally:
+        cleanup = session.close()  # the one-shot session's final, observed reaping result
+    return replace(result, cleanup=cleanup)
 
 
 def list_session_agents() -> tuple[str, ...]:

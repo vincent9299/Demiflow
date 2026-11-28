@@ -949,6 +949,27 @@ def test_failed_open_reports_the_observed_cleanup_on_the_raised_error(
     shutil.rmtree(roots[0])
 
 
+def test_run_session_once_reports_the_close_result_never_a_default(
+    mock_agent_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import demiflow.forge.runtime.session as session_package
+
+    opened: list[Any] = []
+    real_open = session_package.open_session
+    monkeypatch.setattr(session_package, 'open_session', lambda *a, **kw: opened.append(real_open(*a, **kw)) or opened[-1])
+    _unconfirmed_shutdowns(monkeypatch)
+    result = run_session_once(SessionOptions(
+        project_root=mock_agent_env['project'],
+        role='developer',
+        mode='trusted_local',
+        agent='mock_agent_cli',
+        agent_config={'session_id': 'sess-once', 'model': 'mock-v1'},
+    ), 'alpha')
+    assert not result.interrupted and result.cleanup == 'unconfirmed'
+    shutil.rmtree(opened[0]._temp_root)  # kept while unconfirmed
+
+
 @pytest.mark.parametrize('mode', ['trusted_local', 'restricted'])
 def test_open_session_reuses_same_process_and_session_id_across_multiple_turns(
     mock_agent_env: dict[str, Path],
