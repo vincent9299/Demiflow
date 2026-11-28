@@ -305,10 +305,10 @@ def test_codex_driver_live_session_turn_events_and_compaction(tmp_path):
         home=tmp_path / 'compact-home',
         cwd=project,
         session_id='thread-fixture',
-        launch_fn=lambda s: subprocess.Popen(
-            s.command,
-            cwd=s.cwd,
-            env=s.env,
+        launch_fn=lambda command, env, cwd: subprocess.Popen(
+            command,
+            cwd=cwd,
+            env=env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -785,10 +785,10 @@ def test_deepseek_driver_live_acp_session_and_compaction(tmp_path):
         home=tmp_path / 'ds-compact-home',
         cwd=project,
         session_id='session-live-1',
-        launch_fn=lambda s: subprocess.Popen(
-            s.command,
-            cwd=s.cwd,
-            env=s.env,
+        launch_fn=lambda command, env, cwd: subprocess.Popen(
+            command,
+            cwd=cwd,
+            env=env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

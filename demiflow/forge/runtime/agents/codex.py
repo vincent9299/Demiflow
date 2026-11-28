@@ -1,16 +1,17 @@
 """Codex app-server JSON-RPC adapter (`runtime.agents.codex`).
 
-Encapsulates Codex CLI version qualification, private HOME materialization (with inner
-sandbox fixed to `danger-full-access` and `mcp_servers={}`), JSON-RPC session/turn
-protocol driving, pre-tool approval normalization, steering, and native compaction.
+Encapsulates Codex CLI version detection and qualification, private or explicitly selected native
+HOME materialization (with inner sandbox fixed to `danger-full-access` and `mcp_servers={}`),
+JSON-RPC session/turn protocol driving, pre-tool approval normalization, steering, and native
+compaction.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
-import inspect
 import json
 import os
 from pathlib import Path
+import subprocess
 import time
 from typing import Any, Callable
 
@@ -28,7 +29,7 @@ from .contracts import (
     AgentSessionDriver,
     AgentTurnOutput,
 )
-from .versions import is_qualified, matches_user_agent
+from .versions import is_qualified, matches_user_agent, qualified_versions
 
 READONLY_SYSTEM_INSTRUCTIONS = (
     '[READ-ONLY REVIEW MODE] You are running in read-only inspection/review mode. '
@@ -114,19 +115,31 @@ def _extract_boundary(
     return boundary, dict(config)
 
 
-def _invoke_launch_fn(launch_fn: Callable[..., Any], launch_spec: AgentLaunchSpec) -> Any:
+def _native_codex_home() -> Path:
+    """The user's own Codex home, as the Codex CLI resolves it."""
+    codex_home = os.environ.get('CODEX_HOME')
+    if codex_home and Path(codex_home).is_absolute():
+        return Path(codex_home).absolute()
+    return (Path.home() / '.codex').absolute()
+
+
+def _detect_version(config: dict[str, Any]) -> str:
+    """Ask the installed executable for its version and return it only when it is qualified."""
+    executable = config['executable']
+    command = [config['node'], executable, '--version'] if config.get('node') else [executable, '--version']
     try:
-        sig = inspect.signature(launch_fn)
-        params = [
-            p for p in sig.parameters.values()
-            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-        ]
-        has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
-        if not has_varargs and len(params) == 3:
-            return launch_fn(launch_spec.command, launch_spec.env, launch_spec.cwd)
-    except (TypeError, ValueError):
-        pass
-    return launch_fn(launch_spec)
+        probe = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        reject('Codex version detection failed: ' + type(exc).__name__, 'inspection_incomplete')
+    reported = (probe.stdout or '')[:4096]
+    detected = next(
+        (version for version in qualified_versions('codex')
+         if matches_user_agent('codex', reported, expected_version=version)),
+        None,
+    )
+    if probe.returncode != 0 or detected is None:
+        reject('Codex version has not been qualified', 'inspection_incomplete')
+    return detected
 
 
 class CodexProtocol:
@@ -187,12 +200,13 @@ class CodexProtocol:
     def open(self, instructions: str = '') -> str:
         params: dict[str, Any] = dict(
             cwd=self.project['root'],
-            model=self.config['model'],
             approvalPolicy='on-request',
             approvalsReviewer='user',
             sandbox='danger-full-access',
             developerInstructions=instructions,
         )
+        if self.config.get('model'):
+            params['model'] = self.config['model']
         if self.config.get('base_url') or self.config.get('_boundary'):
             params['modelProvider'] = 'devchat'
         if self.thread:
@@ -207,7 +221,9 @@ class CodexProtocol:
         return self.transport.request('thread/start', params)
 
     def opened(self, result: dict[str, Any]) -> str:
-        if result.get('cwd') != self.project['root'] or result.get('model') != self.config['model']:
+        if result.get('cwd') != self.project['root'] or (
+            self.config.get('model') and result.get('model') != self.config['model']
+        ):
             reject('Provider effective cwd/model differs from the authorized request')
         if result.get('approvalPolicy') != 'on-request' or result.get('sandbox', {}).get('type') != 'dangerFullAccess':
             reject('Provider effective permission policy differs from explicit dangerFullAccess mode')
@@ -215,16 +231,15 @@ class CodexProtocol:
         return self.thread
 
     def start(self, message: str, submission: str) -> str:
-        return self.transport.request(
-            'turn/start',
-            dict(
-                threadId=self.thread,
-                input=[dict(type='text', text=message)],
-                clientUserMessageId=submission,
-                effort=self.config.get('effort', 'xhigh'),
-                model=self.config['model'],
-            ),
+        params: dict[str, Any] = dict(
+            threadId=self.thread,
+            input=[dict(type='text', text=message)],
+            clientUserMessageId=submission,
+            effort=self.config.get('effort', 'xhigh'),
         )
+        if self.config.get('model'):
+            params['model'] = self.config['model']
+        return self.transport.request('turn/start', params)
 
     def steer(self, message: str, submission: str) -> str:
         return self.transport.request(
@@ -508,12 +523,13 @@ class CodexCompactProtocol(CodexProtocol):
         params: dict[str, Any] = dict(
             threadId=self.thread,
             cwd=self.project['root'],
-            model=self.config['model'],
             excludeTurns=True,
             approvalPolicy='on-request',
             approvalsReviewer='user',
             sandbox='danger-full-access',
         )
+        if self.config.get('model'):
+            params['model'] = self.config['model']
         if self.config.get('base_url') or self.config.get('_boundary'):
             params['modelProvider'] = 'devchat'
         return self.transport.request('thread/resume', params)
@@ -840,12 +856,11 @@ class CodexAdapter(AgentAdapter):
     )
 
     def default_private_read_paths(self, config: dict[str, Any] | None = None) -> tuple[Path, ...]:
-        paths: list[Path] = [(Path.home() / '.codex').absolute()]
-        codex_home = os.environ.get('CODEX_HOME')
-        if codex_home and Path(codex_home).is_absolute():
-            extra = Path(codex_home).absolute()
-            if extra not in paths:
-                paths.append(extra)
+        # The effective Codex home comes first: it holds the native login and configuration.
+        paths: list[Path] = [_native_codex_home()]
+        default_home = (Path.home() / '.codex').absolute()
+        if default_home not in paths:
+            paths.append(default_home)
         return tuple(paths)
 
     def runtime_paths(self, config: dict[str, Any]) -> tuple[Path, ...]:
@@ -876,27 +891,35 @@ class CodexAdapter(AgentAdapter):
     def validate_installation(self, config: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(config, dict):
             reject('Codex configuration must be a mapping', 'invalid_request')
-        for key in ('executable', 'version', 'model'):
-            if not isinstance(config.get(key), str) or not config[key].strip():
-                reject(f'Codex configuration requires non-empty {key}', 'invalid_request')
+        if not isinstance(config.get('executable'), str) or not config['executable'].strip():
+            reject('Codex configuration requires non-empty executable', 'invalid_request')
         exe = Path(config['executable'])
         if not exe.is_absolute() or not exe.is_file():
             reject('Codex executable must be an installed absolute path', 'inspection_incomplete')
-        if not is_qualified(self.name, config['version']):
-            reject('Codex version has not been qualified', 'inspection_incomplete')
-        text(config['model'], 128)
-        effort = config.get('effort', 'xhigh')
-        if effort not in {'low', 'medium', 'high', 'xhigh'}:
-            reject('Unsupported Codex reasoning effort', 'invalid_request')
         if config.get('node'):
             node = Path(config['node'])
             if not node.is_absolute() or not node.is_file():
                 reject('Configured Codex node executable must be an installed absolute path', 'inspection_incomplete')
+        # Admission always qualifies the version: the configured one, or the one the executable reports.
+        version = config.get('version')
+        if version is None:
+            version = _detect_version(config)
+        elif not isinstance(version, str) or not is_qualified(self.name, version):
+            reject('Codex version has not been qualified', 'inspection_incomplete')
+        # Without an explicit model the native configuration selects it; app-server reports the effective one.
+        model = config.get('model')
+        if model is not None:
+            if not isinstance(model, str) or not model.strip():
+                reject('Codex configuration requires non-empty model', 'invalid_request')
+            text(model, 128)
+        effort = config.get('effort', 'xhigh')
+        if effort not in {'low', 'medium', 'high', 'xhigh'}:
+            reject('Unsupported Codex reasoning effort', 'invalid_request')
         return {
             'agent': self.name,
             'executable': str(exe.resolve()),
-            'version': config['version'],
-            'model': config['model'],
+            'version': version,
+            'model': model or '',
         }
 
     def prepare_launch(
@@ -918,30 +941,48 @@ class CodexAdapter(AgentAdapter):
                 reject('Project Codex configuration requires a reviewed isolated profile')
         if not isinstance(config.get('executable'), str) or not config['executable']:
             reject('Codex configuration requires executable', 'invalid_request')
-        text(config.get('model'), 128)
+        if config.get('model') is not None:
+            text(config['model'], 128)
         if 'version' in config and config['version'] is not None and not is_qualified(self.name, config['version']):
             reject('Codex version has not been qualified', 'inspection_incomplete')
 
         boundary, clean_cfg = _extract_boundary(config, model_boundary)
+        # A caller (the terminal) may explicitly select the user's own Codex installation instead of a
+        # private home: its login and configuration in CODEX_HOME and its process environment.
+        native = bool(clean_cfg.get('_native_home'))
+        if native and boundary is not None:
+            reject('The native Codex home cannot be combined with a fixed model channel', 'invalid_request')
         home = Path(home)
         home.mkdir(parents=True, mode=0o700, exist_ok=True)
-        codex_home = home / 'codex'
-        codex_home.mkdir(mode=0o700, exist_ok=True)
+        if native:
+            codex_home = _native_codex_home()
+        else:
+            codex_home = home / 'codex'
+            codex_home.mkdir(mode=0o700, exist_ok=True)
         (home / 'tmp').mkdir(mode=0o700, exist_ok=True)
         (home / 'tool-home').mkdir(mode=0o700, exist_ok=True)
 
-        env: dict[str, str] = dict(
-            PATH=str(Path(clean_cfg['executable']).parent) + ':/usr/local/bin:/usr/bin:/bin',
-            HOME=str(home),
-            CODEX_HOME=str(codex_home),
-            TMPDIR=str(home / 'tmp'),
-            LANG='C.UTF-8',
-            TOKIO_WORKER_THREADS='2',
-            RAYON_NUM_THREADS='2',
-            OMP_NUM_THREADS='2',
-            OPENBLAS_NUM_THREADS='2',
-            DEMIFLOW_AGENT_ROLE=role,
-        )
+        executable_dir = str(Path(clean_cfg['executable']).parent)
+        if native:
+            env: dict[str, str] = dict(os.environ)
+            env.update(
+                PATH=executable_dir + os.pathsep + os.environ.get('PATH', '/usr/bin:/bin'),
+                CODEX_HOME=str(codex_home),
+                DEMIFLOW_AGENT_ROLE=role,
+            )
+        else:
+            env = dict(
+                PATH=executable_dir + ':/usr/local/bin:/usr/bin:/bin',
+                HOME=str(home),
+                CODEX_HOME=str(codex_home),
+                TMPDIR=str(home / 'tmp'),
+                LANG='C.UTF-8',
+                TOKIO_WORKER_THREADS='2',
+                RAYON_NUM_THREADS='2',
+                OMP_NUM_THREADS='2',
+                OPENBLAS_NUM_THREADS='2',
+                DEMIFLOW_AGENT_ROLE=role,
+            )
         if role == 'readonly':
             env['DEMIFLOW_READONLY'] = '1'
         if boundary is None:
@@ -973,7 +1014,6 @@ class CodexAdapter(AgentAdapter):
             shell_env.update(PATH=str(Path(eff_shim)) + ':' + shell_env['PATH'])
 
         values: dict[str, Any] = {
-            'model': clean_cfg['model'],
             'model_reasoning_effort': clean_cfg.get('effort', 'xhigh'),
             'approval_policy': 'on-request',
             'approvals_reviewer': 'user',
@@ -995,6 +1035,10 @@ class CodexAdapter(AgentAdapter):
             'mcp_servers': {},
             'plugins': {},
         }
+        if clean_cfg.get('model'):
+            values = {'model': clean_cfg['model'], **values}
+        if clean_cfg.get('profile'):
+            values['profile'] = text(clean_cfg['profile'], 128)
 
         if clean_cfg.get('base_url') or boundary is not None:
             values['model_provider'] = 'devchat'
@@ -1034,8 +1078,8 @@ class CodexAdapter(AgentAdapter):
             private_home=home,
             private_read_paths=self.default_private_read_paths(clean_cfg),
             runtime_paths=self.runtime_paths(clean_cfg),
-            model=clean_cfg['model'],
-            version=str(clean_cfg.get('version', '')),
+            model=str(clean_cfg.get('model') or ''),
+            version=str(clean_cfg.get('version') or ''),
         )
 
     def create_driver(
@@ -1068,7 +1112,7 @@ class CodexAdapter(AgentAdapter):
     ) -> dict[str, Any]:
         sid = text(session_id, 256)
         launch_spec = self.prepare_launch(config, home=Path(home), cwd=Path(cwd), role='readonly')
-        process = _invoke_launch_fn(launch_fn, launch_spec)
+        process = launch_fn(launch_spec.command, launch_spec.env, launch_spec.cwd)
         limits = config.get('_limits') or _TransportLimits()
         transport = Transport(process, limits, acp=False)
         eff_cfg = dict(config)

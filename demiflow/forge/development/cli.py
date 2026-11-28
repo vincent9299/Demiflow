@@ -27,6 +27,7 @@ from ..runtime.session import (
     all_session_private_paths,
     list_session_agents,
     resolve_session_agent,
+    session_agent_private_paths,
     session_agent_runtime_paths,
     validate_session_agent,
 )
@@ -93,8 +94,11 @@ def agent_binding(
     validate_session_agent(provider, cfg)
 
     info = exe_path.stat()
-    private_reads = all_session_private_paths({provider: cfg}) if provider in registered else ()
+    # Pin the selected agent's own home: the first private path it declares (a directory, or a file in it).
+    private_reads = session_agent_private_paths(provider, cfg) if provider in registered else ()
     home_dir = Path(private_reads[0]).resolve() if private_reads else (Path.home() / f'.{provider}').resolve()
+    if home_dir.is_file():
+        home_dir = home_dir.parent
     cfg_digest: dict[str, str] = {}
     if not restricted and home_dir.is_dir():
         for cand in sorted(home_dir.glob('*.toml'))[:4]:
@@ -280,6 +284,10 @@ def _run_cli_session(
             author_spec = None
             author_cfg = dict(settings)
             author_cfg['executable'] = binding['executable']
+            if not settings:
+                # Without host provider settings the terminal runs the author on its own native installation
+                # (login, configuration and profile), as a direct terminal invocation of that CLI would.
+                author_cfg['_native_home'] = True
             if profile:
                 author_cfg['profile'] = profile
             if binding.get('model'):

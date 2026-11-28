@@ -61,7 +61,10 @@ def test_twenty_eight_targets_all_receive_citations_and_one_candidate(tmp_path):
     result = review_project(tmp_path, goal='Keep every source covered', paths=paths, reviewer=reviewer)
     assert result['status'] == 'passed' and result['complete'] and result['current']
     assert {row['path'] for row in result['checks']} == set(paths)
-    assert len(calls) == 3
+    # v1.13: one read-only review covers the whole candidate; every target is supplied and cited.
+    supplied = json.loads(calls[0].split('\n\n')[-1])['files']
+    assert {path for path, item in supplied.items() if item['role'] == 'target'} == set(paths)
+    assert len(calls) == 1 and len(result['units']) == 1
     assert result['budget']['calls'] == 34 - len(calls)
 
 
@@ -110,22 +113,22 @@ def test_shared_flow_dependency_findings_are_deduplicated_across_units(tmp_path)
         )
         register_flow(root, name + ':run')
         paths.append(name)
-    repeated = []
+    calls = []
 
     def reviewer(prompt):
+        calls.append(prompt)
         response = response_for(prompt)
-        cited = next((check for check in response['report']['checks'] if check['path'] == shared), None)
-        if cited:
-            repeated.append(cited)
-            response['report']['findings'] = [dict(
-                cited, severity='blocking', trigger='input row',
-                impact='Incorrect value', suggestion='Fix the shared mapping; review unit ' + str(len(repeated)),
-            )]
+        cited = next(check for check in response['report']['checks'] if check['path'] == shared)
+        # Every dependent flow repeats the same shared defect; only the advice wording differs.
+        response['report']['findings'] = [dict(
+            cited, severity='blocking', trigger='input row',
+            impact='Incorrect value', suggestion='Fix the shared mapping for ' + flow,
+        ) for flow in paths[1:]]
         return response
 
     result = review_project(root, goal='All flows preserve the correct value', paths=paths, reviewer=reviewer)
     assert result['status'] == 'invalid' and result['complete'] and result['current']
-    assert len(repeated) >= 2 and len(result['findings']) == 1
+    assert len(calls) == 1 and len(result['findings']) == 1
     assert set(paths) <= {check['path'] for check in result['checks']}
 
 
@@ -195,12 +198,15 @@ def cli_project(tmp_path):
     )
     register_flow(root, 'flows/main.py:run')
     author = tmp_path / 'author'
-    # Codex app-server protocol double. The adapter launches it with its own minimal environment, so the
-    # test controls (call log, uncertain-delivery switch) live next to the script.
+    # Codex app-server protocol double; it reports a qualified version for admission. The test controls
+    # (call log, uncertain-delivery switch) live next to the script, independent of the launch environment.
     author.write_text('#!' + sys.executable + '\n' + textwrap.dedent('''
         import json, sys
         from pathlib import Path
 
+        if '--version' in sys.argv:
+            print('codex-cli 0.164.0')
+            raise SystemExit(0)
         here = Path(__file__).resolve().parent
         sid = '11111111-2222-3333-4444-555555555555'
 
@@ -248,8 +254,9 @@ def cli_project(tmp_path):
                     assert params['threadId'] == sid
                 resumed_state = method == 'thread/resume'
                 cwd_path = Path(params['cwd'])
-                reply(msg, {'cwd': params['cwd'], 'model': params['model'], 'approvalPolicy': 'on-request',
-                            'sandbox': {'type': 'dangerFullAccess'}, 'thread': {'id': sid}})
+                reply(msg, {'cwd': params['cwd'], 'model': params.get('model', 'native-default'),
+                            'approvalPolicy': 'on-request', 'sandbox': {'type': 'dangerFullAccess'},
+                            'thread': {'id': sid}})
             elif method == 'turn/start':
                 apply_edit(resumed_state, params['input'][0]['text'], cwd_path)
                 resumed_state = True
@@ -342,9 +349,6 @@ main()
         marker.touch()
     else:
         marker.unlink(missing_ok=True)
-    # Codex is admitted only as a qualified app-server version, declared in the host provider settings.
-    providers = author.parent / 'providers.json'
-    providers.write_text(json.dumps({'providers': {'codex': dict(executable=str(author), version='0.164.0', model='fixture')}}))
     env = dict(
         os.environ,
         DEMIFLOW_FORGE_REVIEW_CONFIG=str(config),
@@ -360,7 +364,6 @@ main()
             '--root', str(root),
             '--state-dir', str(state),
             '--executable', str(author),
-            '--model-config', str(providers),
             '--mode', 'trusted_local',
             '--json',
             *options,

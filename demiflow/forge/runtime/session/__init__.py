@@ -54,6 +54,11 @@ def all_session_private_paths(
     return tuple(str(p) for p in all_agent_private_paths(providers_config))
 
 
+def session_agent_private_paths(name: str, config: dict[str, Any] | None = None) -> tuple[str, ...]:
+    """Host-private paths declared by the named agent for its configuration."""
+    return tuple(str(p) for p in get_adapter(name).default_private_read_paths(config))
+
+
 def session_agent_capabilities(name: str) -> AgentCapabilities | None:
     if name in list_adapters():
         return get_adapter(name).capabilities
@@ -104,6 +109,7 @@ __all__ = [
     'resolve_session_agent',
     'run_session_once',
     'session_agent_capabilities',
+    'session_agent_private_paths',
     'session_agent_runtime_paths',
     'validate_session_agent',
 ]

@@ -48,10 +48,14 @@ def test_authorized_vendor_survives_two_public_terminal_turns(tmp_path, monkeypa
     with (root / 'pyproject.toml').open('a') as config:
         config.write('samplelib = {source="vendored", path="packages/samplelib"}\n')
     source = package(tmp_path / 'upstream' / 'samplelib')
-    # Codex app-server protocol double: it acknowledges the turn, performs the goal, then completes it.
+    # Codex app-server protocol double: it reports a qualified version, acknowledges the turn, performs the
+    # goal, then completes it.
     author = tmp_path / 'author'
     author.write_text(f'''#!{sys.executable}
 import json, os, subprocess, sys
+if "--version" in sys.argv:
+    print("codex-cli 0.164.0")
+    raise SystemExit(0)
 assert "FORGE_TEST_HOST_ONLY" not in os.environ
 def reply(msg, result):
     print(json.dumps({{"id": msg["id"], "result": result}}), flush=True)
@@ -68,7 +72,7 @@ for line in sys.stdin:
         reply(msg, {{"config": {{"features": {{"apps": False, "hooks": False, "multi_agent": False, "multi_agent_v2": False}},
                                 "shell_environment_policy": {{"inherit": "none"}}, "web_search": "disabled"}}}})
     elif method == "thread/start":
-        reply(msg, {{"cwd": params["cwd"], "model": params["model"], "approvalPolicy": "on-request",
+        reply(msg, {{"cwd": params["cwd"], "model": params.get("model", "native-default"), "approvalPolicy": "on-request",
                     "sandbox": {{"type": "dangerFullAccess"}}, "thread": {{"id": "fixture-session"}}}})
     elif method == "turn/start":
         reply(msg, {{"turn": {{"id": "turn-1"}}}})
@@ -81,20 +85,12 @@ for line in sys.stdin:
         announce("turn/completed", {{"turn": {{"id": "turn-1", "status": "completed"}}}})
 ''')
     author.chmod(0o755)
-    # Codex runs only as a qualified app-server version; restricted inference uses a fixed model channel
-    # (a local test endpoint that this offline double never calls).
-    providers = tmp_path / 'providers.json'
-    providers.write_text(json.dumps({'providers': {'codex': dict(
-        executable=str(author), version='0.164.0', model='fixture',
-        base_url='http://127.0.0.1:9/v1', credential_env='FORGE_TEST_MODEL_TOKEN',
-    )}}))
-    monkeypatch.setenv('FORGE_TEST_MODEL_TOKEN', 'fixture')
     monkeypatch.setenv('FORGE_TEST_HOST_ONLY', 'fixture')
     runner = CliRunner()
     for goal in ('acquire the package', 'read the existing package'):
         result = runner.invoke(main, ['forge', 'develop', '--root', str(root), '--state-dir', str(tmp_path / goal),
-            '--executable', str(author), '--model-config', str(providers), '--python', sys.executable,
-            '--read-root', str(source), '--goal', goal, '--no-review', '--json'])
+            '--executable', str(author), '--python', sys.executable, '--read-root', str(source),
+            '--goal', goal, '--no-review', '--json'])
         assert result.exit_code == 0, result.output
         answer = json.loads(result.output)
         assert answer['author']['completed'] and answer['author']['cleanup'] == 'complete', answer
@@ -136,7 +132,7 @@ def test_restricted_terminal_network_is_off_without_a_model_channel(tmp_path, mo
         def send_turn(self, prompt, *, callbacks=None, timeout_seconds=None):
             return TurnResult(
                 session_id='fixture',
-                agent_name='generic_cli',
+                agent_name='codex',
                 model='',
                 output_text='ok',
             )
@@ -151,10 +147,12 @@ def test_restricted_terminal_network_is_off_without_a_model_channel(tmp_path, mo
 
     monkeypatch.setattr(dev_cli_mod, 'backend_readiness', lambda: {'available': True})
     monkeypatch.setattr(dev_cli_mod, 'open_author_session', fake_open_author_session)
-    # An offline executable without host provider settings: Codex requires a qualified version from those
-    # settings, so the generic CLI adapter (version optional) exercises this path.
+    # Admission asks the offline executable for its version.
+    codex = tmp_path / 'codex'
+    codex.write_text(f'#!{sys.executable}\nprint("codex-cli 0.164.0")\n')
+    codex.chmod(0o755)
     result = CliRunner().invoke(main, ['forge','develop','--root',str(root),'--state-dir',str(tmp_path/'state'),
-        '--agent','generic_cli','--executable',sys.executable,'--python',sys.executable,'--goal','check','--json',
+        '--executable',str(codex),'--python',sys.executable,'--goal','check','--json',
         *(['--read-root', str(reference)] if limited else [])])
     assert result.exit_code == 0, result.output
     spec, = seen
@@ -467,12 +465,15 @@ def test_configured_native_author_uses_host_model_channel(tmp_path, monkeypatch)
     thread.start()
     monkeypatch.setenv('FORGE_UPSTREAM_FIXTURE', 'host-fixture')
     cfg = tmp_path / 'host.json'
-    cfg.write_text(json.dumps({'providers': {'codex': dict(model='test-model', version='0.164.0',
-        credential_env='FORGE_UPSTREAM_FIXTURE', base_url=f'http://127.0.0.1:{server.server_port}/v1')}}))
-    # Codex app-server protocol double that calls its model through the fixed channel during the turn.
+    cfg.write_text(json.dumps({'providers': {'codex': dict(model='test-model', credential_env='FORGE_UPSTREAM_FIXTURE',
+        base_url=f'http://127.0.0.1:{server.server_port}/v1')}}))
+    # Codex app-server protocol double that reports its version and calls its model through the fixed channel.
     author = tmp_path / 'native'
     author.write_text(f'''#!{sys.executable}
 import json, os, sys, urllib.request
+if "--version" in sys.argv:
+    print("codex-cli 0.164.0")
+    raise SystemExit(0)
 assert 'FORGE_UPSTREAM_FIXTURE' not in os.environ
 endpoint = 'http://' + os.environ['DEMIFLOW_MODEL_ENDPOINT'] + '/v1'
 assert any(endpoint in option for option in sys.argv)
