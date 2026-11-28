@@ -28,6 +28,14 @@ def setup(tmp_path):
     return root,path,service,settings,inventory
 
 
+def forge_write_scope(root, grant, home):
+    """OS scope the Forge sandbox derives for a grant; Workbench never scans for write grants."""
+    from demiflow.forge.runtime.sandbox.policy import build_development_sandbox_spec
+    home.mkdir(mode=0o700, exist_ok=True)
+    return build_development_sandbox_spec(root, writes=grant['writes'], kind=grant['kind'],
+                                          phase=grant['phase'], private_home=home)
+
+
 def test_save_inherits_registered_and_new_projects_without_touching_sources(tmp_path):
     root,path,service,settings,inventory=setup(tmp_path)
     try:
@@ -42,7 +50,11 @@ def test_save_inherits_registered_and_new_projects_without_touching_sources(tmp_
         inventory['projects']['wnew']={'root':str(other)}
         assert service.capabilities('wnew',other)['start']
         grant=service.project('wnew',other)
-        assert 'main.py' in grant['writes'] and 'AGENTS.md' not in grant['writes']
+        # The implementation turn writes the whole project root (main.py included);
+        # control files stay protected and never enter the automatic grant.
+        scope=forge_write_scope(other,grant,tmp_path/'wnew-home')
+        assert scope.write_policy=='project_root' and scope.write_paths==(str(other),)
+        assert str(other/'AGENTS.md') in scope.protected_paths and 'AGENTS.md' not in grant['writes']
         assert service.current_hash('wfixture',root)==original
         with pytest.raises(ForgeError):service.create('outsider',other,'bad','codex')
         with pytest.raises(ForgeError):service.create('wnew',root,'bad','codex')
@@ -131,16 +143,20 @@ def test_automatic_scope_preserves_nested_data_and_notebooks(tmp_path):
     (src/'app.py').write_text('x=1')
     (src/'models').mkdir()
     grant=automatic_project(root)
-    assert set(grant['protected'])=={'src/data','src/result.ipynb','src/AGENTS.md'}
-    assert grant['writes'] == ['src/app.py', 'src/models']
-    assert 'src' in grant['watch']
-    from demiflow.forge.sandbox.sandbox import SandboxSpec, specification
-    home = tmp_path / 'private'; home.mkdir(mode=0o700)
-    spec = SandboxSpec(read_paths=(str(root),), runtime_paths=('/usr', '/lib', '/lib64'),
-                       write_paths=tuple(str(root / path) for path in grant['writes']),
-                       protected_paths=tuple(str(root / path) for path in grant['protected']), private_home=str(home))
-    assert specification(spec, ['/usr/bin/true'], {}, root)['source_roots'] == [
-        str(src/'app.py'), str(src/'models')]
+    # v1.13: Workbench does not walk the project to split per-file grants around nested
+    # data, notebooks or caches; the grant names the existing source directory.
+    assert grant['writes']==['src'] and 'src' in grant['watch'] and 'protected' not in grant
+    # Forge derives one project-root write scope, so no per-path source roots reach the OS;
+    # nested notebooks are ordinary project files under the thin project-root sandbox.
+    from demiflow.forge.runtime.sandbox.sandbox import specification
+    scope=forge_write_scope(root,grant,tmp_path/'private')
+    assert scope.write_policy=='project_root' and scope.write_paths==(str(root),)
+    assert specification(scope,['/usr/bin/true'],{},root)['source_roots']==[]
+    # Nested business data and bytecode caches never enter the observed change set.
+    from demiflow.forge.source_snapshot import capture
+    observed=capture(root,grant['watch'])
+    assert 'src/app.py' in observed
+    assert not any(p.startswith('src/data') or '__pycache__' in p for p in observed)
 
 
 def test_automatic_scope_allows_business_configs_and_blocks_control_and_data(tmp_path):
@@ -157,20 +173,35 @@ def test_automatic_scope_allows_business_configs_and_blocks_control_and_data(tmp
     (root / 'parameters/default.yaml').write_text('limit: 5\n')
     (root / 'configs/model.yaml').write_text('model: demo\n')
     (root / 'flows/main.py').write_text('def run(): return 1\n')
+    (root / 'README.md').write_text('# demo\n')
+    (root / 'pyproject.toml').write_text('[project]\nname = "demo"\n')
+    (root / 'data/raw.csv').write_text('id\n1\n')
+    (root / 'runs/run.json').write_text('{}')
+    (root / 'notebooks/explore.ipynb').write_text('{}')
     grant = automatic_project(root)
-    writes = set(grant['writes'])
-    assert {'deployment.json', 'execute.py', 'parameters', 'configs', 'flows', 'operators', 'prompts', 'tests', 'docs'} <= writes
+    # The grant names the existing fixed source entries by name; nothing is scanned.
+    assert grant['writes'] == ['README.md', 'configs', 'docs', 'flows', 'operators', 'parameters', 'prompts',
+                               'pyproject.toml', 'tests']
     for forbidden in ('workspace.json', 'AGENTS.md', 'PIPELINE_SPEC.md', 'runs', 'notebooks', 'data', 'review.ipynb'):
-        assert forbidden not in writes
-        assert not any(w.startswith(forbidden + '/') for w in writes)
-    # Bytecode caches created during runs/tests must not pollute change observation.
+        assert forbidden not in grant['writes'] and forbidden not in grant['watch']
+        assert not any(w.startswith(forbidden + '/') for w in grant['writes'])
+    # Forge derives the OS write scope: the project root for this implementation grant,
+    # so top-level business configs and scripts stay writable; control files stay protected.
+    scope = forge_write_scope(root, grant, tmp_path / 'home')
+    assert scope.write_policy == 'project_root' and scope.write_paths == (str(root),)
+    assert {str(root / name) for name in ('workspace.json', 'AGENTS.md', 'PIPELINE_SPEC.md')} <= set(scope.protected_paths)
+    for business in ('deployment.json', 'execute.py', 'parameters/default.yaml', 'configs/model.yaml', 'flows/main.py'):
+        assert not any((root / business).is_relative_to(path) for path in scope.protected_paths)
+    # Control files, data, run results, notebooks and bytecode caches stay outside change observation.
     from demiflow.forge.source_snapshot import capture
     cache = root / 'flows/__pycache__'
     cache.mkdir()
     (cache / 'main.cpython-310.pyc').write_bytes(b'pyc')
-    snap = capture(root, ['flows'])
-    assert 'flows/main.py' in snap
+    snap = capture(root, grant['watch'])
+    assert 'flows/main.py' in snap and 'parameters/default.yaml' in snap
     assert not any('__pycache__' in p or p.endswith('.pyc') for p in snap)
+    for forbidden in ('workspace.json', 'AGENTS.md', 'PIPELINE_SPEC.md', 'runs', 'notebooks', 'data', 'review.ipynb'):
+        assert not any(p == forbidden or p.startswith(forbidden + '/') for p in snap)
 
 
 def test_project_git_changes_and_file_diff(tmp_path):
@@ -207,9 +238,9 @@ def test_project_git_changes_and_file_diff(tmp_path):
 def test_per_project_python_configuration_is_readonly_and_configurable(tmp_path):
     import sys
     from demiflow.workbench.projects import registry
-    from demiflow.workbench.conversations.execution import runtime_paths
-    from demiflow.workbench.conversations.deepseek import DeepSeek
-    from demiflow.workbench.conversations.codex import Codex
+    from demiflow.forge.runtime.agents import get_adapter
+    from demiflow.forge.runtime.env import python_runtime_dirs, validate_python_executable
+    from demiflow.forge.runtime.sandbox.policy import default_runtime_paths
     proj = tmp_path / 'proj_a'
     proj.mkdir()
     reg = tmp_path / 'registry.json'
@@ -235,25 +266,26 @@ def test_per_project_python_configuration_is_readonly_and_configurable(tmp_path)
     # Disable python explicitly ('').
     res3 = registry.set_python(reg, wid, expected=loaded2['digest'], python='')
     assert res3['python'] == ''
-    # Verify runtime_paths mounts custom venv prefix read-only.
-    rp = runtime_paths({'executable': sys.executable}, project_python=str(custom_py))
-    assert str(tmp_path / 'custom_venv') in rp
-    assert str(venv_bin) in rp
-    # Verify DeepSeek & Codex prepend configured python bin and shim bin to PATH.
+    # Verify the Forge sandbox mounts the custom venv prefix read-only.
+    rp = default_runtime_paths(executable=sys.executable,
+                               extra_paths=python_runtime_dirs(validate_python_executable(str(custom_py))))
+    assert str((tmp_path / 'custom_venv').resolve()) in rp
+    assert str(venv_bin.resolve()) in rp
+    # Verify the DeepSeek & Codex adapters prepend the configured python bin to PATH.
     dsh_home = tmp_path / 'dsh_home'; dsh_home.mkdir()
-    _, dsh_env = DeepSeek.launch(
-        {'executable': str(custom_py), 'model': 'deepseek-v4-flash', 'version': '0.2.1-rc.2', '_project_python': str(custom_py)},
-        dsh_home, str(proj))
-    assert dsh_env['PATH'].startswith(str(venv_bin) + ':')
-    assert dsh_env['DEMIFLOW_PROJECT_PYTHON'] == str(custom_py)
+    dsh = get_adapter('deepseek').prepare_launch(
+        {'executable': str(custom_py), 'model': 'deepseek-v4-flash', 'version': '0.2.1-rc.2'},
+        home=dsh_home, cwd=proj, project_python=custom_py)
+    assert dsh.env['PATH'].startswith(str(venv_bin) + ':')
+    assert dsh.env['DEMIFLOW_PROJECT_PYTHON'] == str(custom_py)
     cdx_home = tmp_path / 'cdx_home'; cdx_home.mkdir()
-    cdx_cmd, _ = Codex.launch(
-        {'executable': str(custom_py), 'model': 'gpt-5', 'version': '0.1.0', '_project_python': str(custom_py)},
-        cdx_home, str(proj))
-    assert any(str(venv_bin) in arg and 'DEMIFLOW_PROJECT_PYTHON' in arg for arg in cdx_cmd)
+    cdx = get_adapter('codex').prepare_launch(
+        {'executable': str(custom_py), 'model': 'gpt-5', 'version': '0.164.0'},
+        home=cdx_home, cwd=proj, project_python=custom_py)
+    assert any(str(venv_bin) in arg and 'DEMIFLOW_PROJECT_PYTHON' in arg for arg in cdx.command)
 
     # Unconfigured project must NEVER fall back to workbench sys.executable.
-    from demiflow.workbench.conversations.worker import effective_project_python
+    from demiflow.workbench.conversations.service import _effective_project_python as effective_project_python
     assert effective_project_python({'kind': 'pipeline'}) is None
     assert effective_project_python({'kind': 'pipeline', 'python': None}) is None
     assert effective_project_python({'kind': 'pipeline', 'python': ''}) is None
@@ -421,7 +453,10 @@ def test_existing_connection_automatically_applies_to_new_registered_project(tmp
         inventory['projects']['wadded']={'root':str(other)}
         assert settings.public()['inherited']
         assert service.capabilities('wadded',other)['enabled']
-        assert service.project('wadded',other)['writes']
+        # The new project has no role directory yet; its top-level entry is still writable
+        # because Forge derives the project-root scope for the automatic implementation grant.
+        scope=forge_write_scope(other,service.project('wadded',other),tmp_path/'added-home')
+        assert scope.write_policy=='project_root' and scope.write_paths==(str(other),)
         assert service.current_hash('wfixture',root)==service.policy_hash
     finally:service.close()
 
@@ -450,26 +485,19 @@ def test_automatic_scope_allows_more_than_128_split_writable_paths(tmp_path):
         for idx in range(160):
             (prompts / f'p_{idx:03d}.md').write_text(f'# prompt {idx}\n')
         grant = automatic_project(big)
-        assert len(grant['writes']) == 160
-        assert set(grant['protected']) == {'prompts/.probe_write'}
+        # v1.13: a large directory holding a dotfile no longer explodes into per-file grants.
+        assert grant['writes'] == ['prompts'] and 'protected' not in grant
         inventory['projects']['wbig'] = {'root': str(big)}
         caps = service.capabilities('wbig', big)
         assert caps['enabled'] and caps['start']
         _, revision, config_path = settings.binding('wbig', big, seal=True)
         assert revision and config_path.is_file()
-        from demiflow.forge.sandbox.sandbox import SandboxSpec, specification
-        home = tmp_path / 'big_private'
-        home.mkdir(mode=0o700)
-        spec = SandboxSpec(
-            read_paths=(str(big),),
-            runtime_paths=('/usr', '/lib', '/lib64'),
-            write_paths=tuple(str(big / p) for p in grant['writes']),
-            protected_paths=tuple(str(big / p) for p in grant['protected']),
-            private_home=str(home),
-        )
-        launched = specification(spec, ['/usr/bin/true'], {}, big)
-        assert len(launched['source_roots']) == 160
-        assert str(prompts / '.probe_write') not in launched['write_paths']
-        assert str(cache) not in launched['write_paths']
+        # Forge launches it with one project-root write scope, far below the Landlock rule budget.
+        from demiflow.forge.runtime.sandbox.sandbox import specification
+        scope = forge_write_scope(big, grant, tmp_path / 'big_private')
+        assert scope.write_policy == 'project_root' and scope.write_paths == (str(big),)
+        assert str(big / 'workspace.json') in scope.protected_paths
+        launched = specification(scope, ['/usr/bin/true'], {}, big)
+        assert launched['source_roots'] == [] and str(big.resolve()) in launched['write_paths']
     finally:
         service.close()

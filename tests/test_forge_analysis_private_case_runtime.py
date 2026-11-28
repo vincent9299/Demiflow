@@ -4,6 +4,7 @@ Test-only fixed mount/resource paths redirect into tmp_path. OCI and cgroups
 are lifecycle doubles; no external isolation claim.
 """
 import copy
+import fcntl
 import os
 from pathlib import Path
 
@@ -48,20 +49,28 @@ def sealed(tmp_path,*,v2):
 @pytest.mark.parametrize('v2',[False,True])
 def test_registered_case_configuration_to_native_reader_and_runtime_without_kernel(tmp_path,monkeypatch,v2):
     config,object_root=sealed(tmp_path,v2=v2);assert case_worker.configuration(config)==config
-    from demiflow.execution.hosts import datafusion
-    real_session=datafusion.DataFusionSession;real_reader=case_query.read_private
-    (tmp_path/'scratch').mkdir();(tmp_path/'diagnostics').mkdir()
-    def session(**kwargs):
-        assert kwargs['resource_directory']=='/var/lib/demiflow-analysis/native-slots' and kwargs['max_concurrent']==1
-        kwargs.update(resource_directory=tmp_path/'native-slots',temp_directory=str(tmp_path/'scratch'),diagnostics_directory=tmp_path/'diagnostics')
-        return real_session(**kwargs)
+    # The reader is admitted by the analysis native slot itself (data queries are
+    # independent of the engine); only its fixed slot mount is relocated here.
+    from demiflow.workbench.analysis import query as native_query
+    real_job_path=native_query.job_path;real_reader=case_query.read_private
+    slots=tmp_path/'native-slots';requested=[]
+    def job_path(path):
+        if path!='/var/lib/demiflow-analysis/native-slots':return real_job_path(path)
+        requested.append(path);return str(slots)
     def reader(source,path,query):
         assert path=='/objects/'+object_root.name
         return real_reader(source,object_root,query)
-    monkeypatch.setattr(datafusion,'DataFusionSession',session);monkeypatch.setattr(case_query,'read_private',reader)
+    monkeypatch.setattr(native_query,'job_path',job_path);monkeypatch.setattr(case_query,'read_private',reader)
     result=case_worker.execute(config)
     assert [row['input'] for row in result['rows']]==['two','three'] and result['next_offset']==2
     assert result['source_snapshot']==config['witness']['source']['digest'] and result['coverage']['complete']
+    # One fixed native slot: a reader cannot start while another holds it.
+    assert requested==['/var/lib/demiflow-analysis/native-slots'] and [p.name for p in slots.iterdir()]==['slot-0.lock']
+    held=os.open(slots/'slot-0.lock',os.O_RDWR)
+    try:
+        fcntl.flock(held,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        with pytest.raises(ForgeError,match='admission timed out'):case_worker.execute(config)
+    finally:os.close(held)
     control=tmp_path/'runtime';control.mkdir()
     runtime,make,service,a,old=harness(control,monkeypatch)
     try:

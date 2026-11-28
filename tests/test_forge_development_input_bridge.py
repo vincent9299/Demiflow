@@ -7,7 +7,9 @@ import sys
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 
+from demiflow.forge.schema import ForgeError
 from demiflow.workbench.api import WorkspaceServer
 from test_forge_development_chat import wait_turn
 from test_forge_development_runtime import combined_configuration
@@ -67,6 +69,11 @@ def test_restricted_cli_reads_external_input_without_user_path_or_registration(t
 
 
 def test_notebook_turn_generates_a_cell_with_read_only_project_access(tmp_path,monkeypatch):
+    """The Notebook card assistant is retired (native Jupyter replaces it): the feature is cleanly absent.
+
+    Its capability reads off; its turn operation and session kind are refused before any turn,
+    event or project write, while the ordinary development conversation is still created.
+    """
     root=tmp_path/'orders';root.mkdir()
     host=tmp_path/'host';host.mkdir()
     path,registry,workspace,domain,_=combined_configuration(host,root,monkeypatch)
@@ -78,16 +85,15 @@ def test_notebook_turn_generates_a_cell_with_read_only_project_access(tmp_path,m
     server=WorkspaceServer(registry=registry,development_config=path)
     try:
         service=server.development
-        assert service.capabilities(workspace,root)['notebook_cells']
+        caps=service.capabilities(workspace,root)
+        assert caps['notebook_cells'] is False and caps['notebook_cli'] is False
         sid=service.create_project(workspace,root,'create','codex',new_conversation=True)['id']
         args=(workspace,root,sid,'cell-1',0,f'generate notebook widget fixture {root / "notes.py"}')
-        started=service.start_project(*args,operation='notebook_cell')
-        assert service.start_project(*args,operation='notebook_cell')['id']==started['id']
-        saved=wait_turn(service,started['id'])
-        assert saved['state']=='completed',saved['result']
-        assert json.loads(saved['context'])['operation']=='notebook_cell'
-        assert json.loads(saved['result'])['execution_assurance']=='enforced'
-        events=service.store.events(workspace,sid)['events']
-        assert any(e['type']=='message.completed' and 'IntSlider()' in e['data']['text'] for e in events)
+        for _ in range(2):
+            with pytest.raises(ForgeError) as refused:service.start_project(*args,operation='notebook_cell')
+            assert refused.value.code=='invalid_request'
+        with pytest.raises(ForgeError):service.create_project(workspace,root,'card','codex',session_kind='notebook')
+        assert service.store.show(workspace,sid)['turn'] is None
+        assert service.store.events(workspace,sid)['events']==[]
         assert (root/'notes.py').read_text()=='# fixture note\n'
     finally:server.server_close()
