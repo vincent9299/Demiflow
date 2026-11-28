@@ -14,7 +14,6 @@ from ..platform import content_digest
 from ..platform_environment import read_bounded
 from ..project_io import decode_control
 from ..review import MAX_REVIEW_SECONDS, REVIEW_SECONDS
-from ..runtime import session as _session_mod
 from ..runtime.context import assemble_context
 from ..runtime.sandbox import (
     backend_readiness,
@@ -23,11 +22,19 @@ from ..runtime.sandbox import (
     development_read_scope,
 )
 from ..runtime.sandbox.policy import default_private_read_paths
-from ..runtime.session import SessionOptions
+from ..runtime.session import (
+    SessionOptions,
+    all_session_private_paths,
+    list_session_agents,
+    resolve_session_agent,
+    session_agent_runtime_paths,
+    validate_session_agent,
+)
 from ..runtime.session.contracts import AgentEvent
 from ..schema import ForgeError
 from .guard import CONTROL_ENV
 from .loop import (
+    TURN_OUTPUT_EVENTS,
     build_development_callbacks,
     build_session_reviewer,
     open_author_session,
@@ -36,23 +43,13 @@ from .loop import (
 from .state import DevelopmentState, _private
 
 
-def _list_agents() -> tuple[str, ...]:
-    fn = getattr(_session_mod, 'list_session_agents', None)
-    return tuple(fn()) if callable(fn) else ()
-
-
-def _all_private_paths(providers: dict[str, dict[str, Any]] | None) -> tuple[Path, ...]:
-    fn = getattr(_session_mod, 'all_session_private_paths', None)
-    return tuple(fn(providers)) if callable(fn) else ()
-
-
 class _DynamicAgentChoice(click.ParamType):
     """Dynamic Click parameter type resolving registered adapters from `runtime.session`."""
 
     name = 'agent'
 
     def get_metavar(self, param, ctx=None):
-        names = _list_agents()
+        names = list_session_agents()
         return '[' + '|'.join(names) + ']' if names else 'AGENT'
 
     def convert(self, value, param, ctx):
@@ -61,7 +58,7 @@ class _DynamicAgentChoice(click.ParamType):
         token = str(value).strip()
         if not token:
             self.fail('Agent adapter name cannot be empty.', param, ctx)
-        names = _list_agents()
+        names = list_session_agents()
         if names and token not in names:
             choices = ', '.join(repr(n) for n in names)
             self.fail(f'{token!r} is not one of {choices}.', param, ctx)
@@ -86,18 +83,17 @@ def agent_binding(
     if model is not None:
         cfg['model'] = model
 
-    registered = _list_agents()
+    registered = list_session_agents()
     raw_exe = cfg.get('executable') or shutil.which(provider)
     if not raw_exe or not Path(raw_exe).is_file():
         raise ForgeError('The configured native author CLI is unavailable', code='not_found')
     exe_path = Path(raw_exe).resolve()
     cfg['executable'] = str(exe_path)
-    val_fn = getattr(_session_mod, 'validate_session_agent', None)
-    if provider in registered and cfg.get('version') and callable(val_fn):
-        val_fn(provider, cfg)
+    # Reject an unqualified or incomplete adapter configuration before any writer admission.
+    validate_session_agent(provider, cfg)
 
     info = exe_path.stat()
-    private_reads = _all_private_paths({provider: cfg}) if provider in registered else ()
+    private_reads = all_session_private_paths({provider: cfg}) if provider in registered else ()
     home_dir = Path(private_reads[0]).resolve() if private_reads else (Path.home() / f'.{provider}').resolve()
     cfg_digest: dict[str, str] = {}
     if not restricted and home_dir.is_dir():
@@ -164,19 +160,13 @@ def _run_cli_session(
         return state.load()
     with state.lock():
         providers = _load_providers_config(model_config)
-        registered = _list_agents()
+        registered = list_session_agents()
         selected_agent = agent
         if not selected_agent:
             if resume and state.path.exists():
                 selected_agent = (state.load().get('binding') or {}).get('provider')
             if not selected_agent:
-                resolve_fn = getattr(_session_mod, 'resolve_session_agent', None)
-                if registered and callable(resolve_fn):
-                    selected_agent = resolve_fn(providers)
-                elif providers:
-                    selected_agent = next(iter(providers))
-                else:
-                    raise ForgeError('No development agent configured', code='invalid_request')
+                selected_agent = resolve_session_agent(providers)
 
         py_str = str(project_python.absolute()) if project_python is not None else None
         if py_str:
@@ -238,7 +228,7 @@ def _run_cli_session(
             for cfg_file in (model_config, os.getenv('DEMIFLOW_FORGE_REVIEW_CONFIG')):
                 if cfg_file:
                     denied.append(Path(cfg_file).resolve())
-            denied.extend(_all_private_paths(providers))
+            denied.extend(all_session_private_paths(providers))
             forbidden_inputs = tuple(
                 dict.fromkeys(Path(p).resolve(strict=False) for p in (*denied, priv_home, *default_private_read_paths()))
             )
@@ -257,12 +247,7 @@ def _run_cli_session(
                 model_settings=content_digest(dict(providers=providers, review=review_cfg)),
                 home=str(priv_home),
             )
-            rt_fn = getattr(_session_mod, 'session_agent_runtime_paths', None)
-            adapter_rt = (
-                tuple(rt_fn(selected_agent, {**settings, 'executable': binding['executable']}))
-                if (callable(rt_fn) and selected_agent in registered)
-                else ()
-            )
+            adapter_rt = session_agent_runtime_paths(selected_agent, {**settings, 'executable': binding['executable']})
             rt_paths = default_runtime_paths(
                 executable=binding['executable'],
                 project_python=py_str,
@@ -300,16 +285,13 @@ def _run_cli_session(
             if binding.get('model'):
                 author_cfg['model'] = binding['model']
 
-        try:
-            ctx_bundle = assemble_context(
-                root,
-                role='developer',
-                python=py_str,
-                allowed_roots=[Path(p) for p in allowed_roots] if allowed_roots else None,
-                denied_paths=forbidden_inputs,
-            )
-        except (TypeError, ModuleNotFoundError):
-            ctx_bundle = {'text': ''}
+        ctx_bundle = assemble_context(
+            root,
+            role='developer',
+            python=py_str,
+            allowed_roots=[Path(p) for p in allowed_roots] if allowed_roots else None,
+            denied_paths=forbidden_inputs,
+        )
 
         def author_fn(proj_root, prompt, *, binding, session, lease_fd, deadline, notify, control_path=None):
             remaining = deadline - time.time()
@@ -332,7 +314,7 @@ def _run_cli_session(
             outcome = dict(
                 completed=False,
                 acknowledged=False,
-                cleanup='unknown',
+                cleanup='unconfirmed',
                 session=session,
                 provider=binding['provider'],
             )
@@ -349,18 +331,9 @@ def _run_cli_session(
                             raise ForgeError('Original author session changed', code='conflict')
                         bound_sid = sid
                         notify({'session': bound_sid})
-                elif ev.kind in {
-                    'message.delta',
-                    'message.completed',
-                    'item.updated',
-                    'tool.started',
-                    'tool.completed',
-                    'file.changed',
-                    'turn.completed',
-                }:
-                    if not acknowledged:
-                        acknowledged = True
-                        notify({'delivery': 'acknowledged'})
+                elif ev.kind in TURN_OUTPUT_EVENTS and not acknowledged:
+                    acknowledged = True
+                    notify({'delivery': 'acknowledged'})
 
             full_prompt = prompt if (session or not ctx_bundle.get('text')) else f"{ctx_bundle['text']}\n\n## 当前工程目标\n{prompt}"
             opts = SessionOptions(
@@ -383,8 +356,9 @@ def _run_cli_session(
             callbacks = build_development_callbacks(proj_root, on_event=_on_event)
             managed = None
             try:
-                notify({'delivery': 'sending'})
                 managed = open_author_session(opts, callbacks=callbacks)
+                # Opening binds the native session only; the prompt is transmitted by the turn.
+                notify({'delivery': 'sending'})
                 turn_res = managed.send_turn(full_prompt, callbacks=callbacks, timeout_seconds=max(0.1, deadline - time.time()))
                 if turn_res.session_id:
                     if bound_sid and turn_res.session_id != bound_sid:
@@ -415,11 +389,10 @@ def _run_cli_session(
                     session=bound_sid,
                 )
             finally:
-                if managed is not None:
-                    closed_state = managed.close()
-                    outcome['cleanup'] = 'complete' if closed_state == 'complete' else 'unknown'
-                else:
-                    outcome['cleanup'] = 'complete'
+                # Only a confirmed close of the launched session proves that its process tree is gone.
+                # A failed launch reports no cleanup result to this host, so it stays unconfirmed.
+                closed = managed.close() if managed is not None else None
+                outcome['cleanup'] = 'complete' if closed == 'complete' else 'unconfirmed'
             return outcome
 
         review_agent_name = None

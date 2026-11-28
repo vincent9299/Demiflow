@@ -31,7 +31,16 @@ def package(path):
     return path
 
 
+def private_writer_domain(tmp_path, monkeypatch):
+    """Admit terminal writers against a private ledger instead of the host's per-UID domain."""
+    from demiflow.forge.development import state
+    ledger = tmp_path / 'writers'
+    ledger.mkdir(mode=0o700)
+    monkeypatch.setattr(state, 'writer_domain', lambda: ledger)
+
+
 def test_authorized_vendor_survives_two_public_terminal_turns(tmp_path, monkeypatch):
+    private_writer_domain(tmp_path, monkeypatch)
     root = project(tmp_path)
     (root / 'flows').mkdir(exist_ok=True)
     (root / 'flows/main.py').write_text("from demiflow.data import from_items\ndef run():\n    return from_items([{'id': 1}]).materialize()\n")
@@ -39,27 +48,53 @@ def test_authorized_vendor_survives_two_public_terminal_turns(tmp_path, monkeypa
     with (root / 'pyproject.toml').open('a') as config:
         config.write('samplelib = {source="vendored", path="packages/samplelib"}\n')
     source = package(tmp_path / 'upstream' / 'samplelib')
-    # The native harness fixture uses only stdin and its documented completion frames.
+    # Codex app-server protocol double: it acknowledges the turn, performs the goal, then completes it.
     author = tmp_path / 'author'
     author.write_text(f'''#!{sys.executable}
 import json, os, subprocess, sys
-from pathlib import Path
-goal = sys.stdin.read()
 assert "FORGE_TEST_HOST_ONLY" not in os.environ
-if "acquire" in goal:
-    subprocess.run(["demiflow", "forge", "dep", "vendor", "samplelib", {str(source)!r}, "--root", "."], check=True, stdout=subprocess.DEVNULL)
-check = subprocess.run(["python", "-c", "from samplelib import VALUE; assert VALUE == 42"])
-assert check.returncode == 0
-for frame in [{{"type":"thread.started","thread_id":"fixture-session"}},{{"type":"turn.started"}},{{"type":"item.completed","item":{{"type":"agent_message","text":"ok"}}}},{{"type":"turn.completed"}}]:
-    print(json.dumps(frame),flush=True)
+def reply(msg, result):
+    print(json.dumps({{"id": msg["id"], "result": result}}), flush=True)
+def announce(method, params):
+    print(json.dumps({{"method": method, "params": dict(params, threadId="fixture-session")}}), flush=True)
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    method, params = msg.get("method"), msg.get("params") or {{}}
+    if method == "initialize":
+        reply(msg, {{"userAgent": "codex/0.164.0"}})
+    elif method == "config/read":
+        reply(msg, {{"config": {{"features": {{"apps": False, "hooks": False, "multi_agent": False, "multi_agent_v2": False}},
+                                "shell_environment_policy": {{"inherit": "none"}}, "web_search": "disabled"}}}})
+    elif method == "thread/start":
+        reply(msg, {{"cwd": params["cwd"], "model": params["model"], "approvalPolicy": "on-request",
+                    "sandbox": {{"type": "dangerFullAccess"}}, "thread": {{"id": "fixture-session"}}}})
+    elif method == "turn/start":
+        reply(msg, {{"turn": {{"id": "turn-1"}}}})
+        announce("turn/started", {{"turn": {{"id": "turn-1"}}}})
+        if "acquire" in params["input"][0]["text"]:
+            subprocess.run(["demiflow", "forge", "dep", "vendor", "samplelib", {str(source)!r}, "--root", "."], check=True, stdout=subprocess.DEVNULL)
+        check = subprocess.run(["python", "-c", "from samplelib import VALUE; assert VALUE == 42"])
+        assert check.returncode == 0
+        announce("item/completed", {{"turnId": "turn-1", "item": {{"id": "ans", "type": "agentMessage", "text": "ok"}}}})
+        announce("turn/completed", {{"turn": {{"id": "turn-1", "status": "completed"}}}})
 ''')
     author.chmod(0o755)
+    # Codex runs only as a qualified app-server version; restricted inference uses a fixed model channel
+    # (a local test endpoint that this offline double never calls).
+    providers = tmp_path / 'providers.json'
+    providers.write_text(json.dumps({'providers': {'codex': dict(
+        executable=str(author), version='0.164.0', model='fixture',
+        base_url='http://127.0.0.1:9/v1', credential_env='FORGE_TEST_MODEL_TOKEN',
+    )}}))
+    monkeypatch.setenv('FORGE_TEST_MODEL_TOKEN', 'fixture')
     monkeypatch.setenv('FORGE_TEST_HOST_ONLY', 'fixture')
     runner = CliRunner()
     for goal in ('acquire the package', 'read the existing package'):
         result = runner.invoke(main, ['forge', 'develop', '--root', str(root), '--state-dir', str(tmp_path / goal),
-            '--executable', str(author), '--python', sys.executable, '--read-root', str(source),
-            '--goal', goal, '--no-review', '--json'])
+            '--executable', str(author), '--model-config', str(providers), '--python', sys.executable,
+            '--read-root', str(source), '--goal', goal, '--no-review', '--json'])
         assert result.exit_code == 0, result.output
         answer = json.loads(result.output)
         assert answer['author']['completed'] and answer['author']['cleanup'] == 'complete', answer
@@ -84,6 +119,7 @@ def test_default_terminal_requires_the_restricted_backend(tmp_path, monkeypatch)
 def test_restricted_terminal_network_is_off_without_a_model_channel(tmp_path, monkeypatch, limited):
     from demiflow.forge.development import cli as dev_cli_mod
     from demiflow.forge.runtime.session import TurnResult
+    private_writer_domain(tmp_path, monkeypatch)
     root = project(tmp_path)
     declaration = root / 'pyproject.toml'
     declaration.unlink()
@@ -100,7 +136,7 @@ def test_restricted_terminal_network_is_off_without_a_model_channel(tmp_path, mo
         def send_turn(self, prompt, *, callbacks=None, timeout_seconds=None):
             return TurnResult(
                 session_id='fixture',
-                agent_name='codex',
+                agent_name='generic_cli',
                 model='',
                 output_text='ok',
             )
@@ -115,8 +151,10 @@ def test_restricted_terminal_network_is_off_without_a_model_channel(tmp_path, mo
 
     monkeypatch.setattr(dev_cli_mod, 'backend_readiness', lambda: {'available': True})
     monkeypatch.setattr(dev_cli_mod, 'open_author_session', fake_open_author_session)
+    # An offline executable without host provider settings: Codex requires a qualified version from those
+    # settings, so the generic CLI adapter (version optional) exercises this path.
     result = CliRunner().invoke(main, ['forge','develop','--root',str(root),'--state-dir',str(tmp_path/'state'),
-        '--executable',sys.executable,'--python',sys.executable,'--goal','check','--json',
+        '--agent','generic_cli','--executable',sys.executable,'--python',sys.executable,'--goal','check','--json',
         *(['--read-root', str(reference)] if limited else [])])
     assert result.exit_code == 0, result.output
     spec, = seen
@@ -137,6 +175,7 @@ def test_readonly_planning_then_edit_in_same_restricted_conversation(tmp_path, m
     from test_forge_development_chat import wait_turn
     from test_forge_development_runtime import combined_configuration
 
+    private_writer_domain(tmp_path, monkeypatch)
     root, host = tmp_path / 'orders', tmp_path / 'host'
     root.mkdir()
     host.mkdir()
@@ -407,6 +446,7 @@ def test_readonly_notebook_probes_after_confinement(tmp_path, monkeypatch, has_p
 def test_configured_native_author_uses_host_model_channel(tmp_path, monkeypatch):
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
+    private_writer_domain(tmp_path, monkeypatch)
     root = project(tmp_path)
     calls = []
 
@@ -427,22 +467,41 @@ def test_configured_native_author_uses_host_model_channel(tmp_path, monkeypatch)
     thread.start()
     monkeypatch.setenv('FORGE_UPSTREAM_FIXTURE', 'host-fixture')
     cfg = tmp_path / 'host.json'
-    cfg.write_text(json.dumps({'providers': {'codex': dict(model='test-model', credential_env='FORGE_UPSTREAM_FIXTURE',
-        base_url=f'http://127.0.0.1:{server.server_port}/v1')}}))
+    cfg.write_text(json.dumps({'providers': {'codex': dict(model='test-model', version='0.164.0',
+        credential_env='FORGE_UPSTREAM_FIXTURE', base_url=f'http://127.0.0.1:{server.server_port}/v1')}}))
+    # Codex app-server protocol double that calls its model through the fixed channel during the turn.
     author = tmp_path / 'native'
     author.write_text(f'''#!{sys.executable}
 import json, os, sys, urllib.request
-sys.stdin.read()
 assert 'FORGE_UPSTREAM_FIXTURE' not in os.environ
 endpoint = 'http://' + os.environ['DEMIFLOW_MODEL_ENDPOINT'] + '/v1'
 assert any(endpoint in option for option in sys.argv)
-req = urllib.request.Request(endpoint + '/responses', data=b'{{"model":"test-model","input":"hello"}}',
-    headers={{'Authorization':'Bearer ' + os.environ['DEMIFLOW_MODEL_TOKEN']}})
-with urllib.request.urlopen(req, timeout=15) as reply:
-    assert json.load(reply)['received']
-for frame in [{{"type":"thread.started","thread_id":"native"}},{{"type":"turn.started"}},
-    {{"type":"item.completed","item":{{"type":"agent_message","text":"ok"}}}},{{"type":"turn.completed"}}]:
-    print(json.dumps(frame), flush=True)
+def reply(msg, result):
+    print(json.dumps({{"id": msg["id"], "result": result}}), flush=True)
+def announce(method, params):
+    print(json.dumps({{"method": method, "params": dict(params, threadId="native")}}), flush=True)
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    method, params = msg.get("method"), msg.get("params") or {{}}
+    if method == "initialize":
+        reply(msg, {{"userAgent": "codex/0.164.0"}})
+    elif method == "config/read":
+        reply(msg, {{"config": {{"features": {{"apps": False, "hooks": False, "multi_agent": False, "multi_agent_v2": False}},
+                                "shell_environment_policy": {{"inherit": "none"}}, "web_search": "disabled"}}}})
+    elif method == "thread/start":
+        reply(msg, {{"cwd": params["cwd"], "model": params["model"], "approvalPolicy": "on-request",
+                    "sandbox": {{"type": "dangerFullAccess"}}, "thread": {{"id": "native"}}}})
+    elif method == "turn/start":
+        reply(msg, {{"turn": {{"id": "turn-1"}}}})
+        announce("turn/started", {{"turn": {{"id": "turn-1"}}}})
+        req = urllib.request.Request(endpoint + '/responses', data=b'{{"model":"test-model","input":"hello"}}',
+            headers={{'Authorization':'Bearer ' + os.environ['DEMIFLOW_MODEL_TOKEN']}})
+        with urllib.request.urlopen(req, timeout=15) as answer:
+            assert json.load(answer)['received']
+        announce("item/completed", {{"turnId": "turn-1", "item": {{"id": "ans", "type": "agentMessage", "text": "ok"}}}})
+        announce("turn/completed", {{"turn": {{"id": "turn-1", "status": "completed"}}}})
 ''')
     author.chmod(0o755)
     try:

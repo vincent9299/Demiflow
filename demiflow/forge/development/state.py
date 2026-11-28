@@ -11,7 +11,6 @@ import hashlib
 import os
 from pathlib import Path
 import stat
-import sys
 import time
 
 from ..io import ensure_directory, no_symlinks, publish_bytes
@@ -30,18 +29,7 @@ def _private(directory):
 
 def writer_domain():
     """Fixed same-UID domain, deliberately independent of TMPDIR and task state."""
-    domain = os.environ.get('DEMIFLOW_FORGE_DOMAIN')
-    if domain:
-        return _private(Path(domain).resolve() / 'writers')
     return _private(Path('/tmp') / ('demiflow-forge-writers-' + str(os.geteuid())))
-
-
-def _effective_writer_domain():
-    shim = sys.modules.get('demiflow.forge.development_state')
-    shim_fn = getattr(shim, 'writer_domain', None) if shim is not None else None
-    if callable(shim_fn) and shim_fn is not writer_domain:
-        return shim_fn()
-    return writer_domain()
 
 
 @contextmanager
@@ -68,7 +56,7 @@ def _locked(directory, name, *, wait_seconds=0):
 
 @contextmanager
 def _writers():
-    directory = _effective_writer_domain()
+    directory = writer_domain()
     with _locked(directory, 'admission.lock', wait_seconds=1):
         index = directory / 'writers.json'
         rows = read_control(index, 2 * 1024**2) if index.exists() else {}

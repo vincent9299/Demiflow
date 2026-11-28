@@ -819,8 +819,6 @@ def open_session(
         else:
             model_boundary = None
             launch_cfg = dict(cfg)
-        if options.resume_session_id:
-            launch_cfg['_resume_session_id'] = str(options.resume_session_id)
 
         extra_bridge = {
             k: v for k, v in (options.bridge_handlers or {}).items()

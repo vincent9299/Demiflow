@@ -278,7 +278,8 @@ def test_readme_and_on_demand_project_files_are_legitimate_citations_while_priva
         assert rejected['status'] == 'incomplete' and rejected['diagnostics'], forbidden
 
 
-def test_large_candidate_avoids_prompt_overflow_and_reviews_in_single_pass(project):
+def test_large_candidate_avoids_prompt_overflow_with_bounded_review_units(project):
+    from demiflow.forge.review.service import MAX_PROMPT_BYTES
     paths = ['operators/normalize.py']
     for idx in range(8):
         rel = f'operators/large_{idx}.py'
@@ -291,34 +292,20 @@ def test_large_candidate_avoids_prompt_overflow_and_reviews_in_single_pass(proje
     def reviewer(prompt):
         calls.append(prompt)
         req = json.loads(prompt.split('\n')[-1])
-        assert req['files']['operators/large_0.py'].get('on_demand_read') is True
-        assert req['files']['operators/large_0.py']['after_lines'] > 2400
-        checks = [
-            dict(
-                topic='intent',
-                path='operators/normalize.py',
-                side='after',
-                line=2,
-                quote='return row["name"].lower()',
-                reason='Checked normalize.',
-            ),
-            *(
-                dict(
-                    topic='execution',
-                    path=f'operators/large_{idx}.py',
-                    side='after',
-                    line=2,
-                    quote=f'return row["v"] + {idx}',
-                    reason=f'Read large_{idx} directly on demand.',
-                )
-                for idx in range(8)
-            ),
-        ]
+        checks = []
+        for path, item in req['files'].items():
+            if item['role'] != 'target':
+                continue
+            # Each unit carries the complete numbered source of its files.
+            number, _, quote = item['after'].splitlines()[1].partition(' | ')
+            checks.append(dict(topic='execution', path=path, side='after', line=int(number), quote=quote,
+                               reason='Checked ' + path))
         return json.dumps(dict(checks=checks, findings=[], gaps=[]))
 
-    outcome = review_project(project, goal='Review all large modules without sharding', paths=paths, reviewer=reviewer)
-    assert len(calls) == 1
-    assert len(calls[0].encode('utf-8')) < 96 * 1024
+    outcome = review_project(project, goal='Review all large modules within bounded units', paths=paths, reviewer=reviewer)
+    assert len(calls) == len(outcome['units']) > 1
+    assert all(len(prompt.encode('utf-8')) <= MAX_PROMPT_BYTES for prompt in calls)
+    assert {row['path'] for row in outcome['checks']} == set(paths)
     assert outcome['status'] == 'passed' and outcome['complete'] and outcome['current']
 
 

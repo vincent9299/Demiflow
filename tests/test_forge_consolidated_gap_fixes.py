@@ -178,24 +178,33 @@ def test_op_e1_flags_example_input_disjoint_from_reads(tmp_path):
     assert [(name, '示例输入' in detail) for _, name, detail in issues] == [('score', True)]
 
 
-def _deepseek_stream(home, final_text):
-    events = [
-        {'type': 'session', 'sessionId': 'session-0123abcd-0123-4567-89ab-0123456789ab', 'cwd': str(home)},
-        {'type': 'status', 'phase': 'turn_end', 'reason': {'kind': 'completed'}},
-        {'type': 'final', 'text': final_text},
-    ]
-    return b'\n'.join(json.dumps(e).encode() for e in events) + b'\n'
+def test_deepseek_invalid_json_report_keeps_redacted_excerpt(tmp_path, monkeypatch):
+    # A read-only reviewer session that answers with invalid JSON keeps a bounded single-line excerpt of
+    # what it returned (fed back for the one format repair); credential-like text is never echoed.
+    from demiflow.forge.review import service
+    from demiflow.forge.runtime.session import TurnResult
+    (tmp_path / 'source.py').write_text('value = 1\n')
+    long_text = 'Here is my review:\n' + 'x' * 400
+    for text, visible in (
+        ('Here is my review: {"status": "passed",', 'Here is my review: {\\"status\\": \\"passed\\",'),
+        (long_text, 'Here is my review: ' + 'x' * 281 + '…'),
+        ('leaked sk-abc123 {', None),
+    ):
+        prompts = []
 
+        def run_session_once(options, prompt, *, callbacks=None):
+            prompts.append(prompt)
+            return TurnResult(session_id='session-fixture', agent_name='deepseek', model='m', output_text=text)
 
-def test_deepseek_invalid_json_report_keeps_redacted_excerpt(tmp_path):
-    from demiflow.forge.review_deepseek import _result
-    from demiflow.forge.schema import ForgeError
-    with pytest.raises(ForgeError) as caught:
-        _result(0, _deepseek_stream(tmp_path, 'Here is my review: {"status": "passed",'), 'm', tmp_path)
-    assert 'invalid JSON report' in str(caught.value) and 'excerpt: Here is my review' in str(caught.value)
-    with pytest.raises(ForgeError) as caught:
-        _result(0, _deepseek_stream(tmp_path, 'leaked sk-abc123 {'), 'm', tmp_path)
-    assert 'excerpt' not in str(caught.value)
+        monkeypatch.setattr(service, 'run_session_once', run_session_once)
+        report = service.review_project(tmp_path, goal='Inspect the value', paths=['source.py'], agent='deepseek',
+                                        agent_config=dict(model='m'))
+        assert report['status'] == 'incomplete' and report['diagnostics'] and len(prompts) == 2
+        previous = prompts[1].rsplit('Previous report: ', 1)[1]
+        if visible is None:
+            assert 'sk-abc123' not in previous and 'redacted' in previous
+        else:
+            assert previous == '"' + visible + '"'
 
 
 def test_prompt_docstrings_document_temperature_and_cli():

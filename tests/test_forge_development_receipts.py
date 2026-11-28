@@ -12,6 +12,14 @@ from test_forge_development_chat import wait_turn
 from demiflow.forge.schema import ForgeError
 
 
+@pytest.fixture(autouse=True)
+def private_writer_domain(tmp_path_factory, monkeypatch):
+    """Writer admission in this module uses a private ledger instead of the host's per-UID domain."""
+    from demiflow.forge.development import state
+    directory = tmp_path_factory.mktemp('forge-writers')
+    monkeypatch.setattr(state, 'writer_domain', lambda: state._private(directory))
+
+
 def start(store, service, workspace, root, sid, revision=0, text='Keep the original intent', options=None):
     return store.submit(workspace, sid, 'submit-'+str(revision), revision, text, root_identity(root),
                         service.policy_hash, forge_options=options)[0]

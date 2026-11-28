@@ -9,6 +9,7 @@ from pathlib import Path
 from re import fullmatch
 
 from demiflow.forge.runtime import session as _session_mod
+from demiflow.forge.runtime.session import all_session_private_paths
 from demiflow.forge.runtime.sandbox.model_channel import (
     capabilities as model_channel_capabilities,
     proxy_environment,
@@ -290,13 +291,11 @@ class Deployment:
 
     def private_paths(self, *paths):
         """Host-owned locations excluded from project source and dependency reads."""
-        priv_fn = getattr(_session_mod, 'all_session_private_paths', None)
-        agent_priv = tuple(priv_fn(self.providers)) if callable(priv_fn) else ()
         private = [
             self.state,
             *paths,
             *default_private_read_paths(),
-            *agent_priv,
+            *all_session_private_paths(self.providers),
         ]
         if self.value.get('runtime_domain'):
             private.append(self.value['runtime_domain'])

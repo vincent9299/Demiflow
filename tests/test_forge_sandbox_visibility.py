@@ -170,8 +170,11 @@ def test_explicit_direct_model_credential_remains_a_single_readable_file(tmp_pat
     sibling.write_text('fixture')
     monkeypatch.setenv('HOME', str(account))
     monkeypatch.setenv('CODEX_HOME', str(config))
+    # Client account directories are declared by the agent adapters; hosts hand them to the sandbox.
+    from demiflow.forge.runtime.session import all_session_private_paths
     spec = build_development_sandbox_spec(project, private_home=home, direct_network=True,
-                                          active_credential_path=selected, runtime_paths=('/usr', '/lib', '/lib64'))
+                                          active_credential_path=selected, runtime_paths=('/usr', '/lib', '/lib64'),
+                                          extra_private_read_paths=all_session_private_paths())
     script = """import sys
 from pathlib import Path
 assert Path(sys.argv[1]).read_text() == 'fixture'
