@@ -2,8 +2,9 @@
 
 DELETE journal mode avoids a growing WAL. max_page_count bounds the database;
 rollback journal capacity is separately reserved by the deployment partition.
-`chat.sqlite3` schema remains 100% compatible with historical session replay, and
-`followups` stores only pending human follow-up messages.
+`chat.sqlite3` schema remains 100% compatible with historical session replay.
+New `followups` rows are pending human follow-up messages; rework rows queued by
+the retired scheduler stay stored as history and are never dispatched.
 """
 from __future__ import annotations
 
@@ -28,6 +29,20 @@ from demiflow.workbench.conversations.policy import turn_deadline
 
 TERMINAL = {'completed', 'failed', 'cancelled', 'interrupted'}
 
+# A finished turn whose live session the warm pool keeps for the next turn records
+# cleanup 'active' until that session is closed; then it gets the observed result.
+_PARKED = "(t.cleanup='active' AND t.state IN ('completed','failed','cancelled','interrupted'))"
+
+
+def parked(turn):
+    """The turn finished and its live session is parked in the warm pool."""
+    return turn['cleanup'] == 'active' and turn['state'] in TERMINAL
+
+
+def finished(turn):
+    """Nothing of the turn still runs: its processes are drained or parked for reuse."""
+    return turn['cleanup'] == 'complete' or parked(turn)
+
 # Keep legacy notebook session discrimination read-compatible for old SQLite files.
 _SCOPED_SESSIONS = """(SELECT s.*, CASE WHEN s.request_key GLOB 'notebook:*'
     OR (EXISTS (SELECT 1 FROM turns WHERE session=s.id)
@@ -35,42 +50,9 @@ _SCOPED_SESSIONS = """(SELECT s.*, CASE WHEN s.request_key GLOB 'notebook:*'
             AND operation NOT IN ('notebook_cell','notebook_cell_cli')))
     THEN 'notebook' ELSE 'development' END AS session_kind FROM sessions s)"""
 
-
-def _fallback_report_events(report):
-    """Stage-1 fallback event projector when `demiflow.forge.review.report_events` is not yet merged."""
-    for field in ('findings', 'gaps', 'diagnostics', 'checks'):
-        for item in report.get(field, ()):
-            yield 'review.detail', {'field': field, 'item': item}
-    completed = {
-        key: report[key]
-        for key in (
-            'status', 'reviewer', 'review_id', 'scope', 'evidence_id', 'goal', 'rules_id',
-            'guide_digest', 'sources', 'observations', 'additional_read', 'current', 'complete', 'budget', 'units',
-        )
-        if key in report
-    }
-    for field in ('goal', 'sources', 'units', 'scope'):
-        value = completed.get(field)
-        if value is None or len(wire(value)) <= 8192:
-            continue
-        encoded = json.dumps(value, ensure_ascii=False)
-        parts = [encoded[offset:offset + 4096] for offset in range(0, len(encoded), 4096)]
-        for index, part in enumerate(parts):
-            yield 'review.material', dict(field=field, index=index, count=len(parts), json_part=part)
-        completed[field] = dict(
-            details_in_events=True,
-            parts=len(parts),
-            **({k: v for k, v in value.items() if k in ('mode', 'entry', 'params', 'base')} if field == 'scope' else {}),
-        )
-    yield 'review.completed', completed
-
-
-def _resolve_report_events():
-    try:
-        from demiflow.forge.review import report_events
-        return report_events
-    except ImportError:
-        return _fallback_report_events
+# Pending human follow-ups. Rework rows queued by the retired Forge scheduler
+# (origin 'forge') remain stored but are never shown, counted or dispatched.
+_HUMAN_FOLLOWUP = "COALESCE(json_extract(forge_options,'$.origin'),'user')='user'"
 
 
 class StorageUnavailable(ForgeError):
@@ -132,8 +114,18 @@ class Store:
                 for table in ('turns', 'followups'):
                     if 'forge_options' not in {row[1] for row in db.execute('PRAGMA table_info(' + table + ')')}:
                         db.execute('ALTER TABLE ' + table + " ADD COLUMN forge_options TEXT NOT NULL DEFAULT '{}'")
-                # Remove any legacy non-human followups left in historical DBs so `followups` holds only human messages.
-                db.execute("DELETE FROM followups WHERE json_extract(forge_options,'$.origin')='forge'")
+                # Recover provenance from the old scheduler's exact submission
+                # relation and committed receipt, never from the message text.
+                # Rows are kept; labelled rework is never dispatched as human input.
+                for table in ('turns', 'followups'):
+                    legacy = db.execute("""SELECT child.rowid,child.submission,parent.id FROM """ + table + """ child
+                        JOIN turns parent ON parent.session=child.session
+                        AND child.submission IN ('forge-rework-'||parent.id, 'forge-rework-r-'||parent.id)
+                        WHERE child.forge_options='{}' AND json_extract(parent.result,'$.auto_rework.scheduled')=1""").fetchall()
+                    for rowid, submission, parent in legacy:
+                        options = dict(origin='forge', round=1, auto_review=submission == 'forge-rework-r-' + parent,
+                                       legacy=True, feedback_id=submission, quota_turn=parent)
+                        db.execute('UPDATE ' + table + ' SET forge_options=? WHERE rowid=?', (wire(options).decode(), rowid))
             os.chmod(self.path, 0o600)
             reserve = self.root / 'control.reserve'
             if not reserve.exists() and not (self.root / 'storage-pressure').exists():
@@ -274,9 +266,11 @@ class Store:
         if session_id is not None:
             identifier(session_id)
         with self.connect(write=True) as db:
+            # Cards of the retired Notebook assistant reserved 'notebook:<request>';
+            # their request identities stay taken, so a retry never forks history.
             old = db.execute(
-                f'SELECT * FROM {_SCOPED_SESSIONS} WHERE workspace=? AND request_key=?',
-                (workspace, request_id),
+                f'SELECT * FROM {_SCOPED_SESSIONS} WHERE workspace=? AND request_key IN (?,?)',
+                (workspace, request_id, 'notebook:' + request_id),
             ).fetchone()
             if old:
                 member = db.execute(
@@ -395,7 +389,7 @@ class Store:
                 root = Path(identity['path'])
                 for writer in db.execute(
                     f'''SELECT s.id,s.workspace,s.root,s.session_kind FROM turns t JOIN {_SCOPED_SESSIONS} s ON s.id=t.session
-                        WHERE t.cleanup!='complete' '''
+                        WHERE t.cleanup!='complete' AND NOT {_PARKED}'''
                 ):
                     other = Path(json.loads(writer['root'])['path'])
                     if root == other or root in other.parents or other in root.parents:
@@ -436,7 +430,7 @@ class Store:
             row['queued_messages'] = [
                 dict(item)
                 for item in db.execute(
-                    "SELECT submission,text,error,forge_options FROM followups WHERE session=? AND COALESCE(json_extract(forge_options,'$.origin'),'user')='user' ORDER BY rowid",
+                    f'SELECT submission,text,error,forge_options FROM followups WHERE session=? AND {_HUMAN_FOLLOWUP} ORDER BY rowid',
                     (sid,),
                 )
             ]
@@ -474,7 +468,7 @@ class Store:
         with self.connect() as db:
             boundary = db.execute(
                 """SELECT coalesce(max(t.created),0) FROM events e JOIN turns t ON t.id=e.turn
-                    WHERE e.session=? AND t.state='completed' AND t.cleanup='complete'
+                    WHERE e.session=? AND t.state='completed' AND t.cleanup IN ('complete','active')
                       AND json_extract(e.body,'$.type')='review.completed'
                       AND json_extract(e.body,'$.data.status')='passed'
                       AND json_extract(e.body,'$.data.scope.mode')='observed_changes'""",
@@ -598,16 +592,9 @@ class Store:
                 if json.loads(old[0])['data']['text'] != message:
                     reject('Submission key has different text', 'conflict')
                 return
-            origin = 'user'
             if from_queue:
-                queued = db.execute(
-                    'SELECT forge_options FROM followups WHERE session=? AND submission=?',
-                    (sid, submission),
-                ).fetchone()
-                if queued:
-                    origin = json.loads(queued['forge_options']).get('origin', 'user')
                 removed = db.execute(
-                    'DELETE FROM followups WHERE session=? AND submission=? AND text=?',
+                    f'DELETE FROM followups WHERE session=? AND submission=? AND text=? AND {_HUMAN_FOLLOWUP}',
                     (sid, submission, message),
                 ).rowcount
                 if not removed:
@@ -620,7 +607,7 @@ class Store:
                 reject('本轮插话已达八条，可用 Enter 排队。', 'resource_limit')
             event = self._event(
                 db, sid, tid, turn['epoch'], 'message.steer',
-                {'item_id': 'steer:' + submission, 'text': message, 'origin': origin},
+                {'item_id': 'steer:' + submission, 'text': message, 'origin': 'user'},
             )
             db.execute('INSERT INTO steers VALUES(?,?,?,?)', (tid, submission, event['sequence'], 'pending'))
 
@@ -692,9 +679,9 @@ class Store:
                 reject('会话已进入下一轮，请核对后重新发送。', 'conflict')
             if latest['state'] in ('stopping', 'cancelled', 'failed', 'interrupted'):
                 reject('上一轮已停止，请核对后重新发送。', 'conflict')
-            if db.execute('SELECT count(*) FROM followups WHERE session=?', (sid,)).fetchone()[0] >= 8:
+            if db.execute(f'SELECT count(*) FROM followups WHERE session=? AND {_HUMAN_FOLLOWUP}', (sid,)).fetchone()[0] >= 8:
                 reject('此会话已有八条待发送消息。', 'resource_limit')
-            if db.execute('SELECT count(*) FROM followups').fetchone()[0] >= 128:
+            if db.execute(f'SELECT count(*) FROM followups WHERE {_HUMAN_FOLLOWUP}').fetchone()[0] >= 128:
                 reject('待发送消息已满，请稍后重试。', 'resource_limit')
             db.execute(
                 'INSERT INTO followups(session,submission,origin_turn,text,forge_options) VALUES(?,?,?,?,?)',
@@ -703,22 +690,22 @@ class Store:
 
     def hold_queue(self, sid, reason):
         with self.connect(write=True) as db:
-            db.execute('UPDATE followups SET error=? WHERE session=?', (reason[:220], sid))
+            db.execute(f'UPDATE followups SET error=? WHERE session=? AND {_HUMAN_FOLLOWUP}', (reason[:220], sid))
 
     def change_queue(self, workspace, sid, submission, action):
         identifier(submission)
         with self.connect(write=True) as db:
             self._session(db, workspace, sid)
             if action == 'remove':
-                db.execute('DELETE FROM followups WHERE session=? AND submission=?', (sid, submission))
+                db.execute(f'DELETE FROM followups WHERE session=? AND submission=? AND {_HUMAN_FOLLOWUP}', (sid, submission))
             elif action == 'resume':
                 head = db.execute(
-                    'SELECT submission FROM followups WHERE session=? ORDER BY rowid LIMIT 1',
+                    f'SELECT submission FROM followups WHERE session=? AND {_HUMAN_FOLLOWUP} ORDER BY rowid LIMIT 1',
                     (sid,),
                 ).fetchone()
                 if not head or head[0] != submission:
                     reject('排队内容已变化，请刷新。', 'conflict')
-                db.execute("UPDATE followups SET error='' WHERE session=?", (sid,))
+                db.execute(f"UPDATE followups SET error='' WHERE session=? AND {_HUMAN_FOLLOWUP}", (sid,))
             else:
                 reject('Invalid queue action', 'invalid_request')
 
@@ -741,7 +728,7 @@ class Store:
             if session['revision'] != expected_revision or json.loads(session['root']) != identity:
                 reject('Session root or revision changed', 'conflict')
             if session['session_kind'] != 'development':
-                reject('此历史会话不支持发送开发操作。', 'conflict')
+                reject('此会话属于 Notebook 卡片。', 'conflict')
             if provider is not None and session['provider'] != provider:
                 db.execute(
                     'UPDATE sessions SET policy_hash=?,provider=?,provider_session=? WHERE id=?',
@@ -751,7 +738,7 @@ class Store:
                 db.execute('UPDATE sessions SET policy_hash=? WHERE id=?', (policy_hash, sid))
             db.execute('INSERT OR IGNORE INTO project_conversation_members(workspace,session) VALUES(?,?)', (workspace, sid))
             queued = db.execute(
-                'SELECT submission,text,error,forge_options FROM followups WHERE session=? ORDER BY rowid LIMIT 1',
+                f'SELECT submission,text,error,forge_options FROM followups WHERE session=? AND {_HUMAN_FOLLOWUP} ORDER BY rowid LIMIT 1',
                 (sid,),
             ).fetchone()
             if queued and (
@@ -764,10 +751,15 @@ class Store:
             active = db.execute(
                 "SELECT t.*,s.root FROM turns t JOIN sessions s ON s.id=t.session WHERE t.cleanup != 'complete'"
             ).fetchall()
-            if len(active) >= self.limits.active:
+            # Capacity counts turns. A parked session is the warm pool's; this
+            # conversation's next turn reuses or closes it, and another conversation
+            # on the same project is admitted only once the host closed it.
+            if sum(not parked(turn) for turn in active) >= self.limits.active:
                 reject('Development capacity reserved', 'busy')
             root = Path(identity['path'])
             for turn in active:
+                if parked(turn) and turn['session'] == sid:
+                    continue
                 other = Path(json.loads(turn['root'])['path'])
                 if turn['session'] == sid or root == other or root in other.parents or other in root.parents:
                     reject('This physical project already has an active or unresolved writer', 'conflict')
@@ -784,7 +776,8 @@ class Store:
             ]:
                 used = db.execute('SELECT coalesce(sum(bytes+metadata_bytes),0) FROM sessions WHERE ' + where, args).fetchone()[0]
                 held = db.execute(
-                    "SELECT coalesce(sum(t.reserve),0) FROM turns t WHERE cleanup != 'complete' AND session IN (SELECT id FROM sessions WHERE " + where + ')',
+                    f"SELECT coalesce(sum(t.reserve),0) FROM turns t WHERE cleanup != 'complete' AND NOT {_PARKED} "
+                    "AND session IN (SELECT id FROM sessions WHERE " + where + ')',
                     args,
                 ).fetchone()[0]
                 if used + held + reserve > maximum:
@@ -800,12 +793,26 @@ class Store:
                 (message[:80], sid),
             )
             db.execute('UPDATE sessions SET metadata_bytes=metadata_bytes+? WHERE id=?', (len(message.encode()), sid))
-            db.execute('DELETE FROM followups WHERE session=? AND submission=?', (sid, submission_id))
+            db.execute(f'DELETE FROM followups WHERE session=? AND submission=? AND {_HUMAN_FOLLOWUP}', (sid, submission_id))
             self._event(
                 db, sid, tid, epoch,
                 'compaction.requested' if operation == 'compact' else 'message.user',
                 {'text': message},
             )
+            if (forge_options or {}).get('origin', 'user') == 'user' and operation == 'message':
+                # Feedback deferred behind a human request is never queued; the
+                # new user request supersedes it, and the receipt records that once.
+                deferred = db.execute("""SELECT e.turn,e.body FROM events e WHERE e.session=?
+                    AND json_extract(e.body,'$.type')='forge.feedback'
+                    AND json_extract(e.body,'$.data.status')='deferred'
+                    AND NOT EXISTS (SELECT 1 FROM events s WHERE s.session=e.session
+                        AND json_extract(s.body,'$.type')='forge.feedback_status'
+                        AND json_extract(s.body,'$.data.id')=json_extract(e.body,'$.data.id')
+                        AND json_extract(s.body,'$.data.status')='superseded')""", (sid,)).fetchall()
+                for origin, body in deferred:
+                    feedback = json.loads(body)['data']
+                    self._event(db, sid, tid, epoch, 'forge.feedback_status',
+                                dict(id=feedback['id'], origin_turn=origin, status='superseded'), control=True)
             return dict(db.execute('SELECT * FROM turns WHERE id=?', (tid,)).fetchone()), True
 
     def _event(self, db, sid, tid, epoch, kind, data, *, control=False):
@@ -868,7 +875,7 @@ class Store:
                 {k: v for k, v in changes.items() if k not in {'context', 'baseline', 'process'}},
                 control=True,
             )
-        if changes.get('cleanup') in ('complete', 'unknown'):
+        if changes.get('cleanup') in ('complete', 'unknown', 'active'):
             for row in db.execute("SELECT submission,status FROM steers WHERE turn=? AND status IN ('pending','sending')", (tid,)).fetchall():
                 status = 'missed' if row['status'] == 'pending' else 'unknown'
                 db.execute('UPDATE steers SET status=? WHERE turn=? AND submission=?', (status, tid, row['submission']))
@@ -877,8 +884,8 @@ class Store:
                     {'item_id': 'steer:' + row['submission'], 'status': status}, control=True,
                 )
         if changes.get('state') in ('failed', 'interrupted', 'cancelled', 'stopping'):
-            db.execute("UPDATE followups SET error='上一轮未完成，排队已暂停。' WHERE session=?", (old['session'],))
-        if changes.get('cleanup') == 'complete':
+            db.execute(f"UPDATE followups SET error='上一轮未完成，排队已暂停。' WHERE session=? AND {_HUMAN_FOLLOWUP}", (old['session'],))
+        if changes.get('cleanup') in ('complete', 'active'):
             db.execute("UPDATE pending SET status='expired' WHERE turn=? AND status IN ('waiting','claimed','responding')", (tid,))
 
     def claim_worker(self, tid, epoch, unit_identity, supervisor):
@@ -886,16 +893,16 @@ class Store:
         with self.connect(write=True) as db:
             turn = dict(db.execute('SELECT * FROM turns WHERE id=?', (tid,)).fetchone())
             ownership = json.loads(turn['process'] or '{}')
-            if (turn['epoch'] != epoch or turn['launch_phase'] != 'spawning' or turn['cleanup'] == 'complete'
+            if (turn['epoch'] != epoch or turn['launch_phase'] != 'launching' or turn['cleanup'] == 'complete'
                     or ownership.get('nonce') != epoch or ownership.get('unit_identity') != unit_identity):
                 reject('Worker launch identity is stale', 'conflict')
             ownership['supervisor'] = supervisor
             self._update(db, tid, dict(process=wire(ownership).decode(), launch_phase='claimed', state='starting'))
 
     def finish_provider(self, tid, *, state, cleanup, result, review=None, forge=None):
-        """Commit the author terminal and Forge receipt atomically (`followups` stays human-only)."""
+        """Commit the author terminal and Forge receipt atomically."""
         from demiflow.forge.development import receipt_summary
-        report_events = _resolve_report_events()
+        from demiflow.forge.review import report_events
         with self.connect(write=True) as db:
             turn = dict(db.execute('SELECT * FROM turns WHERE id=?', (tid,)).fetchone())
             if turn['stop_at']:
@@ -927,11 +934,11 @@ class Store:
                     if forge:
                         feedback = forge.get('feedback')
                         if feedback is not None:
-                            if state != 'completed' or cleanup != 'complete':
+                            if state != 'completed' or cleanup not in ('complete', 'active'):
                                 feedback['status'] = 'cancelled'
                             elif feedback.get('status') != 'acknowledged':
                                 has_human_queue = db.execute(
-                                    'SELECT 1 FROM followups WHERE session=? LIMIT 1', (turn['session'],)
+                                    f'SELECT 1 FROM followups WHERE session=? AND {_HUMAN_FOLLOWUP} LIMIT 1', (turn['session'],)
                                 ).fetchone() is not None
                                 feedback['status'] = 'deferred' if has_human_queue else feedback.get('status', 'pending')
                             self._event(db, turn['session'], tid, turn['epoch'], 'forge.feedback', feedback)
@@ -959,13 +966,21 @@ class Store:
         self.retire_writer(tid)
 
     def retire_writer(self, tid):
-        """Project a committed host cleanup proof into the common admission domain."""
+        """Project a committed host cleanup proof into the common admission domain.
+
+        Turns served by one warm session share its writer, which is retired only
+        once every one of them has a confirmed cleanup.
+        """
         with self.connect() as db:
             row = db.execute('SELECT state,cleanup,process FROM turns WHERE id=?', (identifier(tid),)).fetchone()
-        if row is None:
-            return False
-        key = json.loads(row['process'] or '{}').get('forge_writer')
-        if key and row['cleanup'] == 'complete' and row['state'] in TERMINAL:
+            if row is None:
+                return False
+            key = json.loads(row['process'] or '{}').get('forge_writer')
+            shared = key and db.execute(
+                "SELECT 1 FROM turns WHERE json_extract(process,'$.forge_writer')=? AND id!=? AND cleanup!='complete' LIMIT 1",
+                (key, tid),
+            ).fetchone() is not None
+        if key and not shared and row['cleanup'] == 'complete' and row['state'] in TERMINAL:
             from demiflow.forge.development.state import retire_writer
             try:
                 return retire_writer(key, terminal=True, cleanup='complete')
@@ -986,10 +1001,40 @@ class Store:
                 if root == previous or root in previous.parents or previous in root.parents:
                     self.retire_writer(tid)
 
+    def parked_writer(self, sid):
+        """The writer held by this conversation's parked warm session, if any."""
+        with self.connect() as db:
+            row = db.execute(
+                f"""SELECT json_extract(t.process,'$.forge_writer') FROM turns t WHERE t.session=? AND {_PARKED}
+                AND json_extract(t.process,'$.forge_writer') IS NOT NULL LIMIT 1""",
+                (identifier(sid),),
+            ).fetchone()
+        return row[0] if row else None
+
+    def settle_parked(self, sid, cleanup):
+        """Record the observed close of a parked warm session on the turns it served.
+
+        With `sid` None every parked turn is settled: a restarted host has no warm
+        pool, so their cleanup is unknown.
+        """
+        observed = 'complete' if cleanup == 'complete' else 'unknown'
+        with self.connect(write=True) as db:
+            rows = db.execute(
+                f'SELECT t.id,t.result FROM turns t WHERE {_PARKED}' + ('' if sid is None else ' AND t.session=?'),
+                () if sid is None else (sid,),
+            ).fetchall()
+            for row in rows:
+                result = json.loads(row['result'] or '{}')
+                result['cleanup'] = observed
+                db.execute('UPDATE turns SET cleanup=?,result=? WHERE id=?', (observed, wire(result).decode(), row['id']))
+        for row in rows:
+            self.retire_writer(row['id'])
+        return len(rows)
+
     def interrupt_unresolved(self, tid):
         with self.connect(write=True) as db:
             turn = dict(db.execute('SELECT * FROM turns WHERE id=?', (tid,)).fetchone())
-            if turn['cleanup'] != 'complete':
+            if turn['cleanup'] != 'complete' and not parked(turn):
                 self._update(
                     db, tid,
                     dict(
@@ -1056,7 +1101,7 @@ class Store:
             if before_sequence is not None:
                 archive_seq = 0
                 turns = db.execute(
-                    """SELECT t.id, t.cleanup FROM turns t
+                    """SELECT t.id, t.cleanup, t.state FROM turns t
                        WHERE t.session=?
                          AND EXISTS (SELECT 1 FROM events e WHERE e.turn=t.id AND e.sequence<?)
                        ORDER BY t.created DESC, t.id DESC LIMIT ?""",
@@ -1073,7 +1118,7 @@ class Store:
                 ).fetchone()
                 archive_seq = archived['sequence'] if archived else 0
                 turns = db.execute(
-                    'SELECT id,cleanup FROM turns WHERE session=? ORDER BY created DESC,id DESC LIMIT ?',
+                    'SELECT id,cleanup,state FROM turns WHERE session=? ORDER BY created DESC,id DESC LIMIT ?',
                     (sid, max_turns + 1),
                 ).fetchall()
             older_turns = len(turns) > max_turns
@@ -1083,7 +1128,7 @@ class Store:
                     events=[], first_sequence=max(0, upper_bound - 1), next_sequence=last_seq,
                     last_sequence=last_seq, has_earlier=bool(archive_seq > 0),
                 )
-            active_turns = {row['id'] for row in selected if row['cleanup'] != 'complete'}
+            active_turns = {row['id'] for row in selected if not finished(row)}
             oldest_seq_row = db.execute('SELECT min(sequence) FROM events WHERE turn=?', (selected[-1]['id'],)).fetchone()
             turn_start = oldest_seq_row[0] if oldest_seq_row and oldest_seq_row[0] is not None else 1
             window_end = upper_bound - 1
@@ -1106,7 +1151,7 @@ class Store:
                     t_min = t_min_row[0] if t_min_row else None
                     if t_min is None or t_min > start_after:
                         continue
-                    if row['cleanup'] != 'complete':
+                    if not finished(row):
                         truncated_scan = True
                         continue
                     for erow in db.execute(
@@ -1332,7 +1377,7 @@ class Store:
             row = db.execute('SELECT * FROM turns WHERE id=? AND session=?', (identifier(tid), sid)).fetchone()
             if row is None:
                 reject('Turn does not belong to session', 'not_found')
-            if row['cleanup'] != 'complete' and row['stop_at'] is None:
+            if not finished(row) and row['stop_at'] is None:
                 db.execute('UPDATE turns SET stop_at=? WHERE id=?', (time.time(), tid))
                 self._update(db, tid, dict(state='stopping'))
             return self.public_turn(dict(db.execute('SELECT * FROM turns WHERE id=?', (tid,)).fetchone()))
@@ -1342,7 +1387,7 @@ class Store:
         hashed = digest(request)
         with self.connect(write=True) as db:
             turn = dict(db.execute('SELECT * FROM turns WHERE id=?', (tid,)).fetchone())
-            if turn['stop_at'] or turn['cleanup'] == 'complete':
+            if turn['stop_at'] or finished(turn):
                 reject('Turn no longer accepts input', 'conflict')
             if db.execute("SELECT count(*) FROM pending WHERE turn=? AND status IN ('waiting','claimed','responding')", (tid,)).fetchone()[0] >= 4:
                 reject('Too many pending requests', 'resource_limit')
@@ -1363,7 +1408,7 @@ class Store:
         with self.connect(write=True) as db:
             turn = dict(db.execute('SELECT * FROM turns WHERE id=?', (tid,)).fetchone())
             deadline = turn_deadline(turn, self.limits)
-            if turn['epoch'] != epoch or turn['stop_at'] or turn['cleanup'] == 'complete' or time.time() >= deadline:
+            if turn['epoch'] != epoch or turn['stop_at'] or finished(turn) or time.time() >= deadline:
                 return False
             send()
             return True
@@ -1380,7 +1425,7 @@ class Store:
                 if row['answer'] != raw:
                     reject('Input already has a different answer', 'conflict')
                 return dict(id=pending_id, status=row['status'])
-            if row['expires'] < time.time() or turn['stop_at'] or turn['cleanup'] == 'complete' or row['status'] not in {'waiting', 'claimed'}:
+            if row['expires'] < time.time() or turn['stop_at'] or finished(turn) or row['status'] not in {'waiting', 'claimed'}:
                 reject('Input request expired', 'conflict')
             db.execute("UPDATE pending SET answer=?,status='responding' WHERE id=?", (raw, pending_id))
             db.execute('UPDATE sessions SET metadata_bytes=metadata_bytes+? WHERE id=?', (len(raw.encode()), sid))
@@ -1404,5 +1449,7 @@ class Store:
             self._event(db, turn['session'], turn['id'], turn['epoch'], 'input.resolved', dict(id=key, status='delivered'), control=True)
 
     def unresolved(self):
+        """Turns still running or without cleanup proof; parked turns are the warm pool's."""
         with self.connect() as db:
-            return [dict(row) for row in db.execute("SELECT * FROM turns WHERE cleanup != 'complete' LIMIT ?", (self.limits.active + 1,))]
+            return [dict(row) for row in db.execute(
+                f"SELECT * FROM turns t WHERE t.cleanup != 'complete' AND NOT {_PARKED} LIMIT ?", (self.limits.active + 1,))]

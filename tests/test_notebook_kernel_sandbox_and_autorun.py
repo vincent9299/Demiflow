@@ -33,8 +33,13 @@ def _kernel_python() -> str:
 def test_notebooks_package_has_zero_forge_sandbox_coupling_and_retired_files_removed():
     nb_dir = REPO_ROOT / 'demiflow/workbench/notebooks'
     assert not (nb_dir / 'cell_commands.py').exists()
-    assert not (nb_dir / 'card_store.py').exists()
+    # card_store is the native per-cell save service registered by server.py, not assistant residue.
+    assert (nb_dir / 'card_store.py').is_file()
+    assert "'demiflow.workbench.notebooks.card_store'" in (nb_dir / 'server.py').read_text(encoding='utf-8')
     assert (REPO_ROOT / 'demiflow/workbench/web/data-tools.js').is_file()
+    # The retired Notebook card assistant UI is removed, not left mounted.
+    assert not (REPO_ROOT / 'demiflow/workbench/web/notebook-assistant.js').exists()
+    assert not (REPO_ROOT / 'demiflow/workbench/web/notebook-transcript.js').exists()
 
     launcher_source = (nb_dir / 'kernel_launcher.py').read_text(encoding='utf-8')
     launcher_tree = ast.parse(launcher_source)
@@ -50,7 +55,7 @@ def test_notebooks_package_has_zero_forge_sandbox_coupling_and_retired_files_rem
         assert forbidden_symbol not in launcher_source
 
     service_source = (nb_dir / 'service.py').read_text(encoding='utf-8')
-    for retired_ref in ('cell_commands', 'card_store', 'project_dependencies', 'notebook_sandbox'):
+    for retired_ref in ('cell_commands', 'project_dependencies'):
         assert retired_ref not in service_source
 
 
@@ -154,6 +159,7 @@ def test_kernel_launcher_starts_native_ipykernel_directly_with_explicit_project_
         **os.environ,
         'DEMIFLOW_FORGE_SECRET_TEST': 'should_be_stripped',
         'JUPYTER_TOKEN': 'should_be_stripped',
+        'WORKBENCH_HOST_API_KEY_TEST': 'should_be_stripped',
     }
     process = subprocess.Popen(
         [sys.executable, '-I', '-B', kernel_launcher.__file__, str(config), connection],
@@ -187,6 +193,8 @@ def test_kernel_launcher_starts_native_ipykernel_directly_with_explicit_project_
             f'assert os.environ["HOME"] == str(Path({str(ktmp / "home")!r}))\n'
             'assert "DEMIFLOW_FORGE_SECRET_TEST" not in os.environ\n'
             'assert "JUPYTER_TOKEN" not in os.environ\n'
+            'assert "WORKBENCH_HOST_API_KEY_TEST" not in os.environ\n'
+            f'assert os.environ["PATH"].split(os.pathsep)[0] == str(Path({target_python!r}).parent)\n'
             'assert not any(m.startswith("demiflow.forge") for m in sys.modules), [m for m in sys.modules if m.startswith("demiflow.forge")]\n'
             'Path("notebooks/direct_write_probe.txt").write_text("native-ok", encoding="utf-8")\n'
         )
@@ -213,19 +221,69 @@ def test_notebooks_service_writes_clean_kernel_config(tmp_path):
 
     root = tmp_path / 'project'
     root.mkdir()
-    state = tmp_path / 'state'
-    state.mkdir(mode=0o700)
     py_path = _kernel_python()
-    dummy_owner = SimpleNamespace(
-        server=SimpleNamespace(inventory=lambda: {'projects': {'w1': {'python': py_path}}}),
-    )
-    dummy_owner._project_kernel_python = Notebooks._project_kernel_python.__get__(dummy_owner, Notebooks)
-    Notebooks._write_kernel_config(dummy_owner, 'w1', root, state)
+    projects = {
+        'w1': {'python': py_path},
+        'w2': {'python': py_path, 'notebook_sandbox': {'mode': 'readonly', 'write_paths': ['data']}},
+    }
+    dummy_owner = SimpleNamespace(server=SimpleNamespace(inventory=lambda: {'projects': projects}))
+    dummy_owner._registration = Notebooks._registration.__get__(dummy_owner, Notebooks)
+    for key, mode in (('w1', 'off'), ('w2', 'readonly')):
+        state = tmp_path / ('state-' + key)
+        state.mkdir(mode=0o700)
+        Notebooks._write_kernel_config(dummy_owner, key, root, state)
+        written = json.loads((state / 'kernel-config.json').read_text(encoding='utf-8'))
+        assert set(written) == {'python', 'root', 'code_root', 'runtime_dir', 'tmp_dir', 'sandbox_mode'}
+        assert written['python'] == py_path
+        assert written['root'] == str(root)
+        # The registered mode reaches the launcher, which refuses the retired read-only sandbox.
+        assert written['sandbox_mode'] == mode
 
-    written = json.loads((state / 'kernel-config.json').read_text(encoding='utf-8'))
-    assert set(written) == {'python', 'root', 'code_root', 'runtime_dir', 'tmp_dir'}
-    assert written['python'] == py_path
-    assert written['root'] == str(root)
+
+def test_kernel_launcher_refuses_retired_readonly_sandbox_instead_of_running_writable(tmp_path):
+    launcher = REPO_ROOT / 'demiflow/workbench/notebooks/kernel_launcher.py'
+    proj = tmp_path / 'proj'
+    proj.mkdir()
+    conn = tmp_path / 'conn.json'
+    conn.write_text('{}', encoding='utf-8')
+    for mode, expected in (('readonly', 'mode=off'), ('landlock', '不支持的 Notebook 沙箱模式')):
+        cfg = tmp_path / f'cfg-{mode}.json'
+        cfg.write_text(json.dumps({
+            'python': sys.executable,
+            'root': str(proj),
+            'code_root': str(REPO_ROOT),
+            'runtime_dir': str(tmp_path),
+            'tmp_dir': str(tmp_path / ('ktmp-' + mode)),
+            'sandbox_mode': mode,
+        }), encoding='utf-8')
+        res = subprocess.run(
+            [sys.executable, '-I', '-B', str(launcher), str(cfg), str(conn)],
+            capture_output=True, text=True, timeout=15,
+        )
+        assert res.returncode != 0, mode
+        assert expected in res.stderr, (mode, res.stderr)
+        # Refused before any kernel environment is prepared or started.
+        assert not (tmp_path / ('ktmp-' + mode)).exists()
+
+
+def test_registry_keeps_legacy_readonly_readable_but_only_switches_to_unrestricted(tmp_path):
+    from demiflow.forge.schema import ForgeError
+    from demiflow.workbench.projects import registry
+
+    assert registry.validate_notebook_sandbox({}) == {'mode': 'off', 'write_paths': []}
+    proj = tmp_path / 'proj'
+    reg_path = tmp_path / 'console.json'
+    wid = registry.create(reg_path, proj, name='LegacyReadonly')['workspace_id']
+    value = json.loads(reg_path.read_text(encoding='utf-8'))
+    value['projects'][wid]['notebook_sandbox'] = {'mode': 'readonly', 'write_paths': ['data']}
+    reg_path.write_text(json.dumps(value), encoding='utf-8')
+    listed = registry.projects(registry.load_registry(reg_path))
+    assert listed['projects'][0]['notebook_sandbox'] == {'mode': 'readonly', 'write_paths': ['data']}
+    with pytest.raises(ForgeError, match='只读沙箱已下线'):
+        registry.set_notebook_sandbox(reg_path, wid, expected=listed['digest'], mode='readonly')
+    switched = registry.set_notebook_sandbox(reg_path, wid, expected=listed['digest'], mode='off')
+    assert switched['notebook_sandbox'] == {'mode': 'off', 'write_paths': []}
+    assert 'notebook_sandbox' not in registry.load_registry(reg_path)['projects'][wid]
 
 
 def test_worker_business_preview_rejects_missing_explicit_project_python(tmp_path):
@@ -243,6 +301,9 @@ def test_worker_business_preview_rejects_missing_explicit_project_python(tmp_pat
     # 1. Without authority/python -> refuses instead of silently falling back to sys.executable
     with pytest.raises(ForgeError) as exc_info:
         operation('plan_preview', proj, entry='flows/main.py:run', params=None)
+    assert exc_info.value.code == 'operation_rejected'
+    with pytest.raises(ForgeError) as exc_info:
+        operation('native_submission_inspect', proj, entry='flows/main.py:run', parameters={})
     assert exc_info.value.code == 'operation_rejected'
 
     # 2. With web registry authority where project has no registered python -> refuses

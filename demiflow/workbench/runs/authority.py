@@ -19,8 +19,10 @@ class WorkbenchLocalAuthority(LocalAuthority):
 
     def inspector_operation(self, name, root, *, _pass_fds=(), _authority=None, _source_modules=None, _dependencies=None, **arguments):
         from demiflow.workbench.worker import operation
+        # Operations run on behalf of this authority, which also names the
+        # explicit project Python used by business inspection.
         return operation(
-            name, root, _pass_fds=_pass_fds, _authority=_authority,
+            name, root, _pass_fds=_pass_fds, _authority=self.bootstrap() if _authority is None else _authority,
             _source_modules=_source_modules, _dependencies=_dependencies, **arguments,
         )
 
@@ -83,7 +85,7 @@ class WebAuthority:
     def inspector_operation(self, name, root, *, _pass_fds=(), _authority=None, _source_modules=None, _dependencies=None, **arguments):
         from demiflow.workbench.worker import operation
         return operation(
-            name, root, _pass_fds=_pass_fds, _authority=_authority,
+            name, root, _pass_fds=_pass_fds, _authority=self.bootstrap() if _authority is None else _authority,
             _source_modules=_source_modules, _dependencies=_dependencies, **arguments,
         )
 

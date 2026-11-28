@@ -1,6 +1,8 @@
 """Explicit project conversations retain history and share one physical writer lease."""
 from concurrent.futures import ThreadPoolExecutor
 import json
+import secrets
+import time
 from types import SimpleNamespace
 import threading
 
@@ -8,10 +10,11 @@ import pytest
 
 from demiflow.forge.schema import ForgeError
 from demiflow.workbench.conversations import http
-from demiflow.workbench.conversations.common import root_identity
+from demiflow.workbench.conversations.common import digest, root_identity, wire
 from demiflow.workbench.conversations.policy import Deployment, Limits
 from demiflow.workbench.conversations.service import Service
 from demiflow.workbench.conversations.store import Store
+from demiflow.workbench.conversations.warm_pool import WarmPool
 from test_forge_development_chat import configuration, wait_turn
 
 
@@ -40,6 +43,29 @@ def finish(case, turn):
     case.store.finish_provider(turn['id'], state='completed', cleanup='complete', result={})
 
 
+def legacy_card(case, request):
+    """Rows the retired Notebook card assistant stored for a card: reserved key and explicit membership."""
+    sid = 'd' + secrets.token_hex(16)
+    with case.store.connect(write=True) as db:
+        db.execute('INSERT INTO sessions(id,workspace,root,provider,request_key,policy_hash,created) VALUES(?,?,?,?,?,?,?)',
+                   (sid, case.workspace, wire(case.identity).decode(), 'codex', 'notebook:' + request, case.policy, time.time()))
+        db.execute('INSERT INTO project_conversation_members(workspace,session) VALUES(?,?)', (case.workspace, sid))
+    return sid
+
+
+def legacy_cell_turn(case, sid, submission, question):
+    """An unfinished cell question the retired card assistant saved, with its user event."""
+    tid, epoch = 't' + secrets.token_hex(16), secrets.token_hex(16)
+    with case.store.connect(write=True) as db:
+        db.execute('INSERT INTO turns(id,session,submission,body_hash,text,state,dispatch,cleanup,epoch,created,reserve,launch_phase,operation) '
+                   'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                   (tid, sid, submission, digest({'text': question, 'operation': 'notebook_cell_cli'}), question,
+                    'preparing', 'not_sent', 'pending', epoch, time.time(), 0, 'admitted', 'notebook_cell_cli'))
+        db.execute('UPDATE sessions SET revision=revision+1 WHERE id=?', (sid,))
+        case.store._event(db, sid, tid, epoch, 'message.user', {'text': question})
+    return case.store.turn(tid)
+
+
 def service_for(case):
     """Use production service routing with no worker, admission snapshot or model."""
     service = Service.__new__(Service)
@@ -48,6 +74,7 @@ def service_for(case):
     service.config_path = service.root / "fixture-policy.json"
     service.store, service.policy_hash = case.store, case.policy
     service.lock = threading.Lock()
+    service.warm_pool = WarmPool()
     service._reap = lambda: None
     project = dict(root=str(case.root), identity=case.identity)
 
@@ -156,17 +183,16 @@ def test_paged_minimal_list_and_writer_identity_are_workspace_scoped(case):
 
 
 def test_card_sessions_stay_out_of_development_navigation_and_keep_their_own_events(case):
-    def card(request):
-        return case.store.create_conversation(case.workspace, case.identity, 'codex', request, case.policy,
-                                              session_kind='notebook')['id']
-
-    first, second = card('card-1'), card('card-2')
-    assert card('card-1') == first != second
+    # The card assistant is retired: no new card can be created, while the cards
+    # an older release saved stay readable history.
+    with pytest.raises(ForgeError, match='conversation kind'):
+        case.store.create_conversation(case.workspace, case.identity, 'codex', 'card-3', case.policy,
+                                       session_kind='notebook')
+    first, second = legacy_card(case, 'card-1'), legacy_card(case, 'card-2')
     assert service_for(case).conversation(case.workspace, case.root)['session'] is None
     main = create(case, 'main')
     finish(case, submit(case, main))
-    turn, _ = case.store.submit(case.workspace, first, 'ask', 0, 'question about first cell',
-                                case.identity, case.policy, 'notebook_cell_cli')
+    turn = legacy_cell_turn(case, first, 'ask', 'question about first cell')
     page = listing(case, limit=1)
     assert [row['id'] for row in page['sessions']] == [main] and page['next_offset'] is None
     assert page['writer_busy'] and page['active_session_id'] is None
@@ -182,7 +208,7 @@ def test_card_sessions_stay_out_of_development_navigation_and_keep_their_own_eve
 
 def test_upgrade_recognizes_old_pinned_card_without_modifying_the_database(case):
     card = create(case, 'old-card', new=True)
-    question, _ = case.store.submit(case.workspace, card, 'ask', 0, 'cell question', case.identity, case.policy, 'notebook_cell')
+    question, _ = case.store.submit(case.workspace, card, 'ask', 0, 'cell question', case.identity, case.policy)
     finish(case, question)
     mixed = create(case, 'mixed', new=True)
     finish(case, submit(case, mixed))
@@ -190,7 +216,8 @@ def test_upgrade_recognizes_old_pinned_card_without_modifying_the_database(case)
     finish(case, second)
     saved = case.store.events(case.workspace, card)
     with case.store.connect(write=True) as db:
-        db.execute("UPDATE turns SET operation='notebook_cell' WHERE id=?", (second['id'],))
+        # An older release saved these as cell turns: a pure-cell history is a card.
+        db.execute("UPDATE turns SET operation='notebook_cell' WHERE id IN (?,?)", (question['id'], second['id']))
         db.execute('UPDATE project_conversations SET session=? WHERE workspace=?', (card, case.workspace))
         db.execute('DELETE FROM project_conversation_members WHERE session=?', (card,))
     with case.store.connect() as db:
@@ -200,14 +227,16 @@ def test_upgrade_recognizes_old_pinned_card_without_modifying_the_database(case)
     assert upgraded.session(mixed)['session_kind'] == 'development'
     assert [row['id'] for row in listing(case)['sessions']] == [mixed]
     assert upgraded.primary(case.workspace, case.identity, case.policy) is None
-    assert upgraded.writable(case.workspace, card, case.identity, case.policy, {'codex'})
+    # Card conversations are read-only history now that the card assistant is retired.
+    assert not upgraded.writable(case.workspace, card, case.identity, case.policy, {'codex'})
     assert upgraded.events(case.workspace, card) == saved
     with upgraded.connect() as db:
         assert list(db.iterdump()) == original_dump
     main = create(case, 'first-dev-write')
     assert main not in (card, mixed)
     assert upgraded.primary(case.workspace, case.identity, case.policy)['id'] == main
-    assert upgraded.writable(case.workspace, card, case.identity, case.policy, {'codex'})
+    assert not upgraded.writable(case.workspace, card, case.identity, case.policy, {'codex'})
+    assert upgraded.events(case.workspace, card) == saved
 
 
 def test_session_scoped_project_turns_preserve_aggregate_and_ownership(case):

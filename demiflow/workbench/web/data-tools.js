@@ -6,7 +6,7 @@ const el=(tag,text,cls)=>{
   return node;
 };
 
-export function showTool({root,item,api,mountText,disposeReaders,reference}){
+export function showTool({root,item,api,mountText,disposeReaders}){
   const label={tool:'工具',analysis:'分析工具',view:'查看工具',annotation:'标注工具',annotation_component:'标注组件'}[item.tool_kind]||'数据工具';
   const dialog=el('dialog',undefined,'data-tools-dialog'),header=el('header');
   dialog.setAttribute('aria-label',label);
@@ -22,9 +22,6 @@ export function showTool({root,item,api,mountText,disposeReaders,reference}){
     if(desc)body.append(el('p',desc,'op-description'));
     if(detail.when_to_use)body.append(el('p','适用场景：'+detail.when_to_use,'op-description'));
     if(detail.module)body.append(el('pre','from '+detail.module+' import '+detail.symbol,'definition-signature'));
-    if(reference){
-      const use=el('button','在当前卡片中引用');use.type='button';use.onclick=()=>{dialog.close();reference();};body.append(use);
-    }
     const source=el('details'),content=el('div');source.append(el('summary','查看源码'),content);body.append(source);
     source.ontoggle=()=>{if(source.open && !content.childElementCount)DemiFlowDefinition.render(content,detail,{mountText,mode:'source'});};
   }).catch(error=>{if(dialog.open)body.textContent=error.message;});

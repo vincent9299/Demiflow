@@ -10,8 +10,14 @@ import pytest
 
 from demiflow.workbench.api import WorkspaceServer
 from demiflow.workbench.conversations.common import root_identity
+from demiflow.workbench.conversations.store import finished
 from demiflow.workbench.projects import registry
 from test_forge_development_chat import configuration
+
+# A completed turn has finished once its processes are drained or its live session is
+# parked for the next turn (cleanup "active" until the host closes it).
+FINISHED_STATUS = ('.development-status[data-turn-state="completed"]'
+                   ':is([data-turn-cleanup="complete"],[data-turn-cleanup="active"])')
 
 
 CHROME = '/yzp/zhaozy/yangzepeng/0905/.cache/ms-playwright/chromium-1243/chrome-linux64/chrome'
@@ -87,7 +93,7 @@ def pick(page, sid):
 def send(page, text):
     page.get_by_label('开发要求').fill(text)
     page.get_by_role('button', name='发送', exact=True).click()
-    page.locator('.development-status[data-turn-state="completed"][data-turn-cleanup="complete"]').wait_for(state='attached')
+    page.locator(FINISHED_STATUS).wait_for(state='attached')
     return current_session(page)
 
 
@@ -405,7 +411,7 @@ def test_append_messages_while_busy_survives_reload_and_drains_in_order(tmp_path
         until = time.monotonic()+15
         while time.monotonic()<until:
             final = server.development.show(workspace,sid)
-            if final['revision']==3 and final['turn']['cleanup']=='complete':
+            if final['revision']==3 and finished(final['turn']):
                 break
             time.sleep(.1)
         assert final['revision']==3 and final['turn']['state']=='completed' and not final['queued_messages'], final
@@ -432,7 +438,7 @@ def test_command_control_enter_steer_existing_turn_and_promote_queue(tmp_path):
         expect(field).to_be_focused()
         page.keyboard.press('Meta+Enter')
         expect(page.locator('.development-status')).to_have_attribute('data-turn-state', 'completed')
-        expect(page.locator('.development-status')).to_have_attribute('data-turn-cleanup', 'complete')
+        expect(page.locator('.development-status')).to_have_attribute('data-turn-cleanup', 'active')
         expect(page.locator('.development-status')).to_have_text('')
         expect(page.locator('.dc-queue-row')).to_have_count(0)
         expect(page.locator('.dfc-answer')).to_contain_text('继续汇总')

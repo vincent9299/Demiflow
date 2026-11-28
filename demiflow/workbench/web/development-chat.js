@@ -25,6 +25,9 @@
  */
 (() => {
   'use strict';
+  // A turn is finished once its processes are drained, or once it ended with its live
+  // session parked for the next turn (cleanup 'active' until the host closes it).
+  const turnFinished=turn=>!!turn&&(turn.cleanup==='complete'||turn.cleanup==='active'&&['completed','failed','cancelled','interrupted'].includes(turn.state));
   const LIMITS=Object.freeze({items:100,itemBytes:65536,textBytes:1048576,summary:256});
   const GATE_PROGRESS_TEXT='正在执行回合后静态检查与独立评审… 评审完成前本轮尚未定稿';
   const encoder=new TextEncoder(),decoder=new TextDecoder();
@@ -296,7 +299,7 @@
       else if(event.type.startsWith('item.'))tool(event);
       else if(event.type==='turn.state'){
         const turn=newTurn(event);if(data.state)turn.state=data.state;
-        if(data.cleanup==='complete'){finishText();turn.done=true;turn.ended=timestamp(event.observed_at);for(const key of turn.ids){const item=items.get(key);if(item){item.running=false;item.node.classList.remove('dfc-streaming');if(item.preview)item.preview.textContent=excerpt(item.summary||item.text);}}}
+        if(turnFinished({state:turn.state,cleanup:data.cleanup})){finishText();turn.done=true;turn.ended=timestamp(event.observed_at);for(const key of turn.ids){const item=items.get(key);if(item){item.running=false;item.node.classList.remove('dfc-streaming');if(item.preview)item.preview.textContent=excerpt(item.summary||item.text);}}}
         paintTurn(turn);
         try{
           const result=(typeof data.result==='string'?JSON.parse(data.result):data.result)||{};
@@ -375,7 +378,7 @@
     }
     function updateSession(session){
       if(disposed||!session?.turn)return;const value=session.turn,turn=turns.get(JSON.stringify([session.id,value.id]));if(!turn)return;
-      const nextStarted=timestamp(value.created)??turn.started,nextState=value.state||turn.state,nextDone=turn.done||value.cleanup==='complete';
+      const nextStarted=timestamp(value.created)??turn.started,nextState=value.state||turn.state,nextDone=turn.done||turnFinished(value);
       if(nextStarted===turn.started&&nextState===turn.state&&nextDone===turn.done){syncGateProgress(turn);return;}
       turn.started=nextStarted;turn.state=nextState;
       // A current session receipt can close a truncated history window, but no

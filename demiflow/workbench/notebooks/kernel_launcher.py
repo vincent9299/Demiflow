@@ -3,6 +3,8 @@
 Jupyter Server runs on the workbench Python; each Kernel runs directly on the
 project's explicitly registered Python executable without inheriting or falling
 back to the host interpreter, and with zero Forge sandbox or runtime coupling.
+The Kernel receives only an allowlisted part of the host environment, so
+Workbench credentials and configuration never reach Notebook code.
 """
 from __future__ import annotations
 
@@ -11,6 +13,13 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+
+# Host variables a Kernel inherits; everything else stays with the Workbench.
+INHERITED_ENVIRONMENT = ('PATH', 'LANG', 'LC_ALL', 'TZ')
+RETIRED_READONLY = (
+    '此项目仍登记为 Notebook 只读沙箱（readonly），但内核只读隔离已下线；为避免静默以可写方式运行，内核拒绝启动。'
+    '请显式将该项目的 Notebook 沙箱设置切换为 off（不受限内核，POST /api/project-notebook-sandbox，mode=off）后重试。'
+)
 
 
 def _fail(message: str) -> None:
@@ -66,17 +75,8 @@ def _controlled_env(*, py_path: Path, root: str, code_root: str, tmp_dir: Path) 
     for directory in (tmp_dir, home_dir, mpl_dir, ipy_dir):
         directory.mkdir(parents=True, mode=0o700, exist_ok=True)
 
-    env = {
-        key: value
-        for key, value in os.environ.items()
-        if not key.startswith(('DEMIFLOW_FORGE_', 'JUPYTER_TOKEN'))
-        and key != 'DEMIFLOW_EXECUTION_UNIT_FD'
-    }
-    existing_py_path = env.get('PYTHONPATH', '')
-    parts = [part for part in existing_py_path.split(os.pathsep) if part]
-    if code_root not in parts:
-        parts.append(code_root)
-    env['PYTHONPATH'] = os.pathsep.join(parts)
+    env = {key: os.environ[key] for key in INHERITED_ENVIRONMENT if key in os.environ}
+    env['PYTHONPATH'] = code_root
     env['DEMIFLOW_NOTEBOOK_ROOT'] = root
     env['HOME'] = str(home_dir)
     env['TMPDIR'] = str(tmp_dir)
@@ -88,8 +88,7 @@ def _controlled_env(*, py_path: Path, root: str, code_root: str, tmp_dir: Path) 
     env['MPLCONFIGDIR'] = str(mpl_dir)
     env['IPYTHONDIR'] = str(ipy_dir)
     env['PYTHONDONTWRITEBYTECODE'] = '1'
-    py_bin = str(py_path.parent)
-    env['PATH'] = f'{py_bin}:{env.get("PATH", "/usr/bin:/bin")}'
+    env['PATH'] = os.pathsep.join((str(py_path.parent), env.get('PATH', os.defpath)))
     return env
 
 
@@ -103,6 +102,11 @@ def main() -> None:
     except (OSError, ValueError) as exc:
         _fail(f'无法读取内核配置文件: {exc}')
 
+    sandbox_mode = config.get('sandbox_mode', 'off')
+    if sandbox_mode == 'readonly':
+        _fail(RETIRED_READONLY)
+    if sandbox_mode != 'off':
+        _fail(f'不支持的 Notebook 沙箱模式: {sandbox_mode}')
     target_python, py_path = _validate_project_python(config.get('python'))
     try:
         root = str(Path(config['root']).resolve(strict=True))

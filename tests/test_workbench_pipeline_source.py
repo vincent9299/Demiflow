@@ -1,6 +1,7 @@
 """Actual compiler/HTTP provenance: no table-name matching or source fallback."""
 import json
 import hashlib
+import sys
 from pathlib import Path
 from urllib.parse import urlencode
 import pytest
@@ -10,7 +11,7 @@ from playwright.sync_api import expect
 from demiflow.workbench.projects import workspace as ws, registry
 from test_forge_project_discovery import original, snapshot, cached_snapshot, business_bytes, register_fixture_flow
 from test_forge_markdown_reading import browser
-from test_forge_public_api import service, request
+from test_forge_public_api import explicit_python_service, service, request
 from test_forge_web_redesign import opened
 from d19_fixtures import owned_fixture
 
@@ -33,13 +34,13 @@ def address(preview):
     return dict(kind='preview', **{k: preview['basis'][k] for k in ('entry', 'params', 'digest', 'dag_id')})
 
 
-def test_read_callsite_and_entire_pipeline_share_immutable_preview(original):
+def test_read_callsite_and_entire_pipeline_share_immutable_preview(original, tmp_path):
     entry = original / 'dispatch.py'
     entry.write_text(CODE)
     register_fixture_flow(original)
     before = business_bytes(original)
-    with service(original) as app:
-        status, preview = request(app, '/api/plan-preview', dict(entry='dispatch.py:run_pipeline', params=None))
+    with explicit_python_service(original, tmp_path / 'registry.json', sys.executable) as (app, prefix):
+        status, preview = request(app, prefix + 'plan-preview', dict(entry='dispatch.py:run_pipeline', params=None))
         assert status == 200, preview
         assert '_pipeline_detail' not in preview and '_node_details' not in preview
         readers = [n for n in preview['dag']['nodes'] if n['op_kind'] == 'lance']
@@ -47,7 +48,7 @@ def test_read_callsite_and_entire_pipeline_share_immutable_preview(original):
         texts = []
         for node in readers:
             assert node['source_views']['callsite']['available'], node['source_views']
-            status, detail = request(app, '/api/plan-node-detail', dict(basis=address(preview),
+            status, detail = request(app, prefix + 'plan-node-detail', dict(basis=address(preview),
                 logical_node_id=node['logical_node_id'], occurrence_id=node['occurrence_id'], kind='callsite'))
             assert status == 200, detail
             assert detail['path'] == 'dispatch.py'
@@ -58,7 +59,7 @@ def test_read_callsite_and_entire_pipeline_share_immutable_preview(original):
             assert next(p for p in api['parameters'] if p['name']=='columns')['default'] is None
             assert api['returns'] == 'Dataset'
             texts.append(detail['text'])
-            status, parameters=request(app, '/api/plan-node-detail', dict(basis=address(preview),
+            status, parameters=request(app, prefix + 'plan-node-detail', dict(basis=address(preview),
                 logical_node_id=node['logical_node_id'], occurrence_id=node['occurrence_id'], kind='configuration'))
             assert status==200, parameters
             bound=json.loads(parameters['text'])
@@ -66,7 +67,7 @@ def test_read_callsite_and_entire_pipeline_share_immutable_preview(original):
             assert not {'occurrence_id','type','fields'} & set(bound)
             assert parameters['metadata']['display_title']=='API 入参'
             assert parameters['metadata']['engine_configuration']['occurrence_id']==node['occurrence_id']
-            status, schema=request(app, '/api/plan-node-detail', dict(basis=address(preview),
+            status, schema=request(app, prefix + 'plan-node-detail', dict(basis=address(preview),
                 logical_node_id=node['logical_node_id'], occurrence_id=node['occurrence_id'], kind='schema'))
             assert status==200, schema
             assert schema['metadata']['output']['status']=='fields_only'
@@ -75,16 +76,16 @@ def test_read_callsite_and_entire_pipeline_share_immutable_preview(original):
 
         assert texts == ["data.read_lance(table, version=1, columns=['order'])",
                          "data.read_lance(table, version=1, columns=['amount'])"]
-        status, full = request(app, '/api/plan-pipeline-source', dict(basis=address(preview)))
+        status, full = request(app, prefix + 'plan-pipeline-source', dict(basis=address(preview)))
         assert status == 200 and full['text'] == CODE, full
         assert full['source_basis'] == 'compiled_snapshot' and not full['truncated']
         assert business_bytes(original) == before
         entry.write_text(CODE.replace('AFTER_FIRST_ACTION_NOT_EXECUTED', 'CHANGED'))
-        assert request(app, '/api/plan-pipeline-source', dict(basis=address(preview))) == (200, full)
+        assert request(app, prefix + 'plan-pipeline-source', dict(basis=address(preview))) == (200, full)
         bad = dict(address(preview), entry='unrelated.py:run')
-        assert request(app, '/api/plan-pipeline-source', dict(basis=bad))[0] == 409
-        assert request(app, '/api/plan-pipeline-source', dict(basis={}))[0] == 400
-        status, newer = request(app, '/api/plan-preview', dict(entry='dispatch.py:run_pipeline', params=None))
+        assert request(app, prefix + 'plan-pipeline-source', dict(basis=bad))[0] == 409
+        assert request(app, prefix + 'plan-pipeline-source', dict(basis={}))[0] == 400
+        status, newer = request(app, prefix + 'plan-preview', dict(entry='dispatch.py:run_pipeline', params=None))
         assert status == 200 and newer['basis']['digest'] != preview['basis']['digest']
 
 
@@ -92,7 +93,8 @@ def test_pipeline_ui_read_call_code_config_and_whole_source(original, tmp_path, 
     (original / 'dispatch.py').write_text(CODE)
     register_fixture_flow(original)
     before = business_bytes(original)
-    path = tmp_path / 'registry.json'; registry.add(path, original)
+    path = tmp_path / 'registry.json'; key = registry.add(path, original)['workspace_id']
+    registry.set_python(path, key, expected=registry.projects(registry.load_registry(path))['digest'], python=sys.executable)
     with service(None, registry=path) as app, opened(browser, app) as (page, requests):
         errors=[];page.on('pageerror',lambda error:errors.append(str(error)))
         page.locator('.function-nav').get_by_role('button', name='管线', exact=True).click()

@@ -83,6 +83,8 @@ for line in sys.stdin:
             continue
         if message == 'write project declaration fixture':
             (project_root / 'pyproject.toml').write_text('[project]\nname = "demo"\n')
+        if message == 'edit existing root file fixture':
+            (project_root / 'execute.py').write_text('print("edited")\n')
         if message.startswith('guided fixture edit'):
             assert ('Dataset.map_prompt_async' in instructions and 'DF-02' in instructions) or (
                 '# DemiForge 项目开发' in instructions and 'demiflow forge check' in instructions)

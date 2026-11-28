@@ -47,16 +47,19 @@ def validate_python(value):
 
 
 PROTECTED_SANDBOX_ROOTS = {'.git', '.forge', 'flows', 'operators', 'prompts', 'data_tools', 'tests', 'src', 'lib'}
-DEFAULT_NOTEBOOK_WRITE_PATHS = ['data', 'notebooks']
 
 
 def validate_notebook_sandbox(value):
-    """Validate optional per-project Notebook Kernel sandbox policy."""
+    """Validate an optional stored per-project Notebook Kernel sandbox setting.
+
+    Kernels run unrestricted ('off', the default). The retired 'readonly' mode
+    stays readable so that kernel start can refuse it explicitly.
+    """
     if value is None:
         return None
     if type(value) is not dict or not set(value) <= {'mode', 'write_paths'}:
         raise ForgeError('Notebook 沙箱配置格式不正确。', code='invalid_request')
-    mode = value.get('mode', 'readonly')
+    mode = value.get('mode', 'off')
     if mode not in {'readonly', 'off'}:
         raise ForgeError('Notebook 沙箱模式仅支持 readonly 或 off。', code='invalid_request')
     raw_writes = value.get('write_paths', [])
@@ -374,7 +377,7 @@ def project_python_and_scope(root, *, authority=None, project=None, allowed_root
 def project_dependencies(root, *, authority=None, project=None, python=None, verify_files=True,
                          require_environment=False, allowed_roots=None, denied_paths=(), confined=None):
     """Resolve live validated project dependencies from pyproject.toml in the host's scope."""
-    from demiflow.forge.dependencies import binding, declaration
+    from demiflow.forge.runtime.env.packages import binding, declaration
     configured, scope = project_python_and_scope(root, authority=authority, project=project,
                                                  allowed_roots=allowed_roots, denied_paths=denied_paths)
     if declaration(root) is None:
@@ -386,22 +389,25 @@ def project_dependencies(root, *, authority=None, project=None, python=None, ver
                    require_environment=require_environment, confined=confined)
 
 
-def set_notebook_sandbox(path, workspace_id, *, expected, mode, write_paths=()):
-    """Configure optional per-project Notebook Kernel Landlock sandbox policy."""
+def set_notebook_sandbox(path, workspace_id, *, expected, mode):
+    """Explicitly switch a project's Notebook Kernel to the unrestricted mode.
+
+    The read-only kernel sandbox is retired: a project still registered with it
+    is refused at kernel start until it is switched here.
+    """
     identity(workspace_id)
-    cleaned = validate_notebook_sandbox({'mode': mode, 'write_paths': list(write_paths or ())})
+    if mode != 'off':
+        raise ForgeError('Notebook 只读沙箱已下线，只能显式切换为 off（不受限内核）。', code='invalid_request')
     with _locked(path) as path:
         value = load_registry(path)
         if content_digest(value) != expected:
             raise ForgeError('Registry changed before notebook sandbox update', code='conflict')
         if workspace_id not in value['projects']:
             raise ForgeError('Workspace is not registered', code='not_found')
-        if cleaned == {'mode': 'readonly', 'write_paths': []}:
-            value['projects'][workspace_id].pop('notebook_sandbox', None)
-        else:
-            value['projects'][workspace_id]['notebook_sandbox'] = cleaned
+        value['projects'][workspace_id].pop('notebook_sandbox', None)
         ws.write_control(path, value, expected=expected)
-    return dict(status='updated', workspace_id=workspace_id, notebook_sandbox=cleaned, digest=content_digest(value))
+    return dict(status='updated', workspace_id=workspace_id,
+                notebook_sandbox=notebook_sandbox(value['projects'][workspace_id]), digest=content_digest(value))
 
 
 def set_dev_network(path, workspace_id, *, expected, enabled):

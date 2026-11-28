@@ -37,9 +37,9 @@ def operation(name, root, *, _pass_fds=(), _authority=None, _source_modules=None
     request={"operation":name,"root":str(Path(root).absolute()),"arguments":arguments}
     root = Path(request['root'])
     inspection_reads = ()
-    is_preview_or_inspect = name in {'plan_preview', 'native_submission_inspect'}
-    business = False
-    interpreter = None
+    # Business preview/inspection always runs on the explicit project Python
+    # through forge.runtime.env; it never falls back to the host interpreter.
+    business = name in {'plan_preview', 'native_submission_inspect'}
     if _authority is not None:
         request["bootstrap"] = _authority
     if name in {'plan_preview', 'run_prepare'}:
@@ -51,32 +51,27 @@ def operation(name, root, *, _pass_fds=(), _authority=None, _source_modules=None
             root, authority=_authority, verify_files=True, require_environment=True,
             confined=(sys.platform == 'linux'),
         )
-    if is_preview_or_inspect:
-        from demiflow.forge.runtime.env import probe_environment, validate_python_executable
+    if business:
         if _dependencies is not None:
-            business = True
             interpreter = _dependencies['environment']['interpreter']
+            request['dependencies'] = _dependencies
         else:
+            from demiflow.forge.runtime.env import probe_environment, validate_python_executable
             from demiflow.workbench.projects.registry import project_python_and_scope
             proj_py, _ = project_python_and_scope(root, authority=_authority)
-            if proj_py:
-                business = True
-                validate_python_executable(proj_py)
-                probed = probe_environment(
-                    proj_py, {}, strict=True, check_conflicts=False, confined=(sys.platform == 'linux'),
-                )
-                interpreter = probed['interpreter']
-                request['project_environment'] = probed
-            elif _authority is not None:
+            if not proj_py:
                 raise ForgeError(
                     '当前项目尚未配置显式项目 Python 环境（不回退平台宿主 Python）。请在「项目设置」中指定可执行的项目 Python。',
                     code='operation_rejected',
                 )
-        if business:
-            request.pop('bootstrap', None)
-            if _dependencies is not None:
-                request['dependencies'] = _dependencies
-            inspection_reads, request['table_inputs'] = _inspection_inputs(root, request)
+            validate_python_executable(proj_py)
+            probed = probe_environment(
+                proj_py, {}, strict=True, check_conflicts=False, confined=(sys.platform == 'linux'),
+            )
+            interpreter = probed['interpreter']
+            request['project_environment'] = probed
+        request.pop('bootstrap', None)
+        inspection_reads, request['table_inputs'] = _inspection_inputs(root, request)
     if _source_modules is not None:
         request['source_modules'] = _source_modules
     settings=limits_with({"catalog_bytes":9*1024**2,**({"timeout_seconds":20} if name in {"analysis_export","analysis_media_export","analysis_media_sources","analysis_source_read","table_profile"} else {})})

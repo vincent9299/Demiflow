@@ -2,38 +2,51 @@
 
 Caches idle/standby `ManagedSession` handles per conversation, evicts idle handles past
 `WARM_IDLE_SECONDS`, and invalidates/rebuilds handles whenever project environment,
-Python interpreter, policy hash, or sandbox permissions change.
+Python interpreter, policy hash, sandbox permissions, or the developer instructions a
+not-yet-used handle was opened with change. Every close reports its observed cleanup,
+which the host records on the turns a parked session served.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+import hashlib
 import os
 from pathlib import Path
 import threading
 import time
 from typing import Any, Callable
 
-from demiflow.forge.development import open_author_session
+from demiflow.forge.development import build_development_callbacks, open_author_session
 from demiflow.forge.runtime.session import ManagedSession, SessionCallbacks, SessionOptions
+from demiflow.forge.schema import ForgeError
 from demiflow.workbench.conversations.common import digest
 
 WARM_IDLE_SECONDS = 600.0
 WARM_SANDBOX_SECONDS = 2400.0
+_DEVELOPER_INSTRUCTIONS = '_developer_instructions'
 
 
 def compute_session_fingerprint(options: SessionOptions, *, policy_hash: str) -> str:
-    """Deterministic compatibility digest for warm handle reuse & invalidation."""
+    """Deterministic compatibility digest for warm handle reuse & invalidation.
+
+    Host-private ``_`` configuration keys are excluded, except the developer
+    instructions: a session opened with project context assembled earlier must
+    not serve a first turn whose freshly assembled context differs.
+    """
+    agent_config = options.agent_config or {}
     clean_agent_cfg = {
         k: v
-        for k, v in sorted((options.agent_config or {}).items())
+        for k, v in sorted(agent_config.items())
         if not str(k).startswith('_')
     }
+    instructions = agent_config.get(_DEVELOPER_INSTRUCTIONS) or ''
     basis = {
         'project_root': str(Path(options.project_root).resolve(strict=False)),
         'role': options.role,
         'mode': options.mode,
         'agent': options.agent or '',
         'agent_config': clean_agent_cfg,
+        'developer_instructions': hashlib.sha256(instructions.encode()).hexdigest() if instructions else '',
         'project_python': str(options.project_python) if options.project_python else '',
         'read_roots': [str(Path(p).resolve(strict=False)) for p in (options.read_roots or ())],
         'denied_paths': sorted(str(Path(p).resolve(strict=False)) for p in (options.denied_paths or ())),
@@ -41,6 +54,13 @@ def compute_session_fingerprint(options: SessionOptions, *, policy_hash: str) ->
         'policy_hash': policy_hash,
     }
     return digest(basis)
+
+
+def _delivered(options: SessionOptions) -> SessionOptions:
+    """Options as later turns see them: the native session consumed its developer instructions."""
+    return replace(options, agent_config={
+        k: v for k, v in (options.agent_config or {}).items() if k != _DEVELOPER_INSTRUCTIONS
+    })
 
 
 def _extract_handle_pid(handle: ManagedSession | None) -> int | None:
@@ -140,10 +160,12 @@ class WarmPool:
         *,
         idle_seconds: float = WARM_IDLE_SECONDS,
         on_cleanup_reserved: Callable[[str], None] | None = None,
+        on_closed: Callable[[str, str], None] | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self.idle_seconds = float(idle_seconds)
         self._on_cleanup_reserved = on_cleanup_reserved
+        self._on_closed = on_closed
         self.entries: dict[str, WarmEntry] = {}
 
     def get(self, session_id: str) -> WarmEntry | None:
@@ -178,26 +200,55 @@ class WarmPool:
         with self._lock:
             return session_id in self.entries
 
-    def _retire_entry(self, entry: WarmEntry | None) -> None:
+    def _retire_entry(self, entry: WarmEntry | None) -> str:
+        """Close an entry already removed from the pool; report and return its observed cleanup.
+
+        Only a confirmed reap (`close() == 'complete'`) counts as released.
+        """
         if entry is None:
-            return
+            return 'complete'
+        entry.busy_tid = None
         entry.idle = False
         entry.standby = False
         entry.dead = True
         entry.ready_event.set()
         handle = entry.handle
         entry.handle = None
+        cleanup = 'complete'
         if handle is not None:
             try:
-                handle.close()
+                cleanup = 'complete' if handle.close() == 'complete' else 'unconfirmed'
             except Exception:
-                pass
+                cleanup = 'unconfirmed'
         if entry.reserved and self._on_cleanup_reserved is not None:
             entry.reserved = False
             try:
                 self._on_cleanup_reserved(entry.session_id)
             except Exception:
                 pass
+        if self._on_closed is not None:
+            self._on_closed(entry.session_id, cleanup)
+        return cleanup
+
+    def _take_replaced(self, session_id: str, root_path: str, keep: WarmEntry | None) -> list[WarmEntry]:
+        """Remove idle entries a new author of this conversation replaces (caller holds the lock):
+        its own other than `keep`, and other conversations' on an overlapping project root."""
+        taken: list[WarmEntry] = []
+        target_root = Path(root_path).resolve(strict=False)
+        for sid, other in list(self.entries.items()):
+            if other is keep or other.busy_tid is not None:
+                continue
+            other_root = Path(other.root_path).resolve(strict=False)
+            if sid == session_id or target_root == other_root or target_root in other_root.parents or other_root in target_root.parents:
+                self.entries.pop(sid, None)
+                taken.append(other)
+        return taken
+
+    def close_conflicting(self, session_id: str, root_path: str) -> list[str]:
+        """Close other conversations' idle sessions on an overlapping root before admission."""
+        with self._lock:
+            taken = self._take_replaced(session_id, root_path, keep=self.entries.get(session_id))
+        return [self._retire_entry(entry) for entry in taken]
 
     def evict_expired(self, *, now: float | None = None, min_remaining: float = 60.0) -> None:
         now_ts = time.time() if now is None else now
@@ -369,49 +420,56 @@ class WarmPool:
         min_remaining: float = 60.0,
         lease_fd: int | None = None,
     ) -> tuple[ManagedSession, WarmEntry, bool, bool]:
-        """Return `(handle, entry, warm_reused, standby_prewarmed)`, rebuilding on fingerprint mismatch."""
-        self.evict_expired(min_remaining=min_remaining)
-        fingerprint = compute_session_fingerprint(options, policy_hash=policy_hash)
-        candidate: WarmEntry | None = None
-        conflicting: list[WarmEntry] = []
-        target_root = Path(root_path).resolve(strict=False)
+        """Return `(handle, entry, warm_reused, standby_prewarmed)`, rebuilding on fingerprint mismatch.
 
-        with self._lock:
-            existing = self.entries.get(session_id)
-            if existing is not None and existing.busy_tid is None and not existing.dead:
-                candidate = existing
-                existing.busy_tid = turn_id
-                existing.idle = False
-            for sid, other in list(self.entries.items()):
-                if other is candidate or other.busy_tid is not None:
-                    continue
-                other_root = Path(other.root_path).resolve(strict=False)
-                if sid == session_id or target_root == other_root or target_root in other_root.parents or other_root in target_root.parents:
-                    self.entries.pop(sid, None)
-                    conflicting.append(other)
+        The handle serves this turn with its developer instructions, so the entry
+        is recorded as compatible with later turns, which resume without them.
+        Every exception carries `cleanup` for what it started for this turn: nothing
+        before the launch, or what runtime.session observed of a failed launch.
+        """
+        try:
+            fingerprint = compute_session_fingerprint(_delivered(options), policy_hash=policy_hash)
+            candidate: WarmEntry | None = None
 
-        for old in conflicting:
-            self._retire_entry(old)
-
-        if candidate is not None:
-            candidate.ready_event.wait(timeout=40.0)
-            if (
-                candidate.boot_error is None
-                and candidate.operation == operation
-                and candidate.matches_options(options, policy_hash=policy_hash, min_remaining=min_remaining)
-            ):
-                was_standby = candidate.standby
-                candidate.standby = False
-                candidate.reserved = False
-                assert candidate.handle is not None
-                if hasattr(candidate.handle, 'update_bridge_handlers'):
-                    candidate.handle.update_bridge_handlers(options.bridge_handlers)
-                return candidate.handle, candidate, True, was_standby
             with self._lock:
-                if self.entries.get(session_id) is candidate:
-                    self.entries.pop(session_id, None)
-            self._retire_entry(candidate)
+                existing = self.entries.get(session_id)
+                if existing is not None and existing.busy_tid is None and not existing.dead:
+                    candidate = existing
+                    existing.busy_tid = turn_id
+                    existing.idle = False
+                conflicting = self._take_replaced(session_id, root_path, keep=candidate)
 
+            replaced = [self._retire_entry(old) for old in conflicting]
+            self.evict_expired(min_remaining=min_remaining)
+
+            if candidate is not None:
+                candidate.ready_event.wait(timeout=40.0)
+                if (
+                    candidate.boot_error is None
+                    and candidate.operation == operation
+                    and candidate.matches_options(options, policy_hash=policy_hash, min_remaining=min_remaining)
+                ):
+                    was_standby = candidate.standby
+                    candidate.standby = False
+                    candidate.reserved = False
+                    candidate.fingerprint = fingerprint
+                    assert candidate.handle is not None
+                    if hasattr(candidate.handle, 'update_bridge_handlers'):
+                        candidate.handle.update_bridge_handlers(options.bridge_handlers)
+                    return candidate.handle, candidate, True, was_standby
+                with self._lock:
+                    if self.entries.get(session_id) is candidate:
+                        self.entries.pop(session_id, None)
+                replaced.append(self._retire_entry(candidate))
+
+            # A fresh author starts only once every session it replaces is confirmed closed.
+            if any(cleanup != 'complete' for cleanup in replaced):
+                raise ForgeError('Previous author cleanup is unknown', code='inspection_incomplete')
+            if callbacks is None and options.role == 'developer':
+                callbacks = build_development_callbacks(options.project_root)
+        except BaseException as error:
+            error.cleanup = 'complete'  # nothing was started for this turn
+            raise
         handle = open_author_session(options, callbacks=callbacks, lease_fd=lease_fd)
         entry = WarmEntry(
             session_id=session_id,
@@ -435,12 +493,13 @@ class WarmPool:
         return handle, entry, False, False
 
     def park_idle(self, entry: WarmEntry, *, min_remaining: float = 60.0) -> bool:
-        """Park a healthy `ManagedSession` back into the warm pool after a completed turn."""
+        """Park a healthy `ManagedSession` back into the warm pool after a completed turn.
+
+        False leaves the session to the caller, which closes it and records the result.
+        """
         if entry.dead or entry.handle is None or entry.process.poll() is not None:
-            self.release_and_close(entry)
             return False
         if entry.sandbox_deadline > 0.0 and entry.sandbox_deadline - time.time() <= min_remaining:
-            self.release_and_close(entry)
             return False
         with self._lock:
             entry.busy_tid = None
@@ -452,32 +511,13 @@ class WarmPool:
         return True
 
     def release_and_close(self, entry: WarmEntry | None) -> str:
-        """Close a session handle and remove it from the pool, returning its cleanup status."""
+        """Remove a session handle from the pool and close it, returning its observed cleanup."""
         if entry is None:
             return 'complete'
         with self._lock:
-            entry.busy_tid = None
-            entry.idle = False
-            entry.standby = False
-            entry.dead = True
             if self.entries.get(entry.session_id) is entry:
                 self.entries.pop(entry.session_id, None)
-            handle = entry.handle
-            entry.handle = None
-        cleanup = 'complete'
-        if handle is not None:
-            try:
-                res = handle.close()
-                cleanup = 'complete' if res in ('complete', 'active', None) else 'unknown'
-            except Exception:
-                cleanup = 'unknown'
-        if entry.reserved and self._on_cleanup_reserved is not None:
-            entry.reserved = False
-            try:
-                self._on_cleanup_reserved(entry.session_id)
-            except Exception:
-                pass
-        return cleanup
+        return self._retire_entry(entry)
 
     def close_idle(self) -> None:
         with self._lock:
