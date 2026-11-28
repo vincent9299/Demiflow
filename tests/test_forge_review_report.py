@@ -234,6 +234,8 @@ def test_readme_and_on_demand_project_files_are_legitimate_citations_while_priva
     (project / 'configs').mkdir()
     (project / 'configs' / 'policy.json').write_text('{\n  "lowercase": true\n}\n', encoding='utf-8')
     (project / 'configs' / 'credentials.json').write_text('{"secret": "nope"}\n', encoding='utf-8')
+    (project / 'data_tools').mkdir()
+    (project / 'data_tools' / 'legacy.py').write_text('def preview(rows):\n    return rows[:5]\n', encoding='utf-8')
 
     candidate = response()
     candidate['report']['checks'].extend([
@@ -253,6 +255,14 @@ def test_readme_and_on_demand_project_files_are_legitimate_citations_while_priva
             quote='"lowercase": true',
             reason='Inspected config on demand in readonly workspace.',
         ),
+        dict(
+            topic='wiring',
+            path='data_tools/legacy.py',
+            side='after',
+            line=2,
+            quote='return rows[:5]',
+            reason='Inspected the project data tool on demand.',
+        ),
     ])
     result = review_project(
         project,
@@ -262,9 +272,9 @@ def test_readme_and_on_demand_project_files_are_legitimate_citations_while_priva
     )
     assert result['status'] == 'passed' and result['complete'] and result['current']
     source_paths = {row['path'] for row in result['sources']}
-    assert {'operators/normalize.py', 'README.md', 'configs/policy.json'} <= source_paths
+    assert {'operators/normalize.py', 'README.md', 'configs/policy.json', 'data_tools/legacy.py'} <= source_paths
 
-    for forbidden in ('../outside.py', 'configs/credentials.json', 'tests/absent.py', 'data_tools/legacy.py'):
+    for forbidden in ('../outside.py', 'configs/credentials.json', 'tests/absent.py'):
         bad = response()
         bad['report']['checks'].append(
             dict(topic='wiring', path=forbidden, side='after', line=1, quote='{', reason='Invalid scope')
@@ -276,6 +286,21 @@ def test_readme_and_on_demand_project_files_are_legitimate_citations_while_priva
             reviewer=lambda prompt: bad,
         )
         assert rejected['status'] == 'incomplete' and rejected['diagnostics'], forbidden
+
+
+def test_data_tools_edit_is_a_code_change_and_reviewable(project):
+    from demiflow.forge.development import has_code_changes
+    tool = project / 'data_tools' / 'viewer.py'
+    tool.parent.mkdir()
+    tool.write_text('def show(rows):\n    return rows[:10]\n', encoding='utf-8')
+    assert has_code_changes([{'path': 'data_tools/viewer.py'}]) is True
+    candidate = response()
+    candidate['report']['checks'].append(dict(topic='intent', path='data_tools/viewer.py', side='after', line=2,
+                                              quote='return rows[:10]', reason='The edited tool limits the preview.'))
+    result = review_project(project, goal='Limit the preview', reviewer=lambda prompt: candidate,
+                            paths=['operators/normalize.py', 'data_tools/viewer.py'])
+    assert result['status'] == 'passed', result
+    assert 'data_tools/viewer.py' in {row['path'] for row in result['sources']}
 
 
 def test_large_candidate_avoids_prompt_overflow_and_reviews_in_single_pass(project):
