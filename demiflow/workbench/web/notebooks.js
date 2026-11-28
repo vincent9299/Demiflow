@@ -243,7 +243,7 @@
     async function openTool(item){
       try{
         const {showTool}=await import('./data-tools.js');
-        if(alive()&&!toolsDialog?.open)toolsDialog=showTool({root,item,api,mountText,disposeReaders,project,reference:cards?()=>cards.ask(item):null,
+        if(alive()&&!toolsDialog?.open)toolsDialog=showTool({root,item,api,mountText,disposeReaders,project,
           canInsert:!!context.native_notebook&&!!context.capabilities?.analysis_write,insert:code=>insert(session,code)});
       }catch(error){fail(error);}
     }
@@ -271,7 +271,7 @@
           button.append(main,node('small',type));
           button.setAttribute('aria-label',display+' '+type);
           button.title=[item.title&&item.title!==item.symbol?item.title+' ('+item.symbol+')':item.symbol,item.summary,item.when_to_use].filter(Boolean).join('\n')||item.path;
-          button.onclick=()=>cards?cards.ask(item):openTool(item);
+          button.onclick=()=>openTool(item);
           const row=node('div',undefined,'data-tool-row'),info=node('button','···','data-tool-info');
           info.type='button';info.title='查看 '+item.symbol+' 定义';info.setAttribute('aria-label',info.title);
           info.onclick=()=>openTool(item);row.append(button,info);file.append(row);
@@ -291,11 +291,6 @@
       }
       return toolPromise;
     }
-    async function writeDataTool(args){
-      const result=await api('data-tool-write',{},{path:args.path,source:args.source});
-      if(alive())await ensureToolIndex(true).catch(()=>{});
-      return result;
-    }
     async function loadTools(){
       if(!toolIndex&&activeTab==='tools')panes[activeTab].textContent='正在读取'+labels[activeTab]+'…';
       if(loadingTools)return;
@@ -309,7 +304,7 @@
       }finally{loadingTools=false;}
     }
     const tables=new Map();
-    let directory={tables:[],diagnostics:[]},scan=0,scanning;
+    let directory={tables:[],diagnostics:[]},scan=0;
     async function scanDirectory(){
       const epoch=++scan;
       try{const result=await api('dictionary-sources');if(!alive()||epoch!==scan)return;directory=result;}
@@ -331,40 +326,6 @@
       const binding=item.original?result.binding:result.binding.digest;
       const code='from demiflow.workbench.notebooks.data import sample\n\ndf = sample('+JSON.stringify(item.label)+', version='+fixedVersion+', limit=20)\ndf';
       return {fields,fixedVersion,rows,binding,code};
-    }
-    async function catalogCommand(command,args){
-      const dictionary=args.group==='dictionary';
-      if(dictionary)await scanning;
-      const tools=dictionary?[]:(await api('project-data-tools')).definitions;
-      if(command==='catalog.list'){
-        const q=(args.query||'').trim().toLocaleLowerCase();
-        const values=dictionary
-          ?[...tables.values()].filter(({item,fieldNames})=>!q||[item.label,...fieldNames].join(' ').toLocaleLowerCase().includes(q))
-              .map(({item})=>({name:item.label,version:item.version}))
-          :tools.filter(item=>!q||[item.title,item.symbol,item.summary,item.when_to_use,item.module,item.path,item.description].join(' ').toLocaleLowerCase().includes(q))
-              .map(item=>({name:item.module?item.module+'.'+item.symbol:item.path+'::'+item.symbol,
-                title:item.title||item.symbol,summary:item.summary||'',when_to_use:item.when_to_use||'',
-                origin:item.origin,kind:item.tool_kind}));
-        const offset=args.offset,items=values.slice(offset,offset+12);
-        return {items,total:values.length,next_offset:offset+items.length<values.length?offset+items.length:null};
-      }
-      if(dictionary){
-        const matches=[...tables.values()].filter(({item})=>item.label===args.id&&(args.version==null||item.version==null||item.version===args.version));
-        const entry=matches.find(({item})=>args.version!=null&&item.version===args.version)||matches[0];
-        if(!entry)throw Error('数据字典中没有这张表。');
-        if(matches.length>1&&args.version==null)throw Error('这张表有多个版本，请指定 --version。');
-        const {fields,fixedVersion,rows,code}=await tableDetail(entry.item);
-        const names=Object.keys(fields),offset=args.offset||0;
-        const countCode='from demiflow.workbench.notebooks.data import count\n\ncount('+JSON.stringify(entry.item.label)+', version='+fixedVersion+')';
-        return {version:fixedVersion,rows,sample_limit:100,read:code,count:countCode,fields:names.slice(offset,offset+12).map(name=>[name,fields[name]?.type?.kind||fields[name]?.type||'']),
-          next_offset:offset+12<names.length?offset+12:null};
-      }
-      const item=tools.find(i=>(i.module?i.module+'.'+i.symbol:i.path+'::'+i.symbol)===args.id);if(!item)throw Error('未找到此工具。');
-      const info=await api('data-tool-definition',{id:item.id});
-      return {symbol:info.symbol,title:info.title||info.symbol,summary:info.summary||'',when_to_use:info.when_to_use||'',
-        module:info.module,origin:info.origin,kind:info.tool_kind,
-        signature:info.signature,description:(info.description||'').slice(0,2000),
-        import:info.module?'from '+info.module+' import '+info.symbol:null};
     }
     function add(item) {
       if(tables.has(item.key))return;
@@ -424,7 +385,7 @@
       if(!tables.size)list.append(node('p','尚未登记数据表。其他输入文件可以直接在 Notebook 中读取。','dictionary-empty'));
       filterLists();
     }
-    populate(context);scanning=scanDirectory();
+    populate(context);scanDirectory();
     function filterLists(){
       const value=search.value.trim().toLocaleLowerCase();
       if(activeTab==='dictionary'){
@@ -538,7 +499,7 @@
     function askClose(path){
       if(busy)return;
       const target=sessionForPath(path);
-      if(target&&((session===target&&cards?.pending())||target.readyPanel?.sessionContext?.kernelDisplayStatus==='busy')){
+      if(target?.readyPanel?.sessionContext?.kernelDisplayStatus==='busy'){
         fail(Error('请等待当前分析运行结束后再关闭。'));return;
       }
       const hasUnsaved=target&&(target.storage?.hasDrafts?target.storage.hasDrafts():dirty(target));
@@ -554,7 +515,7 @@
     function askDelete(path){
       if(busy||!context.capabilities?.analysis_write)return;
       const owner=sessionForPath(path);
-      if(owner&&((session===owner&&(!owner.readyPanel||cards?.pending()))||['busy','starting','restarting'].includes(owner.readyPanel?.sessionContext?.kernelDisplayStatus))){
+      if(owner&&((session===owner&&!owner.readyPanel)||['busy','starting','restarting'].includes(owner.readyPanel?.sessionContext?.kernelDisplayStatus))){
         fail(Error('请等当前卡片准备好后再删除。'));return;
       }
       pendingAction={kind:'delete',path,owner};
@@ -571,7 +532,7 @@
       }
       const {path,owner}=action;
       if(!context.capabilities?.analysis_write)return;
-      if(owner&&((session===owner&&cards?.pending())||['busy','starting','restarting'].includes(owner.readyPanel?.sessionContext?.kernelDisplayStatus))){
+      if(owner&&['busy','starting','restarting'].includes(owner.readyPanel?.sessionContext?.kernelDisplayStatus)){
         fail(Error('请等待当前分析运行结束后再删除。'));return;
       }
       const openIdx=openDocuments.indexOf(path);
@@ -642,7 +603,6 @@
       if(session){session.onPanel=null;session.onPath=null;session.onReady=null;session.host=null;position(session);session=null;}
     }
     function activate(url,focus=false){
-      if(cards?.pending()&&url!==session?.url)throw Error('当前卡片正在更新，请在更新完成后切换。');
       const targetPath=pathFrom(url);
       if(targetPath)ensureOpen(targetPath);
       if(session?.url!==url){
@@ -686,13 +646,9 @@
             try{kernel.statusChanged.disconnect(onKernelUpdate);}catch{}
           };
           session.storage=storage;
-          cards=mountCards({desk,controls,panel,storage,app:session.frame.contentWindow.jupyterapp,api,project,alive,
+          cards=mountCards({desk,controls,panel,storage,app:session.frame.contentWindow.jupyterapp,alive,
             permissions:()=>context.capabilities||{},hasProjectPython:()=>!!context.project_python,
-            loadTools:ensureToolIndex,openTool,writeDataTool,
-            tables:()=>[...tables.values()].map(({item,fieldNames})=>({
-              table:item.label,version:item.version,fields:fieldNames,
-              reader:'demiflow.workbench.notebooks.data.sample'})),
-            catalogCommand,layout:resize});
+            loadTools:ensureToolIndex,openTool});
           session.frame.removeAttribute('data-loading');relayout(session);session.onReady?.();
         }catch(error){status.hidden=true;fail(error);}
       };
@@ -748,7 +704,6 @@
     }
     create.onclick=()=>{
       if(busy)return;
-      if(cards?.pending()){fail(Error('当前卡片正在更新，请在更新完成后新建。'));return;}
       connect(true);
     };
     enableRun.onclick=async()=>{
@@ -770,7 +725,7 @@
         const hadPython=!!context.project_python;
         context=fresh;
         if(!fresh.capabilities?.analysis_write)cancelAction();
-        paintTabs();accessState();populate(fresh);scanning=scanDirectory();
+        paintTabs();accessState();populate(fresh);scanDirectory();
         if(!hadPython&&fresh.project_python&&fresh.capabilities?.analysis_execute&&session?.readyPanel){
           const kernel=session.readyPanel.sessionContext;
           kernel.kernelPreference={...kernel.kernelPreference,shouldStart:true,autoStartDefault:true,name:'python3'};

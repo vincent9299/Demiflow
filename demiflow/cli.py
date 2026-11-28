@@ -25,13 +25,18 @@ from demiflow.execution.contracts import PipelineRunRequest
 
 
 def _environment(config_path):
+    from dataclasses import replace
+    import tempfile
+
     path = (
         Path(config_path).expanduser().resolve()
         if str(config_path or "")
         else Path(sys.prefix).resolve() / "share" / "demiflow" / "demiflow.yaml"
     )
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    return parse_demiflow_config(raw, component_path=path)
+    value = parse_demiflow_config(raw, component_path=path)
+    cache = Path(tempfile.gettempdir()).resolve() / "demiflow-python-envs"
+    return replace(value, local_environment_cache=cache)
 
 
 def _target(backend, timeout_seconds, ray_job_api_address, ray_namespace):

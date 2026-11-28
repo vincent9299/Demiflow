@@ -3,6 +3,7 @@ from _forge_project_fixtures import declare_existing_flow
 import json
 from pathlib import Path
 import pytest
+import sys
 import time
 
 from demiflow.workbench.projects import workspace as ws
@@ -71,7 +72,7 @@ def test_nested_package_preview_and_managed_run_use_same_sources(root):
     prepared = native_flow(root, f'from {package}.operators.local_input import value\n', 'value')
     run_id = prepared['run_id']
     from demiflow.workbench.graph.preview import preview
-    result = preview(root, entry='flows/native.py:run', params='flows/native.json')
+    result = preview(root, entry='flows/native.py:run', params='flows/native.json', python=sys.executable)
     assert 'operators/local_input.py' in result['basis']['sources']
     target, record = runs._load(root, run_id)
     report = runs.verify_seal(target, record['manifest'])
@@ -111,7 +112,7 @@ def test_shared_source_preview_and_run_pin_explicit_modules(root, monkeypatch):
     prepared = native_flow(root, f'from {namespace}.metrics.step import adjust\n'
         f'from {project_package}.operators.local_input import value\n', 'value', transform='.map(adjust)')
     run_id = prepared['run_id']
-    plan = preview(root, entry='flows/native.py:run', params='flows/native.json')
+    plan = preview(root, entry='flows/native.py:run', params='flows/native.json', python=sys.executable)
     binding = prepared['report']['binding']['shared_sources']
     assert plan['basis']['shared_sources'] == {name: row['sha256'] for name, row in binding.items()}
     assert any(row['implementation']['path'] == f'source/{namespace}/metrics/step.py'
@@ -149,7 +150,7 @@ def test_shared_source_missing_grant_does_not_search_other_files(root, monkeypat
     with pytest.raises(ForgeError, match=r'管道依赖无法导入：shared\.private'):
         native_flow(root, 'from shared.allowed import value\n')
     with pytest.raises(ForgeError, match=r'管道依赖无法导入：shared\.private'):
-        preview(root, entry='flows/native.py:run', params='flows/native.json')
+        preview(root, entry='flows/native.py:run', params='flows/native.json', python=sys.executable)
 
 
 def test_native_source_drift_rejected_before_worker(root):

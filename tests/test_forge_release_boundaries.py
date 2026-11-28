@@ -375,7 +375,10 @@ def test_oversize_opted_in_declaration_reports_its_limit(tmp_path):
 
 
 @pytest.mark.parametrize('has_python', [True, False])
-def test_readonly_notebook_probes_after_confinement(tmp_path, monkeypatch, has_python):
+def test_retired_readonly_notebook_sandbox_is_refused_before_kernel_start(tmp_path, monkeypatch, capsys, has_python):
+    # The read-only kernel sandbox is retired. A project still registered with it
+    # must not silently get a writable kernel: the launcher refuses before any
+    # probe or exec, with or without a configured project Python.
     from demiflow.workbench.notebooks import kernel_launcher as kernel
     root = project(tmp_path)
     (root / 'pyproject.toml').unlink()
@@ -387,21 +390,18 @@ def test_readonly_notebook_probes_after_confinement(tmp_path, monkeypatch, has_p
         runtime_dir=str(tmp_path),
         tmp_dir=str(tmp_path / 'temp'),
         sandbox_mode='readonly',
-        write_paths=['data'],
     )
     config.write_text(json.dumps(cfg))
     monkeypatch.setattr(sys, 'argv', ['kernel_launcher', str(config), str(tmp_path / 'connection')])
     events = []
     monkeypatch.setattr(kernel.os, 'execve', lambda exe, argv, env: events.append(('exec', exe)))
-    monkeypatch.setattr(kernel.os, 'execv', lambda exe, argv: events.append(('exec', exe)))
+    monkeypatch.setattr(kernel.subprocess, 'run', lambda *args, **kwargs: events.append(('probe', args)))
     monkeypatch.chdir(tmp_path)
-    if has_python:
+    with pytest.raises(SystemExit):
         kernel.main()
-        assert events and events[-1] == ('exec', str(Path(sys.executable).absolute()))
-    else:
-        with pytest.raises((SystemExit, ValueError, RuntimeError)):
-            kernel.main()
-        assert not events
+    assert not events
+    assert 'readonly' in capsys.readouterr().err
+    assert not (tmp_path / 'temp').exists()
 
 
 def test_configured_native_author_uses_host_model_channel(tmp_path, monkeypatch):

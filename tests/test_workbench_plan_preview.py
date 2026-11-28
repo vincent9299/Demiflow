@@ -10,7 +10,7 @@ from test_forge_project_discovery import original, snapshot, cached_snapshot, bu
 from demiflow.workbench.graph.preview import preview
 from demiflow.workbench.projects import workspace as ws
 from demiflow.forge.schema import ForgeError
-from test_forge_public_api import service, request
+from test_forge_public_api import explicit_python_service, request
 from test_forge_workspace import demo, isolated
 
 
@@ -22,9 +22,9 @@ def test_native_fixed_inputs_resolve_before_guard_but_project_import_stays_reado
     before = business_bytes(isolated)
     if import_write:
         with pytest.raises(ForgeError, match='解析阶段'):
-            preview(isolated, entry='flows/questions.py:select', params='flows/select_a.json')
+            preview(isolated, entry='flows/questions.py:select', params='flows/select_a.json', python=sys.executable)
     else:
-        result = preview(isolated, entry='flows/questions.py:select', params='flows/select_a.json')
+        result = preview(isolated, entry='flows/questions.py:select', params='flows/select_a.json', python=sys.executable)
         assert result['kind'] == 'write_lance' and result['entry_completed'] is False
         assert len(result['dag']['nodes']) == 7
         assert sum(n['op_kind'] == 'lance' for n in result['dag']['nodes']) == 2
@@ -49,7 +49,7 @@ def run_pipeline(*, combine=False):
     for combine in (False, True):
         path.write_text(json.dumps({'run_directory': '/unused', 'arguments': {'combine': combine}}))
         before = business_bytes(original)
-        result = preview(original, entry='dispatch.py:run_pipeline', params='settings/compile.json')
+        result = preview(original, entry='dispatch.py:run_pipeline', params='settings/compile.json', python=sys.executable)
         assert business_bytes(original) == before
         assert result['scope'] == 'first_action' and result['entry_completed'] is False
         assert result['kind'] == 'take_all' and 'physical' not in result and 'run_id' not in result
@@ -72,11 +72,11 @@ def run_pipeline():
     register_fixture_flow(original)
     before = business_bytes(original)
     with pytest.raises(ForgeError, match='解析阶段'):
-        preview(original, entry='dispatch.py:run_pipeline')
+        preview(original, entry='dispatch.py:run_pipeline', python=sys.executable)
     assert business_bytes(original) == before
 
 
-def test_http_node_details_keep_exact_compiled_source_and_require_matching_identity(original):
+def test_http_node_details_keep_exact_compiled_source_and_require_matching_identity(original, tmp_path):
     operator = original / 'operators/clean.py'
     operator.write_text('def clean(row):\n    """Original frozen material."""\n    return row\n')
     (original / 'dispatch.py').write_text('from demiflow import data\n'
@@ -84,8 +84,8 @@ def test_http_node_details_keep_exact_compiled_source_and_require_matching_ident
         'def config(): return {}\n'
         'def run_pipeline(): return data.from_items([{\"id\":1}]).map(clean).take_all()\n')
     register_fixture_flow(original)
-    with service(original) as app:
-        code, result = request(app, '/api/plan-preview', dict(entry='dispatch.py:run_pipeline', params=None))
+    with explicit_python_service(original, tmp_path / 'registry.json', sys.executable) as (app, prefix):
+        code, result = request(app, prefix + 'plan-preview', dict(entry='dispatch.py:run_pipeline', params=None))
         assert code == 200, result
         assert '_node_details' not in result
         node = next(n for n in result['dag']['nodes'] if (n.get('program') or {}).get('qualname') == 'clean')
@@ -93,33 +93,33 @@ def test_http_node_details_keep_exact_compiled_source_and_require_matching_ident
         basis = {k: result['basis'][k] for k in ('entry', 'params', 'digest', 'dag_id')}
         address = dict(basis=dict(basis, kind='preview'), logical_node_id=node['logical_node_id'],
                        occurrence_id=node['occurrence_id'], kind='implementation')
-        code, detail = request(app, '/api/plan-node-detail', address)
+        code, detail = request(app, prefix + 'plan-node-detail', address)
         assert code == 200, detail
         assert detail['format'] == 'demiflow.plan_node_detail.v1'
         assert detail['basis'] == address['basis']
         assert detail['source_basis'] == 'compiled_snapshot'
         assert 'Original frozen material' in detail['text']
         operator.write_text('def clean(row):\n    return {\"changed\": True}\n')
-        code, still_frozen = request(app, '/api/plan-node-detail', address)
+        code, still_frozen = request(app, prefix + 'plan-node-detail', address)
         assert code == 200 and still_frozen == detail
-        code, rejected = request(app, '/api/plan-node-detail', dict(address, logical_node_id='unrelated'))
+        code, rejected = request(app, prefix + 'plan-node-detail', dict(address, logical_node_id='unrelated'))
         assert code == 409 and rejected['code'] == 'conflict'
-        code, invalid = request(app, '/api/plan-node-detail', dict(address, kind={}))
+        code, invalid = request(app, prefix + 'plan-node-detail', dict(address, kind={}))
         assert code == 400 and invalid['code'] == 'invalid_request'
-        code, newer = request(app, '/api/plan-preview', dict(entry='dispatch.py:run_pipeline', params=None))
+        code, newer = request(app, prefix + 'plan-preview', dict(entry='dispatch.py:run_pipeline', params=None))
         assert code == 200 and newer['basis']['digest'] != result['basis']['digest']
 
 
 @pytest.mark.parametrize('required', [False, True])
-def test_http_accepts_null_params_and_explains_required_arguments(original, required):
+def test_http_accepts_null_params_and_explains_required_arguments(original, tmp_path, required):
     signature = '*, stage, target' if required else ''
     (original / 'dispatch.py').write_text('from demiflow import data\n'
         'def config(): return {}\n'
         f'def run_pipeline({signature}):\n    return data.from_items([1]).take_all()\n')
     register_fixture_flow(original)
     before = business_bytes(original)
-    with service(original) as app:
-        code, result = request(app, '/api/plan-preview', dict(entry='dispatch.py:run_pipeline', params=None))
+    with explicit_python_service(original, tmp_path / 'registry.json', sys.executable) as (app, prefix):
+        code, result = request(app, prefix + 'plan-preview', dict(entry='dispatch.py:run_pipeline', params=None))
         if required:
             assert code == 400 and result['code'] == 'invalid_request'
             assert '请选择配置' in result['error'] and 'stage' in result['error'] and 'target' in result['error']
@@ -127,7 +127,7 @@ def test_http_accepts_null_params_and_explains_required_arguments(original, requ
             assert code == 200 and result['available'] and result['kind'] == 'take_all'
             assert result['basis']['params'] is None
         # Null belongs only to this endpoint; malformed path values remain invalid.
-        code, result = request(app, '/api/plan-preview', dict(entry='dispatch.py:run_pipeline', params=True))
+        code, result = request(app, prefix + 'plan-preview', dict(entry='dispatch.py:run_pipeline', params=True))
         assert code == 400 and result['code'] == 'invalid_request'
     assert business_bytes(original) == before
 

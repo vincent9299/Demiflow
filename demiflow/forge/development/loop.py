@@ -984,7 +984,7 @@ def run_development_turn(
             def _source_current() -> bool:
                 if reference and sdk_identity(reference['catalog']) != reference['sdk_revision']:
                     return False
-                if final_watched and capture(root_path, final_watched, exclude=excluded_tuple) != final_after:
+                if final_watched and capture(root_path, final_watched, exclude=excluded_tuple, source_dir=source_dir) != final_after:
                     return False
                 if not dep_digest_valid:
                     return False

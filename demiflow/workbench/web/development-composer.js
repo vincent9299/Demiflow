@@ -20,6 +20,9 @@
  */
 (() => {
   'use strict';
+  // A turn is finished once its processes are drained, or once it ended with its live
+  // session parked for the next turn (cleanup 'active' until the host closes it).
+  const turnFinished=turn=>!!turn&&(turn.cleanup==='complete'||turn.cleanup==='active'&&['completed','failed','cancelled','interrupted'].includes(turn.state));
   function connectionStatus(caps={}) {
     // Older local services expose provider configuration without the two flags.
     // This is a display projection only; sending still requires enabled/start.
@@ -218,7 +221,7 @@
     function renderAvailability(){
       const caps=state.capabilities,session=state.session,turn=session?.turn;
       const readonly=state.readonly||caps.read_only===true,unavailable=!caps.enabled;
-      const busy=!!(turn&&turn.cleanup!=='complete');
+      const busy=!!turn&&!turnFinished(turn);
       const provider=(caps.providers||[]).find(value=>value.id===(session?.provider||providers.value))||(caps.providers||[]).find(value=>value.available);
       input.disabled=readonly||state.historyOnly||unavailable||state.sending;
       const waiting=!!session?.queued_messages?.length;

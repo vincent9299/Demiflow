@@ -106,7 +106,7 @@ from demiflow.forge.schema import ForgeError
 from demiflow.workbench.conversations.common import root_identity
 from demiflow.workbench.conversations.policy import Deployment, Limits
 from demiflow.workbench.conversations.service import Service, connect
-from demiflow.workbench.conversations.store import Store
+from demiflow.workbench.conversations.store import Store, finished
 
 
 def install_stage1_runtime_if_needed() -> None:
@@ -763,10 +763,11 @@ def configuration(tmp_path):
 
 
 def wait_turn(service, tid, terminal=True):
+    """Wait until the turn finished (drained, or its live session parked) or asks for input."""
     until = time.monotonic() + 15
     while time.monotonic() < until:
         value = service.store.turn(tid)
-        if (value['cleanup'] == 'complete') if terminal else value['state'] == 'waiting_input':
+        if finished(value) if terminal else value['state'] == 'waiting_input':
             return value
         time.sleep(.05)
     raise AssertionError(service.store.turn(tid))
@@ -792,6 +793,46 @@ def test_service_retains_public_contract_without_claim_cell_command_and_human_on
     t1, _ = store.submit('w', sess['id'], 's1', 0, 'task', ident, 'pol')
     with pytest.raises(ForgeError, match='human messages only'):
         store.enqueue('w', sess['id'], t1['id'], 'forge-auto', 'auto prompt', forge_options={'origin': 'forge'})
+
+
+def test_legacy_scheduler_rework_followups_are_kept_but_never_shown_or_dispatched(tmp_path):
+    state = tmp_path / 'legacy-chat'
+    store = Store(state, Limits(), initialize=True)
+    proj = tmp_path / 'p'
+    proj.mkdir()
+    ident = root_identity(proj)
+    sid = store.create('w', ident, 'codex', 'r1', 'pol')['id']
+    t1, _ = store.submit('w', sid, 's1', 0, 'task', ident, 'pol')
+    with store.connect(write=True) as db:
+        # A database written by the retired scheduler: a committed receipt that
+        # scheduled one rework, its unlabelled queued rework and a labelled one.
+        db.execute("UPDATE turns SET state='completed',cleanup='complete',dispatch='acknowledged',result=? WHERE id=?",
+                   (json.dumps({'auto_rework': {'scheduled': True}}), t1['id']))
+        db.execute('INSERT INTO followups(session,submission,origin_turn,text) VALUES(?,?,?,?)',
+                   (sid, 'forge-rework-' + t1['id'], t1['id'], 'legacy rework prompt'))
+        db.execute('INSERT INTO followups(session,submission,origin_turn,text,forge_options) VALUES(?,?,?,?,?)',
+                   (sid, 'forge-rework-r-older', t1['id'], 'labelled rework prompt', json.dumps({'origin': 'forge'})))
+    store.enqueue('w', sid, t1['id'], 'human-1', 'human follow-up')
+
+    reopened = Store(state, Limits(), initialize=True)
+    with reopened.connect() as db:
+        rows = {row['submission']: json.loads(row['forge_options'])
+                for row in db.execute('SELECT submission,forge_options FROM followups')}
+    assert set(rows) == {'forge-rework-' + t1['id'], 'forge-rework-r-older', 'human-1'}
+    assert rows['forge-rework-' + t1['id']]['origin'] == 'forge' and rows['forge-rework-' + t1['id']]['legacy'] is True
+    queued = reopened.show('w', sid)['queued_messages']
+    assert [item['submission'] for item in queued] == ['human-1']
+
+    # Legacy rows neither block the human queue head nor get consumed with it.
+    reopened.hold_queue(sid, 'paused')
+    reopened.change_queue('w', sid, 'human-1', 'resume')
+    revision = reopened.show('w', sid)['revision']
+    turn, created = reopened.submit('w', sid, 'human-1', revision, 'human follow-up', ident, 'pol')
+    assert created and turn['text'] == 'human follow-up'
+    with reopened.connect() as db:
+        left = {row[0] for row in db.execute('SELECT submission FROM followups')}
+    assert left == {'forge-rework-' + t1['id'], 'forge-rework-r-older'}
+    assert reopened.show('w', sid)['queued_messages'] == []
 
 
 def test_defaults_off_and_partition_scope(tmp_path, monkeypatch):
@@ -1112,10 +1153,14 @@ def test_acp_close_failure_still_drains_detached_descendants(tmp_path):
         sid = service.create('wfixture', root, 'acp', 'deepseek')['id']
         tid = service.start('wfixture', root, sid, 'close-failure', 0, 'Complete then reject close')['id']
         done = wait_turn(service, tid)
-        assert done['cleanup'] == 'complete', done
+        # The session, with the descendant it detached, is parked for the next turn.
+        assert done['cleanup'] == 'active', done
         assert done['state'] == 'completed', done
         assert sentinel.poll() is None
         assert service.recover('wfixture', root, sid, 1)['recovery']['can_continue']
+        service.warm_pool.close_idle()
+        assert service.store.turn(tid)['cleanup'] == 'complete'
+        assert sentinel.poll() is None
     finally:
         service.close()
         sentinel.terminate()
@@ -1277,3 +1322,41 @@ def test_private_directory_bytes_respects_caller_deadline_past_two_seconds(tmp_p
     monkeypatch.setattr(common.time, 'monotonic', lambda: next(ticks, 103.5))
     size = common.directory_bytes(home, deadline=115.0)
     assert size >= 6
+
+
+def test_automatic_grant_observes_and_reviews_edits_to_existing_root_files(tmp_path):
+    """The automatic grant writes anywhere in the project root, so existing top-level files are observed."""
+    from demiflow.workbench.conversations.global_settings import GlobalSettings
+
+    root, path, _ = configuration(tmp_path)
+    auto = tmp_path / 'auto'
+    auto.mkdir()
+    (auto / 'execute.py').write_text('print("original")\n')
+    service = Service(path)
+    inventory = {'projects': {'wfixture': {'root': str(root)}, 'wauto': {'root': str(auto)}}}
+    settings = GlobalSettings(service, lambda: inventory)
+    service.settings = settings
+    try:
+        settings.save(dict(expected=settings.public()['revision'], provider='codex', model='fixture-global', effort='high',
+                           authentication='api_key', base_url='https://example.invalid/v1', api_key='fixture-private-key'))
+        # The grant probes fixed names only; execute.py is not on its list.
+        assert 'execute.py' not in service.project('wauto', auto)['watch']
+        sid = service.create_project('wauto', auto, 'auto', 'codex')['id']
+        tid = service.start('wauto', auto, sid, 'edit', 0, 'edit existing root file fixture', auto_review=True)['id']
+        done = wait_turn(service, tid)
+        events, after = [], 0
+        while True:
+            page = service.store.events('wauto', sid, after=after)
+            events += page['events']
+            if page['next_sequence'] == page['last_sequence']:
+                break
+            after = page['next_sequence']
+        observed = [item for event in events if event['type'] == 'change.observed' for item in event['data']['files']]
+        assert [(item['path'], item['within_scope']) for item in observed] == [('execute.py', True)], observed
+        assert done['state'] == 'completed', done['result']
+        # The observed edit reaches the independent review, which records its report.
+        assert {'review.started', 'review.completed'} <= {event['type'] for event in events}
+        assert 'pipeline_review' in json.loads(done['result'])
+        assert (auto / 'execute.py').read_text() == 'print("edited")\n'
+    finally:
+        service.close()

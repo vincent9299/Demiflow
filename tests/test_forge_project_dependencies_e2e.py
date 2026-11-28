@@ -1407,6 +1407,7 @@ def test_workbench_run_prepare_preserves_operator_graph_source_locations(tmp_pat
         str(proj),
         'flows/rows.py:run',
         '--params', 'configs/rows.json',
+        '--python', sys.executable,
         '--json',
     ])
     assert res.exit_code == 0, (res.output, res.exception)

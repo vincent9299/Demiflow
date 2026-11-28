@@ -12,26 +12,8 @@ from demiflow.forge import source_snapshot as changes
 from demiflow.forge.development import REVIEW_PROGRESS_TEXT
 from demiflow.workbench.conversations.common import root_identity
 
-try:
-    from test_forge_development_chat_http import app, request
-    from test_forge_development_sessions_browser import browser_page, conversation_app, send
-except ModuleNotFoundError as _exc:
-    if not (_exc.name or '').startswith(('demiflow.forge.bridge', 'demiflow.forge.sandbox')):
-        raise
-    import importlib
-    import sys as _sys
-    from demiflow.forge.runtime import sandbox as _rt_sandbox
-    _sys.modules.setdefault('demiflow.forge.bridge', _rt_sandbox)
-    _sys.modules.setdefault('demiflow.forge.sandbox', _rt_sandbox)
-    for _sub in ('common', 'inputs', 'model_channel', 'policy', 'run_tools', 'sandbox', 'sandbox_shims', 'server', 'transport'):
-        try:
-            _mod = importlib.import_module(f'demiflow.forge.runtime.sandbox.{_sub}')
-            _sys.modules.setdefault(f'demiflow.forge.bridge.{_sub}', _mod)
-            _sys.modules.setdefault(f'demiflow.forge.sandbox.{_sub}', _mod)
-        except ModuleNotFoundError:
-            pass
-    from test_forge_development_chat_http import app, request
-    from test_forge_development_sessions_browser import browser_page, conversation_app, send
+from test_forge_development_chat_http import app, request
+from test_forge_development_sessions_browser import browser_page, conversation_app, send
 
 
 def test_replay_compacts_heavy_completed_turns_and_preserves_active_turn(tmp_path):
@@ -129,12 +111,87 @@ def test_browser_multiturn_history_survives_new_message_and_reload(tmp_path):
             expect(page.locator('.dfc-answers>.dfc-answer').nth(4)).to_contain_text('fixture answer')
 
             page.reload()
-            page.locator('.development-status[data-turn-state="completed"][data-turn-cleanup="complete"]').wait_for(state='attached')
+            # The newest turn's live session is parked for the next turn.
+            page.locator('.development-status[data-turn-state="completed"][data-turn-cleanup="active"]').wait_for(state='attached')
             expect(page.locator('.dfc-user')).to_have_count(5)
             for i in range(4):
                 expect(page.locator('.dfc-user').nth(i)).to_contain_text(f'历史问题-{i + 1}')
                 expect(page.locator('.dfc-answers>.dfc-answer').nth(i)).to_contain_text(f'历史回答-{i + 1}')
             expect(page.locator('.dfc-user').nth(4)).to_contain_text('最新第5轮提问')
+
+
+def _fixture_model_broker(tmp_path, monkeypatch, name, driver_source):
+    """Route the agents' fixed model broker to a fixture LLM driver (Node required)."""
+    import shutil
+    from demiflow.forge.runtime.agents import asset_path, get_adapter
+    from demiflow.forge.runtime.sandbox import model_channel as channel_module
+
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('Node is needed for the model broker fixture')
+    plugin = asset_path('deepseek_model_broker.cjs')
+    driver = tmp_path / name
+    driver.write_text(driver_source)
+    monkeypatch.setattr(channel_module, 'capabilities', lambda *_: dict(available=True))
+    monkeypatch.setattr(get_adapter('deepseek'), 'launch_model_broker',
+                        lambda config, home, root: ([node, str(driver), str(plugin)], dict(PATH='/usr/bin:/bin', HOME=str(home))))
+    return dict(model='fixture-model', model_provider='fixture', effort='high')
+
+
+def test_model_broker_deferred_handshake_overlaps_and_propagates_errors(tmp_path, monkeypatch):
+    import math
+    from demiflow.forge.runtime.agents import quota_path_for_turn, start_model_broker
+
+    config = _fixture_model_broker(tmp_path, monkeypatch, 'slow_llm.cjs', '''
+const plugin=require(process.argv[2]);
+setTimeout(() => {
+  plugin.apply({effect(){},llm:{
+    async resolveModelInfo(provider,id){return {provider,id,name:id,defaultMaxTokens:65536,inputModalities:['text']};},
+    async *stream(){yield {type:'text-delta',index:0,text:'ok'};yield {type:'finish',reason:{kind:'stop'}};}
+  }}, {provider:'fixture',model:'fixture-model',reasoningEffort:'high'});
+}, 150);
+''')
+    state = tmp_path / 'session'
+    home = state / 'control/turn-defer/model'
+    t0 = time.monotonic()
+    channel = start_model_broker('deepseek', dict(config, native_credentials='/not-exposed'), home, deadline=math.inf,
+                                 quota=quota_path_for_turn(state, 'turn'), defer_handshake=True)
+    try:
+        # Constructor returns before the 150ms delayed Node handshake completes.
+        assert time.monotonic() - t0 < 0.14
+        assert channel.socket_path.exists()
+        channel.wait_ready(timeout=10)
+    finally:
+        channel.close()
+    assert not channel.socket_path.exists()
+
+
+def test_model_broker_coalesces_many_deltas_without_20k_frame_limit(tmp_path, monkeypatch):
+    import math
+    from demiflow.forge.runtime.agents import ModelBroker, quota_path_for_turn
+    from test_forge_development_model_broker import exchange, options
+
+    config = _fixture_model_broker(tmp_path, monkeypatch, 'llm_many.cjs', '''
+const plugin=require(process.argv[2]);
+plugin.apply({effect(){},llm:{
+ async resolveModelInfo(provider,id){return {provider,id,name:id,defaultMaxTokens:65536,inputModalities:['text']};},
+ async *stream(options){
+  for(let i=0;i<25000;i++) yield {type:'text-delta',index:0,text:'a'};
+  yield {type:'finish',reason:{kind:'stop'}};
+ }
+}}, {provider:'fixture',model:'fixture-model',reasoningEffort:'high'});
+''')
+    state = tmp_path / 'session'
+    channel = ModelBroker('deepseek', config, state / 'control/turn-many/model', deadline=math.inf,
+                          quota=quota_path_for_turn(state, 'turnmany'))
+    try:
+        rows = exchange(channel, 'stream', options())
+        assert rows[-1] == {'done': True}
+        text = ''.join(r['value']['text'] for r in rows if isinstance(r.get('value'), dict) and r['value'].get('type') == 'text-delta')
+        assert len(text) == 25000
+        assert len(rows) < 1000
+    finally:
+        channel.close()
 
 
 def test_single_pass_capture_preserves_hashes_and_preview_budgets(tmp_path):
@@ -163,7 +220,8 @@ def test_warm_worker_reuses_live_provider_across_turns_and_drains_on_close(tmp_p
         sid = service.create_project('wfixture', root, 'warm-session', 'codex')['id']
         t1 = service.start_project('wfixture', root, sid, 'warm-1', 0, 'First turn')['id']
         r1 = wait_turn(service, t1)
-        assert r1['state'] == 'completed' and r1['cleanup'] == 'complete'
+        # The live session is parked for the next turn, so its cleanup is still active.
+        assert r1['state'] == 'completed' and r1['cleanup'] == 'active'
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
             warm = service.warm_workers.get(sid)
@@ -177,15 +235,50 @@ def test_warm_worker_reuses_live_provider_across_turns_and_drains_on_close(tmp_p
 
         t2 = service.start_project('wfixture', root, sid, 'warm-2', 1, 'Second warm turn')['id']
         r2 = wait_turn(service, t2)
-        assert r2['state'] == 'completed' and r2['cleanup'] == 'complete'
+        assert r2['state'] == 'completed' and r2['cleanup'] == 'active'
         events = service.store.events('wfixture', sid, 0, 50)['events']
         bound_t2 = [e for e in events if e['turn_id'] == t2 and e['type'] == 'provider.bound']
         assert bound_t2 and bound_t2[0]['data'].get('warm_reused') is True
         assert service.warm_workers[sid].process.pid == first_pid
         warm_proc = service.warm_workers[sid].process
+        writer = json.loads(r1['process'])['forge_writer']
+        assert json.loads(service.store.turn(t2)['process'])['forge_writer'] == writer
+        assert service.store.parked_writer(sid) == writer
     finally:
         service.close()
     assert warm_proc.poll() is not None
+    # Closing the service drained the parked session: both turns it served record it.
+    assert [service.store.turn(t)['cleanup'] for t in (t1, t2)] == ['complete', 'complete']
+    assert service.store.parked_writer(sid) is None
+
+
+def test_parked_session_keeps_its_writer_until_another_conversation_closes_it(tmp_path):
+    from demiflow.workbench.conversations.service import Service
+    from test_forge_development_chat import configuration, wait_turn
+
+    root, path, _ = configuration(tmp_path)
+    service = Service(path)
+    try:
+        first = service.create_project('wfixture', root, 'parked-a', 'codex')['id']
+        t1 = service.start_project('wfixture', root, first, 'a-1', 0, 'First conversation turn')['id']
+        r1 = wait_turn(service, t1)
+        assert r1['state'] == 'completed' and r1['cleanup'] == 'active'
+        assert service.store.parked_writer(first) == json.loads(r1['process'])['forge_writer']
+        # The parked session is closed on demand, so it does not mark the project busy.
+        assert not service.store.list('wfixture', identity=root_identity(root))['writer_busy']
+        assert not service.store.unresolved()
+
+        second = service.create_project('wfixture', root, 'parked-b', 'codex', new_conversation=True)['id']
+        t2 = service.start_project('wfixture', root, second, 'b-1', 0, 'Second conversation turn')['id']
+        # Admission closed the first conversation's session and recorded its observed cleanup,
+        # which retired its writer so the second conversation could claim the project.
+        assert service.store.turn(t1)['cleanup'] == 'complete' and service.store.parked_writer(first) is None
+        r2 = wait_turn(service, t2)
+        assert r2['state'] == 'completed' and r2['cleanup'] == 'active'
+        assert first not in service.warm_workers and second in service.warm_workers
+    finally:
+        service.close()
+    assert service.store.turn(t2)['cleanup'] == 'complete'
 
 
 def test_standby_prewarm_accelerates_new_session_first_turn_and_subsequent_turns(tmp_path):
@@ -214,7 +307,7 @@ def test_standby_prewarm_accelerates_new_session_first_turn_and_subsequent_turns
 
         t1 = service.start_project('wfixture', root, reserved_sid, 'pw-1', 0, 'First standby turn')['id']
         r1 = wait_turn(service, t1)
-        assert r1['state'] == 'completed' and r1['cleanup'] == 'complete'
+        assert r1['state'] == 'completed' and r1['cleanup'] == 'active'
         events = service.store.events('wfixture', reserved_sid, 0, 50)['events']
         bound_t1 = [e for e in events if e['turn_id'] == t1 and e['type'] == 'provider.bound']
         assert bound_t1 and bound_t1[0]['data'].get('standby_prewarmed') is True
@@ -226,7 +319,7 @@ def test_standby_prewarm_accelerates_new_session_first_turn_and_subsequent_turns
             time.sleep(0.05)
         t2 = service.start_project('wfixture', root, reserved_sid, 'pw-2', 1, 'Second turn after standby')['id']
         r2 = wait_turn(service, t2)
-        assert r2['state'] == 'completed' and r2['cleanup'] == 'complete'
+        assert r2['state'] == 'completed' and r2['cleanup'] == 'active'
         events2 = service.store.events('wfixture', reserved_sid, 0, 50)['events']
         bound_t2 = [e for e in events2 if e['turn_id'] == t2 and e['type'] == 'provider.bound']
         assert bound_t2 and bound_t2[0]['data'].get('warm_reused') is True
@@ -260,7 +353,7 @@ def test_standby_prewarm_existing_session_and_unused_reserved_cleanup(tmp_path):
 
         t1 = service.start_project('wfixture', root, sid, 'epw-1', 0, 'Existing session turn 1')['id']
         r1 = wait_turn(service, t1)
-        assert r1['state'] == 'completed' and r1['cleanup'] == 'complete'
+        assert r1['state'] == 'completed' and r1['cleanup'] == 'active'
         events = service.store.events('wfixture', sid, 0, 50)['events']
         bound = [e for e in events if e['turn_id'] == t1 and e['type'] == 'provider.bound']
         assert bound and bound[0]['data'].get('standby_prewarmed') is True
@@ -271,6 +364,8 @@ def test_standby_prewarm_existing_session_and_unused_reserved_cleanup(tmp_path):
             time.sleep(0.05)
         st2 = service.prewarm('wfixture', root, provider_id='codex')
         assert st2['status'] in ('warming', 'ready')
+        # The new standby retired the parked session; its observed cleanup is recorded.
+        assert service.store.turn(t1)['cleanup'] == 'complete'
         reserved = next((x for x in service.warm_workers.values() if x.reserved), None)
         assert reserved is not None
         reserved_dir = service.root / reserved.session_id
@@ -281,6 +376,75 @@ def test_standby_prewarm_existing_session_and_unused_reserved_cleanup(tmp_path):
     finally:
         service.close()
     assert not reserved_dir.exists()
+
+
+def test_standby_opened_with_stale_project_context_is_not_reused_for_the_first_turn(tmp_path):
+    from demiflow.workbench.conversations.service import Service
+    from test_forge_development_chat import configuration, wait_turn
+
+    root, path, _ = configuration(tmp_path)
+    service = Service(path)
+    try:
+        assert service.prewarm('wfixture', root, provider_id='codex')['status'] in ('warming', 'ready')
+        deadline = time.monotonic() + 10.0
+        warm = None
+        while time.monotonic() < deadline:
+            warm = next((w for w in service.warm_workers.values() if w.reserved), None)
+            if warm is not None and warm.idle:
+                break
+            time.sleep(0.05)
+        assert warm is not None and warm.idle
+        standby_pid = warm.process.pid
+        reserved_sid = warm.session_id
+        # Unchanged project context: the standby stays the compatible one.
+        assert service.prewarm('wfixture', root, provider_id='codex')['status'] == 'ready'
+        assert service.warm_workers[reserved_sid] is warm
+
+        # The authoritative guidance changes after the standby opened its native session.
+        (root / 'AGENTS.md').write_text('Preserve notebook outputs. Add a regression test for each fix.')
+        assert service.create_project('wfixture', root, 'stale-standby', 'codex', new_conversation=True)['id'] == reserved_sid
+        t1 = service.start_project('wfixture', root, reserved_sid, 'stale-1', 0, 'First turn after a context change')['id']
+        assert wait_turn(service, t1)['cleanup'] == 'active'
+        events = service.store.events('wfixture', reserved_sid, 0, 50)['events']
+        bound = [e for e in events if e['turn_id'] == t1 and e['type'] == 'provider.bound']
+        assert bound and not bound[0]['data'].get('warm_reused') and not bound[0]['data'].get('standby_prewarmed')
+        assert warm.dead and warm.process.poll() is not None
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not service.warm_workers[reserved_sid].idle:
+            time.sleep(0.05)
+        assert service.warm_workers[reserved_sid].process.pid != standby_pid
+    finally:
+        service.close()
+
+
+def test_warm_fingerprint_binds_developer_instructions_and_release_reports_unconfirmed_reaping(tmp_path):
+    from dataclasses import replace
+    from demiflow.forge.runtime.session import SessionOptions
+    from demiflow.workbench.conversations.warm_pool import WarmEntry, WarmPool, compute_session_fingerprint
+
+    base = SessionOptions(project_root=tmp_path, role='developer', mode='trusted_local', agent='codex',
+                          agent_config={'model': 'fixture'})
+    fingerprint = lambda **config: compute_session_fingerprint(
+        replace(base, agent_config={'model': 'fixture', **config}), policy_hash='policy')
+    assert fingerprint(_developer_instructions='facts v1') != fingerprint(_developer_instructions='facts v0')
+    assert fingerprint(_developer_instructions='facts v1') != fingerprint()
+    assert fingerprint(_session_home=str(tmp_path / 'home')) == fingerprint()
+
+    class Handle:
+        def __init__(self, outcome):
+            self.outcome = outcome
+
+        def close(self):
+            if isinstance(self.outcome, Exception):
+                raise self.outcome
+            return self.outcome
+
+    pool = WarmPool()
+    for outcome, expected in (('complete', 'complete'), ('unconfirmed', 'unconfirmed'), ('active', 'unconfirmed'),
+                              (None, 'unconfirmed'), (OSError('reaper lost'), 'unconfirmed')):
+        entry = WarmEntry(session_id='s', policy_hash='policy', provider='codex', root_path=str(tmp_path),
+                          fingerprint='f', handle=Handle(outcome))
+        assert pool.release_and_close(entry) == expected
 
 
 def test_direct_model_sandbox_enforces_landlock_write_boundary_without_model_broker(tmp_path):
@@ -373,7 +537,7 @@ def test_warm_pool_invalidates_on_fingerprint_change_and_evicts_idle_timeout(tmp
     try:
         sid = service.create_project('wfixture', root, 'fp-invalidation', 'codex')['id']
         t1 = service.start_project('wfixture', root, sid, 'fp-t1', 0, 'First warm turn')['id']
-        assert wait_turn(service, t1)['cleanup'] == 'complete'
+        assert wait_turn(service, t1)['cleanup'] == 'active'
 
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline and not (service.warm_workers.get(sid) and service.warm_workers[sid].idle):
@@ -414,7 +578,9 @@ def test_warm_pool_invalidates_on_fingerprint_change_and_evicts_idle_timeout(tmp
 
         # Next turn must invalidate the stale handle and spawn a fresh process!
         t2 = service.start_project('wfixture', root, sid, 'fp-t2', 1, 'Second turn after env change')['id']
-        assert wait_turn(service, t2)['cleanup'] == 'complete'
+        assert wait_turn(service, t2)['cleanup'] == 'active'
+        # Replacing the stale session recorded its observed cleanup on the turn it served.
+        assert service.store.turn(t1)['cleanup'] == 'complete'
         events = service.store.events('wfixture', sid, 0, 50)['events']
         bound_t2 = [e for e in events if e['turn_id'] == t2 and e['type'] == 'provider.bound']
         assert bound_t2 and not bound_t2[0]['data'].get('warm_reused')
@@ -430,6 +596,7 @@ def test_warm_pool_invalidates_on_fingerprint_change_and_evicts_idle_timeout(tmp
         service.warm_pool.evict_expired(now=new_entry.idle_since + service.warm_pool.idle_seconds + 1.0)
         assert sid not in service.warm_workers
         assert new_proc.poll() is not None
+        assert service.store.turn(t2)['cleanup'] == 'complete'
     finally:
         service.close()
 

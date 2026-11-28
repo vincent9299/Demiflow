@@ -22,6 +22,11 @@ from demiflow.forge.schema import ForgeError
 from demiflow.forge.io import no_symlinks
 
 
+def _kernel_python(item):
+    configured_py = item.get('python')
+    return configured_py.strip() if isinstance(configured_py, str) else ''
+
+
 @dataclass
 class Instance:
     project: str
@@ -219,24 +224,28 @@ class Notebooks:
         temporary.chmod(0o600)
         temporary.replace(state / 'grants.json')
 
-    def _project_kernel_python(self, project):
-        item = {}
+    def _registration(self, project):
         try:
-            item = self.server.inventory()['projects'].get(project, {})
+            return self.server.inventory()['projects'].get(project, {})
         except Exception:
-            item = {}
-        configured_py = item.get('python')
-        return configured_py.strip() if isinstance(configured_py, str) else ''
+            return {}
+
+    def _project_kernel_python(self, project):
+        return _kernel_python(self._registration(project))
 
     def _write_kernel_config(self, project, root, state):
-        kernel_python = self._project_kernel_python(project)
+        from demiflow.workbench.projects.registry import notebook_sandbox
+        item = self._registration(project)
         code_root = Path(__file__).resolve().parents[3]
         payload = {
-            'python': kernel_python,
+            'python': _kernel_python(item),
             'root': str(root),
             'code_root': str(code_root),
             'runtime_dir': str(state / 'runtime'),
             'tmp_dir': str(state / 'kernel-tmp'),
+            # The launcher refuses a project still registered for the retired
+            # read-only kernel sandbox instead of running it writable.
+            'sandbox_mode': notebook_sandbox(item)['mode'],
         }
         temporary = state / 'kernel-config.tmp'
         temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')

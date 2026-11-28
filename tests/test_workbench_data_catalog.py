@@ -368,7 +368,7 @@ def test_retired_routes_and_interfaces_cleaned_up(native_project):
     assert not hasattr(project_ops, 'audit_check')
     assert not hasattr(project_ops, 'begin_change_scope')
     assert not (REPO_ROOT / 'demiflow/workbench/notebooks/cell_commands.py').exists()
-    assert not (REPO_ROOT / 'demiflow/workbench/notebooks/card_store.py').exists()
+    assert (REPO_ROOT / 'demiflow/workbench/notebooks/card_store.py').is_file()  # native per-cell save service
     assert (REPO_ROOT / 'demiflow/workbench/web/data-tools.js').is_file()
 
     from demiflow.workbench.runs import http as run_http

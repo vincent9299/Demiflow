@@ -53,8 +53,13 @@ from demiflow.workbench.conversations.common import (
 )
 from demiflow.workbench.conversations.existing_http import ExistingHTTP, FORMAT as EXISTING_HTTP_FORMAT
 from demiflow.workbench.conversations.policy import Deployment, POLICY_BYTES, proxy_environment, turn_deadline
-from demiflow.workbench.conversations.store import StorageUnavailable, Store
-from demiflow.workbench.conversations.warm_pool import WARM_SANDBOX_SECONDS, WarmEntry, WarmPool
+from demiflow.workbench.conversations.store import StorageUnavailable, Store, finished
+from demiflow.workbench.conversations.warm_pool import (
+    WARM_SANDBOX_SECONDS,
+    WarmEntry,
+    WarmPool,
+    compute_session_fingerprint,
+)
 
 
 class _DeliveryReviewRequest:
@@ -239,7 +244,7 @@ class Service:
         self.closed = False
         self.wakeup = threading.Condition()
         self.worker_targets: dict[str, tuple[str, str, str, str]] = {}
-        self.warm_pool = WarmPool(on_cleanup_reserved=self._cleanup_reserved_dir)
+        self.warm_pool = WarmPool(on_cleanup_reserved=self._cleanup_reserved_dir, on_closed=self.store.settle_parked)
         self.warm_workers = self.warm_pool.entries
         self._policy_meta_cache: dict[str, dict[str, Any]] = {}
         self.queue_readers: set[str] = set()
@@ -255,6 +260,7 @@ class Service:
                 self.store.retire_writer(row[0])
         for t in self.store.unresolved():
             self.store.interrupt_unresolved(t['id'])
+        self.store.settle_parked(None, 'unknown')  # the previous host's warm pool is gone
 
     def _cleanup_reserved_dir(self, reserved_sid: str) -> None:
         try:
@@ -311,6 +317,10 @@ class Service:
 
     def project(self, workspace, root):
         return self.binding(workspace, root)[0].project(workspace, root)
+
+    def _automatic_grant(self, workspace, root):
+        """True when global settings bind the project with the automatic grant (no explicit one)."""
+        return self.settings is not None and self.deployment.explicit_project(workspace, root_identity(root)) is None
 
     def _feedback_scope(self, workspace, root):
         deployment, _, config_path = self.binding(workspace, root)
@@ -375,7 +385,7 @@ class Service:
     def _ensure_coding_reference(self) -> dict[str, Any]:
         with self.lock:
             if self._coding_reference_cache is None:
-                from demiflow.forge.api_reference import REFERENCE_BYTES, build_reference
+                from demiflow.forge.runtime.context import REFERENCE_BYTES, build_reference
                 ref = build_reference()
                 wire(ref, REFERENCE_BYTES)
                 self._coding_reference_cache = ref
@@ -427,9 +437,11 @@ class Service:
         if deployment.mode == 'restricted':
             limits = deployment.limits
             if not readonly:
+                # A writable session's sandbox outlives one turn so the warm pool
+                # can reuse it: at least WARM_SANDBOX_SECONDS, never below one turn.
                 spec_seconds = (
                     0 if limits.turn_seconds == 0
-                    else min(86400, max(limits.turn_seconds * 4, int(WARM_SANDBOX_SECONDS)))
+                    else min(86400, max(limits.turn_seconds, int(WARM_SANDBOX_SECONDS)))
                 )
             else:
                 created = turn_created if turn_created is not None else time.time()
@@ -451,7 +463,7 @@ class Service:
                     *((config['node'],) if config.get('node') else ()),
                 ),
             )
-            from demiflow.forge.context import authoritative_source_paths
+            from demiflow.forge.runtime.context import authoritative_source_paths
             auth_sources = [] if readonly else [p for p in authoritative_source_paths(project) if Path(p).is_file()]
             extra_protected = [Path(p) for p in auth_sources if Path(p).name in {'AGENTS.md', 'PIPELINE_SPEC.md'}]
             denied_for_spec = [
@@ -556,7 +568,7 @@ class Service:
                         return dict(status='busy')
 
             probe_sid = target_sid if not reserved else '__standby__'
-            options_probe, sandbox_deadline, _ = self._build_session_options(
+            options_probe, sandbox_deadline, prewarm_denied = self._build_session_options(
                 deployment=deployment,
                 policy_path=policy_path,
                 project=project,
@@ -567,7 +579,32 @@ class Service:
             )
             if reserved:
                 shutil.rmtree(self.root / '__standby__', ignore_errors=True)
-            from .warm_pool import compute_session_fingerprint
+            coding_ref = self._ensure_coding_reference() if project['kind'] == 'pipeline' else None
+            prewarm_instructions = ''
+            if not saved_provider_session:
+                # A new native session is opened with the project context of
+                # this moment; it is part of the standby's compatibility.
+                from demiflow.forge.runtime.context import assemble
+                try:
+                    _, prewarm_instructions = assemble(
+                        project,
+                        '',
+                        deployment.limits,
+                        execution_mode=deployment.mode,
+                        input_access=(project['kind'] == 'pipeline'),
+                        coding=coding_ref,
+                        allowed_roots=(
+                            development_read_scope(project['root'], read_roots=project.get('read_roots'), denied_paths=prewarm_denied)
+                            if project['kind'] == 'pipeline' else None
+                        ),
+                        denied_paths=prewarm_denied,
+                        delivery_review=(len(deployment.providers) > 1 or bool(deployment.providers)),
+                        previous_review=(self.store.recent_review(target_sid) if (not reserved and project['kind'] == 'pipeline') else None),
+                    )
+                except (OSError, ValueError):
+                    return dict(status='skipped')
+            if prewarm_instructions:
+                options_probe.agent_config['_developer_instructions'] = prewarm_instructions
             probe_fp = compute_session_fingerprint(options_probe, policy_hash=revision)
             min_rem = deployment.limits.turn_seconds + 60
             existing = self.warm_pool.find_matching_standby(
@@ -608,8 +645,7 @@ class Service:
             except Exception:
                 return dict(status='skipped')
 
-            coding_ref = self._ensure_coding_reference() if project['kind'] == 'pipeline' else None
-            options, sandbox_deadline, prewarm_denied = self._build_session_options(
+            options, sandbox_deadline, _ = self._build_session_options(
                 deployment=deployment,
                 policy_path=policy_path,
                 project=project,
@@ -618,29 +654,8 @@ class Service:
                 saved_provider_session=saved_provider_session,
                 standby=True,
             )
-            if not saved_provider_session:
-                try:
-                    from demiflow.forge.context import assemble
-                    prewarm_allowed = (
-                        development_read_scope(project['root'], read_roots=project.get('read_roots'), denied_paths=prewarm_denied)
-                        if project['kind'] == 'pipeline' else None
-                    )
-                    _, prewarm_instructions = assemble(
-                        project,
-                        '',
-                        deployment.limits,
-                        execution_mode=deployment.mode,
-                        input_access=(project['kind'] == 'pipeline'),
-                        coding=coding_ref,
-                        allowed_roots=prewarm_allowed,
-                        denied_paths=prewarm_denied,
-                        delivery_review=(len(deployment.providers) > 1 or bool(deployment.providers)),
-                        previous_review=(self.store.recent_review(target_sid) if (not reserved and project['kind'] == 'pipeline') else None),
-                    )
-                    if prewarm_instructions:
-                        options.agent_config['_developer_instructions'] = prewarm_instructions
-                except Exception:
-                    pass
+            if prewarm_instructions:
+                options.agent_config['_developer_instructions'] = prewarm_instructions
             self.warm_pool.start_prewarm(
                 session_id=target_sid,
                 workspace=workspace,
@@ -740,7 +755,7 @@ class Service:
                         if not queue or queue[0]['error']:
                             self.queue_readers.discard(sid)
                             return
-                        if session['turn']['cleanup'] == 'complete':
+                        if finished(session['turn']):
                             head = queue[0]
                             options = json.loads(head.get('forge_options') or '{}')
                             self.start_project(
@@ -840,6 +855,9 @@ class Service:
             reserved_bytes = sum(max(0, allowance - homes.get(t['session'], 0)) for t in self.store.unresolved())
             if used + reserved_bytes + max(0, allowance - homes.get(session_id, 0)) > self.deployment.limits.private_total_bytes:
                 reject('Retained provider homes exhaust private disk reservation', 'resource_limit')
+            # Another conversation's session parked on this project still holds it;
+            # close it first so admission sees its observed cleanup.
+            self.warm_pool.close_conflicting(session_id, str(Path(root).absolute()))
             value, fresh = self.store.submit(
                 workspace, session_id, submission_id, expected_revision, text,
                 root_identity(root), current_hash,
@@ -876,17 +894,22 @@ class Service:
             fsync_directory(self.root)
             unit_ident = dict(device=info.st_dev, inode=info.st_ino)
             ownership = dict(unit_path=str(lease), unit_identity=unit_ident, nonce=turn_row['epoch'])
+            inherited = None
             if turn_row.get('operation') == 'message':
-                ownership['forge_writer'] = writer_key(str(self.root) + ':' + tid)
+                # The conversation's parked session keeps its writer for the turns it
+                # serves; the writer is retired once all of them have cleaned up.
+                inherited = self.store.parked_writer(session_id)
+                ownership['forge_writer'] = inherited or writer_key(str(self.root) + ':' + tid)
             self.store.update(tid, process=wire(ownership).decode())
             if ownership.get('forge_writer'):
-                try:
-                    claim_writer(root_path, str(self.root) + ':' + tid, lease, unit_ident)
-                except ForgeError as exc:
-                    if exc.code != 'busy':
-                        raise
-                    self.store.retire_completed_writers(root_path)
-                    claim_writer(root_path, str(self.root) + ':' + tid, lease, unit_ident)
+                if inherited is None:
+                    try:
+                        claim_writer(root_path, str(self.root) + ':' + tid, lease, unit_ident)
+                    except ForgeError as exc:
+                        if exc.code != 'busy':
+                            raise
+                        self.store.retire_completed_writers(root_path)
+                        claim_writer(root_path, str(self.root) + ':' + tid, lease, unit_ident)
                 start_writer(ownership['forge_writer'])
             self.store.update(tid, launch_phase='spawning')
             self.worker_targets[tid] = (workspace, session_id, turn_row['epoch'], session_row['root'])
@@ -1081,7 +1104,15 @@ class Service:
 
             # Assemble engineering context / validate context budget BEFORE claiming or spawning when message turn.
             from demiflow.forge.source_snapshot import capture
-            watched = [] if compact else list(project['watch'])
+            # An automatic grant may write anywhere in the project root (the Forge
+            # sandbox write scope), so it observes the whole root rather than its
+            # fixed-name list; existing top-level files are then reviewed as well.
+            observe_root = not compact and self._automatic_grant(workspace, project['root'])
+            if observe_root:
+                from demiflow.forge.development import root_entry_names
+                watched = sorted(root_entry_names(project['root']))
+            else:
+                watched = [] if compact else list(project['watch'])
             excluded = tuple(project.get('protected', ())) if guided else ()
             baseline = capture(project['root'], watched, exclude=excluded, source_dir=scratch / 'sources') if watched else {}
             self.store.update(tid, baseline=wire(baseline).decode())
@@ -1091,9 +1122,9 @@ class Service:
                 manifest = dict(operation='compact', provider=session_row['provider'], delivery='not_applicable')
                 self.store.update(tid, context=wire(manifest).decode(), delivery='not_applicable')
             else:
-                from demiflow.forge.context import assemble
+                from demiflow.forge.runtime.context import assemble
                 if coding is not None:
-                    from demiflow.forge.api_reference import sdk_identity
+                    from demiflow.forge.runtime.context import sdk_identity
                     if sdk_identity(coding['catalog']) != coding['sdk_revision']:
                         reject('Native SDK changed before context delivery', 'conflict')
                 manifest, context_instructions = assemble(
@@ -1211,18 +1242,25 @@ class Service:
                     emit_event('provider.error', payload)
 
             min_rem = limits.turn_seconds + 60
-            managed_session, warm_entry, warm_reused, standby_prewarmed = self.warm_pool.acquire_or_open(
-                session_id=session_id,
-                workspace=workspace,
-                root_path=ctrl.root_path,
-                provider=session_row['provider'],
-                policy_hash=session_row['policy_hash'],
-                turn_id=tid,
-                options=options,
-                operation=operation,
-                sandbox_deadline=sandbox_deadline,
-                min_remaining=min_rem,
-            )
+            # From here this turn may start processes; the stopped unit no longer proves
+            # anything, only the observed cleanup of what was started can finish it.
+            self.store.update(tid, launch_phase='launching')
+            try:
+                managed_session, warm_entry, warm_reused, standby_prewarmed = self.warm_pool.acquire_or_open(
+                    session_id=session_id,
+                    workspace=workspace,
+                    root_path=ctrl.root_path,
+                    provider=session_row['provider'],
+                    policy_hash=session_row['policy_hash'],
+                    turn_id=tid,
+                    options=options,
+                    operation=operation,
+                    sandbox_deadline=sandbox_deadline,
+                    min_remaining=min_rem,
+                )
+            except BaseException as error:
+                drained = error.cleanup == 'complete'  # what the failed acquisition left running
+                raise
             sup_pid = ctrl.bind_session(managed_session)
             self.store.claim_worker(tid, ctrl.epoch, unit_ident, process_identity(sup_pid))
             worker_claimed = True
@@ -1310,7 +1348,7 @@ class Service:
                         session_id,
                         include_paths=not (delivery_review and delivery_review.selection) or auto_review,
                     ),
-                    watched=watched,
+                    watched=None if observe_root else watched,
                     writes=project['writes'],
                     exclude=excluded,
                     source_dir=scratch / 'sources',
@@ -1414,15 +1452,14 @@ class Service:
                 pass
         finally:
             min_rem = limits.turn_seconds + 60
-            if keep_warm and warm_entry is not None and not self.closed and not ctrl.cancelled:
-                parked = self.warm_pool.park_idle(warm_entry, min_remaining=min_rem)
-                drained = True if parked else (self.warm_pool.release_and_close(warm_entry) == 'complete')
-            else:
+            parked = (keep_warm and warm_entry is not None and not self.closed and not ctrl.cancelled
+                      and self.warm_pool.park_idle(warm_entry, min_remaining=min_rem))
+            if not parked:
                 if warm_entry is not None:
                     drained = self.warm_pool.release_and_close(warm_entry) == 'complete'
                 elif managed_session is not None:
                     try:
-                        drained = managed_session.close() in ('complete', 'active', None)
+                        drained = managed_session.close() == 'complete'
                     except Exception:
                         drained = False
 
@@ -1431,7 +1468,9 @@ class Service:
                 peaks=peaks,
                 changed_files=len(changes),
                 evidence='stale' if changes else 'missing',
-                cleanup='complete' if drained else 'unknown',
+                # A parked session lives on in the warm pool for the next turn; the
+                # pool records its observed cleanup on this turn when it closes it.
+                cleanup='active' if parked else 'complete' if drained else 'unknown',
                 provider_completed=completed,
                 execution_assurance=assurance,
             )
@@ -1520,7 +1559,7 @@ class Service:
                 del self.workers[tid]
                 self._controllers.pop(tid, None)
                 target = self.worker_targets.pop(tid, None)
-                if self.store.turn(tid)['cleanup'] != 'complete':
+                if not finished(self.store.turn(tid)):
                     if not self._finish_unstarted(self.store.turn(tid)):
                         self.store.update(tid, state='interrupted', cleanup='unknown')
                 self.store.retire_writer(tid)
@@ -1617,7 +1656,7 @@ class Service:
             if value['revision'] != expected_revision:
                 reject('Session revision changed', 'conflict')
             turn = value['turn']
-            if turn and turn['cleanup'] != 'complete':
+            if turn and not finished(turn):
                 saved = self.store.turn(turn['id'])
                 process = json.loads(saved['process'] or '{}')
                 if self._finish_unstarted(saved):

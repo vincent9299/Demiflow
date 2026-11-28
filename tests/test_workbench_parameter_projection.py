@@ -3,6 +3,7 @@ from demiflow.forge.project import initialize_project
 from _forge_project_fixtures import declare_existing_flow
 import hashlib
 import json
+import sys
 
 import pytest
 from playwright.sync_api import expect
@@ -98,6 +99,6 @@ def test_registered_plain_configuration_cold_open_switch_and_reload(browser, tmp
     (root / 'extra.json').write_text(json.dumps({'arguments': {'extra': True}}))
     declare_existing_flow(root, entry, params='extra.json')
     for name, size in [('base.json', 3), ('extra.json', 4)]:
-        plan = preview(root, entry=entry, params=name)
+        plan = preview(root, entry=entry, params=name, python=sys.executable)
         assert len(plan['dag']['nodes']) == size
         assert plan['basis']['params_sha256'] == hashlib.sha256((root / name).read_bytes()).hexdigest()

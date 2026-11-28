@@ -51,8 +51,6 @@ STATIC_ASSETS = {
     "/notebook-dataframe.js": ("notebook-dataframe.js", "text/javascript; charset=utf-8"),
     '/notebook-cell-save.js': ('notebook-cell-save.js', 'text/javascript; charset=utf-8'),
     '/notebook-cards.js': ('notebook-cards.js', 'text/javascript; charset=utf-8'),
-    '/notebook-transcript.js': ('notebook-transcript.js', 'text/javascript; charset=utf-8'),
-    '/notebook-assistant.js': ('notebook-assistant.js', 'text/javascript; charset=utf-8'),
     "/notebook-outputs.js": ("notebook-outputs.js", "text/javascript; charset=utf-8"),
     "/notebook-outputs.css": ("notebook-outputs.css", "text/css; charset=utf-8"),
     '/notebook-cards.css': ('notebook-cards.css', 'text/css; charset=utf-8'),
@@ -159,7 +157,7 @@ POST_FIELDS = {
     'project-remove': ({'workspace_id', 'expected'}, set()),
     'project-permissions': ({'workspace_id', 'expected', 'run_submit', 'run_control', 'attach'}, set()),
     'project-python': ({'workspace_id', 'expected', 'python'}, set()),
-    'project-notebook-sandbox': ({'workspace_id', 'expected', 'mode'}, {'write_paths'}),
+    'project-notebook-sandbox': ({'workspace_id', 'expected', 'mode'}, set()),
     'project-dev-network': ({'workspace_id', 'expected', 'enabled'}, set()),
     'flow-register': ({'entry'}, {'params'}),
     'project-check': (set(), set()),
@@ -682,10 +680,6 @@ class Handler(BaseHTTPRequestHandler):
             if name == 'project-python' and key == 'python':
                 if value is not None and (type(value) is not str or len(value.encode()) > 2048):
                     raise ForgeError('Invalid python field', code='invalid_request')
-                continue
-            if name == 'project-notebook-sandbox' and key == 'write_paths':
-                if type(value) is not list or len(value) > 16 or any(type(v) is not str for v in value):
-                    raise ForgeError('Invalid write_paths field', code='invalid_request')
                 continue
             if key in {'expected_attempt', 'attempt'}:
                 if value is not None and (type(value) is not int or not 1 <= value <= 32):
