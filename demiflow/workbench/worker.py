@@ -323,6 +323,13 @@ def dispatch(request):
 
             _, scope = project_python_and_scope(root, authority=request.get('bootstrap'))
             value = _report_status(root, table_resolver=table_resolver, verify_dependencies=True, **scope, **args)
+        elif op == 'audit_capture':
+            from demiflow.workbench.projects.workspace import _capture_change_baseline
+            value = _capture_change_baseline(root, **args)
+        elif op == 'audit_check':
+            from demiflow.workbench.projects.workspace import _audit_check
+            _, scope = project_python_and_scope(root, authority=request.get('bootstrap'))
+            value = _audit_check(root, table_resolver=table_resolver, **scope, **args)
         elif op == 'audit_hint':
             from demiflow.workbench.projects.workspace import _audit_hint
             value = _audit_hint(root, **args)

@@ -365,8 +365,7 @@ def test_catalog_evidence_case_query_and_media_export_without_engine_coupling(na
 
 def test_retired_routes_and_interfaces_cleaned_up(native_project):
     assert not hasattr(definitions, 'write_data_tool')
-    assert not hasattr(project_ops, 'audit_check')
-    assert not hasattr(project_ops, 'begin_change_scope')
+    assert callable(project_ops.audit_check) and callable(project_ops.begin_change_scope)
     assert not (REPO_ROOT / 'demiflow/workbench/notebooks/cell_commands.py').exists()
     assert not (REPO_ROOT / 'demiflow/workbench/notebooks/card_store.py').exists()
     assert (REPO_ROOT / 'demiflow/workbench/web/data-tools.js').is_file()
@@ -379,9 +378,10 @@ def test_retired_routes_and_interfaces_cleaned_up(native_project):
     api_src = (REPO_ROOT / 'demiflow/workbench/api.py').read_text(encoding='utf-8')
     assert 'from demiflow.forge.runtime.sandbox.run_tools import describe' in api_src
     assert 'demiflow.forge.bridge' not in api_src
-    for dead in ('data-tool-write', "'audit':", "'audit-check':"):
+    for dead in ('data-tool-write',):
         assert dead not in api_src, dead
-    for alive in ('/data-tools.js', 'project-data-tools', 'data-tool-definition',
+    # Workspace audit (change scope / audit-check) is a live Workbench feature, not a retired route.
+    for alive in ('/data-tools.js', 'project-data-tools', 'data-tool-definition', "'audit':", "'audit-check':",
                   'notebook-open', 'dictionary-sources', 'project-operators', 'workflows', 'run-snapshot', 'project-create'):
         assert alive in api_src, alive
 

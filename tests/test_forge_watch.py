@@ -51,6 +51,26 @@ def test_scope_http_cli_and_corrupt_cache_recovery(root):
         assert request(app, '/api/audit-check', dict(kind='scope', expected_policy='a'*64))[0] == 409
 
 
+def test_cli_scope_begin_and_audit_check_reach_the_project_operations(tmp_path):
+    root = tmp_path / 'workspace'
+    initialize_project(root)
+    for directory in ('flows', 'operators', 'tables', 'data'):
+        (root / directory).mkdir()
+    ws.add_location(root, 'local', root / 'data', writable=True)
+    (root / 'operators/a.py').write_text('# initial')
+    declaration = tmp_path / 'scope.json'
+    declaration.write_text(json.dumps({'writes': []}))
+    begin = CliRunner().invoke(main, ['workbench', 'audit', 'scope', 'begin', str(root), '--declaration', str(declaration),
+                                      '--expected', content_digest(ws.load_workspace(root)[1])])
+    assert begin.exit_code == 0, begin.output
+    assert json.loads(begin.output)['audit']['change_scope'] == ws.load_workspace(root)[1]['audit']['change_scope']
+    policy = ws.audit_status(root)['policy_digest']
+    check = CliRunner().invoke(main, ['workbench', 'audit', 'check', str(root), '--kind', 'scope', '--expected-policy', policy])
+    assert check.exit_code == 0, check.output
+    assert json.loads(check.output)['result']['status'] == 'within_scope'
+    assert ws.audit_status(root)['observations'][0]['freshness'] == 'current'
+
+
 def test_expiry_and_heartbeat_cannot_refresh_content(root):
     policy = ws.audit_status(root)['policy_digest']
     completed = project_ops.audit_check(root, kind='scope', expected_policy=policy, full_interval=1)

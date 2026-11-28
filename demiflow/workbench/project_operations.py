@@ -7,6 +7,41 @@ from demiflow.workbench.projects import workspace as ws
 from demiflow.forge.runs import manager as runs
 
 
+def begin_change_scope(root, *, writes, expected, watch_roots=None, limits=None):
+    from demiflow.workbench.worker import operation
+    root, value = ws._audit_workspace(root, expected)
+    if value['audit']['change_scope'] is not None:
+        raise ForgeError('A change scope is already active', code='conflict')
+    names = ws.author_roots(root, value) if watch_roots is None else watch_roots
+    if not names:
+        names = sorted({item['path'].split('/')[0] for item in writes if item['path'] != 'workspace.json'})
+    baseline = operation('audit_capture', root, watch_roots=names,
+                         expected=expected, limits=limits)
+    return ws._store_scope(root, value, baseline, writes, expected)
+
+
+def audit_check(root, *, kind, report_digest=None, expected_policy, full_interval=300, authority=None):
+    """Verify one object, then publish only a bounded derived observation."""
+    from demiflow.workbench.worker import operation
+    import time
+    root, value = ws._audit_workspace(root, expected_policy)
+    if (type(kind) is not str or kind not in {'scope', 'report'} or (kind == 'scope' and report_digest is not None)
+            or (kind == 'report' and report_digest not in value['audit']['reports'])
+            or type(full_interval) is not int or not 1 <= full_interval <= 3600):
+        raise ForgeError('Invalid audit target or interval', code='invalid_request')
+    with ws.audit_lease(root, 'check'):
+        try:
+            result = operation('audit_check', root, kind=kind, report_digest=report_digest, expected_policy=expected_policy, _authority=authority)
+        except ForgeError as exc:
+            result = dict(status='unverifiable', complete=False, error=dict(code=exc.code, message=str(exc)[:2048]))
+        stamp = time.time()
+        identity = 'scope' if kind == 'scope' else report_digest
+        observation = dict(kind=kind, identity=identity, result=result, verified_at=stamp,
+                           due_at=stamp + full_interval, pending=False)
+        ws._audit_publish(root, expected_policy, lambda cache: cache['observations'].__setitem__(identity, observation))
+    return observation
+
+
 def audit_observe(root, *, expected_policy, session, previous_hint=None):
     """A cheap trigger cannot advance any completed-content timestamp."""
     from demiflow.workbench.worker import operation

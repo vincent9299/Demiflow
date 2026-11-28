@@ -395,8 +395,9 @@ def test_observation_cursor_rejects_same_run_reference_in_another_project(isolat
     page=run_view.observations(isolated,first['run_id'],attempt=1,limit=1)
     other=tmp_path/'other-project'
     shutil.copytree(isolated,other,ignore=shutil.ignore_patterns('runs','requests'))
-    control=ws.read_control(other/'workspace.json');expected=content_digest(control);control['id']='w'+'f'*32
-    ws.write_control(other/'workspace.json',control,expected=expected)
+    # The workspace identity lives in Forge state (.forge/state.json), not in the slim workspace.json manifest.
+    _,control=ws.load_workspace_control(other);expected=content_digest(control);control['id']='w'+'f'*32
+    ws.save_workspace_control(other,control,expected=expected)
     with run_domain.preparation_lock():
         second=operation('run_prepare',other,entry=ENTRY,params=PARAMS,reserved_run_id=first['run_id'],
                          _authority=LocalAuthority(str(other.absolute())).bootstrap())
