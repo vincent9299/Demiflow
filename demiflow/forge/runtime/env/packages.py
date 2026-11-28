@@ -72,18 +72,34 @@ def _is_within(path: Path, root: Path) -> bool:
     return path == root or path.is_relative_to(root)
 
 
-def _agent_private_paths() -> tuple[Path, ...]:
-    from demiflow.forge.runtime.agents import all_agent_private_paths
-    return all_agent_private_paths()
-
-
 def _has_private_segment(path: Path) -> bool:
-    private_names = _PRIVATE_SEGMENTS | {p.name for p in _agent_private_paths() if p.name.startswith('.')}
     return any(
-        part in private_names or part.startswith('.env.')
+        part in _PRIVATE_SEGMENTS or part.startswith('.env.')
         or (part.startswith('demiflow-') and '-preview-' in part)
         for part in path.parts
     )
+
+
+def _is_home_hidden_path(path: Path) -> bool:
+    try:
+        raw_home = Path.home()
+    except (RuntimeError, OSError):
+        return False
+    homes: list[Path] = []
+    if raw_home.is_absolute() and raw_home != Path('/'):
+        homes.append(raw_home)
+        try:
+            resolved_home = raw_home.resolve(strict=False)
+        except OSError:
+            resolved_home = None
+        if resolved_home is not None and resolved_home != Path('/') and resolved_home not in homes:
+            homes.append(resolved_home)
+    for home in homes:
+        if path.is_relative_to(home):
+            rel_parts = path.relative_to(home).parts
+            if rel_parts and rel_parts[0].startswith('.'):
+                return True
+    return False
 
 
 def _canonical_roots(roots) -> tuple[Path, ...]:
@@ -142,7 +158,7 @@ def authorize_external_path(
         raise ForgeError('External dependency path must be a clean absolute path', code='operation_rejected')
     if target == Path('/') or target == root or root.is_relative_to(target) or target.is_relative_to(root):
         raise ForgeError('External dependency path must be a specific directory outside the project', code='operation_rejected')
-    private = _canonical_roots((*(denied_paths or ()), *_agent_private_paths()))
+    private = _canonical_roots(denied_paths)
     exempt = _effective_exempt_roots(exempt_roots)
     granted = _canonical_roots(allowed_roots) if allowed_roots is not None else None
 
@@ -155,7 +171,7 @@ def authorize_external_path(
             rel_tail = cand.relative_to(matched_exempt)
             if _has_private_segment(rel_tail):
                 raise ForgeError(f'External dependency path {verb} a private or system directory', code='operation_rejected')
-        elif _has_private_segment(cand):
+        elif _has_private_segment(cand) or _is_home_hidden_path(cand):
             raise ForgeError(f'External dependency path {verb} a private or system directory', code='operation_rejected')
         for denied in private:
             if matched_exempt is not None and _is_within(matched_exempt, denied):

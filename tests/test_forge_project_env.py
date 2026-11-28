@@ -252,6 +252,8 @@ def test_runtime_env_exports_and_thin_compat_reexports():
         'demiflow.forge.development',
         'demiflow.forge.review',
         'demiflow.forge.runs',
+        'demiflow.forge.runtime.agents',
+        'demiflow.forge.runtime.session',
         'demiflow.workbench',
     )
     for py_file in sorted(env_dir.glob('*.py')):
@@ -260,8 +262,16 @@ def test_runtime_env_exports_and_thin_compat_reexports():
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     assert not alias.name.startswith(forbidden_prefixes), (py_file.name, alias.name)
-            elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
-                assert not node.module.startswith(forbidden_prefixes), (py_file.name, node.module)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level:
+                    base = ('demiflow', 'forge', 'runtime', 'env')[:5 - node.level]
+                    resolved_mod = '.'.join((*base, *((node.module,) if node.module else ())))
+                    for alias in node.names:
+                        cand = f'{resolved_mod}.{alias.name}' if resolved_mod else alias.name
+                        assert not resolved_mod.startswith(forbidden_prefixes), (py_file.name, resolved_mod)
+                        assert not cand.startswith(forbidden_prefixes), (py_file.name, cand)
+                elif node.module:
+                    assert not node.module.startswith(forbidden_prefixes), (py_file.name, node.module)
 
 
 def test_a_class_only_pyproject_declaration_verify_and_list_dependencies(tmp_path, monkeypatch):
@@ -326,11 +336,12 @@ def test_a_class_only_pyproject_declaration_verify_and_list_dependencies(tmp_pat
         runtime_env.install_dependencies(root, None)
 
 
-def test_pep420_namespace_subpackage_vendor_exempt_tmpdir_and_import_bootstrap(tmp_path):
+def test_pep420_namespace_subpackage_vendor_exempt_tmpdir_and_import_bootstrap(tmp_path, monkeypatch):
     import os
     import subprocess
     import sys
     from demiflow.forge.runtime.env import (
+        authorize_external_path,
         import_bootstrap,
         inspect_dependencies,
         module_files,
@@ -340,6 +351,11 @@ def test_pep420_namespace_subpackage_vendor_exempt_tmpdir_and_import_bootstrap(t
 
     root = tmp_path / 'pep420_proj'
     initialize_project(root)
+    fake_home = tmp_path / 'fake_home'
+    (fake_home / '.hidden_agent_state' / 'secret_pkg').mkdir(parents=True)
+    monkeypatch.setenv('HOME', str(fake_home))
+    with pytest.raises(ForgeError, match='private or system directory'):
+        authorize_external_path(root, fake_home / '.hidden_agent_state' / 'secret_pkg')
     (root / 'pyproject.toml').write_text(
         '[tool.demiflow.packages]\n'
         'ns_pkg = {source = "vendored", path = "packages/ns_pkg"}\n',
