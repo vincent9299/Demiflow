@@ -39,6 +39,16 @@ class AgentCapabilities:
 
 
 @dataclass(frozen=True)
+class AgentSettings:
+    """Connection-setting facts declared by a third-party Coding Agent client for host settings."""
+
+    label: str  # display name
+    efforts: tuple[str, ...]  # reasoning-effort values the client accepts
+    default_base_url: str = ''  # endpoint offered for API-key authentication when none is configured
+    api_key_route: str = ''  # `model_provider` route API keys authenticate through; empty keeps the configured one
+
+
+@dataclass(frozen=True)
 class AgentEvent:
     """Normalized event emitted by any third-party Coding Agent driver."""
 
@@ -114,6 +124,7 @@ class AgentAdapter(ABC):
 
     name: str
     capabilities: AgentCapabilities
+    settings: AgentSettings
 
     def default_private_read_paths(self, config: dict[str, Any] | None = None) -> tuple[Path, ...]:
         """Host paths that must be denied in restricted sandboxes unless explicitly granted."""

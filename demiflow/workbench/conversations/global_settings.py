@@ -8,8 +8,10 @@ import re
 import secrets
 from urllib.parse import urlsplit
 
+from demiflow.forge.development import session_agent_settings
+
 from .common import digest, read_file, reject, root_identity, strict_json, text, wire
-from .policy import Deployment, _ALLOWED_EFFORTS
+from .policy import Deployment
 
 FORMAT = 'demiflow_global_development_v1'
 FIELDS = {'expected', 'provider', 'model', 'effort', 'authentication', 'base_url', 'api_key'}
@@ -40,10 +42,6 @@ def _endpoint(value):
             or (p.scheme == 'http' and p.hostname not in {'127.0.0.1', 'localhost', '::1'})):
         reject('模型地址需要 HTTPS；本机地址可使用 HTTP。', 'invalid_request')
     return value.rstrip('/')
-
-
-def _provider_label(provider_id: str) -> str:
-    return provider_id[:1].upper() + provider_id[1:] if provider_id else 'Agent'
 
 
 _SOURCE_FILES = ('README.md', 'pyproject.toml')
@@ -127,6 +125,8 @@ class GlobalSettings:
             name = self.value['provider'] if self.value else next(iter(self.templates))
             config = self.value['config'] if self.value else self.templates[name]
             authentication = 'login' if config.get('native_credentials') else 'api_key'
+            # API-key setup starts from the agent's default endpoint until one is saved.
+            endpoint = session_agent_settings(name).default_base_url if authentication == 'api_key' else ''
             return dict(
                 format=FORMAT,
                 writable=True,
@@ -136,7 +136,7 @@ class GlobalSettings:
                 model=config['model'],
                 effort=config.get('effort', 'high'),
                 authentication=authentication,
-                base_url=config.get('base_url', ''),
+                base_url=config.get('base_url', endpoint),
                 has_credentials=bool(
                     config.get('native_credentials')
                     or (config.get('credential_env') and os.environ.get(config['credential_env']))
@@ -144,7 +144,7 @@ class GlobalSettings:
                 providers=[
                     dict(
                         id=k,
-                        label=_provider_label(k),
+                        label=session_agent_settings(k).label,
                         native_login=bool(v.get('native_credentials')),
                         model=v['model'],
                     )
@@ -161,9 +161,10 @@ class GlobalSettings:
         name = request['provider']
         if name not in self.templates:
             reject('请使用服务已安装的开发代理。', 'invalid_request')
+        agent = session_agent_settings(name)
         model = text(request['model'].strip(), 128)
         effort = request['effort']
-        if effort not in _ALLOWED_EFFORTS:
+        if effort not in agent.efforts:
             reject('推理强度不受此代理支持。', 'invalid_request')
         key = request['api_key'].strip()
         if len(key.encode()) > 4096 or any(c in key for c in '\r\n\0'):
@@ -187,6 +188,8 @@ class GlobalSettings:
                 config.pop('base_url', None)
             elif request['authentication'] == 'api_key':
                 config.pop('native_credentials', None)
+                if agent.api_key_route:
+                    config['model_provider'] = agent.api_key_route
                 if not endpoint:
                     reject('请填写模型服务地址。', 'invalid_request')
                 config['base_url'] = endpoint

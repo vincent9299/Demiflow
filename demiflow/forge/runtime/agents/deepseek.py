@@ -29,6 +29,7 @@ from .contracts import (
     AgentLaunchSpec,
     AgentRole,
     AgentSessionDriver,
+    AgentSettings,
     AgentTurnOutput,
 )
 from .versions import is_qualified
@@ -1106,6 +1107,12 @@ class DeepSeekAdapter(AgentAdapter):
         supports_steer=False,
         uses_rpc_model_broker=True,
     )
+    settings = AgentSettings(
+        label='DeepSeek',
+        efforts=('off', 'low', 'high', 'max'),
+        default_base_url='https://api.deepseek.com',
+        api_key_route='deepseek-official',
+    )
 
     def default_private_read_paths(self, config: dict[str, Any] | None = None) -> tuple[Path, ...]:
         dsh_home = Path(os.environ.get('DSH_HOME') or (Path.home() / '.dsh')).absolute()
@@ -1151,7 +1158,7 @@ class DeepSeekAdapter(AgentAdapter):
         if route not in {'deepseek-official', 'deepseek-account'}:
             reject('Unsupported DeepSeek authentication route', 'invalid_request')
         effort = config.get('effort', 'high')
-        if effort not in {'off', 'low', 'high', 'max'}:
+        if effort not in self.settings.efforts:
             reject('Unsupported DeepSeek reasoning effort', 'invalid_request')
 
         resolved_exe = exe.resolve()

@@ -26,6 +26,7 @@ from .contracts import (
     AgentLaunchSpec,
     AgentRole,
     AgentSessionDriver,
+    AgentSettings,
     AgentTurnOutput,
 )
 from .versions import is_qualified, qualified_versions
@@ -610,6 +611,8 @@ class GenericCliAdapter(AgentAdapter):
         supports_steer=False,
         uses_rpc_model_broker=False,
     )
+    # The generic launch forwards no reasoning effort, so every host level is accepted as configured.
+    settings = AgentSettings(label='Generic CLI', efforts=('off', 'low', 'medium', 'high', 'xhigh', 'max'))
 
     def default_private_read_paths(self, config: dict[str, Any] | None = None) -> tuple[Path, ...]:
         if not config:

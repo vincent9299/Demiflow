@@ -91,6 +91,39 @@ def test_registry_and_versions_qualification(monkeypatch):
     assert is_qualified('codex', '0.170.0')
 
 
+def test_adapter_settings_declare_each_client_connection_facts(tmp_path):
+    from demiflow.forge import development
+    from demiflow.forge.runtime.agents import AgentSettings
+    from demiflow.forge.runtime.session import session_agent_settings
+
+    assert CodexAdapter.settings == AgentSettings(label='Codex', efforts=('low', 'medium', 'high', 'xhigh'))
+    assert DeepSeekAdapter.settings == AgentSettings(
+        label='DeepSeek',
+        efforts=('off', 'low', 'high', 'max'),
+        default_base_url='https://api.deepseek.com',
+        api_key_route='deepseek-official',
+    )
+    assert GenericCliAdapter.settings == AgentSettings(
+        label='Generic CLI', efforts=('off', 'low', 'medium', 'high', 'xhigh', 'max'))
+    # Hosts read the declared facts through runtime.session, passed through by forge.development.
+    assert development.session_agent_settings is session_agent_settings
+    for name in list_adapters():
+        assert session_agent_settings(name) is get_adapter(name).settings
+    with pytest.raises(ForgeError):
+        session_agent_settings('nonexistent-agent')
+
+    # Installation admission enforces exactly the declared efforts.
+    exe = _make_fake_codex_executable(tmp_path)
+    for adapter, version in ((CodexAdapter(), '0.164.0'), (DeepSeekAdapter(), '0.2.1-rc.2')):
+        config = dict(executable=str(exe), version=version, model='fixture')
+        for effort in ('off', 'low', 'medium', 'high', 'xhigh', 'max'):
+            if effort in adapter.settings.efforts:
+                adapter.validate_installation(dict(config, effort=effort))
+            else:
+                with pytest.raises(ForgeError, match='reasoning effort'):
+                    adapter.validate_installation(dict(config, effort=effort))
+
+
 def test_adapter_capabilities_and_launch_cleanups(tmp_path):
     codex = CodexAdapter()
     assert codex.capabilities == AgentCapabilities(
