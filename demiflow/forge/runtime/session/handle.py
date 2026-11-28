@@ -217,6 +217,7 @@ class _ManagedAgentSession(ManagedSession):
         self._supervisor = supervisor
         self._process = process
         self._default_callbacks = default_callbacks
+        self._bridge_handlers: dict[str, Callable[..., Any]] = dict(options.bridge_handlers or {})
 
         self._turn_lock = threading.Lock()
         self._reap_lock = threading.Lock()
@@ -278,6 +279,15 @@ class _ManagedAgentSession(ManagedSession):
     @property
     def cleanup_status(self) -> CleanupStatus:
         return self._cleanup_status
+
+    def update_bridge_handlers(self, handlers: dict[str, Callable[..., Any]] | None) -> None:
+        mapping = dict(handlers or {})
+        self._bridge_handlers = mapping
+        with self._bridge.lock:
+            self._bridge._extra_handlers = {
+                k: v for k, v in mapping.items()
+                if k not in {'delivery_review', 'forge/review', 'catalog', 'forge/projects'}
+            }
 
     def is_compatible(self, options: SessionOptions) -> bool:
         if self._closed or self._terminated_processes:
@@ -430,7 +440,7 @@ class _ManagedAgentSession(ManagedSession):
                 self._timed_out.set()
                 raise TimeoutError(f'Agent session turn exceeded timeout ({effective_timeout}s)')
 
-        handlers = self._options.bridge_handlers or {}
+        handlers = self._bridge_handlers
         raw_review = handlers.get('delivery_review') or handlers.get('forge/review')
         delivery_review = (
             raw_review if (raw_review is None or hasattr(raw_review, 'request')) else SimpleNamespace(request=raw_review)

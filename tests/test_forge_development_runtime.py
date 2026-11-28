@@ -25,21 +25,28 @@ from demiflow.forge.runtime import agents as agents_registry
 from demiflow.forge.runtime.agents import (
     AgentAdapter,
     AgentCapabilities,
-    AgentEvent,
     AgentLaunchSpec,
     AgentRole,
     AgentSessionDriver,
     AgentTurnOutput,
 )
 from demiflow.forge.runtime.session import (
+    AgentEvent,
     ManagedSession,
     SessionCallbacks,
     SessionOptions,
     ToolInterceptDecision,
     ToolInterceptRequest,
     TurnResult,
+    all_session_private_paths,
+    is_session_helper_symlink,
+    list_session_agents,
     open_session,
+    resolve_session_agent,
     run_session_once,
+    session_agent_capabilities,
+    session_agent_runtime_paths,
+    validate_session_agent,
 )
 from demiflow.forge.runtime.session.subreaper import _descendant_pids, get_child_subreaper
 from demiflow.forge.schema import ForgeError
@@ -459,6 +466,38 @@ for raw_line in sys.stdin:
             "usage": {"turns": turn_index},
         })
 
+    elif kind == "call_bridge":
+        import socket as _sock
+        shim_dir = Path(os.environ["MOCK_SHIM_BIN"]).parent
+        token, turn_id, epoch = json.loads((shim_dir / "dep_control.json").read_text(encoding="utf-8"))
+        endpoint = os.environ["DEMIFLOW_CONTROL_ENDPOINT"]
+        if endpoint.startswith("127.0.0.1:"):
+            conn = _sock.create_connection(("127.0.0.1", int(endpoint.split(":", 1)[1])), timeout=5)
+        else:
+            conn = _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM)
+            conn.settimeout(5)
+            conn.connect(endpoint)
+        with conn:
+            req_frame = json.dumps({
+                "token": token,
+                "turn_id": turn_id,
+                "epoch": epoch,
+                "method": action["method"],
+                "params": action.get("params") or {},
+            }).encode("utf-8") + b"\\n"
+            conn.sendall(req_frame)
+            with conn.makefile("rb") as stream:
+                resp = json.loads(stream.readline().decode("utf-8"))
+        emit({
+            "event": "turn.completed",
+            "session_id": session_id,
+            "turn": turn_index,
+            "pid": os.getpid(),
+            "text": json.dumps(resp),
+            "changed_files": [],
+            "usage": {"turns": turn_index},
+        })
+
     elif kind == "hang_tree":
         c1 = subprocess.Popen([
             sys.executable, "-I", "-B", "-c",
@@ -621,8 +660,22 @@ class _MockCliAdapter(AgentAdapter):
             return (self._private_host_dir,)
         return ()
 
+    def runtime_paths(self, config: dict[str, Any]) -> tuple[Path, ...]:
+        extra = config.get('extra_runtime_dir')
+        return (Path(extra),) if extra else ()
+
     def validate_installation(self, config: dict[str, Any]) -> dict[str, Any]:
+        if config.get('invalid_binary'):
+            raise ForgeError('Invalid mock CLI binary', code='not_found')
         return {'version': '1.0.0-mock'}
+
+    def is_internal_helper_symlink(
+        self,
+        relative: Path,
+        target: Path,
+        executable: str | None,
+    ) -> bool:
+        return relative.parts == ('tmp', 'mock-helper') and bool(executable) and str(target) == str(executable)
 
     def prepare_launch(
         self,
@@ -1065,6 +1118,80 @@ def test_session_cancel_interrupts_active_turn_and_reaps_process_tree(
     for pid in set(observed_pids):
         assert not _pid_alive(pid)
     assert get_child_subreaper() == 0
+
+
+def test_session_registry_helpers_and_cross_turn_update_bridge_handlers(
+    tmp_path: Path,
+    mock_agent_env: dict[str, Path],
+) -> None:
+    """Verify client-neutral session registry helpers in `runtime.session` and `update_bridge_handlers`."""
+    rt_dir = tmp_path / 'mock-runtime-dir'
+    rt_dir.mkdir()
+
+    assert 'mock_agent_cli' in list_session_agents()
+    assert resolve_session_agent({'mock_agent_cli': {'model': 'm1'}}) == 'mock_agent_cli'
+    priv = all_session_private_paths()
+    assert all(isinstance(item, str) for item in priv)
+    assert str(mock_agent_env['private_host_dir']) in priv
+
+    caps = session_agent_capabilities('mock_agent_cli')
+    assert caps is not None and caps.supports_resume is True and caps.supports_pre_tool_approval is True
+    assert session_agent_capabilities('unregistered_agent_xyz') is None
+
+    assert validate_session_agent('mock_agent_cli', {}) is None
+    assert validate_session_agent('unregistered_agent_xyz', {'invalid_binary': True}) is None
+    with pytest.raises(ForgeError, match='Invalid mock CLI binary'):
+        validate_session_agent('mock_agent_cli', {'invalid_binary': True})
+
+    assert session_agent_runtime_paths('mock_agent_cli', {'extra_runtime_dir': str(rt_dir)}) == (str(rt_dir),)
+    assert session_agent_runtime_paths('unregistered_agent_xyz', {'extra_runtime_dir': str(rt_dir)}) == ()
+
+    assert is_session_helper_symlink(
+        Path('tmp/mock-helper'),
+        Path('/opt/mock/bin'),
+        {'mock_agent_cli': '/opt/mock/bin'},
+    ) is True
+    assert is_session_helper_symlink(
+        Path('tmp/other-link'),
+        Path('/opt/mock/bin'),
+        {'mock_agent_cli': '/opt/mock/bin'},
+    ) is False
+
+    # Open a warm restricted session with empty bridge_handlers={}, then rebind handlers across turns.
+    warm_opts = SessionOptions(
+        project_root=mock_agent_env['project'],
+        role='developer',
+        mode='restricted',
+        agent='mock_agent_cli',
+        bridge_handlers={},
+    )
+    with open_session(warm_opts) as session:
+        # Before update_bridge_handlers: forge/review is unavailable on this turn.
+        r0 = session.send_turn(json.dumps({'kind': 'call_bridge', 'method': 'forge/review', 'params': {'goal': 'g0'}}))
+        assert 'error' in json.loads(r0.output_text)
+
+        # Turn 1: bind tid-1 review, projects catalog, and custom handler.
+        session.update_bridge_handlers({
+            'forge/review': lambda params: {'tid': 'turn-1', 'goal': params.get('goal')},
+            'forge/projects': lambda params: {'projects': ['proj-alpha'], 'filter': params.get('q')},
+            'custom/ping': lambda params: {'pong': params.get('seq')},
+        })
+        r1_rev = session.send_turn(json.dumps({'kind': 'call_bridge', 'method': 'forge/review', 'params': {'goal': 'check-1'}}))
+        assert json.loads(r1_rev.output_text) == {'result': {'tid': 'turn-1', 'goal': 'check-1'}}
+
+        r1_cat = session.send_turn(json.dumps({'kind': 'call_bridge', 'method': 'forge/projects', 'params': {'q': 'a'}}))
+        assert json.loads(r1_cat.output_text) == {'result': {'projects': ['proj-alpha'], 'filter': 'a'}}
+
+        r1_ext = session.send_turn(json.dumps({'kind': 'call_bridge', 'method': 'custom/ping', 'params': {'seq': 1}}))
+        assert json.loads(r1_ext.output_text) == {'result': {'pong': 1}}
+
+        # Turn 2: rebind to tid-2 handlers on the exact same running session without restarting.
+        session.update_bridge_handlers({
+            'forge/review': lambda params: {'tid': 'turn-2', 'goal': params.get('goal')},
+        })
+        r2_rev = session.send_turn(json.dumps({'kind': 'call_bridge', 'method': 'forge/review', 'params': {'goal': 'check-2'}}))
+        assert json.loads(r2_rev.output_text) == {'result': {'tid': 'turn-2', 'goal': 'check-2'}}
+        assert r2_rev.session_id == r0.session_id
 
 
 def test_runtime_session_strict_architecture_boundaries() -> None:

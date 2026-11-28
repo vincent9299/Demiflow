@@ -2,8 +2,18 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
+from typing import Any
 
+from demiflow.forge.runtime.agents import (
+    AgentCapabilities,
+    all_agent_private_paths,
+    get_adapter,
+    list_adapters,
+    resolve_default_agent,
+)
 from .contracts import (
+    AgentEvent,
     CleanupStatus,
     ManagedSession,
     SessionCallbacks,
@@ -30,7 +40,55 @@ def run_session_once(
     return result
 
 
+def list_session_agents() -> tuple[str, ...]:
+    return tuple(list_adapters())
+
+
+def resolve_session_agent(providers_config: dict[str, Any] | None = None) -> str:
+    return resolve_default_agent(providers_config)
+
+
+def all_session_private_paths(
+    providers_config: dict[str, dict[str, Any]] | None = None,
+) -> tuple[str, ...]:
+    return tuple(str(p) for p in all_agent_private_paths(providers_config))
+
+
+def session_agent_capabilities(name: str) -> AgentCapabilities | None:
+    if name in list_adapters():
+        return get_adapter(name).capabilities
+    return None
+
+
+def validate_session_agent(name: str, config: dict[str, Any]) -> None:
+    if name in list_adapters():
+        get_adapter(name).validate_installation(config)
+
+
+def session_agent_runtime_paths(name: str, config: dict[str, Any]) -> tuple[str, ...]:
+    if name in list_adapters():
+        return tuple(str(p) for p in get_adapter(name).runtime_paths(config))
+    return ()
+
+
+def is_session_helper_symlink(
+    relative: Path,
+    target: Path,
+    executables: dict[str, str | None],
+) -> bool:
+    rel_path = Path(relative)
+    target_path = Path(target)
+    mapping = executables or {}
+    fallback_exe = next((v for v in mapping.values() if v), None)
+    for name in list_adapters():
+        exe = mapping.get(name) or fallback_exe
+        if get_adapter(name).is_internal_helper_symlink(rel_path, target_path, exe):
+            return True
+    return False
+
+
 __all__ = [
+    'AgentEvent',
     'CleanupStatus',
     'ManagedSession',
     'SessionCallbacks',
@@ -39,6 +97,13 @@ __all__ = [
     'ToolInterceptDecision',
     'ToolInterceptRequest',
     'TurnResult',
+    'all_session_private_paths',
+    'is_session_helper_symlink',
+    'list_session_agents',
     'open_session',
+    'resolve_session_agent',
     'run_session_once',
+    'session_agent_capabilities',
+    'session_agent_runtime_paths',
+    'validate_session_agent',
 ]
