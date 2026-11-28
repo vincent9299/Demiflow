@@ -439,7 +439,7 @@ def test_store_quota_and_concurrent_parameter_change(isolated, monkeypatch):
     with pytest.raises(ForgeError, match="changed"):
         api._inspect_flow(
             root, "flows/questions.py:select", params="flows/select_a.json",
-            table_resolver=make_resolver(api.table_binding, runs.result_table),
+            table_resolver=make_resolver(api.table_binding, runs.result_table), dependencies=None,
         )
     assert set((root / ".forge/inspections").iterdir()) == before
     monkeypatch.setattr(flow_check.FlowChecker, "inspect", original)

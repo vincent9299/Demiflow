@@ -261,10 +261,11 @@ def dispatch(request):
             root, _, _ = load_workspace(root)
             value = table(root, **args)
         elif op == "inspect":
+            from demiflow.forge.runtime.env import binding as dependency_binding
             from demiflow.workbench.projects.workspace import _inspect_flow
 
             _, scope = project_python_and_scope(root, authority=request.get('bootstrap'))
-            value = _inspect_flow(root, table_resolver=table_resolver, **scope, **args)
+            value = _inspect_flow(root, table_resolver=table_resolver, dependencies=dependency_binding(root, **scope), **args)
         elif op == 'plan_preview':
             from demiflow.workbench.graph.preview import preview as compile_preview
             value = compile_preview(root, table_resolver=table_resolver, source_modules=request.get('source_modules'), dependencies=request.get('dependencies'), **args)
@@ -319,10 +320,13 @@ def dispatch(request):
             from demiflow.forge.runs import manager as runs
             value = runs.reconcile_in_worker(root, **args)
         elif op == "status":
+            from functools import partial
+            from demiflow.forge.runtime.env import binding as dependency_binding
             from demiflow.workbench.projects.workspace import _report_status
 
             _, scope = project_python_and_scope(root, authority=request.get('bootstrap'))
-            value = _report_status(root, table_resolver=table_resolver, verify_dependencies=True, **scope, **args)
+            value = _report_status(root, table_resolver=table_resolver,
+                                   dependency_binding=partial(dependency_binding, root, **scope), **args)
         elif op == 'audit_hint':
             from demiflow.workbench.projects.workspace import _audit_hint
             value = _audit_hint(root, **args)

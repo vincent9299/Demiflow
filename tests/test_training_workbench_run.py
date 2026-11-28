@@ -5,7 +5,7 @@ import json
 import lance
 import pytest
 
-from demiflow.forge.project import register_flow
+from demiflow.forge.development.check import register_flow
 from demiflow.workbench.graph.model import get
 from demiflow.forge.runs import manager as runs
 

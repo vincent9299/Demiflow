@@ -13,7 +13,8 @@ import sys
 
 from demiflow.forge.io import ensure_directory, no_symlinks, publish_bytes
 from demiflow.forge.platform import bounded_json, content_digest
-from demiflow.forge.platform_environment import environment_inventory, read_bounded, regular_file_chunks
+from demiflow.forge.platform_environment import environment_inventory, read_bounded
+from demiflow.forge.project_io import source_digest
 from demiflow.forge.schema import ForgeError
 
 SHARED_SOURCES_FORMAT = 'demiflow_workbench_shared_sources_v1'
@@ -173,7 +174,7 @@ def current_environment(config: dict, *, check_conflicts: bool = False, probe_im
     )
 
 
-def _probe_runtime_dirs(interpreter: dict) -> list[Path]:
+def python_runtime_dirs(interpreter: dict) -> list[Path]:
     """Derive read-only Python runtime roots purely from filesystem metadata before spawning Python."""
     dirs: set[Path] = {_PLATFORM_ROOT}
     for key in ('prefix', 'base_prefix'):
@@ -231,7 +232,7 @@ def launch_confined_probe(
     cwd_path = Path(cwd).resolve()
     home = cwd_path / 'home'
     home.mkdir(mode=0o700, exist_ok=True)
-    runtime_dirs = _probe_runtime_dirs(interpreter)
+    runtime_dirs = python_runtime_dirs(interpreter)
     spec = SandboxSpec(
         read_paths=(str(cwd_path),),
         traversal_paths=(),
@@ -389,13 +390,6 @@ def bound_files(binding: dict):
 def read_source_bytes(path) -> bytes:
     path = no_symlinks(Path(path))
     return read_bounded(path, path.stat().st_size)
-
-
-def source_digest(path, maximum=None) -> str:
-    digest = hashlib.sha256()
-    for chunk in regular_file_chunks(path, maximum):
-        digest.update(chunk)
-    return digest.hexdigest()
 
 
 def read_sealed(name: str, path, digest: str) -> bytes:

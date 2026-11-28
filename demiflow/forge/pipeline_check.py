@@ -12,9 +12,7 @@ import yaml
 
 from demiflow.errors import DemiflowError
 from . import operation_budget
-from .api_reference import build_reference, sdk_identity
 from .definition_exports import EXPORT_FIELDS, exports
-from .flow_check import FlowChecker
 from .operator_check import OperatorChecker
 from .platform import content_digest
 from .platform_environment import read_bounded
@@ -26,8 +24,9 @@ from .project import (
     validate_entry,
     validate_parameter_path,
 )
-from .project_bindings import resolve_arguments, resolve_flow_resources, table_binding, table_identity
+from .project_bindings import table_binding, table_identity
 from .project_io import decode_control, relative_path
+from .project_workspace import inspect_variant
 from .project_rules import (
     ROLE_DIRS,
     RULES_ID,
@@ -40,9 +39,9 @@ from .project_rules import (
     check_project_hygiene,
     check_source_import_boundaries,
     collect_unguarded_third_party_imports,
-    diagnostic,
 )
-from .schema import ForgeError
+from .runtime.context.sdk import build_reference, sdk_identity
+from .schema import ForgeError, diagnostic
 from .source import Definition, InspectionError, SOURCE_LIMITS, SourceTree
 
 
@@ -80,19 +79,6 @@ def result(diagnostics, inspected, *, applicable=True):
 def _record(sources, path, value):
     if sources.setdefault(path, value) != value:
         raise ForgeError('Source changed between inspections: ' + path, code='inputs_changed')
-
-
-def inspect_variant(root, control, entry, parameters, catalog, *, table_resolver, limits=None,
-                    exclude=(), table_describer=None):
-    """Produce the sole native report used by both authoring and local run preparation."""
-    args, tables, targets, controls = resolve_arguments(
-        root, control, parameters, table_resolver=table_resolver, table_describer=table_describer)
-    def resources(tree, references, bindings):
-        return resolve_flow_resources(root, tree, references, bindings, control=control)
-    report = FlowChecker(root, catalog, tables, targets, limits=limits, exclude=exclude,
-                         resource_resolver=resources).inspect(entry, args)
-    report['binding'].update(controls=controls, parameters=parameters)
-    return report
 
 
 def _layout(report):
@@ -351,7 +337,7 @@ def check_project(root, *, paths=(), entry=None, params=None, reference=None, ta
 
 def _check(root, view, paths, entry, params, reference, table_resolver, table_describer, exclude, deadline, publish,
            max_variants, max_bytes, *, include_hygiene=False, python=None, allowed_roots=None, denied_paths=()):
-    from .dependencies import declaration as dependency_declaration, inspect_dependencies
+    from .runtime.env.packages import declaration as dependency_declaration, inspect_dependencies
     try:
         initial_decl = dependency_declaration(root)
     except ForgeError:
@@ -574,7 +560,7 @@ def verify_check_inputs(root, basis, *, deadline=None, max_bytes=MAX_SOURCE_BYTE
     """Compare exact project bytes at inspection completion and before registration."""
     root = Path(root)
     if 'dependencies' in basis:
-        from .dependencies import inspect_dependencies
+        from .runtime.env.packages import inspect_dependencies
         current = inspect_dependencies(
             root, allowed_roots=allowed_roots, denied_paths=denied_paths,
             check_imports=False, check_environment=False, allow_partial=True,
@@ -638,7 +624,7 @@ def quick_check_file(root: Path, rel_path: str, *, declared_packages=None) -> li
             return [diagnostic('FL-01', clean_rel, f'源码语法错误：{getattr(exc, "msg", exc)}',
                                line=getattr(exc, 'lineno', None))]
         if declared_packages is None:
-            from .dependencies import declaration as dependency_declaration
+            from .runtime.env.packages import declaration as dependency_declaration
             try:
                 decl = dependency_declaration(root_path)
                 declared_packages = set((decl or {}).get('packages', ()))
@@ -671,7 +657,7 @@ def quick_check_file(root: Path, rel_path: str, *, declared_packages=None) -> li
         except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
             return [diagnostic('DF-02', clean_rel, f'TOML 语法错误：{exc}', line=getattr(exc, 'lineno', None))]
         if clean_rel == 'pyproject.toml':
-            from .dependencies import declaration as dependency_declaration
+            from .runtime.env.packages import declaration as dependency_declaration
             try:
                 dependency_declaration(root_path)
             except ForgeError as exc:
@@ -711,7 +697,6 @@ __all__ = [
     'MAX_SOURCE_BYTES',
     'MAX_VARIANTS',
     'check_project',
-    'inspect_variant',
     'quick_check_file',
     'result',
     'verify_check_inputs',

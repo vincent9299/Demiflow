@@ -17,7 +17,6 @@ import uuid
 from demiflow.forge import index
 from demiflow.forge.pipeline_policy import limits_with
 from demiflow.forge.project_workspace import (
-    DEPENDENCIES_UNSET as _DEPENDENCIES_UNSET,
     author_roots as _author_roots,
     check_change_scope as _check_change_scope,
     inspect_flow as _inspect_flow,
@@ -305,7 +304,10 @@ def _audit_check(root, *, table_resolver, kind, report_digest=None, expected_pol
         result = _check_change_scope(root)
         result.pop('scope', None)
     elif kind == 'report' and report_digest in value['audit']['reports']:
-        checked = _report_status(root, report_digest, table_resolver=table_resolver, verify_dependencies=True, allowed_roots=allowed_roots, denied_paths=denied_paths)
+        from functools import partial
+        from demiflow.forge.runtime.env import binding as dependency_binding
+        checked = _report_status(root, report_digest, table_resolver=table_resolver,
+                                 dependency_binding=partial(dependency_binding, root, allowed_roots=allowed_roots, denied_paths=denied_paths))
         result = dict(status=checked['status'] if checked['verification']['complete'] else 'unverifiable',
                       complete=checked['verification']['complete'], changes=checked['changes'][:256],
                       entry=checked['report']['binding']['entry'],

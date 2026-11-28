@@ -12,7 +12,8 @@ from click.testing import CliRunner
 
 from demiflow.cli import main
 from demiflow.forge import dependencies as deps
-from demiflow.forge.project import initialize_project, register_flow
+from demiflow.forge.project import initialize_project
+from demiflow.forge.development.check import register_flow
 from demiflow.forge.schema import ForgeError
 
 
@@ -187,6 +188,7 @@ def test_readonly_planning_then_edit_in_same_restricted_conversation(tmp_path, m
 @pytest.mark.parametrize('scoped', (False, True))
 def test_private_paths_and_public_project_commands(tmp_path, monkeypatch, scoped):
     from demiflow.forge.sandbox.policy import build_development_sandbox_spec, default_runtime_paths
+    from demiflow.forge.runtime.env import python_runtime_dirs, validate_python_executable
     from demiflow.forge.sandbox.sandbox import backend_readiness, launch_sandbox
 
     if sys.platform != 'linux' or not backend_readiness()['available']:
@@ -212,7 +214,7 @@ def test_private_paths_and_public_project_commands(tmp_path, monkeypatch, scoped
     source = Path(__file__).resolve().parents[1]
     spec = build_development_sandbox_spec(
         project, private_home=home, writes=('flows',),
-        runtime_paths=default_runtime_paths(project_python=sys.executable),
+        runtime_paths=default_runtime_paths(extra_paths=python_runtime_dirs(validate_python_executable(sys.executable))),
         denied_paths=(state, later), host_state_root=state, read_roots=(reference,) if scoped else (), seconds=30,
     )
     assert spec.write_policy == 'project_root'
@@ -268,7 +270,7 @@ print(json.dumps(['context', 'check']))
     # Readonly turns still kernel-deny project-local .env in addition to host/account private paths.
     ro_spec = build_development_sandbox_spec(
         project, private_home=home, readonly=True,
-        runtime_paths=default_runtime_paths(project_python=sys.executable),
+        runtime_paths=default_runtime_paths(extra_paths=python_runtime_dirs(validate_python_executable(sys.executable))),
         denied_paths=(state, later), host_state_root=state, read_roots=(reference,) if scoped else (), seconds=20,
     )
     assert ro_spec.write_policy == 'scoped' and ro_spec.write_paths == ()

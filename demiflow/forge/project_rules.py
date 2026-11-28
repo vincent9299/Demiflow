@@ -7,17 +7,17 @@ import re
 import sys
 
 from .platform_environment import read_bounded
+from .project import ROLE_DIRS
 from .runtime.context.rules_meta import (
     ALLOWED_ROOT_DIRS,
     GUIDE_DIGEST,
     GUIDE_RESOURCE,
-    ROLE_DIRS,
     ROLE_TOPICS,
     RULES_ID,
     TOPICS,
     guidance,
 )
-from .schema import ForgeError
+from .schema import ForgeError, diagnostic
 
 
 _IGNORED_NAMES = frozenset({
@@ -40,10 +40,6 @@ _LOCAL_CODE_PACKAGES = frozenset({'flows', 'operators', 'tests'})
 _PIPELINE_ROLE_SEGMENTS = frozenset({'flows', 'operators'})
 _INTERNAL_DEMIFLOW_SUBPACKAGES = frozenset({'workbench', 'forge', 'services'})
 _SITE_DIR_MARKERS = ('site-packages', 'dist-packages', 'lib-dynload')
-
-
-def diagnostic(rule, path, detail, *, line=None, status='invalid'):
-    return dict(rule=rule, path=path, line=line, detail=detail, status=status)
 
 
 def check_layout(*, changed, operators, prompts):
@@ -555,7 +551,7 @@ def collect_unguarded_third_party_imports(root: Path, rel_paths, *, declared_pac
 
 def check_project_dependencies(root: Path, rel_paths, *, dep_inspection: dict) -> tuple[set[str], list[dict]]:
     """Run all 4 static project-dependency & import checks using the unified dependency inspection."""
-    from .dependencies import module_files
+    from .runtime.env.packages import module_files
     root = Path(root).absolute()
     inspected: set[str] = set()
     issues: list[dict] = []
@@ -1929,7 +1925,7 @@ def check_project_hygiene(root: Path, control: dict, *, checked_sources: dict, p
                 by_category.setdefault('workflow_invalid', []).append(item)
 
     # 10. Project-owned runtime env template (.env.example) & plaintext secret guard.
-    from .project_env import (
+    from .project_io import (
         declared_prompt_env_names,
         find_hardcoded_secret_line,
         is_placeholder_or_empty,

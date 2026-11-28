@@ -467,7 +467,8 @@ def test_multi_symbol_and_related_callback_contracts_reflection(tmp_path, refere
 
 def test_collect_project_facts_and_role_based_assemble_context(tmp_path, reference):
     from demiflow import data
-    from demiflow.forge.project import initialize_project, register_flow
+    from demiflow.forge.project import initialize_project
+    from demiflow.forge.development.check import register_flow
 
     proj = tmp_path / 'ctx-proj'
     initialize_project(proj, name='Context Project')

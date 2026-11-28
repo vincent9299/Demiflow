@@ -237,7 +237,8 @@ def test_malformed_finding_keeps_verified_blocker_and_cannot_pass(tmp_path):
 
 
 def test_shared_flow_dependency_findings_are_deduplicated_across_units(tmp_path):
-    from demiflow.forge.project import initialize_project, register_flow
+    from demiflow.forge.project import initialize_project
+    from demiflow.forge.development.check import register_flow
     root = tmp_path / 'project'
     initialize_project(root, name='shared-review')
     (root / 'flows').mkdir(exist_ok=True)
@@ -332,7 +333,8 @@ def test_different_operation_directories_share_physical_writer_admission(tmp_pat
 
 @pytest.fixture
 def cli_project(tmp_path):
-    from demiflow.forge.project import initialize_project, register_flow
+    from demiflow.forge.project import initialize_project
+    from demiflow.forge.development.check import register_flow
     root = tmp_path / 'project'
     initialize_project(root, name='loop-fixture')
     for role in ('flows', 'operators'):
@@ -588,7 +590,7 @@ def test_cli_never_replays_a_sent_but_unacknowledged_prompt(cli_project, tmp_pat
 
 
 def test_guard_keeps_native_forge_registration_then_restores_last_authorized_version(cli_project, tmp_path, monkeypatch):
-    from demiflow.forge.project import register_flow
+    from demiflow.forge.development.check import register_flow
     from demiflow.forge.project_guard import (
         CONTROL_ENV,
         apply_control_writes,

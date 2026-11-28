@@ -3,10 +3,10 @@ from __future__ import annotations
 
 import hashlib
 import os
-from pathlib import Path
 import stat
 
 from demiflow.agent_transport import encode, strict_json
+from demiflow.forge.project_io import plain_path, safe_path  # noqa: F401  shared with the project layer
 from demiflow.forge.schema import ForgeError
 
 
@@ -66,31 +66,6 @@ def integer(value, low, high):
     if type(value) is not int or not low <= value <= high:
         reject('Integer outside development budget', 'invalid_request')
     return value
-
-
-def plain_path(value):
-    if type(value) is not str or not value or len(value) > 2048:
-        reject('Invalid scoped path')
-    if value.startswith('/') or '\\' in value or any(p in {'', '.', '..'} for p in value.split('/')):
-        reject('Scoped paths must be normalized relative paths')
-    return value
-
-
-def safe_path(root, relative, *, missing=False):
-    path = Path(root)
-    for component in plain_path(relative).split('/'):
-        path = path / component
-        try:
-            info = path.lstat()
-        except FileNotFoundError:
-            if missing:
-                continue
-            raise
-        if stat.S_ISLNK(info.st_mode) or not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
-            reject('Symbolic links and special files are outside the development scope')
-        if stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
-            reject('Hard-linked files are outside the development scope')
-    return path
 
 
 def read_file(path, maximum=1024 * 1024):

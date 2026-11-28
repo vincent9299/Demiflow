@@ -114,9 +114,8 @@ def run_operation(name, root, *, _pass_fds=(), _authority=None, _source_modules=
 def inspection_inputs(root: Path, parameters: dict):
     """Grant project source and exact input tables while keeping controls private."""
     from demiflow.forge import project_workspace as ws
-    from demiflow.forge.project import STATE_PATH
+    from demiflow.forge.project import ROLE_DIRS, STATE_PATH
     from demiflow.forge.project_bindings import extract_arguments, is_direct_table_ref, resolve_table_uri
-    from demiflow.forge.project_rules import ROLE_DIRS
     from demiflow.forge.runs import manager as runs
     from demiflow.forge.schema import ForgeError
     from demiflow.forge.table_bindings import make_resolver

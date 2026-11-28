@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from demiflow.forge.project import initialize_project, load_project
-from demiflow.forge.project_env import (
+from demiflow.forge.project_io import (
     MAX_DOTENV_BYTES,
     declared_prompt_env_names,
     ensure_gitignore_env,
@@ -13,7 +13,7 @@ from demiflow.forge.project_env import (
 )
 from demiflow.forge.project_rules import check_project_hygiene
 from demiflow.forge.schema import ForgeError
-from demiflow.forge.project import run_project_layout as _run_project_layout
+from demiflow.forge.project_workspace import run_project_layout as _run_project_layout
 from demiflow.forge.runs import manager as runs
 
 
@@ -47,7 +47,7 @@ def _make_prompt_project(root: Path, *, api_key_env: str = 'DEMO_LLM_API_KEY', b
         encoding='utf-8',
     )
     (root / 'configs/demo.json').write_text('{}\n', encoding='utf-8')
-    from demiflow.forge.project import register_flow
+    from demiflow.forge.development.check import register_flow
     register_flow(root, 'flows/demo.py:run', params='configs/demo.json')
     return root
 
@@ -224,28 +224,33 @@ def test_ensure_gitignore_env_idempotent(tmp_path):
 
 def test_runtime_env_exports_and_thin_compat_reexports():
     import ast
-    from demiflow.forge import dependencies as compat_deps, project_env as compat_dotenv
+    from demiflow.forge import dependencies as compat_deps, project_env as compat_dotenv, project_io
     from demiflow.forge.runtime import env as runtime_env
 
     expected_exports = {
         'declaration', 'binding', 'inspect_dependencies', 'validate_package_source',
         'vendor', 'remove', 'verify', 'list_dependencies', 'install', 'install_dependencies',
         'redact_declaration_text', 'redact_dependency_urls', 'module_files',
-        'MAX_DOTENV_BYTES', 'declared_prompt_env_names', 'ensure_gitignore_env',
-        'find_hardcoded_secret_line', 'is_placeholder_or_empty', 'load_project_env', 'parse_dotenv',
         'ENVIRONMENT', 'FORMAT', 'PythonSources', 'SharedSourceImports', 'SharedSources',
-        '_probe_runtime_dirs', 'bound_files', 'create_dependency_snapshot', 'current_environment',
+        'python_runtime_dirs', 'bound_files', 'create_dependency_snapshot', 'current_environment',
         'deployment_modules', 'import_bootstrap', 'install_bound_imports', 'interpreter_identity',
         'launch_confined_python', 'package_parts', 'probe_environment', 'read_sealed',
-        'read_source_bytes', 'sealed_root', 'source_digest', 'validate_python_executable',
+        'read_source_bytes', 'sealed_root', 'validate_python_executable',
         'verify_interpreter',
     }
     missing = {name for name in expected_exports if not hasattr(runtime_env, name)}
     assert not missing, f'Missing exports in demiflow.forge.runtime.env: {sorted(missing)}'
+    # Project-owned .env helpers and the source digest live in the project layer.
+    project_owned = {
+        'MAX_DOTENV_BYTES', 'declared_prompt_env_names', 'ensure_gitignore_env',
+        'find_hardcoded_secret_line', 'is_placeholder_or_empty', 'load_project_env', 'parse_dotenv',
+        'source_digest',
+    }
+    assert not {name for name in project_owned if not hasattr(project_io, name)}
     assert runtime_env.install_dependencies is runtime_env.install
     assert hasattr(compat_deps, '_scan_package')
     assert compat_deps.vendor is runtime_env.vendor
-    assert compat_dotenv.parse_dotenv is runtime_env.parse_dotenv
+    assert compat_dotenv.parse_dotenv is project_io.parse_dotenv
 
     env_dir = Path(runtime_env.__file__).resolve().parent
     forbidden_prefixes = (

@@ -4,7 +4,8 @@ import json
 
 from playwright.sync_api import expect
 
-from demiflow.forge.project import create_role_file, initialize_project, register_flow
+from demiflow.forge.project import create_role_file, initialize_project
+from demiflow.forge.development.check import register_flow
 from demiflow.workbench.projects import registry
 from test_forge_markdown_reading import browser
 from test_forge_project_discovery import original, snapshot, cached_snapshot, business_bytes

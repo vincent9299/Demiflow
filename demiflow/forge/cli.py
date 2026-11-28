@@ -258,7 +258,8 @@ def register(main: click.Group) -> None:
     @json_option
     def register_entry_cmd(root, entry, params, workflow_path, as_json):
         """Register a verified Flow entry or Workflow declaration in workspace.json."""
-        from .project import register_flow, register_workflow
+        from .development.check import register_flow
+        from .project_workspace import register_workflow
         def perform():
             if bool(entry) == bool(workflow_path) or (workflow_path and params is not None):
                 raise ForgeError('Choose --entry FILE:FUNCTION [--params FILE] or --workflow workflows/<name>.json.',
@@ -286,7 +287,8 @@ def register(main: click.Group) -> None:
     @json_option
     def flow(name, root, register_entry, entry, params, as_json):
         """Create a flow draft, or use --register --entry to publish its binding."""
-        from .project import create_role_file, register_flow
+        from .development.check import register_flow
+        from .project import create_role_file
         def perform():
             if register_entry and entry and name is None:
                 payload = {'action': 'register_flow', 'entry': entry}
@@ -402,7 +404,7 @@ def register(main: click.Group) -> None:
     @json_option
     def workflow(root, register_flag, workflow_path, as_json):
         """Validate and register a declarative workflows/*.json file in workspace.json."""
-        from .project import register_workflow
+        from .project_workspace import register_workflow
         def perform():
             if not register_flag:
                 raise ForgeError('Pass --register --path workflows/<name>.json to register a workflow.',
@@ -424,7 +426,7 @@ def register(main: click.Group) -> None:
     @click.argument('dirs', nargs=-1, required=True)
     @json_option
     def layout_ensure_dirs(root, dirs, as_json):
-        from .project import run_project_layout
+        from .project_workspace import run_project_layout
         def perform():
             payload = {'action': 'ensure_dirs', 'dirs': list(dirs)}
             forwarded = _sandbox_control_call(root, 'forge/layout', payload)
@@ -438,7 +440,7 @@ def register(main: click.Group) -> None:
     @click.option('--old-params', default=None)
     @json_option
     def layout_bind_params(root, entry, params, old_params, as_json):
-        from .project import run_project_layout
+        from .project_workspace import run_project_layout
         def perform():
             payload = {'action': 'bind_params', 'entry': entry, 'params': params}
             if old_params is not None:
@@ -453,7 +455,7 @@ def register(main: click.Group) -> None:
     @click.argument('dst')
     @json_option
     def layout_move_path(root, src, dst, as_json):
-        from .project import run_project_layout
+        from .project_workspace import run_project_layout
         def perform():
             payload = {'action': 'move_path', 'src': src, 'dst': dst}
             forwarded = _sandbox_control_call(root, 'forge/layout', payload)
@@ -465,7 +467,7 @@ def register(main: click.Group) -> None:
     @click.argument('paths', nargs=-1, required=True)
     @json_option
     def layout_remove_path(root, paths, as_json):
-        from .project import run_project_layout
+        from .project_workspace import run_project_layout
         def perform():
             payload = {'action': 'remove_path', 'paths': list(paths)}
             forwarded = _sandbox_control_call(root, 'forge/layout', payload)
@@ -477,7 +479,7 @@ def register(main: click.Group) -> None:
     @click.option('--var', 'variables', multiple=True)
     @json_option
     def layout_sync_env(root, variables, as_json):
-        from .project import run_project_layout
+        from .project_workspace import run_project_layout
         def perform():
             payload = {'action': 'sync_env_example'}
             if variables:
@@ -490,7 +492,7 @@ def register(main: click.Group) -> None:
     @root_option
     @json_option
     def layout_slim_manifest(root, as_json):
-        from .project import run_project_layout
+        from .project_workspace import run_project_layout
         def perform():
             payload = {'action': 'slim_manifest'}
             forwarded = _sandbox_control_call(root, 'forge/layout', payload)

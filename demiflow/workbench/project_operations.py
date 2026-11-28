@@ -95,7 +95,7 @@ def set_table_view(root, alias, *, display, provenance, expected):
 
 def register_flow(root, entry, *, params=None, authorize, authority=None):
     """Register an authored flow using the deployment's current authority."""
-    from demiflow.forge.project import register_flow as register
+    from demiflow.forge.development.check import register_flow as register
     from demiflow.workbench.projects.registry import project_python_and_scope
     from demiflow.forge.table_bindings import make_resolver
 

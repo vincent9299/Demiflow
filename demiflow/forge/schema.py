@@ -1,4 +1,4 @@
-"""Structured errors and canonical JSON identity for Forge and the workbench."""
+"""Structured errors, diagnostic records, and canonical JSON identity for Forge and the workbench."""
 from __future__ import annotations
 
 import hashlib
@@ -26,6 +26,10 @@ def canonical(value: Any) -> bytes:
 
 def digest(value: Any) -> str:
     return hashlib.sha256(canonical(value)).hexdigest()
+
+
+def diagnostic(rule, path, detail, *, line=None, status='invalid'):
+    return dict(rule=rule, path=path, line=line, detail=detail, status=status)
 
 
 def required_text(value: Any, label: str, *, maximum: int = 100_000) -> str:

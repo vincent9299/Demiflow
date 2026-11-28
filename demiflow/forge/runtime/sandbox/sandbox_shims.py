@@ -24,7 +24,6 @@ import shutil
 import sys
 import tempfile
 
-from demiflow.forge.runtime.env import deployment_modules, validate_python_executable
 from demiflow.forge.io import no_symlinks
 from demiflow.forge.platform_environment import read_bounded
 from demiflow.forge.schema import ForgeError
@@ -315,11 +314,7 @@ _install()
 """
 
 
-def _declared_shared_modules(root: Path) -> dict[str, Path]:
-    try:
-        configured = deployment_modules(root.resolve(strict=True))
-    except Exception:
-        return {}
+def _declared_shared_modules(configured) -> dict[str, Path]:
     if not configured:
         return {}
     resolved = {}
@@ -333,7 +328,11 @@ def _declared_shared_modules(root: Path) -> dict[str, Path]:
 
 
 class SandboxShims:
-    """Lifecycle wrapper for controller-generated read-only Forge sandbox shims."""
+    """Lifecycle wrapper for controller-generated read-only Forge sandbox shims.
+
+    The caller supplies already established facts: `project_python` is the validated explicit
+    project interpreter and `shared_sources` the host deployment's shared Python source map.
+    """
 
     def __init__(
         self,
@@ -341,6 +340,7 @@ class SandboxShims:
         *,
         execution_mode: str,
         project_python: str | None = None,
+        shared_sources: dict | None = None,
         input_access: bool = False,
         allowed_read_roots=None,
         denied_paths=(),
@@ -350,8 +350,6 @@ class SandboxShims:
         self.execution_mode = execution_mode
         self.readonly = bool(readonly or project.get('readonly') or project.get('role') == 'readonly')
         self.project_python = project_python if (isinstance(project_python, str) and project_python.strip()) else None
-        if self.project_python:
-            validate_python_executable(self.project_python)
         self.allowed_read_roots = (
             tuple(str(Path(p).resolve()) for p in allowed_read_roots if p)
             if allowed_read_roots is not None else None
@@ -365,7 +363,7 @@ class SandboxShims:
         self.clear_control_binding()
         sdk_root = str(Path(__file__).resolve().parents[4])
 
-        shared = _declared_shared_modules(self.root) if (self.project_python and not self.readonly) else {}
+        shared = _declared_shared_modules(shared_sources) if (self.project_python and not self.readonly) else {}
         self.shared_read_paths = tuple(sorted(set(shared.values()), key=str))
         shared_roots = sorted({name.split('.')[0] for name in shared})
 

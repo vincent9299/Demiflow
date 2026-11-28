@@ -46,6 +46,8 @@ class SessionCallbacks:
     on_pre_tool: Callable[[ToolInterceptRequest], ToolInterceptDecision] | None = None
     on_post_write: Callable[[tuple[str, ...]], list[dict[str, Any]]] | None = None
     check_cancel: Callable[[], None] | None = None
+    # Check-gated flow registration served to `forge register` through the sandbox control channel.
+    register_flow: Callable[..., dict[str, Any]] | None = None
 
 
 @dataclass(frozen=True)

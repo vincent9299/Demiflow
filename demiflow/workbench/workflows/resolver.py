@@ -8,7 +8,7 @@ from demiflow.forge.project_io import read_control, relative_path
 from demiflow.forge.schema import canonical
 
 from demiflow.forge.project import load_project
-from demiflow.forge.project_rules import diagnostic
+from demiflow.forge.schema import diagnostic
 from demiflow.forge.schema import ForgeError
 from demiflow.workbench.projects import registry as console
 from demiflow.workbench.projects import workspace as ws

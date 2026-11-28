@@ -18,16 +18,18 @@ class BridgeServer:
 
     The sandboxed `demiflow forge` CLI shim receives only a loopback relay endpoint and
     a one-turn capability token. Every request is verified against token, turn_id, epoch,
-    active-turn check, and fixed Forge CLI RPC methods (`forge/dep`, `forge/layout`,
-    `forge/input`, `forge/projects`, `forge/review`). No MCP server or Workbench-proprietary
-    tool protocol is exposed.
+    active-turn check, and fixed Forge CLI RPC methods (`forge/layout`, `forge/input`,
+    `forge/projects`, `forge/review`). Domain operations owned by upper layers (checked flow
+    registration, review, project catalog) arrive as host callbacks. No MCP server or
+    Workbench-proprietary tool protocol is exposed.
     """
 
     def __init__(self, input_access, *, delivery_review=None, project_root=None, protected_snapshot=None,
-                 catalog=None, allowed_read_roots=None, denied_paths=(), private_home=None):
+                 catalog=None, allowed_read_roots=None, denied_paths=(), private_home=None, register_flow=None):
         self.lock = threading.Lock()
         self.input_access = input_access
         self.catalog = catalog
+        self.register_flow = register_flow
         self.protected_snapshot = self._control_snapshot(project_root, protected_snapshot)
         self.delivery_review = delivery_review
         self.project_root = Path(project_root).absolute() if project_root is not None else None
@@ -59,6 +61,7 @@ class BridgeServer:
     def finish_turn(self) -> list[str]:
         with self.lock:
             self.input_access = self.catalog = self.delivery_review = self.project_root = self.protected_snapshot = None
+            self.register_flow = None
             self.allowed_read_roots = None
             self.denied_paths = ()
             self.private_home = None
@@ -96,11 +99,12 @@ class BridgeServer:
         self.authorized_layout_paths.update(recorded)
 
     def set_turn(self, input_access, *, delivery_review=None, project_root=None, protected_snapshot=None,
-                 catalog=None, allowed_read_roots=None, denied_paths=(), private_home=None):
+                 catalog=None, allowed_read_roots=None, denied_paths=(), private_home=None, register_flow=None):
         with self.lock:
             self.input_access = input_access
             self.protected_snapshot = self._control_snapshot(project_root, protected_snapshot)
             self.catalog = catalog
+            self.register_flow = register_flow
             self.delivery_review = delivery_review
             self.project_root = Path(project_root).absolute() if project_root is not None else None
             self.allowed_read_roots = allowed_read_roots
@@ -122,66 +126,13 @@ class BridgeServer:
         return self.dispatch(request['method'], request['params'], active)
 
     def dispatch(self, method, params, active):
-        from demiflow.forge.project import run_project_layout
+        from demiflow.forge.project_workspace import run_project_layout
         from demiflow.forge.project_io import guarded_control_writes
 
         with self.lock:
             if active is None or active is not self.input_access:
                 reject('Development control capability does not match this turn', 'not_found')
             active.require_active()
-            if method == 'forge/dep':
-                if self.project_root is None:
-                    reject('Dependency updates require an active editable project turn', 'operation_rejected')
-                if type(params) is not dict or params.get('action') not in {'vendor', 'remove'}:
-                    reject('Unsupported restricted dependency operation', 'invalid_request')
-                from demiflow.forge.runtime.env import remove as dep_remove, vendor as dep_vendor
-                action = params['action']
-                pkg_name = params.get('name')
-                if not isinstance(pkg_name, str) or not pkg_name:
-                    reject('Package name is required', 'invalid_request')
-                if action == 'vendor':
-                    import inspect
-                    from .policy import authorize_external_path
-                    source_raw = params.get('source')
-                    if not isinstance(source_raw, str) or not source_raw:
-                        reject('Vendor source directory is required', 'invalid_request')
-                    exempt = (self.private_home,) if self.private_home is not None else ()
-                    source_path = authorize_external_path(
-                        self.project_root,
-                        Path(source_raw).absolute(),
-                        allowed_roots=self.allowed_read_roots,
-                        denied_paths=self.denied_paths,
-                        exempt_paths=exempt,
-                    )
-                    vendor_kwargs = dict(
-                        allowed_roots=self.allowed_read_roots,
-                        denied_paths=self.denied_paths,
-                    )
-                    if 'exempt_paths' in inspect.signature(dep_vendor).parameters:
-                        vendor_kwargs['exempt_paths'] = exempt
-                    elif self.private_home is not None and (
-                        source_path == self.private_home or source_path.is_relative_to(self.private_home)
-                    ):
-                        if self.allowed_read_roots is not None:
-                            vendor_kwargs['allowed_roots'] = (*self.allowed_read_roots, str(self.private_home))
-                        vendor_kwargs['denied_paths'] = tuple(
-                            d for d in self.denied_paths
-                            if not (
-                                self.private_home == Path(d).resolve(strict=False)
-                                or self.private_home.is_relative_to(Path(d).resolve(strict=False))
-                            )
-                        )
-                    answer = dep_vendor(
-                        self.project_root,
-                        pkg_name,
-                        source_path,
-                        **vendor_kwargs,
-                    )
-                    self.authorized_layout_paths.update({'packages', f'packages/{pkg_name}'})
-                else:
-                    answer = dep_remove(self.project_root, pkg_name)
-                    self.authorized_layout_paths.update({'packages', f'packages/{pkg_name}'})
-                return answer
             if method == 'forge/layout':
                 if self.project_root is None:
                     reject('Project layout updates require an active editable project turn', 'operation_rejected')
@@ -192,12 +143,15 @@ class BridgeServer:
                 if action in ('register_workflow', 'register_flow', 'bind_params', 'slim_manifest'):
                     guard = guarded_control_writes(self.project_root, self.protected_snapshot, active.require_active)
                 with guard:
-                    answer = run_project_layout(
-                        self.project_root,
-                        params,
-                        allowed_roots=self.allowed_read_roots,
-                        denied_paths=self.denied_paths,
-                    )
+                    if action == 'register_flow':
+                        answer = self._register_flow(params)
+                    else:
+                        answer = run_project_layout(
+                            self.project_root,
+                            params,
+                            allowed_roots=self.allowed_read_roots,
+                            denied_paths=self.denied_paths,
+                        )
                 self._record_layout_paths(action, answer)
                 return answer
             if method == 'forge/review':
@@ -215,6 +169,19 @@ class BridgeServer:
         if method == 'forge/input':
             return active.invoke(params)
         reject('Unsupported development control operation')
+
+    def _register_flow(self, params):
+        """Run checked flow registration through the host callback; caller holds `self.lock`."""
+        if self.register_flow is None:
+            reject('Flow registration is not available on this turn', 'operation_rejected')
+        entry = params.get('entry')
+        parameters = params.get('params')
+        if not isinstance(entry, str) or not entry:
+            reject('register_flow requires entry (e.g. flows/demo.py:run)', 'invalid_request')
+        if parameters is not None and not isinstance(parameters, str):
+            reject('params must be a relative JSON path', 'invalid_request')
+        return self.register_flow(self.project_root, entry, params=parameters,
+                                  allowed_roots=self.allowed_read_roots, denied_paths=self.denied_paths)
 
     def _run(self):
         while not self.stopping.is_set():
