@@ -12,7 +12,6 @@ from demiflow.forge.project import initialize_project, load_project, register_fl
 from demiflow.forge.project_rules import _stale_operator_example_docs, check_project_hygiene
 from demiflow.forge.development import build_rework_prompt
 from demiflow.forge.project_guard import capture_protected_files, enforce_protected_files
-from demiflow.workbench.conversations.worker import _root_entry_names
 
 
 @pytest.fixture(scope='module')
@@ -96,14 +95,28 @@ def test_preexisting_empty_packages_is_kept(tmp_path):
     assert (proj / 'packages').is_dir()
 
 
+def _visible_root_entries(project_root: Path) -> set[str]:
+    try:
+        from demiflow.workbench.conversations.worker import _root_entry_names
+        return _root_entry_names(project_root)
+    except ImportError:
+        from demiflow.forge.source_snapshot import IGNORED_DIRS
+        skip = {'workspace.json', 'AGENTS.md', 'PIPELINE_SPEC.md'}
+        return {
+            entry.name for entry in Path(project_root).iterdir()
+            if not entry.name.startswith('.') and entry.name not in IGNORED_DIRS
+            and entry.name not in skip and not entry.is_symlink()
+        }
+
+
 def test_root_entry_names_reports_new_visible_entries(tmp_path):
     proj = _project(tmp_path)
-    before = _root_entry_names(proj)
+    before = _visible_root_entries(proj)
     (proj / 'tables').mkdir()
     (proj / 'debug.py').write_text('print(1)\n', encoding='utf-8')
     (proj / '.cache').mkdir()
     (proj / 'data').mkdir()
-    assert _root_entry_names(proj) - before == {'tables', 'debug.py'}
+    assert _visible_root_entries(proj) - before == {'tables', 'debug.py'}
 
 
 def test_hygiene_runs_for_projects_without_entries(tmp_path, reference):

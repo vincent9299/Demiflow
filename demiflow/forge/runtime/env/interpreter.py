@@ -22,6 +22,7 @@ FORMAT = SHARED_SOURCES_FORMAT
 ENVIRONMENT = SHARED_SOURCES_ENV
 MAX_SHARED_MODULES = 128
 MAX_PROBE_BYTES = 512 * 1024
+_PLATFORM_ROOT = Path(__file__).resolve().parents[4]
 _ENV_LIMITS = dict(distributions=256, metadata_file_bytes=4 * 1024**2, metadata_bytes=16 * 1024**2)
 _STARTUP_FILES = frozenset({'sitecustomize.py', 'usercustomize.py'})
 
@@ -174,7 +175,7 @@ def current_environment(config: dict, *, check_conflicts: bool = False, probe_im
 
 def _probe_runtime_dirs(interpreter: dict) -> list[Path]:
     """Derive read-only Python runtime roots purely from filesystem metadata before spawning Python."""
-    dirs: set[Path] = {Path(__file__).resolve().parents[2]}
+    dirs: set[Path] = {_PLATFORM_ROOT}
     for key in ('prefix', 'base_prefix'):
         raw = interpreter.get(key)
         if raw:
@@ -223,7 +224,7 @@ def launch_confined_probe(
     stdin=None,
 ):
     """Launch a strictly read-only, network-disabled interpreter probe inside Forge's verifier sandbox."""
-    from .sandbox import SandboxSpec, launch_sandbox
+    from demiflow.forge.runtime.sandbox import SandboxSpec, launch_sandbox
 
     if sys.platform not in {'linux', 'darwin'}:
         raise ForgeError('No confined project Python probe backend on this platform', code='operation_rejected')
@@ -246,7 +247,7 @@ def launch_confined_probe(
     )
     launch = launch_sandbox
     if sys.platform == 'darwin':
-        from .sandbox.backends.macos_seatbelt import MacosSeatbeltBackend
+        from demiflow.forge.runtime.sandbox.backends.macos_seatbelt import MacosSeatbeltBackend
         launch = MacosSeatbeltBackend().launch
     return launch(
         command,
@@ -304,7 +305,7 @@ def probe_environment(
     if confined is True:
         use_confined = not in_sandbox
     elif confined is None and sys.platform == 'linux' and not in_sandbox:
-        from .sandbox import backend_readiness
+        from demiflow.forge.runtime.sandbox import backend_readiness
         use_confined = bool(backend_readiness().get('available'))
     if use_confined:
         launcher = lambda command, *, stdin, cwd, env, **_: launch_confined_probe(
@@ -312,12 +313,12 @@ def probe_environment(
             cwd=cwd, env=env, stdin=stdin,
         )
     result = capture(
-        [interpreter['path'], '-I', '-B', '-c', script, str(Path(__file__).resolve().parents[2])],
+        [interpreter['path'], '-I', '-B', '-c', script, str(_PLATFORM_ROOT)],
         body,
         {'timeout_seconds': 30, 'catalog_bytes': MAX_PROBE_BYTES, 'stderr_bytes': 8192},
         response_formats={'dep_probe'},
         input_limit=128 * 1024,
-        tree_rss_limit=512 * 1024**2,
+        tree_rss_limit=None if in_sandbox else 512 * 1024**2,
         inherit_authority=False,
         launcher=launcher,
     )['data']
@@ -461,7 +462,7 @@ class SharedSourceImports(importlib.abc.MetaPathFinder):
 
 class SharedSources:
     def __init__(self, root, configured, *, dependencies=None):
-        from demiflow.forge.dependencies import module_files
+        from .packages import module_files
         root = Path(root).absolute()
         if type(configured) is not dict or len(configured) > MAX_SHARED_MODULES:
             raise ForgeError('Shared Python sources exceed the module budget')
@@ -634,7 +635,7 @@ class PythonSources(importlib.abc.MetaPathFinder):
 
 
 def install_bound_imports(modules: dict, *, project_roots=(), project_package=()) -> SharedSourceImports:
-    """Install the exact-name loader from a trusted immutable module inventory (sealed run / Notebook snapshot)."""
+    """Install the exact-name loader from a trusted immutable module inventory (sealed run or inspection snapshot)."""
     paths = {name: Path(row['path']) for name, row in modules.items()}
 
     def read(name: str) -> bytes:
@@ -666,7 +667,7 @@ def install_live_project_imports(
     without needing any lock refresh. Missing declared packages are skipped gracefully so
     partial setup can still run tests while unauthorized external paths are rejected.
     """
-    from demiflow.forge.dependencies import inspect_dependencies, module_files
+    from .packages import inspect_dependencies, module_files
     root_path = Path(root).absolute()
     inspected = inspect_dependencies(
         root_path,
@@ -721,8 +722,8 @@ try:
     spec = find_spec('demiflow')
     if spec is None or not spec.origin or Path(spec.origin).resolve() != package_root / '__init__.py':
         raise RuntimeError('DemiFlow package origin changed')
-    from demiflow.forge.runtime import env as forge_runtime
-    if Path(forge_runtime.__file__).resolve() != package_root / 'forge/runtime.py':
+    from demiflow.forge.runtime.env import interpreter as forge_runtime
+    if Path(forge_runtime.__file__).resolve() != package_root / 'forge/runtime/env/interpreter.py':
         raise RuntimeError('DemiFlow source loader origin changed')
     forge_runtime.install_bound_imports(**binding)
 except BaseException:
@@ -742,7 +743,7 @@ def create_dependency_snapshot(
     max_snapshots: int = 16,
 ) -> tuple[Path, Path]:
     """Freeze live verified B-class package bytes into an immutable snapshot directory + bootstrap hook."""
-    from demiflow.forge.dependencies import module_files
+    from .packages import module_files
     snapshot_base = Path(snapshot_base)
     ensure_directory(snapshot_base)
     snapshot = snapshot_base / bound['digest']
@@ -786,8 +787,8 @@ def launch_confined_python(
     stdin=None,
 ):
     """Launch a verifier-confined business Python subprocess using Forge's sandbox and dependency module paths."""
-    from demiflow.forge.dependencies import module_files
-    from .sandbox import SandboxSpec, launch_sandbox
+    from .packages import module_files
+    from demiflow.forge.runtime.sandbox import SandboxSpec, launch_sandbox
 
     if sys.platform != 'linux':
         raise ValueError('Confined project inspection requires the Linux sandbox backend')
@@ -801,7 +802,7 @@ def launch_confined_python(
     traversal = {root, *(path.parent for path in source_files)}
     files.update(source_files)
     runtime_dirs = {
-        Path(__file__).resolve().parents[2],
+        _PLATFORM_ROOT,
         Path(interpreter['prefix']),
         Path(interpreter['base_prefix']),
         Path(interpreter['binary']),
