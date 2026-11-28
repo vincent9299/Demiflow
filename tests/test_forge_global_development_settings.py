@@ -239,6 +239,7 @@ def test_per_project_python_configuration_is_readonly_and_configurable(tmp_path)
     import sys
     from demiflow.workbench.projects import registry
     from demiflow.forge.runtime.agents import get_adapter
+    from demiflow.forge.runtime.env import python_runtime_dirs, validate_python_executable
     from demiflow.forge.runtime.sandbox.policy import default_runtime_paths
     proj = tmp_path / 'proj_a'
     proj.mkdir()
@@ -266,7 +267,8 @@ def test_per_project_python_configuration_is_readonly_and_configurable(tmp_path)
     res3 = registry.set_python(reg, wid, expected=loaded2['digest'], python='')
     assert res3['python'] == ''
     # Verify the Forge sandbox mounts the custom venv prefix read-only.
-    rp = default_runtime_paths(executable=sys.executable, project_python=str(custom_py))
+    rp = default_runtime_paths(executable=sys.executable,
+                               extra_paths=python_runtime_dirs(validate_python_executable(str(custom_py))))
     assert str((tmp_path / 'custom_venv').resolve()) in rp
     assert str(venv_bin.resolve()) in rp
     # Verify the DeepSeek & Codex adapters prepend the configured python bin to PATH.
