@@ -264,6 +264,7 @@ def review_project(
     observations=(),
     prior_sources=None,
     budget: dict[str, Any] | None = None,
+    seconds: float | None = None,
     check_cancel: Callable[[], None] | None = None,
     on_budget: Callable[[dict[str, Any]], None] | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
@@ -315,7 +316,12 @@ def review_project(
         units=[],
     )
 
-    budget = budget if budget is not None else dict(calls=MAX_REVIEW_CALLS, seconds=float(REVIEW_SECONDS))
+    initial_seconds: Any = (
+        float(REVIEW_SECONDS)
+        if seconds is None
+        else (float(seconds) if type(seconds) in (int, float) else seconds)
+    )
+    budget = budget if budget is not None else dict(calls=MAX_REVIEW_CALLS, seconds=initial_seconds)
     if (
         type(budget.get('calls')) is not int
         or not 0 <= budget['calls'] <= MAX_REVIEW_CALLS
@@ -324,7 +330,7 @@ def review_project(
     ):
         raise ForgeError('Invalid review budget', code='invalid_request')
     started = time.monotonic()
-    seconds = float(budget['seconds'])
+    budget_seconds = float(budget['seconds'])
     if type(budget.setdefault('repairs', 1)) is not int or not 0 <= budget['repairs'] <= 1:
         raise ForgeError('Invalid supplementary review allowance', code='invalid_request')
     if 'reads' in budget and (type(budget['reads']) is not int or not 0 <= budget['reads'] <= 1):
@@ -352,12 +358,12 @@ def review_project(
     def call_reviewer(prompt_text: str) -> Any:
         if check_cancel:
             check_cancel()
-        remaining_seconds = seconds - (time.monotonic() - started)
+        remaining_seconds = budget_seconds - (time.monotonic() - started)
         if budget['calls'] <= 0 or remaining_seconds <= 0:
             raise ForgeError('独立评审的总调用/时间预算已用尽。', code='resource_limit')
         budget['calls'] -= 1
         if on_budget:
-            on_budget(dict(budget, seconds=max(0.0, seconds - (time.monotonic() - started))))
+            on_budget(dict(budget, seconds=max(0.0, budget_seconds - (time.monotonic() - started))))
         if reviewer is not None:
             try:
                 raw = reviewer(prompt_text)
@@ -539,7 +545,7 @@ def review_project(
         report['diagnostics'].append(dict(code=exc.code, detail=str(exc)))
         report['gaps'].append(str(exc))
     finally:
-        budget['seconds'] = max(0.0, seconds - (time.monotonic() - started))
+        budget['seconds'] = max(0.0, budget_seconds - (time.monotonic() - started))
         report['budget'] = dict(budget)
         if on_budget:
             on_budget(dict(budget))

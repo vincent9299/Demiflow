@@ -140,6 +140,26 @@ def test_default_path_calls_run_session_once_with_readonly_role_and_options(tmp_
     assert len(report['checks']) == 2
     assert {c['path'] for c in report['checks']} == {'flows/clean.py', 'README.md'}
 
+    # Standalone `seconds=` initializes default budget when `budget` is omitted, while explicit `budget` wins
+    captured_calls.clear()
+    report_secs = review_project(root, goal='Strip whitespace from items', paths=('flows/clean.py',), seconds=75)
+    assert report_secs['status'] == 'passed'
+    assert 0 < captured_calls[0][0].turn_timeout_seconds <= 75.0
+    assert 0 < report_secs['budget']['seconds'] <= 75.0
+
+    captured_calls.clear()
+    explicit_budget = {'calls': 5, 'seconds': 45.0}
+    report_both = review_project(
+        root,
+        goal='Strip whitespace from items',
+        paths=('flows/clean.py',),
+        budget=explicit_budget,
+        seconds=300.0,
+    )
+    assert report_both['status'] == 'passed'
+    assert 0 < captured_calls[0][0].turn_timeout_seconds <= 45.0
+    assert report_both['budget']['calls'] == 4
+
 
 def test_session_events_map_to_streaming_review_progress_with_redaction(tmp_path, monkeypatch):
     (tmp_path / 'operators').mkdir()
