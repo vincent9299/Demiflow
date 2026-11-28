@@ -55,7 +55,9 @@ def read_source(directory, fact):
 
 
 TEXT_SUFFIXES = {'.py', '.md', '.json', '.yaml', '.yml', '.toml', '.js', '.css', '.html', '.txt'}
-IGNORED_DIRS = {'__pycache__', '.pytest_cache', '.mypy_cache', 'logs', 'data', 'runs', 'datasets', 'outputs', 'results'}
+# Third-party and generated trees are never project source; whole-root observation must not count them.
+IGNORED_DIRS = {'__pycache__', '.pytest_cache', '.mypy_cache', 'logs', 'data', 'runs', 'datasets', 'outputs', 'results',
+                'node_modules', 'venv', 'site-packages', '__pypackages__'}
 IGNORED_SUFFIXES = {'.pyc', '.pyo', '.lance', '.manifest', '.parquet', '.arrow', '.png', '.jpg', '.jpeg', '.webp', '.gif', '.pdf', '.db', '.sqlite', '.sqlite3', '.lock'}
 
 
