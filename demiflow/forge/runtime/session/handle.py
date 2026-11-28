@@ -522,7 +522,6 @@ class _ManagedAgentSession(ManagedSession):
         catalog = handlers.get('forge/projects')
 
         input_access = InputAccess(
-            None,
             turn_id,
             {'root': str(self._project_root)},
             self._input_scratch,

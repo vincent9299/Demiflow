@@ -173,7 +173,7 @@ def _protected_guard_paths(root: Path) -> list[str]:
     return paths
 
 
-def capture_protected_files(project_root) -> dict[str, tuple[bytes, int]]:
+def capture_protected_files(project_root) -> _ProtectedSnapshot:
     """Snapshot protected files and guarded trees (packages/) before a developer turn (OS-independent Forge guard)."""
     root = Path(project_root)
     snap = _ProtectedSnapshot()
@@ -215,14 +215,16 @@ def capture_protected_files(project_root) -> dict[str, tuple[bytes, int]]:
 
 def enforce_protected_files(
     project_root,
-    before_snapshot: dict[str, tuple[bytes, int]],
+    before_snapshot: _ProtectedSnapshot | None,
     authorized=(),
 ) -> list[str]:
     """Detect and restore unauthorized mutation/deletion/creation of protected files after a developer turn.
 
     Paths written by controlled Forge layout/dep actions (``authorized``) are legitimate and kept.
     """
-    trees = getattr(before_snapshot, 'trees', {}) or {}
+    if before_snapshot is None:
+        return []
+    trees = before_snapshot.trees
     if not before_snapshot and not trees:
         return []
     root = Path(project_root)

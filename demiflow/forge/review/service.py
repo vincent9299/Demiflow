@@ -20,6 +20,7 @@ from demiflow.forge.runtime.context import (
 )
 from demiflow.forge.runtime.env import redact_dependency_urls
 from demiflow.forge.runtime.session import (
+    AgentEvent,
     SessionCallbacks,
     SessionOptions,
     run_session_once,
@@ -342,17 +343,10 @@ def review_project(
     seen_checks: set[str] = set()
     seen_findings: set[str] = set()
 
-    def handle_agent_event(ev: Any) -> None:
+    def handle_agent_event(ev: AgentEvent) -> None:
         if on_event is None:
             return
-        if isinstance(ev, dict):
-            kind = str(ev.get('kind') or ev.get('type') or '')
-            payload = ev.get('payload') if isinstance(ev.get('payload'), dict) else ev
-        else:
-            kind = str(getattr(ev, 'kind', '') or '')
-            raw_payload = getattr(ev, 'payload', None)
-            payload = raw_payload if isinstance(raw_payload, dict) else {}
-        detail = _progress_detail(kind, payload)
+        detail = _progress_detail(ev.kind, ev.payload if isinstance(ev.payload, dict) else {})
         if detail:
             on_event({'type': 'review.progress', 'phase': 'inspecting', 'detail': detail})
 

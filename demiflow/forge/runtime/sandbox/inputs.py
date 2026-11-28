@@ -76,12 +76,6 @@ def _open_physical(path):
         os.close(parent)
 
 
-def _default_deadline(turn, limits):
-    seconds = getattr(limits, 'turn_seconds', 0) if limits is not None else 0
-    if not seconds or seconds <= 0:
-        return math.inf
-    return float(turn['created']) + float(seconds)
-
 
 class InputAccess:
     """Host-created bridge capability, bound to one active turn and epoch.
@@ -93,11 +87,11 @@ class InputAccess:
     are supplied directly.
     """
 
-    def __init__(self, store, tid, project, scratch, *, denied_paths,
-                 runtime_paths, deadline=None, epoch=None, check_active=None,
-                 exempt_paths=(), private_home=None,
+    def __init__(self, tid, project, scratch, *, denied_paths, runtime_paths, epoch, check_active,
+                 deadline=None, exempt_paths=(), private_home=None,
                  rss_bytes=768 * 1024**2, processes=24):
-        self.store, self.tid = store, tid
+        """`check_active` raises once the owning turn is no longer active; the caller owns turn state."""
+        self.tid = tid
         self.root = Path(project['root']).absolute()
         self.project = project
         self.scratch = Path(scratch)
@@ -110,28 +104,14 @@ class InputAccess:
             *(q for p in denied_paths for q in (Path(p).absolute(), Path(p).resolve())))))
         self.runtime = tuple(str(p) for p in runtime_paths)
         self._check_active = check_active
-        if store is not None:
-            turn = store.turn(tid)
-            self.epoch = turn['epoch']
-            limits = getattr(store, 'limits', None)
-            self.deadline = deadline if deadline is not None else _default_deadline(turn, limits)
-            self.rss_bytes = min(768 * 1024**2, getattr(limits, 'rss_bytes', rss_bytes))
-            self.processes = min(24, getattr(limits, 'processes', processes))
-        else:
-            self.epoch = epoch
-            self.deadline = math.inf if deadline is None else deadline
-            self.rss_bytes = rss_bytes
-            self.processes = processes
+        self.epoch = epoch
+        self.deadline = math.inf if deadline is None else deadline
+        self.rss_bytes = rss_bytes
+        self.processes = processes
 
     def require_active(self):
-        if self._check_active is not None:
-            self._check_active()
-            if time.time() >= self.deadline:
-                reject('Input access belongs to an inactive development turn', 'conflict')
-            return
-        turn = self.store.turn(self.tid)
-        if (turn['epoch'] != self.epoch or turn.get('stop_at') or
-                turn['cleanup'] == 'complete' or time.time() >= self.deadline):
+        self._check_active()
+        if time.time() >= self.deadline:
             reject('Input access belongs to an inactive development turn', 'conflict')
 
     def _allowed(self, path):

@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 import sys
 import time
-from types import SimpleNamespace
 
 import pytest
 
@@ -23,11 +22,16 @@ def access(tmp_path):
     scratch.mkdir(mode=0o700)
     turn = dict(epoch='original', created=time.time(), stop_at=None, cleanup='pending',
                 development_control=None)
-    store = SimpleNamespace(limits=SimpleNamespace(turn_seconds=120,
-        rss_bytes=1024**3, processes=32), turn=lambda tid: dict(turn))
+
+    def check_active():
+        # The owning turn's state, as its development session would check it.
+        if turn['epoch'] != 'original' or turn.get('stop_at') or turn['cleanup'] == 'complete':
+            raise ForgeError('Input access belongs to an inactive development turn', code='conflict')
+
     from demiflow.forge.runtime.sandbox.policy import default_runtime_paths
-    api = InputAccess(store, 'turn', dict(root=str(project)), scratch,
-        denied_paths=[private], runtime_paths=default_runtime_paths(executable=sys.executable))
+    api = InputAccess('turn', dict(root=str(project)), scratch,
+        denied_paths=[private], runtime_paths=default_runtime_paths(executable=sys.executable),
+        epoch='original', check_active=check_active, deadline=turn['created'] + 120)
     return api, tmp_path, project, private, turn
 
 

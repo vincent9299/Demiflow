@@ -563,7 +563,7 @@ def register(main: click.Group) -> None:
             from .runtime.sandbox import InputAccess, default_private_read_paths, default_runtime_paths
             with tempfile.TemporaryDirectory(prefix='demiflow-cli-input-') as scratch:
                 access = InputAccess(
-                    None, 'cli', {'root': str(Path(root).absolute())}, scratch,
+                    'cli', {'root': str(Path(root).absolute())}, scratch,
                     denied_paths=default_private_read_paths(),
                     runtime_paths=default_runtime_paths(),
                     epoch='cli', check_active=lambda: None,

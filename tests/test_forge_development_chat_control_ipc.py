@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from demiflow.forge.runtime.sandbox.control_client import call
+from demiflow.forge.schema import ForgeError
 from demiflow.forge.runtime.sandbox.inputs import InputAccess
 from demiflow.forge.runtime.sandbox.policy import authorize_external_path
 from demiflow.forge.runtime.sandbox.server import BridgeServer
@@ -34,13 +35,23 @@ def _make_turn_store(state_root: Path):
     return store, turn_state
 
 
+def _turn_active(store, tid, epoch):
+    """The owning turn's activity check, as its development session would perform it."""
+    def check():
+        turn = store.turn(tid)
+        if turn['epoch'] != epoch or turn.get('stop_at') or turn['cleanup'] == 'complete':
+            raise ForgeError('Input access belongs to an inactive development turn', code='conflict')
+    return check
+
+
 def test_control_channel_binds_token_turn_epoch_and_active_lifetime(tmp_path):
     root = tmp_path / 'project'
     root.mkdir()
     store, turn = _make_turn_store(tmp_path / 'state')
     access = InputAccess(
-        store, turn['id'], dict(root=root), tmp_path,
+        turn['id'], dict(root=root), tmp_path,
         denied_paths=(store.root,), runtime_paths=(), deadline=time.time() + 20,
+        epoch=turn['epoch'], check_active=_turn_active(store, turn['id'], turn['epoch']),
     )
     channel = BridgeServer(access, catalog=lambda params: {'status': 'ok', 'projects': []})
     try:
@@ -72,8 +83,9 @@ def test_control_channel_rejects_wide_frame_without_reading_payload(tmp_path):
     root.mkdir()
     store, turn = _make_turn_store(tmp_path / 'state')
     access = InputAccess(
-        store, turn['id'], dict(root=root), tmp_path,
+        turn['id'], dict(root=root), tmp_path,
         denied_paths=(store.root,), runtime_paths=(), deadline=time.time() + 20,
+        epoch=turn['epoch'], check_active=_turn_active(store, turn['id'], turn['epoch']),
     )
     channel = BridgeServer(access)
     try:
@@ -117,8 +129,9 @@ def test_bridge_server_allows_private_home_tmpdir_staging_for_dep_vendor(tmp_pat
 
     store, turn = _make_turn_store(state_root / 'db')
     access = InputAccess(
-        store, turn['id'], dict(root=root), tmp_path,
+        turn['id'], dict(root=root), tmp_path,
         denied_paths=(state_root,), runtime_paths=(), private_home=priv_home, deadline=time.time() + 20,
+        epoch=turn['epoch'], check_active=_turn_active(store, turn['id'], turn['epoch']),
     )
     channel = _SessionBridgeServer(
         access,
