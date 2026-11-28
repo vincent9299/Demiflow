@@ -176,6 +176,20 @@ def test_discovered_project_and_external_lance_and_notebook_data_helpers(native_
     df = nb_data.sample('samples', columns=['name'], limit=2)
     assert df['name'].tolist() == ['alpha', 'beta']
 
+    # The read-only data tools panel tells a project tool from a platform tool with the same name.
+    package = project / 'data_tools' / 'reviews'
+    package.mkdir(parents=True)
+    (package / '__init__.py').write_text('__demiflow_data_tools__={"label_picker":"tool"}\n'
+                                         'def label_picker():\n    return "third party"\n')
+    index = definitions.catalog(project, data_tools=True, include_platform=True)
+    items = [item for item in index['definitions'] if item['symbol'] == 'label_picker']
+    assert {(i['origin'], i['module']) for i in items} == {
+        ('project', 'data_tools.reviews'), ('platform', 'demiflow.data_tools.annotation')}
+    assert len({i['id'] for i in items}) == 2
+    for item in items:
+        detail = definitions.read(project, id=item['id'], data_tools=True, include_platform=True)
+        assert detail['module'] == item['module'] and detail['source'].startswith('def label_picker')
+
 
 def test_generated_readers_use_dictionary_paths_and_upgrade_only_matching_source(native_project, tmp_path, monkeypatch):
     from demiflow.workbench.notebooks.data import sample

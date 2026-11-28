@@ -881,3 +881,25 @@ def test_runtime_agents_strict_dependency_isolation():
                 if node.level == 0 and node.module and node.module.startswith('demiflow'):
                     assert node.module.startswith(allowed_prefixes), f'{py_file.name}: forbidden import {node.module}'
 
+
+
+def test_deployment_requires_private_native_credentials_outside_development_projects(tmp_path):
+    """As on main: a native credential reference must be a private file outside every development project."""
+    from demiflow.workbench.conversations.policy import Deployment
+    from test_forge_development_chat import configuration
+    root, _, value = configuration(tmp_path)
+    credential = tmp_path / 'native-auth.yaml'
+    credential.write_text('version: 1\nrefs:\n  DEEPSEEK_API_KEY: fixture-secret-not-real\n')
+    credential.chmod(0o600)
+    provider = dict(executable=value['providers']['codex']['executable'], version='0.2.1-rc.2',
+                    model='deepseek-v4-flash', native_credentials=str(credential))
+    value['providers'] = {'deepseek': provider}
+    Deployment(value)
+    credential.chmod(0o644)
+    with pytest.raises(ForgeError, match='private'):
+        Deployment(value)
+    inside = root / 'AGENTS.md'
+    inside.chmod(0o600)
+    provider['native_credentials'] = str(inside)
+    with pytest.raises(ForgeError, match='outside development projects'):
+        Deployment(value)
