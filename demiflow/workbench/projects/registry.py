@@ -374,7 +374,7 @@ def project_python_and_scope(root, *, authority=None, project=None, allowed_root
                                 denied_paths=tuple(dict.fromkeys(private)))
 
 
-def project_dependencies(root, *, authority=None, project=None, python=None, verify_files=True,
+def project_dependencies(root, *, authority=None, project=None, python=None, verify_files=True, check_imports=False,
                          require_environment=False, allowed_roots=None, denied_paths=(), confined=None):
     """Resolve live validated project dependencies from pyproject.toml in the host's scope."""
     from demiflow.forge.runtime.env.packages import binding, declaration
@@ -385,8 +385,24 @@ def project_dependencies(root, *, authority=None, project=None, python=None, ver
     effective_python = str(python) if python else configured
     if not effective_python:
         raise ForgeError('Configure an explicit project Python before admitting dependencies', code='operation_rejected')
-    return binding(root, python=effective_python, **scope, verify_files=verify_files, require_python=True,
-                   require_environment=require_environment, confined=confined)
+    return binding(root, python=effective_python, **scope, verify_files=verify_files, check_imports=check_imports,
+                   require_python=True, require_environment=require_environment, confined=confined)
+
+
+def freeze_kernel_packages(root, *, project, directory, allowed_roots=None, denied_paths=()):
+    """Freeze the declared source packages for one Notebook Kernel start; return plain import directories.
+
+    The declaration, package sources and project Python environment are verified live, and the
+    verified bytes are frozen under ``directory`` once per verified version. A running Kernel keeps
+    the bytes frozen at its start; a later start gets the then-current version.
+    """
+    from demiflow.forge.runtime.env import create_dependency_snapshot
+    bound = project_dependencies(root, project=project, check_imports=True, require_environment=True,
+                                 allowed_roots=allowed_roots, denied_paths=denied_paths)
+    if bound is None or not bound['packages']:
+        return []
+    snapshot, _ = create_dependency_snapshot(directory, Path(root), bound, platform_root=Path(__file__).resolve().parents[3])
+    return [str(snapshot / 'sources')]
 
 
 def set_notebook_sandbox(path, workspace_id, *, expected, mode):

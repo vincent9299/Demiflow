@@ -231,7 +231,8 @@ def test_notebooks_service_writes_clean_kernel_config(tmp_path):
     for key, mode in (('w1', 'off'), ('w2', 'readonly')):
         state = tmp_path / ('state-' + key)
         state.mkdir(mode=0o700)
-        Notebooks._write_kernel_config(dummy_owner, key, root, state)
+        # No kernel started yet: nothing frozen for the launcher.
+        Notebooks._write_kernel_config(dummy_owner, key, root, state, {})
         written = json.loads((state / 'kernel-config.json').read_text(encoding='utf-8'))
         assert set(written) == {'python', 'root', 'code_root', 'runtime_dir', 'tmp_dir', 'sandbox_mode'}
         assert written['python'] == py_path
@@ -264,6 +265,110 @@ def test_kernel_launcher_refuses_retired_readonly_sandbox_instead_of_running_wri
         assert expected in res.stderr, (mode, res.stderr)
         # Refused before any kernel environment is prepared or started.
         assert not (tmp_path / ('ktmp-' + mode)).exists()
+
+
+def test_kernel_launcher_refuses_dependency_error_or_invalid_package_paths(tmp_path):
+    launcher = REPO_ROOT / 'demiflow/workbench/notebooks/kernel_launcher.py'
+    proj = tmp_path / 'proj'
+    proj.mkdir()
+    conn = tmp_path / 'conn.json'
+    conn.write_text('{}', encoding='utf-8')
+    cases = (
+        ('error', {'dependency_error': 'External dependency path is outside the host-authorized read scope'},
+         'host-authorized read scope'),
+        ('relative', {'package_paths': ['sources']}, '依赖快照目录无效'),
+        ('missing', {'package_paths': [str(tmp_path / 'missing-snapshot')]}, '依赖快照目录无效'),
+    )
+    for label, frozen, expected in cases:
+        cfg = tmp_path / f'cfg-{label}.json'
+        cfg.write_text(json.dumps({
+            'python': sys.executable,
+            'root': str(proj),
+            'code_root': str(REPO_ROOT),
+            'runtime_dir': str(tmp_path),
+            'tmp_dir': str(tmp_path / ('ktmp-' + label)),
+            'sandbox_mode': 'off',
+            **frozen,
+        }), encoding='utf-8')
+        res = subprocess.run(
+            [sys.executable, '-I', '-B', str(launcher), str(cfg), str(conn)],
+            capture_output=True, text=True, timeout=15,
+        )
+        assert res.returncode != 0, label
+        assert expected in res.stderr, (label, res.stderr)
+        # Refused before any kernel environment is prepared or started.
+        assert not (tmp_path / ('ktmp-' + label)).exists()
+
+
+def test_kernel_start_freezes_declared_packages_or_records_the_refusal(tmp_path):
+    from types import SimpleNamespace
+    from demiflow.workbench.notebooks.service import Notebooks
+
+    root = tmp_path / 'project'
+    root.mkdir()
+    package = tmp_path / 'ext_lib'
+    package.mkdir()
+    (package / '__init__.py').write_text('VALUE = 1\n', encoding='utf-8')
+    projects = {'w1': {'root': str(root), 'python': sys.executable}}
+    host_scope = [str(tmp_path / 'elsewhere')]
+    owner = SimpleNamespace(
+        server=SimpleNamespace(inventory=lambda: {'projects': projects},
+                               source_scope=lambda project, project_root: (host_scope, ())),
+        temp=SimpleNamespace(name=str(tmp_path / 'notebook-service')),
+    )
+    owner._registration = Notebooks._registration.__get__(owner, Notebooks)
+    state = tmp_path / 'state'
+
+    # Nothing declared: the kernel gets no package directories.
+    assert Notebooks._freeze_dependencies(owner, 'w1', root, state) == {'package_paths': []}
+    # A declared package outside this host's read scope: kernels started from now on are refused
+    # with the verification error (running kernels keep their frozen sources).
+    (root / 'pyproject.toml').write_text(
+        f'[tool.demiflow.packages]\next_lib = {{source = "local_ref", path = "{package}"}}\n', encoding='utf-8')
+    refused = Notebooks._freeze_dependencies(owner, 'w1', root, state)
+    assert set(refused) == {'dependency_error'}
+    assert 'host-authorized read scope' in refused['dependency_error']
+    assert not (state / 'dependency-kernels').exists()
+
+
+def test_gateway_freezes_packages_only_for_requests_that_start_a_kernel(tmp_path):
+    from email.message import Message
+    import threading
+    from types import SimpleNamespace
+    from demiflow.workbench.notebooks.proxy import route
+
+    class Forwarded(Exception):
+        pass
+
+    starts = []
+
+    def get(project, *, initialize=True, kernel_start=False):
+        starts.append(kernel_start)
+        raise Forwarded
+
+    service = SimpleNamespace(
+        lock=threading.RLock(), get=get, credentials=lambda project, root: 'session',
+        authorize=lambda project: (tmp_path, {'analysis_execute': True, 'analysis_write': True}),
+    )
+    origin = 'http://127.0.0.1:8000'
+    for method, relative, kernel_start in (
+        ('POST', 'api/sessions', True),
+        ('PATCH', 'api/sessions/s1', True),
+        ('POST', 'api/kernels', True),
+        ('POST', 'api/kernels/k1/restart', True),
+        ('POST', 'api/kernels/k1/interrupt', False),
+        ('DELETE', 'api/kernels/k1', False),
+        ('GET', 'api/kernels', False),
+        ('PUT', 'api/contents/analysis.ipynb', False),
+    ):
+        headers = Message()
+        headers['Origin'] = origin
+        headers['Cookie'] = 'demiflow_notebook=session'
+        handler = SimpleNamespace(path='/jupyter/w1/' + relative, command=method, headers=headers,
+                                  server=SimpleNamespace(notebooks=service), _request_origin=lambda: origin)
+        with pytest.raises(Forwarded):
+            route(handler)
+        assert starts.pop() is kernel_start, (method, relative)
 
 
 def test_registry_keeps_legacy_readonly_readable_but_only_switches_to_unrestricted(tmp_path):

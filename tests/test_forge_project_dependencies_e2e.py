@@ -652,13 +652,50 @@ def test_workbench_sealed_run_and_resume_preserve_original_package_bytes(tmp_pat
     assert out_rows == [101, 102]
 
 
+def _notebook_forge_or_engine_imports() -> list[str]:
+    """Imports that would couple Notebook to Forge or the engine (architecture v1.13 §1.1, §2.2.1).
+
+    Notebook modules may import Workbench modules and only Forge's shared error type and file/digest
+    helpers (the Workbench HTTP error contract); the kernel launcher imports only the standard library.
+    """
+    import ast
+
+    allowed = ('demiflow.workbench', 'demiflow.forge.schema', 'demiflow.forge.io', 'demiflow.forge.platform')
+
+    def within(name, prefixes):
+        return any(name == prefix or name.startswith(prefix + '.') for prefix in prefixes)
+
+    coupled = []
+    for source in sorted((Path(demiflow.__file__).parent / 'workbench' / 'notebooks').glob('*.py')):
+        for node in ast.walk(ast.parse(source.read_text(encoding='utf-8'))):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                package = ['demiflow', 'workbench', 'notebooks'][:4 - node.level] if node.level else []
+                module = '.'.join([*package, *([node.module] if node.module else [])])
+                names = [module, *(module + '.' + alias.name for alias in node.names)]
+            elif (isinstance(node, ast.Call) and getattr(node.func, 'id', getattr(node.func, 'attr', None))
+                  in {'import_module', '__import__'} and node.args and isinstance(node.args[0], ast.Constant)):
+                names = [node.args[0].value]
+            else:
+                continue
+            for name in names:
+                if source.name == 'kernel_launcher.py':
+                    if name.partition('.')[0] not in sys.stdlib_module_names:
+                        coupled.append(f'{source.name}:{node.lineno}: {name}')
+                elif within(name, ('demiflow',)) and not within(name, allowed):
+                    coupled.append(f'{source.name}:{node.lineno}: {name}')
+    return coupled
+
+
 def test_notebook_old_kernel_keeps_frozen_bytes_while_new_kernel_gets_v2(tmp_path):
-    if sys.platform != 'linux' or landlock_abi() < 1:
-        pytest.skip('Linux Landlock required')
     from jupyter_client import BlockingKernelClient
     from jupyter_client.connect import write_connection_file
     from queue import Empty
     from demiflow.workbench.notebooks import kernel_launcher
+    from demiflow.workbench.notebooks.service import Notebooks
+
+    assert not _notebook_forge_or_engine_imports()
 
     root = tmp_path / 'nb_proj'
     (root / '.forge').mkdir(parents=True)
@@ -668,18 +705,22 @@ def test_notebook_old_kernel_keeps_frozen_bytes_while_new_kernel_gets_v2(tmp_pat
         f'nb_lib = {{source = "local_ref", path = "{pkg}"}}\n',
         encoding='utf-8',
     )
+    # The project registration the kernels use (explicit Python) and this host's read scope.
+    registration = {'root': str(root), 'python': sys.executable}
+    host = SimpleNamespace(inventory=lambda: {'projects': {'w1': registration}},
+                           source_scope=lambda project, project_root: ([str(pkg)], ()))
+    notebooks = Notebooks(host, sys.executable)
+    state = Path(notebooks.temp.name) / 'w1-native'
+    (state / 'runtime').mkdir(parents=True)
 
     def start_kernel(tag: str):
-        state = tmp_path / f'state_{tag}'
-        runtime = state / 'runtime'
-        runtime.mkdir(parents=True)
-        cfg = state / 'kernel.json'
-        cfg.write_text(json.dumps(dict(
-            python=sys.executable, root=str(root), code_root=str(Path(demiflow.__file__).parents[1]),
-            runtime_dir=str(runtime), tmp_dir=str(state / 'tmp'), sandbox_mode='readonly',
-            locations=[], write_paths=['data'], dependencies_active=True, allowed_read_roots=[str(pkg)],
-        )))
-        conn = str(runtime / 'connection.json')
+        # A kernel start through the Notebook gateway: the service freezes the declared packages
+        # through the project registration and hands the launcher plain directories in its config.
+        dependencies = notebooks._freeze_dependencies('w1', root, state)
+        assert set(dependencies) == {'package_paths'}, dependencies
+        notebooks._write_kernel_config('w1', root, state, dependencies)
+        cfg = state / 'kernel-config.json'
+        conn = str(state / 'runtime' / f'connection-{tag}.json')
         write_connection_file(fname=conn)
         client = BlockingKernelClient(connection_file=conn)
         client.load_connection_file()
@@ -709,23 +750,29 @@ def test_notebook_old_kernel_keeps_frozen_bytes_while_new_kernel_gets_v2(tmp_pat
                 assert reply['content']['status'] == 'ok', reply['content']
                 return
 
-    p1, c1 = start_kernel('k1')
-    p2, c2 = None, None
     try:
-        # Upgrade external package to v2 while k1 is running
-        (pkg / '__init__.py').write_text('VAL = "v2"\n', encoding='utf-8')
-        # k1 MUST still see v1
-        exec_ok(c1, 'import nb_lib; assert nb_lib.VAL == "v1"')
-        # New kernel k2 MUST see v2
-        p2, c2 = start_kernel('k2')
-        exec_ok(c2, 'import nb_lib; assert nb_lib.VAL == "v2"')
+        p1, c1 = start_kernel('k1')
+        p2, c2 = None, None
+        try:
+            # Upgrade external package to v2 while k1 is running
+            (pkg / '__init__.py').write_text('VAL = "v2"\n', encoding='utf-8')
+            # k1 MUST still see v1
+            exec_ok(c1, 'import nb_lib; assert nb_lib.VAL == "v1"')
+            # New kernel k2 MUST see v2
+            p2, c2 = start_kernel('k2')
+            exec_ok(c2, 'import nb_lib; assert nb_lib.VAL == "v2"')
+            # Plain frozen sources: no Forge loader runs inside either kernel.
+            for client in (c1, c2):
+                exec_ok(client, 'import sys; assert not [m for m in sys.modules if m.startswith("demiflow.forge")]')
+        finally:
+            for proc, client in ((p1, c1), (p2, c2)):
+                if client is not None:
+                    client.stop_channels()
+                if proc is not None:
+                    proc.terminate()
+                    proc.communicate(timeout=7)
     finally:
-        for proc, client in ((p1, c1), (p2, c2)):
-            if client is not None:
-                client.stop_channels()
-            if proc is not None:
-                proc.terminate()
-                proc.communicate(timeout=7)
+        notebooks.close()
 
 
 # ---------------------------------------------------------------------------

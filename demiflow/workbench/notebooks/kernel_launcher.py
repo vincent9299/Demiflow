@@ -3,6 +3,9 @@
 Jupyter Server runs on the workbench Python; each Kernel runs directly on the
 project's explicitly registered Python executable without inheriting or falling
 back to the host interpreter, and with zero Forge sandbox or runtime coupling.
+The project's declared source packages arrive as plain directories, frozen by the
+Workbench project registration for this kernel start; the launcher only puts them
+first on the Kernel's import path.
 The Kernel receives only an allowlisted part of the host environment, so
 Workbench credentials and configuration never reach Notebook code.
 """
@@ -68,7 +71,7 @@ def _check_ipykernel(python_path: str, *, env: dict[str, str]) -> None:
         )
 
 
-def _controlled_env(*, py_path: Path, root: str, code_root: str, tmp_dir: Path) -> dict[str, str]:
+def _controlled_env(*, py_path: Path, root: str, import_paths: list[str], tmp_dir: Path) -> dict[str, str]:
     home_dir = tmp_dir / 'home'
     mpl_dir = tmp_dir / 'matplotlib'
     ipy_dir = tmp_dir / 'ipython'
@@ -76,7 +79,7 @@ def _controlled_env(*, py_path: Path, root: str, code_root: str, tmp_dir: Path) 
         directory.mkdir(parents=True, mode=0o700, exist_ok=True)
 
     env = {key: os.environ[key] for key in INHERITED_ENVIRONMENT if key in os.environ}
-    env['PYTHONPATH'] = code_root
+    env['PYTHONPATH'] = os.pathsep.join(import_paths)
     env['DEMIFLOW_NOTEBOOK_ROOT'] = root
     env['HOME'] = str(home_dir)
     env['TMPDIR'] = str(tmp_dir)
@@ -107,15 +110,21 @@ def main() -> None:
         _fail(RETIRED_READONLY)
     if sandbox_mode != 'off':
         _fail(f'不支持的 Notebook 沙箱模式: {sandbox_mode}')
+    if config.get('dependency_error'):
+        _fail(f'项目依赖核验失败：{config["dependency_error"]}')
     target_python, py_path = _validate_project_python(config.get('python'))
     try:
         root = str(Path(config['root']).resolve(strict=True))
         code_root = str(Path(config['code_root']).resolve(strict=True))
     except (KeyError, OSError, TypeError) as exc:
         _fail(f'项目工作目录或代码目录无效: {exc}')
+    package_paths = config.get('package_paths', [])
+    if type(package_paths) is not list or not all(
+            type(path) is str and Path(path).is_absolute() and Path(path).is_dir() for path in package_paths):
+        _fail(f'Notebook 依赖快照目录无效: {package_paths}')
 
     tmp_dir = Path(config['tmp_dir'])
-    env = _controlled_env(py_path=py_path, root=root, code_root=code_root, tmp_dir=tmp_dir)
+    env = _controlled_env(py_path=py_path, root=root, import_paths=[*package_paths, code_root], tmp_dir=tmp_dir)
 
     os.chdir(root)
     _check_ipykernel(target_python, env=env)

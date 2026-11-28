@@ -39,6 +39,7 @@ class Instance:
     notebooks: Path
     executable: bool
     grants: dict
+    dependencies: dict
     channels: int = 0
     requests: int = 0
 
@@ -79,7 +80,7 @@ class Notebooks:
         _, root, permissions = self.server.resolve('/api/workspaces/' + project + '/context')
         return root, permissions
 
-    def get(self, project, *, initialize=True):
+    def get(self, project, *, initialize=True, kernel_start=False):
         root, permissions = self.authorize(project)
         kernel_python = self._project_kernel_python(project)
         grants = dict(writable=permissions['analysis_write'], execute=permissions['analysis_execute'],
@@ -95,7 +96,9 @@ class Notebooks:
                 if current.grants != grants:
                     self._grants(current.state, grants)
                     current.grants = grants
-                self._write_kernel_config(project, root, current.state)
+                if kernel_start:
+                    current.dependencies = self._freeze_dependencies(project, root, current.state)
+                self._write_kernel_config(project, root, current.state, current.dependencies)
                 return current
             if current:
                 self._retire(current)
@@ -152,7 +155,8 @@ class Notebooks:
             self._create(kernel_settings/'kernels-settings.jupyterlab-settings', {'commsOverSubshells': 'disabled'})
             # Native kernel uses the project's explicitly registered Python
             # (never silently falling back when disabled or missing ipykernel).
-            self._write_kernel_config(project, root, state)
+            dependencies = self._freeze_dependencies(project, root, state) if kernel_start else {}
+            self._write_kernel_config(project, root, state, dependencies)
             launcher = Path(__file__).with_name('kernel_launcher.py')
             kernelspec = state / 'data/kernels/python3'
             kernelspec.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -168,7 +172,7 @@ class Notebooks:
                     str(config_path)], cwd=code_root, env=env, stdin=subprocess.DEVNULL,
                     stdout=log, stderr=log, start_new_session=True)
             instance = Instance(project, root, port, token, base, process, state, directory,
-                                permissions['analysis_execute'], grants)
+                                permissions['analysis_execute'], grants, dependencies)
             self.instances[project] = instance
             try:
                 deadline = time.monotonic() + 40
@@ -233,7 +237,20 @@ class Notebooks:
     def _project_kernel_python(self, project):
         return _kernel_python(self._registration(project))
 
-    def _write_kernel_config(self, project, root, state):
+    def _freeze_dependencies(self, project, root, state):
+        """Freeze the project's declared packages for the kernel starting now (a new kernel generation)."""
+        from demiflow.workbench.projects.registry import freeze_kernel_packages
+        allowed_roots, host_private = self.server.source_scope(project, root)
+        try:
+            paths = freeze_kernel_packages(root, project=self._registration(project),
+                                           directory=state / 'dependency-kernels', allowed_roots=allowed_roots,
+                                           denied_paths=(*host_private, self.temp.name))
+        except (OSError, ValueError) as exc:
+            # Running kernels keep their frozen sources; kernels started from now on are refused.
+            return {'dependency_error': str(exc)[:512]}
+        return {'package_paths': paths}
+
+    def _write_kernel_config(self, project, root, state, dependencies):
         from demiflow.workbench.projects.registry import notebook_sandbox
         item = self._registration(project)
         code_root = Path(__file__).resolve().parents[3]
@@ -246,6 +263,9 @@ class Notebooks:
             # The launcher refuses a project still registered for the retired
             # read-only kernel sandbox instead of running it writable.
             'sandbox_mode': notebook_sandbox(item)['mode'],
+            # Frozen at the latest kernel start: plain package import directories,
+            # or the verification error that refuses further kernel starts.
+            **dependencies,
         }
         temporary = state / 'kernel-config.tmp'
         temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
@@ -256,7 +276,7 @@ class Notebooks:
         with self.lock:
             instance = self.instances.get(project)
             if instance is not None and instance.process.poll() is None:
-                self._write_kernel_config(project, instance.root, instance.state)
+                self._write_kernel_config(project, instance.root, instance.state, instance.dependencies)
                 kernel_python = self._project_kernel_python(project)
                 updated = {**instance.grants, 'has_python': bool(kernel_python)}
                 if updated != instance.grants:
