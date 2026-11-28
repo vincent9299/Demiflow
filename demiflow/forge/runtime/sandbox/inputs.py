@@ -21,7 +21,7 @@ import time
 if __package__ in {None, ''}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from demiflow.forge.bridge.common import integer, reject, wire
+from demiflow.forge.runtime.sandbox.common import integer, reject, wire
 from demiflow.forge.schema import ForgeError
 
 _PRIVATE = {'.ssh', '.codex', '.codex-home', '.config', '.aws', '.azure', '.kube',
@@ -285,7 +285,7 @@ class InputAccess:
         return self._native(request)
 
     def _native(self, request):
-        from demiflow.forge.sandbox.sandbox import SandboxSpec, launch_sandbox
+        from demiflow.forge.runtime.sandbox.sandbox import SandboxSpec, launch_sandbox
         deadline = min(self.deadline, time.time() + _INSPECTION_SECONDS)
         with tempfile.TemporaryDirectory(prefix='demiflow-input-') as private:
             spec = SandboxSpec(read_paths=(request['path'],), write_paths=(),
@@ -336,10 +336,45 @@ class InputAccess:
                     stream.close()
 
 
+def _preview_scalar(value, depth=0):
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return value if len(value) <= 512 else value[:512] + '…'
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        raw = bytes(value)
+        return {'type': 'bytes', 'bytes': len(raw), 'sha256_prefix': __import__('hashlib').sha256(raw[:65536]).hexdigest()[:16]}
+    if depth >= 6:
+        return str(value)[:256]
+    if isinstance(value, dict):
+        out = {}
+        for idx, (k, v) in enumerate(value.items()):
+            if idx >= 32:
+                break
+            out[str(k)[:128]] = _preview_scalar(v, depth + 1)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_preview_scalar(item, depth + 1) for item in value[:32]]
+    return str(value)[:256]
+
+
+def _sample_lance_rows(dataset, *, columns, limit, maximum):
+    rows = []
+    scanner = dataset.scanner(columns=list(columns), limit=limit, batch_size=max(1, min(limit, 8)), use_stats=False)
+    for batch in scanner.to_batches():
+        if batch.nbytes > maximum or batch.get_total_buffer_size() > maximum * 4:
+            raise ValueError('Decoded input sample exceeds its byte budget')
+        for row in batch.to_pylist():
+            rows.append(_preview_scalar(row))
+            wire(rows, maximum)
+            if len(rows) >= limit:
+                return rows
+    return rows
+
+
 def _inspect_table(request):
     """Fixed child operation. No SQL, expressions, Python, plugins or imports from inputs."""
     import pyarrow as pa
-    from demiflow.lance.preview import preview_value, sample_open_table
     pa.set_cpu_count(2)
     pa.set_io_thread_count(2)
     path = Path(request['path'])
@@ -411,14 +446,14 @@ def _inspect_table(request):
     limit = request['limit']
     if limit and names:
         if request['format'] == 'lance':
-            rows = sample_open_table(dataset, columns=names, limit=limit, maximum=16384)
+            rows = _sample_lance_rows(dataset, columns=names, limit=limit, maximum=16384)
         else:
             reader = dataset.iter_batches(batch_size=1, columns=names, use_threads=False)
             try:
                 for batch in reader:
                     if batch.nbytes > 16384 or batch.get_total_buffer_size() > 65536:
                         raise ValueError('Decoded input sample exceeds its byte budget')
-                    rows.extend(preview_value(row) for row in batch.to_pylist())
+                    rows.extend(_preview_scalar(row) for row in batch.to_pylist())
                     wire(rows, 16384)
                     if len(rows) >= limit:
                         break

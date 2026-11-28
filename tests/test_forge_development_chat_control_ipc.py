@@ -6,9 +6,9 @@ import time
 import pytest
 
 from demiflow.workbench.conversations.common import root_identity, wire
-from demiflow.forge.bridge.server import BridgeServer
-from demiflow.forge.bridge.inputs import InputAccess
-from demiflow.forge.bridge.mcp_bridge import call
+from demiflow.forge.control_client import call
+from demiflow.forge.sandbox.server import BridgeServer
+from demiflow.forge.sandbox.inputs import InputAccess
 from demiflow.workbench.conversations.policy import Limits
 from demiflow.workbench.conversations.store import Store
 
@@ -19,22 +19,22 @@ def test_control_channel_binds_token_turn_epoch_and_active_lifetime(tmp_path):
     session = store.create('w', root_identity(root), 'codex', 'c', 'p')
     turn, _ = store.submit('w', session['id'], 's', 0, 'Real request', root_identity(root), 'p')
     access = InputAccess(store, turn['id'], dict(root=root), tmp_path, denied_paths=(store.root,), runtime_paths=(), deadline=time.time()+20)
-    channel = BridgeServer(access)
+    channel = BridgeServer(access, catalog=lambda params: {'status': 'ok', 'projects': []})
     try:
         endpoint = str(channel.path)
         assert not channel.path.is_relative_to(store.root)
-        answer = call(endpoint, channel.token, turn['id'], turn['epoch'], 'tools/list', {})
-        assert answer['tools'][0]['name'] == 'read_input'
+        answer = call(endpoint, channel.token, turn['id'], turn['epoch'], 'forge/projects', {})
+        assert answer['status'] == 'ok'
         for token, tid, epoch in [('bad', turn['id'], turn['epoch']), (channel.token, 'other', turn['epoch']), (channel.token, turn['id'], 'stale')]:
             with pytest.raises(ValueError, match='does not match'):
-                call(endpoint, token, tid, epoch, 'tools/list', {})
+                call(endpoint, token, tid, epoch, 'forge/projects', {})
         with pytest.raises(ValueError, match='Unsupported'):
             call(endpoint, channel.token, turn['id'], turn['epoch'], 'control/read-file', {'path': str(store.path)})
         store.update(turn['id'], state='completed', cleanup='complete')
         with pytest.raises(ValueError, match='inactive'):
             access.invoke({})
         with pytest.raises(ValueError, match='inactive'):
-            call(endpoint, channel.token, turn['id'], turn['epoch'], 'tools/list', {})
+            call(endpoint, channel.token, turn['id'], turn['epoch'], 'forge/projects', {})
     finally:
         channel.close()
     assert not channel.directory.exists()

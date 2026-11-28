@@ -13,7 +13,7 @@ from demiflow.forge.project_env import (
 )
 from demiflow.forge.project_rules import check_project_hygiene
 from demiflow.forge.schema import ForgeError
-from demiflow.forge.bridge.tools import run_project_layout as _run_project_layout
+from demiflow.forge.project import run_project_layout as _run_project_layout
 from demiflow.forge.runs import manager as runs
 
 

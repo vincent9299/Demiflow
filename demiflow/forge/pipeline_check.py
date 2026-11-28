@@ -169,7 +169,7 @@ def _candidates(root, view, paths, entry, params, sources, native, layout):
             if path in declared or path in parameters:
                 layout.append(diagnostic('DF-02', path, '登记的入口或参数文件已删除。'))
             continue
-        if path in declared or file.parts[0] == 'data_tools' or file.suffix != '.py' or file.name == '__init__.py':
+        if path in declared or file.suffix != '.py' or file.name == '__init__.py':
             continue
         # A misplaced terminal pipeline is detectable from its wiring, never from its name.
         raw = read_bounded(physical, 128 * 1024)
@@ -190,7 +190,7 @@ def _candidates(root, view, paths, entry, params, sources, native, layout):
             drafts.add(path)
         direct.append((path + ':' + public[0], None, not is_flow))
 
-    shared = any(Path(p).parts[0] not in {'data_tools', 'workflows'} for p in relevant - declared - parameters - drafts)
+    shared = any(Path(p).parts[0] not in {'workflows'} for p in relevant - declared - parameters - drafts)
     variants = [(e, p, False) for e, bound in entries.items() for p in bound
                 if shared or e.partition(':')[0] in relevant or p in relevant]
     return variants + direct, relevant
@@ -266,15 +266,6 @@ def _definition(root, path, deadline, exclude, sources, published):
         if relative.suffix == '.json':
             decode_control(raw)
         return dict(path=path, format=relative.suffix.lstrip('.'), symbols=[], scope='definition')
-    if relative.parts[0] == 'notebooks' and relative.suffix == '.ipynb':
-        raw = read_bounded(relative_path(root, path), 4 * 1024**2)
-        _record(sources, path, sha256(raw).hexdigest())
-        decode_control(raw)
-        return dict(path=path, format='ipynb', symbols=[], scope='definition')
-    if relative.parts[0] == 'data_tools':
-        if published:
-            return dict(path=path, symbols=list(published), roles=published, scope='definition')
-        return None
     if relative.parts[0] == 'operators' and relative.suffix == '.py' and relative.name != '__init__.py':
         module = path[:-3].replace('/', '.')
         tree = SourceTree(root, {'seconds': _tree_seconds(deadline)}, exclude=exclude)
@@ -454,8 +445,6 @@ def _check(root, view, paths, entry, params, reference, table_resolver, table_de
 
     for path in sorted(agent_configs | (relevant - visited_sources)):
         if not (root / path).exists():
-            if Path(path).parts[0] == 'data_tools':
-                continue
             native.append(diagnostic('FL-01', path, '变更的文件已删除，无法验证其定义。', status='incomplete'))
             continue
         try:
@@ -491,7 +480,7 @@ def _check(root, view, paths, entry, params, reference, table_resolver, table_de
     # Gather all code files in scope for live dependency & import checks.
     dep_code_paths = set(sources)
     if scope['kind'] == 'project' or include_hygiene:
-        for code_dir in ('flows', 'operators', 'data_tools', 'tests'):
+        for code_dir in ('flows', 'operators', 'tests'):
             dep_code_paths.update(_iter_tree_files(root, code_dir, exclude=exclude))
     else:
         dep_code_paths.update(p for p in relevant if Path(p).suffix == '.py')
@@ -504,7 +493,7 @@ def _check(root, view, paths, entry, params, reference, table_resolver, table_de
         allowed_roots=allowed_roots,
         denied_paths=denied_paths,
         check_imports=True,
-        check_environment=bool(python),
+        check_environment=True,
         probe_imports=third_party_candidates if python else (),
         allow_partial=True,
     )
@@ -516,7 +505,7 @@ def _check(root, view, paths, entry, params, reference, table_resolver, table_de
         if 'pyproject.toml' in relevant and (root / 'pyproject.toml').is_file():
             layout_paths.add('pyproject.toml')
 
-    pipeline_paths = [p for p in relevant if Path(p).parts[0] != 'data_tools' and p != 'pyproject.toml']
+    pipeline_paths = [p for p in relevant if p != 'pyproject.toml']
     if pipeline_paths and not checked and not definitions and not native and not layout:
         native.append(diagnostic('FL-10', '', '未定位到可核对的原生流程或独立定义。', status='incomplete'))
     # Hygiene applies to every declared project, including new ones without registered entries.
@@ -601,3 +590,37 @@ def verify_check_inputs(root, basis, *, deadline=None, max_bytes=MAX_SOURCE_BYTE
         remaining -= len(raw)
         if sha256(raw).hexdigest() != digest:
             raise ForgeError('Input changed during inspection: ' + path, code='inputs_changed')
+
+
+def quick_check_file(root, rel_path: str, *, reference=None, allowed_roots=None, denied_paths=()) -> dict:
+    """Fast single-file static diagnostic run immediately after an Agent edits a source or config file."""
+    root_path = Path(root).absolute()
+    clean_rel = str(rel_path).strip().lstrip('/')
+    parts = Path(clean_rel).parts
+    if not parts or any(p in {'..', '.git', '.forge', '__pycache__'} for p in parts):
+        return {'status': 'not_applicable', 'path': clean_rel, 'diagnostics': []}
+    target = root_path / clean_rel
+    if not target.is_file() or target.is_symlink():
+        return {'status': 'not_applicable', 'path': clean_rel, 'diagnostics': []}
+    suffix = target.suffix.lower()
+    if clean_rel != 'pyproject.toml' and suffix not in {'.py', '.json', '.yaml', '.yml'}:
+        return {'status': 'not_applicable', 'path': clean_rel, 'diagnostics': []}
+    try:
+        report = check_project(
+            root_path,
+            paths=(clean_rel,),
+            reference=reference,
+            allowed_roots=allowed_roots,
+            denied_paths=denied_paths,
+        )
+        return {
+            'status': report['status'],
+            'path': clean_rel,
+            'diagnostics': report.get('diagnostics', [])[:16],
+        }
+    except Exception as exc:
+        return {
+            'status': 'failed',
+            'path': clean_rel,
+            'diagnostics': [{'rule': 'DF-01', 'path': clean_rel, 'detail': str(exc)[:256]}],
+        }

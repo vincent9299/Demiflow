@@ -11,10 +11,10 @@ from pathlib import Path
 import site
 import sys
 
-from .io import ensure_directory, no_symlinks, publish_bytes
-from .platform import bounded_json, content_digest
-from .platform_environment import environment_inventory, read_bounded, regular_file_chunks
-from .schema import ForgeError
+from demiflow.forge.io import ensure_directory, no_symlinks, publish_bytes
+from demiflow.forge.platform import bounded_json, content_digest
+from demiflow.forge.platform_environment import environment_inventory, read_bounded, regular_file_chunks
+from demiflow.forge.schema import ForgeError
 
 SHARED_SOURCES_FORMAT = 'demiflow_workbench_shared_sources_v1'
 SHARED_SOURCES_ENV = 'DEMIFLOW_WORKBENCH_SHARED_SOURCES'
@@ -281,13 +281,13 @@ def probe_environment(
         'import json,sys;from importlib.util import find_spec;from pathlib import Path;'
         'sys.path.insert(0,sys.argv[1]);spec=find_spec("demiflow");'
         'assert spec and spec.origin and Path(spec.origin).resolve() == Path(sys.argv[1])/"demiflow/__init__.py";'
-        'from demiflow.forge.runtime import current_environment;'
+        'from demiflow.forge.runtime.env import current_environment;'
         'payload=json.load(sys.stdin);'
         'data=current_environment(payload["config"],check_conflicts=payload["check_conflicts"],'
         'probe_imports=payload["probe_imports"],strict=payload["strict"]);'
         'print(json.dumps({"format":"dep_probe","data":data}))'
     )
-    from .platform_worker import capture
+    from demiflow.forge.platform_worker import capture
     body = {
         'config': {
             'requirements': list(config.get('requirements') or ()),
@@ -337,7 +337,7 @@ def deployment_modules(root) -> dict | None:
     setting = os.environ.get(SHARED_SOURCES_ENV)
     if not setting:
         return None
-    from .project_io import read_control
+    from demiflow.forge.project_io import read_control
 
     path = Path(setting)
     if not path.is_absolute() or '..' in path.parts or path.is_relative_to(Path(root).absolute()):
@@ -461,7 +461,7 @@ class SharedSourceImports(importlib.abc.MetaPathFinder):
 
 class SharedSources:
     def __init__(self, root, configured, *, dependencies=None):
-        from .dependencies import module_files
+        from demiflow.forge.dependencies import module_files
         root = Path(root).absolute()
         if type(configured) is not dict or len(configured) > MAX_SHARED_MODULES:
             raise ForgeError('Shared Python sources exceed the module budget')
@@ -666,7 +666,7 @@ def install_live_project_imports(
     without needing any lock refresh. Missing declared packages are skipped gracefully so
     partial setup can still run tests while unauthorized external paths are rejected.
     """
-    from .dependencies import inspect_dependencies, module_files
+    from demiflow.forge.dependencies import inspect_dependencies, module_files
     root_path = Path(root).absolute()
     inspected = inspect_dependencies(
         root_path,
@@ -721,7 +721,7 @@ try:
     spec = find_spec('demiflow')
     if spec is None or not spec.origin or Path(spec.origin).resolve() != package_root / '__init__.py':
         raise RuntimeError('DemiFlow package origin changed')
-    from demiflow.forge import runtime as forge_runtime
+    from demiflow.forge.runtime import env as forge_runtime
     if Path(forge_runtime.__file__).resolve() != package_root / 'forge/runtime.py':
         raise RuntimeError('DemiFlow source loader origin changed')
     forge_runtime.install_bound_imports(**binding)
@@ -742,7 +742,7 @@ def create_dependency_snapshot(
     max_snapshots: int = 16,
 ) -> tuple[Path, Path]:
     """Freeze live verified B-class package bytes into an immutable snapshot directory + bootstrap hook."""
-    from .dependencies import module_files
+    from demiflow.forge.dependencies import module_files
     snapshot_base = Path(snapshot_base)
     ensure_directory(snapshot_base)
     snapshot = snapshot_base / bound['digest']
@@ -786,7 +786,7 @@ def launch_confined_python(
     stdin=None,
 ):
     """Launch a verifier-confined business Python subprocess using Forge's sandbox and dependency module paths."""
-    from .dependencies import module_files
+    from demiflow.forge.dependencies import module_files
     from .sandbox import SandboxSpec, launch_sandbox
 
     if sys.platform != 'linux':

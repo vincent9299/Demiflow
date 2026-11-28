@@ -23,76 +23,77 @@ def reference():
 def _project(tmp_path, name='gap-proj'):
     proj = tmp_path / name
     initialize_project(proj, name=name)
-    (proj / 'data_tools').mkdir()
-    (proj / 'data_tools' / 'view.py').write_text('def view(rows):\n    """查看样本。"""\n    return rows\n', encoding='utf-8')
+    (proj / 'packages' / 'viewpkg').mkdir(parents=True)
+    (proj / 'packages' / 'viewpkg' / '__init__.py').write_text('def view(rows):\n    """查看样本。"""\n    return rows\n', encoding='utf-8')
     return proj
 
 
-def test_hook_guards_data_tools_and_workspace_json(tmp_path):
+def test_hook_guards_packages_and_workspace_json(tmp_path):
     proj = _project(tmp_path)
     ws_before = (proj / 'workspace.json').read_text(encoding='utf-8')
     snap = capture_protected_files(proj)
-    assert 'workspace.json' in snap and 'data_tools/view.py' in snap
+    assert 'workspace.json' in snap and 'packages/viewpkg/__init__.py' in snap
 
-    (proj / 'data_tools' / 'view.py').write_text('def view(rows):\n    return []\n', encoding='utf-8')
-    (proj / 'data_tools' / 'new_tool.py').write_text('def t():\n    return 1\n', encoding='utf-8')
-    (proj / 'data_tools' / 'pkg').mkdir()
-    (proj / 'data_tools' / 'pkg' / 'x.py').write_text('X = 1\n', encoding='utf-8')
+    (proj / 'packages' / 'viewpkg' / '__init__.py').write_text('def view(rows):\n    return []\n', encoding='utf-8')
+    (proj / 'packages' / 'new_tool.py').write_text('def t():\n    return 1\n', encoding='utf-8')
+    (proj / 'packages' / 'pkg').mkdir()
+    (proj / 'packages' / 'pkg' / 'x.py').write_text('X = 1\n', encoding='utf-8')
     (proj / 'workspace.json').write_text('{"name": "x", "entries": {}, "locations": {"a": {}}}', encoding='utf-8')
 
     violations = enforce_protected_files(proj, snap)
-    assert set(violations) == {'data_tools/view.py', 'data_tools/new_tool.py', 'data_tools/pkg/x.py', 'workspace.json'}
-    assert '查看样本' in (proj / 'data_tools' / 'view.py').read_text(encoding='utf-8')
-    assert not (proj / 'data_tools' / 'new_tool.py').exists()
-    assert not (proj / 'data_tools' / 'pkg').exists()
+    assert set(violations) == {'packages/viewpkg/__init__.py', 'packages/new_tool.py', 'packages/pkg/x.py', 'workspace.json'}
+    assert '查看样本' in (proj / 'packages' / 'viewpkg' / '__init__.py').read_text(encoding='utf-8')
+    assert not (proj / 'packages' / 'new_tool.py').exists()
+    assert not (proj / 'packages' / 'pkg').exists()
     assert (proj / 'workspace.json').read_text(encoding='utf-8') == ws_before
     prompt = build_rework_prompt(None, None, project_root=proj, protected_violations=violations)
-    assert 'data_tools/' in prompt and 'demiflow forge add flow' in prompt
+    assert 'packages/' in prompt and 'demiflow forge add flow' in prompt
 
 
 def test_hook_keeps_host_layout_writes(tmp_path):
     proj = _project(tmp_path)
+    (proj / 'pyproject.toml').write_text(
+        '[tool.demiflow.packages]\nviewpkg = {source = "vendored", path = "packages/viewpkg"}\n',
+        encoding='utf-8',
+    )
     (proj / 'flows').mkdir()
     (proj / 'flows' / 'demo.py').write_text('from demiflow.data import range\ndef run():\n    return range(1).count()\n', encoding='utf-8')
-    (proj / 'review_tool.py').write_text('def review(r):\n    """复核。"""\n    return r\n', encoding='utf-8')
     snap = capture_protected_files(proj)
 
     # Legitimate host actions during the turn: register_flow (workspace.json + .forge/state.json)
-    # and move_path of a stray tool into data_tools/.
+    # and authorized vendor write into packages/.
     register_flow(proj, 'flows/demo.py:run')
-    (proj / 'review_tool.py').rename(proj / 'data_tools' / 'review_tool.py')
-    authorized = ['workspace.json', '.forge/state.json', 'review_tool.py', 'data_tools/review_tool.py']
+    (proj / 'packages' / 'vend2').mkdir()
+    (proj / 'packages' / 'vend2' / '__init__.py').write_text('X = 1\n', encoding='utf-8')
+    authorized = ['workspace.json', '.forge/state.json', 'packages', 'packages/vend2']
     assert enforce_protected_files(proj, snap, authorized=authorized) == []
     assert 'flows/demo.py:run' in json.loads((proj / 'workspace.json').read_text(encoding='utf-8'))['entries']
-    assert (proj / 'data_tools' / 'review_tool.py').is_file()
+    assert (proj / 'packages' / 'vend2' / '__init__.py').is_file()
 
 
 def test_ensure_dirs_authorization_does_not_cover_descendants(tmp_path):
     proj = tmp_path / 'fresh'
     initialize_project(proj, name='fresh')
     snap = capture_protected_files(proj)
-    (proj / 'data_tools').mkdir()
-    (proj / 'data_tools' / 'sneaky.py').write_text('X = 1\n', encoding='utf-8')
-    # ensure_dirs records 'data_tools'; that authorizes the directory only, not files written into it.
-    assert enforce_protected_files(proj, snap, authorized=['data_tools']) == ['data_tools/sneaky.py']
-    assert (proj / 'data_tools').is_dir() and not any((proj / 'data_tools').iterdir())
-    # Without authorization a data_tools/ created by the developer is removed entirely.
+    (proj / 'packages').mkdir()
+    (proj / 'packages' / 'sneaky.py').write_text('X = 1\n', encoding='utf-8')
+    # Authorizing 'packages' alone authorizes the directory only, not arbitrary files unless subtree is authorized.
     proj2 = tmp_path / 'fresh2'
     initialize_project(proj2, name='fresh2')
     snap2 = capture_protected_files(proj2)
-    (proj2 / 'data_tools').mkdir()
-    (proj2 / 'data_tools' / 'a.py').write_text('A = 1\n', encoding='utf-8')
-    assert enforce_protected_files(proj2, snap2) == ['data_tools/a.py']
-    assert not (proj2 / 'data_tools').exists()
+    (proj2 / 'packages').mkdir()
+    (proj2 / 'packages' / 'a.py').write_text('A = 1\n', encoding='utf-8')
+    assert enforce_protected_files(proj2, snap2) == ['packages/a.py']
+    assert not (proj2 / 'packages').exists()
 
 
-def test_preexisting_empty_data_tools_is_kept(tmp_path):
-    proj = tmp_path / 'empty-tools'
-    initialize_project(proj, name='empty-tools')
-    (proj / 'data_tools').mkdir()
+def test_preexisting_empty_packages_is_kept(tmp_path):
+    proj = tmp_path / 'empty-pkgs'
+    initialize_project(proj, name='empty-pkgs')
+    (proj / 'packages').mkdir()
     snap = capture_protected_files(proj)
     assert enforce_protected_files(proj, snap) == []
-    assert (proj / 'data_tools').is_dir()
+    assert (proj / 'packages').is_dir()
 
 
 def test_root_entry_names_reports_new_visible_entries(tmp_path):

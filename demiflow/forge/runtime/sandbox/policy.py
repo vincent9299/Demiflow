@@ -14,7 +14,7 @@ import sys
 
 from demiflow.forge.project_io import SYSTEM_PRIVATE_PATHS
 from demiflow.forge.project_workspace import scoped_data_location
-from demiflow.forge.sandbox.sandbox import SandboxSpec
+from demiflow.forge.runtime.sandbox.sandbox import SandboxSpec
 
 PROTECTED_PROJECT_NAMES = (
     '.git', '.forge', '.venv', '.env', '.env.local',
@@ -99,10 +99,10 @@ def development_read_scope(root, *, read_roots=(), denied_paths=(), private_home
 def default_runtime_paths(*, executable: str | Path | None = None, project_python: str | Path | None = None,
                           extra_paths=()) -> tuple[str, ...]:
     """Minimal read-only runtime directories required to run Python/Node tools inside the sandbox."""
-    from demiflow.forge.runtime import _probe_runtime_dirs, validate_python_executable
+    from demiflow.forge.runtime.env import _probe_runtime_dirs, validate_python_executable
 
     dirs: set[Path] = {
-        Path(__file__).resolve().parents[3],  # demiflow repo / installed root
+        Path(__file__).resolve().parents[4],  # demiflow repo / installed root
         Path(sys.prefix).resolve(),
         Path(sys.base_prefix).resolve(),
         Path(sys.executable).resolve().parent,

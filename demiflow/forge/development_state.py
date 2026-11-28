@@ -13,7 +13,7 @@ import time
 
 from .io import ensure_directory, no_symlinks, publish_bytes
 from .platform import content_digest, bounded_json
-from .project_io import read_control, write_control
+from .project_io import physical_root, read_control, write_control
 from .schema import ForgeError
 
 

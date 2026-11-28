@@ -20,7 +20,7 @@ import sys
 from packaging.requirements import InvalidRequirement, Requirement
 
 from . import operation_budget
-from .development_state import physical_root
+from .project_io import physical_root
 from .io import atomic_write_text, ensure_directory, no_symlinks, publish_bytes
 from .platform import content_digest
 from .platform_environment import read_bounded
@@ -44,8 +44,8 @@ FILE_BYTES = 512 * 1024
 MAX_REQUIREMENTS = 256
 
 _RESERVED = frozenset({
-    'demiflow', 'flows', 'operators', 'data_tools', 'tests', 'prompts', 'configs',
-    'packages', 'notebooks', 'workflows', 'sitecustomize', 'usercustomize',
+    'demiflow', 'flows', 'operators', 'tests', 'prompts', 'configs',
+    'packages', 'workflows', 'sitecustomize', 'usercustomize',
 })
 _IGNORED_DIRS = frozenset({'__pycache__'})
 _PRIVATE_SEGMENTS = frozenset({
@@ -131,11 +131,12 @@ def authorize_external_path(project_root: Path, target: Path, *, allowed_roots=N
 
 
 def declaration(root) -> dict | None:
-    """Read the opted-in dependency declaration from pyproject.toml.
+    """Read the project dependency declaration from pyproject.toml.
 
-    Projects without a ``[tool.demiflow.packages]`` table keep their legacy behavior
-    (returns ``None``). Projects using only A-class installed dependencies can opt in
-    with an empty ``[tool.demiflow.packages]`` table.
+    Projects declaring either ``[project].dependencies`` (A-class installed packages)
+    or ``[tool.demiflow.packages]`` (B-class source packages) activate dependency
+    management independently without requiring an empty ``[tool.demiflow.packages]``
+    table. Legacy ``pyproject.toml`` files with neither section return ``None``.
     """
     root = no_symlinks(Path(root).absolute())
     pyproject = root / 'pyproject.toml'
@@ -153,18 +154,21 @@ def declaration(root) -> dict | None:
         text = raw.decode('utf-8')
         value = tomllib.loads(text)
     except (UnicodeError, ValueError, RecursionError) as error:
-        if b'tool.demiflow.packages' not in raw and not (root / 'packages').exists():
+        if (b'tool.demiflow.packages' not in raw and b'dependencies' not in raw
+                and not (root / 'packages').exists()):
             return None
         raise ForgeError('Invalid dependency declaration in pyproject.toml') from error
     tools = value.get('tool', {})
     forge = tools.get('demiflow', {}) if isinstance(tools, dict) else {}
-    if not isinstance(forge, dict) or 'packages' not in forge:
+    has_packages = isinstance(forge, dict) and 'packages' in forge
+    project = value.get('project', {})
+    has_requirements = isinstance(project, dict) and 'dependencies' in project
+    if not has_packages and not has_requirements:
         return None
-    packages = forge['packages']
+    packages = forge['packages'] if has_packages else {}
     if type(packages) is not dict or len(packages) > MAX_PACKAGES:
         raise ForgeError(f'Expected at most {MAX_PACKAGES} packages in [tool.demiflow.packages]')
-    project = value.get('project', {})
-    requirements = project.get('dependencies', []) if isinstance(project, dict) else []
+    requirements = project['dependencies'] if has_requirements else []
     if type(requirements) is not list or len(requirements) > MAX_REQUIREMENTS:
         raise ForgeError('Invalid [project].dependencies')
     normalized_reqs = []
@@ -580,7 +584,7 @@ def inspect_dependencies(
     needs_env_check = bool(config['requirements'] or config['packages'] or probe_imports)
     if check_environment:
         if python:
-            from .runtime import probe_environment
+            from .runtime.env.interpreter import probe_environment
             probe_cfg = dict(
                 requirements=config['requirements'],
                 platform_requirements=_requirements_with_platform(config),
@@ -685,7 +689,7 @@ def binding(
         }
         environment = None
         if python and require_environment:
-            from .runtime import probe_environment
+            from .runtime.env.interpreter import probe_environment
             probed = probe_environment(
                 python,
                 dict(requirements=config['requirements'], platform_requirements=_requirements_with_platform(config),
@@ -752,7 +756,7 @@ def vendor(root, name: str, source, *, allowed_roots=None, denied_paths=()) -> d
     root = no_symlinks(Path(root).absolute())
     config = declaration(root)
     if config is None:
-        raise ForgeError('Declare [tool.demiflow.packages] in pyproject.toml first')
+        raise ForgeError('Declare [project].dependencies or [tool.demiflow.packages] in pyproject.toml first')
     if name not in config['packages']:
         raise ForgeError(f'Package {name!r} is not declared in [tool.demiflow.packages]', code='not_found')
     item = config['packages'][name]
@@ -832,7 +836,7 @@ def vendor(root, name: str, source, *, allowed_roots=None, denied_paths=()) -> d
             os.replace(staging, target)
             if moved_existing:
                 shutil.rmtree(backup, ignore_errors=True)
-            from .project_guard import record_authorized_tree_write
+            from .project_io import record_authorized_tree_write
             record_authorized_tree_write(root, 'packages')
             record_authorized_tree_write(root, f'packages/{name}')
         except BaseException:
@@ -1307,7 +1311,7 @@ def remove(root, name: str) -> dict:
             if removed_declaration:
                 _write_declaration(pyproject, config['raw'], updated_text)
         if has_managed_files:
-            from .project_guard import record_authorized_tree_write
+            from .project_io import record_authorized_tree_write
             record_authorized_tree_write(root, 'packages')
             record_authorized_tree_write(root, f'packages/{name}')
     return dict(
@@ -1327,7 +1331,7 @@ def list_dependencies(root, *, python=None, allowed_roots=None, denied_paths=())
         allowed_roots=allowed_roots,
         denied_paths=denied_paths,
         check_imports=False,
-        check_environment=bool(python),
+        check_environment=True,
         allow_partial=True,
     )
     if not inspected['declared']:
@@ -1378,7 +1382,7 @@ def verify(root, *, python=None, allowed_roots=None, denied_paths=()) -> dict:
         allowed_roots=allowed_roots,
         denied_paths=denied_paths,
         check_imports=True,
-        check_environment=bool(python),
+        check_environment=True,
         allow_partial=True,
     )
     if not inspected['declared']:
@@ -1423,11 +1427,11 @@ def verify(root, *, python=None, allowed_roots=None, denied_paths=()) -> dict:
 
 def install(root, python) -> dict:
     """Install declared A-class requirements into an explicit separate user-managed Python environment."""
-    from .runtime import probe_environment
+    from .runtime.env.interpreter import probe_environment
     root = no_symlinks(Path(root).absolute())
     config = declaration(root)
     if config is None:
-        raise ForgeError('Declare [tool.demiflow.packages] in pyproject.toml first')
+        raise ForgeError('Declare [project].dependencies or [tool.demiflow.packages] in pyproject.toml first')
     with control_lock(root):
         identity = probe_environment(python, config, identity_only=True)
         prefix = Path(identity['prefix']).resolve()

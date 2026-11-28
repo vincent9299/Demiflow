@@ -32,7 +32,7 @@ from demiflow.forge.project import (
 )
 from demiflow.forge.project_bindings import table_binding as local_table_binding, table_identity
 from demiflow.forge.project_io import control_lock, identifier, read_control, relative_path, write_control
-from demiflow.forge.runtime import source_digest
+from demiflow.forge.runtime.env import source_digest
 from demiflow.forge.schema import ForgeError
 
 
@@ -273,7 +273,7 @@ def inspect_flow(root, entry, *, table_resolver, params, save=True, limits=None,
 
     root, value, snapshot = load_workspace(root)
     if dependencies is DEPENDENCIES_UNSET:
-        from demiflow.forge.dependencies import binding as dependency_binding
+        from demiflow.forge.runtime.env import binding as dependency_binding
         dependencies = dependency_binding(root, allowed_roots=allowed_roots, denied_paths=denied_paths)
     snapshot = current_platform_snapshot(snapshot)
     path = validate_parameter_path(root, params) if isinstance(params, str) else None
@@ -330,7 +330,7 @@ def report_status(root, digest, *, table_resolver, platform_check=True, verify_d
             checks.append(dict(kind=kind, subject=subject, outcome=outcome, reason_code=code))
 
     if verify_dependencies and 'project_dependencies' in binding:
-        from demiflow.forge.dependencies import binding as dependency_binding
+        from demiflow.forge.runtime.env import binding as dependency_binding
 
         def current_dependency_digest():
             live = dependency_binding(root, allowed_roots=allowed_roots, denied_paths=denied_paths)

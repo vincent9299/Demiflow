@@ -71,7 +71,7 @@ def run_operation(name, root, *, _pass_fds=(), _authority=None, _source_modules=
     if _authority is not None:
         request['bootstrap'] = _authority
     if name == 'run_prepare':
-        from demiflow.forge.runtime import deployment_modules
+        from demiflow.forge.runtime.env import deployment_modules
         _source_modules = deployment_modules(root_path)
     if name == 'native_submission_inspect' and _dependencies is not None:
         request.pop('bootstrap', None)
@@ -83,7 +83,7 @@ def run_operation(name, root, *, _pass_fds=(), _authority=None, _source_modules=
     business = name == 'native_submission_inspect' and _dependencies is not None
     python = sys.executable
     if business:
-        from demiflow.forge.runtime import launch_confined_python, verify_interpreter
+        from demiflow.forge.runtime.env import launch_confined_python, verify_interpreter
         interpreter = _dependencies['environment']['interpreter']
         python = verify_interpreter(interpreter)
     argv = [python, '-I', '-B', str(Path(__file__).resolve())]
@@ -291,7 +291,7 @@ def main():
     if confined:
         if request['operation'] != 'native_submission_inspect' or 'bootstrap' in request:
             raise ValueError('Only fixed business inspection may use the project worker')
-        from demiflow.forge.runtime import current_environment
+        from demiflow.forge.runtime.env import current_environment
         locked = request['dependencies']
         if current_environment(locked, check_conflicts=True, strict=True) != locked['environment']:
             raise ValueError('Project Python changed after dependency verification')

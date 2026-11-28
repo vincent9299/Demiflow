@@ -3,8 +3,7 @@ import json
 import pytest
 
 from demiflow.forge.pipeline_check import check_project
-from demiflow.forge.project import initialize_project, register_flow
-from demiflow.forge.bridge.tools import run_project_layout as _run_project_layout
+from demiflow.forge.project import initialize_project, register_flow, run_project_layout as _run_project_layout
 
 
 def _make_clean_project(root):
@@ -13,7 +12,6 @@ def _make_clean_project(root):
     (root / 'operators').mkdir(exist_ok=True)
     (root / 'prompts').mkdir(exist_ok=True)
     (root / 'configs').mkdir(exist_ok=True)
-    (root / 'data_tools').mkdir(exist_ok=True)
     (root / 'notebooks').mkdir(exist_ok=True)
     (root / 'data').mkdir(exist_ok=True)
     (root / 'runs' / 'historical_20260101').mkdir(parents=True, exist_ok=True)
@@ -36,11 +34,6 @@ def _make_clean_project(root):
         'def extra(row):\n'
         '    """Standalone declared operator."""\n'
         '    return row\n'
-    )
-    (root / 'data_tools' / 'viewer.py').write_text(
-        '__demiflow_data_tools__ = {"show": "view"}\n'
-        'def show(rows):\n'
-        '    return rows\n'
     )
     (root / 'notebooks' / 'explore.ipynb').write_text('{"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}\n')
     (root / 'flows' / 'demo.py').write_text(
@@ -81,6 +74,7 @@ def test_messy_project_fails_every_df02_hygiene_category(tmp_path):
     (root / 'flows' / 'dead_flow.py').write_text('def run():\n    return 1\n')
     (root / 'operators' / 'notebook_helper.py').write_text('def view_it():\n    return 1\n')
     (root / 'operators' / 'template.html').write_text('<div>hi</div>\n')
+    (root / 'data_tools').mkdir(exist_ok=True)
     (root / 'data_tools' / 'undeclared.py').write_text('def helper():\n    return 1\n')
     (root / 'configs' / 'unused_exp.json').write_text('{"x": 1}\n')
     (root / 'configs' / 'old_batch').mkdir()
@@ -105,7 +99,7 @@ def test_messy_project_fails_every_df02_hygiene_category(tmp_path):
     assert 'flows/dead_flow.py' in flagged_paths
     assert 'operators/notebook_helper.py' in flagged_paths
     assert 'operators/template.html' in flagged_paths
-    assert 'data_tools/undeclared.py' in flagged_paths
+    assert 'data_tools' in flagged_paths
     assert 'configs/unused_exp.json' in flagged_paths
     assert 'configs/old_batch' in flagged_paths  # collapsed to directory
     assert 'prompts/obsolete.yaml' in flagged_paths
@@ -356,10 +350,10 @@ def test_hygiene_flags_internal_demiflow_and_cross_project_imports(tmp_path):
         'def wrap(row):\n'
         '    return f()\n'
     )
-    (root / 'data_tools' / 'cross_tool.py').write_text(
+    (root / 'operators' / 'cross_op2.py').write_text(
         'from pipelines.sibling_proj.operators import x\n'
-        '__demiflow_data_tools__ = {"view": "view"}\n'
-        'def view():\n'
+        '__demiflow_operators__ = ["view"]\n'
+        'def view(row):\n'
         '    return x\n'
     )
 
@@ -369,7 +363,7 @@ def test_hygiene_flags_internal_demiflow_and_cross_project_imports(tmp_path):
     assert 'operators/bad_sdk.py' in flagged and 'demiflow.execution.artifacts' in flagged['operators/bad_sdk.py']
     assert 'tests/test_bad_sdk.py' in flagged and 'demiflow.execution.plan_capture' in flagged['tests/test_bad_sdk.py']
     assert 'operators/cross_op.py' in flagged and 'other_domain.sub.operators.helper' in flagged['operators/cross_op.py']
-    assert 'data_tools/cross_tool.py' in flagged and 'pipelines.sibling_proj.operators' in flagged['data_tools/cross_tool.py']
+    assert 'operators/cross_op2.py' in flagged and 'pipelines.sibling_proj.operators' in flagged['operators/cross_op2.py']
     assert 'operators/clean_sdk.py' not in flagged
 
 

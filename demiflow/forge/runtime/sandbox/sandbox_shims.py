@@ -24,9 +24,9 @@ import shutil
 import sys
 import tempfile
 
+from demiflow.forge.runtime.env import deployment_modules, validate_python_executable
 from demiflow.forge.io import no_symlinks
 from demiflow.forge.platform_environment import read_bounded
-from demiflow.forge.runtime import deployment_modules, validate_python_executable
 from demiflow.forge.schema import ForgeError
 
 
@@ -44,8 +44,8 @@ def read_runtime_config(root):
     except (OSError, ValueError) as exc:
         raise ForgeError('Cannot read the Forge runtime configuration', code='operation_rejected') from exc
     if not isinstance(config, dict) or config.get('root') != str(root):
-        raise ForgeError('Forge runtime configuration belongs to another project. Use the current project root. '
-                         'If list_registered_projects is available, it lists other registered projects and their Flows.',
+        raise ForgeError('Forge runtime configuration belongs to another project. Use the current project root, '
+                         'or run `demiflow forge projects --root .` to inspect other registered projects.',
                          code='operation_rejected')
     read_policy = config.get('read_policy')
     if read_policy is not None and read_policy not in {'inherit_os', 'scoped'}:
@@ -77,79 +77,26 @@ args = sys.argv[5:]
 if not args or args[0] != 'forge':
     sys.stderr.write('开发沙箱仅放行 `demiflow forge ...` 子命令。\\n')
     raise SystemExit(2)
-if mode == 'restricted' and len(args) >= 2 and args[1] in {'review', 'develop'}:
-    sys.stderr.write(
-        '工作台受限沙箱内的独立评审由宿主自动执行（或调用 request_pipeline_review 工具），'
-        '请勿在沙箱内直接运行 `demiflow forge review`。\\n'
-    )
+if mode == 'restricted' and len(args) >= 2 and args[1] in {'develop', 'session'}:
+    sys.stderr.write('受限开发沙箱内禁止嵌套启动新的 `demiflow forge session/develop` 会话。\\n')
     raise SystemExit(2)
 if mode == 'restricted' and len(args) >= 2 and args[1] == 'init':
     sys.stderr.write(
-        '工作台受限沙箱内 `.forge/` 与 `workspace.json` 由宿主受控管理，请勿直接运行 `demiflow forge init`；'
-        '如需创建缺失的标准目录、登记 Flow 入口或编排声明，请调用宿主工具 `manage_project_layout`。\\n'
+        '受限开发沙箱内 `.forge/` 与 `workspace.json` 由宿主受控维护，请勿直接运行 `demiflow forge init`；'
+        '创建标准目录或登记入口请使用 `demiflow forge layout ...` 或 `demiflow forge add flow/workflow --register`。\\n'
     )
     raise SystemExit(2)
 
 os.environ['DEMIFLOW_FORGE_RUNTIME_CONFIG'] = runtime_cfg
+os.environ['DEMIFLOW_FORGE_CONTROL_BINDING'] = dep_binding_path
 sys.path.insert(0, sdk_root)
 
-if mode == 'restricted' and len(args) >= 2 and args[1] == 'dep':
-    sub = args[2] if len(args) >= 3 else ''
-    if sub == 'install':
-        sys.stderr.write(
-            '受限开发沙箱保持离线；安装 A 类环境依赖须由受信项目所有者在终端显式执行 '
-            '`demiflow forge dep install --root <PROJECT> --python <PYTHON>`。\\n'
-        )
-        raise SystemExit(2)
-    if sub in {'vendor', 'remove'}:
-        from demiflow.forge.control_client import call
-        as_json = '--json' in args[3:]
-        positionals = []
-        i = 3
-        while i < len(args):
-            tok = args[i]
-            if tok == '--json':
-                i += 1
-                continue
-            if tok in {'--root', '--python'}:
-                i += 2
-                continue
-            if tok.startswith('--root=') or tok.startswith('--python='):
-                i += 1
-                continue
-            if tok in {'-h', '--help'}:
-                positionals = None
-                break
-            if tok.startswith('-'):
-                sys.stderr.write(f'Unsupported option for dep {sub}: {tok}\\n')
-                raise SystemExit(2)
-            positionals.append(tok)
-            i += 1
-        if positionals is not None:
-            if sub == 'vendor':
-                if len(positionals) != 2:
-                    sys.stderr.write('Usage: demiflow forge dep vendor NAME SOURCE --root DIR [--json]\\n')
-                    raise SystemExit(2)
-                payload = {'action': 'vendor', 'name': positionals[0], 'source': str(Path(positionals[1]).absolute())}
-            else:
-                if len(positionals) != 1:
-                    sys.stderr.write('Usage: demiflow forge dep remove NAME --root DIR [--json]\\n')
-                    raise SystemExit(2)
-                payload = {'action': 'remove', 'name': positionals[0]}
-            try:
-                binding_file = Path(dep_binding_path)
-                if not binding_file.is_file():
-                    raise ValueError('Active host control channel is unavailable for dep updates')
-                token, tid, epoch = json.loads(binding_file.read_text(encoding='utf-8'))
-                if not token or not tid or not epoch:
-                    raise ValueError('Active host control channel is inactive')
-                answer = call('', token, tid, epoch, 'forge/dep', payload)
-            except Exception as exc:
-                err = {'status': 'failed', 'diagnostics': [{'code': 'operation_rejected', 'detail': str(exc)}]}
-                sys.stdout.write(json.dumps(err, ensure_ascii=False, indent=None if as_json else 2) + '\\n')
-                raise SystemExit(1)
-            sys.stdout.write(json.dumps(answer, ensure_ascii=False, indent=None if as_json else 2) + '\\n')
-            raise SystemExit(0)
+if mode == 'restricted' and len(args) >= 3 and args[1] == 'dep' and args[2] == 'install':
+    sys.stderr.write(
+        '受限开发沙箱保持离线；安装 A 类环境依赖须由受信项目所有者在终端显式执行 '
+        '`demiflow forge dep install --root <PROJECT> --python <PYTHON>`。\\n'
+    )
+    raise SystemExit(2)
 
 import click
 from demiflow.forge.cli import register
@@ -293,7 +240,7 @@ def _install():
     #    vendoring/removing packages takes effect on the very next python/pytest call.
     if project_root is not None and sdk_root and (project_root / 'pyproject.toml').is_file():
         try:
-            from demiflow.forge.runtime import install_live_project_imports
+            from demiflow.forge.runtime.env import install_live_project_imports
             install_live_project_imports(
                 project_root,
                 allowed_roots=allowed_read_roots,

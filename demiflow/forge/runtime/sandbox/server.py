@@ -1,4 +1,4 @@
-"""Authenticated Unix-socket control bridge server owned by Forge."""
+"""Authenticated Unix-socket sandbox control channel owned by Forge (`forge.sandbox`)."""
 from __future__ import annotations
 
 from contextlib import nullcontext
@@ -7,19 +7,20 @@ import os
 from pathlib import Path
 import secrets
 import socket
-import sys
 import tempfile
 import threading
 
 from .common import decode, reject, wire
-from .tools import CATALOG_TOOL, INPUT_TOOL, PROJECT_LAYOUT_TOOL, REVIEW_TOOL, run_project_layout
 
 
 class BridgeServer:
-    """Bounded control IPC owned by Forge and hosted by either Forge CLI or Workbench.
+    """Bounded turn-scoped control IPC owned by Forge for sandboxed CLI subcommands.
 
-    The MCP subprocess or sandbox shim receives only an endpoint and one-turn capability token.
-    Every request is verified against token, turn_id, epoch, active-turn check, and fixed methods.
+    The sandboxed `demiflow forge` CLI shim receives only a loopback relay endpoint and
+    a one-turn capability token. Every request is verified against token, turn_id, epoch,
+    active-turn check, and fixed Forge CLI RPC methods (`forge/dep`, `forge/layout`,
+    `forge/input`, `forge/projects`, `forge/review`). No MCP server or Workbench-proprietary
+    tool protocol is exposed.
     """
 
     def __init__(self, input_access, *, delivery_review=None, project_root=None, protected_snapshot=None,
@@ -116,24 +117,19 @@ class BridgeServer:
         return self.dispatch(request['method'], request['params'], active)
 
     def dispatch(self, method, params, active):
+        from demiflow.forge.project import run_project_layout
         from demiflow.forge.project_guard import guarded_control_writes
+
         with self.lock:
             if active is None or active is not self.input_access:
                 reject('Development control capability does not match this turn', 'not_found')
             active.require_active()
-            tools = [INPUT_TOOL]
-            if self.delivery_review is not None:
-                tools.append(REVIEW_TOOL)
-            if self.project_root is not None:
-                tools.append(PROJECT_LAYOUT_TOOL)
-            if self.catalog is not None:
-                tools.append(CATALOG_TOOL)
             if method == 'forge/dep':
                 if self.project_root is None:
                     reject('Dependency updates require an active editable project turn', 'operation_rejected')
                 if type(params) is not dict or params.get('action') not in {'vendor', 'remove'}:
                     reject('Unsupported restricted dependency operation', 'invalid_request')
-                from demiflow.forge.dependencies import remove as dep_remove, vendor as dep_vendor
+                from demiflow.forge.runtime.env import remove as dep_remove, vendor as dep_vendor
                 action = params['action']
                 pkg_name = params.get('name')
                 if not isinstance(pkg_name, str) or not pkg_name:
@@ -154,37 +150,39 @@ class BridgeServer:
                     answer = dep_remove(self.project_root, pkg_name)
                     self.authorized_layout_paths.update({'packages', f'packages/{pkg_name}'})
                 return answer
-            if method == 'tools/list' and params == {}:
-                return dict(tools=tools)
-            if (method != 'tools/call' or type(params) is not dict or set(params) != {'name', 'arguments'}
-                    or params['name'] not in [tool['name'] for tool in tools]):
-                reject('Unsupported development control operation')
-            name, arguments = params['name'], params['arguments']
-            if name == PROJECT_LAYOUT_TOOL['name']:
-                action = arguments.get('action') if isinstance(arguments, dict) else None
+            if method == 'forge/layout':
+                if self.project_root is None:
+                    reject('Project layout updates require an active editable project turn', 'operation_rejected')
+                if type(params) is not dict:
+                    reject('Invalid forge/layout parameters', 'invalid_request')
+                action = params.get('action')
                 guard = nullcontext()
                 if action in ('register_workflow', 'register_flow', 'bind_params', 'slim_manifest'):
                     guard = guarded_control_writes(self.project_root, self.protected_snapshot, active.require_active)
                 with guard:
-                    answer = run_project_layout(self.project_root, arguments, allowed_roots=self.allowed_read_roots,
-                                                denied_paths=self.denied_paths)
+                    answer = run_project_layout(
+                        self.project_root,
+                        params,
+                        allowed_roots=self.allowed_read_roots,
+                        denied_paths=self.denied_paths,
+                    )
                 self._record_layout_paths(action, answer)
-            elif name == REVIEW_TOOL['name']:
-                answer = self.delivery_review.request(arguments)
-            elif name == CATALOG_TOOL['name']:
-                answer = self.catalog(arguments)
-        if name == INPUT_TOOL['name']:
-            answer = active.invoke(arguments)
-        return dict(content=[dict(type='text', text=wire(answer, 60000).decode())], isError=False)
-
-    def mcp_server(self, tid, epoch):
-        return dict(
-            name='development-protocol',
-            command=sys.executable,
-            args=['-I', '-B', str(Path(__file__).with_name('mcp_bridge.py')), '--connect',
-                  str(self.path), self.token, tid, epoch],
-            env=[],
-        )
+                return answer
+            if method == 'forge/review':
+                if self.delivery_review is None:
+                    reject('Independent review is not available on this turn', 'operation_rejected')
+                if type(params) is not dict:
+                    reject('Invalid forge/review parameters', 'invalid_request')
+                return self.delivery_review.request(params)
+            if method == 'forge/projects':
+                if self.catalog is None:
+                    reject('Registered project catalog is not configured on this host', 'operation_rejected')
+                if type(params) is not dict:
+                    reject('Invalid forge/projects parameters', 'invalid_request')
+                return self.catalog(params)
+        if method == 'forge/input':
+            return active.invoke(params)
+        reject('Unsupported development control operation')
 
     def _run(self):
         while not self.stopping.is_set():
@@ -225,3 +223,6 @@ class BridgeServer:
             self.directory.rmdir()
         except OSError:
             pass
+
+
+ControlServer = BridgeServer

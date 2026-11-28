@@ -29,7 +29,7 @@ def inspect_submission(root, *, table_resolver, entry, parameters, limits, expli
     from demiflow.forge.pipeline_policy import native_limits
     from demiflow.forge.readonly_guard import enter_readonly
     from demiflow.forge.runs.inspector import material_observer
-    from demiflow.forge.runtime import PythonSources, SharedSources
+    from demiflow.forge.runtime.env import PythonSources, SharedSources
     root, control, platform = ws.load_workspace(root)
     target, symbol = ws.verify_declared_entry(root, control, entry)
     shared = SharedSources(root, {} if source_modules is None else source_modules, dependencies=dependencies)
@@ -157,7 +157,7 @@ def prepare(root, entry, *, parameters, limits, metadata, explicit_limits=None, 
 
 
 def verify_shared_sources(binding, *, sealed_packages=()):
-    from demiflow.forge.runtime import bound_files, source_digest
+    from demiflow.forge.runtime.env import bound_files, source_digest
     for name, origin, _, digest in bound_files(binding):
         if name not in sealed_packages and source_digest(origin) != digest:
             raise ForgeError('Native prepared shared source changed: ' + name, code='conflict')
@@ -165,7 +165,7 @@ def verify_shared_sources(binding, *, sealed_packages=()):
 
 def verify_basis(root, manifest, report, *, sealed_packages=()):
     from demiflow.forge import audit
-    from demiflow.forge.runtime import source_digest
+    from demiflow.forge.runtime.env import source_digest
     root, workspace, platform = ws.load_workspace(root)
     audit.require_scope(ws.check_change_scope(root), expected_scope=manifest.get('change_scope'))
     binding = report['binding']

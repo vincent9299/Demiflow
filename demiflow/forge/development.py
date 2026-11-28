@@ -18,7 +18,7 @@ from .schema import ForgeError, canonical
 
 def has_code_changes(changes):
     """True when at least one non-documentation business code/config file changed."""
-    code_dirs = {'flows', 'operators', 'prompts', 'data_tools', 'configs', 'parameters', 'tests', 'src', 'lib', 'packages'}
+    code_dirs = {'flows', 'operators', 'prompts', 'configs', 'parameters', 'tests', 'src', 'lib', 'packages'}
     code_exts = {'.py', '.yaml', '.yml', '.json', '.toml', '.js', '.ts'}
     for change in changes or ():
         rel = str(change.get('path') or '').lstrip('/')
@@ -57,7 +57,7 @@ def build_rework_prompt(pipeline_checks, review_report, *, project_root=None, pr
     """Construct a bounded, deduplicated structured rework prompt for hard check failures or blocking findings."""
     issues = []
     for rel in (protected_violations or ()):
-        issues.append(f"- [受保护文件钩子] `{rel}` 属于 Forge 受保护范围（`.env*` / `.forge/state.json` / `workspace.json` / `AGENTS.md` / `PIPELINE_SPEC.md` / `packages/` / `data_tools/`），开发助手不能直接修改，钩子已自动还原；登记入口请使用 `demiflow forge add flow --root DIR --register --entry FILE:FUNCTION`，受管源码包请使用 `demiflow forge dep vendor/remove`，其他目录操作查询 `demiflow forge add --help`。保留未获授权的项目规范、环境、受管依赖及数据工具内容。")
+        issues.append(f"- [受保护文件拦截] `{rel}` 属于 Forge 受保护范围（`.env*` / `.forge/state.json` / `workspace.json` / `AGENTS.md` / `PIPELINE_SPEC.md` / `packages/`），开发助手不能直接修改，已自动还原；登记入口请使用 `demiflow forge add flow --root DIR --register --entry FILE:FUNCTION`，受管源码包请使用 `demiflow forge dep vendor/remove`，其他目录操作查询 `demiflow forge layout --help`。保留未获授权的项目规范、环境及受管依赖内容。")
     if isinstance(pipeline_checks, dict):
         for key, label in (('native_flow', '原生数据流检查'), ('project_layout', '项目目录检查')):
             item = pipeline_checks.get(key)

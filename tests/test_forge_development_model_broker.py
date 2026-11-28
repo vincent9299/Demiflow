@@ -1,5 +1,5 @@
 """Fixed model channel protocol and shared-turn quotas, without real model calls."""
-from demiflow.forge.bridge import model_channel as channel_module
+from demiflow.forge.sandbox import model_channel as channel_module
 import json
 from pathlib import Path
 import shutil

@@ -8,9 +8,9 @@
 
 ### DF-02
 
-项目标准角色目录为 `flows/`、`operators/`、`prompts/`、`configs/`、`data_tools/`、`notebooks/`、`workflows/`。每条 Flow 在 `flows/` 定义一个明确入口并在 `workspace.json` 登记；多管线 DAG 编排声明（`format: "demiflow_workflow_v1"`）放在 `workflows/*.json`（可选在 `workspace.json` 的 `workflows` 列表登记，引用其他项目时只能写已注册项目名或工作区 ID，禁止写绝对路径）；共享代码算子放在 `operators/`；版本化的 Prompt 或 Agent 定义放在 `prompts/`；Flow 运行参数与业务/部署配置统一放在 `configs/`；数据探索与分析 Notebook 放在 `notebooks/`（保留原有输出）。业务数据表与默认运行产物统一放在 `data/`（如 `data/<name>.lance`）；可读运行日志放在 `logs/`；Forge 平台内部状态（`.forge/state.json`、SDK 快照、检查报告、运行账本与锁）统一由 `.forge/` 管理（不进 Git，缺失时按当前环境自动重建）。`workspace.json` 仅保留项目可读清单（`name`、`entries` 及可选 `budgets`、`workflows`）。项目根目录保持整洁，只允许标准业务目录、`data/`、`logs/`、`docs/`、`tests/`、`runs/`、可选的 `pyproject.toml` 和经 Forge 校验的 `packages/`，以及隐藏目录，不散落非规范顶层目录、业务配置（`*.json`/`*.yaml`）、Notebook（`*.ipynb`）、运行脚本（`*.py`）或压缩归档包；`flows/`、`operators/`、`configs/`、`prompts/` 仅保留活跃入口、已声明复用模块或有效引用文件；废弃非数据文件应直接删除清理，切勿转存或打包（`.tar.gz`/`.zip`）到 `docs/`（`docs/` 仅存放可读文档与验收证据），而业务数据（`data/`、`runs/`）与 Notebook（`notebooks/*.ipynb`）始终保留。项目源码必须**自包含且仅依赖 DemiFlow 公开 SDK**：`flows/`、`operators/`、`data_tools/` 仅允许依赖 Python 标准库、项目环境中的第三方包、Forge 核验过的已声明源码包、DemiFlow 公开 API（如 `demiflow.data`、`demiflow.objects`、`demiflow.operator_llm`、`demiflow.agent`、`demiflow.execution` 公开门面）及本项目自身模块，**严禁导入 `demiflow.execution.<内部子模块>` 等平台内部实现，严禁跨项目 `import` 其他业务项目的源码目录**。
+项目标准角色目录为 `flows/`、`operators/`、`prompts/`、`configs/`、`workflows/`。每条 Flow 在 `flows/` 定义一个明确入口并在 `workspace.json` 登记；多管线 DAG 编排声明（`format: "demiflow_workflow_v1"`）放在 `workflows/*.json`（可选在 `workspace.json` 的 `workflows` 列表登记，引用其他项目时只能写已注册项目名或工作区 ID，禁止写绝对路径）；共享代码算子放在 `operators/`；版本化的 Prompt 或 Agent 定义放在 `prompts/`；Flow 运行参数与业务/部署配置统一放在 `configs/`；用户探索与分析 Notebook 保留在 `notebooks/`（保留原有输出）。业务数据表与默认运行产物统一放在 `data/`（如 `data/<name>.lance`）；可读运行日志放在 `logs/`；Forge 平台内部状态（`.forge/state.json`、SDK 快照、检查报告、运行账本与锁）统一由 `.forge/` 管理（不进 Git，缺失时按当前环境自动重建）。`workspace.json` 仅保留项目可读清单（`name`、`entries` 及可选 `budgets`、`workflows`）。项目根目录保持整洁，只允许标准业务目录、`notebooks/`、`data/`、`logs/`、`docs/`、`tests/`、`runs/`、可选的 `pyproject.toml` 和经 Forge 校验的 `packages/`，以及隐藏目录，不散落非规范顶层目录、业务配置（`*.json`/`*.yaml`）、Notebook（`*.ipynb`）、运行脚本（`*.py`）或压缩归档包；`flows/`、`operators/`、`configs/`、`prompts/` 仅保留活跃入口、已声明复用模块或有效引用文件；废弃非数据文件应直接删除清理，切勿转存或打包（`.tar.gz`/`.zip`）到 `docs/`（`docs/` 仅存放可读文档与验收证据），而业务数据（`data/`、`runs/`）与 Notebook（`notebooks/*.ipynb`）始终保留。项目源码必须**自包含且仅依赖 DemiFlow 公开 SDK**：`flows/`、`operators/` 仅允许依赖 Python 标准库、项目环境中的第三方包、Forge 核验过的已声明源码包、DemiFlow 公开 API（如 `demiflow.data`、`demiflow.objects`、`demiflow.operator_llm`、`demiflow.agent`、`demiflow.execution` 公开门面）及本项目自身模块，**严禁导入 `demiflow.execution.<内部子模块>` 等平台内部实现，严禁跨项目 `import` 其他业务项目的源码目录**。
 
-**项目依赖声明（`pyproject.toml` 与 `packages/`）**：项目以根目录 `pyproject.toml` 为唯一依赖声明——`[project].dependencies` 声明安装到项目显式 Python 的 A 类分发包，`[tool.demiflow.packages]` 声明 B 类只读外部源码包（`vendored` 置于 `packages/<包名>`，`local_ref` 指向当前沙箱可读的非敏感外部绝对包目录；仅用 A 类包的新项目可用空 `[tool.demiflow.packages]` 表启用）。B 类包必须具备合法顶层包名和 `__init__.py`，仅接纳合规 `.py` 源码（忽略正常 `__pycache__`，拒绝软链、权重、数据、归档、Notebook 及反向导入项目角色目录或 `demiflow`），受单文件 512 KiB、单包 256 文件 / 8 MiB、单项目 16 包 / 512 文件 / 16 MiB 上限约束。使用 `demiflow forge dep vendor / remove / list / verify / install` 管理依赖，`packages/` 目录由 Forge 守护只读，业务代码按普通 `import <包名>` 导入已声明包。
+**项目依赖声明（`pyproject.toml` 与 `packages/`）**：项目以根目录 `pyproject.toml` 为唯一依赖声明——`[project].dependencies` 声明安装到项目显式 Python 的 A 类分发包，`[tool.demiflow.packages]` 声明 B 类只读外部源码包（`vendored` 置于 `packages/<包名>`，`local_ref` 指向当前沙箱可读的非敏感外部绝对包目录；A 类与 B 类各自按声明生效，不要求空 `[tool.demiflow.packages]` 表）。B 类包必须具备合法顶层包名和 `__init__.py`，仅接纳合规 `.py` 源码（忽略正常 `__pycache__`，拒绝软链、权重、数据、归档、二进制及反向导入项目角色目录或 `demiflow`），受单文件 512 KiB、单包 256 文件 / 8 MiB、单项目 16 包 / 512 文件 / 16 MiB 上限约束。使用 `demiflow forge dep vendor / remove / list / verify / install` 管理依赖，`packages/` 目录由 Forge 沙箱守护只读，业务代码按普通 `import <包名>` 导入已声明包。
 
 **参数文件写法（`configs/*.json`）**：直接采用扁平 JSON 键值——输入 Lance 表写 `{"uri": "data/in.lance", "version": 3}`（`version` 可选；项目内写相对路径，外部只读表写绝对路径）；输出 Lance 表写 `{"kind": "output", "uri": "data/out.lance"}`（落在项目 `data/` 下，`mode` 默认 `create`）；本地对象/图片目录直接传规范路径。
 
@@ -19,8 +19,6 @@
 源码目录中的文件和项目声明中已登记的入口分别计数。准备交付的入口显式绑定实际使用的参数。
 
 在模块顶层用 `__demiflow_operators__ = ["normalize"]` 声明可复用的算子函数或可调用的 Actor。尚未接入 Flow 的算子也可声明。用 docstring 说明用途、输入和返回值。
-
-Notebook 使用的可复用代码放在 `data_tools/`（连同配套查看模板资源）。未声明 `__demiflow_data_tools__` 时，模块顶层的公开函数与类默认按 `tool` 自动发现；需要进一步标注细分类别时，可在模块顶层用 `__demiflow_data_tools__` 映射用途，例如 `{"summarize": "analysis", "preview": "view", "review": "annotation", "sample_card": "annotation_component"}`。分析和查看函数返回值、图表或控件。标注入口组合组件，接受用户判断后，按稳定样本标识和数据版本保存结果。目录发现只读取静态声明。项目自写与引入的第三方模块同在「工具」出现；平台发布的通用模块从 `demiflow.data_tools` 导入。
 
 ### DF-03
 
@@ -116,7 +114,7 @@ CLI、可选 Notebook 和后台使用同一入口、同一份实际参数。参�
 }
 ```
 
-`projects` 将别名映射到宿主登记的逻辑项目名或工作区 ID。省略节点的 `project` 表示当前项目。跨项目前在工作台开发回合调用 `list_registered_projects`，核对目标和入口。独立 Forge 检查本地声明时会列出待宿主核实的外部项目。输入声明支持 `type`、`required`、`default`、`description`，类型可选 string、integer、number、boolean、object、array、any。用 `{"$input":"scale"}` 引用已声明输入，这个对象只放一个键。
+`projects` 将别名映射到宿主登记的逻辑项目名或工作区 ID。省略节点的 `project` 表示当前项目。跨项目前可运行 `demiflow forge projects --root .` 核对宿主登记的目标项目和入口。独立 Forge 检查本地声明时会列出待宿主核实的外部项目。输入声明支持 `type`、`required`、`default`、`description`，类型可选 string、integer、number、boolean、object、array、any。用 `{"$input":"scale"}` 引用已声明输入，这个对象只放一个键。
 
 训练和预测优先按公开 Dataset 契约接线。`Dataset.fit(recipe=TrainingRecipe(...))` 把训练交给项目的 trainer，回调上报各步权重文件。图内用 `checkpoints.select(...).predict(on=holdout)` 选择模型并预测，业务推理由 `PredictorSpec` 描述。拆成多个 Flow 时，通过编排引用训练交付的模型及上游提交的表版本，保留模型身份和数据来源。
 
@@ -132,4 +130,4 @@ CLI、可选 Notebook 和后台使用同一入口、同一份实际参数。参�
 | WF-06 | 调度时解析上游已提交的表或模型产物，核实名称、版本和文件 |
 | WF-07 | 声明路径或项目引用非法，例如用宿主绝对路径指代外部项目 |
 
-使用 `demiflow forge check --root . --path workflows/demo.json` 检查。独立终端用 `demiflow forge add workflow --root . --register --path workflows/demo.json` 登记。工作台开发回合使用宿主的 `manage_project_layout`，操作为 `register_workflow`。
+使用 `demiflow forge check --root . --path workflows/demo.json` 检查，统一用 `demiflow forge add workflow --root . --register --path workflows/demo.json` 登记。

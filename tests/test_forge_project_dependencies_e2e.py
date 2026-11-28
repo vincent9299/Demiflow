@@ -291,7 +291,7 @@ def test_sandbox_landlock_live_local_ref_and_bridge_vendor_remove(tmp_path):
     if sys.platform != 'linux' or landlock_abi() < 1 or not backend_readiness()['available']:
         pytest.skip('Linux Landlock sandbox required')
 
-    from demiflow.forge.bridge.server import BridgeServer
+    from demiflow.forge.sandbox.server import BridgeServer
     from demiflow.workbench.conversations.execution import runtime_paths
     from demiflow.workbench.conversations.worker import sandbox_spec
 
@@ -1433,7 +1433,7 @@ def test_workbench_run_prepare_preserves_operator_graph_source_locations(tmp_pat
 
 def test_http_routing_owned_by_workbench_not_forge():
     """Forge run_tools owns semantic specs only; Workbench owns HTTP routing & query decoding."""
-    from demiflow.forge.bridge import run_tools
+    from demiflow.forge.sandbox import run_tools
     from demiflow.workbench.runs import http as wb_http
 
     for forbidden in ('HTTP_GET', 'HTTP_POST', 'http_arguments'):
@@ -1451,7 +1451,7 @@ def test_visibility_decoupled_from_dependencies_and_no_workbench_read_roots_conf
     """Visibility belongs strictly to the sandbox; Workbench needs no read_roots config and pyproject.toml never flips read_policy."""
     import threading
     from urllib import error as urlerror, request as urlreq
-    from demiflow.forge.bridge.server import BridgeServer
+    from demiflow.forge.sandbox.server import BridgeServer
     from demiflow.forge.sandbox import (
         SandboxShims,
         backend_readiness,
@@ -1559,13 +1559,20 @@ def test_visibility_decoupled_from_dependencies_and_no_workbench_read_roots_conf
                 'assert v_ok.returncode == 0, (v_ok.stdout, v_ok.stderr)\n'
                 'v_bad = subprocess.run(["demiflow", "forge", "dep", "vendor", "leaked_pkg", str(secret), "--root", str(root), "--json"], capture_output=True, text=True)\n'
                 'assert v_bad.returncode != 0, (v_bad.stdout, v_bad.stderr)\n'
-                # Simulate an unauthorized direct edit in packages/; Forge post-turn guard must clean it up.
-                '(root / "packages" / "hack.py").write_text("unauthorized")\n'
+                # Direct edit in packages/ MUST be blocked at OS level inside restricted sandbox (T-046).
+                'try:\n'
+                '    (root / "packages" / "hack.py").write_text("unauthorized")\n'
+                'except PermissionError:\n'
+                '    pass\n'
+                'else:\n'
+                '    raise AssertionError("Direct write to packages/ inside restricted sandbox was not blocked!")\n'
             )
             env = {'PATH': f'{shims.bin}:/usr/bin:/bin', 'LANG': 'C.UTF-8'}
             proc = launch_sandbox([sys.executable, '-c', script], spec=live_spec, env=env, cwd=str(proj), control_socket=bridge.path)
             out, err = proc.communicate(timeout=30)
             assert proc.returncode == 0, (out.decode('utf-8', 'replace'), err.decode('utf-8', 'replace'))
+            # Also verify post-turn guard cleans up any out-of-band / trusted_local unauthorized write while keeping bridge writes!
+            (proj / 'packages' / 'hack.py').write_text('unauthorized', encoding='utf-8')
             authorized_paths = bridge.finish_turn()
             violations = enforce_protected_files(proj, before_guard, authorized=authorized_paths)
             assert 'packages/hack.py' in violations

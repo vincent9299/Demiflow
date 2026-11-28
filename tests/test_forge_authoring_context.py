@@ -6,9 +6,8 @@ import json
 import pytest
 
 from demiflow.forge.api_reference import build_reference
-from demiflow.forge.context import build_context, render_context
+from demiflow.forge.context import assemble, build_context, render_context
 from demiflow.forge.schema import ForgeError
-from demiflow.forge.bridge.agent_context import assemble
 from demiflow.workbench.conversations.policy import Limits
 
 
@@ -80,7 +79,7 @@ def test_context_and_workbench_read_same_project_and_protect_paths(tmp_path, ref
 def test_restricted_context_uses_only_the_turns_dependency_read_scope(tmp_path, reference, monkeypatch):
     from click.testing import CliRunner
     from demiflow.cli import main
-    from demiflow.forge.bridge.common import digest
+    from demiflow.forge.sandbox.common import digest
 
     root = tmp_path / 'project'
     root.mkdir()
@@ -123,7 +122,7 @@ def test_restricted_context_uses_only_the_turns_dependency_read_scope(tmp_path, 
     config.write_text(json.dumps(dict(root=str(root), execution_mode='restricted')))
     assert build_context(root, reference=reference)['project_dependencies']['packages'] == {}
     config.write_text(json.dumps(dict(root=str(tmp_path / 'another-project'), execution_mode='restricted')))
-    with pytest.raises(ForgeError, match='another project.*list_registered_projects'):
+    with pytest.raises(ForgeError, match='another project.*demiflow forge projects'):
         build_context(root, reference=reference)
 
 

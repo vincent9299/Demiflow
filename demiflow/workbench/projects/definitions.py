@@ -11,7 +11,7 @@ import re
 import subprocess
 import yaml
 
-from demiflow.forge.definition_exports import DATA_TOOL_EXPORT, OPERATOR_EXPORT, data_tool_semantics, exports
+from demiflow.forge.definition_exports import DEFINITIONS, OPERATOR_EXPORT, exports
 from demiflow.forge.platform import bounded_json, content_digest
 from demiflow.forge.platform_environment import read_bounded
 from demiflow.forge.schema import ForgeError
@@ -22,7 +22,62 @@ from ..operator_references import direct_references
 from ..definition_contracts import signature, code_definition, prompt_definition
 
 MAX_SOURCE = 512 * 1024
+DATA_TOOL_EXPORT = '__demiflow_data_tools__'
+_DATA_TOOL_ROLES = ('tool', 'analysis', 'view', 'annotation', 'annotation_component')
+_DATA_TOOL_SEMANTIC_KEYS = {'kind', 'title', 'summary', 'when_to_use'}
 
+
+def _parse_data_tool_entry(node):
+    if isinstance(node, ast.Constant) and node.value in _DATA_TOOL_ROLES:
+        return {'kind': node.value}
+    if isinstance(node, ast.Dict):
+        meta = {}
+        for k, v in zip(node.keys, node.values):
+            if not isinstance(k, ast.Constant) or k.value not in _DATA_TOOL_SEMANTIC_KEYS:
+                raise ValueError(f'{DATA_TOOL_EXPORT} 语义声明仅支持字段：{", ".join(sorted(_DATA_TOOL_SEMANTIC_KEYS))}。')
+            if not isinstance(v, ast.Constant) or type(v.value) is not str:
+                raise ValueError(f'{DATA_TOOL_EXPORT} 的 {k.value} 需要是字符串常量。')
+            meta[k.value] = v.value.strip()[:256]
+        if meta.get('kind') not in _DATA_TOOL_ROLES:
+            raise ValueError(f'{DATA_TOOL_EXPORT} 的类别应为 tool、analysis、view、annotation 或 annotation_component。')
+        return meta
+    raise ValueError(f'{DATA_TOOL_EXPORT} 的类别应为 tool、analysis、view、annotation 或 annotation_component，或包含 kind/title/summary/when_to_use 的静态字典。')
+
+
+def _parse_data_tool_exports(tree):
+    names = None
+    semantics = {}
+    symbols = {}
+    for statement in tree.body:
+        if isinstance(statement, DEFINITIONS):
+            symbols.setdefault(statement.name, []).append(statement)
+        if not isinstance(statement, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            continue
+        targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+        if not any(isinstance(t, ast.Name) and t.id == DATA_TOOL_EXPORT for t in targets):
+            continue
+        if names is not None or len(targets) != 1 or isinstance(statement, ast.AugAssign):
+            raise ValueError(f'{DATA_TOOL_EXPORT} 必须在模块顶层一次性声明。')
+        value = statement.value
+        if isinstance(value, ast.Dict):
+            members = [(key, _parse_data_tool_entry(role)) for key, role in zip(value.keys, value.values)]
+        elif isinstance(value, (ast.List, ast.Tuple)):
+            members = [(entry, {'kind': 'view'}) for entry in value.elts]
+        else:
+            raise ValueError(f'{DATA_TOOL_EXPORT} 需要使用静态声明列出公开名称。')
+        names = {}
+        for entry, meta in members:
+            if not isinstance(entry, ast.Constant) or type(entry.value) is not str:
+                raise ValueError(f'{DATA_TOOL_EXPORT} 的成员需要是名称字符串。')
+            name = entry.value
+            if not name.isidentifier() or name.startswith('_') or name in names:
+                raise ValueError(f'{DATA_TOOL_EXPORT} 的名称无效或重复：{name[:80]}')
+            names[name] = meta['kind']
+            semantics[name] = meta
+    for name in sorted(names or ()):
+        if len(symbols.get(name, [])) != 1:
+            raise ValueError(f'{DATA_TOOL_EXPORT} 找不到唯一本地函数或类：{name}')
+    return names, semantics
 
 
 def _safe_tree(raw):
@@ -36,8 +91,10 @@ def _items(path, raw, kind):
     text = raw.decode('utf-8')
     if kind in ('code', 'data_tool'):
         tree = _safe_tree(text)
-        public = exports(tree, DATA_TOOL_EXPORT if kind == 'data_tool' else OPERATOR_EXPORT)
-        semantics = data_tool_semantics(tree) if kind == 'data_tool' else {}
+        if kind == 'data_tool':
+            public, semantics = _parse_data_tool_exports(tree)
+        else:
+            public, semantics = exports(tree, OPERATOR_EXPORT), {}
         lines = text.splitlines(keepends=True)
         module_summary = (ast.get_docstring(tree) or '').partition('\n\n')[0][:512]
         for node in tree.body:

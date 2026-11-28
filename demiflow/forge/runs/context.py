@@ -159,7 +159,7 @@ def query(root, run_id, *, attempt=None, logs=False, offset=0, max_bytes=MAX_BYT
             or type(max_bytes) is not int or not 4096 <= max_bytes <= MAX_BYTES):
         raise ForgeError('Invalid context budget or log selector', code='invalid_request')
     from demiflow.forge import operation_budget
-    from demiflow.forge.bridge import run_tools as tools
+    from demiflow.forge.runtime.sandbox import run_tools as tools
     from demiflow.forge.runs import manager as run_manager
     root = Path(root).absolute()
     authority = authority if authority is not None else LocalAuthority(str(root))

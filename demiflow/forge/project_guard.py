@@ -9,7 +9,7 @@ import stat
 from .io import no_symlinks, publish_bytes
 from .platform import bounded_json
 from .platform_environment import read_bounded
-from .project_io import read_control
+from .project_io import CONTROL_ENV, _CONTROL_FILES, guarded_control_writes, physical_root, publish_project_control, read_control, record_authorized_tree_write
 from .schema import ForgeError
 
 CONTROL_ENV = 'DEMIFLOW_FORGE_CONTROL_WRITES'
@@ -50,7 +50,7 @@ def guarded_control_writes(root, snapshot, authorize):
 
 def prepare_control_writes(root, path, nonce):
     """Record the original control bytes in the current private author interval."""
-    from .development_state import physical_root
+    from .project_io import physical_root
     files = {}
     for name in _CONTROL_FILES:
         target = no_symlinks(Path(root) / name)
@@ -66,7 +66,7 @@ def record_authorized_tree_write(root, rel_path: str) -> None:
     location = os.environ.get(CONTROL_ENV)
     if not location:
         return
-    from .development_state import physical_root
+    from .project_io import physical_root
     record_path = no_symlinks(Path(location))
     if not record_path.is_file():
         return
@@ -95,7 +95,7 @@ def publish_project_control(path, raw, *, create=False):
     location = os.environ.get(CONTROL_ENV)
     if not location:
         return publish_bytes(path, raw, create=create)
-    from .development_state import physical_root
+    from .project_io import physical_root
     record_path = no_symlinks(Path(location))
     record = read_control(record_path, 4 * 1024**2)
     root = Path(record['root']['path'])
@@ -121,7 +121,7 @@ def publish_project_control(path, raw, *, create=False):
 
 def apply_control_writes(root, path, nonce, snapshot):
     """Preserve the last authorized version, including a published pending write."""
-    from .development_state import physical_root
+    from .project_io import physical_root
     record = read_control(path, 4 * 1024**2)
     if record['root'] != physical_root(root) or record['nonce'] != nonce:
         raise ForgeError('Control provenance belongs to another author interval', code='conflict')
@@ -143,7 +143,7 @@ def apply_control_writes(root, path, nonce, snapshot):
     return list(record.get('authorized_paths') or ())
 
 _PROTECTED_GUARD_STATIC = ('.env', '.env.local', '.forge/state.json', 'workspace.json', 'AGENTS.md', 'PIPELINE_SPEC.md')
-_PROTECTED_GUARD_TREES = ('data_tools', 'packages')
+_PROTECTED_GUARD_TREES = ('packages',)
 _PROTECTED_GUARD_MAX_BYTES = 512 * 1024
 _PROTECTED_TREE_MAX_ENTRIES = 2048
 _PROTECTED_TREE_MAX_BYTES = 16 * 1024**2
@@ -216,7 +216,7 @@ def _protected_guard_paths(root: Path) -> list[str]:
 
 
 def capture_protected_files(project_root) -> dict[str, tuple[bytes, int]]:
-    """Snapshot protected files and guarded trees (data_tools/) before a developer turn (OS-independent Forge hook)."""
+    """Snapshot protected files and guarded trees (packages/) before a developer turn (OS-independent Forge guard)."""
     root = Path(project_root)
     snap = _ProtectedSnapshot()
 
