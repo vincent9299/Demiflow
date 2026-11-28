@@ -1,7 +1,9 @@
 """Linux x86-64 confinement primitives used only by the fixed child launcher.
 
-Landlock mediates filesystem paths; a minimal high-risk seccomp denylist blocks
-truncation/socket/namespace/io_uring escapes while allowing normal syscalls.
+Landlock mediates filesystem paths with the rights the running kernel's ABI
+offers; a minimal seccomp denylist blocks the escapes Landlock cannot express
+(socket/namespace/io_uring/ptrace, signalling every process, and truncation on
+kernels before Landlock ABI 3) while allowing normal syscalls.
 """
 import ctypes
 import ctypes.util
@@ -17,7 +19,9 @@ READ_DIR = 1 << 3
 READ = (1 << 2) | READ_DIR
 EXEC = 1 << 0
 WRITE = (1 << 1) | (1 << 4) | (1 << 5) | (1 << 7) | (1 << 8) | (1 << 12)
+REFER = 1 << 13
 TRUNCATE = 1 << 14
+SCOPE_SIGNAL = 1 << 1
 
 
 def landlock_abi():
@@ -100,18 +104,29 @@ def landlock(read_paths, write_paths, runtime_paths, identities, *, read_policy=
         raise RuntimeError('Landlock ABI 1 is required')
 
     class Rules(ctypes.Structure):
-        _fields_ = [('handled', ctypes.c_uint64)]
+        _fields_ = [('handled_access_fs', ctypes.c_uint64), ('handled_access_net', ctypes.c_uint64),
+                    ('scoped', ctypes.c_uint64)]
 
     class PathRule(ctypes.Structure):
         _pack_ = 1
         _fields_ = [('access', ctypes.c_uint64), ('fd', ctypes.c_int32)]
 
-    # Adaptively enable Landlock ABI 3 TRUNCATE mediation on Linux >= 6.2 so
-    # writable project directories support native truncate/ftruncate while
-    # read-only paths still deny truncation in the kernel. On ABI 1-2 kernels
-    # (e.g. Linux 5.15), truncate remains denied globally by seccomp.
+    # Optional rights follow the kernel's Landlock ABI and are granted only on
+    # writable paths. REFER (ABI 2, Linux 5.19) permits reparenting
+    # (cross-directory rename/link); the kernel denies it with EXDEV whenever
+    # it is not handled and granted. TRUNCATE (ABI 3, Linux 6.2) mediates
+    # truncation per path; older kernels rely on the seccomp truncation rules.
+    # Signal scoping (ABI 6, Linux 6.12) denies signals to processes outside
+    # this domain. It never restricts the unconfined supervisor or
+    # parent-death signals, whose sender is outside the domain, nor signals
+    # between domain members.
+    refer_bit = REFER if abi >= 2 else 0
     truncate_bit = TRUNCATE if abi >= 3 else 0
-    rules = Rules(((1 << 13) - 1) | truncate_bit)
+    scoped = SCOPE_SIGNAL if abi >= 6 else 0
+    rules = Rules(((1 << 13) - 1) | refer_bit | truncate_bit, 0, scoped)
+    # Pass only the attribute prefix in use: handled_access_fs, or all three
+    # fields when scoping (handled_access_net stays 0, network is unmediated).
+    rules_size = ctypes.sizeof(rules) if scoped else ctypes.sizeof(ctypes.c_uint64)
     file_mask = EXEC | (1 << 1) | (1 << 2) | truncate_bit
     flags = os.O_PATH | os.O_CLOEXEC | os.O_NOFOLLOW
 
@@ -245,7 +260,7 @@ def landlock(read_paths, write_paths, runtime_paths, identities, *, read_policy=
         *((path, READ) for path in read_paths if path not in fixed_reads),
         *((path, READ | EXEC) for path in runtime_paths),
     ]
-    descriptor = checked(LIBC.syscall(444, ctypes.byref(rules), ctypes.sizeof(rules), 0), 'Landlock ruleset')
+    descriptor = checked(LIBC.syscall(444, ctypes.byref(rules), rules_size, 0), 'Landlock ruleset')
     try:
         for path, rights in read_grants:
             fd = os.open(path, flags)
@@ -257,7 +272,8 @@ def landlock(read_paths, write_paths, runtime_paths, identities, *, read_policy=
             finally:
                 os.close(fd)
         rule_groups = (([p for p in read_paths if p in fixed_reads], READ),
-                       (write_paths, WRITE | truncate_bit | READ | (EXEC if inherited else 0)), (traversal_paths, READ_DIR))
+                       (write_paths, WRITE | refer_bit | truncate_bit | READ | (EXEC if inherited else 0)),
+                       (traversal_paths, READ_DIR))
         for paths, rights in rule_groups:
             for path in paths:
                 fd = os.open(path, flags)
@@ -297,7 +313,7 @@ def drop_capabilities():
     prctl(38, 1, 0, 0, 0)
 
 
-def seccomp(*, direct_network=False, verifier=False, legacy_truncate_only=False):
+def seccomp(*, direct_network=False, verifier=False):
     sec = SECCOMP
     sec.seccomp_init.argtypes = [ctypes.c_uint32]
     sec.seccomp_init.restype = ctypes.c_void_p
@@ -333,18 +349,17 @@ def seccomp(*, direct_network=False, verifier=False, legacy_truncate_only=False)
             raise RuntimeError('Cannot install seccomp rule: ' + name)
 
     try:
-        # 1. Prevent pathname truncation and read-only FD truncation bypasses.
-        #    ftruncate(fd) remains allowed because the kernel enforces FMODE_WRITE on fd.
-        rule('truncate', action=denied)
-        rule('truncate64', action=denied, optional=True)
-        for name, position in (('open', 1), ('openat', 2)):
-            mask = os.O_ACCMODE | os.O_TRUNC
-            rule(name, ((position, 7, mask, os.O_RDONLY | os.O_TRUNC),), action=denied)
-        if legacy_truncate_only:
-            for name in ('openat2', 'io_uring_setup', 'io_uring_enter', 'io_uring_register'):
-                rule(name, action=enosys)
-            checked(sec.seccomp_load(context), 'seccomp_load')
-            return
+        # 1. Truncation changes bytes. From Landlock ABI 3 the TRUNCATE right
+        #    confines it to writable paths. Older Landlock checks neither
+        #    truncate(2) nor O_RDONLY|O_TRUNC opens, so deny exactly those.
+        #    ftruncate(fd) stays allowed: it needs a descriptor opened for
+        #    writing, and Landlock mediates write opens.
+        if landlock_abi() < 3:
+            rule('truncate', action=denied)
+            rule('truncate64', action=denied, optional=True)
+            for name, position in (('open', 1), ('openat', 2)):
+                mask = os.O_ACCMODE | os.O_TRUNC
+                rule(name, ((position, 7, mask, os.O_RDONLY | os.O_TRUNC),), action=denied)
 
         # 2. Block pathname/abstract AF_UNIX socket creation while allowing socketpair.
         rule('socket', ((0, 4, 1, 0),), action=denied)
@@ -358,18 +373,17 @@ def seccomp(*, direct_network=False, verifier=False, legacy_truncate_only=False)
         for name in ('clone3', 'openat2', 'io_uring_setup', 'io_uring_enter', 'io_uring_register'):
             rule(name, action=enosys)
 
-        # 4. Keep chmod/fchmod/fchmodat returning ENOSYS (required by Landlock ABI 1 readiness probe & shims),
-        #    and deny same-UID owner/xattr mutation on read-only paths.
-        for name in ('chmod', 'fchmod', 'fchmodat'):
-            rule(name, action=enosys)
-        rule('fchmodat2', action=enosys, optional=True)
-        for name in ('chown', 'fchown', 'lchown', 'fchownat',
-                     'utime', 'utimes', 'futimesat', 'utimensat',
-                     'setxattr', 'lsetxattr', 'fsetxattr',
-                     'removexattr', 'lremovexattr', 'fremovexattr',
-                     'ptrace', 'process_vm_readv', 'process_vm_writev'):
-            rule(name, action=denied, optional=True)
+        # 4. No cross-process inspection, and never signal every process this
+        #    UID may signal: kill(-1, sig). pid_t is 32-bit, so compare only
+        #    the low word whatever the register's upper half holds.
+        for name in ('ptrace', 'process_vm_readv', 'process_vm_writev'):
+            rule(name, action=denied)
+        rule('kill', ((0, 7, 0xffffffff, 0xffffffff),), action=denied)
 
+        # chmod/chown/utime/xattr stay native: Landlock cannot restrict them by
+        # path and seccomp cannot tell project from outside paths, so a block
+        # here would break them inside the project on every kernel. The
+        # capability report states that outside metadata is not enforced.
         checked(sec.seccomp_load(context), 'seccomp_load')
     finally:
         sec.seccomp_release(context)

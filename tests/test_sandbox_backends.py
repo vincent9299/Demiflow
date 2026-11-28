@@ -1,10 +1,12 @@
-"""Unit & real-kernel tests for cross-platform SandboxBackend, chmod ENOSYS shim, and on-demand diffs."""
+"""Unit & real-kernel tests for cross-platform SandboxBackend, Linux boundary facts, and on-demand diffs."""
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -12,14 +14,15 @@ import time
 import pytest
 
 from demiflow.forge.source_snapshot import capture, differences
-from demiflow.forge.sandbox.sandbox import SandboxSpec, backend_readiness, launch_sandbox
-from demiflow.forge.sandbox.backends import (
+from demiflow.forge.runtime.sandbox.sandbox import SandboxSpec, backend_readiness, launch_sandbox
+from demiflow.forge.runtime.sandbox.sandbox_native import landlock_abi
+from demiflow.forge.runtime.sandbox.backends import (
     select_backend,
     validate_spec_portable,
 )
-from demiflow.forge.sandbox.backends.container_oci import build_oci_command
-from demiflow.forge.sandbox.backends.macos_seatbelt import build_seatbelt_profile
-from demiflow.forge.sandbox.backends.windows_wsl import (
+from demiflow.forge.runtime.sandbox.backends.container_oci import build_oci_command
+from demiflow.forge.runtime.sandbox.backends.macos_seatbelt import build_seatbelt_profile
+from demiflow.forge.runtime.sandbox.backends.windows_wsl import (
     build_wsl_spec_payload,
     windows_to_wsl_path,
 )
@@ -141,13 +144,30 @@ def test_windows_wsl_path_translation_and_payload(tmp_path):
     assert payload['denied_paths'] == ['/mnt/c/work/secret.json']
 
 
-def test_linux_landlock_execution_facts_and_deepseek_chmod_enosys_shim(tmp_path):
+def test_linux_landlock_readiness_reports_detected_boundary_and_native_chmod_under_deepseek_stdio(tmp_path):
     facts = backend_readiness()
     if not facts['available']:
         pytest.skip('Linux Landlock sandbox unavailable')
     assert facts['available'] is True
     assert facts['enforced'] is True
-    assert facts['backend'] == 'linux-user-pid-net-landlock-seccomp-v1'
+    assert facts['backend'] == 'linux-user-net-landlock-seccomp-v2'
+    assert facts['host_uid'] == os.getuid()
+    abi = landlock_abi()
+    assert abi >= 1
+    assert facts['capabilities'] == dict(
+        filesystem_boundary=True,
+        control_channel_relay=True,
+        model_channel_relay=True,
+        lease_fd=True,
+        landlock_abi=abi,
+        pid_namespace=False,
+        network_namespace=True,
+        outside_truncate='landlock' if abi >= 3 else 'seccomp',
+        outside_metadata=False,
+        cross_directory_rename=abi >= 2,
+        signal_isolation=abi >= 6,
+        host_identity='root' if os.getuid() == 0 else 'user',
+    )
 
     node = Path('/yzp/zhaozy/yangzepeng/0905/.dsh/node/bin/node')
     if not node.is_file():
@@ -162,27 +182,34 @@ def test_linux_landlock_execution_facts_and_deepseek_chmod_enosys_shim(tmp_path)
     home.mkdir(mode=0o700)
     openssl = Path('/etc/ssl/openssl.cnf')
     read = (str(proj), str(openssl)) if openssl.is_file() else (str(proj),)
+    system_roots = {path for path in ('/usr', '/lib', '/lib64') if os.path.exists(path)}
     spec = SandboxSpec(
         read_paths=read,
         write_paths=(str(proj / 'configs'),),
-        runtime_paths=tuple(sorted({'/usr', '/lib', '/lib64', str(node.resolve().parent.parent), str(stdio_cjs.parent)})),
+        runtime_paths=tuple(sorted({*system_roots, str(node.resolve().parent.parent), str(stdio_cjs.parent)})),
         protected_paths=(),
         denied_paths=(),
         private_home=str(home),
         role='developer',
         seconds=15,
     )
+    # DeepSeek's Harness chmods its own temp files; with the stdio preload the
+    # kernel applies every chmod form natively (nothing is faked or swallowed).
     js = (
         'const fs = require("fs");\n'
         'const target = process.argv[1];\n'
+        'const mode = () => (fs.statSync(target).mode & 0o777).toString(8);\n'
         '(async () => {\n'
         '  fs.writeFileSync(target, "{\\"ok\\":true}\\n");\n'
-        '  fs.chmodSync(target, 0o644);\n'
+        '  fs.chmodSync(target, 0o640);\n'
+        '  const seen = [mode()];\n'
         '  await fs.promises.chmod(target, 0o600);\n'
+        '  seen.push(mode());\n'
         '  const fh = await fs.promises.open(target, "r+");\n'
         '  await fh.chmod(0o644);\n'
         '  await fh.close();\n'
-        '  process.stdout.write("DONE\\n");\n'
+        '  seen.push(mode());\n'
+        '  process.stdout.write(seen.join(",") + "\\n");\n'
         '})().catch(e => { console.error(e); process.exit(1); });\n'
     )
     target = proj / 'configs/out.json'
@@ -192,8 +219,28 @@ def test_linux_landlock_execution_facts_and_deepseek_chmod_enosys_shim(tmp_path)
     )
     out, err = proc.communicate(timeout=15)
     assert proc.returncode == 0, f'out={out!r} err={err!r}'
-    assert out.strip() == b'DONE'
+    assert out.strip() == b'640,600,644'
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644
     assert target.read_text(encoding='utf-8') == '{"ok":true}\n'
+
+
+def test_linux_launcher_fails_closed_without_unshare_on_absolute_path(tmp_path, monkeypatch):
+    if sys.platform != 'linux':
+        pytest.skip('Linux launcher only')
+    from demiflow.forge.runtime.sandbox import sandbox
+    spec = _sample_spec(tmp_path)
+    planted = tmp_path / 'proj' / 'unshare'
+    planted.write_text('#!/bin/sh\nexit 0\n')
+    planted.chmod(0o755)
+    # Relative PATH entries never resolve the launcher, even from the project directory.
+    monkeypatch.chdir(tmp_path / 'proj')
+    monkeypatch.setenv('PATH', f'.:{tmp_path / "empty"}')
+    sandbox._unshare.cache_clear()
+    try:
+        with pytest.raises(RuntimeError, match='requires util-linux unshare'):
+            launch_sandbox(['/bin/true'], spec=spec, env={}, cwd=str(tmp_path / 'proj'))
+    finally:
+        sandbox._unshare.cache_clear()
 
 
 def test_differences_generates_ondemand_diff_even_when_preview_budget_exhausted(tmp_path):
@@ -715,6 +762,9 @@ def test_flow_check_project_confined_static_config_read_and_security_boundary(tm
 def test_deepseek_stdio_exdev_rename_is_atomic(tmp_path):
     import subprocess
     from pathlib import Path
+    node = shutil.which('node') or '/yzp/zhaozy/yangzepeng/0905/.dsh/node/bin/node'
+    if not Path(node).is_file():
+        pytest.skip('node binary unavailable')
     shim = Path(__file__).resolve().parents[1] / 'demiflow/forge/runtime/agents/assets/deepseek_stdio.cjs'
     src = tmp_path / 'src.txt'
     dst = tmp_path / 'dst.txt'
@@ -728,7 +778,7 @@ def test_deepseek_stdio_exdev_rename_is_atomic(tmp_path):
         f"require({str(shim)!r});\n"
         f"fs.renameSync({str(src)!r}, {str(dst)!r});\n"
     )
-    res = subprocess.run(['node', '-e', script], capture_output=True, text=True)
+    res = subprocess.run([node, '-e', script], capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
     assert dst.read_text() == 'new-content'
     assert not src.exists()
@@ -1442,7 +1492,7 @@ def test_seccomp_minimal_blacklist_allows_ftruncate_symlink_and_denies_path_trun
         seconds=15,
     )
     script = (
-        'import errno, os, pathlib, socket, sys\n'
+        'import os, pathlib, socket, sys\n'
         'proj, ro = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])\n'
         '# 1. ftruncate(fd) on writable FD succeeds\n'
         'target = proj / "trunc_ok.txt"\n'
@@ -1460,7 +1510,12 @@ def test_seccomp_minimal_blacklist_allows_ftruncate_symlink_and_denies_path_trun
         '# 3. Default env injections present\n'
         'assert os.environ.get("PYTEST_ADDOPTS") == "-s -p no:cacheprovider"\n'
         'assert os.environ.get("DEMIFLOW_RESOURCE_ROOT") == str(pathlib.Path(os.environ["HOME"]) / "resources")\n'
-        '# 4. Pathname truncate, O_RDONLY|O_TRUNC, AF_UNIX socket, and chmod->ENOSYS remain blocked\n'
+        '# 4. chmod/utime inside the writable dir are native, not faked\n'
+        'os.chmod(target, 0o640)\n'
+        'os.utime(target, (7, 7))\n'
+        'info = os.stat(target)\n'
+        'assert (info.st_mode & 0o777, info.st_mtime) == (0o640, 7), (oct(info.st_mode), info.st_mtime)\n'
+        '# 5. Outside truncation (every Landlock ABI) and AF_UNIX socket creation remain blocked\n'
         'for fn in (\n'
         '    lambda: os.truncate(ro, 0),\n'
         '    lambda: os.open(ro, os.O_RDONLY | os.O_TRUNC),\n'
@@ -1471,11 +1526,6 @@ def test_seccomp_minimal_blacklist_allows_ftruncate_symlink_and_denies_path_trun
         '        raise RuntimeError("Forbidden syscall succeeded")\n'
         '    except OSError:\n'
         '        pass\n'
-        'try:\n'
-        '    os.chmod(ro, 0o777)\n'
-        '    raise RuntimeError("chmod succeeded")\n'
-        'except OSError as exc:\n'
-        '    assert exc.errno == errno.ENOSYS\n'
         'print("SECCOMP_MINIMAL_OK")\n'
     )
     proc = launch_sandbox(

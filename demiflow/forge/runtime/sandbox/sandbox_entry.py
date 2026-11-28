@@ -12,16 +12,19 @@ def main():
     if args and args[0] == '--allow-net':
         allow_net = True
         args = args[1:]
-    parent = int(args[0])
+    # The host resolved unshare once and checked it against every write scope.
+    unshare, parent = args[0], int(args[1])
     if ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL, 0, 0, 0):
         raise RuntimeError('Cannot bind namespace launcher to parent')
     if os.getppid() != parent:
         return 1
-    command = ['/usr/bin/unshare', '--user', '--map-root-user']
+    # Without --allow-net the network namespace is the network boundary, and
+    # the model/control relays listen on its loopback.
+    command = ['unshare', '--user', '--map-root-user']
     if not allow_net:
         command.append('--net')
-    command.extend([sys.executable, '-I', '-B', str(Path(__file__).with_name('sandbox_child.py')), *args[1:]])
-    os.execv(command[0], command)
+    command.extend([sys.executable, '-I', '-B', str(Path(__file__).with_name('sandbox_child.py')), *args[2:]])
+    os.execv(unshare, command)
 
 
 if __name__ == '__main__':
