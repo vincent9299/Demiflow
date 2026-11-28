@@ -368,7 +368,7 @@ def _run_cli_session(
 
             # 2. A failed launch carries runtime.session's observed cleanup of what it started.
             try:
-                managed = open_author_session(opts, callbacks=callbacks)
+                managed = open_author_session(opts, callbacks=callbacks, lease_fd=lease_fd)
             except (OSError, ValueError, KeyboardInterrupt) as exc:
                 outcome.update(reason=str(exc)[:1024] or 'Author launch failed', session=bound_sid, cleanup=exc.cleanup)
                 return outcome
