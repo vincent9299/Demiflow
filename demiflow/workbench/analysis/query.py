@@ -1,4 +1,8 @@
-"""Fixed native query entrypoint. It is never a Web-process SQL executor."""
+"""Fixed native query entrypoint. It is never a Web-process SQL executor.
+
+The native job admits a query, runs its SQL in a private child process and samples that child: elapsed
+time, its RSS, its scratch bytes and the detected cgroup memory each stop it under a named guard.
+"""
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -7,6 +11,10 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
+import stat
+import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -16,6 +24,7 @@ from demiflow.forge.schema import ForgeError
 from demiflow.workbench.analysis import contracts as c
 from demiflow.workbench.analysis.arrow_bridge import schema_description
 from demiflow.workbench.analysis.arrow_bridge import schema_digest
+from demiflow.workbench.analysis.job_context import current
 from demiflow.workbench.analysis.job_context import job_path
 from demiflow.workbench.analysis.resource_profile import profile
 from demiflow.workbench.analysis.result_transfer import send_result
@@ -26,6 +35,13 @@ NATIVE_OPTIONS = _PROFILE["native_options"]
 NATIVE_SESSION = _PROFILE["native_session"]
 _OBJECT = re.compile(r"o[0-9a-f]{32}\Z")
 _RECORD_BYTES = 4096
+# Helper backends start workers with -I, so the SQL child imports from its parent's own path.
+_CHILD = ("import json, pathlib, sys; request = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8')); "
+          "sys.path[:] = request['path']; from demiflow.workbench.analysis.query import sql_child; "
+          "raise SystemExit(sql_child(request))")
+_CHILD_OPTIONS = ("memory_bytes", "partitions", "batch_rows", "prefer_hash_join", "threads")
+_PR_SET_PDEATHSIG = 1
+_SAMPLE_SECONDS = 0.1
 
 
 def _cgroup_levels():
@@ -246,89 +262,211 @@ def query_config(value):
     return result
 
 
-def run_query(config):
-    sources = query_config(config)
-    # Imports remain after the role/sandbox checks performed by main().
-    import datafusion
+def _directory_bytes(path, *, max_entries=1_000_000):
+    """Regular-file bytes under `path`, never following links; spill entries may vanish while sampled."""
+    total, seen, pending = 0, 0, [path]
+    while pending:
+        try:
+            entries = os.scandir(pending.pop())
+        except FileNotFoundError:
+            continue
+        with entries:
+            for entry in entries:
+                seen += 1
+                if seen > max_entries:
+                    c.reject("Native query scratch exceeds its scan bound", code="resource_limit")
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append(entry.path)
+                elif stat.S_ISREG(info.st_mode):
+                    total += info.st_size
+    return total
+
+
+def _stop(process):
+    """Stop the SQL child's own process group: SIGTERM, then SIGKILL."""
+    if process.poll() is not None:
+        return
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait(timeout=5)
+
+
+def _supervise(work, request, options):
+    """Run the SQL child and stop it on the first guard it trips; returns its row receipt.
+
+    Every 0.1 s: elapsed time, the child's RSS, its scratch bytes (scanned each second) and the working
+    set of every memory-limited cgroup level detected for this process, less the profile's headroom.
+    """
+    import psutil
+
+    levels = _cgroup_levels()
+    unit = (current().value["unit_fd"],) if current() is not None else ()
+    with (work / "worker.log").open("wb") as log:
+        process = subprocess.Popen([sys.executable, "-I", "-B", "-c", _CHILD, str(request)], cwd=work,
+            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, pass_fds=unit)
+    guard, scratch, peak_rss, peak_scratch, scanned = None, 0, 0, 0, None
+    started = time.monotonic()
+    try:
+        watched = psutil.Process(process.pid)
+        while process.poll() is None:
+            try:
+                rss = watched.memory_info().rss
+            except psutil.NoSuchProcess:
+                break
+            now = time.monotonic()
+            if scanned is None or now - scanned >= 1:
+                scratch, scanned = _directory_bytes(work), now
+            peak_rss, peak_scratch = max(peak_rss, rss), max(peak_scratch, scratch)
+            if now - started > options["timeout_s"]:
+                guard = "timeout"
+            elif rss > options["max_rss_bytes"]:
+                guard = "rss"
+            elif scratch > options["max_scratch_bytes"]:
+                guard = "scratch"
+            elif any(used > limit - options["cgroup_headroom_bytes"] for used, limit in _cgroup_memory(levels)):
+                guard = "cgroup_memory"
+            if guard:
+                break
+            time.sleep(_SAMPLE_SECONDS)
+    finally:
+        _stop(process)
+    if guard == "timeout":
+        c.reject("Native SQL query timed out", code="resource_limit")
+    if guard:
+        c.reject(f"Native SQL query stopped by its {guard} guard "
+                 f"(peak RSS {peak_rss} bytes, peak scratch {peak_scratch} bytes)", code="resource_limit")
+    try:
+        outcome = _read_record(work / "outcome.json")
+    except (OSError, ValueError):
+        outcome = None
+    if process.returncode == 1 and type(outcome) is dict and set(outcome) == {"error", "code"}:
+        c.reject(str(outcome["error"]), code=str(outcome["code"]))
+    if process.returncode != 0 or type(outcome) is not dict or set(outcome) != {"rows"} or type(outcome["rows"]) is not int:
+        with (work / "worker.log").open("rb") as log:
+            log.seek(max(0, log.seek(0, os.SEEK_END) - 512))
+            tail = log.read().decode("utf-8", "replace").strip()
+        c.reject(f"Native SQL query worker ended without a result (exit {process.returncode}): {tail}",
+                 code="operation_failed")
+    return outcome["rows"]
+
+
+def sql_child(request):
+    """The private SQL child: one admitted query into its work directory, then its receipt.
+
+    Its parent samples and stops it; if that parent dies first, the kernel kills it.
+    """
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(_PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0) != 0 or os.getppid() != request["parent"]:
+        return 2
+    work = Path(request["directory"])
+    try:
+        outcome = dict(rows=_execute(request, work))
+    except ForgeError as exc:
+        outcome = dict(error=str(exc)[:512], code=exc.code)
+    except MemoryError:
+        outcome = dict(error="Native SQL query exceeded memory budget", code="resource_limit")
+    except Exception as exc:
+        message = str(exc)
+        outcome = (dict(error="Native SQL query exhausted memory pool", code="resource_limit")
+                   if "Resources exhausted" in message
+                   else dict(error="Native SQL query failed: " + message[:512], code="operation_failed"))
+    _write_record(work / "outcome.json", outcome)
+    return 0 if "rows" in outcome else 1
+
+
+def _execute(request, work):
+    """The read-only SQL over its private Lance sources, written to `work/output.lance`; returns its rows."""
     from datafusion import RuntimeEnvBuilder, SessionConfig, SessionContext
     from datafusion.context import SQLOptions
     import lance
     import pyarrow as pa
 
+    options = request["options"]
+    pa.set_cpu_count(options["threads"])
+    pa.set_io_thread_count(options["threads"])
+    spill = work / "spill"
+    spill.mkdir(mode=0o700)
+    session_cfg = (
+        SessionConfig()
+        .with_target_partitions(int(options["partitions"]))
+        .with_batch_size(int(options["batch_rows"]))
+        .set("datafusion.optimizer.prefer_hash_join", str(bool(options["prefer_hash_join"])).lower())
+    )
+    runtime_env = (
+        RuntimeEnvBuilder()
+        .with_fair_spill_pool(int(options["memory_bytes"]))
+        .with_disk_manager_specified(str(spill))
+    )
+    ctx = SessionContext(session_cfg, runtime_env)
+    for alias, ref in request["sources"].items():
+        ds = lance.dataset(ref["uri"], version=int(ref["version"]))
+        ctx.register_table(alias, lance.FFILanceTableProvider(ds, with_row_id=False, with_row_addr=False))
+    sql_options = SQLOptions().with_allow_ddl(False).with_allow_dml(False).with_allow_statements(False)
+    frame = ctx.sql(request["sql"], options=sql_options)
+    out_schema = frame.schema()
+    streamed_rows = 0
+    streamed_logical_bytes = 0
+
+    def bounded_stream():
+        nonlocal streamed_rows, streamed_logical_bytes
+        for item in frame.execute_stream():
+            batch = item.to_pyarrow()
+            if (
+                streamed_rows + batch.num_rows > 100000
+                or streamed_logical_bytes + batch.nbytes > 32 * 1024 * 1024
+                or batch.get_total_buffer_size() > 8 * 1024 * 1024
+            ):
+                c.reject("Native result row or buffer budget exceeded", code="resource_limit")
+            streamed_rows += batch.num_rows
+            streamed_logical_bytes += batch.nbytes
+            yield batch
+
+    written = lance.write_dataset(
+        pa.RecordBatchReader.from_batches(out_schema, bounded_stream()),
+        str(work / "output.lance"),
+        schema=out_schema,
+        mode="create",
+        max_rows_per_file=100000,
+        max_rows_per_group=1024,
+        max_bytes_per_file=64 * 1024 * 1024,
+    )
+    if written.version != 1:
+        c.reject("Native query returned an unexpected result location/version", code="operation_failed")
+    return streamed_rows
+
+
+def run_query(config):
+    sources = query_config(config)
+    # Imports remain after the role/sandbox checks performed by main().
+    import lance
+
     scratch_root = no_symlinks(Path(job_path("/scratch/native")))
-    with native_slot(), tempfile.TemporaryDirectory(prefix="demiflow-query-", dir=str(scratch_root)) as temp_dir:
+    with native_slot() as options, tempfile.TemporaryDirectory(prefix="demiflow-query-", dir=str(scratch_root)) as temp_dir:
         work = Path(temp_dir)
-        spill = work / "spill"
-        spill.mkdir(mode=0o700)
+        request = work / "request.json"
+        request.write_text(json.dumps(dict(
+            sql=config["sql"], directory=str(work), parent=os.getpid(), path=[str(p) for p in sys.path],
+            sources={alias: dict(ref, uri=str(no_symlinks(Path(ref["uri"])))) for alias, ref in sources.items()},
+            options={key: options[key] for key in _CHILD_OPTIONS})), encoding="utf-8")
+        streamed_rows = _supervise(work, request, options)
         output = work / "output.lance"
-        try:
-            session_cfg = (
-                SessionConfig()
-                .with_target_partitions(int(NATIVE_OPTIONS["partitions"]))
-                .with_batch_size(int(NATIVE_OPTIONS["batch_rows"]))
-                .set("datafusion.optimizer.prefer_hash_join", str(bool(NATIVE_OPTIONS["prefer_hash_join"])).lower())
-            )
-            runtime_env = (
-                RuntimeEnvBuilder()
-                .with_fair_spill_pool(int(NATIVE_OPTIONS["memory_bytes"]))
-                .with_disk_manager_specified(str(spill))
-            )
-            ctx = SessionContext(session_cfg, runtime_env)
-            for alias, ref in sources.items():
-                src_path = no_symlinks(Path(ref["uri"]))
-                ds = lance.dataset(str(src_path), version=int(ref["version"]))
-                ctx.register_table(
-                    alias,
-                    lance.FFILanceTableProvider(ds, with_row_id=False, with_row_addr=False),
-                )
-            sql_options = SQLOptions().with_allow_ddl(False).with_allow_dml(False).with_allow_statements(False)
-            frame = ctx.sql(config["sql"], options=sql_options)
-            out_schema = frame.schema()
-            schema = schema_description(out_schema)
-            deadline = time.monotonic() + float(NATIVE_OPTIONS.get("timeout_s", 30))
-            streamed_rows = 0
-            streamed_logical_bytes = 0
-
-            def bounded_stream():
-                nonlocal streamed_rows, streamed_logical_bytes
-                for item in frame.execute_stream():
-                    if time.monotonic() > deadline:
-                        c.reject("Native SQL query timed out", code="resource_limit")
-                    batch = item.to_pyarrow()
-                    if (
-                        streamed_rows + batch.num_rows > 100000
-                        or streamed_logical_bytes + batch.nbytes > 32 * 1024 * 1024
-                        or batch.get_total_buffer_size() > 8 * 1024 * 1024
-                    ):
-                        c.reject("Native result row or buffer budget exceeded", code="resource_limit")
-                    streamed_rows += batch.num_rows
-                    streamed_logical_bytes += batch.nbytes
-                    yield batch
-
-            reader = pa.RecordBatchReader.from_batches(out_schema, bounded_stream())
-            written = lance.write_dataset(
-                reader,
-                str(output),
-                schema=out_schema,
-                mode="create",
-                max_rows_per_file=100000,
-                max_rows_per_group=1024,
-                max_bytes_per_file=64 * 1024 * 1024,
-            )
-            del frame, ctx
-        except ForgeError:
-            raise
-        except MemoryError:
-            c.reject("Native SQL query exceeded memory budget", code="resource_limit")
-        except Exception as exc:
-            msg = str(exc)
-            if "Resources exhausted" in msg:
-                c.reject("Native SQL query exhausted memory pool", code="resource_limit")
-            c.reject("Native SQL query failed: " + msg[:512], code="operation_failed")
-
-        if not output.is_relative_to(scratch_root) or written.version != 1:
-            c.reject("Native query returned an unexpected result location/version", code="operation_failed")
         snapshot = lance.dataset(str(output), version=1)
+        schema = schema_description(snapshot.schema)
         rows = snapshot.count_rows()
         if rows != streamed_rows or rows > 100000:
             c.reject("Native query result row quota exceeded or receipt differs", code="resource_limit")

@@ -219,7 +219,8 @@ def test_generated_readers_use_dictionary_paths_and_upgrade_only_matching_source
     assert doc.stat().st_mtime_ns == unchanged
 
 
-def test_native_sql_query_executes_via_standard_datafusion_and_rejects_mutations(tmp_path, monkeypatch):
+def _native_query_job(tmp_path, monkeypatch):
+    """The native query with its fixed job mounts relocated under tmp_path; published results are captured."""
     from demiflow.workbench.analysis import case_index, query
 
     obj_id = 'o' + 'a' * 32
@@ -261,7 +262,11 @@ def test_native_sql_query_executes_via_standard_datafusion_and_rejects_mutations
 
     monkeypatch.setattr(query, 'job_path', fake_job_path)
     monkeypatch.setattr(query, 'send_result', fake_send_result)
+    return query, obj_id, captured
 
+
+def test_native_sql_query_executes_via_standard_datafusion_and_rejects_mutations(tmp_path, monkeypatch):
+    query, obj_id, captured = _native_query_job(tmp_path, monkeypatch)
     res = query.run_query({
         'operation': 'query',
         'sql': 'SELECT item, score FROM orders WHERE score >= 15 ORDER BY score DESC',
@@ -283,6 +288,38 @@ def test_native_sql_query_executes_via_standard_datafusion_and_rejects_mutations
                 'sources': [{'alias': 'orders', 'object_id': obj_id}],
                 'publish_id': 'pub_bad',
             })
+
+
+@pytest.mark.parametrize('guard', ['timeout', 'rss', 'scratch', 'cgroup_memory'])
+def test_native_sql_child_is_stopped_by_main_query_guards(tmp_path, monkeypatch, guard):
+    """Main's sampled query guards, without the engine: the SQL child is stopped and nothing is published."""
+    query, obj_id, captured = _native_query_job(tmp_path, monkeypatch)
+    options = query.NATIVE_OPTIONS
+    if guard == 'timeout':
+        monkeypatch.setitem(options, 'timeout_s', 0)
+    elif guard == 'rss':
+        monkeypatch.setitem(options, 'max_rss_bytes', 1)
+    elif guard == 'scratch':
+        monkeypatch.setitem(options, 'max_scratch_bytes', 1)  # its request alone exceeds this
+    else:
+        # Admission sees room; once its slot is recorded, the detected cgroup reaches its limit.
+        slot, limit = tmp_path / 'slots' / 'slot-0.json', 64 * 1024**3
+        monkeypatch.setattr(query, '_cgroup_memory', lambda levels: [(limit if slot.exists() else 0, limit)])
+    with pytest.raises(ForgeError) as caught:
+        query.run_query({'operation': 'query', 'sql': 'SELECT item FROM orders',
+                         'sources': [{'alias': 'orders', 'object_id': obj_id}], 'publish_id': 'pub_guard'})
+    assert caught.value.code == 'resource_limit'
+    assert ('timed out' if guard == 'timeout' else f'its {guard} guard') in str(caught.value)
+    assert not captured and not any((tmp_path / 'scratch_native').iterdir())
+
+
+def test_native_sql_child_without_a_receipt_is_a_failed_query(tmp_path, monkeypatch):
+    query, obj_id, captured = _native_query_job(tmp_path, monkeypatch)
+    monkeypatch.setattr(query, '_CHILD', 'import sys; print("lost"); raise SystemExit(3)')
+    with pytest.raises(ForgeError, match=r'ended without a result \(exit 3\): lost') as caught:
+        query.run_query({'operation': 'query', 'sql': 'SELECT item FROM orders',
+                         'sources': [{'alias': 'orders', 'object_id': obj_id}], 'publish_id': 'pub_lost'})
+    assert caught.value.code == 'operation_failed' and not captured
 
 
 def test_catalog_evidence_case_query_and_media_export_without_engine_coupling(native_project, tmp_path):
