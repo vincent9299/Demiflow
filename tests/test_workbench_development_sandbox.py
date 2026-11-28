@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -185,9 +186,100 @@ time.sleep(.25 if %r=='leader_exit' else 30)
             if not live: break
             time.sleep(.03)
         assert not live
+        assert process.cleanup == 'complete'
     finally:
         if process.poll() is None:
             process.kill(); process.communicate(timeout=5)
+
+
+def _dead(pid, timeout=2):
+    until = time.monotonic() + timeout
+    while time.monotonic() < until:
+        try:
+            if Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] == 'Z':
+                return True
+        except (FileNotFoundError, ProcessLookupError):
+            return True
+        time.sleep(.02)
+    return False
+
+
+def test_sandbox_popen_reports_cleanup_only_when_observed(monkeypatch):
+    from demiflow.forge.runtime.sandbox.sandbox import _SandboxPopen
+    from demiflow.resources import process_observation
+
+    def start(code, **kwargs):
+        return _SandboxPopen([sys.executable, '-I', '-B', '-c', code], **kwargs)
+
+    # The supervisor exits normally only after confirming an empty domain, except 125:
+    # that status also covers its limit stops, so it is never read as confirmed.
+    for status, expected in ((0, 'complete'), (124, 'complete'), (137, 'complete'), (125, 'unconfirmed')):
+        process = start(f'raise SystemExit({status})')
+        assert process.wait(timeout=10) == status and process.cleanup == expected
+    # A supervisor killed by someone else confirmed nothing.
+    process = start('import os,signal;os.kill(os.getpid(),signal.SIGKILL)')
+    assert process.wait(timeout=10) == -signal.SIGKILL and process.cleanup == 'unconfirmed'
+    # kill() first lets the supervisor stop its own domain (SIGTERM). One that does not
+    # answer has its tree emptied by the host while it still lives, and is then killed.
+    wedged = 'import signal,subprocess,sys,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);'
+    tree = wedged + ('child=subprocess.Popen([sys.executable,"-I","-B","-c","import os,time;os.setsid();'
+                     'time.sleep(60)"]);print(child.pid,flush=True);time.sleep(60)')
+    with start(tree, stdout=subprocess.PIPE) as process:
+        detached = int(process.stdout.readline())
+        assert process.cleanup == 'active'
+        process.kill()
+        assert process.wait(timeout=10) == -signal.SIGKILL and process.cleanup == 'complete'
+    assert _dead(detached)
+
+    # A tree the host cannot observe (here a capped scan) is never reported empty.
+    def capped(owner, signum, **_):
+        raise RuntimeError('Run process count budget exceeded')
+
+    monkeypatch.setattr(process_observation, 'signal_owned', capped)
+    with start(wedged + 'print(1,flush=True);time.sleep(60)', stdout=subprocess.PIPE) as process:
+        assert process.stdout.readline() == b'1\n'
+        process.kill()
+        assert process.wait(timeout=10) == -signal.SIGKILL and process.cleanup == 'unconfirmed'
+
+
+SUPERVISOR_CLEANUP = r'''
+import ctypes, os, sys, time
+sys.path.insert(0, sys.argv[1])
+import sandbox_child as supervisor
+assert ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER, as in the supervisor
+def orphan():
+    middle = os.fork()
+    if middle == 0:
+        if os.fork() == 0:
+            os.setsid()
+            time.sleep(60)
+            os._exit(0)
+        os._exit(0)
+    os.waitpid(middle, 0)
+    return supervisor._children()
+assert supervisor._finish(7) == 7
+assert len(orphan()) == 1
+assert supervisor._terminate_all_descendants() is True and supervisor._children() == []
+survivor, = orphan()
+def capped():
+    raise RuntimeError('Sandbox process observation exceeded byte budget')
+supervisor._children = capped
+assert supervisor._terminate_all_descendants(seconds=.2) is False
+os.kill(survivor, 0)
+supervisor._terminate_all_descendants = lambda: False
+assert supervisor._finish(0) == 125
+os.kill(survivor, 9)
+os.waitpid(survivor, 0)
+print('ok', flush=True)
+'''
+
+
+def test_supervisor_confirms_cleanup_only_when_the_kernel_reports_no_child():
+    import demiflow.forge.runtime.sandbox.sandbox as sandbox_module
+    result = subprocess.run([sys.executable, '-I', '-B', '-c', SUPERVISOR_CLEANUP,
+                             str(Path(sandbox_module.__file__).resolve().parent)], capture_output=True, timeout=30)
+    assert result.returncode == 0 and result.stdout == b'ok\n', result.stderr.decode(errors='replace')
+    assert b'[sandbox] terminated (125): descendant cleanup unconfirmed (task status 0)\n' in result.stderr
 
 
 def test_only_controller_fixed_channel_is_reachable(scope, tmp_path):

@@ -98,6 +98,10 @@ def test_catalog_analysis_and_reader_have_zero_execution_or_private_cross_packag
         REPO_ROOT / 'demiflow/workbench/analysis/case_query.py',
         REPO_ROOT / 'demiflow/workbench/analysis/media_source_export.py',
     ]
+    # A private engine name is allowed only where the engine-owned surface manifest
+    # approves this exact consumer (the reader's pidfd stop: _pidfd/_signal_fd, as on main).
+    surface = ast.parse((REPO_ROOT / 'demiflow/execution/host/_surface.py').read_text(encoding='utf-8'))
+    approved = ast.literal_eval(surface.body[1].value)['independent_imports']
     for path in targets:
         rel = path.relative_to(REPO_ROOT).as_posix()
         tree = ast.parse(path.read_text(encoding='utf-8'), filename=rel)
@@ -110,7 +114,8 @@ def test_catalog_analysis_and_reader_have_zero_execution_or_private_cross_packag
                 assert not mod.startswith('demiflow.execution'), (rel, mod)
                 if mod.startswith('demiflow.') and not mod.startswith(('demiflow.workbench.', 'demiflow.forge.')):
                     for alias in node.names:
-                        assert not alias.name.startswith('_'), (rel, mod, alias.name)
+                        assert not alias.name.startswith('_') or rel in approved.get(mod, {}).get(alias.name, ()), (
+                            rel, mod, alias.name)
             elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == 'preview':
                 assert not node.attr.startswith('_'), (rel, f'preview.{node.attr}')
 

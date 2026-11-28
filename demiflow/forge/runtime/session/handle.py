@@ -222,6 +222,7 @@ class _ManagedAgentSession(ManagedSession):
 
         self._turn_lock = threading.Lock()
         self._reap_lock = threading.Lock()
+        self._close_lock = threading.RLock()
         self._approval_cond = threading.Condition()
         self._pending_approvals: dict[str, dict[str, Any]] = {}
         self._handled_approval_ids: set[str] = set()
@@ -642,39 +643,43 @@ class _ManagedAgentSession(ManagedSession):
             pass
 
     def close(self) -> CleanupStatus:
-        if self._closed:
-            return self._cleanup_status if self._cleanup_status != 'active' else 'complete'
-        self._closed = True
-        self._cancel_requested.set()
-        with self._approval_cond:
-            self._approval_cond.notify_all()
+        # Other threads wait for the one shutdown and get its observed result. A call
+        # nested inside that shutdown (same thread) cannot wait: nothing is confirmed yet.
+        with self._close_lock:
+            if self._closed:
+                return 'unconfirmed' if self._cleanup_status == 'active' else self._cleanup_status
+            self._closed = True
+            self._cancel_requested.set()
+            with self._approval_cond:
+                self._approval_cond.notify_all()
 
-        try:
-            self._driver.close()
-        except Exception:
-            pass
-
-        cleanup = self._supervisor.shutdown(grace_seconds=0.25, reap_timeout=5.0)
-        self._terminated_processes = True
-        self._cleanup_status = cleanup
-        self._process.close_streams()
-
-        try:
-            self._bridge.close()
-        except Exception:
-            pass
-        if self._model_channel is not None:
             try:
-                self._model_channel.close()
+                self._driver.close()
             except Exception:
                 pass
-        try:
-            self._shims.close()
-        except Exception:
-            pass
-        if cleanup == 'complete':
-            shutil.rmtree(self._temp_root, ignore_errors=True)
-        return cleanup
+
+            with self._reap_lock:  # a racing turn-end reap reads this result instead of its own
+                cleanup = self._supervisor.shutdown(grace_seconds=0.25, reap_timeout=5.0)
+                self._terminated_processes = True
+                self._cleanup_status = cleanup
+            self._process.close_streams()
+
+            try:
+                self._bridge.close()
+            except Exception:
+                pass
+            if self._model_channel is not None:
+                try:
+                    self._model_channel.close()
+                except Exception:
+                    pass
+            try:
+                self._shims.close()
+            except Exception:
+                pass
+            if cleanup == 'complete':
+                shutil.rmtree(self._temp_root, ignore_errors=True)
+            return cleanup
 
 
 def _validate_agent_home(home: Path, adapter: AgentAdapter, executable: str | None) -> None:
