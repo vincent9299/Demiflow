@@ -309,12 +309,13 @@ def test_project_and_rules_meta_decoupled_without_upward_imports():
         'bad = [m for m in sys.modules if any(k in m for k in ('
         '"pipeline_check", "development", "project_rules", "review", "workbench", "demiflow.execution"))]\n'
         'assert not bad, bad\n'
-        'assert "data_tools" not in rm.ROLE_DIRS and "data_tools" not in proj.ROLE_DIRS\n'
-        'assert rc.ROLE_DIRS == ("flows", "operators", "prompts", "configs", "workflows")\n'
+        'roles = ("flows", "operators", "prompts", "configs", "data_tools", "notebooks", "workflows")\n'
+        'assert rm.ROLE_DIRS == proj.ROLE_DIRS == rc.ROLE_DIRS == roles\n'
+        'assert rm.ALLOWED_ROOT_DIRS == {*roles, "data", "logs", "docs", "tests", "runs"}\n'
     )
     proc = subprocess.run([sys.executable, '-I', '-B', '-c', script, str(repo)], capture_output=True, text=True, timeout=20)
     assert proc.returncode == 0, proc.stderr
-    assert 'data_tools' not in ROLE_DIRS
+    assert ROLE_DIRS == ('flows', 'operators', 'prompts', 'configs', 'data_tools', 'notebooks', 'workflows')
 
     # Stage-2 zero-hit guard on runtime.context & facade files for retired literals.
     checked_files = [
@@ -324,7 +325,8 @@ def test_project_and_rules_meta_decoupled_without_upward_imports():
     ]
     for path in checked_files:
         content = path.read_text(encoding='utf-8')
-        for retired in ('data_tools', 'dataskill', 'notebook_guidance'):
+        # 'data_tools' is not retired: it is a live project directory role whose tools the native Notebook lists.
+        for retired in ('dataskill', 'notebook_guidance'):
             assert retired not in content, f'{retired} found in {path}'
 
 
@@ -518,8 +520,10 @@ def test_collect_project_facts_and_role_based_assemble_context(tmp_path, referen
     assert 'python` / `pytest' in dev_ctx['text']
     assert 'demiflow forge context --root . --api SYM1 --api SYM2' in dev_ctx['text']
     assert 'pipeline-authoring.md' in dev_ctx['text']
-    for retired in ('notebook_guidance', 'data_tools', 'dataskill'):
+    for retired in ('notebook_guidance', 'dataskill'):
         assert retired not in dev_ctx['text']
+    # Role statistics cover every project directory role, including data_tools/ and notebooks/.
+    assert 'data_tools=0' in dev_ctx['text'] and 'notebooks=0' in dev_ctx['text']
 
     dev_no_overview = assemble_context(proj, role='developer', include_overview=False, reference=reference, allowed_roots=())
     assert '### 已登记管道' not in dev_no_overview['text']

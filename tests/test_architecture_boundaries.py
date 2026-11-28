@@ -568,7 +568,8 @@ def test_v113_workbench_thin_shell_and_prewarm_ownership():
 
 def test_v113_domain_decoupling_and_retired_residue():
     repo = Path(__file__).resolve().parents[1]
-    retired_tokens = ('dataskill', 'data_tools', 'notebook_commands', 'notebook_guidance', 'mcp_bridge', 'notebook_op')
+    # 'data_tools' is not retired: it is a live project directory role whose tools the native Notebook lists.
+    retired_tokens = ('dataskill', 'notebook_commands', 'notebook_guidance', 'mcp_bridge', 'notebook_op')
 
     forge_residue: list[str] = []
     for pf in sorted((repo / 'demiflow' / 'forge').rglob('*.py')):
