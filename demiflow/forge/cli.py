@@ -329,35 +329,27 @@ def register(main: click.Group) -> None:
             if not goal.strip():
                 raise ForgeError('Standalone review requires --goal.', code='invalid_request')
             from time import monotonic
-            from . import review as review_mod
             from .development.cli import _load_review_fallback_config
             from .development.loop import build_session_reviewer
             from .review import review_project
 
             deadline = monotonic() + timeout
-            review_fn = getattr(review_mod, 'run_reviewer', None)
-            if callable(review_fn):
-                def reviewer(prompt):
-                    remaining = deadline - monotonic()
-                    if remaining <= 0:
-                        raise ForgeError('独立评审已超时。', code='inspection_incomplete')
-                    return review_fn(prompt, timeout=remaining)
-            else:
-                fallback_cfg = _load_review_fallback_config() or {}
-                rev_agent = fallback_cfg.get('provider')
-                base_reviewer = build_session_reviewer(
-                    root,
-                    mode='trusted_local',
-                    agent=rev_agent,
-                    agent_config=fallback_cfg if fallback_cfg else None,
-                    providers_config={rev_agent or 'reviewer': fallback_cfg} if fallback_cfg else {},
-                    default_timeout=float(timeout),
-                )
-                def reviewer(prompt):
-                    remaining = deadline - monotonic()
-                    if remaining <= 0:
-                        raise ForgeError('独立评审已超时。', code='inspection_incomplete')
-                    return base_reviewer(prompt, timeout=remaining)
+            fallback_cfg = _load_review_fallback_config() or {}
+            rev_agent = fallback_cfg.get('provider')
+            base_reviewer = build_session_reviewer(
+                root,
+                mode='trusted_local',
+                agent=rev_agent,
+                agent_config=fallback_cfg if fallback_cfg else None,
+                providers_config={rev_agent or 'reviewer': fallback_cfg} if fallback_cfg else {},
+                default_timeout=float(timeout),
+            )
+
+            def reviewer(prompt):
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise ForgeError('独立评审已超时。', code='inspection_incomplete')
+                return base_reviewer(prompt, timeout=remaining)
 
             return review_project(
                 root, goal=goal, entry=entry, params=params, paths=paths, base=base, evidence=evidence,
