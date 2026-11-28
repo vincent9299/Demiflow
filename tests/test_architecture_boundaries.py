@@ -511,6 +511,47 @@ def test_v113_third_party_agent_client_isolation():
     )
 
 
+def _run_time_imports(py_path: Path, repo: Path) -> list[tuple[int, str]]:
+    """Imports executed at run time; those under `if TYPE_CHECKING:` are typing-only and excluded."""
+    import ast
+    tree = ast.parse(py_path.read_text(encoding='utf-8'), filename=str(py_path))
+    typing_only = {
+        sub.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == 'TYPE_CHECKING'
+        for child in node.body for sub in ast.walk(child) if isinstance(sub, (ast.Import, ast.ImportFrom))
+    }
+    return [(lineno, mod) for lineno, mod in _imported_modules(py_path, repo) if lineno not in typing_only]
+
+
+def test_v113_only_runtime_session_assembles_agent_sessions():
+    """runtime.session alone docks agents and the sandbox for agent sessions.
+
+    runtime.sandbox is otherwise used only by runtime.env's confined launch and by the `demiflow forge`
+    command entry (host control channel and inputs); the Workbench imports no runtime.session,
+    runtime.agents or runtime.sandbox at run time and reaches sessions through forge.development.
+    """
+    repo = Path(__file__).resolve().parents[1]
+    sandbox_users = ('demiflow.forge.runtime.sandbox', 'demiflow.forge.runtime.session',
+                     'demiflow.forge.runtime.env', 'demiflow.forge.cli')
+    session_layer = ('demiflow.forge.runtime.session', 'demiflow.forge.runtime.agents', 'demiflow.forge.runtime.sandbox')
+
+    def within(name, prefix):
+        return name == prefix or name.startswith(prefix + '.')
+
+    violations: list[str] = []
+    for pf in sorted((repo / 'demiflow').rglob('*.py')):
+        rel = pf.relative_to(repo).as_posix()
+        parts = pf.relative_to(repo).with_suffix('').parts
+        owner = '.'.join(parts[:-1] if parts[-1] == '__init__' else parts)
+        for lineno, mod in _run_time_imports(pf, repo):
+            if within(mod, 'demiflow.forge.runtime.sandbox') and not any(within(owner, u) for u in sandbox_users):
+                violations.append(f'{rel}:{lineno}: imports {mod}')
+            if within(owner, 'demiflow.workbench') and any(within(mod, layer) for layer in session_layer):
+                violations.append(f'{rel}:{lineno}: Workbench imports {mod}')
+    assert not violations, 'Agent sessions are assembled only by runtime.session:\n' + '\n'.join(violations)
+
+
 def test_v113_workbench_thin_shell_and_prewarm_ownership():
     import ast
     repo = Path(__file__).resolve().parents[1]

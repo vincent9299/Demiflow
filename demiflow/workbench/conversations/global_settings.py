@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 from demiflow.forge.development import agent_settings
 
 from .common import root_identity
-from demiflow.agent_transport import strict_json
+from .common import strict_json
 from demiflow.forge.io import read_file
 from demiflow.forge.schema import reject, text
 from demiflow.forge.wire import digest, wire

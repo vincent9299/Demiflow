@@ -34,7 +34,7 @@ from demiflow.forge.process import process_identity
 from demiflow.forge.schema import ForgeError
 from demiflow.resources.process_observation import unit_stopped
 from demiflow.workbench.conversations.common import directory_bytes, identifier, private_directory_bytes, root_identity
-from demiflow.agent_transport import strict_json
+from demiflow.workbench.conversations.common import strict_json
 from demiflow.forge.io import read_file
 from demiflow.forge.project_io import plain_path
 from demiflow.forge.schema import reject

@@ -9,6 +9,8 @@ import re
 import stat
 import time
 
+# The engine surface admits demiflow.agent_transport into the Workbench through this module only.
+from demiflow.agent_transport import strict_json
 from demiflow.forge.development import is_client_helper_link
 from demiflow.forge.project_io import plain_path, safe_path
 from demiflow.forge.schema import reject
