@@ -384,15 +384,15 @@ class WorkspaceServer(ThreadingHTTPServer):
         """Effective project source access for this host's previews, checks and kernels."""
         service = self.development
         if service is None:
-            from demiflow.forge.runtime.sandbox.policy import default_private_read_paths
-            return None, (*self.private_paths, *default_private_read_paths())
+            from demiflow.forge.development import host_private_paths
+            return None, (*self.private_paths, *host_private_paths())
         from demiflow.workbench.conversations.common import root_identity
         deployment = service.deployment
         extras = (service.policy_path, service.token_file) if service.remote else service.input_denied_paths
         denied = deployment.private_paths(*self.private_paths, *extras)
         project = deployment.explicit_project(workspace, root_identity(root))
-        from demiflow.forge.runtime.sandbox import development_read_scope
-        return development_read_scope(root, read_roots=(project or {}).get('read_roots'), denied_paths=denied), denied
+        from demiflow.forge.development import read_scope
+        return read_scope(root, read_roots=(project or {}).get('read_roots'), denied_paths=denied), denied
 
     def analysis_execution_profile(self):
         reader=getattr(self.analysis,'execution_profile',None)

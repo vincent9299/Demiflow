@@ -94,7 +94,6 @@ def test_registry_and_versions_qualification(monkeypatch):
 def test_adapter_settings_declare_each_client_connection_facts(tmp_path):
     from demiflow.forge import development
     from demiflow.forge.runtime.agents import AgentSettings
-    from demiflow.forge.runtime.session import session_agent_settings
 
     assert CodexAdapter.settings == AgentSettings(label='Codex', efforts=('low', 'medium', 'high', 'xhigh'))
     assert DeepSeekAdapter.settings == AgentSettings(
@@ -105,12 +104,11 @@ def test_adapter_settings_declare_each_client_connection_facts(tmp_path):
     )
     assert GenericCliAdapter.settings == AgentSettings(
         label='Generic CLI', efforts=('off', 'low', 'medium', 'high', 'xhigh', 'max'))
-    # Hosts read the declared facts through runtime.session, passed through by forge.development.
-    assert development.session_agent_settings is session_agent_settings
+    # Hosts read the declared facts from forge.development (backed by runtime.session).
     for name in list_adapters():
-        assert session_agent_settings(name) is get_adapter(name).settings
+        assert development.agent_settings(name) is get_adapter(name).settings
     with pytest.raises(ForgeError):
-        session_agent_settings('nonexistent-agent')
+        development.agent_settings('nonexistent-agent')
 
     # Installation admission enforces exactly the declared efforts.
     exe = _make_fake_codex_executable(tmp_path)

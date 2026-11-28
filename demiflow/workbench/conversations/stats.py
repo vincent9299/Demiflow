@@ -11,7 +11,8 @@ import math
 import threading
 import weakref
 
-from .common import identifier, reject
+from .common import identifier
+from demiflow.forge.schema import reject
 
 FORMAT = 'demiflow_native_metrics_v1'
 ROWS_PER_READ = 2048

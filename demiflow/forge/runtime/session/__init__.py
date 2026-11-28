@@ -13,7 +13,7 @@ from demiflow.forge.runtime.agents import (
     list_adapters,
     resolve_default_agent,
 )
-from demiflow.forge.runtime.sandbox.backends import backend_readiness
+from demiflow.forge.runtime.sandbox.backends import select_backend
 from demiflow.forge.runtime.sandbox.model_channel import capabilities as _model_channel_capabilities
 from demiflow.forge.runtime.sandbox.policy import (
     default_private_read_paths as _host_private_read_paths,
@@ -91,8 +91,9 @@ def session_agent_runtime_paths(name: str, config: dict[str, Any]) -> tuple[str,
 # Facts about the OS sandbox sessions run under, for callers that size or describe a session.
 
 def sandbox_readiness() -> dict[str, Any]:
-    """Readiness of the OS sandbox backend restricted sessions launch through."""
-    return backend_readiness()
+    """Readiness of the OS sandbox backend restricted sessions launch through, with that backend's `name`."""
+    backend = select_backend()
+    return dict(backend.readiness(), name=backend.name)
 
 
 def session_read_scope(root, *, read_roots=(), denied_paths=()) -> tuple[str, ...] | None:

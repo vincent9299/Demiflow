@@ -17,14 +17,9 @@ import sqlite3
 import time
 
 from demiflow.forge.schema import ForgeError
-from demiflow.workbench.conversations.common import (
-    digest,
-    identifier,
-    integer,
-    reject,
-    text,
-    wire,
-)
+from demiflow.workbench.conversations.common import identifier
+from demiflow.forge.schema import integer, reject, text
+from demiflow.forge.wire import digest, wire
 from demiflow.workbench.conversations.policy import turn_deadline
 
 TERMINAL = {'completed', 'failed', 'cancelled', 'interrupted'}

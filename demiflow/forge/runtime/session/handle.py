@@ -362,6 +362,10 @@ class _ManagedAgentSession(ManagedSession):
         rows = descendants(self._supervisor.subreaper_pid, include_owner=True)
         return {'rss_bytes': sum(row['rss_bytes'] for row in rows.values()), 'processes': len(rows)}
 
+    @property
+    def alive(self) -> bool:
+        return not self._closed and self._supervisor.is_alive() and self._process.poll() is None
+
     def update_bridge_handlers(self, handlers: dict[str, Callable[..., Any]] | None) -> None:
         mapping = dict(handlers or {})
         self._bridge_handlers = mapping

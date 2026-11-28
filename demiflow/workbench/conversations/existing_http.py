@@ -22,11 +22,11 @@ import time
 from urllib.parse import urlencode
 from urllib.parse import urlsplit
 
-from demiflow.workbench.conversations.common import read_file
-from demiflow.workbench.conversations.common import reject
+from demiflow.forge.io import read_file
+from demiflow.forge.schema import reject
 from demiflow.workbench.conversations.common import root_identity
-from demiflow.workbench.conversations.common import strict_json
-from demiflow.workbench.conversations.common import wire
+from demiflow.agent_transport import strict_json
+from demiflow.forge.wire import wire
 from demiflow.workbench.conversations.policy import Deployment
 from demiflow.workbench.conversations.policy import POLICY_BYTES
 from demiflow.forge.process import process_identity

@@ -3,7 +3,9 @@ import json
 import re
 import time
 
-from demiflow.workbench.conversations.common import identifier, integer, reject, wire
+from demiflow.workbench.conversations.common import identifier
+from demiflow.forge.schema import integer, reject
+from demiflow.forge.wire import wire
 
 GET_FIELDS = {
     'dev-capabilities': (set(), set()),
@@ -52,13 +54,13 @@ def get(server, workspace, root, name, query, *, consumer_closed=None):
         reject('include_session must be 0 or 1', 'invalid_request')
     service = server.development
     if name == 'dev-capabilities':
-        if service is not None and getattr(service, 'remote', False):
+        if service is not None and service.remote:
             return service.capabilities(workspace, root, consumer_closed=consumer_closed)
         return service.capabilities(workspace, root) if service else disabled()
     if service is None:
         reject('Project development is not enabled')
     service.project(workspace, root)
-    if getattr(service, 'remote', False):
+    if service.remote:
         return service.forward(workspace, root, name, query, consumer_closed=consumer_closed)
     if name == 'dev-conversation':
         return service.conversation(workspace, root)
@@ -167,7 +169,7 @@ def post(server, workspace, root, name, request, *, consumer_closed=None):
     service = server.development
     if service is None:
         reject('Project development is not enabled')
-    if getattr(service, 'remote', False):
+    if service.remote:
         if name == 'dev-prewarm':
             return dict(status='unsupported')
         return service.forward(workspace, root, name, request, mutation=True, consumer_closed=consumer_closed)

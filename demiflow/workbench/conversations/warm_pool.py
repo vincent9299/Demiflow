@@ -10,16 +10,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 import hashlib
-import os
 from pathlib import Path
 import threading
 import time
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from demiflow.forge.development import build_development_callbacks, open_author_session
-from demiflow.forge.runtime.session import ManagedSession, SessionCallbacks, SessionOptions
 from demiflow.forge.schema import ForgeError
-from demiflow.workbench.conversations.common import digest
+from demiflow.forge.wire import digest
+
+if TYPE_CHECKING:  # session handles are typed, never imported at run time
+    from demiflow.forge.runtime.session import ManagedSession, SessionCallbacks, SessionOptions
 
 WARM_IDLE_SECONDS = 600.0
 WARM_SANDBOX_SECONDS = 2400.0
@@ -63,46 +64,21 @@ def _delivered(options: SessionOptions) -> SessionOptions:
     })
 
 
-def _extract_handle_pid(handle: ManagedSession | None) -> int | None:
-    if handle is None:
-        return None
-    for attr in ('supervisor_pid', 'pid'):
-        val = getattr(handle, attr, None)
-        if isinstance(val, int) and val > 0:
-            return val
-    for proc_attr in ('process', '_process', '_supervisor'):
-        proc = getattr(handle, proc_attr, None)
-        pid = getattr(proc, 'pid', None)
-        if isinstance(pid, int) and pid > 0:
-            return pid
-    return None
-
-
 class _WarmProcessView:
     """Process-status projection exposing `.pid` and `.poll()` for warm handle observability."""
 
     def __init__(self, entry: WarmEntry):
         self._entry = entry
-        self._fallback_pid = os.getpid()
 
     @property
-    def pid(self) -> int:
-        real_pid = _extract_handle_pid(self._entry.handle)
-        return real_pid if real_pid is not None else self._fallback_pid
+    def pid(self) -> int | None:
+        handle = self._entry.handle
+        return handle.supervisor_pid if handle is not None else None
 
     def poll(self) -> int | None:
         if self._entry.dead or self._entry.handle is None:
             return 0
-        for proc_attr in ('process', '_process', '_supervisor'):
-            proc = getattr(self._entry.handle, proc_attr, None)
-            poll_fn = getattr(proc, 'poll', None)
-            if callable(poll_fn):
-                return poll_fn()
-        real_pid = _extract_handle_pid(self._entry.handle)
-        if real_pid is not None and real_pid != os.getpid():
-            if not Path(f'/proc/{real_pid}').exists():
-                return 1
-        return None
+        return None if self._entry.handle.alive else 1
 
 
 @dataclass
@@ -146,10 +122,7 @@ class WarmEntry:
         if options.mode == 'restricted' and self.sandbox_deadline > 0.0:
             if self.sandbox_deadline - time.time() <= min_remaining:
                 return False
-        if type(self.handle).is_compatible is not ManagedSession.is_compatible:
-            if not self.handle.is_compatible(options):
-                return False
-        return True
+        return self.handle.is_compatible(options)
 
 
 class WarmPool:
@@ -454,8 +427,7 @@ class WarmPool:
                     candidate.reserved = False
                     candidate.fingerprint = fingerprint
                     assert candidate.handle is not None
-                    if hasattr(candidate.handle, 'update_bridge_handlers'):
-                        candidate.handle.update_bridge_handlers(options.bridge_handlers)
+                    candidate.handle.update_bridge_handlers(options.bridge_handlers)
                     return candidate.handle, candidate, True, was_standby
                 with self._lock:
                     if self.entries.get(session_id) is candidate:

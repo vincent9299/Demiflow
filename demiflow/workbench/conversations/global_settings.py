@@ -8,9 +8,13 @@ import re
 import secrets
 from urllib.parse import urlsplit
 
-from demiflow.forge.development import session_agent_settings
+from demiflow.forge.development import agent_settings
 
-from .common import digest, read_file, reject, root_identity, strict_json, text, wire
+from .common import root_identity
+from demiflow.agent_transport import strict_json
+from demiflow.forge.io import read_file
+from demiflow.forge.schema import reject, text
+from demiflow.forge.wire import digest, wire
 from .policy import Deployment
 
 FORMAT = 'demiflow_global_development_v1'
@@ -126,7 +130,7 @@ class GlobalSettings:
             config = self.value['config'] if self.value else self.templates[name]
             authentication = 'login' if config.get('native_credentials') else 'api_key'
             # API-key setup starts from the agent's default endpoint until one is saved.
-            endpoint = session_agent_settings(name).default_base_url if authentication == 'api_key' else ''
+            endpoint = agent_settings(name).default_base_url if authentication == 'api_key' else ''
             return dict(
                 format=FORMAT,
                 writable=True,
@@ -144,7 +148,7 @@ class GlobalSettings:
                 providers=[
                     dict(
                         id=k,
-                        label=session_agent_settings(k).label,
+                        label=agent_settings(k).label,
                         native_login=bool(v.get('native_credentials')),
                         model=v['model'],
                     )
@@ -161,7 +165,7 @@ class GlobalSettings:
         name = request['provider']
         if name not in self.templates:
             reject('请使用服务已安装的开发代理。', 'invalid_request')
-        agent = session_agent_settings(name)
+        agent = agent_settings(name)
         model = text(request['model'].strip(), 128)
         effort = request['effort']
         if effort not in agent.efforts:

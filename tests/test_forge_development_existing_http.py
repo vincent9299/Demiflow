@@ -19,7 +19,7 @@ import pytest
 from demiflow.forge.process import process_identity
 from demiflow.workbench.conversations import http as routes
 from demiflow.workbench.conversations.common import root_identity
-from demiflow.workbench.conversations.common import wire
+from demiflow.forge.wire import wire
 from demiflow.workbench.conversations.existing_http import ExistingHTTP
 from demiflow.workbench.conversations.existing_http import ForwardedError
 from demiflow.workbench.conversations.existing_http import FORMAT

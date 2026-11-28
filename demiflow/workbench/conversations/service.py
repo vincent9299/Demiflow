@@ -18,34 +18,27 @@ import shutil
 import tempfile
 import threading
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from demiflow.forge.development import (
     build_session_reviewer,
     compact_author_session,
     feedback_current,
+    read_scope,
     review_requested as needs_review,
     run_development_turn,
+    session_options,
 )
 from demiflow.forge.development.state import claim_writer, start_writer, writer_key
 from demiflow.forge.process import process_identity
-from demiflow.forge.runtime.sandbox import development_read_scope
-from demiflow.forge.runtime.session import ManagedSession, SessionOptions
-from demiflow.forge.runtime.session.contracts import AgentEvent
 from demiflow.forge.schema import ForgeError
 from demiflow.resources.process_observation import unit_stopped
-from demiflow.workbench.conversations.common import (
-    digest,
-    directory_bytes,
-    identifier,
-    plain_path,
-    private_directory_bytes,
-    read_file,
-    reject,
-    root_identity,
-    strict_json,
-    wire,
-)
+from demiflow.workbench.conversations.common import directory_bytes, identifier, private_directory_bytes, root_identity
+from demiflow.agent_transport import strict_json
+from demiflow.forge.io import read_file
+from demiflow.forge.project_io import plain_path
+from demiflow.forge.schema import reject
+from demiflow.forge.wire import digest, wire
 from demiflow.workbench.conversations.existing_http import ExistingHTTP, FORMAT as EXISTING_HTTP_FORMAT
 from demiflow.workbench.conversations.policy import Deployment, POLICY_BYTES, turn_deadline
 from demiflow.workbench.conversations.store import StorageUnavailable, Store, finished
@@ -55,6 +48,10 @@ from demiflow.workbench.conversations.warm_pool import (
     WarmPool,
     compute_session_fingerprint,
 )
+
+
+if TYPE_CHECKING:  # session handles and events are typed, never imported at run time
+    from demiflow.forge.runtime.session import AgentEvent, ManagedSession, SessionOptions
 
 
 class _DeliveryReviewRequest:
@@ -301,7 +298,7 @@ class Service:
         deployment, _, config_path = self.binding(workspace, root)
         project = deployment.project(workspace, root)
         denied = deployment.private_paths(config_path, *self.input_denied_paths)
-        allowed = development_read_scope(root, read_roots=project.get('read_roots'), denied_paths=denied)
+        allowed = read_scope(root, read_roots=project.get('read_roots'), denied_paths=denied)
         return allowed, tuple(denied)
 
     def capabilities(self, workspace, root):
@@ -380,7 +377,6 @@ class Service:
         turn_created: float | None = None,
         standby: bool = False,
     ) -> tuple[SessionOptions, float, tuple[Path, ...]]:
-        root = Path(project['root']).absolute()
         session_home = self.root / session_id
         session_home.mkdir(mode=0o700, exist_ok=True)
         provider_home = (session_home / 'provider') if deployment.mode == 'restricted' else session_home
@@ -390,7 +386,6 @@ class Service:
         config['_session_home'] = str(provider_home)
         config['_project_scope'] = dict(project, readonly=readonly)
         proj_py = None if readonly else _effective_project_python(project)
-        read_roots = tuple(Path(p) for p in (project.get('read_roots') or ()))
         host_private = tuple(dict.fromkeys((
             policy_path,
             *(Path(p) for p in self.input_denied_paths),
@@ -402,9 +397,8 @@ class Service:
             and (deployment.direct_model or (not readonly and bool(project.get('dev_network', False))))
         )
 
-        # What this deployment grants the session; runtime.session derives the OS sandbox from it.
-        grant: dict[str, Any] = {}
-        sandbox_deadline = 0.0
+        # This deployment's sandbox lifetime and resource limits for the session.
+        spec_seconds, limits_granted, sandbox_deadline = 0.0, None, 0.0
         if deployment.mode == 'restricted':
             limits = deployment.limits
             if not readonly:
@@ -418,17 +412,7 @@ class Service:
                 created = turn_created if turn_created is not None else time.time()
                 dur = max(0.1, created + (limits.turn_seconds or 3600) - time.time())
                 spec_seconds = min(86400, max(0.1, dur))
-            from demiflow.forge.runtime.context import authoritative_source_paths
-            auth_sources = () if readonly else tuple(Path(p) for p in authoritative_source_paths(project) if Path(p).is_file())
-            grant = dict(
-                writes=tuple(project['writes']),
-                protected=tuple(project.get('protected', ())),
-                extra_read_paths=auth_sources,
-                extra_protected=tuple(p for p in auth_sources if p.name in {'AGENTS.md', 'PIPELINE_SPEC.md'}),
-                project_kind=project.get('kind', 'pipeline'),
-                project_phase=project.get('phase', 'implementation'),
-                host_state_root=self.root if provider_home.is_relative_to(self.root) else None,
-                sandbox_seconds=spec_seconds,
+            limits_granted = dict(
                 rss_bytes=limits.rss_bytes,
                 processes=limits.processes,
                 file_bytes=min(64 * 1024**2, limits.provider_bytes),
@@ -443,25 +427,26 @@ class Service:
             extra_env[config['credential_env']] = os.environ[config['credential_env']]
 
         turn_timeout = float(deployment.limits.turn_seconds) if deployment.limits.turn_seconds > 0 else 86400.0
-        options = SessionOptions(
-            project_root=root,
+        options = session_options(
+            project,
             role='readonly' if readonly else 'developer',
-            mode=deployment.mode,  # type: ignore[arg-type]
+            mode=deployment.mode,
             agent=provider_name,
             agent_config=config,
             providers_config={k: dict(v) for k, v in deployment.providers.items()},
             project_python=Path(proj_py) if proj_py else None,
-            read_roots=read_roots,
             denied_paths=source_denied,
             extra_env=extra_env,
             resume_session_id=saved_provider_session or None,
-            **grant,
             model_channel_config=(
                 config if (deployment.mode == 'restricted' and not direct_network) else None
             ),
             bridge_handlers=dict(bridge_handlers or {}),
             turn_timeout_seconds=turn_timeout,
             direct_network=direct_network,
+            host_state_root=self.root if provider_home.is_relative_to(self.root) else None,
+            sandbox_seconds=spec_seconds,
+            limits=limits_granted,
         )
         return options, sandbox_deadline, source_denied
 
@@ -535,7 +520,7 @@ class Service:
                         input_access=(project['kind'] == 'pipeline'),
                         coding=coding_ref,
                         allowed_roots=(
-                            development_read_scope(project['root'], read_roots=project.get('read_roots'), denied_paths=prewarm_denied)
+                            read_scope(project['root'], read_roots=project.get('read_roots'), denied_paths=prewarm_denied)
                             if project['kind'] == 'pipeline' else None
                         ),
                         denied_paths=prewarm_denied,
@@ -1037,7 +1022,7 @@ class Service:
                 turn_created=ctrl.turn_row['created'],
             )
             turn_allowed_roots = (
-                development_read_scope(project['root'], read_roots=project.get('read_roots'), denied_paths=source_denied)
+                read_scope(project['root'], read_roots=project.get('read_roots'), denied_paths=source_denied)
                 if guided else None
             )
 
@@ -1461,20 +1446,14 @@ class Service:
             self.notify()
 
     def notify(self):
-        wakeup = getattr(self, 'wakeup', None)
-        if wakeup is not None:
-            with wakeup:
-                wakeup.notify_all()
+        with self.wakeup:
+            self.wakeup.notify_all()
 
     def wait_update(self, timeout):
         if timeout <= 0:
             return
-        wakeup = getattr(self, 'wakeup', None)
-        if wakeup is not None:
-            with wakeup:
-                wakeup.wait(timeout)
-        else:
-            time.sleep(timeout)
+        with self.wakeup:
+            self.wakeup.wait(timeout)
 
     def _finish_unstarted(self, turn):
         if turn['cleanup'] == 'complete':
@@ -1544,16 +1523,15 @@ class Service:
         if session:
             try:
                 phash = session['policy_hash']
-                cache = getattr(self, '_policy_meta_cache', None)
-                providers = cache.get(phash) if cache is not None else None
+                cache = self._policy_meta_cache
+                providers = cache.get(phash)
                 if providers is None:
                     policy = strict_json(read_file(self.root / (phash + '.json'), POLICY_BYTES))
                     if digest(policy) == phash:
                         providers = policy['providers']
-                        if cache is not None:
-                            if len(cache) >= 64:
-                                cache.pop(next(iter(cache)))
-                            cache[phash] = providers
+                        if len(cache) >= 64:
+                            cache.pop(next(iter(cache)))
+                        cache[phash] = providers
                 if providers is not None:
                     provider = providers.get(session['provider'], {})
                     value.update(model=provider.get('model'), effort=provider.get('effort'))

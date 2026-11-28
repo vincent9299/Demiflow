@@ -1,21 +1,17 @@
-"""Bounded data and stable files for development chat (shared primitives owned by Forge sandbox)."""
+"""Bounded data and stable files for development chat."""
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
-import inspect as _py_inspect
 import os
 from pathlib import Path
 import re
 import stat
 import time
 
-from demiflow.agent_transport import strict_json
-from demiflow.forge.runtime import session as _session_mod
-from demiflow.forge.io import read_file
+from demiflow.forge.development import is_client_helper_link
 from demiflow.forge.project_io import plain_path, safe_path
-from demiflow.forge.schema import integer, reject, text
-from demiflow.forge.wire import digest, wire
+from demiflow.forge.schema import reject
 
 
 def identifier(value):
@@ -84,26 +80,6 @@ def snapshot(root, paths, *, max_files=4096, max_bytes=64 * 1024**2, exclude=())
     return result
 
 
-def _allowed_helper_symlink(relative: Path, target: Path, executables: dict[str, str | None]) -> bool:
-    fn = getattr(_session_mod, 'is_session_helper_symlink', None)
-    if not callable(fn):
-        return False
-    params = list(_py_inspect.signature(fn).parameters.values())
-    pos_count = sum(
-        1 for p in params
-        if p.kind in (_py_inspect.Parameter.POSITIONAL_ONLY, _py_inspect.Parameter.POSITIONAL_OR_KEYWORD)
-    )
-    has_varargs = any(p.kind == _py_inspect.Parameter.VAR_POSITIONAL for p in params)
-    if pos_count >= 4 or has_varargs:
-        list_fn = getattr(_session_mod, 'list_session_agents', lambda: ())
-        names = list(dict.fromkeys([*list_fn(), *executables.keys()]))
-        first_exe = next((v for v in executables.values() if v), None)
-        return any(bool(fn(name, relative, target, executables.get(name) or first_exe)) for name in names)
-    if pos_count == 3:
-        return bool(fn(relative, target, executables))
-    return bool(fn(relative, target))
-
-
 def directory_bytes(root, *, entries=65536, deadline=None, provider_executables=None):
     """Count directory blocks and small-file allocation overhead in private provider state."""
     now = time.monotonic()
@@ -141,7 +117,7 @@ def directory_bytes(root, *, entries=65536, deadline=None, provider_executables=
                     except FileNotFoundError:
                         continue
                     rel = link.relative_to(root)
-                    if not _allowed_helper_symlink(rel, target, exe_map):
+                    if not is_client_helper_link(rel, target, exe_map):
                         reject('Unexpected link in private provider state: ' + str(rel)[:256])
                 total += max(info.st_size, info.st_blocks * 512)
                 if stat.S_ISDIR(info.st_mode):

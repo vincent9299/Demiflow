@@ -633,6 +633,11 @@ def test_run_development_turn_distinguishes_discussion_vs_implementation_and_rew
         def tree_usage(self):
             return {'rss_bytes': 0, 'processes': 1}
 
+        alive = property(lambda self: True)
+
+        def update_bridge_handlers(self, handlers):
+            return None
+
         def send_turn(self, prompt: str, *, callbacks=None, timeout_seconds=None) -> TurnResult:
             sent_prompts.append(prompt)
             if prompt == 'Discuss architecture only':
@@ -708,9 +713,13 @@ def test_rework_feedback_status_follows_its_actual_delivery(cli_project):
         sandbox_spec = property(lambda self: None)
         compatibility_fingerprint = property(lambda self: 'fp')
         supervisor_pid = property(lambda self: os.getpid())
+        alive = property(lambda self: True)
 
         def tree_usage(self):
             return {'rss_bytes': 0, 'processes': 1}
+
+        def update_bridge_handlers(self, handlers):
+            return None
 
         def __init__(self, output_before_interrupt):
             self.turns = 0

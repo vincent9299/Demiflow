@@ -28,7 +28,8 @@ from demiflow.forge.runtime.session import SessionOptions, open_session
 from demiflow.forge.runtime.session.subreaper import SubreaperSupervisor
 from demiflow.forge.schema import ForgeError
 from demiflow.resources.process_observation import UNIT_ENV, unit_stopped
-from demiflow.workbench.conversations.policy import Deployment, execution_facts
+from demiflow.forge.development import execution_facts
+from demiflow.workbench.conversations.policy import Deployment
 from demiflow.workbench.conversations.service import Service
 
 

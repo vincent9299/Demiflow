@@ -8,55 +8,21 @@ import os
 from pathlib import Path
 from re import fullmatch
 
-from demiflow.forge.runtime import session as _session_mod
-from demiflow.forge.runtime.session import all_session_private_paths
-from demiflow.forge.runtime.sandbox.model_channel import (
-    capabilities as model_channel_capabilities,
-    proxy_environment,
+from demiflow.forge.development import (
+    execution_facts,
+    provider_capabilities,
+    registered_agents,
+    session_private_paths,
+    validate_agent,
 )
-from demiflow.forge.runtime.sandbox.policy import default_private_read_paths
-from demiflow.workbench.conversations.common import (
-    integer,
-    plain_path,
-    read_file,
-    reject,
-    root_identity,
-    safe_path,
-    strict_json,
-    text,
-)
+from demiflow.workbench.conversations.common import root_identity
+from demiflow.agent_transport import strict_json
+from demiflow.forge.io import read_file
+from demiflow.forge.project_io import plain_path, safe_path
+from demiflow.forge.schema import integer, reject, text
 
 POLICY_BYTES = 1024 * 1024
 _ALLOWED_EFFORTS = frozenset({'off', 'low', 'medium', 'high', 'xhigh', 'max'})
-
-
-def execution_facts(mode, *, sandbox_backend=None):
-    """Return OS sandbox implementation facts via `demiflow.forge.runtime.sandbox`."""
-    if type(mode) is not str or mode not in {'trusted_local', 'restricted'}:
-        reject('Unsupported development execution mode')
-    if mode == 'trusted_local':
-        return dict(
-            available=True,
-            filesystem_enforcement='unsupported',
-            anti_tamper=False,
-            reason='可信本地模式：使用宿主权限，无 OS 文件/进程隔离。应用范围检查不能阻止同 UID 工具越界或联网。',
-        )
-    from demiflow.forge.runtime.sandbox.backends import select_backend
-    backend = select_backend(sandbox_backend)
-    facts = backend.readiness()
-    enforcement = (
-        ('landlock_seccomp' if backend.name == 'linux_landlock' else facts['backend'])
-        if facts['available'] else 'unverified'
-    )
-    return dict(
-        available=facts['available'],
-        filesystem_enforcement=enforcement,
-        anti_tamper=facts['available'],
-        reason=facts['reason'],
-        backend=facts['backend'],
-        implementation=facts['implementation'],
-        host_identity=facts['identity_model'],
-    )
 
 
 @dataclass(frozen=True)
@@ -193,7 +159,7 @@ class Deployment:
 
         if type(self.providers) is not dict or not 1 <= len(self.providers) <= 8:
             reject('Configure at least one development provider')
-        registered_adapters = set(_session_mod.list_session_agents())
+        registered_adapters = set(registered_agents())
         for name, provider in self.providers.items():
             if type(name) is not str or not name or type(provider) is not dict:
                 reject('Unsupported provider')
@@ -225,7 +191,7 @@ class Deployment:
                     root = Path(project['root'])
                     if root == credential or root in credential.parents:
                         reject('Native credentials must be outside development projects')
-            _session_mod.validate_session_agent(name, provider)
+            validate_agent(name, provider)
 
         self._host_budget()
         self.runtime_partition = self.validate_runtime()
@@ -291,8 +257,7 @@ class Deployment:
         private = [
             self.state,
             *paths,
-            *default_private_read_paths(),
-            *all_session_private_paths(self.providers),
+            *session_private_paths(self.providers),
         ]
         if self.value.get('runtime_domain'):
             private.append(self.value['runtime_domain'])
@@ -331,32 +296,19 @@ class Deployment:
         execution = execution_facts(self.mode)
 
         providers = []
-        for name, config in self.providers.items():
-            if self.direct_model:
-                has_cred = bool(
-                    config.get('native_credentials')
-                    or (config.get('credential_env') and os.environ.get(config['credential_env']))
-                    or config.get('base_url')
-                )
-                model = dict(available=has_cred, reason='' if has_cred else 'Direct model mode requires credentials or endpoint')
-            else:
-                model = model_channel_capabilities(name, config)
-            ready = execution['available'] and (self.mode != 'restricted' or model['available'])
-            reason = model['reason'] if self.mode == 'restricted' and not model['available'] else ''
-            caps = _session_mod.session_agent_capabilities(name)
-            compaction = 'native' if caps is not None and caps.supports_compact else 'unsupported'
-            input_req = 'supported' if caps is not None and caps.supports_pre_tool_approval else 'unsupported'
-            replay_cap = 'supported' if caps is not None and caps.supports_resume else 'unsupported'
+        for described in provider_capabilities(self.providers, mode=self.mode, direct_model=self.direct_model,
+                                               execution=execution):
+            config = self.providers[described['id']]
             providers.append(dict(
-                id=name,
+                id=described['id'],
                 version=config['version'],
                 model=config['model'],
-                available=permitted and ready,
+                available=permitted and described['ready'],
                 **({'effort': config['effort']} if 'effort' in config else {}),
-                compaction=compaction,
-                input_requests=input_req,
-                history_replay=replay_cap,
-                reason=reason,
+                compaction=described['compaction'],
+                input_requests=described['input_requests'],
+                history_replay=described['history_replay'],
+                reason=described['reason'],
             ))
         available = any(p['available'] for p in providers)
         return dict(
@@ -393,7 +345,5 @@ __all__ = [
     'Deployment',
     'Limits',
     'POLICY_BYTES',
-    'execution_facts',
-    'proxy_environment',
     'turn_deadline',
 ]

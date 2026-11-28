@@ -131,6 +131,15 @@ class ManagedSession(ABC):
     def tree_usage(self) -> dict[str, int]:
         """Sampled `rss_bytes` and `processes` of this session's process tree, subreaper included."""
 
+    @property
+    @abstractmethod
+    def alive(self) -> bool:
+        """True while the session is open and both its subreaper and agent process run."""
+
+    @abstractmethod
+    def update_bridge_handlers(self, handlers: dict[str, Callable[..., Any]] | None) -> None:
+        """Rebind the caller-injected control handlers for the next turn of this live session."""
+
     def is_compatible(self, options: SessionOptions) -> bool:
         """Return True if this live session handle matches `options` without restart."""
         return False

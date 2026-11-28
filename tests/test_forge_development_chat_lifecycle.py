@@ -52,7 +52,7 @@ def test_unstarted_failure_recovers_same_identity_without_fd_leaks(tmp_path, mon
     original_open, original_mkdir, original_update = os.open, Path.mkdir, service.store.update
     failure = OSError('injected ' + boundary)
     def fail(*args, **kwargs): raise failure
-    def fail_launch(options, callbacks=None):
+    def fail_launch(options, callbacks=None, lease_fd=None):
         failure.cleanup = 'complete'  # runtime.session: the failed launch started nothing
         raise failure
     def open_unit(p, *args, **kwargs):
@@ -194,7 +194,7 @@ def test_lost_popen_return_keeps_reservation_across_restart_until_actual_drain(t
     """
     root, path, _ = configuration(tmp_path)
     spawned, host, service = [], None, None
-    def launch_then_unconfirmed(options, callbacks=None):
+    def launch_then_unconfirmed(options, callbacks=None, lease_fd=None):
         child = subprocess.Popen([sys.executable, '-c', 'import time;time.sleep(60)'])
         spawned.append(child)
         child.send_signal(signal.SIGSTOP)
@@ -216,7 +216,8 @@ def test_lost_popen_return_keeps_reservation_across_restart_until_actual_drain(t
             host.kill(); host.wait()
             service = Service(path)
             saved = service.store.turn(ids['tid'])
-            assert saved['state'] == 'interrupted' and saved['dispatch'] == 'unknown'
+            # The provider accepted the prompt before the host died: the dispatch was acknowledged.
+            assert saved['state'] == 'interrupted' and saved['dispatch'] == 'acknowledged'
         else:
             service = Service(path)
             sid = service.create('wfixture', root, 'create', 'codex')['id']
@@ -264,8 +265,8 @@ def test_worker_identity_commit_failure_does_not_overstate_cleanup(tmp_path, mon
     def claim(store, *args):
         if when == 'after': original_claim(store, *args)
         raise OSError('injected worker identity persistence failure')
-    def open_unconfirmed(options, callbacks=None):
-        handle = original_open(options, callbacks=callbacks)
+    def open_unconfirmed(options, callbacks=None, lease_fd=None):
+        handle = original_open(options, callbacks=callbacks, lease_fd=lease_fd)
         close = handle.close
         def unconfirmed_close():
             close()

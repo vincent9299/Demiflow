@@ -10,7 +10,8 @@ import pytest
 
 from demiflow.forge.schema import ForgeError
 from demiflow.workbench.conversations import http
-from demiflow.workbench.conversations.common import digest, root_identity, wire
+from demiflow.workbench.conversations.common import root_identity
+from demiflow.forge.wire import digest, wire
 from demiflow.workbench.conversations.policy import Deployment, Limits
 from demiflow.workbench.conversations.service import Service
 from demiflow.workbench.conversations.store import Store
@@ -74,6 +75,8 @@ def service_for(case):
     service.config_path = service.root / "fixture-policy.json"
     service.store, service.policy_hash = case.store, case.policy
     service.lock = threading.Lock()
+    service.wakeup = threading.Condition()
+    service._policy_meta_cache = {}
     service.warm_pool = WarmPool()
     service._reap = lambda: None
     project = dict(root=str(case.root), identity=case.identity)
