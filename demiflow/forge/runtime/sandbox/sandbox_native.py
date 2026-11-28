@@ -457,7 +457,7 @@ def serve_open_notify(notify_fd, host_pid, write_roots, denied_paths, *, enforce
         seen = set()
         while pending:
             cur = pending.pop()
-            if cur in seen or len(seen) > 256:
+            if cur in seen or len(seen) > 4096:
                 continue
             seen.add(cur)
             try:
@@ -470,7 +470,7 @@ def serve_open_notify(notify_fd, host_pid, write_roots, denied_paths, *, enforce
                             break
                 with os.scandir(f'/proc/{cur}/task') as tasks:
                     for idx, task in enumerate(tasks):
-                        if idx >= 256:
+                        if idx >= 4096:
                             break
                         try:
                             with open(task.path + '/status', 'rb') as tf:
@@ -555,8 +555,7 @@ def serve_open_notify(notify_fd, host_pid, write_roots, denied_paths, *, enforce
                                     except OSError:
                                         pass
                     except OSError:
-                        if os.path.exists(f'/proc/{hpid}/status'):
-                            err = errno.EACCES
+                        pass
             ctypes.memset(resp_p, 0, ctypes.sizeof(Resp))
             resp.contents.id = req.contents.id
             if err:

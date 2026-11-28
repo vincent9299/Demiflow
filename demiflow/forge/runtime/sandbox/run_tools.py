@@ -159,9 +159,8 @@ def validate_tool_call(name, arguments):
 
 
 def invoke(name, root, arguments, *, authority=None, perform=None):
-    """Validate a run.* tool call and dispatch once through Forge (or supplied) perform."""
+    """Validate a run.* tool call and dispatch once through the supplied perform callback."""
     operation, validated = validate_tool_call(name, arguments)
     if perform is None:
-        from demiflow.forge.runs import operations as run_operations
-        perform = run_operations.perform
+        raise ForgeError('Explicit perform callback is required', code='invalid_request')
     return perform(operation, root, authority=authority, **validated)

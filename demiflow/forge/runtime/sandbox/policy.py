@@ -21,13 +21,13 @@ CODE_ROOT = Path(__file__).resolve().parents[4]
 
 PROTECTED_PROJECT_NAMES = (
     '.git', '.forge', '.venv', '.env', '.env.local',
-    'AGENTS.md', 'workspace.json', 'PIPELINE_SPEC.md', 'data_tools', 'packages',
+    'AGENTS.md', 'workspace.json', 'PIPELINE_SPEC.md', 'packages',
 )
 SENSITIVE_PROJECT_FILES = frozenset({
     'access.token', 'auth.json', 'credentials.json',
     '.netrc', '.npmrc', '.pypirc', '.git-credentials',
 })
-FORBIDDEN_DIRECT_WRITE_ROOTS = frozenset({('data_tools',), ('packages',), ('.forge',)})
+FORBIDDEN_DIRECT_WRITE_ROOTS = frozenset({('packages',), ('.forge',)})
 DIRECT_NETWORK_READ_PATHS = (
     '/etc/resolv.conf', '/etc/hosts', '/etc/nsswitch.conf', '/etc/gai.conf',
     '/etc/ssl/certs', '/etc/ssl/cert.pem', '/etc/ssl/openssl.cnf',
@@ -375,7 +375,6 @@ def build_development_sandbox_spec(
     kind: str = 'pipeline',
     phase: str = 'implementation',
     readonly: bool = False,
-    notebook_op: bool = False,
     direct_network: bool = False,
     active_credential_path: str | Path | None = None,
     extra_protected=(),
@@ -388,13 +387,11 @@ def build_development_sandbox_spec(
     """Build the single canonical Forge OS SandboxSpec for developer / readonly sessions."""
     root_path = Path(root).absolute()
     home_path = Path(private_home).absolute()
-    read: list[Path] = []
-    if not notebook_op:
-        read.append(root_path)
-        for p in extra_read_paths:
-            cand = Path(p)
-            if cand.exists():
-                read.append(cand)
+    read: list[Path] = [root_path]
+    for p in extra_read_paths:
+        cand = Path(p)
+        if cand.exists():
+            read.append(cand)
     openssl = Path('/etc/ssl/openssl.cnf')
     if openssl.is_file():
         read.append(openssl)
@@ -412,7 +409,6 @@ def build_development_sandbox_spec(
 
     project_root_write = (
         not readonly
-        and not notebook_op
         and kind == 'pipeline'
         and phase == 'implementation'
     )
@@ -428,14 +424,10 @@ def build_development_sandbox_spec(
                 if target.exists():
                     write_list.append(target)
 
-    protected_list: list[Path] = []
-    private_files: list[Path] = []
-    if not notebook_op:
-        protected_list.extend(root_path / name for name in PROTECTED_PROJECT_NAMES)
-        proj_prot, proj_denied = _project_private_entries(root_path)
-        protected_list.extend(proj_prot)
-        private_files.extend(proj_denied)
-        protected_list.extend(root_path / name for name in (protected or ()))
+    protected_list: list[Path] = [*(root_path / name for name in PROTECTED_PROJECT_NAMES)]
+    proj_prot, private_files = _project_private_entries(root_path)
+    protected_list.extend(proj_prot)
+    protected_list.extend(root_path / name for name in (protected or ()))
     protected_list.extend(Path(p) for p in (extra_protected or ()))
     if active_cred is not None:
         protected_list.append(active_cred)
@@ -451,20 +443,19 @@ def build_development_sandbox_spec(
         *(Path.home() / name for name in ACCOUNT_PRIVATE_PATHS),
         *(SYSTEM_PRIVATE_PATHS if os.name == 'posix' else ()),
         *_demiflow_denied_paths(
-            anchors=() if notebook_op else (root_path,),
-            exempt=(state_or_home, *(() if notebook_op else (root_path,))),
+            anchors=(root_path,),
+            exempt=(state_or_home, root_path),
         ),
         *(Path(p) if Path(p).is_absolute() else Path(p).absolute() for p in (extra_private_read_paths or ()) if p),
     ]
     denied_list = [*caller_denied, *auto_private, *private_files]
 
-    if not notebook_op:
-        for granted_str in authorized_read_roots(
-            root_path, read_roots=read_roots, denied_paths=denied_list, private_home=private_home,
-        ):
-            granted_path = Path(granted_str)
-            if granted_path.exists():
-                read.append(granted_path)
+    for granted_str in authorized_read_roots(
+        root_path, read_roots=read_roots, denied_paths=denied_list, private_home=private_home,
+    ):
+        granted_path = Path(granted_str)
+        if granted_path.exists():
+            read.append(granted_path)
 
     scoped_reads = bool(readonly or read_roots)
 
@@ -477,7 +468,7 @@ def build_development_sandbox_spec(
         credential_read_path=str(active_cred) if active_cred is not None else None,
         host_state_root=str(host_state_root) if host_state_root is not None else None,
         private_home=str(home_path),
-        cwd=str(home_path) if notebook_op else str(root_path),
+        cwd=str(root_path),
         role='readonly' if readonly else 'developer',
         seconds=seconds,
         rss_bytes=rss_bytes,

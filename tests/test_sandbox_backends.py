@@ -363,14 +363,12 @@ def test_forge_unifies_configs_role_and_keeps_legacy_parameters_compatible(tmp_p
     reg = project.register_flow(proj, 'flows/demo.py:run')
     assert reg['params'] == 'configs/demo.json'
     assert (proj / 'configs/demo.json').is_file()
-    (proj / 'notebooks').mkdir()
-    (proj / 'notebooks/explore.ipynb').write_text('{"cells":[],"metadata":{},"nbformat":4,"nbformat_minor":5}\n')
     # Discovery surfaces configs/ JSON files
     disc = project.discover_project_sources(proj, include_roles=True)
     assert 'configs/demo.json' in disc['roles']['configs']
-    # Standalone configs JSON and notebooks ipynb validate cleanly
+    # Standalone configs JSON validates cleanly
     (proj / 'configs/extra.json').write_text('{"items": [1, 2]}\n')
-    chk = pipeline_check.check_project(proj, paths=('configs/extra.json', 'notebooks/explore.ipynb'))
+    chk = pipeline_check.check_project(proj, paths=('configs/extra.json',))
     assert chk['status'] == 'passed', chk
     # Visible logs/<run_id>/attempt-1 path
     run_dir = run_manager.directory(proj, 'r' + 'a' * 24)
@@ -1675,4 +1673,13 @@ def test_non_linux_backends_honest_capabilities_and_module_reexports(tmp_path):
         assert info['capabilities']['model_channel_relay'] is False
         with pytest.raises(RuntimeError, match='control_socket|model_socket'):
             backend.launch(['/bin/true'], spec=spec, env={}, cwd=str(tmp_path), control_socket='/tmp/fake.sock')
+
+    from demiflow.forge.runtime.sandbox import policy as rt_policy, run_tools
+    from demiflow.forge.schema import ForgeError
+
+    assert 'data_tools' not in rt_policy.PROTECTED_PROJECT_NAMES
+    assert ('data_tools',) not in rt_policy.FORBIDDEN_DIRECT_WRITE_ROOTS
+    with pytest.raises(ForgeError, match='Explicit perform callback is required'):
+        run_tools.invoke('run.list', tmp_path, {}, perform=None)
+
 

@@ -148,9 +148,10 @@ def main():
         spec['command'] = [argument.replace(placeholder, endpoint) for argument in spec['command']]
     write_roots = [p for p in spec['write_paths'] if p not in (spec['private_home'], '/dev/null')]
     use_open_notify = bool(
-        write_roots and (
-            spec.get('write_policy') == 'project_root'
-            or any(d == w or d.startswith(w + '/') for w in write_roots for d in spec['denied_paths'])
+        write_roots and any(
+            d == w or d.startswith(w + '/')
+            for w in write_roots
+            for d in spec['denied_paths']
         )
     )
     notif_parent, notif_child = (
