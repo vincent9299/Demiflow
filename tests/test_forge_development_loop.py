@@ -8,180 +8,26 @@ from pathlib import Path
 import subprocess
 import sys
 import textwrap
-from typing import Any
 
 import pytest
 
+from demiflow.forge.development.loop import extract_json_report as extract_report
 from demiflow.forge.review import review_project
-try:
-    from demiflow.forge.review import extract_report
-except ImportError:
-    from demiflow.forge.development.loop import extract_json_report as extract_report
 from demiflow.forge.schema import ForgeError
 
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def install_stage1_forge_runtime_if_needed() -> None:
-    """Pure-Forge Stage-1 `runtime.session` fallback (zero `demiflow.workbench` imports).
+@pytest.fixture(autouse=True)
+def private_writer_domain(tmp_path_factory, monkeypatch):
+    """Writer admission in this module uses a private ledger instead of the host's per-UID domain.
 
-    Skipped automatically in Stage 2 as soon as `runtime.session.open_session` is merged.
+    Product code resolves the domain from the UID alone; CLI children receive this ledger from `cli()`.
     """
-    from demiflow.forge.runtime import session as session_pkg
-    from demiflow.forge.runtime.session.contracts import (
-        AgentEvent,
-        ManagedSession,
-        SessionCallbacks,
-        SessionOptions,
-        TurnResult,
-    )
-
-    if getattr(session_pkg.open_session, '__module__', '') != 'demiflow.forge.runtime.session':
-        return
-
-    expected_versions = {'codex': '0.164.0', 'deepseek': '0.2.1-rc.2'}
-
-    def _list_session_agents() -> tuple[str, ...]:
-        return tuple(sorted(expected_versions))
-
-    def _resolve_session_agent(providers_config: dict[str, dict[str, Any]] | None = None) -> str:
-        if providers_config:
-            for name in providers_config:
-                if name in expected_versions:
-                    return name
-        return 'codex'
-
-    def _validate_session_agent(name: str, config: dict[str, Any]) -> dict[str, Any]:
-        exe = Path(str(config.get('executable') or ''))
-        if not exe.is_absolute() or not exe.is_file():
-            raise ForgeError('Provider executable must be an installed absolute path')
-        ver = config.get('version')
-        exp = expected_versions.get(name)
-        if exp and ver is not None and ver != exp:
-            raise ForgeError('Provider version has not been qualified')
-        return {'executable': str(exe), 'version': ver or exp or ''}
-
-    class _Stage1CliSession(ManagedSession):
-        def __init__(self, options: SessionOptions, callbacks: SessionCallbacks | None = None):
-            self._options = options
-            self._callbacks = callbacks
-            self._agent = options.agent or _resolve_session_agent(options.providers_config)
-            self._session_id: str | None = options.resume_session_id
-            self._cfg = dict(options.agent_config or (options.providers_config or {}).get(self._agent) or {})
-            self._model = str(self._cfg.get('model') or 'fixture')
-
-        @property
-        def session_id(self) -> str | None:
-            return self._session_id
-
-        @property
-        def agent_name(self) -> str:
-            return self._agent
-
-        @property
-        def sandbox_spec(self) -> Any:
-            return self._options.author_sandbox_spec
-
-        @property
-        def compatibility_fingerprint(self) -> str:
-            return f'{self._options.project_root}:{self._options.role}:{self._agent}'
-
-        def send_turn(self, prompt: str, *, callbacks: SessionCallbacks | None = None, timeout_seconds: float | None = None) -> TurnResult:
-            cb = callbacks or self._callbacks
-            cfg = self._cfg
-            exe = str(cfg['executable'])
-            env = dict(os.environ)
-            env.update(self._options.extra_env or {})
-            if cfg.get('credential_env') and cfg['credential_env'] in os.environ:
-                env[cfg['credential_env']] = os.environ[cfg['credential_env']]
-            if self._agent == 'deepseek':
-                node = cfg.get('node')
-                cmd = ([str(node), exe] if node else [exe]) + ['--profile', str(cfg.get('profile') or 'headless'), '--json']
-                if self._session_id:
-                    cmd += ['--session-id', self._session_id]
-                cmd += ['-']
-            else:
-                cmd = [exe, 'exec']
-                if cfg.get('profile'):
-                    cmd += ['--profile', str(cfg['profile'])]
-                if cfg.get('model'):
-                    cmd += ['--model', str(cfg['model'])]
-                if self._session_id:
-                    cmd += ['resume', self._session_id]
-                cmd += ['--json', '--skip-git-repo-check', '-']
-
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(self._options.project_root),
-                env=env,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                start_new_session=True,
-            )
-            out_text = ''
-            started = False
-            completed = False
-            final_seen = False
-            try:
-                stdout_data, _ = proc.communicate(input=prompt, timeout=timeout_seconds or 60.0)
-                for raw in stdout_data.splitlines():
-                    line = raw.strip()
-                    if not line or line.startswith('[llm-deepseek-account]'):
-                        continue
-                    ev = json.loads(line)
-                    kind = ev.get('type')
-                    if kind in ('thread.started', 'session'):
-                        sid = ev.get('thread_id') if kind == 'thread.started' else ev.get('sessionId')
-                        self._session_id = sid
-                        if cb and cb.on_event:
-                            cb.on_event(AgentEvent('session.started', {'session_id': sid}))
-                    elif kind == 'turn.started':
-                        started = True
-                    elif kind in ('item.started', 'item.completed', 'turn.completed'):
-                        if kind == 'item.completed' and not started and isinstance(ev.get('item'), dict) and ev['item'].get('type') == 'error':
-                            continue
-                        item = ev.get('item') or {}
-                        if item.get('type') == 'agent_message' and item.get('text'):
-                            out_text = item['text']
-                        if cb and cb.on_event:
-                            cb.on_event(AgentEvent('message.completed' if item.get('text') else 'item.updated', {'item_id': 'm1', 'text': out_text}))
-                        if kind == 'turn.completed':
-                            completed = True
-                    elif kind == 'status' and ev.get('phase') == 'turn_end':
-                        if (ev.get('reason') or {}).get('kind') == 'completed':
-                            completed = True
-                            if cb and cb.on_event:
-                                cb.on_event(AgentEvent('turn.completed', {}))
-                    elif kind == 'final':
-                        out_text = ev.get('text', '')
-                        final_seen = True
-                if proc.returncode != 0 or not completed or not self._session_id or (self._agent == 'deepseek' and not final_seen):
-                    raise ForgeError('Native author ended without a complete receipt', code='inspection_incomplete')
-                return TurnResult(
-                    session_id=self._session_id,
-                    agent_name=self._agent,
-                    model=self._model,
-                    output_text=out_text,
-                    interrupted=False,
-                    cleanup='complete',
-                )
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait(timeout=5)
-
-        def close(self) -> str:
-            return 'complete'
-
-    session_pkg.list_session_agents = _list_session_agents  # type: ignore[attr-defined]
-    session_pkg.resolve_session_agent = _resolve_session_agent  # type: ignore[attr-defined]
-    session_pkg.validate_session_agent = _validate_session_agent  # type: ignore[attr-defined]
-    session_pkg.all_session_private_paths = lambda _cfg=None: ()  # type: ignore[attr-defined]
-    session_pkg.session_agent_runtime_paths = lambda _name, _cfg: ()  # type: ignore[attr-defined]
-    session_pkg.open_session = lambda options, callbacks=None: _Stage1CliSession(options, callbacks=callbacks)
+    from demiflow.forge.development import state
+    directory = tmp_path_factory.mktemp('forge-writers')
+    monkeypatch.setattr(state, 'writer_domain', lambda: state._private(directory))
 
 
 def response_for(prompt, *, blocker=False):
@@ -215,7 +61,10 @@ def test_twenty_eight_targets_all_receive_citations_and_one_candidate(tmp_path):
     result = review_project(tmp_path, goal='Keep every source covered', paths=paths, reviewer=reviewer)
     assert result['status'] == 'passed' and result['complete'] and result['current']
     assert {row['path'] for row in result['checks']} == set(paths)
-    assert len(calls) == 3
+    # v1.13: one read-only review covers the whole candidate; every target is supplied and cited.
+    supplied = json.loads(calls[0].split('\n\n')[-1])['files']
+    assert {path for path, item in supplied.items() if item['role'] == 'target'} == set(paths)
+    assert len(calls) == 1 and len(result['units']) == 1
     assert result['budget']['calls'] == 34 - len(calls)
 
 
@@ -265,22 +114,22 @@ def test_shared_flow_dependency_findings_are_deduplicated_across_units(tmp_path)
         )
         register_flow(root, name + ':run')
         paths.append(name)
-    repeated = []
+    calls = []
 
     def reviewer(prompt):
+        calls.append(prompt)
         response = response_for(prompt)
-        cited = next((check for check in response['report']['checks'] if check['path'] == shared), None)
-        if cited:
-            repeated.append(cited)
-            response['report']['findings'] = [dict(
-                cited, severity='blocking', trigger='input row',
-                impact='Incorrect value', suggestion='Fix the shared mapping; review unit ' + str(len(repeated)),
-            )]
+        cited = next(check for check in response['report']['checks'] if check['path'] == shared)
+        # Every dependent flow repeats the same shared defect; only the advice wording differs.
+        response['report']['findings'] = [dict(
+            cited, severity='blocking', trigger='input row',
+            impact='Incorrect value', suggestion='Fix the shared mapping for ' + flow,
+        ) for flow in paths[1:]]
         return response
 
     result = review_project(root, goal='All flows preserve the correct value', paths=paths, reviewer=reviewer)
     assert result['status'] == 'invalid' and result['complete'] and result['current']
-    assert len(repeated) >= 2 and len(result['findings']) == 1
+    assert len(calls) == 1 and len(result['findings']) == 1
     assert set(paths) <= {check['path'] for check in result['checks']}
 
 
@@ -351,19 +200,31 @@ def cli_project(tmp_path):
     )
     register_flow(root, 'flows/main.py:run')
     author = tmp_path / 'author'
+    # Codex app-server protocol double; it reports a qualified version for admission. The test controls
+    # (call log, uncertain-delivery switch) live next to the script, independent of the launch environment.
     author.write_text('#!' + sys.executable + '\n' + textwrap.dedent('''
-        import json, os, sys
+        import json, sys
         from pathlib import Path
 
+        if '--version' in sys.argv:
+            print('codex-cli 0.164.0')
+            raise SystemExit(0)
+        here = Path(__file__).resolve().parent
         sid = '11111111-2222-3333-4444-555555555555'
+
+        def reply(msg, result):
+            print(json.dumps({'id': msg['id'], 'result': result}), flush=True)
+
+        def announce(method, params):
+            print(json.dumps({'method': method, 'params': dict(params, threadId=sid)}), flush=True)
 
         def apply_edit(resumed, prompt, cwd_path):
             if resumed:
                 assert '独立评审阻断' in prompt
-            with open(os.environ['FORGE_TEST_LOG'], 'a') as log:
+            with (here / 'calls.jsonl').open('a') as log:
                 log.write(json.dumps(dict(session=sid, resumed=resumed, prompt=prompt)) + '\\n')
-            if os.environ.get('FORGE_TEST_UNCERTAIN'):
-                raise SystemExit(2)
+            if (here / 'uncertain').exists():
+                raise SystemExit(2)  # The prompt arrived, but the turn is never acknowledged.
             value = 2 if resumed else 1
             (cwd_path / 'operators/value.py').write_text(
                 '__demiflow_operators__ = ["normalize"]\\n'
@@ -375,76 +236,43 @@ def cli_project(tmp_path):
                 '    return dict(row, value=' + str(value) + ')\\n'
             )
 
-        if 'app-server' in sys.argv:
-            resumed_state = False
-            cwd_path = Path.cwd()
-            for line in sys.stdin:
-                line = line.strip()
-                if not line:
-                    continue
-                msg = json.loads(line)
-                method = msg.get('method')
-                params = msg.get('params') or {}
-                if method == 'initialize':
-                    print(json.dumps({'id': msg['id'], 'result': {'userAgent': 'codex/0.164.0'}}), flush=True)
-                elif method == 'config/read':
-                    print(json.dumps({'id': msg['id'], 'result': {'config': {
-                        'features': {'apps': False, 'hooks': False, 'multi_agent': False, 'multi_agent_v2': False},
-                        'shell_environment_policy': {'inherit': 'none'},
-                        'web_search': 'disabled',
-                    }}}), flush=True)
-                elif method in ('config/batchWrite', 'config/mcpServer/reload'):
-                    print(json.dumps({'id': msg['id'], 'result': {}}), flush=True)
-                elif method == 'mcpServerStatus/list':
-                    print(json.dumps({'id': msg['id'], 'result': {'data': []}}), flush=True)
-                elif method == 'thread/start':
-                    if params.get('cwd'):
-                        cwd_path = Path(params['cwd'])
-                    resumed_state = False
-                    print(json.dumps({'id': msg['id'], 'result': {
-                        'cwd': str(cwd_path), 'model': params.get('model', 'fixture'),
-                        'approvalPolicy': 'on-request', 'sandbox': {'type': 'dangerFullAccess'},
-                        'thread': {'id': sid},
-                    }}), flush=True)
-                elif method == 'thread/resume':
-                    assert params.get('threadId') == sid
-                    if params.get('cwd'):
-                        cwd_path = Path(params['cwd'])
-                    resumed_state = True
-                    print(json.dumps({'id': msg['id'], 'result': {
-                        'cwd': str(cwd_path), 'model': params.get('model', 'fixture'),
-                        'approvalPolicy': 'on-request', 'sandbox': {'type': 'dangerFullAccess'},
-                        'thread': {'id': sid},
-                    }}), flush=True)
-                elif method == 'turn/start':
-                    prompt_text = (params.get('input') or [{}])[0].get('text', '')
-                    apply_edit(resumed_state, prompt_text, cwd_path)
-                    resumed_state = True
-                    print(json.dumps({'id': msg['id'], 'result': {'turn': {'id': 'turn-1'}}}), flush=True)
-                    print(json.dumps({'method': 'turn/started', 'params': {'threadId': sid, 'turn': {'id': 'turn-1'}}}), flush=True)
-                    print(json.dumps({'method': 'item/completed', 'params': {
-                        'threadId': sid, 'turnId': 'turn-1',
-                        'item': {'id': 'ans', 'type': 'agentMessage', 'text': 'done'},
-                    }}), flush=True)
-                    print(json.dumps({'method': 'turn/completed', 'params': {'threadId': sid, 'turn': {'id': 'turn-1', 'status': 'completed'}}}), flush=True)
-        else:
-            prompt = sys.stdin.read()
-            resumed = 'resume' in sys.argv
-            if resumed:
-                assert sys.argv[sys.argv.index('resume') + 1] == sid
-            print(json.dumps(dict(type='thread.started', thread_id=sid)), flush=True)
-            print(json.dumps(dict(type='item.completed', item=dict(type='error', message='startup diagnostic'))), flush=True)
-            apply_edit(resumed, prompt, Path.cwd())
-            print(json.dumps(dict(type='turn.started')), flush=True)
-            print(json.dumps(dict(type='item.completed', item=dict(type='agent_message', text='done'))), flush=True)
-            print(json.dumps(dict(type='turn.completed', usage={})), flush=True)
+        resumed_state = False
+        cwd_path = Path.cwd()
+        for line in sys.stdin:
+            if not line.strip():
+                continue
+            msg = json.loads(line)
+            method, params = msg.get('method'), msg.get('params') or {}
+            if method == 'initialize':
+                reply(msg, {'userAgent': 'codex/0.164.0'})
+            elif method == 'config/read':
+                reply(msg, {'config': {
+                    'features': {'apps': False, 'hooks': False, 'multi_agent': False, 'multi_agent_v2': False},
+                    'shell_environment_policy': {'inherit': 'none'},
+                    'web_search': 'disabled',
+                }})
+            elif method in ('thread/start', 'thread/resume'):
+                if method == 'thread/resume':
+                    assert params['threadId'] == sid
+                resumed_state = method == 'thread/resume'
+                cwd_path = Path(params['cwd'])
+                reply(msg, {'cwd': params['cwd'], 'model': params.get('model', 'native-default'),
+                            'approvalPolicy': 'on-request', 'sandbox': {'type': 'dangerFullAccess'},
+                            'thread': {'id': sid}})
+            elif method == 'turn/start':
+                apply_edit(resumed_state, params['input'][0]['text'], cwd_path)
+                resumed_state = True
+                reply(msg, {'turn': {'id': 'turn-1'}})
+                announce('turn/started', {'turn': {'id': 'turn-1'}})
+                announce('item/completed', {'turnId': 'turn-1',
+                                            'item': {'id': 'ans', 'type': 'agentMessage', 'text': 'done'}})
+                announce('turn/completed', {'turn': {'id': 'turn-1', 'status': 'completed'}})
     '''))
     author.chmod(0o700)
-    package = tmp_path / 'reviewer'
-    (package / 'lib').mkdir(parents=True)
-    (package / 'package.json').write_text(json.dumps({'name': '@deepseek-ai/dsh', 'version': '0.2.1-rc.2'}))
-    (package / 'lib/bin.js').write_text('#!' + sys.executable + '\n' + textwrap.dedent('''
-        import json, os, sys, uuid
+    # DeepSeek ACP protocol double for the independent read-only reviewer.
+    reviewer = tmp_path / 'reviewer'
+    reviewer.write_text('#!' + sys.executable + '\n' + textwrap.dedent('''
+        import json, sys, uuid
 
         def build_report(prompt):
             data = json.loads(prompt.split('\\n\\n')[-1])
@@ -465,49 +293,35 @@ def cli_project(tmp_path):
                         ))
             return json.dumps(dict(checks=checks, findings=findings, gaps=[]))
 
-        first = sys.stdin.readline()
-        if first.strip().startswith('{') and '"jsonrpc"' in first and '"initialize"' in first:
-            session_id = 'session-' + str(uuid.uuid4())
-            for raw in [first, *sys.stdin]:
-                raw = raw.strip()
-                if not raw:
-                    continue
-                msg = json.loads(raw)
-                method = msg.get('method')
-                params = msg.get('params') or {}
-                if method == 'initialize':
-                    print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': {
-                        'protocolVersion': 1,
-                        'agentInfo': {'name': 'deepseek-harness-acp'},
-                        'agentCapabilities': {'sessionCapabilities': {'resume': {}, 'close': {}}},
-                    }}), flush=True)
-                elif method in ('session/new', 'session/resume'):
-                    print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'sessionId': session_id, 'configOptions': []}}), flush=True)
-                elif method == 'session/prompt':
-                    text = (params.get('prompt') or [{}])[0].get('text', '')
-                    report_text = build_report(text)
-                    print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {
-                        'sessionId': session_id,
-                        'update': {'sessionUpdate': 'agent_message_chunk', 'messageId': 'm1', 'content': {'type': 'text', 'text': report_text}},
-                    }}), flush=True)
-                    print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'stopReason': 'end_turn'}}), flush=True)
-                elif method == 'session/close':
-                    print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': {}}), flush=True)
-        else:
-            prompt = first + sys.stdin.read()
-            report_text = build_report(prompt)
-            for event in [
-                dict(type='session', sessionId='session-' + str(uuid.uuid4()), cwd=os.getcwd()),
-                dict(type='status', phase='turn_end', reason=dict(kind='completed')),
-                dict(type='final', text=report_text),
-            ]:
-                print(json.dumps(event), flush=True)
+        session_id = 'session-' + str(uuid.uuid4())
+        for raw in sys.stdin:
+            if not raw.strip():
+                continue
+            msg = json.loads(raw)
+            method, params = msg.get('method'), msg.get('params') or {}
+            if method == 'initialize':
+                print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': {
+                    'protocolVersion': 1,
+                    'agentInfo': {'name': 'deepseek-harness-acp'},
+                    'agentCapabilities': {'sessionCapabilities': {'resume': {}, 'close': {}}},
+                }}), flush=True)
+            elif method in ('session/new', 'session/resume'):
+                model = {'id': 'model', 'currentValue': '["deepseek-official","fixture"]'}
+                print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'sessionId': session_id, 'configOptions': [model]}}), flush=True)
+            elif method == 'session/prompt':
+                report_text = build_report(params['prompt'][0]['text'])
+                print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {
+                    'sessionId': session_id,
+                    'update': {'sessionUpdate': 'agent_message_chunk', 'messageId': 'm1', 'content': {'type': 'text', 'text': report_text}},
+                }}), flush=True)
+                print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'stopReason': 'end_turn'}}), flush=True)
+            elif method == 'session/close':
+                print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': {}}), flush=True)
     '''))
-    (package / 'lib/bin.js').chmod(0o700)
+    reviewer.chmod(0o700)
     config = tmp_path / 'review.json'
     config.write_text(json.dumps(dict(
-        executable=str(package / 'lib/bin.js'),
-        node=sys.executable,
+        executable=str(reviewer),
         model='fixture',
         version='0.2.1-rc.2',
         credential_env='FORGE_TEST_CREDENTIAL',
@@ -516,35 +330,38 @@ def cli_project(tmp_path):
 
 
 def cli(root, state, author, config, *options, uncertain=False, subcommand='develop'):
-    # This guard applies before loading the CLI, including its full run path.
-    code = '''import sys
-root_dir = sys.argv.pop(1)
-tests_dir = sys.argv.pop(1)
-sys.path.insert(0, root_dir)
+    from demiflow.forge.development.state import writer_domain
+    # This guard applies before loading the CLI, including its full run path. The child admits its
+    # writer against this test's private ledger, as the in-process fixture does.
+    code = '''import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv.pop(1))
 class NoWorkbench:
     def find_spec(self, fullname, path=None, target=None):
         if fullname.startswith('demiflow.workbench'):
             raise AssertionError(fullname)
 sys.meta_path.insert(0, NoWorkbench())
-sys.path.insert(1, tests_dir)
-import test_forge_development_loop
-test_forge_development_loop.install_stage1_forge_runtime_if_needed()
+from demiflow.forge.development import state
+state.writer_domain = lambda: state._private(Path(os.environ['FORGE_TEST_WRITER_DOMAIN']))
 from demiflow.cli import main
 main()
 '''
+    marker = author.parent / 'uncertain'
+    if uncertain:
+        marker.touch()
+    else:
+        marker.unlink(missing_ok=True)
     env = dict(
         os.environ,
         DEMIFLOW_FORGE_REVIEW_CONFIG=str(config),
         FORGE_TEST_CREDENTIAL='local-fixture',
-        FORGE_TEST_LOG=str(state.parent / 'calls.jsonl'),
+        FORGE_TEST_WRITER_DOMAIN=str(writer_domain()),
         CODEX_HOME=str(state.parent / 'native-home'),
     )
-    if uncertain:
-        env['FORGE_TEST_UNCERTAIN'] = '1'
     return subprocess.run(
         [
             sys.executable, '-I', '-B', '-c', code,
-            str(ROOT), str(Path(__file__).resolve().parent),
+            str(ROOT),
             'forge', subcommand,
             '--root', str(root),
             '--state-dir', str(state),
@@ -690,7 +507,7 @@ def test_large_preimage_is_kept_independently_of_ui_preview(tmp_path):
 
 
 def test_renamed_active_root_cannot_admit_a_nested_author(tmp_path, monkeypatch):
-    from demiflow.forge import development_state as state
+    from demiflow.forge.development import state
     domain = tmp_path / 'domain'
     domain.mkdir(mode=0o700)
     monkeypatch.setattr(state, 'writer_domain', lambda: domain)
@@ -709,6 +526,22 @@ def test_renamed_active_root_cannot_admit_a_nested_author(tmp_path, monkeypatch)
             state.claim_writer(moved / 'child', 'second', unit, identity)
     finally:
         state.retire_writer(key, terminal=True, cleanup='complete')
+
+
+def test_writer_domain_is_shared_per_uid_whatever_the_process_environment(tmp_path):
+    # Hosts such as Notebook kernels run with their own DEMIFLOW_FORGE_DOMAIN and TMPDIR; writer
+    # exclusion holds across them only if every process of the UID resolves the same domain.
+    code = (
+        'import sys\n'
+        'sys.path.insert(0, sys.argv[1])\n'
+        'from demiflow.forge.development import state\n'
+        'state._private = lambda directory: directory\n'
+        'print(state.writer_domain())\n'
+    )
+    env = dict(os.environ, DEMIFLOW_FORGE_DOMAIN=str(tmp_path / 'kernel-domain'), TMPDIR=str(tmp_path / 'tmp'))
+    resolved = subprocess.run([sys.executable, '-I', '-B', '-c', code, str(ROOT)], env=env,
+                              capture_output=True, text=True, timeout=60, check=True).stdout.strip()
+    assert resolved == '/tmp/demiflow-forge-writers-' + str(os.geteuid())
 
 
 def test_pre_tool_and_post_write_callbacks_enforce_boundaries_and_quick_check(cli_project):
@@ -830,6 +663,7 @@ def test_run_development_turn_distinguishes_discussion_vs_implementation_and_rew
 
     # 2. Implementation turn runs guard -> check_project -> review_project, emits REVIEW_PROGRESS_TEXT, and reworks in same session!
     progress_events = []
+    rework_statuses = []
     impl = run_development_turn(
         root,
         'Implement value=2',
@@ -840,12 +674,135 @@ def test_run_development_turn_distinguishes_discussion_vs_implementation_and_rew
         max_rework_rounds=2,
         reviewer=reviewer,
         on_progress=lambda p: progress_events.append(p),
+        on_rework=lambda feedback: rework_statuses.append(feedback['status']),
     )
     assert impl['receipt']['status'] == 'passed'
     assert [h['review']['status'] for h in impl['history']] == ['invalid', 'passed']
     assert len(sent_prompts) == 3 and '独立评审阻断' in sent_prompts[2]
     assert any(p.get('detail') == REVIEW_PROGRESS_TEXT for p in progress_events)
     assert 'value=2)' in (root / 'operators/value.py').read_text()
+    # The kept session is recorded as alive, never as cleaned up; feedback is acknowledged only after delivery.
+    assert all(h['author']['acknowledged'] and h['author']['cleanup'] == 'active' for h in impl['history'])
+    assert rework_statuses == ['sending'] and impl['history'][0]['feedback']['status'] == 'acknowledged'
+    assert impl['cleanup'] == 'active'
+
+
+def test_rework_feedback_status_follows_its_actual_delivery(cli_project):
+    from demiflow.forge.development import run_development_turn
+    from demiflow.forge.runtime.session import ManagedSession, TurnResult
+    from demiflow.forge.runtime.session.contracts import AgentEvent
+
+    root, _, _ = cli_project
+    original = (root / 'operators/value.py').read_text()
+
+    class _Session(ManagedSession):
+        session_id = property(lambda self: 'live')
+        agent_name = property(lambda self: 'codex')
+        sandbox_spec = property(lambda self: None)
+        compatibility_fingerprint = property(lambda self: 'fp')
+
+        def __init__(self, output_before_interrupt):
+            self.turns = 0
+            self.output_before_interrupt = output_before_interrupt
+
+        def send_turn(self, prompt, *, callbacks=None, timeout_seconds=None):
+            self.turns += 1
+            if self.turns == 1:
+                (root / 'operators/value.py').write_text(original.replace('value=0)', 'value=1)'))
+                return TurnResult(session_id='live', agent_name='codex', model='fixture', output_text='done')
+            # The rework turn is interrupted, with or without output from inside that turn.
+            if self.output_before_interrupt:
+                callbacks.on_event(AgentEvent('message.delta', {'item_id': 'answer', 'text': 'fixing'}))
+            return TurnResult(session_id='live', agent_name='codex', model='fixture', output_text='', interrupted=True)
+
+        def close(self):
+            return 'complete'
+
+    for output_seen, expected in ((False, 'unknown'), (True, 'acknowledged')):
+        (root / 'operators/value.py').write_text(original)
+        outcome = run_development_turn(
+            root, 'Implement value=2', session=_Session(output_seen), goal='Ensure normalize sets value=2',
+            auto_review=True, inline_rework=True, reviewer=lambda prompt: response_for(prompt, blocker='value=1)' in prompt),
+        )
+        first, = outcome['history']
+        assert first['author'] == dict(provider='codex', session='live', completed=True, acknowledged=True, cleanup='active')
+        assert first['feedback']['status'] == expected
+        assert outcome['turn_result'].interrupted
+
+
+@pytest.mark.parametrize('facts, assessed', [
+    (dict(cleanup='complete'), True),
+    (dict(cleanup='active'), True),
+    (dict(cleanup='unconfirmed'), False),
+    (dict(cleanup='unknown'), False),  # receipts written before this change
+    (dict(cleanup='active', acknowledged=False), False),
+    (dict(cleanup='complete', completed=False), False),
+])
+def test_assessment_requires_acknowledged_input_and_confirmed_or_live_author(tmp_path, facts, assessed):
+    from demiflow.forge.development import assess_turn
+    author = dict(dict(provider='codex', session='native', completed=True, acknowledged=True), **facts)
+    receipt = assess_turn(tmp_path, author=author, goal='goal', inspect=False, protected_violations=['workspace.json'])
+    assert receipt['author'] == author
+    assert (receipt['feedback'] is not None) is assessed
+    assert ('reason' in receipt) is not assessed
+
+
+@pytest.mark.parametrize('stage, cleanup', [('launch', 'complete'), ('launch', 'unconfirmed'), ('prepare', 'complete')])
+def test_cli_releases_writer_after_a_failed_start_only_on_confirmed_cleanup(cli_project, tmp_path, monkeypatch, stage, cleanup):
+    from click.testing import CliRunner
+    from demiflow.cli import main
+    from demiflow.forge.development import cli as dev_cli_mod
+    from demiflow.forge.development.state import claim_writer
+
+    root, author, _ = cli_project
+
+    def failed(*args, **kwargs):
+        error = ForgeError('Injected start failure', code='inspection_incomplete')
+        if stage == 'launch':
+            error.cleanup = cleanup  # runtime.session reports the observed cleanup of a failed launch
+        raise error
+
+    monkeypatch.setattr(dev_cli_mod, 'open_author_session' if stage == 'launch' else 'build_development_callbacks', failed)
+    result = CliRunner().invoke(main, ['forge', 'develop', '--root', str(root), '--state-dir', str(tmp_path / 'state'),
+                                       '--executable', str(author), '--mode', 'trusted_local', '--goal', 'Do the work',
+                                       '--no-review', '--json'])
+    receipt = json.loads(result.output)
+    assert receipt['status'] == 'incomplete' and receipt['phase'] == 'finished' and receipt['delivery'] == 'prepared'
+    assert receipt['author']['cleanup'] == cleanup and not receipt['author']['acknowledged']
+    unit = tmp_path / 'other.unit'
+    unit.touch(mode=0o600)
+    info = unit.stat()
+    identity = dict(device=info.st_dev, inode=info.st_ino)
+    if cleanup == 'complete':
+        claim_writer(root, 'next-owner', unit, identity)
+    else:
+        with pytest.raises(ForgeError, match='active or unresolved'):
+            claim_writer(root, 'next-owner', unit, identity)
+
+
+def test_cli_keeps_writer_admission_while_author_cleanup_is_unconfirmed(cli_project, tmp_path):
+    from demiflow.forge.development import run_development
+    from demiflow.forge.development.state import DevelopmentState, claim_writer
+
+    root, _, _ = cli_project
+
+    def author(root, prompt, **options):
+        options['notify'](dict(session='same-author'))
+        options['notify'](dict(delivery='sending'))
+        options['notify'](dict(delivery='acknowledged'))
+        return dict(provider='codex', session='same-author', completed=True, acknowledged=True, cleanup='unconfirmed')
+
+    state = DevelopmentState(tmp_path / 'unconfirmed-state', root)
+    for resume in (False, True):
+        result = run_development(state, goal='Do the work', binding=dict(provider='codex'), author=author,
+                                 reviewer=None, auto_review=False, resume=resume)
+        assert result['status'] == 'incomplete' and result['phase'] == 'finished' and result['history'] == []
+        assert result['author']['cleanup'] == 'unconfirmed' and result['delivery'] == 'acknowledged'
+    unit = tmp_path / 'other.unit'
+    unit.touch(mode=0o600)
+    info = unit.stat()
+    with pytest.raises(ForgeError, match='active or unresolved'):
+        claim_writer(root, 'another-owner', unit, dict(device=info.st_dev, inode=info.st_ino))
 
 
 def test_build_session_reviewer_passes_original_sandbox_spec_and_streams_review_progress(tmp_path, monkeypatch):

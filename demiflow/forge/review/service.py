@@ -60,7 +60,8 @@ that a test ran on the basis of source code. Evaluate only this goal and its mat
 
 You run inside a read-only workspace rooted at the candidate project:
 - Read candidate source files (`flows/`, `operators/`, `prompts/`, `configs/`, `parameters/`,
-  `workflows/`, `tests/`, `README.md`) on demand when full text is not inlined in the manifest.
+  `workflows/`, `tests/`, `README.md`) on demand; an entry marked `on_demand_read` shows only the leading
+  lines of its `after_lines` in `after`.
 - Query public SDK signatures and contracts on demand via:
   `demiflow forge context --root . --api <MODULE:SYMBOL>` or `demiflow forge context --root . --topic <TOPIC>`.
 
@@ -110,13 +111,13 @@ def _build_file_manifest(captured: dict[str, Any]) -> dict[str, dict[str, Any]]:
                 continue
             lines = source.splitlines()
             entry_info[f'{side}_lines'] = len(lines)
-            encoded_len = len(source.encode('utf-8'))
-            # Deleted/historical `before` text is not directly on disk, so inline up to INLINE_FILE_BYTES.
-            if (inline_all and encoded_len <= INLINE_FILE_BYTES) or (side == 'before' and encoded_len <= INLINE_FILE_BYTES):
-                entry_info[side] = '\n'.join(f'{i} | {line}' for i, line in enumerate(lines, 1))
-            else:
-                preview = lines[:PREVIEW_LINES]
-                entry_info[f'{side}_preview'] = '\n'.join(f'{i} | {line}' for i, line in enumerate(preview, 1))
+            # Every entry carries its versions under `before`/`after` with source line numbers. The earlier
+            # version is not on disk, so it is always complete; the current version is complete within the
+            # inline budget, otherwise a numbered leading excerpt that the reviewer completes by reading the file.
+            complete = side == 'before' or (inline_all and len(source.encode('utf-8')) <= INLINE_FILE_BYTES)
+            shown = lines if complete else lines[:PREVIEW_LINES]
+            entry_info[side] = '\n'.join(f'{i} | {line}' for i, line in enumerate(shown, 1))
+            if not complete:
                 entry_info['on_demand_read'] = True
         manifest[path] = entry_info
     return manifest

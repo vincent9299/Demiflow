@@ -7,7 +7,6 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from hashlib import sha256
-import inspect as _py_inspect
 import json
 import os
 from pathlib import Path
@@ -28,6 +27,7 @@ from ..runtime.session import (
     ToolInterceptDecision,
     ToolInterceptRequest,
     TurnResult,
+    resolve_session_agent,
 )
 from ..runtime.session.contracts import AgentEvent
 from ..schema import ForgeError, canonical, diagnostic
@@ -40,6 +40,16 @@ from .guard import (
 )
 
 REVIEW_PROGRESS_TEXT = '正在执行回合后静态检查与独立评审… 评审完成前本轮尚未定稿'
+
+# Provider events that occur only inside an active turn; observing one proves the author received its input.
+TURN_OUTPUT_EVENTS = frozenset({
+    'message.delta', 'message.completed', 'item.updated', 'tool.started', 'tool.completed',
+    'file.changed', 'approval.requested', 'turn.completed',
+})
+# Author cleanup states that admit a post-turn assessment. 'complete' is a confirmed close; 'active' is a live,
+# idle session the host keeps for same-session rework, whose candidate is re-verified before any feedback.
+# 'unconfirmed' (and the legacy 'unknown') never pass: its processes may still write.
+_ASSESSABLE_CLEANUP = frozenset({'complete', 'active'})
 
 _ROOT_OBSERVE_SKIP = frozenset({'workspace.json', 'AGENTS.md', 'PIPELINE_SPEC.md', 'notebooks'})
 _PROTECTED_EXACT = frozenset({'workspace.json', 'AGENTS.md', 'PIPELINE_SPEC.md', '.env', '.env.local'})
@@ -497,8 +507,8 @@ def assess_turn(root, *, author, goal, changes=(), prior_sources=None, selection
                    options=dict(auto_review=bool(auto_review), selection=selection))
     if check_cancel:
         check_cancel()
-    if not (author.get('completed') and author.get('acknowledged') and author.get('cleanup') == 'complete'):
-        receipt['reason'] = '作者回合未完成、输入未确认或清理未知。'
+    if not (author.get('completed') and author.get('acknowledged') and author.get('cleanup') in _ASSESSABLE_CLEANUP):
+        receipt['reason'] = '作者回合未完成、输入未确认或清理未确认。'
         return receipt
     want_review = review_requested(changes=changes, auto_review=auto_review, selection=selection)
     selected = {} if auto_review and has_code_changes(changes) else selection or {}
@@ -562,9 +572,6 @@ def assess_turn(root, *, author, goal, changes=(), prior_sources=None, selection
                 item = (receipt['checks'] or {}).get(key)
                 if item:
                     obs_rows.append(_static_review_observation(key, item, definitions, stage))
-            review_extra: dict[str, Any] = {}
-            if on_progress is not None and 'on_event' in _py_inspect.signature(review_project).parameters:
-                review_extra['on_event'] = on_progress
             receipt['review'] = review_project(
                 root,
                 goal=text,
@@ -579,7 +586,7 @@ def assess_turn(root, *, author, goal, changes=(), prior_sources=None, selection
                 on_budget=on_budget,
                 allowed_roots=allowed_roots,
                 denied_paths=denied_paths,
-                **review_extra,
+                on_event=on_progress,
             )
         except (OSError, ValueError, RecursionError) as exc:
             receipt['review'] = dict(
@@ -681,46 +688,13 @@ def build_session_reviewer(
     on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> Callable[..., dict[str, Any]]:
     """Construct a read-only `runtime.session` reviewer callback with zero client-specific hardcoding."""
-    from .. import review as review_mod
-
-    factory = getattr(review_mod, 'build_session_reviewer', None) or getattr(review_mod, 'make_session_reviewer', None)
-    if callable(factory):
-        factory_kwargs: dict[str, Any] = dict(
-            mode=mode,
-            agent=agent,
-            agent_config=agent_config or {},
-            providers_config=providers_config or {},
-            read_roots=tuple(Path(p) for p in read_roots),
-            denied_paths=tuple(Path(p) for p in denied_paths),
-            author_sandbox_spec=author_sandbox_spec,
-            model_channel_config=model_channel_config,
-            default_timeout=default_timeout,
-            check_cancel=check_cancel,
-        )
-        if on_event is not None and 'on_event' in _py_inspect.signature(factory).parameters:
-            factory_kwargs['on_event'] = on_event
-        return factory(Path(root).absolute(), **factory_kwargs)
 
     def _reviewer(prompt: str, *, timeout: float | None = None) -> dict[str, Any]:
         eff_timeout = float(default_timeout if timeout is None else timeout)
         if eff_timeout <= 0:
             raise ForgeError('Independent review budget exhausted', code='resource_limit')
         providers = dict(providers_config or {})
-        list_fn = getattr(_session_mod, 'list_session_agents', lambda: ())
-        resolve_fn = getattr(_session_mod, 'resolve_session_agent', None)
-        registered_agents = tuple(list_fn())
-        selected_agent = agent
-        if not selected_agent:
-            if providers:
-                selected_agent = (
-                    resolve_fn(providers)
-                    if (callable(resolve_fn) and registered_agents)
-                    else next(iter(providers))
-                )
-            elif callable(resolve_fn) and registered_agents:
-                selected_agent = resolve_fn(None)
-            else:
-                raise ForgeError('独立评审代理尚未配置。', code='inspection_incomplete')
+        selected_agent = agent or resolve_session_agent(providers or None)
         cfg = dict(agent_config if agent_config is not None else providers.get(selected_agent) or {})
         if not cfg:
             raise ForgeError('独立评审缺少代理配置。', code='inspection_incomplete')
@@ -871,7 +845,7 @@ def run_development_turn(
     require_candidate: bool = False,
 ) -> dict[str, Any]:
     """Execute an author turn on a `ManagedSession` followed by guard, static check, review, and rework."""
-    from ..api_reference import sdk_identity
+    from ..runtime.context.sdk import sdk_identity
     from ..source_snapshot import capture, differences, read_source
 
     root_path = Path(root).absolute()
@@ -892,11 +866,20 @@ def run_development_turn(
         if on_violation is not None:
             on_violation(paths)
 
+    turn_output_seen = False
+
+    def _observe(event: AgentEvent) -> None:
+        nonlocal turn_output_seen
+        if event.kind in TURN_OUTPUT_EVENTS:
+            turn_output_seen = True
+        if on_event is not None:
+            on_event(event)
+
     callbacks = build_development_callbacks(
         root_path,
         protected_snapshot=protected_snapshot,
         authorized_paths=authorized_paths,
-        on_event=on_event,
+        on_event=_observe,
         on_violation=_record_violation,
         on_quick_check=on_quick_check,
         check_cancel=check_cancel,
@@ -920,17 +903,39 @@ def run_development_turn(
     all_violations: list[str] = []
     receipt: dict[str, Any] | None = None
     scope_violation = False
+    delivering: dict[str, Any] | None = None  # rework feedback currently transmitted to the author
 
     try:
         while True:
-            last_turn_result = active_session.send_turn(
-                current_prompt,
-                callbacks=callbacks,
-                timeout_seconds=timeout_seconds,
-            )
+            turn_output_seen = False
+            try:
+                last_turn_result = active_session.send_turn(
+                    current_prompt,
+                    callbacks=callbacks,
+                    timeout_seconds=timeout_seconds,
+                )
+            except BaseException:
+                if delivering is not None:
+                    delivering['status'] = 'acknowledged' if turn_output_seen else 'unknown'
+                raise
+            # A completed turn proves that its input was received; an interrupted one only through
+            # output that exists inside that turn.
+            acknowledged = not last_turn_result.interrupted or turn_output_seen
+            if delivering is not None:
+                delivering['status'] = 'acknowledged' if acknowledged else 'unknown'
+                delivering = None
+            author_facts = {
+                'provider': last_turn_result.agent_name or active_session.agent_name,
+                'session': last_turn_result.session_id or active_session.session_id,
+                'completed': not last_turn_result.interrupted,
+                'acknowledged': acknowledged,
+                # The session's real state: 'active' while it is kept for rework or the next turn,
+                # otherwise its termination result ('complete' only when confirmed, else 'unconfirmed').
+                'cleanup': last_turn_result.cleanup,
+            }
             auth_list = list(dict.fromkeys([
                 *(authorized_paths() if callable(authorized_paths) else authorized_paths),
-                *(getattr(last_turn_result, 'authorized_paths', ()) or ()),
+                *last_turn_result.authorized_paths,
             ]))
             end_violations = enforce_protected_files(root_path, protected_snapshot, authorized=auth_list)
             if end_violations and on_violation is not None:
@@ -996,13 +1001,6 @@ def run_development_turn(
                     return False
 
             effective_goal = goal if goal is not None else (prompt, prior_sources or None)
-            author_facts = {
-                'provider': last_turn_result.agent_name or active_session.agent_name,
-                'session': last_turn_result.session_id or active_session.session_id,
-                'completed': not last_turn_result.interrupted,
-                'acknowledged': True,
-                'cleanup': 'complete',
-            }
             sub_id = (f'{submission}-{current_round}' if current_round and submission else (submission or uuid4().hex))
             receipt = assess_turn(
                 root_path,
@@ -1045,6 +1043,7 @@ def run_development_turn(
             allow_rework = (
                 inline_rework
                 and feedback is not None
+                and author_facts['cleanup'] == 'active'
                 and current_round < max_rework_rounds
                 and (can_rework is None or can_rework())
             )
@@ -1052,7 +1051,9 @@ def run_development_turn(
                 break
 
             assert feedback is not None
-            feedback['status'] = 'acknowledged'
+            # Acknowledged only once the same live author session has received it (next turn).
+            feedback['status'] = 'sending'
+            delivering = feedback
             if on_rework is not None:
                 on_rework(feedback)
             if on_progress is not None:
@@ -1072,13 +1073,17 @@ def run_development_turn(
                 root_path,
                 protected_snapshot=protected_snapshot,
                 authorized_paths=authorized_paths,
-                on_event=on_event,
+                on_event=_observe,
                 on_violation=_record_violation,
                 on_quick_check=on_quick_check,
                 check_cancel=check_cancel,
             )
     finally:
-        cleanup_status = active_session.close() if owns_session else 'active'
+        if owns_session:
+            cleanup_status = 'complete' if active_session.close() == 'complete' else 'unconfirmed'
+        else:
+            # The caller keeps the session; report its real state after the last turn.
+            cleanup_status = last_turn_result.cleanup if last_turn_result is not None else 'active'
 
     return {
         'session_id': (last_turn_result.session_id if last_turn_result else None) or active_session.session_id,
@@ -1114,7 +1119,7 @@ def run_development(store, *, goal, binding, author, reviewer, auto_review=True,
                 retire_writer(state['writer'], terminal=True, cleanup='complete')
             return state  # A sending/unknown interval is deliberately never replayed.
         if state.get('author', {}).get('cleanup') not in (None, 'complete'):
-            raise ForgeError('Original author cleanup is unknown', code='busy')
+            raise ForgeError('Original author cleanup is unconfirmed', code='busy')
     else:
         if store.path.exists():
             raise ForgeError('Use --resume or --status for this existing engineering operation', code='conflict')
@@ -1199,7 +1204,8 @@ def run_development(store, *, goal, binding, author, reviewer, auto_review=True,
                 if author_controls is None:
                     prepare_control_writes(root, control_path, state['id'] + '-' + str(state['round']))
                 state.update(phase='author_sending', before=before, watch=watched, delivery='prepared')
-                state['author']['cleanup'] = 'unknown'
+                # Until the interval reports a confirmed close, its processes may still exist.
+                state['author']['cleanup'] = 'unconfirmed'
                 store.save(state)
 
                 def notify(facts):
@@ -1233,11 +1239,15 @@ def run_development(store, *, goal, binding, author, reviewer, auto_review=True,
                 result = {k: v for k, v in result.items() if k != 'authorized_paths'}
                 state['author'] = result
                 state['protected_violations'] = enforce_protected_files(root, guarded, authorized=merged_authorized)
-                if not result.get('completed') or result['cleanup'] != 'complete':
+                if not (result.get('completed') and result.get('acknowledged') and result['cleanup'] == 'complete'):
                     state.update(
                         phase='unknown' if state.get('delivery') == 'sending' else 'finished',
                         status='incomplete',
-                        reason=result.get('reason', '作者回合未完成。'),
+                        reason=result.get('reason') or (
+                            '作者回合未完成。' if not result.get('completed')
+                            else '作者输入未确认。' if not result.get('acknowledged')
+                            else '作者进程清理未确认，保留写入所有权与租约。'
+                        ),
                     )
                     if state.get('delivery') == 'sending':
                         state['delivery'] = 'unknown'
@@ -1245,6 +1255,7 @@ def run_development(store, *, goal, binding, author, reviewer, auto_review=True,
                     store.save(state)
                     break
                 state.update(phase='assessing', delivery='acknowledged')
+                feedback_status('acknowledged')
                 store.save(state)
             before = state['before']
             watched = sorted(set(state['watch']) | set(roots()))
@@ -1342,6 +1353,7 @@ def run_development(store, *, goal, binding, author, reviewer, auto_review=True,
 
 __all__ = [
     'REVIEW_PROGRESS_TEXT',
+    'TURN_OUTPUT_EVENTS',
     'assess_turn',
     'build_development_callbacks',
     'build_rework_prompt',

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
-import inspect
 import json
 import math
 import os
@@ -398,21 +397,6 @@ def _build_deepseek_launch(
             profile_name,
         ]
     return command, env
-
-
-def _invoke_launch_fn(launch_fn: Callable[..., Any], launch_spec: AgentLaunchSpec) -> Any:
-    try:
-        sig = inspect.signature(launch_fn)
-        params = [
-            p for p in sig.parameters.values()
-            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-        ]
-        has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
-        if not has_varargs and len(params) == 3:
-            return launch_fn(launch_spec.command, launch_spec.env, launch_spec.cwd)
-    except (TypeError, ValueError):
-        pass
-    return launch_fn(launch_spec)
 
 
 class DeepSeekProtocol:
@@ -1281,7 +1265,7 @@ class DeepSeekAdapter(AgentAdapter):
         sid = text(session_id, 256)
         compact_cfg = dict(config, _compaction=True)
         launch_spec = self.prepare_launch(compact_cfg, home=Path(home), cwd=Path(cwd), role='readonly')
-        process = _invoke_launch_fn(launch_fn, launch_spec)
+        process = launch_fn(launch_spec.command, launch_spec.env, launch_spec.cwd)
         limits = config.get('_limits') or _TransportLimits()
         transport = Transport(process, limits, acp=True)
         protocol = DeepSeekCompactProtocol(transport, compact_cfg, {'root': str(cwd), 'readonly': True}, saved_session=sid)
