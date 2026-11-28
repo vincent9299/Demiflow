@@ -211,7 +211,7 @@ def test_codex_writable_approves_empty_pipeline_project_and_rejects_protected(tm
         'AGENTS.md',
         'PIPELINE_SPEC.md',
         'packages/pkg/a.py',
-        'data_tools/a.py',
+        '.forge/index.sqlite',
         'docs/lock.md',
         '../escape.py',
         '/etc/passwd',

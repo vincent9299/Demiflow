@@ -38,9 +38,9 @@ READONLY_SYSTEM_INSTRUCTIONS = (
 
 _PROTECTED_ROOT_ENTRIES = frozenset({
     '.git', '.forge', '.venv', '.env', '.env.local',
-    'AGENTS.md', 'workspace.json', 'PIPELINE_SPEC.md', 'data_tools', 'packages',
+    'AGENTS.md', 'workspace.json', 'PIPELINE_SPEC.md', 'packages',
 })
-_FORBIDDEN_WRITE_DIRS = frozenset({('data_tools',), ('packages',), ('.forge',)})
+_FORBIDDEN_WRITE_DIRS = frozenset({('packages',), ('.forge',)})
 
 
 @dataclass(frozen=True)
