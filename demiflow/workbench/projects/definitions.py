@@ -190,7 +190,10 @@ def catalog(root, *, data_tools=False, include_platform=False):
     if data_tools:
         groups = [(root, 'data_tool', [{'path': 'data_tools'}])]
         if include_platform:
-            groups.append((PLATFORM_ROOT, 'data_tool', [{'path': 'demiflow/data_tools'}]))
+            groups.append((PLATFORM_ROOT, 'data_tool', [
+                {'path': 'demiflow/workbench/notebooks/data.py'},
+                {'path': 'demiflow/data_tools'},
+            ]))
     else:
         facts = discover(root, control)
         groups = [(root, 'code', facts['operators']), (root, 'prompt', facts['prompts'])]
@@ -208,7 +211,7 @@ def catalog(root, *, data_tools=False, include_platform=False):
                     item.update(id=content_digest([relative, kind, item['symbol']]), path=relative,
                                 sha256=content_digest(item['source']), file_sha256=sources[relative])
                     if data_tools:
-                        item.update(origin='platform' if relative.startswith('demiflow/data_tools/') else 'project',
+                        item.update(origin='platform' if base == PLATFORM_ROOT else 'project',
                                     module=_module_name(relative))
                     item.pop('source')
                     item.pop('module_summary', None)
@@ -274,89 +277,6 @@ def _module_name(path):
     if all(part.isidentifier() and not keyword.iskeyword(part) for part in parts):
         return '.'.join(parts)
     return None
-
-
-def write_data_tool(root, *, path, source):
-    """Safely write a project data_tools/*.py module with mandatory semantic declarations."""
-    from demiflow.forge.io import no_symlinks
-
-    if type(path) is not str or not path.strip() or len(path) > 128:
-        raise ForgeError('工具文件名格式不正确。', code='invalid_request')
-    if type(source) is not str or not source.strip():
-        raise ForgeError('工具源码不能为空。', code='invalid_request')
-    raw_bytes = source.encode('utf-8')
-    if len(raw_bytes) > 65536:
-        raise ForgeError('工具源码超过 64 KB 上限。', code='invalid_request')
-
-    cleaned = path.strip().replace('\\', '/')
-    if cleaned.startswith('data_tools/'):
-        cleaned = cleaned[len('data_tools/'):]
-    if '/' in cleaned or '..' in cleaned:
-        raise ForgeError('仅允许写入项目 data_tools/ 根目录下的 .py 文件，不允许子目录或越界路径：' + path, code='invalid_request')
-    stem = cleaned[:-3] if cleaned.endswith('.py') else cleaned
-    if not stem.isidentifier() or keyword.iskeyword(stem) or stem.startswith('_'):
-        raise ForgeError('工具模块名必须是合法的公开 Python 标识符（例如 pool_review.py）：' + path, code='invalid_request')
-
-    try:
-        tree = _safe_tree(source)
-        public = exports(tree, DATA_TOOL_EXPORT)
-        semantics = data_tool_semantics(tree)
-    except (SyntaxError, ValueError) as exc:
-        raise ForgeError(f'工具源码校验失败：{exc}', code='invalid_request') from exc
-
-    top_defs = {
-        node.name: node
-        for node in tree.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and not node.name.startswith('_')
-    }
-    target_names = sorted(public) if public is not None else sorted(top_defs)
-    if not target_names:
-        raise ForgeError(
-            '数据工具模块必须至少定义一个公开函数或类（非 _ 开头），并为每个导出项写清首行 docstring 语义描述。',
-            code='invalid_request',
-        )
-    exported = []
-    for name in target_names:
-        meta = semantics.get(name) or {}
-        node = top_defs.get(name)
-        doc_first = ((ast.get_docstring(node) or '').strip().splitlines()[0].strip()[:200]
-                     if node is not None and (ast.get_docstring(node) or '').strip() else '')
-        summary = (meta.get('summary') or doc_first).strip()
-        if not summary:
-            raise ForgeError(
-                f'数据工具 {name} 缺少语义描述：请为 {name} 编写非空 docstring（首行用一句话说明用途，与 Forge 算子规范一致），或在可选 __demiflow_data_tools__ 中提供 summary。',
-                code='invalid_request',
-            )
-        tool_kind = meta.get('kind') or (public[name] if public is not None and name in public else 'tool')
-        exported.append({
-            'symbol': name,
-            'kind': tool_kind,
-            'title': meta.get('title') or name,
-            'summary': summary,
-            'when_to_use': meta.get('when_to_use') or '',
-        })
-
-    root = Path(root)
-    tools_dir = root / 'data_tools'
-    no_symlinks(tools_dir)
-    tools_dir.mkdir(mode=0o755, exist_ok=True)
-    if not tools_dir.is_dir():
-        raise ForgeError('项目 data_tools 路径不是目录。', code='conflict')
-    target = tools_dir / f'{stem}.py'
-    no_symlinks(target)
-    tmp = tools_dir / f'.{stem}.{os.getpid()}.tmp'
-    try:
-        tmp.write_bytes(raw_bytes)
-        os.replace(tmp, target)
-    finally:
-        if tmp.exists():
-            tmp.unlink(missing_ok=True)
-    return {
-        'status': 'written',
-        'path': f'data_tools/{stem}.py',
-        'module': f'data_tools.{stem}',
-        'tools': exported,
-    }
 
 
 def _notebook_entry(root, item, definition, module):

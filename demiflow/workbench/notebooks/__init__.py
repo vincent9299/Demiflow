@@ -1,1 +1,2 @@
-"""Native Jupyter integration. Notebook owns documents, kernels and output."""
+"""Native Jupyter integration independent of Forge and Engine."""
+

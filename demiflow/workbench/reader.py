@@ -62,7 +62,6 @@ class Reader:
     def _spawn(self):
         from demiflow.forge.platform_worker import inspection_environment
         from demiflow.forge.process import process_identity
-        from demiflow.resources.process_observation import _pidfd
         env,fds=inspection_environment(allow_preparation=False)
         for name in ('TOKIO_WORKER_THREADS','RAYON_NUM_THREADS','LANCE_CPU_THREADS'):
             env[name]='1'
@@ -76,7 +75,8 @@ class Reader:
                 env=env,start_new_session=True,pass_fds=fds)
             self.identity=process_identity(self.process.pid)
             if self.identity is None:raise ForgeError('Original native reader identity unavailable')
-            self.pidfd=_pidfd(self.process.pid)
+            os.kill(self.process.pid,0)
+            self.pidfd=os.pidfd_open(self.process.pid) if hasattr(os,'pidfd_open') else None
             for pipe in (self.process.stdin,self.process.stdout,self.process.stderr):os.set_blocking(pipe.fileno(),False)
             self.requests=0;self.stderr_bytes=0;self.peak_rss_bytes=0
             self.peak_scratch_bytes=0;self.children={};self.stderr_tail=bytearray()
@@ -172,6 +172,18 @@ class Reader:
         if len(values)>1:raise ForgeError('Native reader created an unsupported child process',code='resource_limit')
         return rss
 
+    @staticmethod
+    def _signal_verified(pid,expected_identity,signum,pidfd=None):
+        from demiflow.forge.process import process_identity
+        if process_identity(pid)!=expected_identity:
+            return
+        if pidfd is not None and hasattr(signal,'pidfd_send_signal'):
+            signal.pidfd_send_signal(pidfd,signum)
+            return
+        os.kill(pid,0)
+        if process_identity(pid)==expected_identity:
+            os.kill(pid,signum)
+
     def _retire(self):
         self.retirement_pending=True
         with self.launch_lock:
@@ -184,23 +196,21 @@ class Reader:
             self.retirement_pending=False
             return
         from demiflow.forge.process import process_identity
-        from demiflow.resources.process_observation import _signal_fd
         from demiflow.resources.process_observation import signal_owned
-        from demiflow.resources.process_observation import _pidfd
         if process.poll() is None:
             if self.identity is None or process_identity(process.pid)!=self.identity:
                 raise ForgeError('Original reader exit is unknown; ownership remains held',code='operation_rejected')
             descriptor=self.pidfd
-            if descriptor is None:descriptor=_pidfd(process.pid);self.pidfd=descriptor
+            if descriptor is None and hasattr(os,'pidfd_open'):descriptor=os.pidfd_open(process.pid);self.pidfd=descriptor
             signal_owned(process.pid,signal.SIGKILL)
-            try:_signal_fd(descriptor,signal.SIGTERM)
+            try:self._signal_verified(process.pid,self.identity,signal.SIGTERM,descriptor)
             except ProcessLookupError:pass
             try:process.wait(1)
             except subprocess.TimeoutExpired:
                 if process_identity(process.pid)!=self.identity:
                     raise ForgeError('Original reader identity became unknown during stop',code='operation_rejected')
                 signal_owned(process.pid,signal.SIGKILL)
-                try:_signal_fd(descriptor,signal.SIGKILL)
+                try:self._signal_verified(process.pid,self.identity,signal.SIGKILL,descriptor)
                 except ProcessLookupError:pass
                 try:process.wait(2)
                 except subprocess.TimeoutExpired as error:
@@ -208,11 +218,12 @@ class Reader:
         process.wait()
         for child in self.children.values():
             if process_identity(child['pid'])==child:
-                descriptor=_pidfd(child['pid'])
+                descriptor=os.pidfd_open(child['pid']) if hasattr(os,'pidfd_open') else None
                 try:
-                    if process_identity(child['pid'])==child:_signal_fd(descriptor,signal.SIGKILL)
+                    self._signal_verified(child['pid'],child,signal.SIGKILL,descriptor)
                 except ProcessLookupError:pass
-                finally:os.close(descriptor)
+                finally:
+                    if descriptor is not None:os.close(descriptor)
         deadline=time.monotonic()+1
         while any(process_identity(child['pid'])==child for child in self.children.values()):
             if time.monotonic()>=deadline:raise ForgeError('Observed native child exit remains unknown; ownership held',code='operation_rejected')

@@ -9,12 +9,50 @@ Native decode stays in the existing workspace reader with its process limit.
 from __future__ import annotations
 
 from functools import cmp_to_key
+import base64
+import datetime
 import hashlib
 import math
 
 from demiflow.workbench.analysis import contracts as c
 
 PRIMITIVE = frozenset({"bool", "int64", "float64", "utf8"})
+
+
+def _preview_json(value, depth=0):
+    if depth > 16:
+        raise ValueError("Case nesting exceeds budget")
+    if isinstance(value, bytes):
+        return {"type": "bytes", "base64": base64.b64encode(value).decode()}
+    if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
+        return value.isoformat()
+    if isinstance(value, dict):
+        return {k: _preview_json(v, depth + 1) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_preview_json(v, depth + 1) for v in value]
+    if type(value) is float and not math.isfinite(value):
+        return {"type": "float", "value": str(value)}
+    return value
+
+
+def _column_projection(schema, name):
+    import pyarrow as pa
+    if type(name) is not str or not 1 <= len(name) <= 256:
+        raise ValueError("Invalid preview column")
+    parts = [name] if name in schema.names else name.split(".")
+    if len(parts) > 8 or any(not part for part in parts):
+        raise ValueError("Preview field path exceeds its bound")
+    current = schema
+    for i, part in enumerate(parts):
+        try:
+            value = current.field(part).type
+        except (KeyError, IndexError):
+            raise ValueError("Unknown preview column: " + name) from None
+        if i + 1 < len(parts):
+            if not pa.types.is_struct(value):
+                raise ValueError("Nested preview projection requires struct fields")
+            current = value
+    return ".".join("`" + part.replace("`", "``") + "`" for part in parts)
 
 
 def read_private(source, object_root, query):
@@ -127,7 +165,6 @@ def matches(row, predicate):
 
 
 def read(snapshot, source, query):
-    from demiflow.lance import preview
     columns = specification(query, source)
     scope=query.get("scope","full")
     annotation_rows=query.get('annotation_rows')
@@ -135,7 +172,7 @@ def read(snapshot, source, query):
     if scope=="full" and source["rows"]>1000:
         c.reject("Full Case query exceeds this reader's 1000-row budget; explicitly choose sample scope or use the admitted native analysis path",code="resource_limit")
     scanner = None if not source["rows"] else snapshot.scanner(
-        columns={name: preview._column(snapshot.schema, name) for name in columns},
+        columns={name: _column_projection(snapshot.schema, name) for name in columns},
         limit=min(source["rows"], 1000), batch_size=1, batch_size_bytes=65536,
         batch_readahead=1, fragment_readahead=1, io_buffer_size=1024*1024,
         with_row_id=True, scan_in_order=True, use_scalar_index=False)
@@ -159,7 +196,7 @@ def read(snapshot, source, query):
                 row["_rowid"] = str(row["_rowid"])
                 # Evaluate predicates/order on original typed values. The
                 # preview encoding of NaN/Infinity is a dict, not a number.
-                display=c.encoded(preview._json_value(row),maximum=48*1024)
+                display=c.encoded(_preview_json(row),maximum=48*1024)
                 charge = len(display)
                 if encoded + charge > 8*1024*1024:
                     byte_limited = True; break
@@ -193,12 +230,12 @@ def read(snapshot, source, query):
     grouping, groups = query.get("grouping", []), {}
     if grouping:
         for row in rows:
-            values = preview._json_value({name: row[name] for name in grouping})
+            values = _preview_json({name: row[name] for name in grouping})
             key = c.encoded(values, maximum=1024).decode()
             groups[key] = groups.get(key, 0) + 1
     ranked = sorted(groups.items(), key=lambda item: (-item[1], item[0]))
     offset, limit = query.get("offset", 0), query.get("limit", 20)
-    page = [preview._json_value({"_rowid": row["_rowid"], **{name: row[name] for name in query["columns"]}}) for row in rows[offset:offset+limit]]
+    page = [_preview_json({"_rowid": row["_rowid"], **{name: row[name] for name in query["columns"]}}) for row in rows[offset:offset+limit]]
     c.encoded(page, maximum=48*1024)
     return dict(rows=page, columns=query["columns"], offset=offset,
         **({"annotation_selection_digest":c.digest(annotation_rows)} if annotation_rows is not None else {}),
