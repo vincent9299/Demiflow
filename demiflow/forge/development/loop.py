@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from hashlib import sha256
+import inspect as _py_inspect
 import json
 import os
 from pathlib import Path
@@ -20,7 +21,6 @@ from ..platform import content_digest
 from ..platform_environment import read_bounded
 from ..project_rules import diagnostic
 from ..review import MAX_GOAL_BYTES, MAX_REVIEW_CALLS, REVIEW_SECONDS, review_project
-from ..runtime.agents import AgentEvent, list_adapters, resolve_default_agent
 from ..runtime import session as _session_mod
 from ..runtime.session import (
     ManagedSession,
@@ -30,6 +30,7 @@ from ..runtime.session import (
     ToolInterceptRequest,
     TurnResult,
 )
+from ..runtime.session.contracts import AgentEvent
 from ..schema import ForgeError, canonical
 from .check import check_project, quick_check_file, result as check_result
 from .guard import (
@@ -41,7 +42,7 @@ from .guard import (
 
 REVIEW_PROGRESS_TEXT = '正在执行回合后静态检查与独立评审… 评审完成前本轮尚未定稿'
 
-_ROOT_OBSERVE_SKIP = frozenset({'workspace.json', 'AGENTS.md', 'PIPELINE_SPEC.md', 'notebooks', 'data_tools'})
+_ROOT_OBSERVE_SKIP = frozenset({'workspace.json', 'AGENTS.md', 'PIPELINE_SPEC.md', 'notebooks'})
 _PROTECTED_EXACT = frozenset({'workspace.json', 'AGENTS.md', 'PIPELINE_SPEC.md', '.env', '.env.local'})
 _PROTECTED_PREFIXES = ('.forge', 'packages')
 _DESTRUCTIVE_DATA_TREES = frozenset({'data', 'runs'})
@@ -561,6 +562,9 @@ def assess_turn(root, *, author, goal, changes=(), prior_sources=None, selection
                 item = (receipt['checks'] or {}).get(key)
                 if item:
                     obs_rows.append(_static_review_observation(key, item, definitions, stage))
+            review_extra: dict[str, Any] = {}
+            if on_progress is not None and 'on_event' in _py_inspect.signature(review_project).parameters:
+                review_extra['on_event'] = on_progress
             receipt['review'] = review_project(
                 root,
                 goal=text,
@@ -575,6 +579,7 @@ def assess_turn(root, *, author, goal, changes=(), prior_sources=None, selection
                 on_budget=on_budget,
                 allowed_roots=allowed_roots,
                 denied_paths=denied_paths,
+                **review_extra,
             )
         except (OSError, ValueError, RecursionError) as exc:
             receipt['review'] = dict(
@@ -673,14 +678,14 @@ def build_session_reviewer(
     model_channel_config: dict[str, Any] | None = None,
     default_timeout: float = float(REVIEW_SECONDS),
     check_cancel: Callable[[], None] | None = None,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> Callable[..., dict[str, Any]]:
     """Construct a read-only `runtime.session` reviewer callback with zero client-specific hardcoding."""
     from .. import review as review_mod
 
     factory = getattr(review_mod, 'build_session_reviewer', None) or getattr(review_mod, 'make_session_reviewer', None)
     if callable(factory):
-        return factory(
-            Path(root).absolute(),
+        factory_kwargs: dict[str, Any] = dict(
             mode=mode,
             agent=agent,
             agent_config=agent_config or {},
@@ -692,55 +697,57 @@ def build_session_reviewer(
             default_timeout=default_timeout,
             check_cancel=check_cancel,
         )
+        if on_event is not None and 'on_event' in _py_inspect.signature(factory).parameters:
+            factory_kwargs['on_event'] = on_event
+        return factory(Path(root).absolute(), **factory_kwargs)
 
     def _reviewer(prompt: str, *, timeout: float | None = None) -> dict[str, Any]:
         eff_timeout = float(default_timeout if timeout is None else timeout)
         if eff_timeout <= 0:
             raise ForgeError('Independent review budget exhausted', code='resource_limit')
         providers = dict(providers_config or {})
+        list_fn = getattr(_session_mod, 'list_session_agents', lambda: ())
+        resolve_fn = getattr(_session_mod, 'resolve_session_agent', None)
+        registered_agents = tuple(list_fn())
         selected_agent = agent
         if not selected_agent:
             if providers:
-                selected_agent = resolve_default_agent(providers) if list_adapters() else next(iter(providers))
-            elif list_adapters():
-                selected_agent = resolve_default_agent(None)
+                selected_agent = (
+                    resolve_fn(providers)
+                    if (callable(resolve_fn) and registered_agents)
+                    else next(iter(providers))
+                )
+            elif callable(resolve_fn) and registered_agents:
+                selected_agent = resolve_fn(None)
             else:
                 raise ForgeError('独立评审代理尚未配置。', code='inspection_incomplete')
         cfg = dict(agent_config if agent_config is not None else providers.get(selected_agent) or {})
         if not cfg:
             raise ForgeError('独立评审缺少代理配置。', code='inspection_incomplete')
-        review_spec = None
-        if mode == 'restricted' and author_sandbox_spec is not None:
-            from ..runtime.sandbox import build_review_sandbox_spec
-            import tempfile
-            with tempfile.TemporaryDirectory(prefix='demiflow-review-home-') as temp_home:
-                review_spec = build_review_sandbox_spec(
-                    author_sandbox_spec,
-                    private_home=temp_home,
-                    seconds=eff_timeout,
-                    direct_network=False,
-                )
-                opts = SessionOptions(
-                    project_root=Path(root).absolute(),
-                    role='readonly',
-                    mode='restricted',
-                    agent=selected_agent,
-                    agent_config=cfg,
-                    providers_config=providers,
-                    read_roots=tuple(Path(p) for p in read_roots),
-                    denied_paths=tuple(Path(p) for p in denied_paths),
-                    author_sandbox_spec=review_spec,
-                    model_channel_config=model_channel_config or cfg,
-                    turn_timeout_seconds=eff_timeout,
-                    direct_network=False,
-                )
-                res = _session_mod.run_session_once(opts, prompt, callbacks=SessionCallbacks(check_cancel=check_cancel))
-                return {
-                    'provider': res.agent_name or selected_agent,
-                    'model': res.model or str(cfg.get('model') or 'reviewer'),
-                    'session_id': res.session_id or ('review-' + uuid4().hex[:16]),
-                    'report': extract_json_report(res.output_text),
-                }
+
+        def _forward_review_event(ev: AgentEvent) -> None:
+            if on_event is None:
+                return
+            payload = ev.payload or {}
+            if ev.kind in {'tool.started', 'tool.completed', 'item.updated'}:
+                title = str(payload.get('title') or payload.get('name') or payload.get('command') or '').strip()
+                detail = f'{REVIEW_PROGRESS_TEXT}（{title[:96]}）' if title else REVIEW_PROGRESS_TEXT
+                on_event({
+                    'type': 'review.progress',
+                    'stage': 'independent_review',
+                    'phase': 'inspecting',
+                    'status': 'running',
+                    'detail': detail,
+                })
+            elif ev.kind == 'message.delta':
+                on_event({
+                    'type': 'review.progress',
+                    'stage': 'independent_review',
+                    'phase': 'inspecting',
+                    'status': 'running',
+                    'detail': REVIEW_PROGRESS_TEXT,
+                })
+
         opts = SessionOptions(
             project_root=Path(root).absolute(),
             role='readonly',
@@ -750,11 +757,16 @@ def build_session_reviewer(
             providers_config=providers,
             read_roots=tuple(Path(p) for p in read_roots),
             denied_paths=tuple(Path(p) for p in denied_paths),
-            model_channel_config=model_channel_config,
+            author_sandbox_spec=author_sandbox_spec,
+            model_channel_config=model_channel_config or (cfg if (mode == 'restricted' and author_sandbox_spec is not None) else None),
             turn_timeout_seconds=eff_timeout,
             direct_network=False,
         )
-        res = _session_mod.run_session_once(opts, prompt, callbacks=SessionCallbacks(check_cancel=check_cancel))
+        review_cb = SessionCallbacks(
+            on_event=_forward_review_event if on_event is not None else None,
+            check_cancel=check_cancel,
+        )
+        res = _session_mod.run_session_once(opts, prompt, callbacks=review_cb)
         return {
             'provider': res.agent_name or selected_agent,
             'model': res.model or str(cfg.get('model') or 'reviewer'),

@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 from re import fullmatch
 
-from demiflow.forge.runtime.agents import all_agent_private_paths, get_adapter, list_adapters
+from demiflow.forge.runtime import session as _session_mod
 from demiflow.forge.runtime.sandbox.model_channel import (
     capabilities as model_channel_capabilities,
     proxy_environment,
@@ -192,7 +192,9 @@ class Deployment:
 
         if type(self.providers) is not dict or not 1 <= len(self.providers) <= 8:
             reject('Configure at least one development provider')
-        registered_adapters = set(list_adapters())
+        list_fn = getattr(_session_mod, 'list_session_agents', lambda: ())
+        val_fn = getattr(_session_mod, 'validate_session_agent', None)
+        registered_adapters = set(list_fn())
         for name, provider in self.providers.items():
             if type(name) is not str or not name or type(provider) is not dict:
                 reject('Unsupported provider')
@@ -224,8 +226,8 @@ class Deployment:
                     root = Path(project['root'])
                     if root == credential or root in credential.parents:
                         reject('Native credentials must be outside development projects')
-            if name in registered_adapters:
-                get_adapter(name).validate_installation(provider)
+            if name in registered_adapters and callable(val_fn):
+                val_fn(name, provider)
 
         self._host_budget()
         self.runtime_partition = self.validate_runtime()
@@ -288,11 +290,13 @@ class Deployment:
 
     def private_paths(self, *paths):
         """Host-owned locations excluded from project source and dependency reads."""
+        priv_fn = getattr(_session_mod, 'all_session_private_paths', None)
+        agent_priv = tuple(priv_fn(self.providers)) if callable(priv_fn) else ()
         private = [
             self.state,
             *paths,
             *default_private_read_paths(),
-            *all_agent_private_paths(self.providers),
+            *agent_priv,
         ]
         if self.value.get('runtime_domain'):
             private.append(self.value['runtime_domain'])
@@ -329,7 +333,17 @@ class Deployment:
         except ValueError:
             permitted = False
         execution = execution_facts(self.mode)
-        registered_adapters = set(list_adapters())
+        list_fn = getattr(_session_mod, 'list_session_agents', lambda: ())
+        caps_fn = getattr(_session_mod, 'session_agent_capabilities', None)
+        registered_adapters = set(list_fn())
+
+        def _cap_flag(caps_obj, attr: str, default: bool) -> bool:
+            if caps_obj is None:
+                return default
+            if isinstance(caps_obj, dict):
+                return bool(caps_obj.get(attr, default))
+            return bool(getattr(caps_obj, attr, default))
+
         providers = []
         for name, config in self.providers.items():
             if self.direct_model:
@@ -343,10 +357,10 @@ class Deployment:
                 model = model_channel_capabilities(name, config)
             ready = execution['available'] and (self.mode != 'restricted' or model['available'])
             reason = model['reason'] if self.mode == 'restricted' and not model['available'] else ''
-            adapter_caps = get_adapter(name).capabilities if name in registered_adapters else None
-            compaction = ('native' if (adapter_caps is None or adapter_caps.supports_compact) else 'unsupported')
-            input_req = ('supported' if (adapter_caps is not None and adapter_caps.supports_pre_tool_approval) else 'unsupported')
-            replay_cap = ('supported' if (adapter_caps is not None and adapter_caps.supports_resume) else 'unsupported')
+            adapter_caps = caps_fn(name) if (name in registered_adapters and callable(caps_fn)) else None
+            compaction = ('native' if _cap_flag(adapter_caps, 'supports_compact', True) else 'unsupported')
+            input_req = ('supported' if _cap_flag(adapter_caps, 'supports_pre_tool_approval', False) else 'unsupported')
+            replay_cap = ('supported' if _cap_flag(adapter_caps, 'supports_resume', False) else 'unsupported')
             providers.append(dict(
                 id=name,
                 version=config['version'],

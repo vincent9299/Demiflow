@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import inspect as _py_inspect
 import os
 from pathlib import Path
 import re
@@ -10,7 +11,7 @@ import stat
 import time
 
 from demiflow.agent_transport import strict_json
-from demiflow.forge.runtime.agents import get_adapter, list_adapters
+from demiflow.forge.runtime import session as _session_mod
 from demiflow.forge.runtime.sandbox.common import (
     digest,
     integer,
@@ -90,15 +91,26 @@ def snapshot(root, paths, *, max_files=4096, max_bytes=64 * 1024**2, exclude=())
 
 
 def _allowed_helper_symlink(relative: Path, target: Path, executables: dict[str, str | None]) -> bool:
-    for name in list_adapters():
-        adapter = get_adapter(name)
-        exe = executables.get(name) or next((v for v in executables.values() if v), None)
-        if adapter.is_internal_helper_symlink(relative, target, exe):
-            return True
-    return False
+    fn = getattr(_session_mod, 'is_session_helper_symlink', None)
+    if not callable(fn):
+        return False
+    params = list(_py_inspect.signature(fn).parameters.values())
+    pos_count = sum(
+        1 for p in params
+        if p.kind in (_py_inspect.Parameter.POSITIONAL_ONLY, _py_inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    )
+    has_varargs = any(p.kind == _py_inspect.Parameter.VAR_POSITIONAL for p in params)
+    if pos_count >= 4 or has_varargs:
+        list_fn = getattr(_session_mod, 'list_session_agents', lambda: ())
+        names = list(dict.fromkeys([*list_fn(), *executables.keys()]))
+        first_exe = next((v for v in executables.values() if v), None)
+        return any(bool(fn(name, relative, target, executables.get(name) or first_exe)) for name in names)
+    if pos_count == 3:
+        return bool(fn(relative, target, executables))
+    return bool(fn(relative, target))
 
 
-def directory_bytes(root, *, entries=65536, deadline=None, provider_executables=None, codex_executable=None):
+def directory_bytes(root, *, entries=65536, deadline=None, provider_executables=None):
     """Count directory blocks and small-file allocation overhead in private provider state."""
     now = time.monotonic()
     deadline = deadline if deadline is not None else now + 10
@@ -111,8 +123,6 @@ def directory_bytes(root, *, entries=65536, deadline=None, provider_executables=
     if not stat.S_ISDIR(info.st_mode):
         reject('Unexpected non-directory in private provider state')
     exe_map: dict[str, str | None] = dict(provider_executables or {})
-    if codex_executable is not None:
-        exe_map.setdefault('codex', codex_executable)
     total, count, pending = max(info.st_size, info.st_blocks * 512), 0, [Path(root)]
     while pending:
         if time.monotonic() > deadline:
@@ -147,7 +157,7 @@ def directory_bytes(root, *, entries=65536, deadline=None, provider_executables=
     return total
 
 
-def private_directory_bytes(root, *, entries, provider_executables=None, codex_executable=None):
+def private_directory_bytes(root, *, entries, provider_executables=None):
     """Shared inventory for retained provider homes and Forge evidence."""
     directories = []
     deadline = time.monotonic() + 15
@@ -165,7 +175,6 @@ def private_directory_bytes(root, *, entries, provider_executables=None, codex_e
             path,
             deadline=deadline,
             provider_executables=provider_executables,
-            codex_executable=codex_executable,
         )
 
     if len(directories) < 2:

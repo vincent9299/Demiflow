@@ -1,6 +1,6 @@
 """Bounded, replayable session statistics from persisted public provider facts.
 
-DSH counters follow its session-stats/token-meter projections. Missing old
+Session counters follow structured token-meter projections. Missing old
 telemetry is reported as coverage, never reconstructed from text or tool count.
 The cache is disposable: a restart replays the same durable events in pages.
 """
@@ -89,9 +89,9 @@ class _Totals:
         if event.get('type') != 'usage.observed' or type(event.get('data')) is not dict: return
         data = event['data']
         # ACP used/size is occupancy, not cumulative billed input/output usage.
-        if provider == 'deepseek' and number(data.get('used'), count=True) and number(data.get('size'), count=True) and data['size'] > 0:
+        if number(data.get('used'), count=True) and number(data.get('size'), count=True) and data['size'] > 0:
             self.context = dict(used=data['used'], size=data['size'])
-        if provider != 'deepseek' or data.get('format') != FORMAT: return
+        if data.get('format') != FORMAT: return
         try: validate_metric(data)
         except ValueError:
             self.invalid += 1

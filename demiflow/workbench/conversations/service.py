@@ -29,13 +29,14 @@ from demiflow.forge.development import (
 )
 from demiflow.forge.development.state import claim_writer, start_writer, writer_key
 from demiflow.forge.process import process_identity
-from demiflow.forge.runtime.agents import AgentEvent, get_adapter, list_adapters
+from demiflow.forge.runtime import session as _session_mod
 from demiflow.forge.runtime.sandbox import (
     build_development_sandbox_spec,
     default_runtime_paths,
     development_read_scope,
 )
 from demiflow.forge.runtime.session import ManagedSession, SessionOptions
+from demiflow.forge.runtime.session.contracts import AgentEvent
 from demiflow.forge.schema import ForgeError
 from demiflow.resources.process_observation import descendants, unit_stopped
 from demiflow.workbench.conversations.common import (
@@ -434,9 +435,11 @@ class Service:
                 dur = max(0.1, created + (limits.turn_seconds or 3600) - time.time())
                 spec_seconds = min(86400, max(0.1, dur))
 
+            rt_fn = getattr(_session_mod, 'session_agent_runtime_paths', None)
+            registered_agents = tuple(getattr(_session_mod, 'list_session_agents', lambda: ())())
             adapter_rt = (
-                get_adapter(provider_name).runtime_paths(config)
-                if provider_name in list_adapters()
+                tuple(rt_fn(provider_name, config))
+                if (callable(rt_fn) and provider_name in registered_agents)
                 else ()
             )
             rt_paths = default_runtime_paths(
@@ -1247,7 +1250,12 @@ class Service:
                 if selection_override is None and forge_opts.get('purpose') == 'review':
                     selection_override = {}
 
-                review_agent = 'deepseek' if 'deepseek' in policy.providers else session_row['provider']
+                def _on_progress(progress_payload: dict[str, Any]) -> None:
+                    flush_events()
+                    self.store.event(tid, 'review.progress', progress_payload)
+                    self.notify()
+
+                review_agent = next((n for n in policy.providers if n != session_row['provider']), session_row['provider'])
                 reviewer_fn = build_session_reviewer(
                     project['root'],
                     mode=policy.mode,
@@ -1259,12 +1267,8 @@ class Service:
                     author_sandbox_spec=options.author_sandbox_spec,
                     default_timeout=float(forge_opts.get('budget', {}).get('seconds', limits.review_seconds)),
                     check_cancel=check_cancel_and_budgets,
+                    on_event=_on_progress,
                 )
-
-                def _on_progress(progress_payload: dict[str, Any]) -> None:
-                    flush_events()
-                    self.store.event(tid, 'review.progress', progress_payload)
-                    self.notify()
 
                 def _on_review_started() -> None:
                     flush_events()

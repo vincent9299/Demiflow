@@ -403,6 +403,8 @@ class WarmPool:
                 candidate.standby = False
                 candidate.reserved = False
                 assert candidate.handle is not None
+                if hasattr(candidate.handle, 'update_bridge_handlers'):
+                    candidate.handle.update_bridge_handlers(options.bridge_handlers)
                 return candidate.handle, candidate, True, was_standby
             with self._lock:
                 if self.entries.get(session_id) is candidate:

@@ -24,84 +24,49 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def install_stage1_forge_runtime_if_needed() -> None:
-    """Pure-Forge Stage-1 session/adapter fallback (zero `demiflow.workbench` imports).
+    """Pure-Forge Stage-1 `runtime.session` fallback (zero `demiflow.workbench` imports).
 
-    Skipped automatically in Stage 2 as soon as `runtime.agents` has real adapters registered.
+    Skipped automatically in Stage 2 as soon as `runtime.session.open_session` is merged.
     """
-    from demiflow.forge.runtime import agents, session as session_pkg
-    from demiflow.forge.runtime.agents.contracts import (
-        AgentAdapter,
-        AgentCapabilities,
-        AgentEvent,
-        AgentLaunchSpec,
-    )
+    from demiflow.forge.runtime import session as session_pkg
     from demiflow.forge.runtime.session.contracts import (
+        AgentEvent,
         ManagedSession,
         SessionCallbacks,
         SessionOptions,
         TurnResult,
     )
 
-    if agents.list_adapters():
+    if getattr(session_pkg.open_session, '__module__', '') != 'demiflow.forge.runtime.session':
         return
 
-    class _LoopFixtureAdapter(AgentAdapter):
-        def __init__(self, name: str, expected_version: str, caps: AgentCapabilities):
-            self.name = name
-            self._expected_version = expected_version
-            self.capabilities = caps
+    expected_versions = {'codex': '0.164.0', 'deepseek': '0.2.1-rc.2'}
 
-        def validate_installation(self, config: dict[str, Any]) -> dict[str, Any]:
-            exe = Path(str(config.get('executable') or ''))
-            if not exe.is_absolute() or not exe.is_file():
-                raise ForgeError('Provider executable must be an installed absolute path')
-            ver = config.get('version')
-            if ver is not None and ver != self._expected_version:
-                raise ForgeError('Provider version has not been qualified')
-            return {'executable': str(exe), 'version': ver or self._expected_version}
+    def _list_session_agents() -> tuple[str, ...]:
+        return tuple(sorted(expected_versions))
 
-        def prepare_launch(self, config, *, home, cwd, role='developer', project_python=None, shim_bin=None, model_boundary=None):
-            return AgentLaunchSpec(
-                agent_name=self.name,
-                command=[str(config['executable'])],
-                env=dict(os.environ, HOME=str(home)),
-                cwd=Path(cwd),
-                private_home=Path(home),
-                model=str(config.get('model') or 'fixture'),
-                version=str(config.get('version') or self._expected_version),
-            )
+    def _resolve_session_agent(providers_config: dict[str, dict[str, Any]] | None = None) -> str:
+        if providers_config:
+            for name in providers_config:
+                if name in expected_versions:
+                    return name
+        return 'codex'
 
-        def create_driver(self, process, launch_spec, config, *, saved_session_id=None, on_event=None, on_approval=None):
-            raise NotImplementedError
-
-    agents.register_adapter(_LoopFixtureAdapter(
-        'codex',
-        '0.164.0',
-        AgentCapabilities(
-            supports_resume=True,
-            supports_compact=True,
-            supports_pre_tool_approval=True,
-            supports_steer=True,
-            uses_rpc_model_broker=False,
-        ),
-    ))
-    agents.register_adapter(_LoopFixtureAdapter(
-        'deepseek',
-        '0.2.1-rc.2',
-        AgentCapabilities(
-            supports_resume=True,
-            supports_compact=True,
-            supports_pre_tool_approval=False,
-            supports_steer=False,
-            uses_rpc_model_broker=True,
-        ),
-    ))
+    def _validate_session_agent(name: str, config: dict[str, Any]) -> dict[str, Any]:
+        exe = Path(str(config.get('executable') or ''))
+        if not exe.is_absolute() or not exe.is_file():
+            raise ForgeError('Provider executable must be an installed absolute path')
+        ver = config.get('version')
+        exp = expected_versions.get(name)
+        if exp and ver is not None and ver != exp:
+            raise ForgeError('Provider version has not been qualified')
+        return {'executable': str(exe), 'version': ver or exp or ''}
 
     class _Stage1CliSession(ManagedSession):
         def __init__(self, options: SessionOptions, callbacks: SessionCallbacks | None = None):
             self._options = options
             self._callbacks = callbacks
-            self._agent = options.agent or agents.resolve_default_agent(options.providers_config)
+            self._agent = options.agent or _resolve_session_agent(options.providers_config)
             self._session_id: str | None = options.resume_session_id
             self._cfg = dict(options.agent_config or (options.providers_config or {}).get(self._agent) or {})
             self._model = str(self._cfg.get('model') or 'fixture')
@@ -211,6 +176,11 @@ def install_stage1_forge_runtime_if_needed() -> None:
         def close(self) -> str:
             return 'complete'
 
+    session_pkg.list_session_agents = _list_session_agents  # type: ignore[attr-defined]
+    session_pkg.resolve_session_agent = _resolve_session_agent  # type: ignore[attr-defined]
+    session_pkg.validate_session_agent = _validate_session_agent  # type: ignore[attr-defined]
+    session_pkg.all_session_private_paths = lambda _cfg=None: ()  # type: ignore[attr-defined]
+    session_pkg.session_agent_runtime_paths = lambda _name, _cfg: ()  # type: ignore[attr-defined]
     session_pkg.open_session = lambda options, callbacks=None: _Stage1CliSession(options, callbacks=callbacks)
 
 
@@ -874,3 +844,58 @@ def test_run_development_turn_distinguishes_discussion_vs_implementation_and_rew
     assert len(sent_prompts) == 3 and '独立评审阻断' in sent_prompts[2]
     assert any(p.get('detail') == REVIEW_PROGRESS_TEXT for p in progress_events)
     assert 'value=2)' in (root / 'operators/value.py').read_text()
+
+
+def test_build_session_reviewer_passes_original_sandbox_spec_and_streams_review_progress(tmp_path, monkeypatch):
+    from demiflow.forge.development import build_session_reviewer
+    from demiflow.forge.runtime import session as session_mod
+    from demiflow.forge.runtime.sandbox import SandboxSpec
+    from demiflow.forge.runtime.session import TurnResult
+    from demiflow.forge.runtime.session.contracts import AgentEvent
+
+    proj = tmp_path / 'rev_proj'
+    proj.mkdir()
+    priv_home = tmp_path / 'author_home'
+    priv_home.mkdir(mode=0o700)
+    author_spec = SandboxSpec(
+        read_paths=(str(proj),),
+        write_paths=(str(proj),),
+        runtime_paths=('/usr', '/lib'),
+        protected_paths=(),
+        denied_paths=(),
+        private_home=str(priv_home),
+        role='developer',
+        seconds=120,
+    )
+    captured_opts = []
+    progress_seen = []
+
+    def _fake_run_once(opts, prompt, *, callbacks=None):
+        captured_opts.append(opts)
+        if callbacks is not None and callbacks.on_event is not None:
+            callbacks.on_event(AgentEvent('tool.started', {'title': 'Inspecting operators/value.py'}))
+            callbacks.on_event(AgentEvent('message.delta', {'text': '{"checks": []'}))
+        return TurnResult(
+            session_id='rev-1',
+            agent_name='reviewer-agent',
+            model='rev-model',
+            output_text='{"checks": [], "findings": [], "gaps": []}',
+        )
+
+    monkeypatch.setattr(session_mod, 'run_session_once', _fake_run_once)
+    reviewer = build_session_reviewer(
+        proj,
+        mode='restricted',
+        agent='reviewer-agent',
+        agent_config={'executable': '/bin/echo', 'model': 'rev-model'},
+        author_sandbox_spec=author_spec,
+        on_event=lambda ev: progress_seen.append(ev),
+    )
+    out = reviewer('Review evidence payload')
+    assert out['report'] == {'checks': [], 'findings': [], 'gaps': []}
+    assert len(captured_opts) == 1
+    assert captured_opts[0].role == 'readonly'
+    assert captured_opts[0].author_sandbox_spec is author_spec
+    assert len(progress_seen) == 2
+    assert all(ev.get('type') == 'review.progress' and ev.get('phase') == 'inspecting' for ev in progress_seen)
+    assert 'Inspecting operators/value.py' in progress_seen[0]['detail']

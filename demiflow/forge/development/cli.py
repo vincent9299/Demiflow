@@ -14,13 +14,7 @@ from ..platform import content_digest
 from ..platform_environment import read_bounded
 from ..project_io import decode_control
 from ..review import MAX_REVIEW_SECONDS, REVIEW_SECONDS
-from ..runtime.agents import (
-    AgentEvent,
-    all_agent_private_paths,
-    get_adapter,
-    list_adapters,
-    resolve_default_agent,
-)
+from ..runtime import session as _session_mod
 from ..runtime.context import assemble_context
 from ..runtime.sandbox import (
     backend_readiness,
@@ -30,6 +24,7 @@ from ..runtime.sandbox import (
 )
 from ..runtime.sandbox.policy import default_private_read_paths
 from ..runtime.session import SessionOptions
+from ..runtime.session.contracts import AgentEvent
 from ..schema import ForgeError
 from .guard import CONTROL_ENV
 from .loop import (
@@ -41,13 +36,23 @@ from .loop import (
 from .state import DevelopmentState, _private
 
 
+def _list_agents() -> tuple[str, ...]:
+    fn = getattr(_session_mod, 'list_session_agents', None)
+    return tuple(fn()) if callable(fn) else ()
+
+
+def _all_private_paths(providers: dict[str, dict[str, Any]] | None) -> tuple[Path, ...]:
+    fn = getattr(_session_mod, 'all_session_private_paths', None)
+    return tuple(fn(providers)) if callable(fn) else ()
+
+
 class _DynamicAgentChoice(click.ParamType):
-    """Dynamic Click parameter type resolving registered adapters from `runtime.agents`."""
+    """Dynamic Click parameter type resolving registered adapters from `runtime.session`."""
 
     name = 'agent'
 
     def get_metavar(self, param, ctx=None):
-        names = list_adapters()
+        names = _list_agents()
         return '[' + '|'.join(names) + ']' if names else 'AGENT'
 
     def convert(self, value, param, ctx):
@@ -56,7 +61,7 @@ class _DynamicAgentChoice(click.ParamType):
         token = str(value).strip()
         if not token:
             self.fail('Agent adapter name cannot be empty.', param, ctx)
-        names = list_adapters()
+        names = _list_agents()
         if names and token not in names:
             choices = ', '.join(repr(n) for n in names)
             self.fail(f'{token!r} is not one of {choices}.', param, ctx)
@@ -81,19 +86,18 @@ def agent_binding(
     if model is not None:
         cfg['model'] = model
 
-    registered = list_adapters()
-    adapter = get_adapter(provider) if provider in registered else None
-
+    registered = _list_agents()
     raw_exe = cfg.get('executable') or shutil.which(provider)
     if not raw_exe or not Path(raw_exe).is_file():
         raise ForgeError('The configured native author CLI is unavailable', code='not_found')
     exe_path = Path(raw_exe).resolve()
     cfg['executable'] = str(exe_path)
-    if adapter is not None and cfg.get('version'):
-        adapter.validate_installation(cfg)
+    val_fn = getattr(_session_mod, 'validate_session_agent', None)
+    if provider in registered and cfg.get('version') and callable(val_fn):
+        val_fn(provider, cfg)
 
     info = exe_path.stat()
-    private_reads = adapter.default_private_read_paths(cfg) if adapter is not None else ()
+    private_reads = _all_private_paths({provider: cfg}) if provider in registered else ()
     home_dir = private_reads[0].resolve() if private_reads else (Path.home() / f'.{provider}').resolve()
     cfg_digest: dict[str, str] = {}
     if not restricted and home_dir.is_dir():
@@ -160,16 +164,19 @@ def _run_cli_session(
         return state.load()
     with state.lock():
         providers = _load_providers_config(model_config)
+        registered = _list_agents()
         selected_agent = agent
         if not selected_agent:
             if resume and state.path.exists():
                 selected_agent = (state.load().get('binding') or {}).get('provider')
             if not selected_agent:
-                selected_agent = (
-                    resolve_default_agent(providers)
-                    if list_adapters()
-                    else (next(iter(providers)) if providers else 'codex')
-                )
+                resolve_fn = getattr(_session_mod, 'resolve_session_agent', None)
+                if registered and callable(resolve_fn):
+                    selected_agent = resolve_fn(providers)
+                elif providers:
+                    selected_agent = next(iter(providers))
+                else:
+                    raise ForgeError('No development agent configured', code='invalid_request')
 
         py_str = str(project_python.absolute()) if project_python is not None else None
         if py_str:
@@ -179,14 +186,18 @@ def _run_cli_session(
         settings = dict(providers.get(selected_agent) or {})
         review_cfg = _load_review_fallback_config()
         if review_cfg is not None and not providers:
-            review_agent = review_cfg.get('provider') or (
-                next((n for n in list_adapters() if n != selected_agent), None) or 'deepseek'
+            review_agent = review_cfg.get('provider') or next(
+                (n for n in registered if n != selected_agent),
+                registered[0] if registered else selected_agent,
             )
             providers_for_review = {review_agent: review_cfg}
         else:
             providers_for_review = dict(providers)
             if review_cfg is not None:
-                rev_key = review_cfg.get('provider') or 'deepseek'
+                rev_key = review_cfg.get('provider') or next(
+                    (n for n in (*providers_for_review, *registered) if n != selected_agent),
+                    selected_agent,
+                )
                 providers_for_review.setdefault(rev_key, review_cfg)
 
         if execution_mode == 'restricted':
@@ -227,7 +238,7 @@ def _run_cli_session(
             for cfg_file in (model_config, os.getenv('DEMIFLOW_FORGE_REVIEW_CONFIG')):
                 if cfg_file:
                     denied.append(Path(cfg_file).resolve())
-            denied.extend(all_agent_private_paths(providers))
+            denied.extend(_all_private_paths(providers))
             forbidden_inputs = tuple(dict.fromkeys((*denied, priv_home, *default_private_read_paths())))
             if any(root.resolve().is_relative_to(p) or p.is_relative_to(root.resolve()) for p in forbidden_inputs):
                 raise ForgeError('Project source overlaps private author or host settings', code='operation_rejected')
@@ -244,9 +255,10 @@ def _run_cli_session(
                 model_settings=content_digest(dict(providers=providers, review=review_cfg)),
                 home=str(priv_home),
             )
+            rt_fn = getattr(_session_mod, 'session_agent_runtime_paths', None)
             adapter_rt = (
-                get_adapter(selected_agent).runtime_paths({**settings, 'executable': binding['executable']})
-                if selected_agent in list_adapters()
+                tuple(rt_fn(selected_agent, {**settings, 'executable': binding['executable']}))
+                if (callable(rt_fn) and selected_agent in registered)
                 else ()
             )
             rt_paths = default_runtime_paths(
@@ -403,11 +415,13 @@ def _run_cli_session(
             return outcome
 
         review_agent_name = None
-        if providers_for_review:
-            if 'deepseek' in providers_for_review:
-                review_agent_name = 'deepseek'
-            else:
-                review_agent_name = next(iter(providers_for_review))
+        if review_cfg is not None and review_cfg.get('provider') in providers_for_review:
+            review_agent_name = review_cfg['provider']
+        elif providers_for_review:
+            review_agent_name = next(
+                (n for n in providers_for_review if n != selected_agent),
+                next(iter(providers_for_review)),
+            )
         reviewer_fn = build_session_reviewer(
             root,
             mode=execution_mode,
@@ -443,7 +457,7 @@ def _attach_session_options(fn):
                      help='Private operation directory outside the author project.'),
         click.option('--goal', help='Complete development goal; required for a new operation.'),
         click.option('--agent', type=_DynamicAgentChoice(), default=None,
-                     help='Registered Coding Agent adapter name from runtime.agents.'),
+                     help='Registered Coding Agent adapter name from runtime.session.'),
         click.option('--executable', type=click.Path(path_type=Path, dir_okay=False)),
         click.option('--profile', help='Existing native author profile; no privilege override is added.'),
         click.option('--model', help='Author model identifier.'),

@@ -383,6 +383,31 @@ def test_warm_pool_invalidates_on_fingerprint_change_and_evicts_idle_timeout(tmp
         old_pid = old_proc.pid
 
         # Simulate an environment/Python fingerprint change by mutating cached fingerprint.
+        # First verify bridge_handlers rebinding when compatible:
+        rebound_handlers = {'forge/review': lambda _args: {'ok': True}}
+        compat_opts = service._build_session_options(
+            deployment=service.deployment,
+            policy_path=service.config_path,
+            project=service.project('wfixture', root),
+            provider_name='codex',
+            session_id=sid,
+            saved_provider_session=service.store.session(sid).get('provider_session'),
+            bridge_handlers=rebound_handlers,
+        )[0]
+        h_reused, _, was_reused, _ = service.warm_pool.acquire_or_open(
+            session_id=sid,
+            workspace='wfixture',
+            root_path=str(root.resolve()),
+            provider='codex',
+            policy_hash=service.policy_hash,
+            turn_id='rebind-probe',
+            options=compat_opts,
+        )
+        assert was_reused is True
+        if hasattr(h_reused, '_bridge_handlers'):
+            assert h_reused._bridge_handlers == rebound_handlers
+        service.warm_pool.park_idle(entry)
+
         altered_opts = SessionOptions(project_root=root, role='developer', mode='trusted_local', agent='codex', project_python=Path('/usr/bin/python3'))
         assert not entry.matches_options(altered_opts, policy_hash=service.policy_hash)
         entry.fingerprint = compute_session_fingerprint(altered_opts, policy_hash=service.policy_hash)
@@ -439,6 +464,28 @@ def test_global_settings_automatic_project_skips_directory_tree_scan_and_rejects
         assert service.prewarm('wfixture', root, provider_id='codex', session_kind='notebook')['status'] == 'unavailable'
         with pytest.raises(ForgeError):
             service.create_project('wfixture', root, 'nb-rej', 'codex', session_kind='notebook')
+
+        # Client-agnostic stats folding works for any provider identifier without hardcoded names.
+        from demiflow.workbench.conversations import stats as conv_stats
+        s_custom = service.store.create('wfixture', root_identity(root), 'generic-agent', 'stats-req', service.policy_hash)
+        t_custom, _ = service.store.submit('wfixture', s_custom['id'], 'st-1', 0, 'task', root_identity(root), service.policy_hash)
+        service.store.events_batch(t_custom['id'], [
+            ('usage.observed', {'used': 4096, 'size': 65536}, False),
+            ('usage.observed', {
+                'format': 'demiflow_native_metrics_v1',
+                'kind': 'model',
+                'event_sequence': 1,
+                'native_turn': 1,
+                'native_step': 1,
+                'attempt_id': 'a1',
+                'message_id': 'm1',
+                'usage': {'inputTokens': 120, 'outputTokens': 30, 'cacheReadTokens': 10},
+                'timing': {'llm_ms': 250.0},
+            }, False),
+        ])
+        folded = conv_stats.read(service.store, 'wfixture', s_custom['id'])
+        assert folded['context'] == {'used': 4096, 'size': 65536}
+        assert folded['tokens']['uncached_input'] == 120 and folded['tokens']['output'] == 30
     finally:
         service.close()
 

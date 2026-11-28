@@ -110,84 +110,74 @@ from demiflow.workbench.conversations.store import Store
 
 
 def install_stage1_runtime_if_needed() -> None:
-    """Register fixture adapters & ManagedSession ONLY when Stage-1 `runtime.{agents,session}` is unmerged."""
-    from demiflow.forge.runtime import agents, session as session_pkg
-    from demiflow.forge.runtime.agents.contracts import (
-        AgentAdapter,
-        AgentCapabilities,
-        AgentEvent,
-        AgentLaunchSpec,
-    )
+    """Attach Stage-1 `runtime.session` facade helpers ONLY when `runtime.session.open_session` is unmerged."""
+    from demiflow.forge.runtime import session as session_pkg
     from demiflow.forge.runtime.session.contracts import (
+        AgentEvent,
         ManagedSession,
         SessionCallbacks,
         SessionOptions,
         TurnResult,
     )
-    from demiflow.forge.development import loop as dev_loop
 
     if getattr(session_pkg.open_session, '__module__', '') != 'demiflow.forge.runtime.session':
         return
 
-    class _FixtureAdapter(AgentAdapter):
-        def __init__(self, name: str, expected_version: str, caps: AgentCapabilities):
-            self.name = name
-            self._expected_version = expected_version
-            self.capabilities = caps
+    fixture_specs: dict[str, dict[str, Any]] = {
+        'codex': {
+            'version': '0.164.0',
+            'capabilities': {
+                'supports_resume': True,
+                'supports_compact': True,
+                'supports_pre_tool_approval': True,
+                'supports_steer': True,
+                'uses_rpc_model_broker': False,
+            },
+        },
+        'deepseek': {
+            'version': '0.2.1-rc.2',
+            'capabilities': {
+                'supports_resume': True,
+                'supports_compact': True,
+                'supports_pre_tool_approval': False,
+                'supports_steer': False,
+                'uses_rpc_model_broker': True,
+            },
+        },
+    }
 
-        def validate_installation(self, config: dict[str, Any]) -> dict[str, Any]:
-            exe = Path(str(config.get('executable') or ''))
-            if not exe.is_absolute() or not exe.is_file():
-                raise ForgeError('Provider executable must be an installed absolute path')
-            ver = config.get('version')
-            if ver is not None and ver != self._expected_version:
-                raise ForgeError('Provider version has not been qualified')
-            return {'executable': str(exe), 'version': ver or self._expected_version}
+    def _list_session_agents() -> tuple[str, ...]:
+        return tuple(sorted(fixture_specs))
 
-        def prepare_launch(self, config, *, home, cwd, role='developer', project_python=None, shim_bin=None, model_boundary=None):
-            return AgentLaunchSpec(
-                agent_name=self.name,
-                command=[str(config['executable'])],
-                env=dict(os.environ, HOME=str(home)),
-                cwd=Path(cwd),
-                private_home=Path(home),
-                model=str(config.get('model') or 'fixture'),
-                version=str(config.get('version') or self._expected_version),
-            )
+    def _resolve_session_agent(providers_config: dict[str, dict[str, Any]] | None = None) -> str:
+        if providers_config:
+            for name in providers_config:
+                if name in fixture_specs:
+                    return name
+        return next(iter(fixture_specs))
 
-        def create_driver(self, process, launch_spec, config, *, saved_session_id=None, on_event=None, on_approval=None):
-            raise NotImplementedError
+    def _validate_session_agent(name: str, config: dict[str, Any]) -> dict[str, Any]:
+        spec = fixture_specs.get(name)
+        if spec is None:
+            raise ForgeError(f'Unknown Coding Agent adapter: {name!r}', code='invalid_request')
+        exe = Path(str(config.get('executable') or ''))
+        if not exe.is_absolute() or not exe.is_file():
+            raise ForgeError('Provider executable must be an installed absolute path')
+        ver = config.get('version')
+        if ver is not None and ver != spec['version']:
+            raise ForgeError('Provider version has not been qualified')
+        return {'executable': str(exe), 'version': ver or spec['version']}
 
-    if 'codex' not in agents.list_adapters():
-        agents.register_adapter(_FixtureAdapter(
-            'codex',
-            '0.164.0',
-            AgentCapabilities(
-                supports_resume=True,
-                supports_compact=True,
-                supports_pre_tool_approval=True,
-                supports_steer=True,
-                uses_rpc_model_broker=False,
-            ),
-        ))
-    if 'deepseek' not in agents.list_adapters():
-        agents.register_adapter(_FixtureAdapter(
-            'deepseek',
-            '0.2.1-rc.2',
-            AgentCapabilities(
-                supports_resume=True,
-                supports_compact=True,
-                supports_pre_tool_approval=False,
-                supports_steer=False,
-                uses_rpc_model_broker=True,
-            ),
-        ))
+    def _session_agent_capabilities(name: str) -> dict[str, Any] | None:
+        spec = fixture_specs.get(name)
+        return dict(spec['capabilities']) if spec else None
 
     class _Stage1ManagedSession(ManagedSession):
         def __init__(self, options: SessionOptions, callbacks: SessionCallbacks | None = None):
             self._options = options
             self._callbacks = callbacks
-            self._agent = options.agent or agents.resolve_default_agent(options.providers_config)
+            self._bridge_handlers = dict(options.bridge_handlers or {})
+            self._agent = options.agent or _resolve_session_agent(options.providers_config)
             self._session_id: str | None = options.resume_session_id
             self._turn_id: str | None = None
             self._closed = False
@@ -710,11 +700,20 @@ def install_stage1_runtime_if_needed() -> None:
                 return 'complete' if proc.poll() is not None else 'unconfirmed'
             return 'complete'
 
+        def update_bridge_handlers(self, handlers: dict[str, Any]) -> None:
+            self._bridge_handlers = dict(handlers or {})
+
     def _stage1_open_session(options: SessionOptions, callbacks: SessionCallbacks | None = None) -> ManagedSession:
         return _Stage1ManagedSession(options, callbacks=callbacks)
 
+    session_pkg.list_session_agents = _list_session_agents  # type: ignore[attr-defined]
+    session_pkg.resolve_session_agent = _resolve_session_agent  # type: ignore[attr-defined]
+    session_pkg.validate_session_agent = _validate_session_agent  # type: ignore[attr-defined]
+    session_pkg.session_agent_capabilities = _session_agent_capabilities  # type: ignore[attr-defined]
+    session_pkg.all_session_private_paths = lambda _cfg=None: ()  # type: ignore[attr-defined]
+    session_pkg.session_agent_runtime_paths = lambda _name, _cfg: ()  # type: ignore[attr-defined]
+    session_pkg.is_session_helper_symlink = lambda *_args: False  # type: ignore[attr-defined]
     session_pkg.open_session = _stage1_open_session
-    dev_loop.open_session = _stage1_open_session
 
 
 install_stage1_runtime_if_needed()
@@ -1055,13 +1054,16 @@ time.sleep(60)
 ''')
     parent = subprocess.Popen([sys.executable, '-B', str(script), str(path), str(marker), str(Path(__file__).resolve().parents[1])])
     sentinel = subprocess.Popen([sys.executable, '-c', 'import time;time.sleep(60)'])
+    fw_key = None
     try:
         deadline = time.monotonic() + 10
         while not marker.exists() and time.monotonic() < deadline:
             time.sleep(.05)
         ids = json.loads(marker.read_text())
         store = Store(tmp_path / 'state', Limits())
-        identity = json.loads(store.turn(ids['tid'])['process'])['supervisor']
+        proc_meta = json.loads(store.turn(ids['tid'])['process'])
+        fw_key = proc_meta.get('forge_writer')
+        identity = proc_meta['supervisor']
         from demiflow.resources.process_observation import descendants
         children = set(descendants(identity['pid'], include_owner=True))
         assert len(children) >= 2
@@ -1081,6 +1083,9 @@ time.sleep(60)
         if parent.poll() is None:
             parent.kill()
             parent.wait()
+        if fw_key:
+            from demiflow.forge.development.state import retire_writer
+            retire_writer(fw_key, terminal=True, cleanup='complete')
         sentinel.terminate()
         sentinel.wait()
 
