@@ -770,52 +770,59 @@ def open_session(
     options: SessionOptions,
     callbacks: SessionCallbacks | None = None,
 ) -> ManagedSession:
-    """Open a managed, sandboxed Coding Agent session supervised by a dedicated subreaper."""
-    if options.role not in ('developer', 'readonly'):
-        raise ForgeError(f'Unsupported session role: {options.role!r}', code='invalid_request')
-    if options.mode not in ('restricted', 'trusted_local'):
-        raise ForgeError(f'Unsupported session mode: {options.mode!r}', code='invalid_request')
+    """Open a managed, sandboxed Coding Agent session supervised by a dedicated subreaper.
 
-    project_root = Path(options.project_root).resolve()
-    if not project_root.is_dir():
-        raise ForgeError(f'Session project_root does not exist: {project_root}', code='not_found')
-
-    agent_name = options.agent or resolve_default_agent(options.providers_config)
-    adapter = get_adapter(agent_name)
-    raw_cfg = options.agent_config or (options.providers_config or {}).get(agent_name, {})
-    cfg = dict(raw_cfg)
-    adapter.validate_installation(cfg)
-
-    fingerprint = _compute_compatibility_fingerprint(options, agent_name)
-    project_python_path = (
-        _normalize_python_path(options.project_python) if options.role == 'developer' else None
-    )
-
-    temp_root = Path(tempfile.mkdtemp(prefix='demiflow-session-'))
-    os.chmod(temp_root, 0o700)
-    custom_home_raw = cfg.get('_session_home')
-    if isinstance(custom_home_raw, (str, Path)) and str(custom_home_raw).strip():
-        agent_home = Path(custom_home_raw).absolute()
-        if not agent_home.exists():
-            agent_home.mkdir(parents=True, mode=0o700, exist_ok=True)
-        _validate_agent_home(agent_home, adapter, cfg.get('executable'))
-    else:
-        agent_home = temp_root / 'home'
-        agent_home.mkdir(mode=0o700)
-    host_ctrl_dir = temp_root / 'host'
-    host_ctrl_dir.mkdir(mode=0o700)
-    input_scratch = host_ctrl_dir / 'input-scratch'
-    input_scratch.mkdir(mode=0o700)
-    broker_home = host_ctrl_dir / 'model-broker'
-    broker_home.mkdir(mode=0o700)
-
+    Every exception raised here carries `cleanup`, with `close()`'s meaning: 'complete' when
+    nothing was started under the session subreaper or it confirmed reaping everything,
+    otherwise 'unconfirmed'.
+    """
+    temp_root: Path | None = None
     shims: SandboxShims | None = None
     bridge: _SessionBridgeServer | None = None
     model_channel: ModelChannel | None = None
     supervisor: SubreaperSupervisor | None = None
     process: SupervisedProcess | None = None
+    starting = False
 
     try:
+        if options.role not in ('developer', 'readonly'):
+            raise ForgeError(f'Unsupported session role: {options.role!r}', code='invalid_request')
+        if options.mode not in ('restricted', 'trusted_local'):
+            raise ForgeError(f'Unsupported session mode: {options.mode!r}', code='invalid_request')
+
+        project_root = Path(options.project_root).resolve()
+        if not project_root.is_dir():
+            raise ForgeError(f'Session project_root does not exist: {project_root}', code='not_found')
+
+        agent_name = options.agent or resolve_default_agent(options.providers_config)
+        adapter = get_adapter(agent_name)
+        raw_cfg = options.agent_config or (options.providers_config or {}).get(agent_name, {})
+        cfg = dict(raw_cfg)
+        adapter.validate_installation(cfg)
+
+        fingerprint = _compute_compatibility_fingerprint(options, agent_name)
+        project_python_path = (
+            _normalize_python_path(options.project_python) if options.role == 'developer' else None
+        )
+
+        temp_root = Path(tempfile.mkdtemp(prefix='demiflow-session-'))
+        os.chmod(temp_root, 0o700)
+        custom_home_raw = cfg.get('_session_home')
+        if isinstance(custom_home_raw, (str, Path)) and str(custom_home_raw).strip():
+            agent_home = Path(custom_home_raw).absolute()
+            if not agent_home.exists():
+                agent_home.mkdir(parents=True, mode=0o700, exist_ok=True)
+            _validate_agent_home(agent_home, adapter, cfg.get('executable'))
+        else:
+            agent_home = temp_root / 'home'
+            agent_home.mkdir(mode=0o700)
+        host_ctrl_dir = temp_root / 'host'
+        host_ctrl_dir.mkdir(mode=0o700)
+        input_scratch = host_ctrl_dir / 'input-scratch'
+        input_scratch.mkdir(mode=0o700)
+        broker_home = host_ctrl_dir / 'model-broker'
+        broker_home.mkdir(mode=0o700)
+
         active_cred: Path | None = None
         if options.mode == 'restricted' and options.direct_network and cfg.get('native_credentials'):
             cred_cand = Path(str(cfg['native_credentials'])).resolve()
@@ -1031,6 +1038,7 @@ def open_session(
                     direct_network=bool(options.direct_network),
                 )
 
+        starting = True  # a SubreaperSupervisor() that raises may already have started the subreaper
         supervisor = SubreaperSupervisor()
         process = supervisor.spawn(
             launch_spec.command,
@@ -1070,12 +1078,13 @@ def open_session(
             process=process,
             default_callbacks=callbacks,
         )
-    except BaseException:
+    except BaseException as error:
+        cleanup: CleanupStatus = 'unconfirmed' if starting else 'complete'
         if supervisor is not None:
             try:
-                supervisor.shutdown(grace_seconds=0.05, reap_timeout=2.0)
+                cleanup = supervisor.shutdown(grace_seconds=0.05, reap_timeout=2.0)
             except Exception:
-                pass
+                cleanup = 'unconfirmed'
         if process is not None:
             process.close_streams()
         if bridge is not None:
@@ -1093,5 +1102,7 @@ def open_session(
                 shims.close()
             except Exception:
                 pass
-        shutil.rmtree(temp_root, ignore_errors=True)
+        if temp_root is not None and cleanup == 'complete':
+            shutil.rmtree(temp_root, ignore_errors=True)
+        error.cleanup = cleanup  # lets a caller release what it holds only on confirmed cleanup
         raise
