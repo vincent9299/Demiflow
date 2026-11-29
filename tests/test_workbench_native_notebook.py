@@ -529,8 +529,9 @@ def test_cards_render_dataframes_and_resize_outputs_without_retired_assistant(br
             grip.dblclick()
             assert not cells.first.locator('.jp-OutputArea').evaluate("n=>n.style.getPropertyValue('--df-output-height')")
             expect(grid).to_be_visible()
-            expect(cells.first).to_have_css('border-left','1px solid rgb(188, 188, 188)')
-            expect(cells.first).to_have_css('border-radius','8px')
+            # The active code card keeps the framed style of notebook-cards.css (#a1a1aa, 10px radius).
+            expect(cells.first).to_have_css('border-left','1px solid rgb(161, 161, 170)')
+            expect(cells.first).to_have_css('border-radius','10px')
         finally:page.close()
 
 

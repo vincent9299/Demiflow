@@ -11,7 +11,7 @@ from playwright.sync_api import expect
 from demiflow.forge.schema import ForgeError
 from demiflow.workbench.graph import model, parameters
 from test_forge_markdown_reading import browser
-from test_forge_public_api import service
+from test_forge_public_api import explicit_python_service
 from test_forge_web_redesign import opened
 from test_forge_workspace import demo, isolated
 
@@ -73,7 +73,9 @@ def test_registered_plain_configuration_cold_open_switch_and_reload(browser, tmp
     parameter_file = root / 'base.json'
     parameter_file.write_text(json.dumps({'arguments': {'extra': False}}))
     declare_existing_flow(root, entry, params=parameter_file.name)
-    with service(root) as app, opened(browser, app) as (page, _):
+    # The graph preview runs only with the project's explicitly configured Python (no platform fallback).
+    with explicit_python_service(root, tmp_path / 'registry.json', sys.executable) as (app, _), \
+            opened(browser, app) as (page, _):
         flows = page.get_by_role('navigation', name='项目功能').get_by_role('button', name='管线', exact=True)
         flows.click()
         expect(page.locator('.wb-node')).to_have_count(3, timeout=65000)

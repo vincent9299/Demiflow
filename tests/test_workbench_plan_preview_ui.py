@@ -7,6 +7,7 @@ from demiflow.forge.project import initialize_project
 from _forge_project_fixtures import declare_existing_flow
 import copy
 import json
+import sys
 
 import pytest
 from playwright.sync_api import expect
@@ -25,8 +26,11 @@ from test_forge_web_redesign import opened
 from test_ui_d19_projection_fixes import project
 
 
-def register_preview_project(original, registry_path, *, writable=False):
-    """Use the current declaration and a unique, explicitly registered input."""
+def register_preview_project(original, registry_path, *, writable=False, python=None):
+    """Use the current declaration and a unique, explicitly registered input.
+
+    A test that compiles a real preview passes the explicit project Python it requires (D15).
+    """
     (original / 'dispatch.py').write_text('''from demiflow import data
 def forbidden(row): raise AssertionError('must not execute rows')
 def run_pipeline(*, stage: str):
@@ -45,11 +49,15 @@ def run_pipeline(*, stage: str):
         registry.set_capabilities(registry_path, next(iter(inventory['projects'])),
                                   expected=content_digest(inventory),
                                   capabilities={k: k == 'config_write' for k in registry.CAPABILITIES})
+    if python is not None:
+        inventory = registry.load_registry(registry_path)
+        registry.set_python(registry_path, next(iter(inventory['projects'])),
+                            expected=content_digest(inventory), python=str(python))
 
 
 def test_sidebar_and_graph_text_copy_preserves_navigation(original, tmp_path, browser):
     registry_path = tmp_path / 'registry.json'
-    register_preview_project(original, registry_path)
+    register_preview_project(original, registry_path, python=sys.executable)
     (original / 'other.py').write_bytes((original / 'dispatch.py').read_bytes())
     (original / 'settings/other.json').write_bytes((original / 'settings/small.json').read_bytes())
     declare_existing_flow(original, 'other.py:run_pipeline', params='settings/other.json')
@@ -103,7 +111,7 @@ def test_unbound_project_explains_missing_entry_before_compile(original, tmp_pat
 
 def test_original_configuration_selector_compiles_through_real_http(original, tmp_path, browser):
     registry_path = tmp_path / 'registry.json'
-    register_preview_project(original, registry_path, writable=True)
+    register_preview_project(original, registry_path, writable=True, python=sys.executable)
     before = business_bytes(original)
     with service(None, registry=registry_path, enable_config_write=True) as app, opened(browser, app) as (page, requests):
         page.locator('.function-nav').get_by_role('button', name='管线', exact=True).click()
@@ -145,7 +153,7 @@ def test_original_configuration_selector_compiles_through_real_http(original, tm
 
 def test_registered_multivariant_flow_selects_and_restores_explicit_parameters(original, tmp_path, browser):
     registry_path = tmp_path/'registry.json'
-    register_preview_project(original, registry_path)
+    register_preview_project(original, registry_path, python=sys.executable)
     (original/'settings/combined.json').write_text(json.dumps({
         'format':'demiflow_forge_flow_parameters_v1','arguments':{'stage':'combined'}}))
     declare_existing_flow(original, 'dispatch.py:run_pipeline', params='settings/combined.json')
