@@ -41,17 +41,11 @@ def execute(value):
     from demiflow.workbench.analysis import case_query
     reader=getattr(case_query,'read_private',None)
     if not callable(reader):c.reject('Private Case reader is absent from this intermediate release')
-    from demiflow.execution.hosts.datafusion import DataFusionOptions
-    from demiflow.execution.hosts.datafusion import DataFusionSession
-    from demiflow.workbench.analysis.query import NATIVE_OPTIONS
-    from demiflow.workbench.analysis.query import NATIVE_CAPACITY
-    with DataFusionSession(resource_directory=job_path('/var/lib/demiflow-analysis/native-slots'),
-            options=DataFusionOptions(**NATIVE_OPTIONS),max_concurrent=1,slot_capacity=NATIVE_CAPACITY,
-            temp_directory=job_path('/scratch/native'),diagnostics_directory=job_path('/scratch/diagnostics'),managed_diagnostics=True) as session:
-        with session.borrow_resources():
-            result=reader(value['witness']['source'],job_path('/objects/'+value['witness']['artifact']['id']),value['query'])
-            c.encoded(result,maximum=56*1024)
-            return result
+    from demiflow.workbench.analysis.query import native_slot
+    with native_slot():
+        result=reader(value['witness']['source'],job_path('/objects/'+value['witness']['artifact']['id']),value['query'])
+        c.encoded(result,maximum=56*1024)
+        return result
 
 
 def response(value):

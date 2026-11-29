@@ -3,6 +3,7 @@ from _forge_project_fixtures import declare_existing_flow
 import json
 from pathlib import Path
 import pytest
+import sys
 import time
 
 from demiflow.workbench.projects import workspace as ws
@@ -71,7 +72,7 @@ def test_nested_package_preview_and_managed_run_use_same_sources(root):
     prepared = native_flow(root, f'from {package}.operators.local_input import value\n', 'value')
     run_id = prepared['run_id']
     from demiflow.workbench.graph.preview import preview
-    result = preview(root, entry='flows/native.py:run', params='flows/native.json')
+    result = preview(root, entry='flows/native.py:run', params='flows/native.json', python=sys.executable)
     assert 'operators/local_input.py' in result['basis']['sources']
     target, record = runs._load(root, run_id)
     report = runs.verify_seal(target, record['manifest'])
@@ -87,7 +88,7 @@ def test_nested_package_preview_and_managed_run_use_same_sources(root):
 
 def test_shared_source_preview_and_run_pin_explicit_modules(root, monkeypatch):
     from demiflow.workbench.graph.preview import preview
-    from demiflow.forge.runtime import ENVIRONMENT, FORMAT
+    from demiflow.forge.runtime.env.interpreter import ENVIRONMENT, FORMAT
 
     namespace = root.parent.name
     project_package = namespace + '.' + root.name
@@ -111,7 +112,7 @@ def test_shared_source_preview_and_run_pin_explicit_modules(root, monkeypatch):
     prepared = native_flow(root, f'from {namespace}.metrics.step import adjust\n'
         f'from {project_package}.operators.local_input import value\n', 'value', transform='.map(adjust)')
     run_id = prepared['run_id']
-    plan = preview(root, entry='flows/native.py:run', params='flows/native.json')
+    plan = preview(root, entry='flows/native.py:run', params='flows/native.json', python=sys.executable)
     binding = prepared['report']['binding']['shared_sources']
     assert plan['basis']['shared_sources'] == {name: row['sha256'] for name, row in binding.items()}
     assert any(row['implementation']['path'] == f'source/{namespace}/metrics/step.py'
@@ -135,7 +136,7 @@ def test_shared_source_preview_and_run_pin_explicit_modules(root, monkeypatch):
 def test_shared_source_missing_grant_does_not_search_other_files(root, monkeypatch):
     from demiflow.forge.schema import ForgeError
     from demiflow.workbench.graph.preview import preview
-    from demiflow.forge.runtime import ENVIRONMENT, FORMAT
+    from demiflow.forge.runtime.env.interpreter import ENVIRONMENT, FORMAT
 
     external = root.parent / 'shared'
     external.mkdir()
@@ -149,7 +150,7 @@ def test_shared_source_missing_grant_does_not_search_other_files(root, monkeypat
     with pytest.raises(ForgeError, match=r'管道依赖无法导入：shared\.private'):
         native_flow(root, 'from shared.allowed import value\n')
     with pytest.raises(ForgeError, match=r'管道依赖无法导入：shared\.private'):
-        preview(root, entry='flows/native.py:run', params='flows/native.json')
+        preview(root, entry='flows/native.py:run', params='flows/native.json', python=sys.executable)
 
 
 def test_native_source_drift_rejected_before_worker(root):
@@ -167,7 +168,7 @@ def test_native_stop_resume_keeps_original_run_and_stage_receipts(root, tmp_path
     prepare_python = None
     if vendored:
         import sys
-        from demiflow.forge.dependencies import vendor
+        from demiflow.forge.runtime.env.packages import vendor
 
         seed = tmp_path / 'vendor-seed'
         (seed / 'nested').mkdir(parents=True)
@@ -252,7 +253,7 @@ def test_project_dependency_preview_and_native_run_use_the_locked_package(root, 
     import site
     import sys
     import venv
-    from demiflow.forge.dependencies import binding
+    from demiflow.forge.runtime.env.packages import binding
     from demiflow.workbench.graph.preview import preview
 
     venv_path = tmp_path / 'project-python'
@@ -326,7 +327,7 @@ def test_project_dependency_bootstrap_reaches_real_local_stage_process(tmp_path,
     import os
     import sys
     from demiflow import data
-    from demiflow.forge.runtime import import_bootstrap, install_bound_imports
+    from demiflow.forge.runtime.env.interpreter import import_bootstrap, install_bound_imports
 
     platform_root = Path(__file__).resolve().parents[1]
     package = tmp_path / 'run/source/stage_dependency_fixture'

@@ -4,14 +4,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from demiflow.forge.context import build_context
+from demiflow.forge.runtime.context import build_context
 from demiflow.forge.development import assess_turn, has_code_changes
-from demiflow.forge.project import load_project, register_workflow
-from demiflow.forge.project_guard import capture_protected_files, enforce_protected_files
-from demiflow.forge.review_evidence import capture_evidence, review_units, verify_evidence
+from demiflow.forge.project import load_project
+from demiflow.forge.project_workspace import register_workflow
+from demiflow.forge.development.guard import capture_protected_files, enforce_protected_files
+from demiflow.forge.review.evidence import capture_evidence, review_units, verify_evidence
 from demiflow.forge.schema import ForgeError
 from demiflow.forge.workflow import discover_workflows, validate_workflow
-from demiflow.forge.bridge.server import BridgeServer
+from demiflow.forge.runtime.sandbox.server import BridgeServer
 from demiflow.workbench.projects import registry
 from demiflow.workbench.workflows.resolver import registered_project_catalog, workflow_review_observations
 from test_forge_development_loop import response_for
@@ -41,13 +42,13 @@ def test_authorized_registration_survives_then_restores_exact_published_version(
     active = SimpleNamespace(tid='first', epoch='grant-a', require_active=lambda:None)
     bridge = BridgeServer(active, project_root=root, protected_snapshot=snap)
     try:
-        request = dict(name='manage_project_layout', arguments=dict(action='register_workflow', path=PATH))
+        request = dict(action='register_workflow', path=PATH)
         manifest.write_bytes(original + b' ')
         with pytest.raises(ForgeError, match='outside the authorized'):
-            bridge.dispatch('tools/call', request, active)
+            bridge.dispatch('forge/layout', request, active)
         manifest.write_bytes(original)
-        answer = bridge.dispatch('tools/call', request, active)
-        assert json.loads(answer['content'][0]['text'])['status'] == 'registered'
+        answer = bridge.dispatch('forge/layout', request, active)
+        assert answer['status'] == 'registered'
         published = manifest.read_bytes()
         authorized = bridge.finish_turn()
         assert enforce_protected_files(root, snap, authorized) == []
@@ -56,12 +57,12 @@ def test_authorized_registration_survives_then_restores_exact_published_version(
         assert enforce_protected_files(root, snap, authorized) == ['workspace.json']
         assert manifest.read_bytes() == published
         later = SimpleNamespace(tid='second', epoch='grant-b', require_active=lambda:None)
-        bridge.set_turn(later)
-        assert [t['name'] for t in bridge.dispatch('tools/list', {}, later)['tools']] == ['read_input']
+        bridge.set_turn(later, catalog=lambda params: {'status': 'ok', 'projects': []})
+        assert bridge.dispatch('forge/projects', {}, later)['status'] == 'ok'
         with pytest.raises(ForgeError):
-            bridge.dispatch('tools/call', request, active)
+            bridge.dispatch('forge/layout', request, active)
         with pytest.raises(ForgeError):
-            bridge.dispatch('tools/call', request, later)
+            bridge.dispatch('forge/layout', request, later)
     finally:
         bridge.close()
 
@@ -76,9 +77,8 @@ def test_slim_migration_through_tool_protects_both_published_controls(tmp_path):
     active = SimpleNamespace(tid='turn', epoch='grant', require_active=lambda:None)
     bridge = BridgeServer(active, project_root=root, protected_snapshot=snap)
     try:
-        reply = bridge.dispatch('tools/call', dict(name='manage_project_layout',
-                                arguments=dict(action='slim_manifest')), active)
-        assert json.loads(reply['content'][0]['text'])['status'] == 'slimmed'
+        reply = bridge.dispatch('forge/layout', dict(action='slim_manifest'), active)
+        assert reply['status'] == 'slimmed'
         versions = manifest.read_bytes(), state.read_bytes()
         allowed = bridge.finish_turn()
         assert enforce_protected_files(root, snap, allowed) == []

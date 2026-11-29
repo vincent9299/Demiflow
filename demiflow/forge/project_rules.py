@@ -1,25 +1,25 @@
 """Packaged authoring rules and independent source-layout diagnostics."""
 import ast
-from hashlib import sha256
 import importlib.util
 import json
 from pathlib import Path
 import re
 import sys
 
-from .platform import content_digest
 from .platform_environment import read_bounded
-from .schema import ForgeError
+from .project import ROLE_DIRS
+from .runtime.context.rules_meta import (
+    ALLOWED_ROOT_DIRS,
+    GUIDE_DIGEST,
+    GUIDE_RESOURCE,
+    ROLE_TOPICS,
+    RULES_ID,
+    TOPICS,
+    guidance,
+)
+from .schema import ForgeError, diagnostic
 
 
-ROLE_DIRS = ('flows', 'operators', 'prompts', 'configs', 'data_tools', 'notebooks', 'workflows')
-ALLOWED_ROOT_DIRS = frozenset({
-    'flows', 'operators', 'prompts', 'configs', 'data_tools', 'notebooks', 'workflows',
-    'data', 'logs', 'docs', 'tests', 'runs',
-})
-ROLE_TOPICS = {'flows': 'flow', 'operators': 'operator', 'prompts': 'prompt', 'workflows': 'workflow'}
-TOPICS = tuple(ROLE_TOPICS.values())
-GUIDE_RESOURCE = 'standards/pipeline-authoring.md'
 _IGNORED_NAMES = frozenset({
     '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache',
     '.ipynb_checkpoints', '.DS_Store',
@@ -29,55 +29,17 @@ _ARCHIVE_SUFFIXES = frozenset({'.tar', '.gz', '.tgz', '.bz2', '.xz', '.zip', '.7
 _DOCS_DISALLOWED_SUFFIXES = frozenset({'.py', '.sh', '.yaml', '.yml'}) | _ARCHIVE_SUFFIXES
 _DOCS_DISALLOWED_SUBDIRS = frozenset({
     'flows', 'operators', 'configs', 'parameters', 'prompts',
-    'data_tools', 'scripts', 'root-scripts',
+    'scripts', 'root-scripts',
 })
 _OUTPUT_ARG_KEYS = frozenset({
     'output_directory', 'output_dir', 'output_path', 'output_root',
     'output', 'target_dir', 'target', 'destination', 'destinations',
 })
-_NOTEBOOK_UI_MODULES = frozenset({'IPython', 'ipywidgets'})
-_LOCAL_CODE_PACKAGES = frozenset({'flows', 'operators', 'data_tools', 'tests'})
-_PIPELINE_ROLE_SEGMENTS = frozenset({'flows', 'operators', 'data_tools'})
+_INTERACTIVE_UI_MODULES = frozenset({'IPython', 'ipywidgets'})
+_LOCAL_CODE_PACKAGES = frozenset({'flows', 'operators', 'tests'})
+_PIPELINE_ROLE_SEGMENTS = frozenset({'flows', 'operators'})
 _INTERNAL_DEMIFLOW_SUBPACKAGES = frozenset({'workbench', 'forge', 'services'})
 _SITE_DIR_MARKERS = ('site-packages', 'dist-packages', 'lib-dynload')
-
-
-def _read_guide():
-    path = Path(__file__).parent / GUIDE_RESOURCE
-    raw = read_bounded(path, 64 * 1024)
-    sections = re.split(r'^## (\w+)\s*$', raw.decode(), flags=re.MULTILINE)
-    if tuple(sections[1::2]) != ('core', *TOPICS):
-        raise ForgeError('Authoring guide has invalid topic headings')
-    rules, notes = [], []
-    for topic, body in zip(sections[1::2], sections[2::2]):
-        items = re.split(r'^### ([^\n]+)$', body, flags=re.MULTILINE)
-        for heading, text in zip(items[1::2], items[2::2]):
-            source = f'{GUIDE_RESOURCE}#{topic}'
-            if heading == '建议与示例':
-                notes.append(dict(topic=topic, text=text.strip(), source=source))
-            elif re.fullmatch(r'DF-\d{2}', heading):
-                if any(rule['id'] == heading for rule in rules):
-                    raise ForgeError('Duplicate authoring rule: ' + heading)
-                rules.append(dict(topic=topic, id=heading, text=text.strip(), source=source))
-            else:
-                raise ForgeError('Unknown authoring guide heading: ' + heading)
-    return rules, notes, sha256(raw).hexdigest()
-
-
-_RULES, _NOTES, GUIDE_DIGEST = _read_guide()
-RULES_ID = content_digest([(item['id'], item['text']) for item in _RULES])
-
-
-def guidance(*, topics=()):
-    selected = {'core', *topics}
-    if selected.difference(('core', *TOPICS)):
-        raise ForgeError('Unknown authoring topic', code='invalid_request')
-    return ([dict(item) for item in _RULES if item['topic'] in selected],
-            [dict(item) for item in _NOTES if item['topic'] in selected])
-
-
-def diagnostic(rule, path, detail, *, line=None, status='invalid'):
-    return dict(rule=rule, path=path, line=line, detail=detail, status=status)
 
 
 def check_layout(*, changed, operators, prompts):
@@ -142,7 +104,7 @@ def _has_declared_export(path: Path, field: str) -> bool:
         return False
 
 
-def _imports_notebook_ui(path: Path) -> bool:
+def _imports_interactive_ui(path: Path) -> bool:
     try:
         raw = read_bounded(path, 512 * 1024)
         tree = ast.parse(raw, filename=str(path))
@@ -150,10 +112,10 @@ def _imports_notebook_ui(path: Path) -> bool:
         return False
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            if any(alias.name.split('.', 1)[0] in _NOTEBOOK_UI_MODULES for alias in node.names):
+            if any(alias.name.split('.', 1)[0] in _INTERACTIVE_UI_MODULES for alias in node.names):
                 return True
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-            if node.module.split('.', 1)[0] in _NOTEBOOK_UI_MODULES:
+            if node.module.split('.', 1)[0] in _INTERACTIVE_UI_MODULES:
                 return True
     return False
 
@@ -407,7 +369,7 @@ def _boundary_import_issues(root: Path, path: Path, *, check_cross_project: bool
     return sdk_issues, cross_issues
 
 
-_BOUNDARY_IMPORT_DIRS = frozenset(('flows', 'operators', 'data_tools', 'tests'))
+_BOUNDARY_IMPORT_DIRS = frozenset(('flows', 'operators', 'tests'))
 
 
 def _boundary_import_diagnostics(root: Path, rel: str, *, check_cross_project: bool = True,
@@ -589,7 +551,7 @@ def collect_unguarded_third_party_imports(root: Path, rel_paths, *, declared_pac
 
 def check_project_dependencies(root: Path, rel_paths, *, dep_inspection: dict) -> tuple[set[str], list[dict]]:
     """Run all 4 static project-dependency & import checks using the unified dependency inspection."""
-    from .dependencies import module_files
+    from .runtime.env.packages import module_files
     root = Path(root).absolute()
     inspected: set[str] = set()
     issues: list[dict] = []
@@ -1581,16 +1543,13 @@ def check_project_hygiene(root: Path, control: dict, *, checked_sources: dict, p
     corpus = ''
     if not structural_only:
         # Build bounded text corpus from active checked sources, bound parameters, and
-        # declared operators/data_tools so prompts/configs used on alternate branches are
-        # never falsely flagged as unused.
+        # declared operators so prompts/configs used on alternate branches are never
+        # falsely flagged as unused.
         corpus_sources = set(active_sources)
         for rel in _iter_tree_files(root, 'operators', exclude=exclude):
             if rel.endswith('.py') and Path(rel).name != '__init__.py':
                 if rel in checked_sources or _has_declared_export(root / rel, '__demiflow_operators__'):
                     corpus_sources.add(rel)
-        for rel in _iter_tree_files(root, 'data_tools', exclude=exclude):
-            if rel.endswith('.py') and Path(rel).name != '__init__.py':
-                corpus_sources.add(rel)
         corpus_chunks = []
         corpus_budget = 4 * 1024 * 1024
         for rel in sorted(corpus_sources):
@@ -1625,12 +1584,12 @@ def check_project_hygiene(root: Path, control: dict, *, checked_sources: dict, p
             elif suffix in _ROOT_CONFIG_SUFFIXES and name != 'workspace.json':
                 add('root_config', name, '根目录散落配置文件；按 DF-02 规范业务与部署配置应统一放入 configs/ 目录。')
             elif suffix == '.py' and name != '__init__.py' and name not in registered_flows and name not in checked_sources:
-                add('root_script', name, '根目录散落 Python 脚本；请按职责迁入 flows/、operators/、data_tools/ 或清理废弃脚本。')
+                add('root_script', name, '根目录散落 Python 脚本；请按职责迁入 flows/、operators/、tests/ 或清理废弃脚本。')
             elif suffix in _ARCHIVE_SUFFIXES:
                 add('root_archive', name, '根目录存在压缩归档包；废弃代码或旧配置请直接清理，不要在项目内保留源码/配置打包归档。')
         elif item.is_dir():
             if name != 'parameters' and name not in ALLOWED_ROOT_DIRS and not (name == 'packages' and packages_approved):
-                add('root_dir', name, f'根目录存在非规范顶层目录 {name}/；按 DF-02 规范根目录仅允许标准目录（flows/、operators/、prompts/、configs/、data_tools/、notebooks/、workflows/、data/、logs/、docs/、tests/、runs/），请按职责归位或清理。')
+                add('root_dir', name, f'根目录存在非规范顶层目录 {name}/；按 DF-02 规范根目录仅允许标准目录（flows/、operators/、prompts/、configs/、workflows/、notebooks/、data/、logs/、docs/、tests/、runs/），请按职责归位或清理。')
 
     # 2. Deprecated parameters/ directory: unbound legacy files or empty leftover directory.
     param_dir = root / 'parameters'
@@ -1676,10 +1635,10 @@ def check_project_hygiene(root: Path, control: dict, *, checked_sources: dict, p
         if p.name == '__init__.py' or p.suffix == '.pyc':
             continue
         if p.suffix != '.py':
-            add('orphan_operators', rel, 'operators/ 仅存放 Python 算子模块；查看器模板请随工具迁入 data_tools/，配置请迁入 configs/。')
+            add('orphan_operators', rel, 'operators/ 仅存放 Python 算子模块；配置请迁入 configs/，非算子资源请归位或清理。')
             continue
-        if _imports_notebook_ui(root / rel):
-            add('notebook_tool_in_operators', rel, 'operators/ 模块导入了 Notebook 交互库（IPython/ipywidgets），属于 Notebook 查看/分析/标注工具；按 DF-02 规范请迁入 data_tools/。')
+        if _imports_interactive_ui(root / rel):
+            add('interactive_ui_in_operators', rel, 'operators/ 模块导入了交互式界面库（IPython/ipywidgets）；算子目录仅存放纯数据计算模块。')
             continue
         # OP-L2: Private utility modules (operators/_*.py) — no 1:1 shadow mirrors and pure leaf utilities only.
         if p.stem.startswith('_'):
@@ -1750,11 +1709,12 @@ def check_project_hygiene(root: Path, control: dict, *, checked_sources: dict, p
         if missing_param_docs:
             first_line, first_name, first_params = missing_param_docs[0]
             p_list = ', '.join(first_params[:3]) + ('…' if len(first_params) > 3 else '')
+            sample_param = first_params[0]
             extra = f' 等 {len(missing_param_docs)} 个算子' if len(missing_param_docs) > 1 else ''
             inspected.add(rel)
             by_category.setdefault('missing_operator_param_description', []).append(
                 diagnostic('DF-02', rel,
-                           f'公开算子 {first_name} 的参数 {p_list} 缺少语义说明{extra}；按 DF-02/OP-P1 规范，非数据行参数须在 docstring 的 Args:/参数: 段逐个写清中文业务含义，供工作台接口面板直接展示。',
+                           f'公开算子 {first_name} 的参数 {p_list} 缺少语义说明{extra}；按 DF-02/OP-P1 规范，非数据行参数须在 docstring 的 Args:/参数: 段逐个写清中文业务含义（示例：`Args:\\n    {sample_param}: 该参数的中文业务含义。`），供工作台接口面板直接展示。',
                            line=first_line)
             )
         stale_param_docs = _stale_operator_param_docs(root / rel)
@@ -1765,7 +1725,7 @@ def check_project_hygiene(root: Path, control: dict, *, checked_sources: dict, p
             inspected.add(rel)
             by_category.setdefault('stale_operator_param_description', []).append(
                 diagnostic('DF-02', rel,
-                           f'公开算子 {first_name} 的 docstring Args:/参数: 段残留已不存在的参数 {p_list}{extra}；按 DF-02/OP-P1 规范，参数变更后须同步更新或删除过期参数说明，确保与函数签名一致。',
+                           f'公开算子 {first_name} 的 docstring Args:/参数: 段残留已不存在的参数 {p_list}{extra}；按 DF-02/OP-P1 规范，参数变更后须同步更新或删除过期参数说明，确保与当前函数签名一致。',
                            line=first_line)
             )
         # OP-E1: Mandatory minimal input -> output example + AST field-flow drift guard.
@@ -1776,7 +1736,7 @@ def check_project_hygiene(root: Path, control: dict, *, checked_sources: dict, p
             inspected.add(rel)
             by_category.setdefault('missing_operator_example', []).append(
                 diagnostic('DF-02', rel,
-                           f'公开算子 {first_name} 缺少输入输出变换示例{extra}；按 DF-02/OP-E1 规范，须在 docstring 的 Example:/示例: 段补充 1 条最小「输入: ...」「输出: ...」对比样例（仅列关键变化字段，支持行变换、展开列表或过滤布尔值），供工作台接口面板直观展示。',
+                           f'公开算子 {first_name} 缺少输入输出变换示例{extra}；按 DF-02/OP-E1 规范，须在 docstring 的 Example:/示例: 段补充 1 条最小「输入: ...」「输出: ...」对比样例（示例：`Example:\\n    输入: {{"id": 1}}\\n    输出: {{"id": 1, "score": 0.9}}` 或 `{{"id": 1}} -> {{"id": 1, "score": 0.9}}`；仅列关键变化字段，支持行变换、展开列表或过滤布尔值），供工作台接口面板直观展示。',
                            line=first_line)
             )
         stale_examples = _stale_operator_example_docs(root / rel)
@@ -1786,17 +1746,14 @@ def check_project_hygiene(root: Path, control: dict, *, checked_sources: dict, p
             inspected.add(rel)
             by_category.setdefault('stale_operator_example', []).append(
                 diagnostic('DF-02', rel,
-                           f'公开算子 {first_name} 的变换示例与当前代码不一致（{first_reason}）{extra}；按 DF-02/OP-E1 规范，代码字段变更后须同步更新 docstring 的 Example:/示例: 段。',
+                           f'公开算子 {first_name} 的变换示例与当前代码不一致（{first_reason}）{extra}；按 DF-02/OP-E1 规范，代码字段变更后须同步更新 docstring 的 Example:/示例: 段（示例输出字段须与代码真实产出字段一致）。',
                            line=first_line)
             )
         if not structural_only and rel not in checked_sources and not _has_declared_export(root / rel, '__demiflow_operators__'):
-            add('orphan_operators', rel, 'operators/ 模块未被已登记 Flow 使用且未声明 __demiflow_operators__；若为 Notebook 查看/分析/标注工具请迁入 data_tools/，若为废弃代码请清理。')
+            add('orphan_operators', rel, 'operators/ 模块未被已登记 Flow 使用且未声明 __demiflow_operators__；若为复用算子请声明，若为废弃代码请清理。')
 
-    # 5. data_tools/*.py automatically exposes top-level public callables as 'tool';
-    # explicit __demiflow_data_tools__ is optional (used for finer role tags).
-
-    # 5b. Public DemiFlow SDK & project self-containment boundary across code dirs.
-    for code_dir in ('flows', 'operators', 'data_tools', 'tests'):
+    # 5. Public DemiFlow SDK & project self-containment boundary across code dirs.
+    for code_dir in ('flows', 'operators', 'tests'):
         check_cross = code_dir != 'tests'
         for rel in _iter_tree_files(root, code_dir, exclude=exclude):
             p = Path(rel)
@@ -1968,7 +1925,7 @@ def check_project_hygiene(root: Path, control: dict, *, checked_sources: dict, p
                 by_category.setdefault('workflow_invalid', []).append(item)
 
     # 10. Project-owned runtime env template (.env.example) & plaintext secret guard.
-    from .project_env import (
+    from .project_io import (
         declared_prompt_env_names,
         find_hardcoded_secret_line,
         is_placeholder_or_empty,

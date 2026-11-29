@@ -20,8 +20,6 @@ from demiflow.workbench.analysis.arrow_bridge import ArrowBudget
 from demiflow.workbench.analysis.arrow_bridge import decoded_batches
 from demiflow.workbench.analysis.arrow_bridge import schema_description
 from demiflow.workbench.analysis.arrow_bridge import schema_digest
-from demiflow.workbench.analysis.query import NATIVE_OPTIONS
-from demiflow.workbench.analysis.query import NATIVE_CAPACITY
 from demiflow.workbench.analysis.result_transfer import send_result
 
 _INPUT = re.compile(r"i[0-9a-f]{32}\Z")
@@ -80,8 +78,7 @@ def run_materialize(config):
     # mount is dedicated to this job and never writable by the Python kernel.
     import pyarrow as pa
     import lance
-    from demiflow.execution.hosts.datafusion import DataFusionOptions
-    from demiflow.execution.hosts.datafusion import DataFusionSession
+    from demiflow.workbench.analysis.query import native_slot
     stream = decoded_batches(input_chunks(job_path("/input/data.bin"), config))
     first = next(stream, None)
     if first is None or schema_digest(first.schema) != config["schema_sha256"]:
@@ -96,22 +93,17 @@ def run_materialize(config):
 
     target = Path(job_path("/scratch/materialized/data.lance"))
     target.parent.mkdir(mode=0o700)
-    with DataFusionSession(resource_directory=job_path("/var/lib/demiflow-analysis/native-slots"),
-            options=DataFusionOptions(**NATIVE_OPTIONS), max_concurrent=1,
-            slot_capacity=NATIVE_CAPACITY, temp_directory=job_path("/scratch/native"),
-            diagnostics_directory=job_path("/scratch/diagnostics"), managed_diagnostics=True) as session:
+    with native_slot():
         # Reuse the same native capacity/admission lock for this trusted storage
         # operation. The writer runs here, not as a DataFusion UDF/callback.
-        # Its final RSS guard is the 1GiB native cgroup; do not claim the query
-        # subprocess's 512MiB sampled RSS guard measures this parent writer.
-        with session.borrow_resources():
-            snapshot = lance.write_dataset(pa.RecordBatchReader.from_batches(schema, batches()), str(target),
-                schema=schema, mode="create", max_rows_per_file=100000, max_rows_per_group=1024,
-                max_bytes_per_file=64*1024*1024)
-            if snapshot.version != 1 or snapshot.count_rows() != budget.rows:
-                c.reject("Lance materialization differs from its complete Arrow stream", code="operation_failed")
-            description = dict(format="lance", version=1, rows=budget.rows, schema=schema_description(schema),
-                schema_sha256=schema_digest(schema), logical_bytes=budget.logical_bytes, complete=True)
-            from demiflow.workbench.analysis.case_index import build_index
-            build_index(snapshot, target)
-            return send_result(target, publish_id=config["publish_id"], description=description)
+        # Its final RSS guard is the 1GiB native cgroup.
+        snapshot = lance.write_dataset(pa.RecordBatchReader.from_batches(schema, batches()), str(target),
+            schema=schema, mode="create", max_rows_per_file=100000, max_rows_per_group=1024,
+            max_bytes_per_file=64*1024*1024)
+        if snapshot.version != 1 or snapshot.count_rows() != budget.rows:
+            c.reject("Lance materialization differs from its complete Arrow stream", code="operation_failed")
+        description = dict(format="lance", version=1, rows=budget.rows, schema=schema_description(schema),
+            schema_sha256=schema_digest(schema), logical_bytes=budget.logical_bytes, complete=True)
+        from demiflow.workbench.analysis.case_index import build_index
+        build_index(snapshot, target)
+        return send_result(target, publish_id=config["publish_id"], description=description)

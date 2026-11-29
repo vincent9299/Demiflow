@@ -22,11 +22,11 @@ import time
 from urllib.parse import urlencode
 from urllib.parse import urlsplit
 
-from demiflow.workbench.conversations.common import read_file
-from demiflow.workbench.conversations.common import reject
+from demiflow.forge.io import read_file
+from demiflow.forge.schema import reject
 from demiflow.workbench.conversations.common import root_identity
 from demiflow.workbench.conversations.common import strict_json
-from demiflow.workbench.conversations.common import wire
+from demiflow.forge.wire import wire
 from demiflow.workbench.conversations.policy import Deployment
 from demiflow.workbench.conversations.policy import POLICY_BYTES
 from demiflow.forge.process import process_identity
@@ -287,7 +287,7 @@ class ExistingHTTP:
                 return False
             if self._slots.acquire(blocking=False):
                 return True
-            if request.name not in {'dev-cancel', 'dev-input', 'dev-notebook-claim', 'dev-recover'}:
+            if request.name not in {'dev-cancel', 'dev-input', 'dev-recover'}:
                 return False
             victim = next((row for row in self._active if not row.mutation), None)
             if victim is None:

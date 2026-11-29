@@ -4,12 +4,11 @@ import os
 from pathlib import Path
 import sys
 import time
-from types import SimpleNamespace
 
 import pytest
 
 from demiflow.forge.schema import ForgeError
-from demiflow.forge.bridge.inputs import InputAccess
+from demiflow.forge.runtime.sandbox.inputs import InputAccess
 
 
 @pytest.fixture
@@ -23,11 +22,16 @@ def access(tmp_path):
     scratch.mkdir(mode=0o700)
     turn = dict(epoch='original', created=time.time(), stop_at=None, cleanup='pending',
                 development_control=None)
-    store = SimpleNamespace(limits=SimpleNamespace(turn_seconds=120,
-        rss_bytes=1024**3, processes=32), turn=lambda tid: dict(turn))
-    from demiflow.workbench.conversations.execution import runtime_paths
-    api = InputAccess(store, 'turn', dict(root=str(project)), scratch,
-        denied_paths=[private], runtime_paths=runtime_paths(dict(executable=sys.executable)))
+
+    def check_active():
+        # The owning turn's state, as its development session would check it.
+        if turn['epoch'] != 'original' or turn.get('stop_at') or turn['cleanup'] == 'complete':
+            raise ForgeError('Input access belongs to an inactive development turn', code='conflict')
+
+    from demiflow.forge.runtime.sandbox.policy import default_runtime_paths
+    api = InputAccess('turn', dict(root=str(project)), scratch,
+        denied_paths=[private], runtime_paths=default_runtime_paths(executable=sys.executable),
+        epoch='original', check_active=check_active, deadline=turn['created'] + 120)
     return api, tmp_path, project, private, turn
 
 
@@ -212,8 +216,8 @@ def test_native_lance_rejects_aliases_before_returning_data(access, alias_kind):
 
 @pytest.mark.parametrize('stop', [False, True])
 def test_native_timeout_or_stop_kills_its_owned_process_and_removes_private_home(access, monkeypatch, stop):
-    from demiflow.forge.bridge import inputs
-    from demiflow.forge.sandbox import sandbox
+    from demiflow.forge.runtime.sandbox import inputs
+    from demiflow.forge.runtime.sandbox import sandbox
     api, root, _, _, turn = access
     path = root / 'waiting.parquet'
     path.write_bytes(b'not read by the fixed test sleeper')

@@ -44,10 +44,9 @@ include = ["demiflow*"]
 
 [tool.setuptools.package-data]
 "demiflow.collect.native_search" = ["inventory.json"]
-"demiflow.forge" = ["standards/*.json", "standards/pipeline-authoring.md", "standards/pipeline-review.md", "skills/demiforge/SKILL.md", "skills/dataskill/SKILL.md"]
+"demiflow.forge" = ["standards/*.json", "standards/pipeline-authoring.md", "standards/pipeline-review.md", "skills/demiforge/SKILL.md"]
+"demiflow.forge.runtime.agents" = ["assets/*.cjs"]
 "demiflow.workbench" = ["analysis/*.json", "web/*.html", "web/*.js", "web/*.css", "web/*.txt", "web/*.json"]
-"demiflow.forge.bridge" = ["*.cjs"]
-"demiflow.workbench.conversations" = ["*.cjs"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

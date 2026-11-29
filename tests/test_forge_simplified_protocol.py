@@ -10,22 +10,22 @@ from pathlib import Path
 import pytest
 
 from demiflow import data
-from demiflow.forge.api_reference import build_reference
+from demiflow.forge.runtime.context.sdk import build_reference
 from demiflow.forge.pipeline_check import check_project
 from demiflow.forge.project import (
     STATE_PATH,
     initialize_project,
     load_project,
     load_project_snapshot,
-    register_flow,
     save_project,
 )
+from demiflow.forge.development.check import register_flow
 from demiflow.forge.platform import content_digest
 from demiflow.forge.platform_worker import describe_fixed_table
 from demiflow.forge.project_bindings import extract_arguments, resolve_arguments
 from demiflow.forge.project_rules import check_project_hygiene
 from demiflow.forge.schema import ForgeError
-from demiflow.forge.bridge.tools import run_project_layout as _run_project_layout
+from demiflow.forge.project_workspace import run_project_layout as _run_project_layout
 from demiflow.workbench.graph import parameters as graph_params
 from demiflow.workbench.projects.definitions import catalog as definitions_catalog
 from demiflow.workbench.projects.discovery import discover
@@ -211,7 +211,6 @@ def test_optional_data_tools_export_and_auto_discovery(tmp_path):
     initialize_project(proj, name='Tools Project')
     (proj / 'flows').mkdir()
     (proj / 'configs').mkdir()
-    (proj / 'data_tools').mkdir()
     (proj / 'flows' / 'demo.py').write_text(
         'from demiflow.data import range\ndef run():\n    return range(2).count()\n',
         encoding='utf-8',
@@ -219,23 +218,23 @@ def test_optional_data_tools_export_and_auto_discovery(tmp_path):
     (proj / 'configs' / 'demo.json').write_text('{}', encoding='utf-8')
     register_flow(proj, 'flows/demo.py:run', params='configs/demo.json')
 
-    # Module without __demiflow_data_tools__ passes DF-02 and auto-discovers public functions as 'tool'.
+    _, control = load_project(proj)
+    _, diags = check_project_hygiene(proj, control, checked_sources={'flows/demo.py'}, parameter_digests={})
+    assert diags == []
+
+    # Legacy data_tools/ read-only catalog discovery in Workbench continues to inspect existing modules.
+    (proj / 'data_tools').mkdir()
     (proj / 'data_tools' / 'quick_view.py').write_text(
         'def inspect_rows(rows):\n    """Inspect sample rows."""\n    return len(rows)\n\n'
         'def _private_helper():\n    return 1\n',
         encoding='utf-8',
     )
-    # Module with explicit __demiflow_data_tools__ keeps explicit role tags.
     (proj / 'data_tools' / 'reviewer.py').write_text(
         '__demiflow_data_tools__ = {"review_case": "annotation"}\n'
         'def review_case(row):\n    return row\n'
         'def internal_fn():\n    return 0\n',
         encoding='utf-8',
     )
-
-    _, control = load_project(proj)
-    _, diags = check_project_hygiene(proj, control, checked_sources={'flows/demo.py'}, parameter_digests={})
-    assert diags == []
 
     cat = definitions_catalog(proj, data_tools=True)
     found = {(d['path'], d['symbol']): d['tool_kind'] for d in cat['definitions'] if d['kind'] == 'data_tool'}

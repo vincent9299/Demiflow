@@ -71,7 +71,7 @@ def run_operation(name, root, *, _pass_fds=(), _authority=None, _source_modules=
     if _authority is not None:
         request['bootstrap'] = _authority
     if name == 'run_prepare':
-        from demiflow.forge.runtime import deployment_modules
+        from demiflow.forge.runtime.env import deployment_modules
         _source_modules = deployment_modules(root_path)
     if name == 'native_submission_inspect' and _dependencies is not None:
         request.pop('bootstrap', None)
@@ -83,7 +83,7 @@ def run_operation(name, root, *, _pass_fds=(), _authority=None, _source_modules=
     business = name == 'native_submission_inspect' and _dependencies is not None
     python = sys.executable
     if business:
-        from demiflow.forge.runtime import launch_confined_python, verify_interpreter
+        from demiflow.forge.runtime.env import launch_confined_python, verify_interpreter
         interpreter = _dependencies['environment']['interpreter']
         python = verify_interpreter(interpreter)
     argv = [python, '-I', '-B', str(Path(__file__).resolve())]
@@ -114,9 +114,8 @@ def run_operation(name, root, *, _pass_fds=(), _authority=None, _source_modules=
 def inspection_inputs(root: Path, parameters: dict):
     """Grant project source and exact input tables while keeping controls private."""
     from demiflow.forge import project_workspace as ws
-    from demiflow.forge.project import STATE_PATH
+    from demiflow.forge.project import ROLE_DIRS, STATE_PATH
     from demiflow.forge.project_bindings import extract_arguments, is_direct_table_ref, resolve_table_uri
-    from demiflow.forge.project_rules import ROLE_DIRS
     from demiflow.forge.runs import manager as runs
     from demiflow.forge.schema import ForgeError
     from demiflow.forge.table_bindings import make_resolver
@@ -169,6 +168,7 @@ def inspection_inputs(root: Path, parameters: dict):
 
 def _fixed_table_resolver(table_inputs):
     from demiflow.forge import project_workspace as ws
+    from demiflow.forge.project_bindings import table_reference
     from demiflow.forge.schema import ForgeError
     from demiflow.forge.table_bindings import make_resolver
 
@@ -177,7 +177,7 @@ def _fixed_table_resolver(table_inputs):
         item = table_inputs.get(alias)
         if item is None:
             raise ForgeError('Fixed run table input was not admitted for project inspection', code='operation_rejected')
-        return item['control'], ws.dataset_ref(item['control']['reference']), Path(item['path'])
+        return item['control'], table_reference(item['control']), Path(item['path'])
 
     return make_resolver(ws.table_binding, fixed_run_table)
 
@@ -291,7 +291,7 @@ def main():
     if confined:
         if request['operation'] != 'native_submission_inspect' or 'bootstrap' in request:
             raise ValueError('Only fixed business inspection may use the project worker')
-        from demiflow.forge.runtime import current_environment
+        from demiflow.forge.runtime.env import current_environment
         locked = request['dependencies']
         if current_environment(locked, check_conflicts=True, strict=True) != locked['environment']:
             raise ValueError('Project Python changed after dependency verification')

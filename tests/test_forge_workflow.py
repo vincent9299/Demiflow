@@ -5,7 +5,9 @@ import json
 import pytest
 
 from demiflow.forge.pipeline_check import check_project
-from demiflow.forge.project import initialize_project, load_project, register_flow, register_workflow, slim_project_manifest
+from demiflow.forge.project import initialize_project, load_project, slim_project_manifest
+from demiflow.forge.project_workspace import register_workflow
+from demiflow.forge.development.check import register_flow
 from demiflow.forge.workflow import (
     WORKFLOW_FORMAT,
     discover_workflows,
@@ -14,7 +16,7 @@ from demiflow.forge.workflow import (
     validate_workflow,
     validate_workflow_inputs,
 )
-from demiflow.forge.bridge.tools import run_project_layout as _run_project_layout
+from demiflow.forge.project_workspace import run_project_layout as _run_project_layout
 
 
 def _make_project(root, name='demo_proj'):

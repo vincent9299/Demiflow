@@ -17,7 +17,8 @@ from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.pipeline.training_deployment import TrainingDeployment
 from demiflow.execution.worker.training_job import ManagedFitContext, execute_training_job
 from demiflow.forge.pipeline_check import check_project
-from demiflow.forge.project import initialize_project, register_flow
+from demiflow.forge.project import initialize_project
+from demiflow.forge.development.check import register_flow
 from demiflow.forge.runs import manager as runs
 
 from test_forge_runs import execute, rows

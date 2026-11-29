@@ -9,8 +9,6 @@ import importlib
 import inspect
 import io
 import json
-import os
-import sys
 
 from demiflow.forge.project_bindings import resolve_arguments
 from demiflow.forge.schema import ForgeError
@@ -100,8 +98,7 @@ def preview(root, *, entry, params=None, table_resolver=None, source_modules=Non
     from demiflow.execution.host.inspection import capture_pipeline, build_logical_plan_view
     from demiflow.workbench.projects.discovery import discover
     from demiflow.forge.pipeline_policy import limits_with
-    from demiflow.forge.runtime import PythonSources, SharedSources
-    from demiflow.forge.readonly_guard import enter_readonly
+    from demiflow.forge.runtime.env import PythonSources, SharedSources
 
     root, control, _ = ws.load_workspace(root)
     project = discover(root, control)
@@ -118,12 +115,7 @@ def preview(root, *, entry, params=None, table_resolver=None, source_modules=Non
     # and all pipeline construction still run under the unchanged guard.
     arguments, params_sha = _parameters(root, control, entry, params, table_resolver=table_resolver)
     module = sources.entry_module(target)
-    sys.dont_write_bytecode = True
-    sys.path.insert(0, str(root))
-    sys.meta_path.insert(0, sources)
-    sys.meta_path.insert(0, shared.importer)
-    os.chdir(root)
-    enter_readonly()  # fail closed, before ANY project import/construction
+    sources.install_readonly()  # fail closed, before ANY project import/construction
     try:
         with redirect_stdout(_Discard()):
             function = getattr(importlib.import_module(module), symbol)

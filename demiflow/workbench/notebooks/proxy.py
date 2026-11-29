@@ -64,8 +64,11 @@ def route(handler):
     # Terminal/extension installation is outside this document workspace.
     if decoded.startswith(('api/terminals', 'terminals/', 'lab/api/extensions', 'api/shutdown')):
         raise PermissionError('This endpoint is not part of the Notebook workspace')
+    # Starting, restarting or switching a kernel starts a new kernel generation; it gets
+    # the project's packages as verified now while running kernels keep theirs.
+    kernel_start = execution and handler.command in {'POST', 'PATCH'} and not decoded.endswith('/interrupt')
     with service.lock:
-        instance = service.get(project)
+        instance = service.get(project, kernel_start=kernel_start)
         instance.requests += 1
         if websocket or execution and handler.command not in {'GET', 'HEAD'}:
             instance.executable = True

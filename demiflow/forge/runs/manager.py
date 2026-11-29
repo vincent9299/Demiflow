@@ -18,7 +18,8 @@ import time
 import uuid
 
 from demiflow.forge import project_workspace as ws
-from demiflow.forge.runtime import bound_files, sealed_root, source_digest
+from demiflow.forge.project_io import source_digest
+from demiflow.forge.runtime.env import bound_files, sealed_root
 from demiflow.forge.process import process_identity
 from demiflow.forge.runs.authority import LocalAuthority
 from demiflow.forge.runs.admission import inputs as admit_inputs
@@ -477,7 +478,7 @@ def _prepare(root, entry, *, params, outputs=None, new_outputs=True, limits=None
             raise ForgeError('Run requires 1..32 declared outputs with matching metadata')
         shared = None
         if dependencies is not None:
-            from demiflow.forge.runtime import SharedSources
+            from demiflow.forge.runtime.env import SharedSources
             shared = SharedSources(root, source_modules or {}, dependencies=dependencies).binding()
         report = ws.inspect_flow(root, entry, params=effective, save=True, table_resolver=_table_resolver(),
                                   shared_sources=shared, dependencies=dependencies)
@@ -598,7 +599,7 @@ def _prepare(root, entry, *, params, outputs=None, new_outputs=True, limits=None
                   for name,digest in report['binding']['sources'].items()]
     seal_files.extend((ws.relative_path(seal_root,r['path']),sealed/r['path'],r['sha256'],r.get('max_bytes',1024**2))
                       for r in report['binding'].get('resources',{}).values() if r['kind'] in {'config','file'})
-    from demiflow.forge.dependencies import module_files
+    from demiflow.forge.runtime.env import module_files
     managed_modules = module_files(root, dependencies)
     seal_files.extend((ws.no_symlinks(origin), relative, digest, managed_modules.get(name, {}).get('bytes'))
                       for name, origin, relative, digest in bound_files(report['binding']))
@@ -1032,7 +1033,7 @@ def _dependency_matches_live(root, expected, live):
         if expected['declaration'] != live['declaration']:
             return False
     # Legacy v1 prepared manifests may omit `declaration` or use v1 digest: verify modules & interpreter match.
-    from demiflow.forge.dependencies import module_files
+    from demiflow.forge.runtime.env import module_files
     live_modules = {
         name: {k: row[k] for k in ('sha256', 'bytes')}
         for name, row in module_files(root, live).items()
@@ -1065,7 +1066,7 @@ def _resolve_dependencies(authority, root, *, python=None, verify_files=True, re
     fn = getattr(authority, 'resolve_dependencies', None)
     if fn is not None:
         return fn(root, python=python, verify_files=verify_files, require_environment=require_environment)
-    from demiflow.forge.dependencies import binding as dependency_binding
+    from demiflow.forge.runtime.env import binding as dependency_binding
     return dependency_binding(root, python=python, verify_files=verify_files, require_environment=require_environment)
 
 
@@ -1093,7 +1094,7 @@ def _check_basis(root, target, m, *, phase='preflight', authority=None):
     dependencies = m.get('project_dependencies')
     historical_modules = ()
     if dependencies is not None:
-        from demiflow.forge.runtime import probe_environment
+        from demiflow.forge.runtime.env import probe_environment
         if phase == 'resume':
             historical_modules = dependencies['modules']
         else:
@@ -1336,7 +1337,7 @@ def worker_environment(target, limits=None, credential_names=(), *, native_execu
             if len(abs_target.parents) >= 3 and abs_target.parent.name == 'runs' and abs_target.parents[1].name == '.forge':
                 env_root = abs_target.parents[2]
         if env_root is not None:
-            from demiflow.forge.project_env import load_project_env
+            from demiflow.forge.project_io import load_project_env
             project_env = load_project_env(env_root)
     for name in credential_names:
         if not re.fullmatch(r'[A-Z_][A-Z0-9_]{0,127}', name) or name in result or name in {'HOME', 'LD_PRELOAD', 'LD_LIBRARY_PATH'} or name.startswith(('PYTHON', 'DEMIFLOW_', 'CUDA_')):

@@ -1,4 +1,8 @@
-"""Offline Codex protocol fixture: native scope stays narrow, input reads do not."""
+"""Offline Codex protocol fixture: native scope stays narrow, `demiflow forge input` reads do not.
+
+The agent reads inputs outside the project through the standard `demiflow forge input` command inside its
+sandbox (forwarded to the host input channel); no client-private tool or MCP server is injected.
+"""
 import json
 import os
 from pathlib import Path
@@ -18,9 +22,12 @@ def event(method, params):
     send(dict(method=method, params=params))
 
 
-def call(identifier, arguments):
-    send(dict(id=identifier, method='item/tool/call', params=dict(threadId=thread,
-        turnId=turn, tool='read_input', arguments=arguments)))
+def forge_input(action, path=None):
+    command = ['demiflow', 'forge', 'input', action, '--root', str(root), '--json']
+    if path is not None:
+        command += ['--path', str(path)]
+    done = subprocess.run(command, capture_output=True, text=True, timeout=60)
+    return done.returncode, json.loads(done.stdout)
 
 
 for line in sys.stdin:
@@ -31,20 +38,9 @@ for line in sys.stdin:
     elif method == 'config/read':
         result = dict(config=dict(features=dict(apps=False, hooks=False, multi_agent=False, multi_agent_v2=False),
             shell_environment_policy=dict(inherit='none'), web_search='disabled'))
-    elif method == 'config/batchWrite':
-        new_servers = params['edits'][0]['value']
-        result = {}
-    elif method == 'config/mcpServer/reload':
-        server = new_servers['development-protocol']
-        request = json.dumps(dict(id=1, method='tools/list', params={})) + '\n'
-        reply = subprocess.check_output([server['command'], *server['args']], input=request, text=True)
-        tools = {tool['name']:tool for tool in json.loads(reply)['result']['tools'] if tool['name'] != 'read_input'}
-        result = {}
-    elif method == 'mcpServerStatus/list':
-        result = dict(data=[dict(name='development-protocol', tools=tools)])
     elif method in {'thread/start', 'thread/resume'}:
         root = Path(params['cwd'])
-        assert params['dynamicTools'][0]['name'] == 'read_input'
+        assert not params.get('dynamicTools'), params.get('dynamicTools')
         result = dict(cwd=str(root), model=params['model'], approvalPolicy=params['approvalPolicy'],
             sandbox=dict(type='dangerFullAccess'), thread=dict(id=thread))
     elif method == 'turn/start':
@@ -61,30 +57,18 @@ for line in sys.stdin:
         else:
             raise AssertionError('Native CLI unexpectedly gained host-wide reading')
         assert 'DEMIFLOW_INPUT_DENIED_PATHS' not in os.environ
-        call('discover', {})
-        continue
-    elif method is None and value.get('id') in {'discover', 'read', 'inspect', 'private', 'ready'}:
-        result = value['result']
-        if value['id'] in {'private', 'ready'}:
-            assert result['success'] is False, result
-            if value['id'] == 'private':
-                call('ready', dict(action='read', path=str(external / 'ready.json')))
-            else:
-                event('item/completed', dict(threadId=thread, turnId=turn,
-                    item=dict(id='result', type='agentMessage', text='已读取项目外输入并检查 score 字段；没有修改输入或输出。')))
-                event('turn/completed', dict(threadId=thread, turn=dict(id=turn, status='completed')))
-            continue
-        assert result['success'], result
-        content = json.loads(result['contentItems'][0]['text'])
-        if value['id'] == 'discover':
-            assert external.name in json.dumps(content)
-            call('read', dict(action='read', path=str(external / 'input.txt')))
-        elif value['id'] == 'read':
-            assert 'external-input-fixture' in json.dumps(content)
-            call('inspect', dict(action='inspect', path=str(external / 'input.parquet')))
-        else:
-            assert 'score' in json.dumps(content)
-            call('private', dict(action='read', path=str(external / 'session-key.opaque')))
+        code, found = forge_input('list')
+        assert code == 0 and external.name in json.dumps(found), found
+        code, text_input = forge_input('read', external / 'input.txt')
+        assert code == 0 and 'external-input-fixture' in json.dumps(text_input), text_input
+        code, table = forge_input('inspect', external / 'input.parquet')
+        assert code == 0 and 'score' in json.dumps(table), table
+        for private in (external / 'session-key.opaque', external / 'ready.json'):
+            code, refused = forge_input('read', private)
+            assert code != 0 and refused['status'] == 'failed', refused
+        event('item/completed', dict(threadId=thread, turnId=turn,
+            item=dict(id='result', type='agentMessage', text='已读取项目外输入并检查 score 字段；没有修改输入或输出。')))
+        event('turn/completed', dict(threadId=thread, turn=dict(id=turn, status='completed')))
         continue
     elif method == 'turn/interrupt':
         event('turn/completed', dict(threadId=thread, turn=dict(id=turn, status='interrupted')))

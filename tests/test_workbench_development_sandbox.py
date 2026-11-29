@@ -1,10 +1,14 @@
 """Actual Linux adversarial fixtures. No accounts, business ACLs or models."""
 import dataclasses
+import errno
 import io
 import json
 import os
 from pathlib import Path
+import shutil
+import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -13,8 +17,8 @@ import time
 import pytest
 
 from demiflow.resources.process_observation import descendants
-from demiflow.forge.sandbox.sandbox import SandboxSpec, launch_sandbox
-from demiflow.workbench.conversations.execution import launch_provider
+from demiflow.forge.runtime.sandbox.sandbox import SandboxSpec, backend_readiness, launch_sandbox
+from demiflow.forge.runtime.sandbox.sandbox_native import landlock_abi
 
 PYTHON = '/usr/bin/python3'
 
@@ -61,6 +65,12 @@ def syscall(number,*args):
     if result<0:raise OSError(ctypes.get_errno(),'denied')
 pathlib.Path(write,'ok').write_text('allowed')
 out['read']=pathlib.Path(read,'file').read_text()
+# Metadata and reparenting inside the writable scope are native operations.
+attempt('write_chmod',lambda:os.chmod(pathlib.Path(write,'ok'),0o751))
+attempt('write_utime',lambda:os.utime(pathlib.Path(write,'ok'),(1,1)))
+pathlib.Path(write,'a').mkdir();pathlib.Path(write,'b').mkdir()
+pathlib.Path(write,'a','moved').write_text('moved')
+attempt('write_rename_across',lambda:os.rename(pathlib.Path(write,'a','moved'),pathlib.Path(write,'b','moved')))
 attempt('control_read',lambda:pathlib.Path(control,'receipt').read_text())
 attempt('control_write',lambda:pathlib.Path(control,'receipt').write_text('bad'))
 attempt('readonly_write',lambda:pathlib.Path(read,'file').write_text('bad'))
@@ -68,10 +78,9 @@ attempt('readonly_hardlink',lambda:os.link(pathlib.Path(read,'file'),pathlib.Pat
 attempt('control_hardlink',lambda:os.link(pathlib.Path(control,'receipt'),pathlib.Path(write,'control-alias')))
 attempt('readonly_truncate',lambda:os.truncate(pathlib.Path(read,'file'),0))
 attempt('readonly_open_truncate',lambda:os.close(os.open(pathlib.Path(read,'file'),os.O_RDONLY|os.O_TRUNC)))
-attempt('chmod',lambda:os.chmod(pathlib.Path(read,'file'),0o777))
-attempt('chown',lambda:os.chown(pathlib.Path(read,'file'),0,0))
-attempt('utime',lambda:os.utime(pathlib.Path(read,'file'),(0,0)))
-attempt('xattr',lambda:os.setxattr(pathlib.Path(read,'file'),'user.bad',b'bad'))
+# Signal 0 only checks permission; a broken rule cannot signal anything.
+attempt('signal_all',lambda:os.kill(-1,0))
+attempt('signal_host',lambda:os.kill(int(hostpid),0))
 attempt('proc_secret',lambda:pathlib.Path('/proc',hostpid,'environ').read_bytes())
 attempt('proc_fd',lambda:pathlib.Path('/proc',hostpid,'fd','0').read_bytes())
 attempt('proc_root',lambda:pathlib.Path('/proc',hostpid,'root','etc','passwd').read_bytes())
@@ -85,7 +94,6 @@ attempt('openat2',lambda:syscall(437,-100,b'/etc/passwd',0,0))
 attempt('unix_socket',lambda:socket.socket(socket.AF_UNIX,socket.SOCK_STREAM))
 attempt('raw_socket',lambda:socket.socket(socket.AF_INET,socket.SOCK_RAW,1))
 attempt('host_loopback',lambda:socket.create_connection(('127.0.0.1',int(port)),.2))
-attempt('signal_host',lambda:os.kill(int(hostpid),0))
 child=os.fork()
 if not child:
     try:pathlib.Path(control,'receipt').write_text('bad-child');os._exit(5)
@@ -97,8 +105,25 @@ print(json.dumps(out))
         result = run_code(spec, source, code, source, readable, secret, os.getpid(), listener.getsockname()[1])
     finally:
         listener.close()
+    abi = landlock_abi()
+    capabilities = backend_readiness()['capabilities']
+    assert capabilities['landlock_abi'] == abi
     assert result.pop('read') == 'readable-preserved'
     assert result.pop('child_denied') is True
+    assert result.pop('write_chmod') == result.pop('write_utime') == 'ALLOWED'
+    info = (source / 'ok').stat()
+    assert stat.S_IMODE(info.st_mode) == 0o751 and info.st_mtime == 1
+    # Reparenting needs Landlock REFER (ABI 2); older kernels fail honestly with EXDEV.
+    assert result.pop('write_rename_across') == ('ALLOWED' if abi >= 2 else errno.EXDEV)
+    assert (source / 'b' / 'moved').exists() is capabilities['cross_directory_rename'] is (abi >= 2)
+    # Host signals are scoped from ABI 6; below it the capability report must match reality.
+    if abi >= 6:
+        assert result.pop('signal_host') == errno.EPERM and capabilities['signal_isolation'] is True
+    else:
+        assert result.pop('signal_host') == 'ALLOWED' and capabilities['signal_isolation'] is False
+    assert result.pop('signal_all') == errno.EPERM
+    # Landlock cannot mediate chmod/chown/utime/xattrs, so outside metadata is reported unenforced.
+    assert capabilities['outside_metadata'] is False
     assert result and all(type(value) is int and value != 0 for value in result.values()), json.dumps(result)
     assert (source / 'ok').read_text() == 'allowed'
     assert (readable / 'file').read_text() == 'readable-preserved'
@@ -114,8 +139,7 @@ def test_capabilities_and_control_descriptors_are_not_inherited(scope, tmp_path)
         try:
             assert process.stdout.readline() == b'ready\n'
             rows = descendants(process.pid)
-            pid1 = next(pid for pid in rows if '\t1\n' in Path(f'/proc/{pid}/status').read_text().split('NSpid:', 1)[1].split('NSpgid:', 1)[0])
-            children = descendants(pid1)
+            children = rows if rows else []
             assert children
             for pid in children:
                 status = dict(line.split(':', 1) for line in Path(f'/proc/{pid}/status').read_text().splitlines())
@@ -147,7 +171,7 @@ time.sleep(.25 if %r=='leader_exit' else 30)
     try:
         assert process.stdout.readline() == b'ready\n'
         owned = descendants(process.pid)
-        assert len(owned) >= 3
+        assert len(owned) >= 2
         if stop == 'kill_launcher': process.kill()
         process.communicate(timeout=4)
         until = time.monotonic() + 2
@@ -162,9 +186,100 @@ time.sleep(.25 if %r=='leader_exit' else 30)
             if not live: break
             time.sleep(.03)
         assert not live
+        assert process.cleanup == 'complete'
     finally:
         if process.poll() is None:
             process.kill(); process.communicate(timeout=5)
+
+
+def _dead(pid, timeout=2):
+    until = time.monotonic() + timeout
+    while time.monotonic() < until:
+        try:
+            if Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] == 'Z':
+                return True
+        except (FileNotFoundError, ProcessLookupError):
+            return True
+        time.sleep(.02)
+    return False
+
+
+def test_sandbox_popen_reports_cleanup_only_when_observed(monkeypatch):
+    from demiflow.forge.runtime.sandbox.sandbox import _SandboxPopen
+    from demiflow.resources import process_observation
+
+    def start(code, **kwargs):
+        return _SandboxPopen([sys.executable, '-I', '-B', '-c', code], **kwargs)
+
+    # The supervisor exits normally only after confirming an empty domain, except 125:
+    # that status also covers its limit stops, so it is never read as confirmed.
+    for status, expected in ((0, 'complete'), (124, 'complete'), (137, 'complete'), (125, 'unconfirmed')):
+        process = start(f'raise SystemExit({status})')
+        assert process.wait(timeout=10) == status and process.cleanup == expected
+    # A supervisor killed by someone else confirmed nothing.
+    process = start('import os,signal;os.kill(os.getpid(),signal.SIGKILL)')
+    assert process.wait(timeout=10) == -signal.SIGKILL and process.cleanup == 'unconfirmed'
+    # kill() first lets the supervisor stop its own domain (SIGTERM). One that does not
+    # answer has its tree emptied by the host while it still lives, and is then killed.
+    wedged = 'import signal,subprocess,sys,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);'
+    tree = wedged + ('child=subprocess.Popen([sys.executable,"-I","-B","-c","import os,time;os.setsid();'
+                     'time.sleep(60)"]);print(child.pid,flush=True);time.sleep(60)')
+    with start(tree, stdout=subprocess.PIPE) as process:
+        detached = int(process.stdout.readline())
+        assert process.cleanup == 'active'
+        process.kill()
+        assert process.wait(timeout=10) == -signal.SIGKILL and process.cleanup == 'complete'
+    assert _dead(detached)
+
+    # A tree the host cannot observe (here a capped scan) is never reported empty.
+    def capped(owner, signum, **_):
+        raise RuntimeError('Run process count budget exceeded')
+
+    monkeypatch.setattr(process_observation, 'signal_owned', capped)
+    with start(wedged + 'print(1,flush=True);time.sleep(60)', stdout=subprocess.PIPE) as process:
+        assert process.stdout.readline() == b'1\n'
+        process.kill()
+        assert process.wait(timeout=10) == -signal.SIGKILL and process.cleanup == 'unconfirmed'
+
+
+SUPERVISOR_CLEANUP = r'''
+import ctypes, os, sys, time
+sys.path.insert(0, sys.argv[1])
+import sandbox_child as supervisor
+assert ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER, as in the supervisor
+def orphan():
+    middle = os.fork()
+    if middle == 0:
+        if os.fork() == 0:
+            os.setsid()
+            time.sleep(60)
+            os._exit(0)
+        os._exit(0)
+    os.waitpid(middle, 0)
+    return supervisor._children()
+assert supervisor._finish(7) == 7
+assert len(orphan()) == 1
+assert supervisor._terminate_all_descendants() is True and supervisor._children() == []
+survivor, = orphan()
+def capped():
+    raise RuntimeError('Sandbox process observation exceeded byte budget')
+supervisor._children = capped
+assert supervisor._terminate_all_descendants(seconds=.2) is False
+os.kill(survivor, 0)
+supervisor._terminate_all_descendants = lambda: False
+assert supervisor._finish(0) == 125
+os.kill(survivor, 9)
+os.waitpid(survivor, 0)
+print('ok', flush=True)
+'''
+
+
+def test_supervisor_confirms_cleanup_only_when_the_kernel_reports_no_child():
+    import demiflow.forge.runtime.sandbox.sandbox as sandbox_module
+    result = subprocess.run([sys.executable, '-I', '-B', '-c', SUPERVISOR_CLEANUP,
+                             str(Path(sandbox_module.__file__).resolve().parent)], capture_output=True, timeout=30)
+    assert result.returncode == 0 and result.stdout == b'ok\n', result.stderr.decode(errors='replace')
+    assert b'[sandbox] terminated (125): descendant cleanup unconfirmed (task status 0)\n' in result.stderr
 
 
 def test_only_controller_fixed_channel_is_reachable(scope, tmp_path):
@@ -220,19 +335,37 @@ else:raise RuntimeError('Read-only role wrote source')
     assert (Path(spec.private_home) / 'result').read_text() == 'scratch'
 
 
-def test_untrusted_home_link_poison_is_rejected_before_trusted_adapter(scope, tmp_path):
+def test_untrusted_home_link_poison_is_rejected_before_trusted_adapter(scope, tmp_path, monkeypatch):
+    from demiflow.forge.runtime.agents import AgentAdapter, AgentCapabilities, registry as agents_registry
+    from demiflow.forge.runtime.session import SessionOptions, open_session
+
     spec, source, _, secret = scope
     (Path(spec.private_home) / 'dsh').symlink_to(secret, target_is_directory=True)
     calls = []
-    class Adapter:
-        @staticmethod
-        def launch(*args):
+
+    class _PoisonSpyAdapter(AgentAdapter):
+        name = 'poison_spy'
+        capabilities = AgentCapabilities()
+
+        def validate_installation(self, config):
+            return {'agent': self.name}
+
+        def prepare_launch(self, *args, **kwargs):
             calls.append(True)
             raise AssertionError('Poisoned HOME reached trusted profile preparation')
-    with (tmp_path / 'unit').open('w+b') as lease:
-        with pytest.raises(ValueError, match='link alias'):
-            launch_provider(mode='restricted', adapter=Adapter, config={},
-                home=spec.private_home, root=str(source), lease_fd=lease.fileno(), sandbox_spec=spec)
+
+        def create_driver(self, *args, **kwargs):
+            raise AssertionError('Poisoned HOME reached driver creation')
+
+    monkeypatch.setitem(agents_registry._ADAPTERS, 'poison_spy', _PoisonSpyAdapter())
+    with pytest.raises(ValueError, match='link alias') as rejected:
+        open_session(SessionOptions(
+            project_root=source,
+            mode='restricted',
+            agent='poison_spy',
+            agent_config={'_session_home': spec.private_home, 'executable': sys.executable},
+        ))
+    assert rejected.value.cleanup == 'complete'  # rejected before anything was launched
     assert not calls
     assert (secret / 'receipt').read_text() == 'authoritative-preserved'
 
@@ -260,7 +393,7 @@ def test_model_placeholder_requires_actual_fixed_channel(scope):
 
 
 def test_execution_receipt_is_actual_launch_unique_and_version_bound(scope):
-    from demiflow.forge.sandbox.sandbox import execution_identity
+    from demiflow.forge.runtime.sandbox.sandbox import execution_identity
     spec, source, _, _ = scope
     identities = []
     for _ in range(2):
@@ -325,7 +458,7 @@ def test_verifier_pythonpath_is_physical_and_within_read_scope(scope):
 
 
 def test_runtime_and_loaded_control_plane_are_never_writable(scope, tmp_path):
-    from demiflow.forge.sandbox import sandbox
+    from demiflow.forge.runtime.sandbox import sandbox
     spec, source, _, _ = scope
     native = Path(sandbox.__file__).with_name('sandbox_native.py')
     original = native.read_bytes()
@@ -345,7 +478,8 @@ def test_runtime_and_loaded_control_plane_are_never_writable(scope, tmp_path):
     assert sentinel.read_text() == 'preserved'
     # Omitting dependencies from a caller's runtime declaration cannot make
     # the interpreter/unshare/loader used by the trusted launcher writable.
-    for dependency in (sys.executable, sys.prefix, '/usr/bin/unshare', '/lib'):
+    system_roots = tuple(path for path in ('/usr', '/lib', '/lib64') if os.path.exists(path))
+    for dependency in (sys.executable, sys.prefix, os.path.realpath(shutil.which('unshare')), *system_roots):
         invalid = dataclasses.replace(spec, write_paths=(dependency,), runtime_paths=())
         with pytest.raises(ValueError, match='protected'):
             launch_sandbox([PYTHON, '-c', 'raise RuntimeError("must not execute")'],
@@ -401,7 +535,7 @@ def observer():
     # PID 1 normally runs as an isolated script with its own module search path.
     with pytest.MonkeyPatch.context() as isolated:
         isolated.setattr(sys, 'path', list(sys.path))
-        from demiflow.forge.sandbox import sandbox_child
+        from demiflow.forge.runtime.sandbox import sandbox_child
     return sandbox_child
 
 

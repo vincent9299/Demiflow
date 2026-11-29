@@ -4,7 +4,7 @@ from __future__ import annotations
 import pytest
 
 from demiflow.forge.schema import ForgeError
-from demiflow.workbench.conversations import versions
+from demiflow.forge.runtime.agents import versions
 
 
 @pytest.fixture(autouse=True)
@@ -56,8 +56,8 @@ class _Transport:
 
 
 def _codex(version='0.170.0'):
-    from demiflow.workbench.conversations.codex import Codex
-    return Codex(_Transport(), {'version': version}, {'root': '/tmp'})
+    from demiflow.forge.runtime.agents.codex import CodexProtocol
+    return CodexProtocol(_Transport(), {'version': version}, {'root': '/tmp'})
 
 
 def test_adapter_accepts_a_newly_qualified_version(monkeypatch):

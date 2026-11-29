@@ -11,7 +11,7 @@ import re
 import subprocess
 import yaml
 
-from demiflow.forge.definition_exports import DATA_TOOL_EXPORT, OPERATOR_EXPORT, data_tool_semantics, exports
+from demiflow.forge.definition_exports import DEFINITIONS, OPERATOR_EXPORT, exports
 from demiflow.forge.platform import bounded_json, content_digest
 from demiflow.forge.platform_environment import read_bounded
 from demiflow.forge.schema import ForgeError
@@ -22,7 +22,62 @@ from ..operator_references import direct_references
 from ..definition_contracts import signature, code_definition, prompt_definition
 
 MAX_SOURCE = 512 * 1024
+DATA_TOOL_EXPORT = '__demiflow_data_tools__'
+_DATA_TOOL_ROLES = ('tool', 'analysis', 'view', 'annotation', 'annotation_component')
+_DATA_TOOL_SEMANTIC_KEYS = {'kind', 'title', 'summary', 'when_to_use'}
 
+
+def _parse_data_tool_entry(node):
+    if isinstance(node, ast.Constant) and node.value in _DATA_TOOL_ROLES:
+        return {'kind': node.value}
+    if isinstance(node, ast.Dict):
+        meta = {}
+        for k, v in zip(node.keys, node.values):
+            if not isinstance(k, ast.Constant) or k.value not in _DATA_TOOL_SEMANTIC_KEYS:
+                raise ValueError(f'{DATA_TOOL_EXPORT} 语义声明仅支持字段：{", ".join(sorted(_DATA_TOOL_SEMANTIC_KEYS))}。')
+            if not isinstance(v, ast.Constant) or type(v.value) is not str:
+                raise ValueError(f'{DATA_TOOL_EXPORT} 的 {k.value} 需要是字符串常量。')
+            meta[k.value] = v.value.strip()[:256]
+        if meta.get('kind') not in _DATA_TOOL_ROLES:
+            raise ValueError(f'{DATA_TOOL_EXPORT} 的类别应为 tool、analysis、view、annotation 或 annotation_component。')
+        return meta
+    raise ValueError(f'{DATA_TOOL_EXPORT} 的类别应为 tool、analysis、view、annotation 或 annotation_component，或包含 kind/title/summary/when_to_use 的静态字典。')
+
+
+def _parse_data_tool_exports(tree):
+    names = None
+    semantics = {}
+    symbols = {}
+    for statement in tree.body:
+        if isinstance(statement, DEFINITIONS):
+            symbols.setdefault(statement.name, []).append(statement)
+        if not isinstance(statement, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            continue
+        targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+        if not any(isinstance(t, ast.Name) and t.id == DATA_TOOL_EXPORT for t in targets):
+            continue
+        if names is not None or len(targets) != 1 or isinstance(statement, ast.AugAssign):
+            raise ValueError(f'{DATA_TOOL_EXPORT} 必须在模块顶层一次性声明。')
+        value = statement.value
+        if isinstance(value, ast.Dict):
+            members = [(key, _parse_data_tool_entry(role)) for key, role in zip(value.keys, value.values)]
+        elif isinstance(value, (ast.List, ast.Tuple)):
+            members = [(entry, {'kind': 'view'}) for entry in value.elts]
+        else:
+            raise ValueError(f'{DATA_TOOL_EXPORT} 需要使用静态声明列出公开名称。')
+        names = {}
+        for entry, meta in members:
+            if not isinstance(entry, ast.Constant) or type(entry.value) is not str:
+                raise ValueError(f'{DATA_TOOL_EXPORT} 的成员需要是名称字符串。')
+            name = entry.value
+            if not name.isidentifier() or name.startswith('_') or name in names:
+                raise ValueError(f'{DATA_TOOL_EXPORT} 的名称无效或重复：{name[:80]}')
+            names[name] = meta['kind']
+            semantics[name] = meta
+    for name in sorted(names or ()):
+        if len(symbols.get(name, [])) != 1:
+            raise ValueError(f'{DATA_TOOL_EXPORT} 找不到唯一本地函数或类：{name}')
+    return names, semantics
 
 
 def _safe_tree(raw):
@@ -36,8 +91,10 @@ def _items(path, raw, kind):
     text = raw.decode('utf-8')
     if kind in ('code', 'data_tool'):
         tree = _safe_tree(text)
-        public = exports(tree, DATA_TOOL_EXPORT if kind == 'data_tool' else OPERATOR_EXPORT)
-        semantics = data_tool_semantics(tree) if kind == 'data_tool' else {}
+        if kind == 'data_tool':
+            public, semantics = _parse_data_tool_exports(tree)
+        else:
+            public, semantics = exports(tree, OPERATOR_EXPORT), {}
         lines = text.splitlines(keepends=True)
         module_summary = (ast.get_docstring(tree) or '').partition('\n\n')[0][:512]
         for node in tree.body:
@@ -131,9 +188,15 @@ def catalog(root, *, data_tools=False, include_platform=False):
     root, control, snapshot = ws.load_workspace(root)
     items, diagnostics, sources, total = [], [], {}, 0
     if data_tools:
-        groups = [(root, 'data_tool', [{'path': 'data_tools'}])]
+        # Existing data tools migrate into the vendored source package `data_tools`, still imported as
+        # `data_tools.*`; the read-only panel lists that package, or the old directory until it moves.
+        vendored = (root / 'packages' / 'data_tools').is_dir()
+        groups = [(root, 'data_tool', [{'path': 'packages/data_tools' if vendored else 'data_tools'}])]
         if include_platform:
-            groups.append((PLATFORM_ROOT, 'data_tool', [{'path': 'demiflow/data_tools'}]))
+            groups.append((PLATFORM_ROOT, 'data_tool', [
+                {'path': 'demiflow/workbench/notebooks/data.py'},
+                {'path': 'demiflow/data_tools'},
+            ]))
     else:
         facts = discover(root, control)
         groups = [(root, 'code', facts['operators']), (root, 'prompt', facts['prompts'])]
@@ -151,8 +214,9 @@ def catalog(root, *, data_tools=False, include_platform=False):
                     item.update(id=content_digest([relative, kind, item['symbol']]), path=relative,
                                 sha256=content_digest(item['source']), file_sha256=sources[relative])
                     if data_tools:
-                        item.update(origin='platform' if relative.startswith('demiflow/data_tools/') else 'project',
-                                    module=_module_name(relative))
+                        project_tool = base != PLATFORM_ROOT
+                        importable = path.relative_to(root / 'packages') if project_tool and vendored else relative
+                        item.update(origin='project' if project_tool else 'platform', module=_module_name(importable))
                     item.pop('source')
                     item.pop('module_summary', None)
                     # Large Prompt bodies belong to the selected detail, never the index.
@@ -217,89 +281,6 @@ def _module_name(path):
     if all(part.isidentifier() and not keyword.iskeyword(part) for part in parts):
         return '.'.join(parts)
     return None
-
-
-def write_data_tool(root, *, path, source):
-    """Safely write a project data_tools/*.py module with mandatory semantic declarations."""
-    from demiflow.forge.io import no_symlinks
-
-    if type(path) is not str or not path.strip() or len(path) > 128:
-        raise ForgeError('工具文件名格式不正确。', code='invalid_request')
-    if type(source) is not str or not source.strip():
-        raise ForgeError('工具源码不能为空。', code='invalid_request')
-    raw_bytes = source.encode('utf-8')
-    if len(raw_bytes) > 65536:
-        raise ForgeError('工具源码超过 64 KB 上限。', code='invalid_request')
-
-    cleaned = path.strip().replace('\\', '/')
-    if cleaned.startswith('data_tools/'):
-        cleaned = cleaned[len('data_tools/'):]
-    if '/' in cleaned or '..' in cleaned:
-        raise ForgeError('仅允许写入项目 data_tools/ 根目录下的 .py 文件，不允许子目录或越界路径：' + path, code='invalid_request')
-    stem = cleaned[:-3] if cleaned.endswith('.py') else cleaned
-    if not stem.isidentifier() or keyword.iskeyword(stem) or stem.startswith('_'):
-        raise ForgeError('工具模块名必须是合法的公开 Python 标识符（例如 pool_review.py）：' + path, code='invalid_request')
-
-    try:
-        tree = _safe_tree(source)
-        public = exports(tree, DATA_TOOL_EXPORT)
-        semantics = data_tool_semantics(tree)
-    except (SyntaxError, ValueError) as exc:
-        raise ForgeError(f'工具源码校验失败：{exc}', code='invalid_request') from exc
-
-    top_defs = {
-        node.name: node
-        for node in tree.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and not node.name.startswith('_')
-    }
-    target_names = sorted(public) if public is not None else sorted(top_defs)
-    if not target_names:
-        raise ForgeError(
-            '数据工具模块必须至少定义一个公开函数或类（非 _ 开头），并为每个导出项写清首行 docstring 语义描述。',
-            code='invalid_request',
-        )
-    exported = []
-    for name in target_names:
-        meta = semantics.get(name) or {}
-        node = top_defs.get(name)
-        doc_first = ((ast.get_docstring(node) or '').strip().splitlines()[0].strip()[:200]
-                     if node is not None and (ast.get_docstring(node) or '').strip() else '')
-        summary = (meta.get('summary') or doc_first).strip()
-        if not summary:
-            raise ForgeError(
-                f'数据工具 {name} 缺少语义描述：请为 {name} 编写非空 docstring（首行用一句话说明用途，与 Forge 算子规范一致），或在可选 __demiflow_data_tools__ 中提供 summary。',
-                code='invalid_request',
-            )
-        tool_kind = meta.get('kind') or (public[name] if public is not None and name in public else 'tool')
-        exported.append({
-            'symbol': name,
-            'kind': tool_kind,
-            'title': meta.get('title') or name,
-            'summary': summary,
-            'when_to_use': meta.get('when_to_use') or '',
-        })
-
-    root = Path(root)
-    tools_dir = root / 'data_tools'
-    no_symlinks(tools_dir)
-    tools_dir.mkdir(mode=0o755, exist_ok=True)
-    if not tools_dir.is_dir():
-        raise ForgeError('项目 data_tools 路径不是目录。', code='conflict')
-    target = tools_dir / f'{stem}.py'
-    no_symlinks(target)
-    tmp = tools_dir / f'.{stem}.{os.getpid()}.tmp'
-    try:
-        tmp.write_bytes(raw_bytes)
-        os.replace(tmp, target)
-    finally:
-        if tmp.exists():
-            tmp.unlink(missing_ok=True)
-    return {
-        'status': 'written',
-        'path': f'data_tools/{stem}.py',
-        'module': f'data_tools.{stem}',
-        'tools': exported,
-    }
 
 
 def _notebook_entry(root, item, definition, module):

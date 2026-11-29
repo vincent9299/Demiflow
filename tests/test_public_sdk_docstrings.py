@@ -1,12 +1,12 @@
 """Merge-gate ratchet enforcing docstrings on public DemiFlow SDK operators and contracts.
 
-Every public symbol exported by ``demiflow.forge.api_reference.MODULES`` must carry an
+Every public symbol exported by ``demiflow.forge.runtime.context.sdk.MODULES`` must carry an
 explicit docstring explaining its contract (never empty and never Python's auto-generated
 ``ClassName(field=...)`` dataclass signature placeholder). Existing undocumented legacy
 symbols are frozen in ``LEGACY_MISSING_DOCSTRINGS`` on a shrink-only basis so new public
 APIs can never merge without documentation.
 """
-from demiflow.forge.api_reference import api_markdown, build_reference, select_apis
+from demiflow.forge.runtime.context.sdk import api_markdown, build_reference, select_apis
 
 
 # Shrink-only baseline of pre-existing public symbols without explicit docstrings.

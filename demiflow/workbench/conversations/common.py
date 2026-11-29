@@ -1,4 +1,4 @@
-"""Bounded data and stable files for development chat (shared primitives owned by Forge bridge)."""
+"""Bounded data and stable files for development chat."""
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
@@ -9,17 +9,11 @@ import re
 import stat
 import time
 
+# The engine surface admits demiflow.agent_transport into the Workbench through this module only.
 from demiflow.agent_transport import strict_json
-from demiflow.forge.bridge.common import (
-    digest,
-    integer,
-    plain_path,
-    read_file,
-    reject,
-    safe_path,
-    text,
-    wire,
-)
+from demiflow.forge.development import is_client_helper_link
+from demiflow.forge.project_io import plain_path, safe_path
+from demiflow.forge.schema import reject
 
 
 def identifier(value):
@@ -76,19 +70,20 @@ def snapshot(root, paths, *, max_files=4096, max_bytes=64 * 1024**2, exclude=())
                     chunk = stream.read(min(65536, remaining))
                     if not chunk:
                         reject('Source truncated during snapshot', 'conflict')
-                    hashed.update(chunk); remaining -= len(chunk)
+                    hashed.update(chunk)
+                    remaining -= len(chunk)
                 after = os.fstat(fd)
-                if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+                if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+                    after.st_size, after.st_mtime_ns, after.st_ctime_ns
+                ):
                     reject('Source changed during snapshot', 'conflict')
             total += size
             result[rel] = dict(bytes=size, sha256=hashed.hexdigest())
     return result
 
 
-def directory_bytes(root, *, entries=65536, deadline=None, codex_executable=None):
-    # Include directory blocks and small-file allocation overhead. Logical size
-    # alone undercounts retained provider state; sparse files still reserve their
-    # logical size here because later writes can allocate their holes.
+def directory_bytes(root, *, entries=65536, deadline=None, provider_executables=None):
+    """Count directory blocks and small-file allocation overhead in private provider state."""
     now = time.monotonic()
     deadline = deadline if deadline is not None else now + 10
     if now > deadline:
@@ -96,9 +91,10 @@ def directory_bytes(root, *, entries=65536, deadline=None, codex_executable=None
     try:
         info = Path(root).lstat()
     except FileNotFoundError:
-        return 0  # A finished owned profile may be removed during sampling.
+        return 0
     if not stat.S_ISDIR(info.st_mode):
         reject('Unexpected non-directory in private provider state')
+    exe_map: dict[str, str | None] = dict(provider_executables or {})
     total, count, pending = max(info.st_size, info.st_blocks * 512), 0, [Path(root)]
     while pending:
         if time.monotonic() > deadline:
@@ -117,14 +113,14 @@ def directory_bytes(root, *, entries=65536, deadline=None, codex_executable=None
                 except FileNotFoundError:
                     continue
                 if stat.S_ISLNK(info.st_mode):
-                    from .codex import native_helper_link
                     link = Path(row.path)
                     try:
                         target = link.readlink()
                     except FileNotFoundError:
                         continue
-                    if not native_helper_link(link.relative_to(root), target, codex_executable):
-                        reject('Unexpected link in private provider state: ' + str(link.relative_to(root))[:256])
+                    rel = link.relative_to(root)
+                    if not is_client_helper_link(rel, target, exe_map):
+                        reject('Unexpected link in private provider state: ' + str(rel)[:256])
                 total += max(info.st_size, info.st_blocks * 512)
                 if stat.S_ISDIR(info.st_mode):
                     pending.append(Path(row.path))
@@ -133,14 +129,8 @@ def directory_bytes(root, *, entries=65536, deadline=None, codex_executable=None
     return total
 
 
-def private_directory_bytes(root, *, entries, codex_executable=None):
-    """One shared inventory for retained provider homes and Forge evidence.
-
-    Top-level database/control files use their own reservations. Count every
-    physical child directory, including its allocated blocks. Scan independent
-    homes concurrently so storage metadata latency does not add up across
-    histories. Every worker shares the same overall deadline.
-    """
+def private_directory_bytes(root, *, entries, provider_executables=None):
+    """Shared inventory for retained provider homes and Forge evidence."""
     directories = []
     deadline = time.monotonic() + 15
     with os.scandir(root) as children:
@@ -153,7 +143,11 @@ def private_directory_bytes(root, *, entries, codex_executable=None):
         reject('State inventory exceeds entry/time budget', 'resource_limit')
 
     def scan(path):
-        return path.name, directory_bytes(path, deadline=deadline, codex_executable=codex_executable)
+        return path.name, directory_bytes(
+            path,
+            deadline=deadline,
+            provider_executables=provider_executables,
+        )
 
     if len(directories) < 2:
         return dict(map(scan, directories))

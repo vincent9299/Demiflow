@@ -11,8 +11,9 @@ import pytest
 from click.testing import CliRunner
 
 from demiflow.cli import main
-from demiflow.forge import dependencies as deps
-from demiflow.forge.project import initialize_project, register_flow
+from demiflow.forge.runtime.env import packages as deps
+from demiflow.forge.project import initialize_project
+from demiflow.forge.development.check import register_flow
 from demiflow.forge.schema import ForgeError
 
 
@@ -31,7 +32,16 @@ def package(path):
     return path
 
 
+def private_writer_domain(tmp_path, monkeypatch):
+    """Admit terminal writers against a private ledger instead of the host's per-UID domain."""
+    from demiflow.forge.development import state
+    ledger = tmp_path / 'writers'
+    ledger.mkdir(mode=0o700)
+    monkeypatch.setattr(state, 'writer_domain', lambda: ledger)
+
+
 def test_authorized_vendor_survives_two_public_terminal_turns(tmp_path, monkeypatch):
+    private_writer_domain(tmp_path, monkeypatch)
     root = project(tmp_path)
     (root / 'flows').mkdir(exist_ok=True)
     (root / 'flows/main.py').write_text("from demiflow.data import from_items\ndef run():\n    return from_items([{'id': 1}]).materialize()\n")
@@ -39,19 +49,41 @@ def test_authorized_vendor_survives_two_public_terminal_turns(tmp_path, monkeypa
     with (root / 'pyproject.toml').open('a') as config:
         config.write('samplelib = {source="vendored", path="packages/samplelib"}\n')
     source = package(tmp_path / 'upstream' / 'samplelib')
-    # The native harness fixture uses only stdin and its documented completion frames.
+    # Codex app-server protocol double: it reports a qualified version, acknowledges the turn, performs the
+    # goal, then completes it.
     author = tmp_path / 'author'
     author.write_text(f'''#!{sys.executable}
 import json, os, subprocess, sys
-from pathlib import Path
-goal = sys.stdin.read()
+if "--version" in sys.argv:
+    print("codex-cli 0.164.0")
+    raise SystemExit(0)
 assert "FORGE_TEST_HOST_ONLY" not in os.environ
-if "acquire" in goal:
-    subprocess.run(["demiflow", "forge", "dep", "vendor", "samplelib", {str(source)!r}, "--root", "."], check=True, stdout=subprocess.DEVNULL)
-check = subprocess.run(["python", "-c", "from samplelib import VALUE; assert VALUE == 42"])
-assert check.returncode == 0
-for frame in [{{"type":"thread.started","thread_id":"fixture-session"}},{{"type":"turn.started"}},{{"type":"item.completed","item":{{"type":"agent_message","text":"ok"}}}},{{"type":"turn.completed"}}]:
-    print(json.dumps(frame),flush=True)
+def reply(msg, result):
+    print(json.dumps({{"id": msg["id"], "result": result}}), flush=True)
+def announce(method, params):
+    print(json.dumps({{"method": method, "params": dict(params, threadId="fixture-session")}}), flush=True)
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    method, params = msg.get("method"), msg.get("params") or {{}}
+    if method == "initialize":
+        reply(msg, {{"userAgent": "codex/0.164.0"}})
+    elif method == "config/read":
+        reply(msg, {{"config": {{"features": {{"apps": False, "hooks": False, "multi_agent": False, "multi_agent_v2": False}},
+                                "shell_environment_policy": {{"inherit": "none"}}, "web_search": "disabled"}}}})
+    elif method == "thread/start":
+        reply(msg, {{"cwd": params["cwd"], "model": params.get("model", "native-default"), "approvalPolicy": "on-request",
+                    "sandbox": {{"type": "dangerFullAccess"}}, "thread": {{"id": "fixture-session"}}}})
+    elif method == "turn/start":
+        reply(msg, {{"turn": {{"id": "turn-1"}}}})
+        announce("turn/started", {{"turn": {{"id": "turn-1"}}}})
+        if "acquire" in params["input"][0]["text"]:
+            subprocess.run(["demiflow", "forge", "dep", "vendor", "samplelib", {str(source)!r}, "--root", "."], check=True, stdout=subprocess.DEVNULL)
+        check = subprocess.run(["python", "-c", "from samplelib import VALUE; assert VALUE == 42"])
+        assert check.returncode == 0
+        announce("item/completed", {{"turnId": "turn-1", "item": {{"id": "ans", "type": "agentMessage", "text": "ok"}}}})
+        announce("turn/completed", {{"turn": {{"id": "turn-1", "status": "completed"}}}})
 ''')
     author.chmod(0o755)
     monkeypatch.setenv('FORGE_TEST_HOST_ONLY', 'fixture')
@@ -67,11 +99,13 @@ for frame in [{{"type":"thread.started","thread_id":"fixture-session"}},{{"type"
 
 
 def test_default_terminal_requires_the_restricted_backend(tmp_path, monkeypatch):
-    from demiflow.forge import development, sandbox
+    from demiflow.forge import development
+    from demiflow.forge.development import cli as dev_cli_mod
     root = project(tmp_path)
-    monkeypatch.setattr(sandbox, 'backend_readiness', lambda: {'available': False})
+    monkeypatch.setattr(dev_cli_mod, 'sandbox_readiness', lambda: {'available': False})
     def dispatch(*args, **kwargs):
         pytest.fail('An unavailable isolation backend must stop before author dispatch')
+    monkeypatch.setattr(dev_cli_mod, 'run_development', dispatch)
     monkeypatch.setattr(development, 'run_development', dispatch)
     result = CliRunner().invoke(main, ['forge', 'develop', '--root', str(root), '--state-dir', str(tmp_path / 'state'),
         '--executable', sys.executable, '--python', sys.executable, '--goal', 'check', '--no-review', '--json'])
@@ -80,7 +114,9 @@ def test_default_terminal_requires_the_restricted_backend(tmp_path, monkeypatch)
 
 @pytest.mark.parametrize('limited', [False, True])
 def test_restricted_terminal_network_is_off_without_a_model_channel(tmp_path, monkeypatch, limited):
-    from demiflow.forge import development_cli, sandbox
+    from demiflow.forge.development import cli as dev_cli_mod
+    from demiflow.forge.runtime.session import TurnResult
+    private_writer_domain(tmp_path, monkeypatch)
     root = project(tmp_path)
     declaration = root / 'pyproject.toml'
     declaration.unlink()
@@ -92,25 +128,41 @@ def test_restricted_terminal_network_is_off_without_a_model_channel(tmp_path, mo
     reviewer.write_text(json.dumps({'native_credentials': str(credential)}))
     monkeypatch.setenv('DEMIFLOW_FORGE_REVIEW_CONFIG', str(reviewer))
     seen = []
-    def author(*args, sandbox_spec, channel, **kwargs):
-        assert channel is None
-        assert not declaration.exists()
-        seen.append(sandbox_spec)
-        return dict(kwargs['binding'], completed=True, acknowledged=True, cleanup='complete', session='fixture')
 
-    monkeypatch.setattr(sandbox, 'backend_readiness', lambda: {'available': True})
-    monkeypatch.setattr(development_cli, 'native_author', author)
+    class _FakeSession:
+        def send_turn(self, prompt, *, callbacks=None, timeout_seconds=None):
+            return TurnResult(
+                session_id='fixture',
+                agent_name='codex',
+                model='',
+                output_text='ok',
+            )
+        def close(self):
+            return 'complete'
+
+    def fake_open_author_session(opts, *, callbacks=None, **kwargs):
+        assert opts.model_channel_config is None
+        assert not declaration.exists()
+        seen.append(opts)
+        return _FakeSession()
+
+    monkeypatch.setattr(dev_cli_mod, 'sandbox_readiness', lambda: {'available': True})
+    monkeypatch.setattr(dev_cli_mod, 'open_author_session', fake_open_author_session)
+    # Admission asks the offline executable for its version.
+    codex = tmp_path / 'codex'
+    codex.write_text(f'#!{sys.executable}\nprint("codex-cli 0.164.0")\n')
+    codex.chmod(0o755)
     result = CliRunner().invoke(main, ['forge','develop','--root',str(root),'--state-dir',str(tmp_path/'state'),
-        '--executable',sys.executable,'--python',sys.executable,'--goal','check','--json',
+        '--executable',str(codex),'--python',sys.executable,'--goal','check','--json',
         *(['--read-root', str(reference)] if limited else [])])
     assert result.exit_code == 0, result.output
-    spec, = seen
-    assert not spec.direct_network and spec.read_policy == ('scoped' if limited else 'inherit_os')
-    assert spec.write_policy == 'project_root'
-    assert str(root.resolve()) in spec.write_paths
-    assert {str(credential), str(reviewer)} <= set(spec.denied_paths)
-    if limited:
-        assert str(reference) in spec.read_paths
+    # The terminal states the facts; runtime.session derives the project-root write sandbox from them.
+    opts, = seen
+    assert opts.mode == 'restricted' and opts.role == 'developer' and not opts.direct_network
+    assert tuple(Path(p) for p in opts.read_roots) == ((reference,) if limited else ())
+    assert (opts.project_kind, opts.project_phase, opts.writes) == ('pipeline', 'implementation', ())
+    assert opts.sandbox_seconds > 0
+    assert {credential.resolve(), reviewer.resolve()} <= {Path(p).resolve() for p in opts.denied_paths}
     assert not declaration.exists()
     receipt, = json.loads(result.output)['history']
     assert receipt['review'] is None and receipt['author']['completed']
@@ -122,6 +174,7 @@ def test_readonly_planning_then_edit_in_same_restricted_conversation(tmp_path, m
     from test_forge_development_chat import wait_turn
     from test_forge_development_runtime import combined_configuration
 
+    private_writer_domain(tmp_path, monkeypatch)
     root, host = tmp_path / 'orders', tmp_path / 'host'
     root.mkdir()
     host.mkdir()
@@ -171,8 +224,9 @@ def test_readonly_planning_then_edit_in_same_restricted_conversation(tmp_path, m
 
 @pytest.mark.parametrize('scoped', (False, True))
 def test_private_paths_and_public_project_commands(tmp_path, monkeypatch, scoped):
-    from demiflow.forge.sandbox.policy import build_development_sandbox_spec, default_runtime_paths
-    from demiflow.forge.sandbox.sandbox import backend_readiness, launch_sandbox
+    from demiflow.forge.runtime.sandbox.policy import build_development_sandbox_spec, default_runtime_paths
+    from demiflow.forge.runtime.env import python_runtime_dirs, validate_python_executable
+    from demiflow.forge.runtime.sandbox.sandbox import backend_readiness, launch_sandbox
 
     if sys.platform != 'linux' or not backend_readiness()['available']:
         pytest.skip('Requires the Linux development sandbox')
@@ -197,7 +251,7 @@ def test_private_paths_and_public_project_commands(tmp_path, monkeypatch, scoped
     source = Path(__file__).resolve().parents[1]
     spec = build_development_sandbox_spec(
         project, private_home=home, writes=('flows',),
-        runtime_paths=default_runtime_paths(project_python=sys.executable),
+        runtime_paths=default_runtime_paths(extra_paths=python_runtime_dirs(validate_python_executable(sys.executable))),
         denied_paths=(state, later), host_state_root=state, read_roots=(reference,) if scoped else (), seconds=30,
     )
     assert spec.write_policy == 'project_root'
@@ -253,7 +307,7 @@ print(json.dumps(['context', 'check']))
     # Readonly turns still kernel-deny project-local .env in addition to host/account private paths.
     ro_spec = build_development_sandbox_spec(
         project, private_home=home, readonly=True,
-        runtime_paths=default_runtime_paths(project_python=sys.executable),
+        runtime_paths=default_runtime_paths(extra_paths=python_runtime_dirs(validate_python_executable(sys.executable))),
         denied_paths=(state, later), host_state_root=state, read_roots=(reference,) if scoped else (), seconds=20,
     )
     assert ro_spec.write_policy == 'scoped' and ro_spec.write_paths == ()
@@ -359,34 +413,40 @@ def test_oversize_opted_in_declaration_reports_its_limit(tmp_path):
     assert result.exit_code != 0 and 'resource_limit' in result.output, result.output
 
 
-@pytest.mark.parametrize('system', ['Linux','Darwin'])
-def test_readonly_notebook_probes_after_confinement(tmp_path, monkeypatch, system):
+@pytest.mark.parametrize('has_python', [True, False])
+def test_retired_readonly_notebook_sandbox_is_refused_before_kernel_start(tmp_path, monkeypatch, capsys, has_python):
+    # The read-only kernel sandbox is retired. A project still registered with it
+    # must not silently get a writable kernel: the launcher refuses before any
+    # probe or exec, with or without a configured project Python.
     from demiflow.workbench.notebooks import kernel_launcher as kernel
     root = project(tmp_path)
-    (root/'pyproject.toml').unlink()
-    config = tmp_path/'kernel.json'
-    cfg = dict(root=str(root), python=sys.executable, code_root=str(Path(__file__).resolve().parents[1]),
-               runtime_dir=str(tmp_path), tmp_dir=str(tmp_path/'temp'), sandbox_mode='readonly', write_paths=['data'])
+    (root / 'pyproject.toml').unlink()
+    config = tmp_path / 'kernel.json'
+    cfg = dict(
+        root=str(root),
+        python=(sys.executable if has_python else ''),
+        code_root=str(Path(__file__).resolve().parents[1]),
+        runtime_dir=str(tmp_path),
+        tmp_dir=str(tmp_path / 'temp'),
+        sandbox_mode='readonly',
+    )
     config.write_text(json.dumps(cfg))
-    monkeypatch.setattr(sys, 'argv', ['kernel_launcher', str(config), str(tmp_path/'connection')])
-    monkeypatch.setattr(kernel.platform, 'system', lambda: system)
+    monkeypatch.setattr(sys, 'argv', ['kernel_launcher', str(config), str(tmp_path / 'connection')])
     events = []
-    monkeypatch.setattr(kernel, '_apply_landlock', lambda **kw: events.append('landlock'))
-    def observe(command, **kwargs):
-        events.append('seatbelt-probe' if command[0] == '/usr/bin/sandbox-exec' else 'probe')
-        return type('Checked', (), {'returncode':0})()
-    monkeypatch.setattr(kernel.subprocess, 'run', observe)
-    monkeypatch.setattr(kernel.os, 'execve', lambda exe, argv, env: events.append('exec'))
-    is_file = Path.is_file
-    monkeypatch.setattr(Path, 'is_file', lambda p: str(p) == '/usr/bin/sandbox-exec' or is_file(p))
+    monkeypatch.setattr(kernel.os, 'execve', lambda exe, argv, env: events.append(('exec', exe)))
+    monkeypatch.setattr(kernel.subprocess, 'run', lambda *args, **kwargs: events.append(('probe', args)))
     monkeypatch.chdir(tmp_path)
-    kernel.main()
-    assert events == (['landlock','probe','exec'] if system == 'Linux' else ['seatbelt-probe','exec'])
+    with pytest.raises(SystemExit):
+        kernel.main()
+    assert not events
+    assert 'readonly' in capsys.readouterr().err
+    assert not (tmp_path / 'temp').exists()
 
 
 def test_configured_native_author_uses_host_model_channel(tmp_path, monkeypatch):
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
+    private_writer_domain(tmp_path, monkeypatch)
     root = project(tmp_path)
     calls = []
 
@@ -409,20 +469,42 @@ def test_configured_native_author_uses_host_model_channel(tmp_path, monkeypatch)
     cfg = tmp_path / 'host.json'
     cfg.write_text(json.dumps({'providers': {'codex': dict(model='test-model', credential_env='FORGE_UPSTREAM_FIXTURE',
         base_url=f'http://127.0.0.1:{server.server_port}/v1')}}))
+    # Codex app-server protocol double that reports its version and calls its model through the fixed channel.
     author = tmp_path / 'native'
     author.write_text(f'''#!{sys.executable}
 import json, os, sys, urllib.request
-sys.stdin.read()
+if "--version" in sys.argv:
+    print("codex-cli 0.164.0")
+    raise SystemExit(0)
 assert 'FORGE_UPSTREAM_FIXTURE' not in os.environ
 endpoint = 'http://' + os.environ['DEMIFLOW_MODEL_ENDPOINT'] + '/v1'
 assert any(endpoint in option for option in sys.argv)
-req = urllib.request.Request(endpoint + '/responses', data=b'{{"model":"test-model","input":"hello"}}',
-    headers={{'Authorization':'Bearer ' + os.environ['DEMIFLOW_MODEL_TOKEN']}})
-with urllib.request.urlopen(req, timeout=15) as reply:
-    assert json.load(reply)['received']
-for frame in [{{"type":"thread.started","thread_id":"native"}},{{"type":"turn.started"}},
-    {{"type":"item.completed","item":{{"type":"agent_message","text":"ok"}}}},{{"type":"turn.completed"}}]:
-    print(json.dumps(frame), flush=True)
+def reply(msg, result):
+    print(json.dumps({{"id": msg["id"], "result": result}}), flush=True)
+def announce(method, params):
+    print(json.dumps({{"method": method, "params": dict(params, threadId="native")}}), flush=True)
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    method, params = msg.get("method"), msg.get("params") or {{}}
+    if method == "initialize":
+        reply(msg, {{"userAgent": "codex/0.164.0"}})
+    elif method == "config/read":
+        reply(msg, {{"config": {{"features": {{"apps": False, "hooks": False, "multi_agent": False, "multi_agent_v2": False}},
+                                "shell_environment_policy": {{"inherit": "none"}}, "web_search": "disabled"}}}})
+    elif method == "thread/start":
+        reply(msg, {{"cwd": params["cwd"], "model": params["model"], "approvalPolicy": "on-request",
+                    "sandbox": {{"type": "dangerFullAccess"}}, "thread": {{"id": "native"}}}})
+    elif method == "turn/start":
+        reply(msg, {{"turn": {{"id": "turn-1"}}}})
+        announce("turn/started", {{"turn": {{"id": "turn-1"}}}})
+        req = urllib.request.Request(endpoint + '/responses', data=b'{{"model":"test-model","input":"hello"}}',
+            headers={{'Authorization':'Bearer ' + os.environ['DEMIFLOW_MODEL_TOKEN']}})
+        with urllib.request.urlopen(req, timeout=15) as answer:
+            assert json.load(answer)['received']
+        announce("item/completed", {{"turnId": "turn-1", "item": {{"id": "ans", "type": "agentMessage", "text": "ok"}}}})
+        announce("turn/completed", {{"turn": {{"id": "turn-1", "status": "completed"}}}})
 ''')
     author.chmod(0o755)
     try:

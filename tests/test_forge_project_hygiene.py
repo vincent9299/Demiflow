@@ -3,8 +3,9 @@ import json
 import pytest
 
 from demiflow.forge.pipeline_check import check_project
-from demiflow.forge.project import initialize_project, register_flow
-from demiflow.forge.bridge.tools import run_project_layout as _run_project_layout
+from demiflow.forge.project import initialize_project
+from demiflow.forge.project_workspace import run_project_layout as _run_project_layout
+from demiflow.forge.development.check import register_flow
 
 
 def _make_clean_project(root):
@@ -13,7 +14,6 @@ def _make_clean_project(root):
     (root / 'operators').mkdir(exist_ok=True)
     (root / 'prompts').mkdir(exist_ok=True)
     (root / 'configs').mkdir(exist_ok=True)
-    (root / 'data_tools').mkdir(exist_ok=True)
     (root / 'notebooks').mkdir(exist_ok=True)
     (root / 'data').mkdir(exist_ok=True)
     (root / 'runs' / 'historical_20260101').mkdir(parents=True, exist_ok=True)
@@ -28,19 +28,22 @@ def _make_clean_project(root):
     (root / 'operators' / 'ops.py').write_text(
         '__demiflow_operators__ = ["keep"]\n'
         'def keep(row):\n'
-        '    """Keep row."""\n'
+        '    """Keep row.\n\n'
+        '    Example:\n'
+        '        输入: {"id": 1}\n'
+        '        输出: {"id": 1}\n'
+        '    """\n'
         '    return row\n'
     )
     (root / 'operators' / 'standalone_op.py').write_text(
         '__demiflow_operators__ = ["extra"]\n'
         'def extra(row):\n'
-        '    """Standalone declared operator."""\n'
+        '    """Standalone declared operator.\n\n'
+        '    Example:\n'
+        '        输入: {"id": 1}\n'
+        '        输出: {"id": 1}\n'
+        '    """\n'
         '    return row\n'
-    )
-    (root / 'data_tools' / 'viewer.py').write_text(
-        '__demiflow_data_tools__ = {"show": "view"}\n'
-        'def show(rows):\n'
-        '    return rows\n'
     )
     (root / 'notebooks' / 'explore.ipynb').write_text('{"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}\n')
     (root / 'flows' / 'demo.py').write_text(
@@ -55,8 +58,7 @@ def _make_clean_project(root):
         '    return data.from_items([{"id": 1, "out": output_directory}]).map(ops.keep).count()\n'
     )
     (root / 'configs' / 'demo.json').write_text(json.dumps({
-        'format': 'demiflow_forge_flow_parameters_v1',
-        'arguments': {'output_directory': str(root / 'data' / 'demo')},
+        'output_directory': str(root / 'data' / 'demo'),
     }))
     register_flow(root, 'flows/demo.py:run', params='configs/demo.json')
     return root
@@ -81,6 +83,7 @@ def test_messy_project_fails_every_df02_hygiene_category(tmp_path):
     (root / 'flows' / 'dead_flow.py').write_text('def run():\n    return 1\n')
     (root / 'operators' / 'notebook_helper.py').write_text('def view_it():\n    return 1\n')
     (root / 'operators' / 'template.html').write_text('<div>hi</div>\n')
+    (root / 'data_tools').mkdir(exist_ok=True)
     (root / 'data_tools' / 'undeclared.py').write_text('def helper():\n    return 1\n')
     (root / 'configs' / 'unused_exp.json').write_text('{"x": 1}\n')
     (root / 'configs' / 'old_batch').mkdir()
@@ -105,7 +108,7 @@ def test_messy_project_fails_every_df02_hygiene_category(tmp_path):
     assert 'flows/dead_flow.py' in flagged_paths
     assert 'operators/notebook_helper.py' in flagged_paths
     assert 'operators/template.html' in flagged_paths
-    assert 'data_tools/undeclared.py' in flagged_paths
+    assert 'data_tools' in flagged_paths
     assert 'configs/unused_exp.json' in flagged_paths
     assert 'configs/old_batch' in flagged_paths  # collapsed to directory
     assert 'prompts/obsolete.yaml' in flagged_paths
@@ -199,7 +202,10 @@ def test_hygiene_flags_notebook_ui_in_operators_and_dangling_test_imports(tmp_pa
 
     report = check_project(root)
     assert report['status'] == 'failed'
-    flagged = {d['path']: d['detail'] for d in report['diagnostics'] if d['rule'] == 'DF-02'}
+    flagged: dict[str, str] = {}
+    for d in report['diagnostics']:
+        if d['rule'] == 'DF-02':
+            flagged[d['path']] = (flagged.get(d['path'], '') + '\n' + d['detail']).strip()
     assert 'operators/widget_view.py' in flagged and 'IPython/ipywidgets' in flagged['operators/widget_view.py']
     assert 'tests/test_broken_direct.py' in flagged and 'flows.deleted_flow' in flagged['tests/test_broken_direct.py']
     assert 'tests/test_broken_pkg.py' in flagged and 'moved_mod' in flagged['tests/test_broken_pkg.py']
@@ -214,6 +220,11 @@ def test_hygiene_keeps_prompt_referenced_by_alternate_branch_declared_operator(t
         '__demiflow_operators__ = ["adapt"]\n'
         'SCHEMA_REF = "prompts/alt_schema/response.json"\n'
         'def adapt(row):\n'
+        '    """Adapt row.\n\n'
+        '    Example:\n'
+        '        输入: {"id": 1}\n'
+        '        输出: {"id": 1}\n'
+        '    """\n'
         '    return row\n'
     )
     report = check_project(root)
@@ -332,10 +343,17 @@ def test_hygiene_flags_internal_demiflow_and_cross_project_imports(tmp_path):
         'from demiflow import data\n'
         'from demiflow.execution import current_run\n'
         'from demiflow.objects import ObjectRef\n'
-        'from pipelines.my_proj.operators import ops\n'
         '__demiflow_operators__ = ["ok"]\n'
         'def ok(row):\n'
-        '    return (data, current_run, ObjectRef, ops, row)\n'
+        '    """Check clean SDK imports.\n\n'
+        '    Example:\n'
+        '        输入: {"id": 1}\n'
+        '        输出: {"id": 1}\n'
+        '    """\n'
+        '    return (data, current_run, ObjectRef, row)\n'
+    )
+    (root / 'tests' / 'test_own_pkg.py').write_text(
+        'from pipelines.my_proj.operators import ops\n'
     )
     assert check_project(root)['status'] == 'passed'
 
@@ -356,20 +374,23 @@ def test_hygiene_flags_internal_demiflow_and_cross_project_imports(tmp_path):
         'def wrap(row):\n'
         '    return f()\n'
     )
-    (root / 'data_tools' / 'cross_tool.py').write_text(
+    (root / 'operators' / 'cross_op2.py').write_text(
         'from pipelines.sibling_proj.operators import x\n'
-        '__demiflow_data_tools__ = {"view": "view"}\n'
-        'def view():\n'
+        '__demiflow_operators__ = ["view"]\n'
+        'def view(row):\n'
         '    return x\n'
     )
 
     report = check_project(root)
     assert report['status'] == 'failed'
-    flagged = {d['path']: d['detail'] for d in report['diagnostics'] if d['rule'] == 'DF-02'}
+    flagged: dict[str, str] = {}
+    for d in report['diagnostics']:
+        if d['rule'] == 'DF-02':
+            flagged[d['path']] = (flagged.get(d['path'], '') + '\n' + d['detail']).strip()
     assert 'operators/bad_sdk.py' in flagged and 'demiflow.execution.artifacts' in flagged['operators/bad_sdk.py']
     assert 'tests/test_bad_sdk.py' in flagged and 'demiflow.execution.plan_capture' in flagged['tests/test_bad_sdk.py']
     assert 'operators/cross_op.py' in flagged and 'other_domain.sub.operators.helper' in flagged['operators/cross_op.py']
-    assert 'data_tools/cross_tool.py' in flagged and 'pipelines.sibling_proj.operators' in flagged['data_tools/cross_tool.py']
+    assert 'operators/cross_op2.py' in flagged and 'pipelines.sibling_proj.operators' in flagged['operators/cross_op2.py']
     assert 'operators/clean_sdk.py' not in flagged
 
 
@@ -431,7 +452,7 @@ def test_single_entry_and_path_checks_enforce_df02_import_boundaries(tmp_path):
 
 def test_incremental_paths_check_ignores_filtered_benign_diagnostics_on_unrelated_flows(tmp_path):
     """Unrelated flows whose only diagnostics are filtered by _keep_diagnostic must not emit false FL-10."""
-    from demiflow.forge import pipeline_check, project
+    from demiflow.forge import pipeline_check
     root = tmp_path / 'inc_fl10_proj'
     initialize_project(root, name='inc_fl10_proj')
     (root / 'flows').mkdir(exist_ok=True)
@@ -451,9 +472,113 @@ def test_incremental_paths_check_ignores_filtered_benign_diagnostics_on_unrelate
     )
     (root / 'configs' / 'changed.json').write_text('{}\n', encoding='utf-8')
     (root / 'configs' / 'unrelated.json').write_text('{"approved": false}\n', encoding='utf-8')
-    project.register_flow(root, 'flows/changed.py:run', params='configs/changed.json')
-    project.register_flow(root, 'flows/unrelated.py:run', params='configs/unrelated.json')
+    register_flow(root, 'flows/changed.py:run', params='configs/changed.json')
+    register_flow(root, 'flows/unrelated.py:run', params='configs/unrelated.json')
 
     report = pipeline_check.check_project(root, paths=['flows/changed.py'], include_hygiene=True)
     assert report['status'] == 'passed', report
     assert not any(d['rule'] == 'FL-10' and d['path'] == 'flows/unrelated.py' for d in report['diagnostics'])
+
+
+def test_quick_check_file_catches_syntax_private_imports_cross_project_and_toml_yaml(tmp_path):
+    from demiflow.forge.development.check import quick_check_file
+
+    monorepo = tmp_path / 'quick_repo'
+    (monorepo / 'pipelines' / 'other_proj').mkdir(parents=True)
+    root = _make_clean_project(monorepo / 'pipelines' / 'target_proj')
+
+    assert quick_check_file(root, 'operators/ops.py') == []
+    assert quick_check_file(root, 'prompts/active.yaml') == []
+
+    # 1. Python syntax error
+    (root / 'operators' / 'syntax_bad.py').write_text('def broken(:\n    pass\n', encoding='utf-8')
+    diags = quick_check_file(root, 'operators/syntax_bad.py')
+    assert len(diags) == 1 and diags[0]['rule'] == 'FL-01'
+
+    # 2. Forbidden internal platform imports (demiflow.execution.* / demiflow.workbench.*)
+    (root / 'operators' / 'priv_imp.py').write_text(
+        'from demiflow.execution.artifacts import digest\n'
+        'from demiflow.workbench import api\n',
+        encoding='utf-8',
+    )
+    priv_diags = quick_check_file(root, 'operators/priv_imp.py')
+    assert any(d['rule'] == 'DF-02' and 'demiflow.execution.artifacts' in d['detail'] for d in priv_diags)
+
+    # 3. Cross-project sibling import
+    (root / 'operators' / 'cross_imp.py').write_text(
+        'from pipelines.other_proj.operators import helper\n',
+        encoding='utf-8',
+    )
+    cross_diags = quick_check_file(root, 'operators/cross_imp.py')
+    assert any(d['rule'] == 'DF-02' and 'pipelines.other_proj.operators' in d['detail'] for d in cross_diags)
+
+    # 4. TOML syntax & dependency schema error
+    (root / 'pyproject.toml').write_text('[project\nname = "bad"\n', encoding='utf-8')
+    toml_diags = quick_check_file(root, 'pyproject.toml')
+    assert len(toml_diags) == 1 and toml_diags[0]['rule'] == 'DF-02'
+
+    # 5. YAML syntax error
+    (root / 'prompts' / 'broken.yaml').write_text('version: 1\nprompts: [\n', encoding='utf-8')
+    yaml_diags = quick_check_file(root, 'prompts/broken.yaml')
+    assert len(yaml_diags) == 1 and yaml_diags[0]['rule'] == 'DF-05'
+
+
+def test_enforce_protected_files_purges_pycache_in_unauthorized_packages_tree(tmp_path):
+    from demiflow.forge.development.guard import capture_protected_files, enforce_protected_files
+
+    root = _make_clean_project(tmp_path / 'guard_pycache_proj')
+    snap = capture_protected_files(root)
+    assert not (root / 'packages').exists()
+
+    rogue = root / 'packages' / 'rogue_pkg' / 'sub'
+    (rogue / '__pycache__').mkdir(parents=True)
+    (root / 'packages' / '__pycache__').mkdir(parents=True)
+    (root / 'packages' / 'rogue_pkg' / '__init__.py').write_text('X = 1\n', encoding='utf-8')
+    (rogue / 'mod.py').write_text('Y = 2\n', encoding='utf-8')
+    (rogue / '__pycache__' / 'mod.cpython-311.pyc').write_bytes(b'\x00\x01\x02\x03')
+    (root / 'packages' / '__pycache__' / ' orphan.pyc').write_bytes(b'\x00\x01')
+
+    violations = enforce_protected_files(root, snap)
+    assert set(violations) == {'packages/rogue_pkg/__init__.py', 'packages/rogue_pkg/sub/mod.py'}
+    assert not (root / 'packages').exists()
+
+
+def test_forge_input_table_and_register_cli(tmp_path):
+    import subprocess
+    import sys
+    import lance
+    import pyarrow as pa
+    from demiflow.forge.project_bindings import bind_table
+
+    root = _make_clean_project(tmp_path / 'cli_table_proj')
+    lance_dir = tmp_path / 'ext_inputs' / 'records.lance'
+    lance_dir.parent.mkdir(parents=True)
+    tbl = pa.table({'id': [1, 2, 3], 'text': ['a', 'b', 'c']})
+    lance.write_dataset(tbl, str(lance_dir))
+    bind_table(root, 'records', str(lance_dir))
+
+    repo_root = tmp_path
+    from pathlib import Path as _P
+    wt_root = _P(__file__).resolve().parents[1]
+    env = {'PYTHONPATH': str(wt_root), 'PATH': '/usr/bin:/bin'}
+
+    res_alias = subprocess.run(
+        [sys.executable, '-B', '-m', 'demiflow.cli', 'forge', 'input', '--root', str(root), '--table', 'records', '--json'],
+        env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert res_alias.returncode == 0, res_alias.stdout + res_alias.stderr
+    doc = json.loads(res_alias.stdout)
+    assert doc['status'] == 'ok' and doc['version'] == 1 and doc['row_count'] == 3
+    assert 'id' in doc['schema'] and 'text' in doc['schema']
+
+    (root / 'flows' / 'extra_flow.py').write_text(
+        'from demiflow import data\ndef entry():\n    return data.from_items([{"id": 1}]).count()\n',
+        encoding='utf-8',
+    )
+    res_reg = subprocess.run(
+        [sys.executable, '-B', '-m', 'demiflow.cli', 'forge', 'register', '--root', str(root), '--entry', 'flows/extra_flow.py:entry', '--json'],
+        env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert res_reg.returncode == 0, res_reg.stdout + res_reg.stderr
+    ws_doc = json.loads((root / 'workspace.json').read_text(encoding='utf-8'))
+    assert 'flows/extra_flow.py:entry' in ws_doc['entries']

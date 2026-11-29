@@ -22,7 +22,7 @@ FORGE_HOST_FILES = (
     REPO / 'demiflow/forge/host_partition.py',
     REPO / 'demiflow/forge/process.py',
     REPO / 'demiflow/forge/index.py',
-    REPO / 'demiflow/forge/readonly_guard.py',
+    REPO / 'demiflow/forge/runtime/sandbox/readonly_guard.py',
 )
 HOST = REPO / 'demiflow/execution/host'
 SURFACE = ast.literal_eval(ast.parse((HOST / '_surface.py').read_text()).body[1].value)

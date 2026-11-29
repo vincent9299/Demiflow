@@ -5,11 +5,17 @@ import json
 
 import pytest
 
-from demiflow.forge.api_reference import build_reference
-from demiflow.forge.context import build_context, render_context
+from demiflow.forge.runtime.context.sdk import build_reference
+from demiflow.forge.runtime.context import assemble, build_context, render_context
+from demiflow.forge.runtime.context import (
+    Limits,
+    ROLE_DIRS,
+    api_markdown,
+    assemble_context,
+    collect_project_facts,
+    select_apis,
+)
 from demiflow.forge.schema import ForgeError
-from demiflow.forge.bridge.agent_context import assemble
-from demiflow.workbench.conversations.policy import Limits
 
 
 @pytest.fixture(scope='module')
@@ -80,7 +86,8 @@ def test_context_and_workbench_read_same_project_and_protect_paths(tmp_path, ref
 def test_restricted_context_uses_only_the_turns_dependency_read_scope(tmp_path, reference, monkeypatch):
     from click.testing import CliRunner
     from demiflow.cli import main
-    from demiflow.forge.bridge.common import digest
+    from demiflow.forge.runtime.sandbox import read_runtime_config
+    from demiflow.forge.wire import digest
 
     root = tmp_path / 'project'
     root.mkdir()
@@ -120,11 +127,15 @@ def test_restricted_context_uses_only_the_turns_dependency_read_scope(tmp_path, 
     assert set(facts['project_dependencies']['packages']) == {'approved_lib'}
     assert 'denied_paths' not in facts['environment']
     assert 'allowed_read_roots' not in facts['environment']
+    # The in-sandbox caller passes its sandbox binding; runtime.context reads no ambient binding itself.
+    assert set(build_context(root, reference=reference)['project_dependencies']['packages']) == {allowed.name, private.name}
     config.write_text(json.dumps(dict(root=str(root), execution_mode='restricted')))
-    assert build_context(root, reference=reference)['project_dependencies']['packages'] == {}
+    bound = build_context(root, reference=reference, runtime_config=read_runtime_config(root))
+    assert bound['project_dependencies']['packages'] == {}
+    assert bound['environment']['execution_mode'] == 'restricted'
     config.write_text(json.dumps(dict(root=str(tmp_path / 'another-project'), execution_mode='restricted')))
-    with pytest.raises(ForgeError, match='another project.*list_registered_projects'):
-        build_context(root, reference=reference)
+    with pytest.raises(ForgeError, match='another project.*demiflow forge projects'):
+        read_runtime_config(root)
 
 
 def test_skill_and_guide_are_distinct_installable_resources():
@@ -136,6 +147,10 @@ def test_skill_and_guide_are_distinct_installable_resources():
         assert 'demiflow forge ' + command in skill
     for symbol in ('Dataset.fit', 'TrainingRecipe', 'PredictorSpec'):
         assert f'--api demiflow.data:{symbol}' in skill
+    for doc in (skill, guide):
+        assert 'demiflow forge context --root . --api SYM1 --api SYM2' in doc
+        assert 'demiflow forge input --table' in doc
+        assert '盲搜平台源码' in doc
     assert 'DF-05' in guide and 'DF-05' not in skill
     assert '正反例' in guide
     for doc in (skill, guide, review):
@@ -282,3 +297,250 @@ def test_sdk_topic_dynamically_discovers_flow_apis_and_expands_project_used_symb
     rendered = render_context(sdk_ctx)
     assert 'context.model_dir' in rendered  # Live updated TrainingRecipe docstring surfaces automatically
     assert 'demiflow.data:Dataset.map_embeddings' in rendered
+
+
+def test_project_and_rules_meta_decoupled_without_upward_imports():
+    from pathlib import Path
+    import subprocess
+    import sys
+
+    repo = Path(__file__).resolve().parents[1]
+    script = (
+        'import sys\n'
+        'sys.path.insert(0, sys.argv[1])\n'
+        'import demiflow.forge.runtime.context.rules_meta as rm\n'
+        'import demiflow.forge.project as proj\n'
+        'import demiflow.forge.runtime.context as rc\n'
+        'bad = [m for m in sys.modules if any(k in m for k in ('
+        '"pipeline_check", "development", "project_rules", "review", "workbench", "demiflow.execution"))]\n'
+        'assert not bad, bad\n'
+        'assert "data_tools" not in rm.ROLE_DIRS and "data_tools" not in proj.ROLE_DIRS\n'
+        'assert rc.ROLE_DIRS == ("flows", "operators", "prompts", "configs", "workflows")\n'
+    )
+    proc = subprocess.run([sys.executable, '-I', '-B', '-c', script, str(repo)], capture_output=True, text=True, timeout=20)
+    assert proc.returncode == 0, proc.stderr
+    assert 'data_tools' not in ROLE_DIRS
+
+    # Stage-2 zero-hit guard on runtime.context for retired literals (its old facades are deleted).
+    checked_files = list((repo / 'demiflow' / 'forge' / 'runtime' / 'context').glob('*.py'))
+    assert checked_files and not (repo / 'demiflow' / 'forge' / 'context.py').exists()
+    for path in checked_files:
+        content = path.read_text(encoding='utf-8')
+        for retired in ('data_tools', 'dataskill', 'notebook_guidance'):
+            assert retired not in content, f'{retired} found in {path}'
+
+
+def test_multi_symbol_and_related_callback_contracts_reflection(tmp_path, reference, monkeypatch):
+    from dataclasses import dataclass
+    import sys
+    import types
+    from typing import Protocol
+
+    # 1. Multi-symbol select_apis and build_context (comma-separated, list, unqualified names).
+    rows_csv = select_apis(reference, api='Dataset.fit, ModelSelection.predict')
+    assert [r['id'] for r in rows_csv] == ['demiflow.data:Dataset.fit', 'demiflow.data:ModelSelection.predict']
+
+    rows_list = select_apis(
+        reference,
+        apis=['Dataset.reduce_by_key', 'Dataset.map_prompt_async'],
+        maximum=28 * 1024,
+    )
+    assert [r['id'] for r in rows_list] == ['demiflow.data:Dataset.reduce_by_key', 'demiflow.data:Dataset.map_prompt_async']
+
+    ctx_multi = build_context(
+        tmp_path,
+        apis=['Dataset.fit', 'ModelSelection.predict'],
+        reference=reference,
+    )
+    assert [r['id'] for r in ctx_multi['sdk']['apis']] == [
+        'demiflow.data:Dataset.fit',
+        'demiflow.data:ModelSelection.predict',
+    ]
+    multi_md = render_context(ctx_multi)
+    assert '关联公开契约：' in multi_md
+
+    # Base Dataset.fit Markdown includes untruncated trainer callback documentation on TrainingRecipe.
+    base_fit = select_apis(reference, ['Dataset.fit'])
+    base_fit_md = api_markdown(base_fit)
+    assert 'report_snapshot' in base_fit_md and 'reconcile' in base_fit_md and 'model_dir' in base_fit_md
+
+    # 2. P1-2: Each of the 4 callback-bearing APIs attaches public callback contracts automatically
+    #    whether queried with or without module prefix.
+    for query, expected_contract in (
+        ('Dataset.fit', 'demiflow.data:TrainingRecipe'),
+        ('demiflow.data:Dataset.fit', 'demiflow.data:PredictorSpec'),
+        ('ModelSelection.predict', 'demiflow.data:PredictorSpec'),
+        ('Dataset.reduce_by_key', 'callable_port:reducer'),
+        ('Dataset.map_prompt_async', 'demiflow.operator_llm:PromptPack'),
+    ):
+        single = select_apis(reference, api=query)
+        assert len(single) == 1
+        rel_ids = {c['id'] for c in single[0].get('related_contracts', ())}
+        assert expected_contract in rel_ids, (query, rel_ids)
+        md = api_markdown(single)
+        assert expected_contract in md
+
+    # 3. Two-hop reflective extraction across a lazy `demiflow.training` public facade and `TrainingRecipe`
+    #    type annotations (Dataset.fit -> TrainingRecipe -> TrainerProtocol -> FitRequest / ManagedFitContext /
+    #    FitResult / unseeded CheckpointArtifact), with zero hardcoded internal private paths.
+    import demiflow.data as data_mod
+
+    @dataclass(frozen=True)
+    class CheckpointArtifact:
+        """Unseeded 3rd-hop artifact contract referenced by FitResult."""
+        step: int
+        model_format: str
+        files: dict
+
+    @dataclass(frozen=True)
+    class FitRequest:
+        """Public training request passed to trainer(request, context)."""
+        project_id: str
+        inputs: dict
+        semantics: dict
+
+    @dataclass(frozen=True)
+    class FitResult:
+        """Public training result summarizing delivered checkpoints."""
+        instance_id: str
+        fit_key: str
+        snapshots: tuple[CheckpointArtifact, ...]
+        final_step: int
+
+    class ManagedFitContext:
+        """Managed training worker context exposing model_dir and snapshot reporting."""
+        work_dir: str
+        model_dir: str
+
+        def report_snapshot(self, snapshot=None, *, step=None, files=None, resume_files=None):
+            """Report a saved optimizer step checkpoint inside model_dir."""
+
+        def report_progress(self, metrics):
+            """Publish bounded training metrics."""
+
+        def check_cancelled(self):
+            """Raise if the managed training job was cancelled or timed out."""
+
+    class TrainerProtocol(Protocol):
+        """Two-hop callback protocol referenced on TrainingRecipe.trainer."""
+        def __call__(self, request: FitRequest, context: ManagedFitContext) -> FitResult: ...
+
+    lazy_exports = {
+        'FitRequest': FitRequest,
+        'FitResult': FitResult,
+        'ManagedFitContext': ManagedFitContext,
+        'TrainerProtocol': TrainerProtocol,
+        'CheckpointArtifact': CheckpointArtifact,
+    }
+    for cls in lazy_exports.values():
+        cls.__module__ = 'demiflow.training'
+
+    def _lazy_getattr(name):
+        if name not in lazy_exports:
+            raise AttributeError(name)
+        return lazy_exports[name]
+
+    training_mod = types.ModuleType('demiflow.training')
+    training_mod.__all__ = list(lazy_exports)
+    training_mod.__getattr__ = _lazy_getattr  # Simulates lazy _EXPORTS facade
+    monkeypatch.setitem(sys.modules, 'demiflow.training', training_mod)
+    monkeypatch.setitem(data_mod.TrainingRecipe.__annotations__, 'trainer', 'TrainerProtocol')
+
+    fit_rows = select_apis(reference, ['Dataset.fit'])
+    assert len(fit_rows) == 1
+    fit_related = {c['id']: c for c in fit_rows[0]['related_contracts']}
+    for pub_id in (
+        'demiflow.training:ManagedFitContext',
+        'demiflow.training:FitRequest',
+        'demiflow.training:FitResult',
+        'demiflow.training:TrainerProtocol',
+        'demiflow.training:CheckpointArtifact',
+        'demiflow.data:TrainingRecipe',
+        'demiflow.data:PredictorSpec',
+    ):
+        assert pub_id in fit_related, fit_related.keys()
+    assert any(m.startswith('report_snapshot(') for m in fit_related['demiflow.training:ManagedFitContext'].get('members', ()))
+    req_fields = {f['name'] for f in fit_related['demiflow.training:FitRequest'].get('fields', ())}
+    assert {'project_id', 'inputs', 'semantics'} <= req_fields
+    fit_md = api_markdown(fit_rows)
+    for expected_token in ('ManagedFitContext', 'report_snapshot(', 'FitRequest', 'FitResult', 'CheckpointArtifact'):
+        assert expected_token in fit_md
+
+
+def test_collect_project_facts_and_role_based_assemble_context(tmp_path, reference):
+    from demiflow import data
+    from demiflow.forge.project import initialize_project
+    from demiflow.forge.development.check import register_flow
+
+    proj = tmp_path / 'ctx-proj'
+    initialize_project(proj, name='Context Project')
+    (proj / 'flows').mkdir()
+    (proj / 'configs').mkdir()
+    (proj / 'data').mkdir()
+
+    data.from_items([{'id': 1, 'label': 'ok'}, {'id': 2, 'label': 'bad'}]).write_lance(
+        str(proj / 'data' / 'items.lance'), mode='create'
+    )
+    ext_secret = tmp_path / 'ungranted_ext' / 'secret.lance'
+    ext_secret.parent.mkdir(parents=True)
+    data.from_items([{'k': 9}]).write_lance(str(ext_secret), mode='create')
+
+    (proj / 'flows' / 'main.py').write_text(
+        '"""样本清洗主流程。"""\n'
+        'from demiflow import data\n'
+        'def run(*, source, external):\n'
+        '    """清洗并统计有效样本。"""\n'
+        '    return data.read_lance(source["uri"], version=source["version"]).count()\n',
+        encoding='utf-8',
+    )
+    (proj / 'configs' / 'main.json').write_text(
+        json.dumps({
+            'source': {'uri': 'data/items.lance', 'version': 1},
+            'external': {'uri': str(ext_secret), 'version': 1},
+        }),
+        encoding='utf-8',
+    )
+    register_flow(proj, 'flows/main.py:run', params='configs/main.json')
+
+    facts = collect_project_facts(proj, reference=reference, allowed_roots=())
+    assert facts['rules_id']
+    tables = {t['uri']: t for t in facts['input_tables']['items']}
+    assert 'data/items.lance' in tables
+    assert tables['data/items.lance']['row_count'] == 2
+    assert [c['name'] for c in tables['data/items.lance']['columns']] == ['id', 'label']
+    assert '<external>/secret.lance' in tables
+    assert tables['<external>/secret.lance']['status'] == 'outside_read_scope'
+    assert str(ext_secret.parent) not in json.dumps(facts)
+
+    # Developer role: Turn-1 inline overview (P1-1), PATH python/pytest + forge CLI, SKILL.md + authoring guide.
+    dev_ctx = assemble_context(proj, role='developer', goal='新增过滤步骤', reference=reference, allowed_roots=())
+    assert set(dev_ctx) >= {'text', 'facts', 'rules_id', 'guide_digest', 'sdk'}
+    assert '清洗并统计有效样本 | flows/main.py:run' in dev_ctx['text']
+    assert 'data/items.lance' in dev_ctx['text']
+    assert 'python` / `pytest' in dev_ctx['text']
+    assert 'demiflow forge context --root . --api SYM1 --api SYM2' in dev_ctx['text']
+    assert 'pipeline-authoring.md' in dev_ctx['text']
+    for retired in ('notebook_guidance', 'data_tools', 'dataskill'):
+        assert retired not in dev_ctx['text']
+
+    dev_no_overview = assemble_context(proj, role='developer', include_overview=False, reference=reference, allowed_roots=())
+    assert '### 已登记管道' not in dev_no_overview['text']
+
+    # Readonly role: shared project facts + rules + pipeline-review.md for forge.review.
+    ro_ctx = assemble_context(proj, role='readonly', goal='独立评审过滤步骤', reference=reference, allowed_roots=())
+    assert '# Forge Pipeline 评审指南' in ro_ctx['text']
+    assert '清洗并统计有效样本 | flows/main.py:run' in ro_ctx['text']
+    assert ro_ctx['guide_digest'] == ro_ctx['review_guide_digest']
+    assert ro_ctx['guide_digest'] != dev_ctx['guide_digest']
+
+    # Legacy assemble(..., include_overview=True) inlines Turn-1 overview while keeping skill version bound to facts.
+    grant = dict(
+        root=str(proj), kind='pipeline', phase='implementation',
+        writes=[], watch=[], sources=[], non_goals=[], authorization='test',
+    )
+    manifest_inlined, prompt_inlined = assemble(grant, 'task', Limits(), coding=reference, include_overview=True, allowed_roots=())
+    assert '清洗并统计有效样本 | flows/main.py:run' in prompt_inlined
+    assert any(s['source_id'] == 'forge-project-overview' for s in manifest_inlined['sources'])
+    manifest_plain, prompt_plain = assemble(grant, 'task', Limits(), coding=reference, include_overview=False, allowed_roots=())
+    assert not any(s['source_id'] == 'forge-project-overview' for s in manifest_plain['sources'])
+    assert '清洗并统计有效样本 | flows/main.py:run' not in prompt_plain

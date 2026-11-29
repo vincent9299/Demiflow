@@ -37,20 +37,40 @@ def operation(name, root, *, _pass_fds=(), _authority=None, _source_modules=None
     request={"operation":name,"root":str(Path(root).absolute()),"arguments":arguments}
     root = Path(request['root'])
     inspection_reads = ()
+    # Business preview/inspection always runs on the explicit project Python
+    # through forge.runtime.env; it never falls back to the host interpreter.
+    business = name in {'plan_preview', 'native_submission_inspect'}
     if _authority is not None:
         request["bootstrap"] = _authority
     if name in {'plan_preview', 'run_prepare'}:
-        from demiflow.forge.runtime import deployment_modules
+        from demiflow.forge.runtime.env import deployment_modules
         _source_modules = deployment_modules(Path(request['root']))
-    if name == 'plan_preview':
+    if name == 'plan_preview' and _dependencies is None:
         from demiflow.workbench.projects.registry import project_dependencies
         _dependencies = project_dependencies(
             root, authority=_authority, verify_files=True, require_environment=True,
             confined=(sys.platform == 'linux'),
         )
-    if name in {'plan_preview', 'native_submission_inspect'} and _dependencies is not None:
+    if business:
+        if _dependencies is not None:
+            interpreter = _dependencies['environment']['interpreter']
+            request['dependencies'] = _dependencies
+        else:
+            from demiflow.forge.runtime.env import probe_environment, validate_python_executable
+            from demiflow.workbench.projects.registry import project_python_and_scope
+            proj_py, _ = project_python_and_scope(root, authority=_authority)
+            if not proj_py:
+                raise ForgeError(
+                    '当前项目尚未配置显式项目 Python 环境（不回退平台宿主 Python）。请在「项目设置」中指定可执行的项目 Python。',
+                    code='operation_rejected',
+                )
+            validate_python_executable(proj_py)
+            probed = probe_environment(
+                proj_py, {}, strict=True, check_conflicts=False, confined=(sys.platform == 'linux'),
+            )
+            interpreter = probed['interpreter']
+            request['project_environment'] = probed
         request.pop('bootstrap', None)
-        request['dependencies'] = _dependencies
         inspection_reads, request['table_inputs'] = _inspection_inputs(root, request)
     if _source_modules is not None:
         request['source_modules'] = _source_modules
@@ -62,7 +82,7 @@ def operation(name, root, *, _pass_fds=(), _authority=None, _source_modules=None
         # ceilings; reuse the fixed dispatcher, never create a nested worker.
         # All other operations retain their original isolation and admission.
         value=dispatch(request)
-    elif context is not None and _dependencies is None:
+    elif context is not None and not business and _dependencies is None:
         reader,consumer_closed=context
         reusable=not _pass_fds and not os.environ.get('DEMIFLOW_FORGE_PREPARATION_FD') and name in ALLOWED
         if reusable:
@@ -72,12 +92,9 @@ def operation(name, root, *, _pass_fds=(), _authority=None, _source_modules=None
             value=None
     else:value=None
     if value is None:
-        from functools import partial
-        business = name in {'plan_preview', 'native_submission_inspect'} and _dependencies is not None
         python = sys.executable
         if business:
-            from demiflow.forge.runtime import launch_confined_python, verify_interpreter
-            interpreter = _dependencies['environment']['interpreter']
+            from demiflow.forge.runtime.env import launch_confined_python, verify_interpreter
             python = verify_interpreter(interpreter)
         argv = [python, "-I", "-B", str(Path(__file__).resolve())]
         launcher = None
@@ -179,7 +196,7 @@ def dispatch(request):
     from demiflow.forge.table_bindings import make_resolver
     from demiflow.workbench.projects.registry import project_python_and_scope
     table_resolver = make_resolver(ws.table_binding, runs.result_table)
-    if 'dependencies' in request:
+    if 'table_inputs' in request:
         from demiflow.forge.project_bindings import table_reference
 
         def table_resolver(root, control, selector):
@@ -239,10 +256,11 @@ def dispatch(request):
             root, _, _ = load_workspace(root)
             value = table(root, **args)
         elif op == "inspect":
+            from demiflow.forge.runtime.env import binding as dependency_binding
             from demiflow.workbench.projects.workspace import _inspect_flow
 
             _, scope = project_python_and_scope(root, authority=request.get('bootstrap'))
-            value = _inspect_flow(root, table_resolver=table_resolver, **scope, **args)
+            value = _inspect_flow(root, table_resolver=table_resolver, dependencies=dependency_binding(root, **scope), **args)
         elif op == 'plan_preview':
             from demiflow.workbench.graph.preview import preview as compile_preview
             value = compile_preview(root, table_resolver=table_resolver, source_modules=request.get('source_modules'), dependencies=request.get('dependencies'), **args)
@@ -297,18 +315,16 @@ def dispatch(request):
             from demiflow.forge.runs import manager as runs
             value = runs.reconcile_in_worker(root, **args)
         elif op == "status":
+            from functools import partial
+            from demiflow.forge.runtime.env import binding as dependency_binding
             from demiflow.workbench.projects.workspace import _report_status
 
             _, scope = project_python_and_scope(root, authority=request.get('bootstrap'))
-            value = _report_status(root, table_resolver=table_resolver, verify_dependencies=True, **scope, **args)
+            value = _report_status(root, table_resolver=table_resolver,
+                                   dependency_binding=partial(dependency_binding, root, **scope), **args)
         elif op == 'audit_capture':
             from demiflow.workbench.projects.workspace import _capture_change_baseline
             value = _capture_change_baseline(root, **args)
-        elif op == 'audit_scope':
-            from demiflow.workbench.projects.workspace import _check_change_scope
-            if args:
-                raise ValueError('Unknown scope check arguments')
-            value = _check_change_scope(root)
         elif op == 'audit_check':
             from demiflow.workbench.projects.workspace import _audit_check
             _, scope = project_python_and_scope(root, authority=request.get('bootstrap'))
@@ -460,20 +476,27 @@ def main():
     request=json.loads(raw)
     required = {"operation", "root", "arguments"}
     if (type(request) is not dict or not required <= request.keys()
-            or request.keys() - required - {"bootstrap", "source_modules", "dependencies", "table_inputs"}
+            or request.keys() - required - {"bootstrap", "source_modules", "dependencies", "project_environment", "table_inputs"}
             or "source_modules" in request and (
                 request["operation"] not in {"plan_preview", "run_prepare", "native_submission_inspect"}
                 or type(request["source_modules"]) is not dict)):
         raise ValueError("Invalid workspace request")
-    if ('dependencies' in request) != confined or ('table_inputs' in request) != confined:
+    has_env_binding = ('dependencies' in request) or ('project_environment' in request)
+    if (has_env_binding != confined or ('table_inputs' in request) != confined
+            or ('dependencies' in request and 'project_environment' in request)):
         raise ValueError("Project dependency inspection requires the confined worker path")
     if confined:
         if request['operation'] not in {'plan_preview', 'native_submission_inspect'} or 'bootstrap' in request:
             raise ValueError('Only fixed business inspection may use the project worker')
-        from demiflow.forge.runtime import current_environment
-        locked = request['dependencies']
-        if current_environment(locked, check_conflicts=True, strict=True) != locked['environment']:
-            raise ValueError('Project Python changed after dependency verification')
+        from demiflow.forge.runtime.env import current_environment
+        if 'dependencies' in request:
+            locked = request['dependencies']
+            if current_environment(locked, check_conflicts=True, strict=True) != locked['environment']:
+                raise ValueError('Project Python changed after dependency verification')
+        else:
+            expected_env = request['project_environment']
+            if current_environment({}, check_conflicts=False, strict=True) != expected_env:
+                raise ValueError('Project Python changed after interpreter verification')
     prepare_native(analysis_read=request["operation"] in {"analysis_export","analysis_media_export","analysis_media_sources","analysis_source_read","table_profile"}, confined=confined)
     result=dispatch(request)
     sys.stdout.buffer.write(bounded_json(result,9*1024**2))

@@ -143,20 +143,16 @@ def image(row, path, field, base):
 
 def evidence(row, path, field, base):
     from demiflow.forge.io import no_symlinks
-    from demiflow.execution.host.inspection import resolve_local_artifact
     reference = at(row, path)
     validate_reference(reference)
+    base = no_symlinks(Path(base).absolute())
     target = Path(reference['journal_path'])
     target = target if target.is_absolute() else base / target
     roots = [base, *(Path(r) for r in field.get('relocations', []))]
     matches = [root for root in roots if target.is_relative_to(root)]
     if '..' in target.parts or len(matches) != 1:
         raise ForgeError('Evidence must match exactly one declared root')
-    target = base / target.relative_to(matches[0])
-    # Native exact location manifests may relocate a historical file; validate
-    # the resolved target too. No basename or undeclared directory fallback.
-    no_symlinks(target)
-    target = resolve_local_artifact(target)
+    target = (base / target.relative_to(matches[0])).absolute()
     no_symlinks(target)
     if not target.is_relative_to(base) or not target.is_file() or target.stat().st_size > field['max_bytes']:
         raise ForgeError('Historical evidence is outside its declared bounded location')

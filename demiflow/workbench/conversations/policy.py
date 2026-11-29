@@ -1,27 +1,28 @@
 """Explicit deployment grants; independent of registry allow_runs."""
 from __future__ import annotations
 
-from dataclasses import asdict
-from dataclasses import dataclass
 import copy
+from dataclasses import asdict, dataclass
 import math
-from pathlib import Path
 import os
+from pathlib import Path
+from re import fullmatch
 
-from demiflow.workbench.conversations.common import integer
-from demiflow.workbench.conversations.common import plain_path
-from demiflow.workbench.conversations.common import read_file
-from demiflow.workbench.conversations.common import reject
+from demiflow.forge.development import (
+    execution_facts,
+    provider_capabilities,
+    registered_agents,
+    session_private_paths,
+    validate_agent,
+)
 from demiflow.workbench.conversations.common import root_identity
-from demiflow.workbench.conversations.common import safe_path
 from demiflow.workbench.conversations.common import strict_json
-from demiflow.workbench.conversations.common import text
-from demiflow.workbench.conversations.execution import execution_facts
-from demiflow.workbench.conversations.versions import is_qualified
-
-from demiflow.forge.bridge.model_channel import proxy_environment
+from demiflow.forge.io import read_file
+from demiflow.forge.project_io import plain_path, safe_path
+from demiflow.forge.schema import integer, reject, text
 
 POLICY_BYTES = 1024 * 1024
+_ALLOWED_EFFORTS = frozenset({'off', 'low', 'medium', 'high', 'xhigh', 'max'})
 
 
 @dataclass(frozen=True)
@@ -54,11 +55,13 @@ class Limits:
         defaults = asdict(cls())
         if type(value) is not dict or value.keys() - defaults.keys():
             reject('Unknown development resource limit')
-        # Keep the default prompt small; deployments may explicitly reserve a
-        # larger bounded prompt or RSS ceiling for real projects (e.g. ML/PyTorch tests).
-        # turn_seconds=0 disables the wall-clock turn cutoff (per-LLM-call timeouts,
-        # memory/disk/process limits, idle recycling, and manual stop remain enforced).
-        ceilings = {**defaults, 'context_bytes': 512 * 1024, 'rss_bytes': 8 * 1024**3, 'turn_seconds': 86400, 'review_seconds': 3600}
+        ceilings = {
+            **defaults,
+            'context_bytes': 512 * 1024,
+            'rss_bytes': 8 * 1024**3,
+            'turn_seconds': 86400,
+            'review_seconds': 3600,
+        }
         for key, number in value.items():
             integer(number, 0 if key == 'turn_seconds' else 1, ceilings[key])
         result = cls(**value)
@@ -96,10 +99,10 @@ class Deployment:
         self.projects, self.providers = value['projects'], value['providers']
         if type(self.projects) is not dict or not 1 <= len(self.projects) <= 128:
             reject('Configure 1..128 explicitly permitted projects')
-        for key, project in self.projects.items():
-            required = {'root', 'kind', 'phase', 'writes', 'watch', 'sources', 'non_goals', 'authorization'}
-            optional = {'protected', 'python', 'dev_network', 'read_roots', 'dependency_lock'}
-            if type(project) is not dict or not required <= project.keys() or project.keys() - required - optional:
+        for _, project in self.projects.items():
+            req_proj = {'root', 'kind', 'phase', 'writes', 'watch', 'sources', 'non_goals', 'authorization'}
+            opt_proj = {'protected', 'python', 'dev_network', 'read_roots', 'dependency_lock'}
+            if type(project) is not dict or not req_proj <= project.keys() or project.keys() - req_proj - opt_proj:
                 reject('Invalid project development grant')
             if 'dev_network' in project and type(project['dev_network']) is not bool:
                 reject('Configured project dev_network must be a boolean')
@@ -111,7 +114,6 @@ class Deployment:
                     if not p.is_absolute() or '..' in p.parts or p == Path('/'):
                         reject('Configured project read_roots must be specific absolute paths')
             if 'dependency_lock' in project:
-                from re import fullmatch
                 if type(project['dependency_lock']) is not str or not fullmatch('[0-9a-f]{64}', project['dependency_lock']):
                     reject('Invalid legacy project dependency lock')
             if 'python' in project:
@@ -137,7 +139,8 @@ class Deployment:
             for name in ('writes', 'watch', 'sources', 'non_goals'):
                 if type(project[name]) is not list:
                     reject('Scope list must be a list')
-            for goal in project['non_goals']: text(goal, 4096)
+            for goal in project['non_goals']:
+                text(goal, 4096)
             if project['phase'] == 'design' and any(not p.endswith('.md') for p in project['writes']):
                 reject('Design phase permits only explicitly scoped Markdown documents')
             for path in project['writes'] + project['watch'] + project['sources']:
@@ -151,29 +154,34 @@ class Deployment:
             protected = project.get('protected', [])
             if type(protected) is not list:
                 reject('Protected source list must be a list')
-            for name in protected: safe_path(root, name, missing=True)
-        if type(self.providers) is not dict or not 1 <= len(self.providers) <= 2:
-            reject('Configure at most two providers')
+            for name in protected:
+                safe_path(root, name, missing=True)
+
+        if type(self.providers) is not dict or not 1 <= len(self.providers) <= 8:
+            reject('Configure at least one development provider')
+        registered_adapters = set(registered_agents())
         for name, provider in self.providers.items():
-            if name not in {'codex', 'deepseek'} or type(provider) is not dict:
+            if type(name) is not str or not name or type(provider) is not dict:
                 reject('Unsupported provider')
-            required = {'executable', 'version', 'model'}
-            if not required <= provider.keys() or provider.keys() - required - {'model_provider', 'base_url', 'credential_env', 'native_credentials', 'inherit_proxy', 'effort', 'node'}:
+            if name not in registered_adapters:
+                reject('Unsupported provider: ' + name)
+            req_prov = {'executable', 'version', 'model'}
+            opt_prov = {'model_provider', 'base_url', 'credential_env', 'native_credentials', 'inherit_proxy', 'effort', 'node'}
+            if not req_prov <= provider.keys() or provider.keys() - req_prov - opt_prov:
                 reject('Invalid provider configuration')
             if type(provider.get('inherit_proxy', False)) is not bool:
                 reject('Proxy inheritance must be explicitly true or false')
-            path = Path(provider['executable'])
+            path = Path(text(provider['executable'], 2048))
             if not path.is_absolute() or not path.is_file():
                 reject('Provider executable must be an installed absolute path')
-            if not is_qualified(name, provider['version']):
-                reject('Provider version has not been qualified')
+            text(provider['version'], 128)
             text(provider['model'], 128)
+            if 'effort' in provider and provider['effort'] not in _ALLOWED_EFFORTS:
+                reject('Unsupported reasoning effort')
             if provider.get('native_credentials'):
-                if name != 'deepseek' or provider.get('credential_env'):
-                    reject('Native credentials require one explicit DeepSeek authentication source')
+                if provider.get('credential_env'):
+                    reject('Native credentials cannot be combined with credential_env')
                 credential = Path(text(provider['native_credentials'], 2048))
-                # Only metadata is inspected here. The installed CLI resolves
-                # its own credentials; no secret enters our config or database.
                 if not credential.is_absolute() or credential != credential.resolve(strict=True):
                     reject('Native credential reference must be a physical absolute path')
                 info = credential.stat()
@@ -183,26 +191,23 @@ class Deployment:
                     root = Path(project['root'])
                     if root == credential or root in credential.parents:
                         reject('Native credentials must be outside development projects')
-            if name == 'deepseek' and provider.get('model_provider', 'deepseek-official') not in {'deepseek-official', 'deepseek-account'}:
-                reject('Unsupported DeepSeek authentication route')
-            if provider.get('effort', 'xhigh' if name == 'codex' else 'high') not in ({'low', 'medium', 'high', 'xhigh'} if name == 'codex' else {'off', 'low', 'high', 'max'}):
-                reject('Unsupported reasoning effort')
+            validate_agent(name, provider)
 
         self._host_budget()
         self.runtime_partition = self.validate_runtime()
 
     def _host_budget(self):
         b = self.value['host_budget']
-        expected = {'memory_bytes', 'run_memory_bytes', 'other_memory_bytes', 'disk_bytes', 'run_disk_bytes', 'other_disk_bytes', 'device_path'}
+        expected = {
+            'memory_bytes', 'run_memory_bytes', 'other_memory_bytes',
+            'disk_bytes', 'run_disk_bytes', 'other_disk_bytes', 'device_path',
+        }
         if type(b) is not dict or set(b) != expected:
             reject('A fixed run/chat/other host budget partition is required')
         for key in expected - {'device_path'}:
             integer(b[key], 0, 2**60)
         l = self.limits
-        # SQLite rollback can approach database size; provider scratch is sampled.
         self.memory_reservation = l.active * (l.rss_bytes + 64 * 1024**2) + 64 * 1024**2
-        # Bounded policy snapshots, control directory and SQLite metadata have
-        # their own 4 MiB allowance beyond the emergency preallocated reserve.
         self.disk_reservation = 2 * l.database_bytes + l.private_total_bytes + l.control_reserve + 4 * 1024**2
         if b['run_memory_bytes'] + b['other_memory_bytes'] + self.memory_reservation > b['memory_bytes']:
             reject('Combined run/development memory reservation exceeds host partition')
@@ -218,21 +223,29 @@ class Deployment:
     def validate_runtime(self, *, required=False, admit=False):
         domain = self.value.get('runtime_domain')
         if domain is None:
-            if required: reject('Combined service requires an explicit runtime_domain and shared host partition')
+            if required:
+                reject('Combined service requires an explicit runtime_domain and shared host partition')
             return None
         from demiflow.forge import host_partition
         path = Path(text(domain, 2048))
-        if not path.is_absolute() or path != path.resolve(): reject('Runtime domain must be a physical absolute path')
+        if not path.is_absolute() or path != path.resolve():
+            reject('Runtime domain must be a physical absolute path')
         partition = host_partition.load(path, host_partition.policy(path), required=True, admit=admit)
-        configured = partition['value']; device = partition['devices'][partition['development_device']]
+        configured = partition['value']
+        device = partition['devices'][partition['development_device']]
         if str(self.state) != configured['development_state_root']:
             reject('Development state differs from the single fixed host partition owner')
         if (self.memory_reservation > configured['development_memory_bytes'] or
                 self.disk_reservation > configured['development_disk_bytes']):
             reject('Development limits exceed the shared host reservation', 'resource_limit')
-        expected = dict(memory_bytes=configured['memory_bytes'], run_memory_bytes=partition['run_memory_bytes'],
-            other_memory_bytes=configured['other_memory_bytes'], disk_bytes=device['bytes'],
-            run_disk_bytes=partition['run_disk_bytes'], other_disk_bytes=device['other_bytes'])
+        expected = dict(
+            memory_bytes=configured['memory_bytes'],
+            run_memory_bytes=partition['run_memory_bytes'],
+            other_memory_bytes=configured['other_memory_bytes'],
+            disk_bytes=device['bytes'],
+            run_disk_bytes=partition['run_disk_bytes'],
+            other_disk_bytes=device['other_bytes'],
+        )
         if any(self.value['host_budget'][k] != v for k, v in expected.items()):
             reject('Development host budget differs from actual runtime/history partition', 'conflict')
         if Path(self.value['host_budget']['device_path']).stat().st_dev != partition['development_device']:
@@ -241,12 +254,18 @@ class Deployment:
 
     def private_paths(self, *paths):
         """Host-owned locations excluded from project source and dependency reads."""
-        from demiflow.forge.sandbox.policy import default_private_read_paths
-        private = [self.state, *paths, *default_private_read_paths()]
+        private = [
+            self.state,
+            *paths,
+            *session_private_paths(self.providers),
+        ]
         if self.value.get('runtime_domain'):
             private.append(self.value['runtime_domain'])
-        private.extend(config['native_credentials'] for config in self.providers.values()
-                       if config.get('native_credentials'))
+        private.extend(
+            config['native_credentials']
+            for config in self.providers.values()
+            if config.get('native_credentials')
+        )
         return tuple(dict.fromkeys(Path(path).absolute() for path in private))
 
     def explicit_project(self, workspace, identity):
@@ -270,32 +289,61 @@ class Deployment:
 
     def capabilities(self, workspace, root):
         try:
-            project = self.project(workspace, root)
+            self.project(workspace, root)
             permitted = True
         except ValueError:
-            project = {}
             permitted = False
         execution = execution_facts(self.mode)
-        from .model_broker import capabilities as model_capabilities
+
         providers = []
-        for name, config in self.providers.items():
-            model = model_capabilities(name, config)
-            ready = execution['available'] and (self.mode != 'restricted' or model['available'])
-            reason = model['reason'] if self.mode == 'restricted' and not model['available'] else ''
-            providers.append(dict(id=name, version=config['version'], model=config['model'], available=permitted and ready,
+        for described in provider_capabilities(self.providers, mode=self.mode, direct_model=self.direct_model,
+                                               execution=execution):
+            config = self.providers[described['id']]
+            providers.append(dict(
+                id=described['id'],
+                version=config['version'],
+                model=config['model'],
+                available=permitted and described['ready'],
                 **({'effort': config['effort']} if 'effort' in config else {}),
-                compaction='native', input_requests='supported' if name == 'codex' else 'unsupported',
-                history_replay='supported' if name == 'codex' else 'unsupported',
-                reason=reason))
+                compaction=described['compaction'],
+                input_requests=described['input_requests'],
+                history_replay=described['history_replay'],
+                reason=described['reason'],
+            ))
         available = any(p['available'] for p in providers)
-        return dict(format='demiflow_development_chat_v1', enabled=permitted, start=available,
-            conversation_stats=True, multiple_conversations=True, history_replay_api=True, events_include_session=True,
-            prewarm_api=True, direct_model=self.direct_model,
-            notebook_cells=self.mode == 'restricted', notebook_cli=self.mode == 'restricted',
-            mode=self.mode, filesystem_enforcement=execution['filesystem_enforcement'], reason=execution['reason'],
+        return dict(
+            format='demiflow_development_chat_v1',
+            enabled=permitted,
+            start=available,
+            conversation_stats=True,
+            multiple_conversations=True,
+            history_replay_api=True,
+            events_include_session=True,
+            prewarm_api=True,
+            direct_model=self.direct_model,
+            notebook_cells=False,
+            notebook_cli=False,
+            mode=self.mode,
+            filesystem_enforcement=execution['filesystem_enforcement'],
+            reason=execution['reason'],
             providers=providers,
-            limits=asdict(self.limits), host_partition=dict(self.value['host_budget'],
-                development_memory_bytes=self.memory_reservation, development_disk_bytes=self.disk_reservation),
-            guarantees=dict(resource_protection='bytes_and_counts_atomic; process_tree_RSS_and_disk_sampled',
-                            provider_internal_requests='root_turn_transport_max_64' if self.mode == 'restricted' else 'unknown',
-                            cost_cap='unsupported'))
+            limits=asdict(self.limits),
+            host_partition=dict(
+                self.value['host_budget'],
+                development_memory_bytes=self.memory_reservation,
+                development_disk_bytes=self.disk_reservation,
+            ),
+            guarantees=dict(
+                resource_protection='bytes_and_counts_atomic; process_tree_RSS_and_disk_sampled',
+                provider_internal_requests='root_turn_transport_max_64' if self.mode == 'restricted' else 'unknown',
+                cost_cap='unsupported',
+            ),
+        )
+
+
+__all__ = [
+    'Deployment',
+    'Limits',
+    'POLICY_BYTES',
+    'turn_deadline',
+]
