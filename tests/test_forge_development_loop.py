@@ -63,6 +63,10 @@ def test_unchanged_candidate_keeps_its_passing_review_and_anything_else_is_revie
     assert first['status'] == 'passed' and first['basis']['reviewer'] == identity and len(calls) == 1
     kept = review_project(tmp_path, **review, previous=first, reviewer_identity=identity)
     assert (kept['status'], kept['reused_from'], kept['evidence_id']) == ('passed', first['review_id'], first['evidence_id'])
+    # The kept verdict renders and records which review it reuses (it ran no new session).
+    from demiflow.forge.review import render_review, report_events
+    assert f"fixture / deterministic  ·  沿用评审 {first['review_id']}" in render_review(kept)
+    assert dict(report_events(kept))['review.completed']['reused_from'] == first['review_id']
     assert len(calls) == 1
     # A changed requirement or reviewer, a previous verdict that did not pass, or a changed candidate: review again.
     review_project(tmp_path, **dict(review, goal='Keep value exactly'), previous=first, reviewer_identity=identity)

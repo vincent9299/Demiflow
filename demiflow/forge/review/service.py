@@ -488,9 +488,10 @@ def review_project(
             ),
         )
         if (captured['files'] and reviewer_identity is not None and previous is not None
-                and previous.get('status') == 'passed' and previous.get('basis') == report['basis']):
+                and previous.get('status') == 'passed' and previous.get('basis') == report['basis']
+                and isinstance(previous.get('review_id'), str)):
             report.update(status='passed', current=True, complete=True, reviewer=dict(reviewer_identity),
-                          reused_from=previous.get('review_id'))
+                          reused_from=previous['review_id'])
             return report
         if not captured['files']:
             report['gaps'].append('没有可供评审的源码，请选择入口或变更文件。')

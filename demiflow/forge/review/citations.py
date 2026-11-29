@@ -290,7 +290,9 @@ def render_review(report: dict[str, Any]) -> str:
     lines.append(f"范围  {selected}  ·  {len(report.get('sources', ()))} 份材料")
     if 'reviewer' in report:
         agent = report['reviewer']
-        lines.append(f"独立评审  {agent['provider']} / {agent['model']}  ·  {agent['session_id']}")
+        # A reused verdict ran no new session; it names the passing review it keeps.
+        origin = f"沿用评审 {report['reused_from']}" if 'reused_from' in report else agent['session_id']
+        lines.append(f"独立评审  {agent['provider']} / {agent['model']}  ·  {origin}")
     for row in report['findings']:
         level = '需修改' if row['severity'] == 'blocking' else '建议'
         lines.append(f"[{level}] {_source_location(row)} ({row['side']})  {row['impact']}")
@@ -353,6 +355,7 @@ def report_events(report: dict[str, Any]):
             'status',
             'reviewer',
             'review_id',
+            'reused_from',
             'scope',
             'evidence_id',
             'goal',
