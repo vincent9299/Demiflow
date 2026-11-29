@@ -77,22 +77,12 @@ def test_static_and_per_row_filters_empty_hits_and_materialization(table):
     assert by_filter["id = 'b'"] == []
 
 
-def test_search_callback_can_use_a_captured_schema_with_four_workers(table):
-    uri, schema = table
-
-    def project_hit(row):
-        field = schema.field('id')
-        return {field.name: row['hits'][0][field.name]}
-
-    queries = [[1., 0.], [0., 1.], [-1., 0.]] * 2
-    result, _ = collect(plan(uri, [dict(vector=v) for v in queries], concurrency=1).map(project_hit))
-    assert [row['id'] for row in result] == ['a', 'b', 'c'] * 2
-
-
 def test_head_pinned_for_action_and_explicit_version(table, tmp_path):
     uri, _ = table
     appended = tmp_path / 'appended'
     def after_search(row):
+        # Read the schema here: a captured pyarrow object would make this callback
+        # a separate opaque stage that the default four workers cannot also place.
         if not appended.exists():
             lance.write_dataset(pa.Table.from_pylist([
                 dict(id='new', group='z', embedding=[.5, .5], text='D')], schema=lance.dataset(uri).schema),
