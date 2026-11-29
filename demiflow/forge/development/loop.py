@@ -19,6 +19,7 @@ from uuid import uuid4
 
 from ..platform import content_digest
 from ..platform_environment import read_bounded
+from ..project import ASSET_DIRS
 from ..review import MAX_GOAL_BYTES, MAX_REVIEW_CALLS, REVIEW_SECONDS, review_project
 from ..runtime import session as _session_mod
 from ..runtime.session import (
@@ -52,7 +53,7 @@ TURN_OUTPUT_EVENTS = frozenset({
 # 'unconfirmed' (and the legacy 'unknown') never pass: its processes may still write.
 _ASSESSABLE_CLEANUP = frozenset({'complete', 'active'})
 
-_ROOT_OBSERVE_SKIP = frozenset({'workspace.json', 'AGENTS.md', 'PIPELINE_SPEC.md', 'notebooks'})
+_ROOT_OBSERVE_SKIP = frozenset({'workspace.json', 'AGENTS.md', 'PIPELINE_SPEC.md', *ASSET_DIRS})
 _PROTECTED_EXACT = frozenset({'workspace.json', 'AGENTS.md', 'PIPELINE_SPEC.md', '.env', '.env.local'})
 _PROTECTED_PREFIXES = ('.forge', 'packages')
 _DESTRUCTIVE_DATA_TREES = frozenset({'data', 'runs'})
@@ -1195,7 +1196,7 @@ def run_development(store, *, goal, binding, author, reviewer, auto_review=True,
             values = []
             with os.scandir(root) as entries:
                 for entry in entries:
-                    if entry.name.startswith('.') or entry.name in IGNORED_DIRS | {'notebooks'}:
+                    if entry.name.startswith('.') or entry.name in IGNORED_DIRS | set(ASSET_DIRS):
                         continue
                     if len(values) >= 256:
                         raise ForgeError('Author root inventory exceeds budget', code='resource_limit')

@@ -606,7 +606,10 @@ def test_v113_domain_decoupling_and_retired_residue():
         rel = pf.relative_to(repo).as_posix()
         src = pf.read_text(encoding='utf-8').lower()
         for tok in retired_tokens:
-            if tok in src:
+            # Forge names data_tools/ only to exempt that Workbench data-page directory and forbid Flow and
+            # operator code from importing it (ASSET_DIRS and the DF-02 rule text); no other Forge code may.
+            if tok in src and not (tok == 'data_tools' and rel in {'demiflow/forge/project.py',
+                                                                    'demiflow/forge/project_rules.py'}):
                 forge_residue.append(f'{rel}: contains retired token {tok!r}')
     assert not forge_residue, 'demiflow/forge must contain zero retired Notebook/MCP residue:\n' + '\n'.join(forge_residue)
 

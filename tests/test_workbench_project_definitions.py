@@ -174,13 +174,16 @@ def test_invalid_operator_exports_report_the_module(project,declaration):
     assert not any(d['symbol']=='ready' for d in index['definitions'])
 
 
-def test_data_tools_leave_forge_and_the_panel_follows_their_vendored_package(project, tmp_path):
-    """v1.13 (owner decision 2): Forge no longer knows data_tools/. Existing tools move into the vendored
-    source package `data_tools`, so Notebooks keep `from data_tools...` and the read-only panel lists them."""
+def test_data_tools_are_an_exempt_data_page_directory_and_the_panel_follows_a_vendored_package(project, tmp_path):
+    """Owner decision (2026-11-29): data_tools/ belongs to the Workbench data page like notebooks/. Forge exempts
+    it from the layout check and Flow or operator code may not import it; a project that vendors its tools as
+    the `data_tools` package still gets them in the read-only panel."""
     import shutil
     from demiflow.forge.pipeline_check import check_project
     from demiflow.forge.runtime.env import packages
     def stray(): return [d for d in check_project(project)['project_layout']['diagnostics'] if d['path']=='data_tools']
+    def imported(): return [d for d in check_project(project)['project_layout']['diagnostics']
+                            if d['path']=='operators/review_step.py' and 'notebooks/、data_tools/' in d['detail']]
     def listed(): return [(i['path'],i['symbol'],i['module'],i['origin']) for i in definitions.catalog(project,data_tools=True)['definitions']]
     directory=project/'data_tools'
     directory.mkdir()
@@ -189,7 +192,12 @@ def test_data_tools_leave_forge_and_the_panel_follows_their_vendored_package(pro
     assert [d['path'] for d in definitions.catalog(project,data_tools=True)['diagnostics']]==['data_tools/review.py']
     source.write_text('__demiflow_data_tools__ = ["review"]\ndef review():\n    pass\n')
     assert listed()==[('data_tools/review.py','review','data_tools.review','project')]
-    assert [d['rule'] for d in stray()]==['DF-02']
+    assert not stray()
+    (project/'operators').mkdir(exist_ok=True)
+    step=project/'operators'/'review_step.py'
+    step.write_text('from data_tools.review import review\n__demiflow_operators__ = ["review"]\n')
+    assert [d['rule'] for d in imported()]==['DF-02']
+    step.unlink()
     staged=tmp_path/'staged'/'data_tools'
     staged.mkdir(parents=True)
     (staged/'__init__.py').write_text('')

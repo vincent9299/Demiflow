@@ -34,6 +34,7 @@ from .project_rules import (
     _dangling_local_imports,
     _imports_interactive_ui,
     _iter_tree_files,
+    asset_dir_import_diagnostic,
     check_layout,
     check_project_dependencies,
     check_project_hygiene,
@@ -595,6 +596,7 @@ def quick_check_file(root: Path, rel_path: str, *, declared_packages=None) -> li
       - Forbidden internal DemiFlow imports (`demiflow.execution.*`, `demiflow.workbench.*`,
         `demiflow.forge.*`, `demiflow.services.*`) and cross-project sibling imports
       - Interactive UI imports (`IPython`/`ipywidgets`) in `flows/` or `operators/`
+      - Flow or operator imports of Workbench data-page code (`notebooks/`, the data tools directory)
       - Dangling local imports and `pyproject.toml` / `prompts/*.yaml` schema errors
     """
     root_path = Path(root).absolute()
@@ -642,6 +644,9 @@ def quick_check_file(root: Path, rel_path: str, *, declared_packages=None) -> li
                 'DF-02', clean_rel,
                 '算子与数据流模块禁止导入 IPython/ipywidgets 等交互展示库；请将探索界面移入 notebooks/。',
             ))
+        asset_diag = asset_dir_import_diagnostic(root_path, clean_rel)
+        if asset_diag is not None:
+            issues.append(asset_diag)
         if parts[0] in {'flows', 'operators', 'tests'}:
             for lineno, mod_spec in _dangling_local_imports(root_path, target)[:4]:
                 issues.append(diagnostic(

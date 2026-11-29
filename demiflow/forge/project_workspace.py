@@ -18,6 +18,7 @@ from demiflow.forge.platform import bounded_json, content_digest
 from demiflow.forge.platform_environment import read_bounded
 from demiflow.forge.platform_snapshot import build_snapshot, check_snapshot
 from demiflow.forge.project import (
+    ASSET_DIRS,
     FORMAT,
     FORMAT_V2,
     FORMAT_V3,
@@ -473,7 +474,7 @@ def _validate_tree_mutable(root: Path, rel: str, target: Path, *, allow_ipynb_mo
     if not parts or any(p.startswith('.') for p in parts):
         raise ForgeError(f'Protected or hidden path cannot be modified: {rel}', code='operation_rejected')
     top = parts[0]
-    if top in _PROTECTED_TOP_DIRS or top == 'notebooks':
+    if top in _PROTECTED_TOP_DIRS or top in ASSET_DIRS:
         raise ForgeError(f'Protected project directory cannot be modified: {rel}', code='operation_rejected')
     if len(parts) == 1 and top in _PROTECTED_ROOT_FILES:
         raise ForgeError(f'Protected root file cannot be modified: {rel}', code='operation_rejected')
@@ -521,7 +522,7 @@ def run_project_layout(project_root, arguments, *, allowed_roots=None, denied_pa
             raise ForgeError('ensure_dirs requires a non-empty list of standard directory names', code='invalid_request')
         created, existing = [], []
         for item in dirs:
-            if not isinstance(item, str) or item not in (_STANDARD_PROJECT_DIRS | {'notebooks'}):
+            if not isinstance(item, str) or item not in (_STANDARD_PROJECT_DIRS | set(ASSET_DIRS)):
                 raise ForgeError(f'Directory not in standard Forge layout: {item!r}', code='invalid_request')
             target = safe_path(root, item, missing=True)
             if target.exists():
@@ -575,11 +576,11 @@ def run_project_layout(project_root, arguments, *, allowed_roots=None, denied_pa
         dst_rel = dst_path.relative_to(root).as_posix()
         src_parts = Path(src_rel).parts
         dst_parts = Path(dst_rel).parts
-        allowed_dest = _MOVE_DEST_DIRS | {'notebooks'}
+        allowed_dest = _MOVE_DEST_DIRS | set(ASSET_DIRS)
         if len(dst_parts) < 2 or dst_parts[0] not in allowed_dest or any(p.startswith('.') for p in dst_parts):
             raise ForgeError(f'move_path destination must be inside a standard role directory: {dst_rel}', code='invalid_request')
-        if src_parts and src_parts[0] == 'notebooks':
-            raise ForgeError(f'Files already inside notebooks/ cannot be moved out: {src_rel}', code='operation_rejected')
+        if src_parts and src_parts[0] in ASSET_DIRS:
+            raise ForgeError(f'Files already inside {src_parts[0]}/ cannot be moved out: {src_rel}', code='operation_rejected')
         has_nb = src_path.suffix.lower() == '.ipynb' or (
             src_path.is_dir() and any(p.suffix.lower() == '.ipynb' for p in src_path.rglob('*.ipynb'))
         )
