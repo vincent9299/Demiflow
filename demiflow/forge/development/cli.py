@@ -98,7 +98,7 @@ def agent_binding(
 
     info = exe_path.stat()
     private_reads = _all_private_paths({provider: cfg}) if provider in registered else ()
-    home_dir = private_reads[0].resolve() if private_reads else (Path.home() / f'.{provider}').resolve()
+    home_dir = Path(private_reads[0]).resolve() if private_reads else (Path.home() / f'.{provider}').resolve()
     cfg_digest: dict[str, str] = {}
     if not restricted and home_dir.is_dir():
         for cand in sorted(home_dir.glob('*.toml'))[:4]:
@@ -181,7 +181,7 @@ def _run_cli_session(
         py_str = str(project_python.absolute()) if project_python is not None else None
         if py_str:
             from ..runtime.env import validate_python_executable
-            py_str = str(validate_python_executable(py_str))
+            py_str = validate_python_executable(py_str)['path']
         raw_read_roots = tuple(Path(p).resolve() for p in read_roots)
         settings = dict(providers.get(selected_agent) or {})
         review_cfg = _load_review_fallback_config()
@@ -239,7 +239,9 @@ def _run_cli_session(
                 if cfg_file:
                     denied.append(Path(cfg_file).resolve())
             denied.extend(_all_private_paths(providers))
-            forbidden_inputs = tuple(dict.fromkeys((*denied, priv_home, *default_private_read_paths())))
+            forbidden_inputs = tuple(
+                dict.fromkeys(Path(p).resolve(strict=False) for p in (*denied, priv_home, *default_private_read_paths()))
+            )
             if any(root.resolve().is_relative_to(p) or p.is_relative_to(root.resolve()) for p in forbidden_inputs):
                 raise ForgeError('Project source overlaps private author or host settings', code='operation_rejected')
 
@@ -266,23 +268,24 @@ def _run_cli_session(
                 project_python=py_str,
                 extra_paths=adapter_rt,
             )
+            spec_denied = tuple(p for p in forbidden_inputs if p != Path(priv_home).resolve(strict=False))
             author_spec = build_development_sandbox_spec(
                 root,
                 writes=(),
                 protected=(),
                 read_roots=tuple(str(p) for p in raw_read_roots),
                 runtime_paths=rt_paths,
-                denied_paths=forbidden_inputs,
+                denied_paths=spec_denied,
                 private_home=priv_home,
                 kind='pipeline',
                 phase='implementation',
                 readonly=False,
-                notebook_op=False,
                 direct_network=False,
                 seconds=min(86400, max(1, int(timeout))),
             )
             author_cfg = dict(settings)
             author_cfg.setdefault('executable', binding['executable'])
+            author_cfg['_session_home'] = str(priv_home)
             if binding.get('model'):
                 author_cfg.setdefault('model', binding['model'])
         else:
@@ -369,7 +372,7 @@ def _run_cli_session(
                 providers_config=providers,
                 project_python=Path(py_str) if py_str else None,
                 read_roots=raw_read_roots,
-                denied_paths=tuple(Path(p) for p in forbidden_inputs),
+                denied_paths=tuple(Path(p) for p in forbidden_inputs if Path(p) != Path(priv_home).resolve(strict=False)) if execution_mode == 'restricted' else tuple(Path(p) for p in forbidden_inputs),
                 extra_env=extra_env,
                 resume_session_id=session,
                 author_sandbox_spec=author_spec,
@@ -392,7 +395,12 @@ def _run_cli_session(
                     if not acknowledged:
                         acknowledged = True
                         notify({'delivery': 'acknowledged'})
-                    outcome.update(completed=True, acknowledged=True, session=bound_sid)
+                    outcome.update(
+                        completed=True,
+                        acknowledged=True,
+                        session=bound_sid,
+                        authorized_paths=list(turn_res.authorized_paths),
+                    )
                 else:
                     outcome.update(
                         completed=False,

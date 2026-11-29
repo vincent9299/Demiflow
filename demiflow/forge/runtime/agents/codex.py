@@ -628,7 +628,8 @@ class CodexSessionDriver(AgentSessionDriver):
 
     def _developer_instructions(self) -> str:
         base = str(
-            self._config.get('developer_instructions')
+            self._config.get('_developer_instructions')
+            or self._config.get('developer_instructions')
             or self._config.get('system_prompt')
             or ''
         ).strip()
@@ -826,8 +827,223 @@ class CodexSessionDriver(AgentSessionDriver):
                 pass
 
 
+class CodexExecDriver(AgentSessionDriver):
+    """Single-turn JSONL driver for CLI `codex exec [resume <id>] --json ... -`."""
+
+    def __init__(
+        self,
+        process: Any,
+        launch_spec: AgentLaunchSpec,
+        config: dict[str, Any],
+        *,
+        saved_session_id: str | None = None,
+        on_event: Callable[[AgentEvent], None] | None = None,
+    ) -> None:
+        self._process = process
+        self._launch_spec = launch_spec
+        self._config = dict(config)
+        self._session_id: str | None = saved_session_id
+        self._resumed = bool(saved_session_id)
+        self._on_event = on_event
+        self._role: AgentRole = (
+            'readonly' if launch_spec.env.get('DEMIFLOW_AGENT_ROLE') == 'readonly' else 'developer'
+        )
+        self._cancelled = False
+        self._closed = False
+
+    @property
+    def session_id(self) -> str | None:
+        return self._session_id
+
+    def _emit(self, kind: str, payload: dict[str, Any]) -> None:
+        if self._on_event is not None:
+            self._on_event(AgentEvent(kind=kind, payload=payload))
+
+    def start_or_resume(self, *, saved_session_id: str | None = None) -> str:
+        if saved_session_id:
+            self._session_id = str(saved_session_id)
+            self._resumed = True
+        return self._session_id or ''
+
+    def send_turn(
+        self,
+        prompt: str,
+        *,
+        deadline: float | None = None,
+        check_cancel: Callable[[], None] | None = None,
+    ) -> AgentTurnOutput:
+        import selectors
+
+        dev_inst = str(
+            self._config.get('_developer_instructions')
+            or self._config.get('developer_instructions')
+            or self._config.get('system_prompt')
+            or ''
+        ).strip()
+        full_prompt = text(prompt, 512 * 1024)
+        if dev_inst and not self._resumed:
+            full_prompt = f'{dev_inst}\n\n{full_prompt}'
+        if self._role == 'readonly':
+            full_prompt = f'{READONLY_SYSTEM_INSTRUCTIONS}\n\n{full_prompt}'
+
+        stdin = getattr(self._process, 'stdin', None)
+        if stdin is not None:
+            try:
+                stdin.write(full_prompt.encode('utf-8'))
+                stdin.flush()
+            except BrokenPipeError:
+                pass
+            finally:
+                try:
+                    stdin.close()
+                except OSError:
+                    pass
+
+        stdout = getattr(self._process, 'stdout', None)
+        stderr = getattr(self._process, 'stderr', None)
+        sel = selectors.DefaultSelector()
+        if stdout is not None:
+            os.set_blocking(stdout.fileno(), False)
+            sel.register(stdout, selectors.EVENT_READ, 'out')
+        if stderr is not None:
+            os.set_blocking(stderr.fileno(), False)
+            sel.register(stderr, selectors.EVENT_READ, 'err')
+
+        out_buf = bytearray()
+        err_buf = bytearray()
+        answers: list[str] = []
+        changed_files: list[str] = []
+        usage: dict[str, Any] = {}
+        completed = False
+        failed_msg: str | None = None
+        msg_seq = 0
+
+        def _process_line(raw_line: bytes) -> None:
+            nonlocal completed, failed_msg, msg_seq
+            line = raw_line.strip()
+            if not line:
+                return
+            frame = json.loads(line.decode('utf-8'))
+            if not isinstance(frame, dict):
+                raise ForgeError('Codex exec emitted non-object JSONL frame', code='operation_failed')
+            ftype = frame.get('type')
+            if ftype == 'thread.started':
+                tid = frame.get('thread_id') or frame.get('session_id')
+                if isinstance(tid, str) and tid:
+                    self._session_id = tid
+                    self._emit('session.started', {
+                        'session_id': tid,
+                        'agent': 'codex',
+                        'resumed': self._resumed,
+                        'role': self._role,
+                    })
+            elif ftype == 'turn.started':
+                self._emit('item.updated', {'type': 'turn', 'status': 'started'})
+            elif ftype in {'item.started', 'item.completed'}:
+                item = frame.get('item') if isinstance(frame.get('item'), dict) else {}
+                ikind = item.get('type')
+                if ikind in {'agent_message', 'agentMessage', 'message'}:
+                    if ftype == 'item.completed':
+                        msg_seq += 1
+                        txt = str(item.get('text', ''))
+                        answers.append(txt)
+                        self._emit('message.completed', {
+                            'item_id': str(item.get('id') or f'msg-{msg_seq}'),
+                            'text': txt,
+                            'channel': 'answer',
+                        })
+                elif ikind in {'command_execution', 'commandExecution'}:
+                    self._emit(
+                        'tool.started' if ftype == 'item.started' else 'tool.completed',
+                        {k: v for k, v in item.items() if k in {'id', 'type', 'command', 'status', 'exit_code', 'exitCode'}},
+                    )
+                elif ikind in {'file_change', 'fileChange'}:
+                    changes = item.get('changes') if isinstance(item.get('changes'), list) else []
+                    paths = [c.get('path', '') for c in changes if isinstance(c, dict) and c.get('path')]
+                    for p in paths:
+                        if p not in changed_files:
+                            changed_files.append(p)
+                    if ftype == 'item.completed':
+                        self._emit('file.changed', {'paths': paths, 'changes': changes, 'status': 'completed'})
+                else:
+                    self._emit('item.updated', dict(item))
+            elif ftype == 'turn.completed':
+                if isinstance(frame.get('usage'), dict):
+                    usage.update(frame['usage'])
+                    self._emit('usage.observed', dict(usage))
+                completed = True
+                self._emit('turn.completed', {'status': 'completed'})
+            elif ftype in {'turn.failed', 'error'}:
+                err_obj = frame.get('error')
+                failed_msg = str(err_obj.get('message') if isinstance(err_obj, dict) else (err_obj or frame.get('message') or 'Codex exec error'))[:1024]
+                self._emit('error', {'error': failed_msg})
+
+        try:
+            while sel.get_map():
+                if check_cancel is not None:
+                    check_cancel()
+                if deadline is not None and time.time() >= deadline:
+                    self.cancel()
+                    raise TimeoutError('Codex exec turn exceeded deadline')
+                for key, _ in sel.select(timeout=0.05):
+                    try:
+                        chunk = os.read(key.fileobj.fileno(), 65536)  # type: ignore[union-attr]
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        sel.unregister(key.fileobj)
+                        continue
+                    if key.data == 'out':
+                        out_buf.extend(chunk)
+                        while b'\n' in out_buf:
+                            raw_line, _, rest = out_buf.partition(b'\n')
+                            out_buf = bytearray(rest)
+                            _process_line(bytes(raw_line))
+                    else:
+                        if len(err_buf) < 256 * 1024:
+                            err_buf.extend(chunk[:256 * 1024 - len(err_buf)])
+            if out_buf.strip():
+                _process_line(bytes(out_buf))
+        finally:
+            sel.close()
+
+        rc = self._process.wait(timeout=5) if hasattr(self._process, 'wait') else 0
+        if self._cancelled:
+            return AgentTurnOutput(
+                session_id=self._session_id,
+                output_text='\n'.join(answers),
+                changed_files=tuple(changed_files),
+                usage=usage,
+                interrupted=True,
+                raw_result={'status': 'interrupted', 'returncode': rc},
+            )
+        if failed_msg or rc != 0 or not completed or not self._session_id:
+            err_tail = err_buf.decode('utf-8', 'replace').strip()[-400:]
+            detail = failed_msg or err_tail or f'Codex exec exited with status {rc} before turn completion'
+            raise ForgeError(detail, code='operation_failed')
+        return AgentTurnOutput(
+            session_id=self._session_id,
+            output_text='\n'.join(answers),
+            changed_files=tuple(changed_files),
+            usage=usage,
+            interrupted=False,
+            raw_result={'status': 'completed', 'returncode': rc},
+        )
+
+    def cancel(self) -> None:
+        self._cancelled = True
+        if hasattr(self._process, 'terminate'):
+            try:
+                self._process.terminate()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        self._closed = True
+
+
 class CodexAdapter(AgentAdapter):
-    """Pluggable `AgentAdapter` for OpenAI Codex CLI (`app-server`)."""
+    """Pluggable `AgentAdapter` for OpenAI Codex CLI (`app-server` and CLI `exec --json`)."""
 
     name = 'codex'
     capabilities = AgentCapabilities(
@@ -872,18 +1088,30 @@ class CodexAdapter(AgentAdapter):
                 paths.append(node)
         return tuple(paths)
 
+    @staticmethod
+    def _is_exec_mode(config: dict[str, Any]) -> bool:
+        return config.get('protocol') == 'exec' or not config.get('version')
+
     def validate_installation(self, config: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(config, dict):
             reject('Codex configuration must be a mapping', 'invalid_request')
-        for key in ('executable', 'version', 'model'):
-            if not isinstance(config.get(key), str) or not config[key].strip():
-                reject(f'Codex configuration requires non-empty {key}', 'invalid_request')
+        if not isinstance(config.get('executable'), str) or not config['executable'].strip():
+            reject('Codex configuration requires non-empty executable', 'invalid_request')
         exe = Path(config['executable'])
         if not exe.is_absolute() or not exe.is_file():
             reject('Codex executable must be an installed absolute path', 'inspection_incomplete')
-        if not is_qualified(self.name, config['version']):
-            reject('Codex version has not been qualified', 'inspection_incomplete')
-        text(config['model'], 128)
+        exec_mode = self._is_exec_mode(config)
+        if not exec_mode:
+            for key in ('version', 'model'):
+                if not isinstance(config.get(key), str) or not config[key].strip():
+                    reject(f'Codex configuration requires non-empty {key}', 'invalid_request')
+        if config.get('version') is not None:
+            if not isinstance(config['version'], str) or not is_qualified(self.name, config['version']):
+                reject('Codex version has not been qualified', 'inspection_incomplete')
+        if config.get('model') is not None:
+            if not isinstance(config['model'], str) or not config['model'].strip():
+                reject('Codex configuration requires non-empty model', 'invalid_request')
+            text(config['model'], 128)
         effort = config.get('effort', 'xhigh')
         if effort not in {'low', 'medium', 'high', 'xhigh'}:
             reject('Unsupported Codex reasoning effort', 'invalid_request')
@@ -894,8 +1122,8 @@ class CodexAdapter(AgentAdapter):
         return {
             'agent': self.name,
             'executable': str(exe.resolve()),
-            'version': config['version'],
-            'model': config['model'],
+            'version': config.get('version', ''),
+            'model': config.get('model', ''),
         }
 
     def prepare_launch(
@@ -917,7 +1145,9 @@ class CodexAdapter(AgentAdapter):
                 reject('Project Codex configuration requires a reviewed isolated profile')
         if not isinstance(config.get('executable'), str) or not config['executable']:
             reject('Codex configuration requires executable', 'invalid_request')
-        text(config.get('model'), 128)
+        exec_mode = self._is_exec_mode(config)
+        if not exec_mode or config.get('model'):
+            text(config.get('model'), 128)
         if 'version' in config and config['version'] is not None and not is_qualified(self.name, config['version']):
             reject('Codex version has not been qualified', 'inspection_incomplete')
 
@@ -972,9 +1202,8 @@ class CodexAdapter(AgentAdapter):
             shell_env.update(PATH=str(Path(eff_shim)) + ':' + shell_env['PATH'])
 
         values: dict[str, Any] = {
-            'model': clean_cfg['model'],
             'model_reasoning_effort': clean_cfg.get('effort', 'xhigh'),
-            'approval_policy': 'on-request',
+            'approval_policy': 'never' if exec_mode else 'on-request',
             'approvals_reviewer': 'user',
             'sandbox_mode': 'danger-full-access',
             'web_search': 'disabled',
@@ -994,6 +1223,8 @@ class CodexAdapter(AgentAdapter):
             'mcp_servers': {},
             'plugins': {},
         }
+        if clean_cfg.get('model'):
+            values = {'model': clean_cfg['model'], **values}
 
         if clean_cfg.get('base_url') or boundary is not None:
             values['model_provider'] = 'devchat'
@@ -1021,9 +1252,18 @@ class CodexAdapter(AgentAdapter):
                 reject('Configured Codex model credential is unavailable', 'inspection_incomplete')
             env['OPENAI_API_KEY'] = os.environ[cred_name]
 
-        command = [clean_cfg['executable'], 'app-server', '--listen', 'stdio://']
-        for key, value in values.items():
-            command += ['-c', f'{key}={_toml_literal(value)}']
+        if exec_mode:
+            command = [clean_cfg['executable'], 'exec']
+            if clean_cfg.get('_resume_session_id'):
+                command += ['resume', str(clean_cfg['_resume_session_id'])]
+            command += ['--json', '--skip-git-repo-check', '--sandbox', 'danger-full-access']
+            for key, value in values.items():
+                command += ['-c', f'{key}={_toml_literal(value)}']
+            command.append('-')
+        else:
+            command = [clean_cfg['executable'], 'app-server', '--listen', 'stdio://']
+            for key, value in values.items():
+                command += ['-c', f'{key}={_toml_literal(value)}']
 
         return AgentLaunchSpec(
             agent_name=self.name,
@@ -1033,8 +1273,8 @@ class CodexAdapter(AgentAdapter):
             private_home=home,
             private_read_paths=self.default_private_read_paths(clean_cfg),
             runtime_paths=self.runtime_paths(clean_cfg),
-            model=clean_cfg['model'],
-            version=str(clean_cfg.get('version', '')),
+            model=str(clean_cfg.get('model') or ''),
+            version=str(clean_cfg.get('version') or ''),
         )
 
     def create_driver(
@@ -1047,6 +1287,14 @@ class CodexAdapter(AgentAdapter):
         on_event: Callable[[AgentEvent], None] | None = None,
         on_approval: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ) -> AgentSessionDriver:
+        if len(launch_spec.command) >= 2 and launch_spec.command[1] == 'exec':
+            return CodexExecDriver(
+                process,
+                launch_spec,
+                config,
+                saved_session_id=saved_session_id,
+                on_event=on_event,
+            )
         return CodexSessionDriver(
             process,
             launch_spec,

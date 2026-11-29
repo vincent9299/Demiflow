@@ -28,7 +28,7 @@ from demiflow.forge.development import (
     run_development_turn,
 )
 from demiflow.forge.development.state import claim_writer, start_writer, writer_key
-from demiflow.forge.process import process_identity
+from demiflow.forge.process import descendants, process_identity
 from demiflow.forge.runtime import session as _session_mod
 from demiflow.forge.runtime.sandbox import (
     build_development_sandbox_spec,
@@ -38,7 +38,7 @@ from demiflow.forge.runtime.sandbox import (
 from demiflow.forge.runtime.session import ManagedSession, SessionOptions
 from demiflow.forge.runtime.session.contracts import AgentEvent
 from demiflow.forge.schema import ForgeError
-from demiflow.resources.process_observation import descendants, unit_stopped
+from demiflow.resources.process_observation import unit_stopped
 from demiflow.workbench.conversations.common import (
     digest,
     directory_bytes,
@@ -403,6 +403,7 @@ class Service:
 
         config = dict(deployment.providers[provider_name])
         config['_session_home'] = str(provider_home)
+        config['_project_scope'] = dict(project, readonly=readonly)
         proj_py = None if readonly else _effective_project_python(project)
         read_roots = tuple(Path(p) for p in (project.get('read_roots') or ()))
         host_private = tuple(dict.fromkeys((
@@ -425,10 +426,10 @@ class Service:
         sandbox_deadline = 0.0
         if deployment.mode == 'restricted':
             limits = deployment.limits
-            if standby or (not readonly and limits.turn_seconds == 0):
+            if not readonly:
                 spec_seconds = (
-                    0 if (not readonly and limits.turn_seconds == 0)
-                    else min(86400, max(limits.turn_seconds, int(WARM_SANDBOX_SECONDS)))
+                    0 if limits.turn_seconds == 0
+                    else min(86400, max(limits.turn_seconds * 4, int(WARM_SANDBOX_SECONDS)))
                 )
             else:
                 created = turn_created if turn_created is not None else time.time()
@@ -470,7 +471,6 @@ class Service:
                 kind=project.get('kind', 'pipeline'),
                 phase=project.get('phase', 'implementation'),
                 readonly=readonly,
-                notebook_op=False,
                 direct_network=direct_network,
                 active_credential_path=active_cred,
                 extra_protected=extra_protected,
@@ -608,9 +608,8 @@ class Service:
             except Exception:
                 return dict(status='skipped')
 
-            if project['kind'] == 'pipeline':
-                self._ensure_coding_reference()
-            options, sandbox_deadline, _ = self._build_session_options(
+            coding_ref = self._ensure_coding_reference() if project['kind'] == 'pipeline' else None
+            options, sandbox_deadline, prewarm_denied = self._build_session_options(
                 deployment=deployment,
                 policy_path=policy_path,
                 project=project,
@@ -619,6 +618,29 @@ class Service:
                 saved_provider_session=saved_provider_session,
                 standby=True,
             )
+            if not saved_provider_session:
+                try:
+                    from demiflow.forge.context import assemble
+                    prewarm_allowed = (
+                        development_read_scope(project['root'], read_roots=project.get('read_roots'), denied_paths=prewarm_denied)
+                        if project['kind'] == 'pipeline' else None
+                    )
+                    _, prewarm_instructions = assemble(
+                        project,
+                        '',
+                        deployment.limits,
+                        execution_mode=deployment.mode,
+                        input_access=(project['kind'] == 'pipeline'),
+                        coding=coding_ref,
+                        allowed_roots=prewarm_allowed,
+                        denied_paths=prewarm_denied,
+                        delivery_review=(len(deployment.providers) > 1 or bool(deployment.providers)),
+                        previous_review=(self.store.recent_review(target_sid) if (not reserved and project['kind'] == 'pipeline') else None),
+                    )
+                    if prewarm_instructions:
+                        options.agent_config['_developer_instructions'] = prewarm_instructions
+                except Exception:
+                    pass
             self.warm_pool.start_prewarm(
                 session_id=target_sid,
                 workspace=workspace,
@@ -873,7 +895,6 @@ class Service:
             self._controllers[tid] = ctrl
             self.workers[tid] = (ctrl.proc_view, 1)
             turn_fd = fd
-            fd = None
             t = threading.Thread(
                 target=self._run_turn_thread,
                 args=(ctrl, session_row, policy, policy_path, project, unit_ident, turn_fd, coding),
@@ -882,6 +903,7 @@ class Service:
             )
             ctrl.thread = t
             t.start()
+            fd = None
         except BaseException:
             if fd is not None:
                 try:
@@ -1037,6 +1059,7 @@ class Service:
         review_report: dict[str, Any] | None = None
         compaction_meta: dict[str, Any] | None = None
         keep_warm = False
+        worker_claimed = False
 
         try:
             saved_provider_session = session_row.get('provider_session') if self.store.has_dispatched(session_id) else None
@@ -1094,15 +1117,9 @@ class Service:
                     'delivery': 'prepared',
                 })
                 self.notify()
-                context_prompt = (
-                    ctrl.turn_row['text']
-                    if saved_provider_session
-                    else (
-                        f"{context_instructions}\n\n当前请求：\n{ctrl.turn_row['text']}"
-                        if context_instructions
-                        else ctrl.turn_row['text']
-                    )
-                )
+                if not saved_provider_session and context_instructions:
+                    options.agent_config['_developer_instructions'] = context_instructions
+                context_prompt = ctrl.turn_row['text']
 
             if forge_opts.get('origin') == 'forge':
                 if not feedback_current(
@@ -1208,6 +1225,7 @@ class Service:
             )
             sup_pid = ctrl.bind_session(managed_session)
             self.store.claim_worker(tid, ctrl.epoch, unit_ident, process_identity(sup_pid))
+            worker_claimed = True
             self.notify()
 
             bound_payload: dict[str, Any] = {

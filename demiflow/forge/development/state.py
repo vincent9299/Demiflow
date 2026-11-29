@@ -30,6 +30,9 @@ def _private(directory):
 
 def writer_domain():
     """Fixed same-UID domain, deliberately independent of TMPDIR and task state."""
+    domain = os.environ.get('DEMIFLOW_FORGE_DOMAIN')
+    if domain:
+        return _private(Path(domain).resolve() / 'writers')
     return _private(Path('/tmp') / ('demiflow-forge-writers-' + str(os.geteuid())))
 
 

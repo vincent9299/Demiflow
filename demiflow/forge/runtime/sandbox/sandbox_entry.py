@@ -17,7 +17,7 @@ def main():
         raise RuntimeError('Cannot bind namespace launcher to parent')
     if os.getppid() != parent:
         return 1
-    command = ['/usr/bin/unshare', '--user', '--map-root-user', '--pid', '--fork', '--kill-child=SIGKILL']
+    command = ['/usr/bin/unshare', '--user', '--map-root-user']
     if not allow_net:
         command.append('--net')
     command.extend([sys.executable, '-I', '-B', str(Path(__file__).with_name('sandbox_child.py')), *args[1:]])

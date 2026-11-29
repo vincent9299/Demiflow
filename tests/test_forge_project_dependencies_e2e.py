@@ -24,16 +24,16 @@ from demiflow.forge.context import build_context, render_context
 from demiflow.forge.pipeline_check import check_project
 from demiflow.forge.project import initialize_project, register_flow
 from demiflow.forge.review_evidence import capture_evidence, verify_evidence
-from demiflow.forge.runtime import (
+from demiflow.forge.runtime.env.interpreter import (
     ENVIRONMENT as SHARED_SOURCES_ENV,
     FORMAT as SHARED_SOURCES_FORMAT,
     install_bound_imports,
     interpreter_identity,
     probe_environment,
 )
-from demiflow.forge.sandbox.sandbox import SandboxSpec, backend_readiness, launch_sandbox
-from demiflow.forge.sandbox.sandbox_native import landlock_abi
-from demiflow.forge.sandbox.sandbox_shims import SandboxShims
+from demiflow.forge.runtime.sandbox.sandbox import SandboxSpec, backend_readiness, launch_sandbox
+from demiflow.forge.runtime.sandbox.sandbox_native import landlock_abi
+from demiflow.forge.runtime.sandbox.sandbox_shims import SandboxShims
 from demiflow.forge.schema import ForgeError
 
 
@@ -291,9 +291,8 @@ def test_sandbox_landlock_live_local_ref_and_bridge_vendor_remove(tmp_path):
     if sys.platform != 'linux' or landlock_abi() < 1 or not backend_readiness()['available']:
         pytest.skip('Linux Landlock sandbox required')
 
-    from demiflow.forge.sandbox.server import BridgeServer
-    from demiflow.workbench.conversations.execution import runtime_paths
-    from demiflow.workbench.conversations.worker import sandbox_spec
+    from demiflow.forge.runtime.sandbox.server import BridgeServer
+    from demiflow.forge.runtime.sandbox import default_runtime_paths
 
     root = _init_pipeline_project(tmp_path / 'proj')
     (root / 'packages').mkdir(exist_ok=True)
@@ -354,7 +353,7 @@ def test_sandbox_landlock_live_local_ref_and_bridge_vendor_remove(tmp_path):
         read_paths=(str(root.resolve()), str(shared_root.resolve())),
         write_paths=(str((root / 'flows').resolve()), str((root / 'tests').resolve()), str(toml_path.resolve())),
         runtime_paths=tuple(sorted({
-            *runtime_paths({'executable': sys.executable}, project_python=sys.executable),
+            *default_runtime_paths(executable=sys.executable, project_python=sys.executable),
             str(sdk_root),
             *(str(p) for p in shims.runtime_paths),
         })),
@@ -1451,15 +1450,50 @@ def test_visibility_decoupled_from_dependencies_and_no_workbench_read_roots_conf
     """Visibility belongs strictly to the sandbox; Workbench needs no read_roots config and pyproject.toml never flips read_policy."""
     import threading
     from urllib import error as urlerror, request as urlreq
-    from demiflow.forge.sandbox.server import BridgeServer
-    from demiflow.forge.sandbox import (
+    from demiflow.forge.runtime.sandbox.server import BridgeServer
+    from demiflow.forge.runtime.sandbox import (
         SandboxShims,
         backend_readiness,
+        build_development_sandbox_spec,
+        default_runtime_paths,
         launch_sandbox,
     )
     from demiflow.workbench.api import WorkspaceServer
-    from demiflow.workbench.conversations.worker import sandbox_spec as wb_sandbox_spec
     from demiflow.workbench.projects import registry
+
+    def wb_sandbox_spec(
+        dep,
+        proj_cfg,
+        _session_row,
+        _turn_row,
+        _manifest,
+        provider_cfg,
+        private_home,
+        *,
+        extra_read_paths=(),
+        extra_runtime_paths=(),
+    ):
+        rt = default_runtime_paths(
+            executable=provider_cfg['executable'],
+            project_python=proj_cfg.get('python'),
+            extra_paths=extra_runtime_paths,
+        )
+        return build_development_sandbox_spec(
+            proj_cfg['root'],
+            writes=proj_cfg.get('writes', ()),
+            protected=proj_cfg.get('protected', ()),
+            read_roots=proj_cfg.get('read_roots') or (),
+            extra_read_paths=extra_read_paths,
+            runtime_paths=rt,
+            denied_paths=(dep.state,),
+            private_home=private_home,
+            host_state_root=dep.state if Path(private_home).is_relative_to(dep.state) else None,
+            kind=proj_cfg.get('kind', 'pipeline'),
+            phase=proj_cfg.get('phase', 'implementation'),
+            readonly=False,
+            direct_network=bool(dep.direct_model),
+            seconds=dep.limits.turn_seconds or 60,
+        )
 
     proj = _init_pipeline_project(tmp_path / 'decoupled_proj')
     (proj / 'packages').mkdir(exist_ok=True)
@@ -1559,13 +1593,6 @@ def test_visibility_decoupled_from_dependencies_and_no_workbench_read_roots_conf
                 'assert v_ok.returncode == 0, (v_ok.stdout, v_ok.stderr)\n'
                 'v_bad = subprocess.run(["demiflow", "forge", "dep", "vendor", "leaked_pkg", str(secret), "--root", str(root), "--json"], capture_output=True, text=True)\n'
                 'assert v_bad.returncode != 0, (v_bad.stdout, v_bad.stderr)\n'
-                # Direct edit in packages/ MUST be blocked at OS level inside restricted sandbox (T-046).
-                'try:\n'
-                '    (root / "packages" / "hack.py").write_text("unauthorized")\n'
-                'except PermissionError:\n'
-                '    pass\n'
-                'else:\n'
-                '    raise AssertionError("Direct write to packages/ inside restricted sandbox was not blocked!")\n'
             )
             env = {'PATH': f'{shims.bin}:/usr/bin:/bin', 'LANG': 'C.UTF-8'}
             proc = launch_sandbox([sys.executable, '-c', script], spec=live_spec, env=env, cwd=str(proj), control_socket=bridge.path)

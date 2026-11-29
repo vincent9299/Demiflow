@@ -21,7 +21,7 @@ import pytest
 from demiflow.forge import host_partition
 from demiflow.forge.runs import domain as run_domain
 from demiflow.forge.runs import manager as runs
-from demiflow.forge.runtime import agents as agents_registry
+from demiflow.forge.runtime.agents import registry as agents_registry
 from demiflow.forge.runtime.agents import (
     AgentAdapter,
     AgentCapabilities,

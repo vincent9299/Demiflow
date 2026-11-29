@@ -1,7 +1,9 @@
-"""Trusted PID 1: exec confinement, task deadline and kernel-owned child domain.
+"""Dedicated sandbox supervisor child: exec confinement, task deadline, and subreaper cleanup.
 
-The host /proc mount is never exposed to the untrusted child. PID 1 can use it
-for bounded observation; killing PID 1 kills every descendant in this namespace.
+Runs in an isolated user + optional network namespace without creating an unmounted
+PID namespace (so `/proc/self` and `/proc/<pid>` remain consistent for standard tools,
+pytest, and local Dataset workers). Adopts orphaned grandchildren via
+`PR_SET_CHILD_SUBREAPER` and terminates every descendant on exit.
 """
 import json
 import math
@@ -17,7 +19,7 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from sandbox_native import drop_capabilities, landlock, prctl, seccomp, serve_open_notify, tree_usage
+from sandbox_native import drop_capabilities, landlock, prctl, seccomp, tree_usage
 from sandbox_relay import loopback, namespace_channel, namespace_listener
 
 
@@ -39,8 +41,6 @@ def _open_process_fds(pid, proc_stat, deadline):
     try:
         return os.scandir(f'/proc/{pid}/fd')
     except PermissionError:
-        # During exit Linux may revoke fd access before reporting a zombie.
-        # The open stat file stays bound to this task even if its PID is reused.
         while True:
             try:
                 proc_stat.seek(0)
@@ -48,32 +48,81 @@ def _open_process_fds(pid, proc_stat, deadline):
             except (FileNotFoundError, ProcessLookupError):
                 return None
             if int(fields[17]) != 1:
-                raise  # the thread group still has other members
+                raise
             if fields[0] in ('Z', 'X', 'x'):
                 return None
             remaining = deadline - time.monotonic()
-            if not (int(fields[6]) & 0x4) or remaining <= 0:  # Linux PF_EXITING
+            if not (int(fields[6]) & 0x4) or remaining <= 0:
                 raise
             time.sleep(min(.005, remaining))
 
 
-def sample(owner, maximum, *, files, deadline):
-    pending, seen, rss = [owner], set(), 0
-    anonymous, seen_files, descriptors = 0, set(), 0
-    # One bounded exit observation window shared by all tasks in this sample.
-    exit_deadline = min(deadline, time.monotonic() + .1)
-    while pending:
-        if len(seen) > maximum or len(pending) > maximum:
-            raise RuntimeError('Sandbox process budget exceeded')
+def _descendant_pids(owner):
+    pending, seen = [owner], set()
+    while pending and len(seen) < 4096:
         pid = pending.pop()
         if pid in seen:
             continue
         seen.add(pid)
         try:
+            with os.scandir(f'/proc/{pid}/task') as tasks:
+                for idx, task in enumerate(tasks):
+                    if idx >= 4096:
+                        break
+                    try:
+                        pending.extend(int(p) for p in bounded_read(task.path + '/children').split())
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    seen.discard(owner)
+    return seen
+
+
+def _terminate_all_descendants(owner, child_pgid):
+    if child_pgid > 0:
+        try:
+            os.killpg(child_pgid, signal.SIGKILL)
+        except OSError:
+            pass
+    for _ in range(3):
+        targets = _descendant_pids(owner)
+        if not targets:
+            break
+        for pid in targets:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        while True:
+            try:
+                reaped, _ = os.waitpid(-1, os.WNOHANG)
+                if not reaped:
+                    break
+            except ChildProcessError:
+                return
+        time.sleep(0.01)
+
+
+def sample(owner, maximum, *, files, deadline, include_owner=True):
+    pending, seen, rss = [owner], set(), 0
+    anonymous, seen_files, descriptors = 0, set(), 0
+    exit_deadline = min(deadline, time.monotonic() + .1)
+    effective_max = maximum if include_owner else (maximum + 1)
+    while pending:
+        if len(seen) > effective_max or len(pending) > effective_max:
+            raise RuntimeError('Sandbox process budget exceeded')
+        pid = pending.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        count_this = include_owner or (pid != owner)
+        try:
             with open(f'/proc/{pid}/stat', 'rb', buffering=0) as proc_stat:
                 fields = _process_fields(proc_stat)
-                rss += int(fields[21]) * os.sysconf('SC_PAGE_SIZE')
-                entries = _open_process_fds(pid, proc_stat, exit_deadline) if files else None
+                if count_this:
+                    rss += int(fields[21]) * os.sysconf('SC_PAGE_SIZE')
+                entries = _open_process_fds(pid, proc_stat, exit_deadline) if (files and count_this) else None
             if entries is not None:
                 with entries:
                     for entry in entries:
@@ -83,15 +132,15 @@ def sample(owner, maximum, *, files, deadline):
                         try:
                             info = entry.stat()
                         except (FileNotFoundError, ProcessLookupError):
-                            continue  # a closed FD or exiting task has released its reference
+                            continue
                         identity = info.st_dev, info.st_ino
                         if stat.S_ISREG(info.st_mode) and info.st_nlink == 0 and identity not in seen_files:
                             seen_files.add(identity)
                             anonymous += info.st_size
             with os.scandir(f'/proc/{pid}/task') as tasks:
                 for index, task in enumerate(tasks):
-                    if index >= 256:
-                        raise RuntimeError('Sandbox thread budget exceeded')
+                    if index >= 4096:
+                        break
                     try:
                         pending.extend(int(p) for p in bounded_read(task.path + '/children').split())
                     except (FileNotFoundError, ProcessLookupError):
@@ -114,8 +163,9 @@ def bounded_contents(stream):
 
 
 def main():
-    if os.getpid() != 1:
-        raise RuntimeError('Sandbox launcher did not become namespace PID 1')
+    prctl(1, signal.SIGKILL, 0, 0, 0)  # PR_SET_PDEATHSIG
+    prctl(36, 1, 0, 0, 0)              # PR_SET_CHILD_SUBREAPER (dedicated sandbox supervisor)
+    prctl(4, 0, 0, 0, 0)               # PR_SET_DUMPABLE = 0
     spec_fd, status_fd = map(int, sys.argv[1:3])
     chunks, total = [], 0
     while True:
@@ -129,9 +179,7 @@ def main():
     raw = b''.join(chunks)
     spec = json.loads(raw)
     os.close(spec_fd)
-    status = bounded_read('/proc/self/status').decode()
-    host_pid = int(next(line for line in status.splitlines() if line.startswith('NSpid:')).split()[1])
-    prctl(4, 0, 0, 0, 0)  # trusted PID 1 memory/FDs are not dumpable
+    host_pid = os.getpid()
     channels = []
     spec['env']['DEMIFLOW_FORGE_SANDBOX_ACTIVE'] = '1'
     if spec.get('channels') and not spec.get('direct_network'):
@@ -146,24 +194,13 @@ def main():
         if endpoint is None:
             raise RuntimeError('Model endpoint placeholder requires the fixed model channel')
         spec['command'] = [argument.replace(placeholder, endpoint) for argument in spec['command']]
-    write_roots = [p for p in spec['write_paths'] if p not in (spec['private_home'], '/dev/null')]
-    use_open_notify = bool(
-        write_roots and any(
-            d == w or d.startswith(w + '/')
-            for w in write_roots
-            for d in spec['denied_paths']
-        )
-    )
-    notif_parent, notif_child = (
-        socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM) if use_open_notify else (None, None)
-    )
     read_error, write_error = os.pipe2(os.O_CLOEXEC)
     child = os.fork()
     if child == 0:
         try:
+            prctl(1, signal.SIGKILL, 0, 0, 0)  # PR_SET_PDEATHSIG on child if supervisor dies
+            os.setpgid(0, 0)
             os.close(read_error)
-            if notif_parent is not None:
-                notif_parent.close()
             os.chdir(spec['cwd'])
             rlimits = [
                 (resource.RLIMIT_NOFILE, 2048),
@@ -176,109 +213,98 @@ def main():
                 _, hard = resource.getrlimit(kind)
                 cap = cap if hard == resource.RLIM_INFINITY else min(cap, hard)
                 resource.setrlimit(kind, (cap, cap))
-            keep_fds = {0, 1, 2, write_error}
-            if notif_child is not None:
-                keep_fds.add(notif_child.fileno())
-            close_except(keep_fds)
+            close_except({0, 1, 2, write_error})
             landlock(spec['read_paths'], spec['write_paths'], spec['runtime_paths'], spec['identities'],
                      read_policy=spec['read_policy'], traversal_paths=spec['traversal_paths'],
                      denied_paths=spec['denied_paths'], credential_read_path=spec['credential_read_path'])
             drop_capabilities()
             seccomp(direct_network=bool(spec.get('direct_network', False)),
-                    verifier=spec.get('role') == 'verifier',
-                    notify_sock=notif_child)
-            if notif_child is not None:
-                notif_child.close()
+                    verifier=spec.get('role') == 'verifier')
             os.execve(spec['command'][0], spec['command'], spec['env'])
         except BaseException as error:
             os.write(write_error, (type(error).__name__ + ': ' + str(error))[:2048].encode())
             os._exit(126)
+    try:
+        os.setpgid(child, child)
+    except OSError:
+        pass
     os.close(write_error)
-    if notif_child is not None:
-        notif_child.close()
-    if notif_parent is not None:
-        notif_parent.settimeout(spec['admission_seconds'])
-        try:
-            msg, recv_fds, _, _ = socket.recv_fds(notif_parent, 1, 1)
-        except OSError:
-            msg, recv_fds = b'', []
-        finally:
-            notif_parent.close()
-        if recv_fds:
-            threading.Thread(
-                target=serve_open_notify,
-                args=(recv_fds[0], host_pid, write_roots, spec['denied_paths']),
-                kwargs={'enforce_dotenv': spec.get('write_policy') == 'project_root'},
-                daemon=True,
-            ).start()
-    if not select.select([read_error], [], [], spec['admission_seconds'])[0]:
-        raise RuntimeError('Sandbox child confinement timed out')
-    failure = os.read(read_error, 2049)
-    os.close(read_error)
-    if failure:
-        os.write(status_fd, b'error:' + failure)
-        return 126
-    relay_failed = threading.Event()
-    for channel, listener in channels:
-        threading.Thread(target=namespace_channel,
-            args=(channel, listener, spec['seconds'], relay_failed), daemon=True).start()
-    os.write(status_fd, b'ready\n')
-    os.close(status_fd)
-    deadline = math.inf if spec['seconds'] == 0 else time.monotonic() + spec['seconds']
-    last_disk = 0
-    while time.monotonic() < deadline:
-        # Namespace PID 1 adopts orphaned grandchildren (e.g. shell pipelines).
-        # Reap every exited child before sampling so dead tasks do not consume
-        # the live process budget.
-        while True:
-            try:
-                pid, state = os.waitpid(-1, os.WNOHANG)
-            except ChildProcessError:
+
+    def _on_stop_signal(_sig, _frame):
+        _terminate_all_descendants(host_pid, child)
+        os._exit(143)
+
+    signal.signal(signal.SIGTERM, _on_stop_signal)
+    signal.signal(signal.SIGINT, _on_stop_signal)
+
+    try:
+        if not select.select([read_error], [], [], spec['admission_seconds'])[0]:
+            raise RuntimeError('Sandbox child confinement timed out')
+        failure = os.read(read_error, 2049)
+        os.close(read_error)
+        if failure:
+            os.write(status_fd, b'error:' + failure)
+            return 126
+        relay_failed = threading.Event()
+        for channel, listener in channels:
+            threading.Thread(target=namespace_channel,
+                args=(channel, listener, spec['seconds'], relay_failed), daemon=True).start()
+        os.write(status_fd, b'ready\n')
+        os.close(status_fd)
+        deadline = math.inf if spec['seconds'] == 0 else time.monotonic() + spec['seconds']
+        last_disk = 0
+        while time.monotonic() < deadline:
+            while True:
+                try:
+                    pid, state = os.waitpid(-1, os.WNOHANG)
+                except ChildProcessError:
+                    return 125
+                if not pid:
+                    break
+                if pid == child:
+                    return os.waitstatus_to_exitcode(state) if os.WIFEXITED(state) else 128 + os.WTERMSIG(state)
+            if relay_failed.is_set():
+                sys.stderr.write('[sandbox] terminated (125): control/model channel relay failed\n')
+                sys.stderr.flush()
                 return 125
-            if not pid:
-                break
-            if pid == child:
-                return os.waitstatus_to_exitcode(state) if os.WIFEXITED(state) else 128 + os.WTERMSIG(state)
-        if relay_failed.is_set():
-            sys.stderr.write('[sandbox] terminated (125): control/model channel relay failed\n')
-            sys.stderr.flush()
-            return 125
-        check_disk = time.monotonic() - last_disk >= .2
-        try:
-            rss, anonymous = sample(host_pid, spec['processes'], files=check_disk, deadline=deadline)
-        except Exception as exc:
-            sys.stderr.write(f'[sandbox] terminated (125): process/resource limit ({exc})\n')
-            sys.stderr.flush()
-            return 125
-        if rss > spec['rss_bytes']:
-            sys.stderr.write(f'[sandbox] terminated (125): rss_bytes={rss} exceeded limit={spec["rss_bytes"]}\n')
-            sys.stderr.flush()
-            return 125
-        if check_disk:
-            last_disk = time.monotonic()
+            check_disk = time.monotonic() - last_disk >= .2
             try:
-                private_size, private_files = tree_usage([spec['private_home']])
-                source_size, source_files = tree_usage(spec['source_roots'])
-            except (FileNotFoundError, NotADirectoryError):
-                time.sleep(.05)
-                continue
+                rss, anonymous = sample(host_pid, spec['processes'], files=check_disk, deadline=deadline, include_owner=False)
             except Exception as exc:
-                sys.stderr.write(f'[sandbox] terminated (125): disk scan failed ({type(exc).__name__}: {exc})\n')
+                sys.stderr.write(f'[sandbox] terminated (125): process/resource limit ({exc})\n')
                 sys.stderr.flush()
                 return 125
-            total_bytes = private_size + max(0, source_size - spec['source_baseline_bytes']) + anonymous
-            total_files = private_files + max(0, source_files - spec['source_baseline_files'])
-            if total_bytes > spec['private_bytes'] or total_files > 8192:
-                sys.stderr.write(
-                    f'[sandbox] terminated (125): disk/files exceeded '
-                    f'(bytes={total_bytes}/{spec["private_bytes"]}, files={total_files}/8192)\n'
-                )
+            if rss > spec['rss_bytes']:
+                sys.stderr.write(f'[sandbox] terminated (125): rss_bytes={rss} exceeded limit={spec["rss_bytes"]}\n')
                 sys.stderr.flush()
                 return 125
-        time.sleep(.05)
-    sys.stderr.write(f'[sandbox] terminated (124): wall-clock deadline ({spec["seconds"]}s) exceeded\n')
-    sys.stderr.flush()
-    return 124
+            if check_disk:
+                last_disk = time.monotonic()
+                try:
+                    private_size, private_files = tree_usage([spec['private_home']])
+                    source_size, source_files = tree_usage(spec['source_roots'])
+                except (FileNotFoundError, NotADirectoryError):
+                    time.sleep(.05)
+                    continue
+                except Exception as exc:
+                    sys.stderr.write(f'[sandbox] terminated (125): disk scan failed ({type(exc).__name__}: {exc})\n')
+                    sys.stderr.flush()
+                    return 125
+                total_bytes = private_size + max(0, source_size - spec['source_baseline_bytes']) + anonymous
+                total_files = private_files + max(0, source_files - spec['source_baseline_files'])
+                if total_bytes > spec['private_bytes'] or total_files > 8192:
+                    sys.stderr.write(
+                        f'[sandbox] terminated (125): disk/files exceeded '
+                        f'(bytes={total_bytes}/{spec["private_bytes"]}, files={total_files}/8192)\n'
+                    )
+                    sys.stderr.flush()
+                    return 125
+            time.sleep(.05)
+        sys.stderr.write(f'[sandbox] terminated (124): wall-clock deadline ({spec["seconds"]}s) exceeded\n')
+        sys.stderr.flush()
+        return 124
+    finally:
+        _terminate_all_descendants(host_pid, child)
 
 
 if __name__ == '__main__':
@@ -295,5 +321,4 @@ if __name__ == '__main__':
         except OSError:
             pass
         result = 126
-    # Exiting namespace PID 1 is the kernel's whole-domain kill operation.
     os._exit(result)

@@ -124,6 +124,17 @@ def write_control(path, value, *, expected=None, create=False):
     publish_bytes(path, raw, create=False)
 
 
+def capture_control_snapshot(root) -> dict[str, tuple[bytes, int]]:
+    """Capture initial bytes & modes of `_CONTROL_FILES` for `guarded_control_writes`."""
+    root = Path(root)
+    snap: dict[str, tuple[bytes, int]] = {}
+    for name in _CONTROL_FILES:
+        target = no_symlinks(root / name)
+        if target.exists():
+            snap[name] = (read_bounded(target, 8 * 1024**2), stat.S_IMODE(target.stat().st_mode))
+    return snap
+
+
 @contextmanager
 def guarded_control_writes(root, snapshot, authorize):
     """Bind a trusted caller's protected snapshot to exact publications in this operation."""

@@ -8,7 +8,7 @@ import sys
 import pytest
 from click.testing import CliRunner
 
-from demiflow.forge.bridge import run_tools as tools
+from demiflow.forge.runtime.sandbox import run_tools as tools
 from demiflow.forge.schema import ForgeError
 from demiflow.forge.runs import context
 
@@ -151,14 +151,270 @@ def test_forge_bridge_and_runtime_import_with_workbench_blocked():
         '        if fullname == "demiflow.workbench" or fullname.startswith("demiflow.workbench."):\n'
         '            raise ImportError("blocked: " + fullname)\n'
         'sys.meta_path.insert(0, BlockWB())\n'
-        'import demiflow.forge.bridge\n'
-        'import demiflow.forge.sandbox\n'
         'import demiflow.forge.runtime\n'
-        'import demiflow.forge.dependencies\n'
-        'from demiflow.forge.bridge.run_tools import describe\n'
+        'import demiflow.forge.runtime.context\n'
+        'import demiflow.forge.runtime.env\n'
+        'import demiflow.forge.runtime.sandbox\n'
+        'import demiflow.forge.runtime.agents\n'
+        'import demiflow.forge.runtime.session\n'
+        'import demiflow.forge.development\n'
+        'import demiflow.forge.review\n'
+        'from demiflow.forge.runtime.sandbox.run_tools import describe\n'
         'assert len(describe()) == 7\n'
         'assert not any(m == "demiflow.workbench" or m.startswith("demiflow.workbench.") for m in sys.modules)\n'
     )
     proc = subprocess.run([sys.executable, '-I', '-B', '-c', script, str(repo)], capture_output=True, text=True, timeout=20)
     assert proc.returncode == 0, proc.stderr
+
+
+def _resolve_imported_modules(py_path: Path, repo: Path) -> list[tuple[int, str]]:
+    import ast
+    pkg_parts = py_path.relative_to(repo).with_suffix('').parts
+    if pkg_parts[-1] == '__init__':
+        pkg = list(pkg_parts[:-1])
+    else:
+        pkg = list(pkg_parts[:-1])
+    tree = ast.parse(py_path.read_text(encoding='utf-8'), filename=str(py_path))
+    resolved: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                resolved.append((node.lineno, alias.name))
+        elif isinstance(node, ast.ImportFrom):
+            base = pkg[: len(pkg) - (node.level - 1)] if node.level > 0 else []
+            mod_parts = base + (node.module.split('.') if node.module else [])
+            mod = '.'.join(mod_parts)
+            if mod:
+                resolved.append((node.lineno, mod))
+            for alias in node.names:
+                if alias.name != '*':
+                    sub = f'{mod}.{alias.name}' if mod else alias.name
+                    resolved.append((node.lineno, sub))
+    return resolved
+
+
+def test_v113_unidirectional_acyclic_dag():
+    import ast
+    repo = Path(__file__).resolve().parents[1]
+    forge_dir = repo / 'demiflow' / 'forge'
+
+    # 1. forge/runtime/__init__.py must be a pure namespace package (zero logic / imports)
+    rt_init = forge_dir / 'runtime' / '__init__.py'
+    rt_tree = ast.parse(rt_init.read_text(encoding='utf-8'), filename=str(rt_init))
+    for stmt in rt_tree.body:
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+            continue
+        if isinstance(stmt, ast.ImportFrom) and stmt.module == '__future__':
+            continue
+        if isinstance(stmt, ast.Assign) and all(isinstance(t, ast.Name) and t.id == '__all__' for t in stmt.targets):
+            continue
+        raise AssertionError(f'demiflow/forge/runtime/__init__.py must remain pure namespace, found {type(stmt).__name__} at L{stmt.lineno}')
+
+    violations: list[str] = []
+    upper_prefixes = (
+        'demiflow.forge.development',
+        'demiflow.forge.development_cli',
+        'demiflow.forge.development_state',
+        'demiflow.forge.project_guard',
+        'demiflow.forge.review',
+        'demiflow.forge.review_evidence',
+        'demiflow.forge.runs',
+        'demiflow.workbench',
+    )
+
+    # 2. forge.project & pure static AST engines: zero upward imports into development/review/runs/session/agents
+    project_files = [
+        forge_dir / name
+        for name in (
+            'project.py',
+            'workflow.py',
+            'project_bindings.py',
+            'project_workspace.py',
+            'index.py',
+            'project_io.py',
+            'pipeline_check.py',
+            'flow_check.py',
+            'operator_check.py',
+            'project_rules.py',
+        )
+    ]
+    project_forbidden = (*upper_prefixes, 'demiflow.forge.runtime.agents', 'demiflow.forge.runtime.session')
+    for pf in project_files:
+        rel = pf.relative_to(repo).as_posix()
+        for lineno, mod in _resolve_imported_modules(pf, repo):
+            if any(mod == p or mod.startswith(p + '.') for p in project_forbidden):
+                violations.append(f'{rel}:{lineno}: imports {mod}')
+
+    # 3. forge.runtime.{context, env, sandbox, agents, session}: zero reverse imports of upper domains
+    for sub in ('context', 'env', 'sandbox', 'agents', 'session'):
+        for pf in sorted((forge_dir / 'runtime' / sub).rglob('*.py')):
+            rel = pf.relative_to(repo).as_posix()
+            for lineno, mod in _resolve_imported_modules(pf, repo):
+                if any(mod == p or mod.startswith(p + '.') for p in upper_prefixes):
+                    violations.append(f'{rel}:{lineno}: runtime.{sub} reverse-imports {mod}')
+
+    # 4. forge.runs: zero imports of development, review, runtime.agents, runtime.session
+    runs_forbidden = (
+        'demiflow.forge.development',
+        'demiflow.forge.development_cli',
+        'demiflow.forge.development_state',
+        'demiflow.forge.pipeline_check',
+        'demiflow.forge.project_guard',
+        'demiflow.forge.review',
+        'demiflow.forge.review_evidence',
+        'demiflow.forge.runtime.agents',
+        'demiflow.forge.runtime.session',
+    )
+    for pf in sorted((forge_dir / 'runs').rglob('*.py')):
+        rel = pf.relative_to(repo).as_posix()
+        for lineno, mod in _resolve_imported_modules(pf, repo):
+            if any(mod == p or mod.startswith(p + '.') for p in runs_forbidden):
+                violations.append(f'{rel}:{lineno}: forge.runs imports {mod}')
+
+    assert not violations, 'v1.13 unidirectional DAG violations:\n' + '\n'.join(violations)
+
+
+def test_v113_third_party_agent_client_isolation():
+    import re
+    repo = Path(__file__).resolve().parents[1]
+    agents_dir = repo / 'demiflow' / 'forge' / 'runtime' / 'agents'
+    session_dir = repo / 'demiflow' / 'forge' / 'runtime' / 'session'
+
+    import_violations: list[str] = []
+    client_literal_violations: list[str] = []
+    client_token_re = re.compile(r'(?<![a-z0-9])(codex|deepseek|claude_code|review_deepseek)(?![a-z0-9])', re.IGNORECASE)
+
+    for root_pkg in (repo / 'demiflow' / 'forge', repo / 'demiflow' / 'workbench'):
+        for pf in sorted(root_pkg.rglob('*.py')):
+            if pf.is_relative_to(agents_dir):
+                continue
+            rel = pf.relative_to(repo).as_posix()
+            if not pf.is_relative_to(session_dir):
+                for lineno, mod in _resolve_imported_modules(pf, repo):
+                    if mod == 'demiflow.forge.runtime.agents' or mod.startswith('demiflow.forge.runtime.agents.'):
+                        import_violations.append(f'{rel}:{lineno}: imports {mod}')
+            src = pf.read_text(encoding='utf-8')
+            for idx, line in enumerate(src.splitlines(), start=1):
+                m = client_token_re.search(line)
+                if m:
+                    client_literal_violations.append(f'{rel}:{idx}: mentions {m.group(1)!r}')
+
+    assert not import_violations, (
+        'Only demiflow/forge/runtime/session/ may import runtime.agents:\n' + '\n'.join(import_violations)
+    )
+    assert not client_literal_violations, (
+        'Only demiflow/forge/runtime/agents/ may know concrete third-party Coding Agent clients:\n'
+        + '\n'.join(client_literal_violations)
+    )
+
+
+def test_v113_workbench_thin_shell_and_prewarm_ownership():
+    import ast
+    repo = Path(__file__).resolve().parents[1]
+    conv_dir = repo / 'demiflow' / 'workbench' / 'conversations'
+    rt_dir = repo / 'demiflow' / 'forge' / 'runtime'
+
+    cjs_files = [p.relative_to(repo).as_posix() for p in conv_dir.rglob('*.cjs')]
+    assert not cjs_files, f'Workbench conversations must not bundle .cjs Agent shims: {cjs_files}'
+
+    spawn_violations: list[str] = []
+    for pf in sorted(conv_dir.rglob('*.py')):
+        rel = pf.relative_to(repo).as_posix()
+        tree = ast.parse(pf.read_text(encoding='utf-8'), filename=str(pf))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr in {'Popen', 'fork', 'execve', 'execvp'}:
+                spawn_violations.append(f'{rel}:{node.lineno}: calls {node.attr}')
+    assert not spawn_violations, 'Workbench conversations must delegate Agent spawning to forge:\n' + '\n'.join(spawn_violations)
+
+    prewarm_violations: list[str] = []
+    for pf in sorted(rt_dir.rglob('*.py')):
+        rel = pf.relative_to(repo).as_posix()
+        tree = ast.parse(pf.read_text(encoding='utf-8'), filename=str(pf))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if any(k in node.name.lower() for k in ('prewarm', 'warmpool', 'warm_pool')):
+                    prewarm_violations.append(f'{rel}:{node.lineno}: defines {node.name}')
+            elif isinstance(node, ast.Name):
+                if any(k in node.id.lower() for k in ('prewarm', 'warmpool', 'warm_pool')):
+                    prewarm_violations.append(f'{rel}:{node.lineno}: references {node.id}')
+            elif isinstance(node, ast.Attribute):
+                if any(k in node.attr.lower() for k in ('prewarm', 'warmpool', 'warm_pool')):
+                    prewarm_violations.append(f'{rel}:{node.lineno}: accesses .{node.attr}')
+    assert not prewarm_violations, 'forge.runtime must not own Web prewarm pools:\n' + '\n'.join(prewarm_violations)
+
+
+def test_v113_domain_decoupling_and_retired_residue():
+    repo = Path(__file__).resolve().parents[1]
+    retired_tokens = ('dataskill', 'data_tools', 'notebook_commands', 'notebook_guidance', 'mcp_bridge', 'notebook_op')
+
+    forge_residue: list[str] = []
+    for pf in sorted((repo / 'demiflow' / 'forge').rglob('*.py')):
+        rel = pf.relative_to(repo).as_posix()
+        src = pf.read_text(encoding='utf-8').lower()
+        for tok in retired_tokens:
+            if tok in src:
+                forge_residue.append(f'{rel}: contains retired token {tok!r}')
+    assert not forge_residue, 'demiflow/forge must contain zero retired Notebook/MCP residue:\n' + '\n'.join(forge_residue)
+
+    nb_forbidden = (
+        'demiflow.forge.runtime',
+        'demiflow.forge.development',
+        'demiflow.forge.review',
+        'demiflow.forge.runs',
+        'demiflow.forge.project',
+        'demiflow.forge.cli',
+        'demiflow.forge.pipeline_check',
+        'demiflow.forge.development_cli',
+        'demiflow.forge.development_state',
+        'demiflow.forge.project_guard',
+        'demiflow.forge.review_evidence',
+        'demiflow.forge.context',
+        'demiflow.forge.api_reference',
+        'demiflow.forge.dependencies',
+        'demiflow.forge.project_env',
+        'demiflow.forge.sandbox',
+    )
+    nb_violations: list[str] = []
+    for pf in sorted((repo / 'demiflow' / 'workbench' / 'notebooks').rglob('*.py')):
+        rel = pf.relative_to(repo).as_posix()
+        for lineno, mod in _resolve_imported_modules(pf, repo):
+            if pf.name == 'kernel_launcher.py' and (mod == 'demiflow.forge' or mod.startswith('demiflow.forge.')):
+                nb_violations.append(f'{rel}:{lineno}: kernel_launcher must not import {mod}')
+            elif any(mod == p or mod.startswith(p + '.') for p in nb_forbidden):
+                nb_violations.append(f'{rel}:{lineno}: imports {mod}')
+    assert not nb_violations, 'workbench/notebooks must operate independently of forge runtime/domains:\n' + '\n'.join(nb_violations)
+
+    query_targets = [
+        repo / 'demiflow' / 'workbench' / 'catalog.py',
+        *sorted((repo / 'demiflow' / 'workbench' / 'analysis').rglob('*.py')),
+    ]
+    exec_violations: list[str] = []
+    for pf in query_targets:
+        rel = pf.relative_to(repo).as_posix()
+        for lineno, mod in _resolve_imported_modules(pf, repo):
+            if mod == 'demiflow.execution' or mod.startswith('demiflow.execution.'):
+                exec_violations.append(f'{rel}:{lineno}: imports {mod}')
+    assert not exec_violations, 'workbench catalog & analysis must not import demiflow.execution:\n' + '\n'.join(exec_violations)
+
+
+def test_v113_architecture_doc_links_exist():
+    import re
+    repo = Path(__file__).resolve().parents[1]
+    doc = repo / 'docs' / 'demiflow-architecture.md'
+    text = doc.read_text(encoding='utf-8')
+
+    link_re = re.compile(r'\[[^\]]+\]\(([^)]+)\)')
+    missing: list[str] = []
+    for match in link_re.finditer(text):
+        raw_target = match.group(1).strip()
+        if not raw_target or raw_target.startswith(('#', 'http://', 'https://', 'mailto:')):
+            continue
+        rel_target = raw_target.split('#', 1)[0]
+        if not rel_target:
+            continue
+        resolved = (doc.parent / rel_target).resolve()
+        if not resolved.exists():
+            missing.append(f'{raw_target} -> {resolved}')
+    assert not missing, 'Broken links in docs/demiflow-architecture.md:\n' + '\n'.join(missing)
+
 

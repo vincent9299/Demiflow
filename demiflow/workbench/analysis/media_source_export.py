@@ -21,7 +21,7 @@ from demiflow.workbench.analysis.registered_media import source_witness
 from demiflow.workbench.analysis.filesystem_identity import identity
 
 MIB=1024*1024
-CONTROL={'.forge','.git','.codex','.codex-home','.ssh','.config'}
+CONTROL={'.forge','.git','.ssh','.config'}
 
 
 def _file_uri_path(uri):
@@ -57,8 +57,18 @@ def _public_path(root,path):
     # Include the declared base itself and every ancestor within this project,
     # not just the selected file's suffix under that base. For an external
     # resource root, its whole explicit path is checked.
-    parts=path.relative_to(root).parts if path.is_relative_to(root) else path.parts
-    if any(part in CONTROL for part in parts):c.reject('Media declaration cannot use a control directory or descendant',code='operation_rejected')
+    if path.is_relative_to(root):
+        rel_parts=path.relative_to(root).parts
+        if any(part.startswith('.') for part in rel_parts):
+            c.reject('Media declaration cannot use a control directory or descendant',code='operation_rejected')
+        return
+    home=Path.home()
+    if path.is_relative_to(home):
+        home_parts=path.relative_to(home).parts
+        if home_parts and home_parts[0].startswith('.'):
+            c.reject('Media declaration cannot use a control directory or descendant',code='operation_rejected')
+    if any(part in CONTROL or (part.startswith('.') and part.endswith('-home')) for part in path.parts):
+        c.reject('Media declaration cannot use a control directory or descendant',code='operation_rejected')
 
 
 def _open(path):

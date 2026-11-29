@@ -107,7 +107,8 @@ def _public_prompt(raw, *, prompt=None):
     result[container]={name:task(item) for name,item in definitions.items() if type(name) is str and len(name.encode())<=128}
     if container=='tasks':
         result['model']=model(value.get('model'))
-        if value.get('runtime') in {'demiflow','codex'}:result['runtime']=value['runtime']
+        rt_name=value.get('runtime')
+        if isinstance(rt_name,str) and 0<len(rt_name)<=32:result['runtime']=rt_name
     bounded_json(result,60000)
     return result
 

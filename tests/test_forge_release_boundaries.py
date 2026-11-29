@@ -67,11 +67,13 @@ for frame in [{{"type":"thread.started","thread_id":"fixture-session"}},{{"type"
 
 
 def test_default_terminal_requires_the_restricted_backend(tmp_path, monkeypatch):
-    from demiflow.forge import development, sandbox
+    from demiflow.forge import development
+    from demiflow.forge.development import cli as dev_cli_mod
     root = project(tmp_path)
-    monkeypatch.setattr(sandbox, 'backend_readiness', lambda: {'available': False})
+    monkeypatch.setattr(dev_cli_mod, 'backend_readiness', lambda: {'available': False})
     def dispatch(*args, **kwargs):
         pytest.fail('An unavailable isolation backend must stop before author dispatch')
+    monkeypatch.setattr(dev_cli_mod, 'run_development', dispatch)
     monkeypatch.setattr(development, 'run_development', dispatch)
     result = CliRunner().invoke(main, ['forge', 'develop', '--root', str(root), '--state-dir', str(tmp_path / 'state'),
         '--executable', sys.executable, '--python', sys.executable, '--goal', 'check', '--no-review', '--json'])
@@ -80,7 +82,8 @@ def test_default_terminal_requires_the_restricted_backend(tmp_path, monkeypatch)
 
 @pytest.mark.parametrize('limited', [False, True])
 def test_restricted_terminal_network_is_off_without_a_model_channel(tmp_path, monkeypatch, limited):
-    from demiflow.forge import development_cli, sandbox
+    from demiflow.forge.development import cli as dev_cli_mod
+    from demiflow.forge.runtime.session import TurnResult
     root = project(tmp_path)
     declaration = root / 'pyproject.toml'
     declaration.unlink()
@@ -92,14 +95,26 @@ def test_restricted_terminal_network_is_off_without_a_model_channel(tmp_path, mo
     reviewer.write_text(json.dumps({'native_credentials': str(credential)}))
     monkeypatch.setenv('DEMIFLOW_FORGE_REVIEW_CONFIG', str(reviewer))
     seen = []
-    def author(*args, sandbox_spec, channel, **kwargs):
-        assert channel is None
-        assert not declaration.exists()
-        seen.append(sandbox_spec)
-        return dict(kwargs['binding'], completed=True, acknowledged=True, cleanup='complete', session='fixture')
 
-    monkeypatch.setattr(sandbox, 'backend_readiness', lambda: {'available': True})
-    monkeypatch.setattr(development_cli, 'native_author', author)
+    class _FakeSession:
+        def send_turn(self, prompt, *, callbacks=None, timeout_seconds=None):
+            return TurnResult(
+                session_id='fixture',
+                agent_name='codex',
+                model='',
+                output_text='ok',
+            )
+        def close(self):
+            return 'complete'
+
+    def fake_open_author_session(opts, *, callbacks=None, **kwargs):
+        assert opts.model_channel_config is None
+        assert not declaration.exists()
+        seen.append(opts.author_sandbox_spec)
+        return _FakeSession()
+
+    monkeypatch.setattr(dev_cli_mod, 'backend_readiness', lambda: {'available': True})
+    monkeypatch.setattr(dev_cli_mod, 'open_author_session', fake_open_author_session)
     result = CliRunner().invoke(main, ['forge','develop','--root',str(root),'--state-dir',str(tmp_path/'state'),
         '--executable',sys.executable,'--python',sys.executable,'--goal','check','--json',
         *(['--read-root', str(reference)] if limited else [])])
@@ -359,29 +374,34 @@ def test_oversize_opted_in_declaration_reports_its_limit(tmp_path):
     assert result.exit_code != 0 and 'resource_limit' in result.output, result.output
 
 
-@pytest.mark.parametrize('system', ['Linux','Darwin'])
-def test_readonly_notebook_probes_after_confinement(tmp_path, monkeypatch, system):
+@pytest.mark.parametrize('has_python', [True, False])
+def test_readonly_notebook_probes_after_confinement(tmp_path, monkeypatch, has_python):
     from demiflow.workbench.notebooks import kernel_launcher as kernel
     root = project(tmp_path)
-    (root/'pyproject.toml').unlink()
-    config = tmp_path/'kernel.json'
-    cfg = dict(root=str(root), python=sys.executable, code_root=str(Path(__file__).resolve().parents[1]),
-               runtime_dir=str(tmp_path), tmp_dir=str(tmp_path/'temp'), sandbox_mode='readonly', write_paths=['data'])
+    (root / 'pyproject.toml').unlink()
+    config = tmp_path / 'kernel.json'
+    cfg = dict(
+        root=str(root),
+        python=(sys.executable if has_python else ''),
+        code_root=str(Path(__file__).resolve().parents[1]),
+        runtime_dir=str(tmp_path),
+        tmp_dir=str(tmp_path / 'temp'),
+        sandbox_mode='readonly',
+        write_paths=['data'],
+    )
     config.write_text(json.dumps(cfg))
-    monkeypatch.setattr(sys, 'argv', ['kernel_launcher', str(config), str(tmp_path/'connection')])
-    monkeypatch.setattr(kernel.platform, 'system', lambda: system)
+    monkeypatch.setattr(sys, 'argv', ['kernel_launcher', str(config), str(tmp_path / 'connection')])
     events = []
-    monkeypatch.setattr(kernel, '_apply_landlock', lambda **kw: events.append('landlock'))
-    def observe(command, **kwargs):
-        events.append('seatbelt-probe' if command[0] == '/usr/bin/sandbox-exec' else 'probe')
-        return type('Checked', (), {'returncode':0})()
-    monkeypatch.setattr(kernel.subprocess, 'run', observe)
-    monkeypatch.setattr(kernel.os, 'execve', lambda exe, argv, env: events.append('exec'))
-    is_file = Path.is_file
-    monkeypatch.setattr(Path, 'is_file', lambda p: str(p) == '/usr/bin/sandbox-exec' or is_file(p))
+    monkeypatch.setattr(kernel.os, 'execve', lambda exe, argv, env: events.append(('exec', exe)))
+    monkeypatch.setattr(kernel.os, 'execv', lambda exe, argv: events.append(('exec', exe)))
     monkeypatch.chdir(tmp_path)
-    kernel.main()
-    assert events == (['landlock','probe','exec'] if system == 'Linux' else ['seatbelt-probe','exec'])
+    if has_python:
+        kernel.main()
+        assert events and events[-1] == ('exec', str(Path(sys.executable).absolute()))
+    else:
+        with pytest.raises((SystemExit, ValueError, RuntimeError)):
+            kernel.main()
+        assert not events
 
 
 def test_configured_native_author_uses_host_model_channel(tmp_path, monkeypatch):

@@ -297,7 +297,7 @@ def drop_capabilities():
     prctl(38, 1, 0, 0, 0)
 
 
-def seccomp(*, direct_network=False, verifier=False, legacy_truncate_only=False, notify_sock=None):
+def seccomp(*, direct_network=False, verifier=False, legacy_truncate_only=False):
     sec = SECCOMP
     sec.seccomp_init.argtypes = [ctypes.c_uint32]
     sec.seccomp_init.restype = ctypes.c_void_p
@@ -312,7 +312,7 @@ def seccomp(*, direct_network=False, verifier=False, legacy_truncate_only=False,
 
     sec.seccomp_rule_add_array.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int,
                                          ctypes.c_uint, ctypes.POINTER(Compare)]
-    # Default allow (SCMP_ACT_ALLOW = 0x7fff0000) with a minimal high-risk denylist.
+    # Default allow (SCMP_ACT_ALLOW = 0x7fff0000) with a minimal static BPF denylist.
     # libseccomp automatically rejects non-native architectures (i386/x32).
     context = sec.seccomp_init(0x7fff0000)
     if not context:
@@ -320,7 +320,6 @@ def seccomp(*, direct_network=False, verifier=False, legacy_truncate_only=False,
 
     denied = 0x00050000 | errno.EPERM
     enosys = 0x00050000 | errno.ENOSYS
-    notify_act = 0x7fc00000
 
     def rule(name, conditions=(), action=denied, *, optional=False):
         number = sec.seccomp_syscall_resolve_name(name.encode())
@@ -338,13 +337,9 @@ def seccomp(*, direct_network=False, verifier=False, legacy_truncate_only=False,
         #    ftruncate(fd) remains allowed because the kernel enforces FMODE_WRITE on fd.
         rule('truncate', action=denied)
         rule('truncate64', action=denied, optional=True)
-        if notify_sock is not None:
-            for name in ('open', 'openat'):
-                rule(name, action=notify_act)
-        else:
-            for name, position in (('open', 1), ('openat', 2)):
-                mask = os.O_ACCMODE | os.O_TRUNC
-                rule(name, ((position, 7, mask, os.O_RDONLY | os.O_TRUNC),), action=denied)
+        for name, position in (('open', 1), ('openat', 2)):
+            mask = os.O_ACCMODE | os.O_TRUNC
+            rule(name, ((position, 7, mask, os.O_RDONLY | os.O_TRUNC),), action=denied)
         if legacy_truncate_only:
             for name in ('openat2', 'io_uring_setup', 'io_uring_enter', 'io_uring_register'):
                 rule(name, action=enosys)
@@ -369,203 +364,12 @@ def seccomp(*, direct_network=False, verifier=False, legacy_truncate_only=False,
             rule(name, action=enosys)
         rule('fchmodat2', action=enosys, optional=True)
         for name in ('chown', 'fchown', 'lchown', 'fchownat',
+                     'utime', 'utimes', 'futimesat', 'utimensat',
                      'setxattr', 'lsetxattr', 'fsetxattr',
-                     'removexattr', 'lremovexattr', 'fremovexattr'):
+                     'removexattr', 'lremovexattr', 'fremovexattr',
+                     'ptrace', 'process_vm_readv', 'process_vm_writev'):
             rule(name, action=denied, optional=True)
 
         checked(sec.seccomp_load(context), 'seccomp_load')
-        if notify_sock is not None:
-            sec.seccomp_notify_fd.argtypes = [ctypes.c_void_p]
-            sec.seccomp_notify_fd.restype = ctypes.c_int
-            nfd = sec.seccomp_notify_fd(context)
-            if nfd < 0:
-                raise RuntimeError('seccomp notify fd unavailable')
-            try:
-                socket.send_fds(notify_sock, [b'1'], [nfd])
-            finally:
-                os.close(nfd)
     finally:
         sec.seccomp_release(context)
-
-
-def serve_open_notify(notify_fd, host_pid, write_roots, denied_paths, *, enforce_dotenv=False):
-    """Supervisor handler in namespace PID 1 denying `.env*` and `denied_paths` under writable project roots."""
-    sec = SECCOMP
-    sec.seccomp_syscall_resolve_name.argtypes = [ctypes.c_char_p]
-    sec.seccomp_syscall_resolve_name.restype = ctypes.c_int
-    sec.seccomp_notify_alloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p)]
-    sec.seccomp_notify_alloc.restype = ctypes.c_int
-    sec.seccomp_notify_free.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-    sec.seccomp_notify_receive.argtypes = [ctypes.c_int, ctypes.c_void_p]
-    sec.seccomp_notify_receive.restype = ctypes.c_int
-    sec.seccomp_notify_respond.argtypes = [ctypes.c_int, ctypes.c_void_p]
-    sec.seccomp_notify_respond.restype = ctypes.c_int
-
-    class Notif(ctypes.Structure):
-        _fields_ = [('id', ctypes.c_uint64), ('pid', ctypes.c_uint32), ('flags', ctypes.c_uint32),
-                    ('nr', ctypes.c_int32), ('arch', ctypes.c_uint32), ('ip', ctypes.c_uint64),
-                    ('args', ctypes.c_uint64 * 6)]
-
-    class Resp(ctypes.Structure):
-        _fields_ = [('id', ctypes.c_uint64), ('val', ctypes.c_int64),
-                    ('error', ctypes.c_int32), ('flags', ctypes.c_uint32)]
-
-    roots = tuple(os.path.abspath(p) for p in write_roots)
-    masked_exact = set()
-    masked_prefixes = []
-    masked_inodes = set()
-
-    def _record_inode(target):
-        for follow in (False, True):
-            try:
-                info = os.stat(target, follow_symlinks=follow)
-                masked_inodes.add((info.st_dev, info.st_ino))
-            except OSError:
-                pass
-
-    for raw in denied_paths:
-        clean = os.path.abspath(raw)
-        if any(clean == r or clean.startswith(r + '/') for r in roots):
-            masked_exact.add(clean)
-            masked_prefixes.append(clean + '/')
-            _record_inode(clean)
-    if enforce_dotenv:
-        for r in roots:
-            try:
-                with os.scandir(r) as entries:
-                    for entry in entries:
-                        if (entry.name == '.env' or entry.name.startswith('.env.')) and entry.name != '.env.example':
-                            full = os.path.join(r, entry.name)
-                            masked_exact.add(full)
-                            masked_prefixes.append(full + '/')
-                            _record_inode(full)
-            except OSError:
-                pass
-    prefixes = tuple(masked_prefixes)
-    fast_safe_prefixes = tuple(
-        pfx for pfx in ('/usr/', '/lib/', '/lib64/', '/bin/', '/etc/', '/dev/')
-        if not any(r.startswith(pfx) or pfx.startswith(r + '/') for r in roots)
-    )
-    openat_nr = sec.seccomp_syscall_resolve_name(b'openat')
-    ns_to_host = {}
-
-    def _resolve_host_pid(target_ns_pid):
-        cached = ns_to_host.get(target_ns_pid)
-        if cached is not None and os.path.exists(f'/proc/{cached}/status'):
-            return cached
-        pending = [host_pid]
-        seen = set()
-        while pending:
-            cur = pending.pop()
-            if cur in seen or len(seen) > 4096:
-                continue
-            seen.add(cur)
-            try:
-                with open(f'/proc/{cur}/status', 'rb') as f:
-                    for line in f.read(16384).splitlines():
-                        if line.startswith(b'NSpid:'):
-                            parts = line.split()
-                            if len(parts) >= 3:
-                                ns_to_host[int(parts[-1])] = int(parts[1])
-                            break
-                with os.scandir(f'/proc/{cur}/task') as tasks:
-                    for idx, task in enumerate(tasks):
-                        if idx >= 4096:
-                            break
-                        try:
-                            with open(task.path + '/status', 'rb') as tf:
-                                for line in tf.read(16384).splitlines():
-                                    if line.startswith(b'NSpid:'):
-                                        parts = line.split()
-                                        if len(parts) >= 3:
-                                            ns_to_host[int(parts[-1])] = int(parts[1])
-                                        break
-                        except OSError:
-                            pass
-                        try:
-                            with open(task.path + '/children', 'rb') as cf:
-                                pending.extend(int(x) for x in cf.read(16384).split())
-                        except OSError:
-                            pass
-            except OSError:
-                pass
-        return ns_to_host.get(target_ns_pid)
-
-    def _is_masked_path(check_p):
-        if check_p in masked_exact or (prefixes and check_p.startswith(prefixes)):
-            return True
-        if enforce_dotenv:
-            parent = os.path.dirname(check_p)
-            if parent in roots:
-                bname = os.path.basename(check_p)
-                if (bname == '.env' or bname.startswith('.env.')) and bname != '.env.example':
-                    return True
-        return False
-
-    req_p, resp_p = ctypes.c_void_p(), ctypes.c_void_p()
-    if sec.seccomp_notify_alloc(ctypes.byref(req_p), ctypes.byref(resp_p)) != 0:
-        os.close(notify_fd)
-        return
-    req = ctypes.cast(req_p, ctypes.POINTER(Notif))
-    resp = ctypes.cast(resp_p, ctypes.POINTER(Resp))
-    try:
-        while True:
-            ctypes.memset(req_p, 0, ctypes.sizeof(Notif))
-            rc = sec.seccomp_notify_receive(notify_fd, req_p)
-            if rc != 0:
-                if rc == -errno.EINTR or ctypes.get_errno() == errno.EINTR:
-                    continue
-                break
-            is_openat = (req.contents.nr == openat_nr)
-            ptr = req.contents.args[1] if is_openat else req.contents.args[0]
-            flags = req.contents.args[2] if is_openat else req.contents.args[1]
-            dirfd = ctypes.c_int32(req.contents.args[0]).value if is_openat else -100
-            err = 0
-            if (flags & (os.O_ACCMODE | os.O_TRUNC)) == (os.O_RDONLY | os.O_TRUNC):
-                err = errno.EPERM
-            else:
-                hpid = _resolve_host_pid(req.contents.pid)
-                if hpid is not None:
-                    try:
-                        mfd = os.open(f'/proc/{hpid}/mem', os.O_RDONLY | os.O_CLOEXEC)
-                        try:
-                            raw = os.pread(mfd, 4096 - (ptr & 0xfff), ptr)
-                            if b'\0' not in raw:
-                                raw += os.pread(mfd, 4096, ptr + len(raw))
-                        finally:
-                            os.close(mfd)
-                        rel = os.fsdecode(raw.split(b'\0', 1)[0])
-                        if not (fast_safe_prefixes and rel.startswith(fast_safe_prefixes)):
-                            if os.path.isabs(rel):
-                                cand = os.path.abspath(rel)
-                            elif dirfd == -100:
-                                cand = os.path.abspath(os.path.join(os.readlink(f'/proc/{hpid}/cwd'), rel))
-                            else:
-                                cand = os.path.abspath(os.path.join(os.readlink(f'/proc/{hpid}/fd/{dirfd}'), rel))
-                            real = os.path.realpath(cand)
-                            if _is_masked_path(cand) or _is_masked_path(real):
-                                err = errno.EACCES
-                            elif masked_inodes:
-                                for target, follow in ((cand, False), (real, True)):
-                                    try:
-                                        st = os.stat(target, follow_symlinks=follow)
-                                        if (st.st_dev, st.st_ino) in masked_inodes:
-                                            err = errno.EACCES
-                                            break
-                                    except OSError:
-                                        pass
-                    except OSError:
-                        pass
-            ctypes.memset(resp_p, 0, ctypes.sizeof(Resp))
-            resp.contents.id = req.contents.id
-            if err:
-                resp.contents.error = -err
-            else:
-                resp.contents.flags = 1
-            sec.seccomp_notify_respond(notify_fd, resp_p)
-    finally:
-        sec.seccomp_notify_free(req_p, resp_p)
-        try:
-            os.close(notify_fd)
-        except OSError:
-            pass

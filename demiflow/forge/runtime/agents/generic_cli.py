@@ -187,6 +187,14 @@ class GenericCliSessionDriver(AgentSessionDriver):
 
     def _encode_prompt(self, prompt: str) -> bytes:
         raw_prompt = text(prompt, 512 * 1024)
+        dev_inst = str(
+            self._config.get('_developer_instructions')
+            or self._config.get('developer_instructions')
+            or self._config.get('system_prompt')
+            or ''
+        ).strip()
+        if dev_inst and self._turn_seq <= 1:
+            raw_prompt = f'{dev_inst}\n\n{raw_prompt}'
         if self._role == 'readonly' and self._config.get('inject_role_prompt', True):
             raw_prompt = f'{READONLY_SYSTEM_BANNER}\n\n{raw_prompt}'
         if self._input_format == 'jsonl':

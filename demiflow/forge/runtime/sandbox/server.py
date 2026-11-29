@@ -52,8 +52,8 @@ class BridgeServer:
     @staticmethod
     def _control_snapshot(root, snapshot):
         if snapshot is None and root is not None:
-            from demiflow.forge.project_guard import capture_protected_files
-            return capture_protected_files(root)
+            from demiflow.forge.project_io import capture_control_snapshot
+            return capture_control_snapshot(root)
         return snapshot
 
     def finish_turn(self) -> list[str]:
@@ -123,7 +123,7 @@ class BridgeServer:
 
     def dispatch(self, method, params, active):
         from demiflow.forge.project import run_project_layout
-        from demiflow.forge.project_guard import guarded_control_writes
+        from demiflow.forge.project_io import guarded_control_writes
 
         with self.lock:
             if active is None or active is not self.input_access:

@@ -169,6 +169,7 @@ def inspection_inputs(root: Path, parameters: dict):
 
 def _fixed_table_resolver(table_inputs):
     from demiflow.forge import project_workspace as ws
+    from demiflow.forge.project_bindings import table_reference
     from demiflow.forge.schema import ForgeError
     from demiflow.forge.table_bindings import make_resolver
 
@@ -177,7 +178,7 @@ def _fixed_table_resolver(table_inputs):
         item = table_inputs.get(alias)
         if item is None:
             raise ForgeError('Fixed run table input was not admitted for project inspection', code='operation_rejected')
-        return item['control'], ws.dataset_ref(item['control']['reference']), Path(item['path'])
+        return item['control'], table_reference(item['control']), Path(item['path'])
 
     return make_resolver(ws.table_binding, fixed_run_table)
 

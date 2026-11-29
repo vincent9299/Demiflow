@@ -344,7 +344,9 @@ def _audit_hint(root, *, expected_policy):
 
 def set_budgets(root, limits, *, expected):
     root, value, _ = load_workspace(root)
-    if value['format'] not in MODERN_FORMATS or content_digest(value) != expected:
+    manifest = root / 'workspace.json'
+    raw_ws_digest = content_digest(read_control(manifest)) if no_symlinks(manifest).exists() else None
+    if value['format'] not in MODERN_FORMATS or expected not in {content_digest(value), raw_ws_digest}:
         raise ForgeError('Budget policy requires the current workspace-v2 binding')
     effective = limits_with(policy=limits)
     value['budgets'] = dict(limits)

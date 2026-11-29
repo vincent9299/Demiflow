@@ -79,6 +79,7 @@ class TurnResult:
     model: str
     output_text: str
     changed_files: tuple[str, ...] = ()
+    authorized_paths: tuple[str, ...] = ()
     usage: dict[str, Any] = field(default_factory=dict)
     interrupted: bool = False
     cleanup: CleanupStatus = 'active'

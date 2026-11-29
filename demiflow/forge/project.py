@@ -227,7 +227,8 @@ def save_project(root, value, *, expected=None, create=False):
             if exc.code == 'not_found':
                 raise ForgeError('Expected control no longer exists', code='conflict') from exc
             raise
-        if content_digest(current) != expected:
+        raw_digest = content_digest(read_control(manifest)) if no_symlinks(manifest).exists() else None
+        if expected not in {content_digest(current), raw_digest}:
             raise ForgeError('Control changed; refresh before replacing', code='conflict')
     ws_doc = {"name": value["name"], "entries": value.get("entries", {})}
     if "budgets" in value:

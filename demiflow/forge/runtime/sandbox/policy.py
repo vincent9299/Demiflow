@@ -448,7 +448,7 @@ def build_development_sandbox_spec(
         ),
         *(Path(p) if Path(p).is_absolute() else Path(p).absolute() for p in (extra_private_read_paths or ()) if p),
     ]
-    denied_list = [*caller_denied, *auto_private, *private_files]
+    denied_list = [*caller_denied, *auto_private, *([] if project_root_write else private_files)]
 
     for granted_str in authorized_read_roots(
         root_path, read_roots=read_roots, denied_paths=denied_list, private_home=private_home,

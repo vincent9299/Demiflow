@@ -928,7 +928,10 @@ def run_development_turn(
                 callbacks=callbacks,
                 timeout_seconds=timeout_seconds,
             )
-            auth_list = list(authorized_paths() if callable(authorized_paths) else authorized_paths)
+            auth_list = list(dict.fromkeys([
+                *(authorized_paths() if callable(authorized_paths) else authorized_paths),
+                *(getattr(last_turn_result, 'authorized_paths', ()) or ()),
+            ]))
             end_violations = enforce_protected_files(root_path, protected_snapshot, authorized=auth_list)
             if end_violations and on_violation is not None:
                 on_violation(end_violations)
@@ -1223,8 +1226,13 @@ def run_development(store, *, goal, binding, author, reviewer, auto_review=True,
                     authorized_writes = apply_control_writes(
                         root, control_path, state['id'] + '-' + str(state['round']), guarded
                     )
+                merged_authorized = list(dict.fromkeys([
+                    *(authorized_writes or ()),
+                    *(result.get('authorized_paths') or ()),
+                ]))
+                result = {k: v for k, v in result.items() if k != 'authorized_paths'}
                 state['author'] = result
-                state['protected_violations'] = enforce_protected_files(root, guarded, authorized=authorized_writes)
+                state['protected_violations'] = enforce_protected_files(root, guarded, authorized=merged_authorized)
                 if not result.get('completed') or result['cleanup'] != 'complete':
                     state.update(
                         phase='unknown' if state.get('delivery') == 'sending' else 'finished',

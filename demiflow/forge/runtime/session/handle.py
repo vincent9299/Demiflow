@@ -6,12 +6,13 @@ check/review policy and zero Web warm-pool (`prewarm` is owned elsewhere).
 """
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import math
 import os
 from pathlib import Path
 import secrets
 import shutil
+import stat
 import tempfile
 import threading
 import time
@@ -563,6 +564,7 @@ class _ManagedAgentSession(ManagedSession):
             model=self._model_name,
             output_text=output_text,
             changed_files=tuple(merged_files),
+            authorized_paths=tuple(bridge_paths),
             usage=merged_usage,
             interrupted=interrupted,
             cleanup=cleanup,
@@ -675,6 +677,37 @@ class _ManagedAgentSession(ManagedSession):
         return cleanup
 
 
+def _validate_agent_home(home: Path, adapter: AgentAdapter, executable: str | None) -> None:
+    """Reject untrusted symlinks or special files in a persistent agent HOME before adapter preparation."""
+    info = home.lstat()
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise ValueError('Provider private HOME contains a link alias or non-directory')
+    os.chmod(home, 0o700)
+    pending = [home]
+    scanned = 0
+    while pending:
+        cur = pending.pop()
+        with os.scandir(cur) as entries:
+            for entry in entries:
+                scanned += 1
+                if scanned > 65536:
+                    raise ForgeError('Provider private HOME exceeds entry scan budget', code='resource_limit')
+                st = entry.stat(follow_symlinks=False)
+                child = Path(entry.path)
+                rel = child.relative_to(home)
+                if stat.S_ISLNK(st.st_mode):
+                    target = child.readlink()
+                    resolved_target = (child.parent / target).resolve(strict=False)
+                    if not adapter.is_internal_helper_symlink(rel, resolved_target, executable):
+                        raise ValueError(f'Provider private HOME contains an unexpected link alias: {rel}')
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    pending.append(child)
+                elif not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                    raise ValueError(f'Provider private HOME contains an unsupported entry or link alias: {rel}')
+    shutil.rmtree(home / 'tmp', ignore_errors=True)
+
+
 def open_session(
     options: SessionOptions,
     callbacks: SessionCallbacks | None = None,
@@ -702,8 +735,15 @@ def open_session(
 
     temp_root = Path(tempfile.mkdtemp(prefix='demiflow-session-'))
     os.chmod(temp_root, 0o700)
-    agent_home = temp_root / 'home'
-    agent_home.mkdir(mode=0o700)
+    custom_home_raw = cfg.get('_session_home')
+    if isinstance(custom_home_raw, (str, Path)) and str(custom_home_raw).strip():
+        agent_home = Path(custom_home_raw).absolute()
+        if not agent_home.exists():
+            agent_home.mkdir(parents=True, mode=0o700, exist_ok=True)
+        _validate_agent_home(agent_home, adapter, cfg.get('executable'))
+    else:
+        agent_home = temp_root / 'home'
+        agent_home.mkdir(mode=0o700)
     host_ctrl_dir = temp_root / 'host'
     host_ctrl_dir.mkdir(mode=0o700)
     input_scratch = host_ctrl_dir / 'input-scratch'
@@ -779,6 +819,8 @@ def open_session(
         else:
             model_boundary = None
             launch_cfg = dict(cfg)
+        if options.resume_session_id:
+            launch_cfg['_resume_session_id'] = str(options.resume_session_id)
 
         extra_bridge = {
             k: v for k, v in (options.bridge_handlers or {}).items()
@@ -864,18 +906,45 @@ def open_session(
             for bad_key in _FORBIDDEN_SANDBOX_ENV_KEYS:
                 spawn_env.pop(bad_key, None)
             if options.role == 'developer':
-                spec = build_development_sandbox_spec(
-                    project_root,
-                    read_roots=options.read_roots,
-                    extra_read_paths=shims.read_paths,
-                    runtime_paths=rt_paths,
-                    denied_paths=effective_denied,
-                    private_home=launch_spec.private_home,
-                    readonly=False,
-                    direct_network=bool(options.direct_network),
-                    active_credential_path=active_cred,
-                    seconds=0,
-                )
+                if isinstance(options.author_sandbox_spec, SandboxSpec):
+                    base_spec = options.author_sandbox_spec
+                    priv_res = Path(launch_spec.private_home).resolve(strict=False)
+                    state_res = (
+                        Path(base_spec.host_state_root).resolve(strict=False)
+                        if base_spec.host_state_root is not None else None
+                    )
+                    merged_denied = tuple(sorted({
+                        *base_spec.denied_paths,
+                        *(
+                            str(Path(p).absolute())
+                            for p in effective_denied
+                            if Path(p).resolve(strict=False) != priv_res
+                            and not (
+                                priv_res.is_relative_to(Path(p).resolve(strict=False))
+                                and (state_res is None or Path(p).resolve(strict=False) != state_res)
+                            )
+                        ),
+                    }))
+                    spec = replace(
+                        base_spec,
+                        read_paths=tuple(sorted({*base_spec.read_paths, *(str(p) for p in shims.read_paths)})),
+                        runtime_paths=tuple(sorted({*base_spec.runtime_paths, *rt_paths})),
+                        denied_paths=merged_denied,
+                        private_home=str(launch_spec.private_home),
+                    )
+                else:
+                    spec = build_development_sandbox_spec(
+                        project_root,
+                        read_roots=options.read_roots,
+                        extra_read_paths=shims.read_paths,
+                        runtime_paths=rt_paths,
+                        denied_paths=effective_denied,
+                        private_home=launch_spec.private_home,
+                        readonly=False,
+                        direct_network=bool(options.direct_network),
+                        active_credential_path=active_cred,
+                        seconds=0,
+                    )
             else:
                 readonly_denied = (*default_private_read_paths(), *effective_denied)
                 readonly_reads = (
@@ -894,6 +963,7 @@ def open_session(
                 spec = build_review_sandbox_spec(
                     options.author_sandbox_spec if isinstance(options.author_sandbox_spec, SandboxSpec) else None,
                     private_home=launch_spec.private_home,
+                    project_root=project_root,
                     seconds=review_seconds,
                     extra_runtime_paths=rt_paths,
                     extra_read_paths=readonly_reads,

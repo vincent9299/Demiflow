@@ -888,7 +888,8 @@ class DeepSeekSessionDriver(AgentSessionDriver):
 
     def _initial_system_prompt(self) -> str:
         base = str(
-            self._config.get('developer_instructions')
+            self._config.get('_developer_instructions')
+            or self._config.get('developer_instructions')
             or self._config.get('system_prompt')
             or ''
         ).strip()

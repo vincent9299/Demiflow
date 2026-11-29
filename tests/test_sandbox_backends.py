@@ -1490,7 +1490,7 @@ def test_seccomp_minimal_blacklist_allows_ftruncate_symlink_and_denies_path_trun
     assert readonly.read_text(encoding='utf-8') == 'immutable-data'
 
 
-def test_project_root_dev_mode_denies_dotenv_reads_allows_dotenv_example_and_removes_client_hardcoding(tmp_path, monkeypatch):
+def test_project_root_dev_mode_protects_dotenv_denies_host_secrets_and_removes_client_hardcoding(tmp_path, monkeypatch):
     from demiflow.forge.runtime.sandbox import (
         build_development_sandbox_spec,
         build_sandbox_spec,
@@ -1506,6 +1506,8 @@ def test_project_root_dev_mode_denies_dotenv_reads_allows_dotenv_example_and_rem
     monkeypatch.setenv('CODEX_HOME', str(fake_home / '.codex'))
     monkeypatch.setenv('DSH_HOME', str(fake_home / '.dsh'))
     custom_agent_priv = tmp_path / 'custom-agent-secrets'
+    custom_agent_priv.mkdir()
+    (custom_agent_priv / 'auth.json').write_text('{"token":"host-secret"}\n', encoding='utf-8')
 
     base_priv = default_private_read_paths()
     assert not any('.codex' in str(p) or '.dsh' in str(p) for p in base_priv)
@@ -1516,7 +1518,7 @@ def test_project_root_dev_mode_denies_dotenv_reads_allows_dotenv_example_and_rem
     proj.mkdir()
     (proj / '.env').write_text('REAL_API_KEY=sk-live-secret\n', encoding='utf-8')
     (proj / '.env.local').write_text('LOCAL_SECRET=hidden\n', encoding='utf-8')
-    (proj / '.env.sample').write_text('SAMPLE_SECRET=also-denied\n', encoding='utf-8')
+    (proj / '.env.sample').write_text('SAMPLE_SECRET=also-protected\n', encoding='utf-8')
     (proj / '.env.example').write_text('REAL_API_KEY=\n', encoding='utf-8')
     home = tmp_path / 'dev_home'
     home.mkdir(mode=0o700)
@@ -1529,41 +1531,61 @@ def test_project_root_dev_mode_denies_dotenv_reads_allows_dotenv_example_and_rem
         seconds=20,
     )
     assert spec.write_policy == 'project_root'
-    assert str((proj / '.env').resolve()) in spec.denied_paths
-    assert str((proj / '.env.local').resolve()) in spec.denied_paths
-    assert str((proj / '.env.sample').resolve()) in spec.denied_paths
-    assert str((proj / '.env.example').resolve()) not in spec.denied_paths
+    assert str((proj / '.env').resolve()) in spec.protected_paths
+    assert str((proj / '.env.local').resolve()) in spec.protected_paths
+    assert str((proj / '.env.sample').resolve()) in spec.protected_paths
+    assert str((proj / '.env.example').resolve()) not in spec.protected_paths
+    assert str((proj / '.env').resolve()) not in spec.denied_paths
     assert str(custom_agent_priv.resolve()) in spec.denied_paths
+
+    ro_spec = build_development_sandbox_spec(
+        proj,
+        private_home=home,
+        readonly=True,
+        extra_private_read_paths=(custom_agent_priv,),
+        runtime_paths=default_runtime_paths(project_python=sys.executable),
+        seconds=20,
+    )
+    assert ro_spec.read_policy == 'scoped'
+    assert str((proj / '.env').resolve()) in ro_spec.denied_paths
+    assert str((proj / '.env.local').resolve()) in ro_spec.denied_paths
+    assert str((proj / '.env.sample').resolve()) in ro_spec.denied_paths
+    assert str((proj / '.env.example').resolve()) not in ro_spec.denied_paths
 
     if not backend_readiness()['available']:
         pytest.skip('Linux Landlock sandbox unavailable')
 
     script = (
         'import os, pathlib, sys\n'
-        'proj = pathlib.Path(sys.argv[1])\n'
+        'proj, host_priv = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])\n'
         'assert (proj / ".env.example").read_text() == "REAL_API_KEY=\\n"\n'
+        'assert pathlib.Path("/proc/self/cgroup").read_text()\n'
+        'assert pathlib.Path(f"/proc/{os.getpid()}/stat").read_text()\n'
         '(proj / "flows").mkdir()\n'
         '(proj / "flows" / "pipeline.py").write_text("X = 1\\n")\n'
         'assert (proj / "flows" / "pipeline.py").read_text() == "X = 1\\n"\n'
-        'os.link(proj / ".env", proj / "hl_env")\n'
-        '(proj / "sl_env").symlink_to(proj / ".env")\n'
-        'for denied_target in (proj / ".env", proj / ".env.local", proj / ".env.sample", proj / "hl_env", proj / "sl_env"):\n'
+        'for denied_target in (host_priv / "auth.json",):\n'
         '    try:\n'
         '        denied_target.read_text()\n'
-        '        raise RuntimeError(f"Secret file was readable: {denied_target}")\n'
+        '        raise RuntimeError(f"Host secret file was readable: {denied_target}")\n'
         '    except OSError:\n'
         '        pass\n'
-        'print("DOTENV_DENIED_OK")\n'
+        'try:\n'
+        '    (proj.parent / "outside_write.txt").write_text("bad")\n'
+        '    raise RuntimeError("Outside write was allowed")\n'
+        'except OSError:\n'
+        '    pass\n'
+        'print("DEV_FENCE_OK")\n'
     )
     proc = launch_sandbox(
-        ['/usr/bin/python3', '-I', '-B', '-c', script, str(proj)],
+        ['/usr/bin/python3', '-I', '-B', '-c', script, str(proj), str(custom_agent_priv)],
         spec=spec,
         env={'PATH': '/usr/bin:/bin'},
         cwd=str(proj),
     )
     out, err = proc.communicate(timeout=15)
     assert proc.returncode == 0, f'out={out!r} err={err!r}'
-    assert out.strip() == b'DOTENV_DENIED_OK'
+    assert out.strip() == b'DEV_FENCE_OK'
     assert (proj / '.env').read_text(encoding='utf-8') == 'REAL_API_KEY=sk-live-secret\n'
 
 

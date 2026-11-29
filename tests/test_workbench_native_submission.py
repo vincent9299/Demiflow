@@ -87,7 +87,7 @@ def test_nested_package_preview_and_managed_run_use_same_sources(root):
 
 def test_shared_source_preview_and_run_pin_explicit_modules(root, monkeypatch):
     from demiflow.workbench.graph.preview import preview
-    from demiflow.forge.runtime import ENVIRONMENT, FORMAT
+    from demiflow.forge.runtime.env.interpreter import ENVIRONMENT, FORMAT
 
     namespace = root.parent.name
     project_package = namespace + '.' + root.name
@@ -135,7 +135,7 @@ def test_shared_source_preview_and_run_pin_explicit_modules(root, monkeypatch):
 def test_shared_source_missing_grant_does_not_search_other_files(root, monkeypatch):
     from demiflow.forge.schema import ForgeError
     from demiflow.workbench.graph.preview import preview
-    from demiflow.forge.runtime import ENVIRONMENT, FORMAT
+    from demiflow.forge.runtime.env.interpreter import ENVIRONMENT, FORMAT
 
     external = root.parent / 'shared'
     external.mkdir()
@@ -326,7 +326,7 @@ def test_project_dependency_bootstrap_reaches_real_local_stage_process(tmp_path,
     import os
     import sys
     from demiflow import data
-    from demiflow.forge.runtime import import_bootstrap, install_bound_imports
+    from demiflow.forge.runtime.env.interpreter import import_bootstrap, install_bound_imports
 
     platform_root = Path(__file__).resolve().parents[1]
     package = tmp_path / 'run/source/stage_dependency_fixture'

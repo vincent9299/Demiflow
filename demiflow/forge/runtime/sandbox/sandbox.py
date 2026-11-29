@@ -153,7 +153,7 @@ def specification(spec, command, env, cwd):
     if spec.role != 'developer' and write:
         raise ValueError('Read-only/reviewer and verifier roles cannot write source paths')
     write.append(home)
-    denied.extend(['/proc', '/sys', '/run'])
+    denied.extend(['/proc', '/sys', '/run'] if spec.read_policy == 'scoped' else ['/run'])
     for allowed in read + write + runtime + traversal:
         if _contains('/dev', allowed) or _contains(allowed, '/dev'):
             raise ValueError('Device paths cannot be supplied as sandbox scopes')
@@ -252,13 +252,39 @@ def specification(spec, command, env, cwd):
                 admission_seconds=15 if spec.read_policy == 'inherit_os' else 5)
 
 
+class _SandboxPopen(subprocess.Popen):
+    """Ensure host kill()/terminate() reaps every descendant of the subreaper supervisor."""
+
+    def _signal_domain(self, sig):
+        import signal as _signal
+        from demiflow.forge.process import descendants
+        for _ in range(2):
+            for child_pid in reversed(descendants(self.pid)):
+                try:
+                    os.kill(child_pid, sig)
+                except OSError:
+                    pass
+        try:
+            os.kill(self.pid, _signal.SIGKILL if sig == _signal.SIGKILL else sig)
+        except OSError:
+            pass
+
+    def terminate(self):
+        import signal as _signal
+        if self.poll() is None:
+            self._signal_domain(_signal.SIGTERM)
+        super().terminate()
+
+    def kill(self):
+        import signal as _signal
+        if self.poll() is None:
+            self._signal_domain(_signal.SIGKILL)
+        super().kill()
+
+
 def launch_sandbox(command, *, spec, env, cwd, lease_fd=None, control_socket=None, model_socket=None,
                    stdin=subprocess.PIPE):
-    """Return Popen only after the confined executable has successfully exec'd.
-
-    terminate/kill target the host launcher: parent-death kills namespace PID 1,
-    and the kernel terminates its complete descendant domain. No fallback.
-    """
+    """Return Popen only after the confined executable has successfully exec'd."""
     implementation = execution_identity()
     value = specification(spec, command, env, cwd)
     pairs = []
@@ -295,7 +321,7 @@ def launch_sandbox(command, *, spec, env, cwd, lease_fd=None, control_socket=Non
         if spec.direct_network:
             entry_args.append('--allow-net')
         entry_args.extend((str(os.getpid()), str(fd), str(status_write)))
-        process = subprocess.Popen(entry_args, cwd=cwd,
+        process = _SandboxPopen(entry_args, cwd=cwd,
             env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}, stdin=stdin,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True, pass_fds=inherited, start_new_session=True)
         os.close(status_write)

@@ -281,9 +281,8 @@ def _install():
 
         sys.meta_path.append(_DeclaredSharedFinder())
 
-    # 5. Pre-bind local capacity domain to `<private_home>/resources/dataflow` so
-    #    business unit tests calling `Dataset.write_lance()` inside a restricted
-    #    sandbox never fail reading blocked `/proc/self/cgroup`.
+    # 5. Bind local capacity domain directory to `<private_home>/resources/dataflow`
+    #    so unit tests run in isolated scratch storage while `/proc` works natively.
     os.environ.setdefault('PYTEST_ADDOPTS', '-s -p no:cacheprovider')
     _priv_home = os.environ.get('TMPDIR') or os.environ.get('HOME')
     if _priv_home:
@@ -299,19 +298,6 @@ def _install():
                 except OSError:
                     pass
             _cap._DOMAIN.set(_df_domain)
-            _orig_local_cap = _cap.local_capacity
-
-            def _sandbox_local_capacity():
-                try:
-                    return _orig_local_cap()
-                except OSError:
-                    _dom = _cap._DOMAIN.get() or _df_domain
-                    return _dom, {
-                        'cpu_millis': len(os.sched_getaffinity(0)) * 1000,
-                        'memory_bytes': os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE'),
-                    }
-
-            _cap.local_capacity = _sandbox_local_capacity
     except Exception:
         pass
 
@@ -323,27 +309,73 @@ def _install():
             import errno as _errno
             import secrets as _secrets
             import stat as _stat
+            _orig_open = os.open
+            _orig_chmod = os.chmod
             _orig_link = os.link
             _orig_replace = os.replace
             _orig_rename = os.rename
+            _DIR_ANCHOR_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+            _writable_roots = tuple(
+                Path(r).resolve()
+                for r in (project_root, os.environ.get('TMPDIR'), os.environ.get('HOME'))
+                if r
+            )
+            _protected_roots = (
+                (project_root / '.forge', project_root / 'packages')
+                if project_root is not None else ()
+            )
+
+            def _sandbox_open(path, flags, mode=0o777, *, dir_fd=None):
+                try:
+                    return _orig_open(path, flags, mode, dir_fd=dir_fd)
+                except PermissionError:
+                    if (flags & ~os.O_CLOEXEC) != _DIR_ANCHOR_FLAGS or not hasattr(os, 'O_PATH'):
+                        raise
+                    alt_flags = (flags & os.O_CLOEXEC) | os.O_PATH | os.O_NOFOLLOW | os.O_DIRECTORY
+                    return _orig_open(path, alt_flags, mode, dir_fd=dir_fd)
+
+            def _sandbox_chmod(path, mode, *args, **kwargs):
+                try:
+                    return _orig_chmod(path, mode, *args, **kwargs)
+                except OSError as exc:
+                    if exc.errno != _errno.ENOSYS or args or kwargs or isinstance(path, int):
+                        raise
+                    try:
+                        p = Path(os.fsdecode(path)).resolve(strict=True)
+                        if not any(p.is_relative_to(r) for r in _writable_roots):
+                            raise exc
+                        if any(p.is_relative_to(r) for r in _protected_roots):
+                            raise exc
+                        st = p.lstat()
+                        if _stat.S_ISREG(st.st_mode):
+                            fd = _orig_open(str(p), os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                            os.close(fd)
+                        elif not _stat.S_ISDIR(st.st_mode):
+                            raise exc
+                    except BaseException:
+                        raise exc
+                    return None
 
             def _same_dir_tmp(dst_path: Path) -> Path:
                 return dst_path.parent / f'.{dst_path.name}.df-tmp-{os.getpid()}-{_secrets.token_hex(6)}'
 
-            def _sandbox_link(src, dst, *args, **kwargs):
+            def _sandbox_link(src, dst, *, src_dir_fd=None, dst_dir_fd=None, follow_symlinks=True):
                 try:
-                    return _orig_link(src, dst, *args, **kwargs)
+                    return _orig_link(
+                        src, dst,
+                        src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd, follow_symlinks=follow_symlinks,
+                    )
                 except OSError as exc:
-                    if exc.errno != _errno.EXDEV or args or kwargs:
+                    if exc.errno != _errno.EXDEV or src_dir_fd is not None or dst_dir_fd is not None:
                         raise
                     src_p, dst_p = Path(os.fsdecode(src)), Path(os.fsdecode(dst))
-                    st = src_p.lstat()
+                    st = src_p.stat() if follow_symlinks else src_p.lstat()
                     if not _stat.S_ISREG(st.st_mode):
                         raise
                     tmp_p = _same_dir_tmp(dst_p)
                     try:
                         tmp_p.write_bytes(src_p.read_bytes())
-                        _orig_link(str(tmp_p), str(dst_p))
+                        _orig_link(str(tmp_p), str(dst_p), follow_symlinks=False)
                     finally:
                         try:
                             tmp_p.unlink()
@@ -377,53 +409,62 @@ def _install():
                             raise
                 return _shim
 
+            os.open = _sandbox_open
+            os.chmod = _sandbox_chmod
             os.link = _sandbox_link
             os.replace = _make_move_shim(_orig_replace, overwrite=True)
             os.rename = _make_move_shim(_orig_rename, overwrite=False)
-        except Exception:
-            pass
 
-        try:
-            import demiflow.resources.process_observation as _pobs
-            import demiflow.resources.process_unit as _punit
-            _orig_vis = _pobs.visibility
-            _orig_birth = _punit.birth
+            import ctypes as _ctypes
+            if _ctypes.CDLL(None).syscall(444, 0, 0, 1) == 1:
+                class _Abi1StoreHook(importlib.abc.MetaPathFinder):
+                    def __init__(self):
+                        self._busy = False
 
-            def _sandbox_vis():
-                try:
-                    return _orig_vis()
-                except OSError:
-                    return {'boot_id': 'sandbox-domain', 'pid_namespace': 'sandbox-pidns'}
+                    def find_spec(self, fullname, path=None, target=None):
+                        if fullname != 'demiflow.execution.storage.objects' or self._busy:
+                            return None
+                        self._busy = True
+                        try:
+                            spec = importlib.util.find_spec(fullname)
+                        finally:
+                            self._busy = False
+                        if spec is None or spec.loader is None:
+                            return None
+                        orig_loader = spec.loader
+                        hook_self = self
 
-            def _sandbox_birth(pid):
-                try:
-                    return _orig_birth(pid)
-                except PermissionError:
-                    try:
-                        fd = _pobs._pidfd(int(pid))
-                        os.close(fd)
-                        return ('1', 'S')
-                    except OSError:
-                        return None
+                        class _Loader(importlib.abc.Loader):
+                            def create_module(self, s):
+                                return orig_loader.create_module(s) if hasattr(orig_loader, 'create_module') else None
 
-            _pobs.visibility = _sandbox_vis
-            _punit.birth = _sandbox_birth
-            import demiflow.resources.local as _rlocal
-            _rlocal.visibility = _sandbox_vis
-        except Exception:
-            pass
+                            def exec_module(self, mod):
+                                orig_loader.exec_module(mod)
+                                orig_init = mod.RunArtifactStore._initialize
 
-        try:
-            import demiflow.execution.native_queue.queue_sql as _qsql
-            _orig_rls = _qsql.require_local_storage
+                                def _abi1_init(store_self, *, root, store_id, journal, bounds, readonly):
+                                    rp = Path(root)
+                                    if (not readonly and journal is not None and rp.is_absolute()
+                                            and not any(x.is_symlink() for x in (rp, *rp.parents))):
+                                        try:
+                                            rp.mkdir(parents=True, exist_ok=True)
+                                        except OSError:
+                                            pass
+                                    return orig_init(
+                                        store_self, root=root, store_id=store_id,
+                                        journal=journal, bounds=bounds, readonly=readonly,
+                                    )
 
-            def _sandbox_rls(path, *, mountinfo='/proc/self/mountinfo'):
-                try:
-                    return _orig_rls(path, mountinfo=mountinfo)
-                except PermissionError:
-                    return Path(path).resolve()
+                                mod.RunArtifactStore._initialize = _abi1_init
+                                try:
+                                    sys.meta_path.remove(hook_self)
+                                except ValueError:
+                                    pass
 
-            _qsql.require_local_storage = _sandbox_rls
+                        spec.loader = _Loader()
+                        return spec
+
+                sys.meta_path.insert(0, _Abi1StoreHook())
         except Exception:
             pass
 

@@ -51,12 +51,14 @@ def automatic_project(root):
     from demiflow.forge.project_rules import ROLE_DIRS
     root = Path(root).absolute()
     root_identity(root)
+    role_candidates = sorted((set(ROLE_DIRS) | {'tests', 'docs', 'parameters', 'configs', 'src', 'lib'}) - {'packages'})
+    writes = [d for d in role_candidates if (root / d).is_dir() and not (root / d).is_symlink()]
     watch = sorted({'README.md', 'pyproject.toml', 'tests', 'docs', 'parameters', 'configs', 'src', 'lib', *ROLE_DIRS})
     return dict(
         root=str(root),
         kind='pipeline',
         phase='implementation',
-        writes=[],
+        writes=writes,
         watch=watch,
         sources=[],
         non_goals=['修改项目外文件、运行结果、原始数据、Notebook输出和平台控制文件'],
