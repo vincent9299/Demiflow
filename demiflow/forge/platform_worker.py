@@ -134,6 +134,10 @@ def capture(argv, request, limits, *, response_formats=None, input_limit=16384, 
                     detail = f": {tail}" if tail else ""
                     raise ForgeError(f"Platform inspection process failed ({process.returncode}){detail}")
             finally:
+                if launcher is not None:
+                    # A launcher's process stops and confirms its own domain: without a
+                    # PID namespace, members that left this process group are reached only there.
+                    process.kill()
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
                 except ProcessLookupError:

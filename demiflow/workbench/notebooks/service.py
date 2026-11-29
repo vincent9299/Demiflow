@@ -22,6 +22,11 @@ from demiflow.forge.schema import ForgeError
 from demiflow.forge.io import no_symlinks
 
 
+def _kernel_python(item):
+    configured_py = item.get('python')
+    return configured_py.strip() if isinstance(configured_py, str) else ''
+
+
 @dataclass
 class Instance:
     project: str
@@ -34,6 +39,7 @@ class Instance:
     notebooks: Path
     executable: bool
     grants: dict
+    dependencies: dict
     channels: int = 0
     requests: int = 0
 
@@ -74,9 +80,9 @@ class Notebooks:
         _, root, permissions = self.server.resolve('/api/workspaces/' + project + '/context')
         return root, permissions
 
-    def get(self, project, *, initialize=True):
+    def get(self, project, *, initialize=True, kernel_start=False):
         root, permissions = self.authorize(project)
-        kernel_python, _, _, _ = self._project_kernel_policy(project, root)
+        kernel_python = self._project_kernel_python(project)
         grants = dict(writable=permissions['analysis_write'], execute=permissions['analysis_execute'],
                       has_python=bool(kernel_python))
         with self.lock:
@@ -90,7 +96,9 @@ class Notebooks:
                 if current.grants != grants:
                     self._grants(current.state, grants)
                     current.grants = grants
-                self._write_kernel_config(project, root, current.state)
+                if kernel_start:
+                    current.dependencies = self._freeze_dependencies(project, root, current.state)
+                self._write_kernel_config(project, root, current.state, current.dependencies)
                 return current
             if current:
                 self._retire(current)
@@ -145,10 +153,10 @@ class Notebooks:
             kernel_settings = state / 'settings/@jupyterlab/apputils-extension'
             kernel_settings.mkdir(parents=True, exist_ok=True)
             self._create(kernel_settings/'kernels-settings.jupyterlab-settings', {'commsOverSubshells': 'disabled'})
-            # Native kernel uses the project's configured Python (never silently
-            # falling back when disabled or missing ipykernel) and enforces
-            # configurable Landlock read-only confinement on the project root.
-            self._write_kernel_config(project, root, state)
+            # Native kernel uses the project's explicitly registered Python
+            # (never silently falling back when disabled or missing ipykernel).
+            dependencies = self._freeze_dependencies(project, root, state) if kernel_start else {}
+            self._write_kernel_config(project, root, state, dependencies)
             launcher = Path(__file__).with_name('kernel_launcher.py')
             kernelspec = state / 'data/kernels/python3'
             kernelspec.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -164,7 +172,7 @@ class Notebooks:
                     str(config_path)], cwd=code_root, env=env, stdin=subprocess.DEVNULL,
                     stdout=log, stderr=log, start_new_session=True)
             instance = Instance(project, root, port, token, base, process, state, directory,
-                                permissions['analysis_execute'], grants)
+                                permissions['analysis_execute'], grants, dependencies)
             self.instances[project] = instance
             try:
                 deadline = time.monotonic() + 40
@@ -220,57 +228,45 @@ class Notebooks:
         temporary.chmod(0o600)
         temporary.replace(state / 'grants.json')
 
-    def _project_kernel_policy(self, project, root):
-        from demiflow.workbench.projects import registry as console
-        from demiflow.workbench.projects import workspace as ws
-        item = {}
+    def _registration(self, project):
         try:
-            item = self.server.inventory()['projects'].get(project, {})
+            return self.server.inventory()['projects'].get(project, {})
         except Exception:
-            item = {}
-        configured_py = item.get('python')
-        kernel_python = configured_py.strip() if isinstance(configured_py, str) else ''
-        sandbox = console.notebook_sandbox(item)
-        locations = []
-        try:
-            _, control = ws.load_workspace_control(root)
-            for loc in control.get('locations', {}).values():
-                locations.append(str(ws.location_root(root, loc)))
-        except Exception:
-            pass
-        return kernel_python, sandbox, sorted(set(locations)), item
+            return {}
 
-    def _write_kernel_config(self, project, root, state):
-        from demiflow.workbench.projects.workspace import scoped_data_location
-        kernel_python, sandbox, locations, item = self._project_kernel_policy(project, root)
+    def _project_kernel_python(self, project):
+        return _kernel_python(self._registration(project))
+
+    def _freeze_dependencies(self, project, root, state):
+        """Freeze the project's declared packages for the kernel starting now (a new kernel generation)."""
+        from demiflow.workbench.projects.registry import freeze_kernel_packages
+        allowed_roots, host_private = self.server.source_scope(project, root)
+        try:
+            paths = freeze_kernel_packages(root, project=self._registration(project),
+                                           directory=state / 'dependency-kernels', allowed_roots=allowed_roots,
+                                           denied_paths=(*host_private, self.temp.name))
+        except (OSError, ValueError) as exc:
+            # Running kernels keep their frozen sources; kernels started from now on are refused.
+            return {'dependency_error': str(exc)[:512]}
+        return {'package_paths': paths}
+
+    def _write_kernel_config(self, project, root, state, dependencies):
+        from demiflow.workbench.projects.registry import notebook_sandbox
+        item = self._registration(project)
         code_root = Path(__file__).resolve().parents[3]
         payload = {
-            'python': kernel_python,
+            'python': _kernel_python(item),
             'root': str(root),
             'code_root': str(code_root),
             'runtime_dir': str(state / 'runtime'),
             'tmp_dir': str(state / 'kernel-tmp'),
-            'sandbox_mode': sandbox['mode'],
-            'write_paths': sandbox['write_paths'],
-            'locations': locations,
+            # The launcher refuses a project still registered for the retired
+            # read-only kernel sandbox instead of running it writable.
+            'sandbox_mode': notebook_sandbox(item)['mode'],
+            # Frozen at the latest kernel start: plain package import directories,
+            # or the verification error that refuses further kernel starts.
+            **dependencies,
         }
-        from demiflow.workbench.projects.registry import project_dependencies
-        allowed_roots, host_private = self.server.source_scope(project, root)
-        private = (*host_private, self.temp.name)
-        payload['allowed_read_roots'] = list(allowed_roots) if allowed_roots is not None else None
-        payload['denied_paths'] = [str(Path(p).resolve()) for p in private]
-        try:
-            dependencies = project_dependencies(root, project=item, verify_files=False,
-                                                allowed_roots=allowed_roots, denied_paths=private)
-        except (OSError, ValueError) as exc:
-            # Existing kernels keep their frozen source. Only a future launch
-            # consumes the new admission result.
-            payload['dependency_error'] = str(exc)[:512]
-        else:
-            if dependencies is not None:
-                payload['locations'] = [str(path) for location in locations
-                                        if (path := scoped_data_location(root, location, private=private)) is not None]
-                payload['dependencies_active'] = True
         temporary = state / 'kernel-config.tmp'
         temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
         temporary.chmod(0o600)
@@ -280,8 +276,8 @@ class Notebooks:
         with self.lock:
             instance = self.instances.get(project)
             if instance is not None and instance.process.poll() is None:
-                self._write_kernel_config(project, instance.root, instance.state)
-                kernel_python, _, _, _ = self._project_kernel_policy(project, instance.root)
+                self._write_kernel_config(project, instance.root, instance.state, instance.dependencies)
+                kernel_python = self._project_kernel_python(project)
                 updated = {**instance.grants, 'has_python': bool(kernel_python)}
                 if updated != instance.grants:
                     self._grants(instance.state, updated)

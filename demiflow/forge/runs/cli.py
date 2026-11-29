@@ -49,7 +49,7 @@ def register(parent_group, *, group_name='run', authority_factory=None):
 
     @group.command('tools')
     def tools():
-        from demiflow.forge.bridge.run_tools import describe
+        from demiflow.forge.runs.tools import describe
         click.echo(json.dumps(describe(), ensure_ascii=False, indent=2))
 
     @group.command('invoke')
@@ -60,7 +60,7 @@ def register(parent_group, *, group_name='run', authority_factory=None):
                   help='Explicit project Python executable for projects declaring dependencies.')
     @pretty
     def invoke(root, name, arguments, python_path, pretty):
-        from demiflow.forge.bridge.run_tools import invoke as call
+        from demiflow.forge.runs.tools import invoke as call
         auth = make_authority(root, python_path)
         emit(lambda: call(name, root, json.loads(arguments), authority=auth, perform=run_operations.perform), pretty)
 

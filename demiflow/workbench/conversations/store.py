@@ -2,11 +2,13 @@
 
 DELETE journal mode avoids a growing WAL. max_page_count bounds the database;
 rollback journal capacity is separately reserved by the deployment partition.
+`chat.sqlite3` schema remains 100% compatible with historical session replay.
+New `followups` rows are pending human follow-up messages; rework rows queued by
+the retired scheduler stay stored as history and are never dispatched.
 """
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import asdict
 import json
 import os
 from pathlib import Path
@@ -14,26 +16,38 @@ import secrets
 import sqlite3
 import time
 
-from demiflow.workbench.conversations.common import digest
-from demiflow.workbench.conversations.common import identifier
-from demiflow.workbench.conversations.common import integer
-from demiflow.workbench.conversations.common import reject
-from demiflow.workbench.conversations.common import text
-from demiflow.workbench.conversations.common import wire
-from demiflow.workbench.conversations.policy import turn_deadline
 from demiflow.forge.schema import ForgeError
+from demiflow.workbench.conversations.common import identifier
+from demiflow.forge.schema import integer, reject, text
+from demiflow.forge.wire import digest, wire
+from demiflow.workbench.conversations.policy import turn_deadline
 
 TERMINAL = {'completed', 'failed', 'cancelled', 'interrupted'}
 
+# A finished turn whose live session the warm pool keeps for the next turn records
+# cleanup 'active' until that session is closed; then it gets the observed result.
+_PARKED = "(t.cleanup='active' AND t.state IN ('completed','failed','cancelled','interrupted'))"
 
-# ':' was never valid in a client request key. This reserves a namespace for
-# new card sessions, including empty ones. Pure cell histories from older
-# releases can be recognized without modifying any saved session or event.
+
+def parked(turn):
+    """The turn finished and its live session is parked in the warm pool."""
+    return turn['cleanup'] == 'active' and turn['state'] in TERMINAL
+
+
+def finished(turn):
+    """Nothing of the turn still runs: its processes are drained or parked for reuse."""
+    return turn['cleanup'] == 'complete' or parked(turn)
+
+# Keep legacy notebook session discrimination read-compatible for old SQLite files.
 _SCOPED_SESSIONS = """(SELECT s.*, CASE WHEN s.request_key GLOB 'notebook:*'
     OR (EXISTS (SELECT 1 FROM turns WHERE session=s.id)
         AND NOT EXISTS (SELECT 1 FROM turns WHERE session=s.id
             AND operation NOT IN ('notebook_cell','notebook_cell_cli')))
     THEN 'notebook' ELSE 'development' END AS session_kind FROM sessions s)"""
+
+# Pending human follow-ups. Rework rows queued by the retired Forge scheduler
+# (origin 'forge') remain stored but are never shown, counted or dispatched.
+_HUMAN_FOLLOWUP = "COALESCE(json_extract(forge_options,'$.origin'),'user')='user'"
 
 
 class StorageUnavailable(ForgeError):
@@ -94,9 +108,10 @@ class Store:
                     status TEXT NOT NULL, PRIMARY KEY(turn,submission))""")
                 for table in ('turns', 'followups'):
                     if 'forge_options' not in {row[1] for row in db.execute('PRAGMA table_info(' + table + ')')}:
-                        db.execute("ALTER TABLE " + table + " ADD COLUMN forge_options TEXT NOT NULL DEFAULT '{}'")
+                        db.execute('ALTER TABLE ' + table + " ADD COLUMN forge_options TEXT NOT NULL DEFAULT '{}'")
                 # Recover provenance from the old scheduler's exact submission
                 # relation and committed receipt, never from the message text.
+                # Rows are kept; labelled rework is never dispatched as human input.
                 for table in ('turns', 'followups'):
                     legacy = db.execute("""SELECT child.rowid,child.submission,parent.id FROM """ + table + """ child
                         JOIN turns parent ON parent.session=child.session
@@ -110,8 +125,10 @@ class Store:
             reserve = self.root / 'control.reserve'
             if not reserve.exists() and not (self.root / 'storage-pressure').exists():
                 fd = os.open(reserve, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
-                try: os.posix_fallocate(fd, 0, self.limits.control_reserve)
-                finally: os.close(fd)
+                try:
+                    os.posix_fallocate(fd, 0, self.limits.control_reserve)
+                finally:
+                    os.close(fd)
 
     @contextmanager
     def connect(self, *, write=False):
@@ -135,16 +152,23 @@ class Store:
                 db.commit()
         except sqlite3.DatabaseError as exc:
             if db is not None and db.in_transaction:
-                try: db.rollback()
-                except sqlite3.DatabaseError: pass
+                try:
+                    db.rollback()
+                except sqlite3.DatabaseError:
+                    pass
             if getattr(exc, 'sqlite_errorcode', None) == sqlite3.SQLITE_FULL:
-                try: (self.root / 'control.reserve').unlink()
-                except FileNotFoundError: pass
-                try: (self.root / 'storage-pressure').touch(mode=0o600, exist_ok=True)
-                except OSError: pass
+                try:
+                    (self.root / 'control.reserve').unlink()
+                except FileNotFoundError:
+                    pass
+                try:
+                    (self.root / 'storage-pressure').touch(mode=0o600, exist_ok=True)
+                except OSError:
+                    pass
             raise StorageUnavailable('Development database unavailable: ' + str(exc)[:120], code='busy') from exc
         finally:
-            if db is not None: db.close()
+            if db is not None:
+                db.close()
 
     def _session(self, db, workspace, sid):
         row = db.execute(f'SELECT * FROM {_SCOPED_SESSIONS} WHERE id=? AND workspace=?', (identifier(sid), workspace)).fetchone()
@@ -163,8 +187,10 @@ class Store:
             if db.execute('SELECT count(*) FROM sessions').fetchone()[0] >= self.limits.sessions:
                 reject('Session count budget exhausted', 'resource_limit')
             sid = 'd' + secrets.token_hex(16)
-            db.execute('INSERT INTO sessions(id,workspace,root,provider,request_key,policy_hash,created) VALUES(?,?,?,?,?,?,?)',
-                       (sid, workspace, wire(identity).decode(), provider, request_id, policy_hash, time.time()))
+            db.execute(
+                'INSERT INTO sessions(id,workspace,root,provider,request_key,policy_hash,created) VALUES(?,?,?,?,?,?,?)',
+                (sid, workspace, wire(identity).decode(), provider, request_id, policy_hash, time.time()),
+            )
             return self._session(db, workspace, sid)
 
     def _primary(self, db, workspace, identity, policy_hash):
@@ -173,12 +199,12 @@ class Store:
             current = self._session(db, workspace, pinned['session'])
             if current['session_kind'] == 'development':
                 return current
-        # Old records remain unchanged. Prefer the newest usable conversation
-        # with messages over an unused empty session; old grants never upgrade.
-        row = db.execute(f"""SELECT * FROM {_SCOPED_SESSIONS} sessions WHERE workspace=? AND root=? AND policy_hash=? AND session_kind='development'
+        row = db.execute(
+            f"""SELECT * FROM {_SCOPED_SESSIONS} sessions WHERE workspace=? AND root=? AND policy_hash=? AND session_kind='development'
             AND NOT EXISTS(SELECT 1 FROM project_conversation_members m WHERE m.workspace=sessions.workspace AND m.session=sessions.id)
             ORDER BY (revision>0) DESC,coalesce((SELECT max(created) FROM turns WHERE session=sessions.id),created) DESC,id LIMIT 1""",
-            (workspace, wire(identity).decode(), policy_hash)).fetchone()
+            (workspace, wire(identity).decode(), policy_hash),
+        ).fetchone()
         return dict(row) if row else None
 
     def primary(self, workspace, identity, policy_hash):
@@ -190,14 +216,17 @@ class Store:
         if previous:
             if previous['session'] == sid:
                 return
-            # An older card could have occupied the default slot. Preserve
-            # that explicit grant when the first development write replaces it.
             if self._session(db, workspace, previous['session'])['session_kind'] != 'notebook':
                 return
-            db.execute('INSERT OR IGNORE INTO project_conversation_members(workspace,session) VALUES(?,?)',
-                       (workspace, previous['session']))
-        db.execute("""INSERT INTO project_conversations(workspace,session) VALUES(?,?)
-            ON CONFLICT(workspace) DO UPDATE SET session=excluded.session""", (workspace, sid))
+            db.execute(
+                'INSERT OR IGNORE INTO project_conversation_members(workspace,session) VALUES(?,?)',
+                (workspace, previous['session']),
+            )
+        db.execute(
+            """INSERT INTO project_conversations(workspace,session) VALUES(?,?)
+            ON CONFLICT(workspace) DO UPDATE SET session=excluded.session""",
+            (workspace, sid),
+        )
 
     def ensure_project(self, workspace, identity, provider, request_id, policy_hash, *, session_id=None):
         identifier(request_id)
@@ -217,107 +246,157 @@ class Store:
                     sid = session_id
                 else:
                     sid = 'd' + secrets.token_hex(16)
-                db.execute('INSERT INTO sessions(id,workspace,root,provider,request_key,policy_hash,created) VALUES(?,?,?,?,?,?,?)',
-                           (sid,workspace,wire(identity).decode(),provider,'project-'+secrets.token_hex(16),policy_hash,time.time()))
+                db.execute(
+                    'INSERT INTO sessions(id,workspace,root,provider,request_key,policy_hash,created) VALUES(?,?,?,?,?,?,?)',
+                    (sid, workspace, wire(identity).decode(), provider, 'project-' + secrets.token_hex(16), policy_hash, time.time()),
+                )
             self._pin_development(db, workspace, sid)
-            return self._session(db,workspace,sid)
+            return self._session(db, workspace, sid)
 
-    def create_conversation(self, workspace, identity, provider, request_id, policy_hash, *, session_kind="development", session_id=None):
+    def create_conversation(self, workspace, identity, provider, request_id, policy_hash, *, session_kind='development', session_id=None):
         """Explicit writable membership is created with the session, never inferred from history."""
         identifier(request_id)
+        if session_kind != 'development':
+            reject('Invalid project conversation kind', 'invalid_request')
         if session_id is not None:
             identifier(session_id)
-        card_key = 'notebook:' + request_id
         with self.connect(write=True) as db:
-            old = db.execute(f'SELECT * FROM {_SCOPED_SESSIONS} WHERE workspace=? AND request_key IN (?,?)',
-                             (workspace, request_id, card_key)).fetchone()
+            # Cards of the retired Notebook assistant reserved 'notebook:<request>';
+            # their request identities stay taken, so a retry never forks history.
+            old = db.execute(
+                f'SELECT * FROM {_SCOPED_SESSIONS} WHERE workspace=? AND request_key IN (?,?)',
+                (workspace, request_id, 'notebook:' + request_id),
+            ).fetchone()
             if old:
-                member = db.execute('SELECT 1 FROM project_conversation_members WHERE workspace=? AND session=?',
-                                    (workspace, old['id'])).fetchone()
-                if (not member or old['session_kind'] != session_kind or old['provider'] != provider or old['policy_hash'] != policy_hash
-                        or json.loads(old['root']) != identity):
+                member = db.execute(
+                    'SELECT 1 FROM project_conversation_members WHERE workspace=? AND session=?',
+                    (workspace, old['id']),
+                ).fetchone()
+                if (not member or old['session_kind'] != 'development' or old['provider'] != provider
+                        or old['policy_hash'] != policy_hash or json.loads(old['root']) != identity):
                     reject('Session idempotency key has different content or membership', 'conflict')
                 return dict(old)
             if db.execute('SELECT count(*) FROM sessions').fetchone()[0] >= self.limits.sessions:
                 reject('Session count budget exhausted', 'resource_limit')
-            # Pin the old migration choice before adding an empty conversation.
-            # Otherwise creating a member could silently replace an unpinned main.
-            primary = self._primary(db, workspace, identity, policy_hash) if session_kind == 'development' else None
-            key = card_key if session_kind == 'notebook' else request_id
+            primary = self._primary(db, workspace, identity, policy_hash)
             if session_id is not None and not db.execute('SELECT 1 FROM sessions WHERE id=?', (session_id,)).fetchone():
                 sid = session_id
             else:
                 sid = 'd' + secrets.token_hex(16)
-            db.execute('INSERT INTO sessions(id,workspace,root,provider,request_key,policy_hash,created) VALUES(?,?,?,?,?,?,?)',
-                       (sid, workspace, wire(identity).decode(), provider, key, policy_hash, time.time()))
+            db.execute(
+                'INSERT INTO sessions(id,workspace,root,provider,request_key,policy_hash,created) VALUES(?,?,?,?,?,?,?)',
+                (sid, workspace, wire(identity).decode(), provider, request_id, policy_hash, time.time()),
+            )
             db.execute('INSERT INTO project_conversation_members(workspace,session) VALUES(?,?)', (workspace, sid))
-            if session_kind == 'development':
-                self._pin_development(db, workspace, primary['id'] if primary else sid)
+            self._pin_development(db, workspace, primary['id'] if primary else sid)
             return self._session(db, workspace, sid)
 
     def writable(self, workspace, sid, identity, policy_hash, providers, *, pin=False):
         with self.connect(write=pin) as db:
             session = self._session(db, workspace, sid)
-            allowed = bool(json.loads(session['root']) == identity and bool(providers))
-            if allowed and pin and session['session_kind'] == 'development':
+            if session['session_kind'] != 'development':
+                return False
+            # Legacy conversations outside `project_conversation_members` and not the current
+            # primary conversation remain read-only unless explicitly created/pinned.
+            is_member = db.execute(
+                'SELECT 1 FROM project_conversation_members WHERE workspace=? AND session=?',
+                (workspace, sid),
+            ).fetchone() is not None
+            primary = self._primary(db, workspace, identity, policy_hash)
+            is_primary = primary is not None and primary['id'] == sid
+            has_any_turns = db.execute('SELECT 1 FROM turns WHERE session=? LIMIT 1', (sid,)).fetchone() is not None
+            allowed = bool(
+                json.loads(session['root']) == identity
+                and bool(providers)
+                and (is_member or is_primary or not has_any_turns)
+            )
+            if allowed and pin:
                 db.execute('INSERT OR IGNORE INTO project_conversation_members(workspace,session) VALUES(?,?)', (workspace, sid))
-                primary = self._primary(db, workspace, identity, policy_hash)
                 if primary:
                     self._pin_development(db, workspace, primary['id'])
             return allowed
 
-    def project_turns(self, workspace, offset=0, limit=20, kind="all", session_id=None):
-        integer(offset,0,self.limits.sessions*self.limits.turns);integer(limit,1,20)
-        if kind not in {'all','timeline'}:reject('Unknown history filter','invalid_request')
-        predicate = "AND (t.operation='compact' OR json_extract(t.result,'$.changed_files')>0 OR EXISTS(SELECT 1 FROM events e WHERE e.turn=t.id AND json_extract(e.body,'$.type')='check.reference'))" if kind=='timeline' else '' 
+    def project_turns(self, workspace, offset=0, limit=20, kind='all', session_id=None):
+        integer(offset, 0, self.limits.sessions * self.limits.turns)
+        integer(limit, 1, 20)
+        if kind not in {'all', 'timeline'}:
+            reject('Unknown history filter', 'invalid_request')
+        predicate = (
+            "AND (t.operation='compact' OR json_extract(t.result,'$.changed_files')>0 "
+            "OR EXISTS(SELECT 1 FROM events e WHERE e.turn=t.id AND json_extract(e.body,'$.type')='check.reference'))"
+            if kind == 'timeline' else ''
+        )
         with self.connect() as db:
             args = [workspace]
             if session_id is not None:
                 self._session(db, workspace, session_id)
                 predicate += ' AND t.session=?'
                 args.append(session_id)
-            rows=db.execute(f"""SELECT t.id,t.session,t.created,t.state,t.cleanup,t.operation,
+            rows = db.execute(
+                f"""SELECT t.id,t.session,t.created,t.state,t.cleanup,t.operation,
                 substr(t.text,1,80) AS title,t.result,
                 (SELECT min(sequence) FROM events WHERE turn=t.id) AS sequence,
                 EXISTS(SELECT 1 FROM events WHERE turn=t.id AND json_extract(body,'$.type')='check.reference') AS checks
                 FROM turns t JOIN {_SCOPED_SESSIONS} s ON s.id=t.session WHERE s.workspace=? AND s.session_kind='development' {predicate}
-                ORDER BY t.created DESC,t.id LIMIT ? OFFSET ?""",(*args,limit+1,offset)).fetchall()
-            result=[]
+                ORDER BY t.created DESC,t.id LIMIT ? OFFSET ?""",
+                (*args, limit + 1, offset),
+            ).fetchall()
+            result = []
             for row in rows[:limit]:
-                value=dict(row);facts=json.loads(value.pop('result') or '{}')
-                value.update(changed_files=facts.get('changed_files',0),revision=facts.get('revision'),compaction=facts.get('compaction'))
+                value = dict(row)
+                facts = json.loads(value.pop('result') or '{}')
+                value.update(
+                    changed_files=facts.get('changed_files', 0),
+                    revision=facts.get('revision'),
+                    compaction=facts.get('compaction'),
+                )
                 result.append(value)
-            return dict(turns=result,next_offset=offset+limit if len(rows)>limit else None)
+            return dict(turns=result, next_offset=offset + limit if len(rows) > limit else None)
 
     def list(self, workspace, offset=0, limit=20, *, identity=None, policy_hash=None, providers=()):
-        integer(offset, 0, self.limits.sessions); integer(limit, 1, 20)
+        integer(offset, 0, self.limits.sessions)
+        integer(limit, 1, 20)
         with self.connect() as db:
             primary = self._primary(db, workspace, identity, policy_hash) if identity is not None else None
-            rows = db.execute(f'''SELECT s.id,s.title,s.provider,s.created,s.revision,s.root,s.policy_hash,
+            rows = db.execute(
+                f'''SELECT s.id,s.title,s.provider,s.created,s.revision,s.root,s.policy_hash,
                 EXISTS(SELECT 1 FROM project_conversation_members m WHERE m.workspace=s.workspace AND m.session=s.id) AS member,
                 t.id AS turn_id,t.state,t.cleanup
                 FROM {_SCOPED_SESSIONS} s LEFT JOIN turns t ON t.id=(
                     SELECT id FROM turns WHERE session=s.id ORDER BY created DESC,id DESC LIMIT 1)
                 WHERE s.workspace=? AND s.session_kind='development' ORDER BY s.created DESC,s.id LIMIT ? OFFSET ?''',
-                (workspace, limit + 1, offset)).fetchall()
+                (workspace, limit + 1, offset),
+            ).fetchall()
             sessions = []
             for row in rows[:limit]:
                 value = {k: row[k] for k in ('id', 'title', 'provider', 'created', 'revision')}
-                value['writable'] = bool(identity is not None and json.loads(row['root']) == identity and bool(providers))
+                is_primary = primary is not None and primary['id'] == row['id']
+                value['writable'] = bool(
+                    identity is not None
+                    and json.loads(row['root']) == identity
+                    and bool(providers)
+                    and (row['member'] or is_primary or row['turn_id'] is None)
+                )
                 value['turn'] = dict(id=row['turn_id'], state=row['state'], cleanup=row['cleanup']) if row['turn_id'] else None
                 sessions.append(value)
             busy, active_session_id = False, None
             if identity is not None:
                 root = Path(identity['path'])
-                for writer in db.execute(f'''SELECT s.id,s.workspace,s.root,s.session_kind FROM turns t JOIN {_SCOPED_SESSIONS} s ON s.id=t.session
-                        WHERE t.cleanup!='complete' '''):
+                for writer in db.execute(
+                    f'''SELECT s.id,s.workspace,s.root,s.session_kind FROM turns t JOIN {_SCOPED_SESSIONS} s ON s.id=t.session
+                        WHERE t.cleanup!='complete' AND NOT {_PARKED}'''
+                ):
                     other = Path(json.loads(writer['root'])['path'])
                     if root == other or root in other.parents or other in root.parents:
                         busy = True
                         if writer['workspace'] == workspace and writer['session_kind'] == 'development':
                             active_session_id = writer['id']
-            return dict(sessions=sessions, next_offset=offset + limit if len(rows) > limit else None,
-                        writer_busy=busy, active_session_id=active_session_id)
+            return dict(
+                sessions=sessions,
+                next_offset=offset + limit if len(rows) > limit else None,
+                writer_busy=busy,
+                active_session_id=active_session_id,
+            )
 
     def show(self, workspace, sid):
         with self.connect() as db:
@@ -325,36 +404,54 @@ class Store:
             turn = db.execute('SELECT * FROM turns WHERE session=? ORDER BY created DESC LIMIT 1', (sid,)).fetchone()
             row['turn'] = self.public_turn(dict(turn)) if turn else None
             if turn:
-                row['pending'] = [dict(r) for r in db.execute('SELECT id,digest,request,expires,status FROM pending WHERE turn=? AND status IN (\'waiting\',\'responding\') LIMIT 4', (turn['id'],))]
+                row['pending'] = [
+                    dict(r)
+                    for r in db.execute(
+                        "SELECT id,digest,request,expires,status FROM pending WHERE turn=? AND status IN ('waiting','responding') LIMIT 4",
+                        (turn['id'],),
+                    )
+                ]
                 for pending in row['pending']:
                     pending['request'] = json.loads(pending['request'])
-            archived = db.execute("""SELECT e.sequence FROM events e JOIN turns t ON t.id=e.turn
+            archived = db.execute(
+                """SELECT e.sequence FROM events e JOIN turns t ON t.id=e.turn
                 WHERE e.session=? AND t.operation='compact' AND t.state='completed' AND t.cleanup='complete'
                   AND json_extract(e.body,'$.type')='compaction.completed'
                   AND json_extract(e.body,'$.data.status')='compacted'
-                ORDER BY e.sequence DESC LIMIT 1""",(sid,)).fetchone()
+                ORDER BY e.sequence DESC LIMIT 1""",
+                (sid,),
+            ).fetchone()
             row['archive_sequence'] = archived['sequence'] if archived else 0
-            row['queued_messages'] = [dict(item) for item in db.execute(
-                'SELECT submission,text,error,forge_options FROM followups WHERE session=? ORDER BY rowid', (sid,))]
+            row['queued_messages'] = [
+                dict(item)
+                for item in db.execute(
+                    f'SELECT submission,text,error,forge_options FROM followups WHERE session=? AND {_HUMAN_FOLLOWUP} ORDER BY rowid',
+                    (sid,),
+                )
+            ]
             row.pop('provider_session', None)
             return row
 
     @staticmethod
     def public_turn(turn):
-        value = {k: v for k, v in turn.items() if k not in {'text', 'process', 'baseline', 'context','has_steer'}}
-        return value
+        return {k: v for k, v in turn.items() if k not in {'text', 'process', 'baseline', 'context', 'has_steer'}}
 
     def session(self, sid):
         with self.connect() as db:
             row = db.execute(f'SELECT * FROM {_SCOPED_SESSIONS} WHERE id=?', (identifier(sid),)).fetchone()
-            if row is None: reject('Unknown session', 'not_found')
+            if row is None:
+                reject('Unknown session', 'not_found')
             return dict(row)
 
     def turn(self, tid):
         with self.connect() as db:
-            row = db.execute("""SELECT t.*, EXISTS(SELECT 1 FROM steers WHERE turn=t.id AND status='pending')
-                AS has_steer FROM turns t WHERE t.id=?""", (identifier(tid),)).fetchone()
-            if row is None: reject('Unknown turn', 'not_found')
+            row = db.execute(
+                """SELECT t.*, EXISTS(SELECT 1 FROM steers WHERE turn=t.id AND status='pending')
+                AS has_steer FROM turns t WHERE t.id=?""",
+                (identifier(tid),),
+            ).fetchone()
+            if row is None:
+                reject('Unknown turn', 'not_found')
             return dict(row)
 
     def has_dispatched(self, sid):
@@ -364,25 +461,34 @@ class Store:
     def review_inputs(self, sid, *, include_paths):
         """Only actual user turns and observed changes from this development session."""
         with self.connect() as db:
-            boundary = db.execute("""SELECT coalesce(max(t.created),0) FROM events e JOIN turns t ON t.id=e.turn
-                    WHERE e.session=? AND t.state='completed' AND t.cleanup='complete'
+            boundary = db.execute(
+                """SELECT coalesce(max(t.created),0) FROM events e JOIN turns t ON t.id=e.turn
+                    WHERE e.session=? AND t.state='completed' AND t.cleanup IN ('complete','active')
                       AND json_extract(e.body,'$.type')='review.completed'
                       AND json_extract(e.body,'$.data.status')='passed'
-                      AND json_extract(e.body,'$.data.scope.mode')='observed_changes'""", (sid,)).fetchone()[0]
+                      AND json_extract(e.body,'$.data.scope.mode')='observed_changes'""",
+                (sid,),
+            ).fetchone()[0]
             goals, size = [], 0
-            rows = db.execute("""SELECT t.id,t.text,t.forge_options,json_extract(t.result,'$.reason'),t.created,
+            rows = db.execute(
+                """SELECT t.id,t.text,t.forge_options,json_extract(t.result,'$.reason'),t.created,
                     (SELECT min(sequence) FROM events WHERE turn=t.id) FROM turns t
-                    WHERE session=? AND operation='message' ORDER BY created,id""", (sid,)).fetchall()
+                    WHERE session=? AND operation='message' ORDER BY created,id""",
+                (sid,),
+            ).fetchall()
             material = []
-            for tid, message, options, reason, created, sequence in rows:
+            for _, message, options, reason, created, sequence in rows:
                 policy = json.loads(options or '{}')
                 if include_paths and created > boundary and (reason or '').startswith('Change observation incomplete:'):
                     reject('一次源码观察没有完整记录，请指定 Flow 入口评审当前实现。')
                 if policy.get('origin', 'user') == 'user' and policy.get('purpose') not in {'review', 'repair'}:
                     material.append((sequence or 0, message))
-            for sequence, body in db.execute("""SELECT e.sequence,e.body FROM steers s
+            for sequence, body in db.execute(
+                """SELECT e.sequence,e.body FROM steers s
                     JOIN events e ON e.turn=s.turn AND e.sequence=s.sequence
-                    WHERE e.session=? AND s.status='accepted' ORDER BY e.sequence""", (sid,)):
+                    WHERE e.session=? AND s.status='accepted' ORDER BY e.sequence""",
+                (sid,),
+            ):
                 data = json.loads(body)['data']
                 if data.get('origin', 'user') == 'user':
                     material.append((sequence, data['text']))
@@ -396,12 +502,15 @@ class Store:
                 return goal, {}
             changes = {}
             current_turn = None
-            for turn, path, before, after in db.execute("""SELECT t.id, json_extract(file.value,'$.path'),
+            for turn, path, before, after in db.execute(
+                """SELECT t.id, json_extract(file.value,'$.path'),
                     json_extract(file.value,'$.before.sha256'), json_extract(file.value,'$.after.sha256')
                     FROM events e JOIN turns t ON t.id=e.turn,
                     json_each(e.body,'$.data.files') file
                     WHERE e.session=? AND t.created>? AND t.operation='message'
-                      AND json_extract(e.body,'$.type')='change.observed' ORDER BY e.sequence""", (sid,boundary)):
+                      AND json_extract(e.body,'$.type')='change.observed' ORDER BY e.sequence""",
+                (sid, boundary),
+            ):
                 if path in changes:
                     if changes[path]['after_sha256'] != before:
                         reject('两轮之间的源码记录不连续，请指定 Flow 入口评审当前实现。')
@@ -421,9 +530,49 @@ class Store:
                     from demiflow.forge.source_snapshot import read_source
                     original = read_source(self.root / sid / turn / 'sources', fact)
                 changes[path] = dict(before=original, before_sha256=before, after_sha256=after)
-        sources = {path: dict(before=change['before'], after_sha256=change['after_sha256'])
-                   for path, change in changes.items() if change['before_sha256'] != change['after_sha256']}
+        sources = {
+            path: dict(before=change['before'], after_sha256=change['after_sha256'])
+            for path, change in changes.items()
+            if change['before_sha256'] != change['after_sha256']
+        }
         return goal, sources
+
+    def last_review(self, session):
+        """The conversation's latest review verdict and the basis it rests on (None before any review)."""
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT json_extract(result,'$.review') FROM turns
+                WHERE session=? AND json_extract(result,'$.review') IS NOT NULL
+                ORDER BY created DESC,id DESC LIMIT 1""",
+                (session,),
+            ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def recent_review(self, session):
+        """Bound the last host report included as evidence in a subsequent author turn."""
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT id,json_extract(result,'$.pipeline_review'),
+                json_extract(result,'$.review_reason') FROM turns
+                WHERE session=? AND json_extract(result,'$.pipeline_review') IS NOT NULL
+                ORDER BY created DESC,id DESC LIMIT 1""",
+                (session,),
+            ).fetchone()
+            if not row:
+                return None
+            notes = [row[2]] if row[2] else []
+            for event in db.execute(
+                """SELECT json_extract(body,'$.data') FROM events
+                    WHERE turn=? AND json_extract(body,'$.type')='review.detail'
+                    AND json_extract(body,'$.data.field')!='checks' ORDER BY sequence""",
+                (row[0],),
+            ):
+                item = json.loads(event[0])
+                if len(notes) >= 6 or len(wire([*notes, item])) > 6144:
+                    notes.append('其余依据见会话中的完整评审。')
+                    break
+                notes.append(item)
+            return {'turn_id': row[0], 'status': row[1], 'details': notes}
 
     def submission(self, sid, key):
         with self.connect() as db:
@@ -432,184 +581,233 @@ class Store:
 
     def steer(self, workspace, sid, tid, submission, message, *, from_queue=False):
         if type(from_queue) is not bool:
-            reject('Invalid steering source','invalid_request')
+            reject('Invalid steering source', 'invalid_request')
         identifier(submission)
         text(message)
         with self.connect(write=True) as db:
             session = self._session(db, workspace, sid)
-            turn = db.execute('SELECT * FROM turns WHERE session=? AND id=?', (sid,identifier(tid))).fetchone()
+            turn = db.execute('SELECT * FROM turns WHERE session=? AND id=?', (sid, identifier(tid))).fetchone()
             if not turn or session['session_kind'] != 'development' or turn['operation'] != 'message':
                 reject('此轮不属于当前开发会话。', 'conflict')
-            old = db.execute("""SELECT e.body FROM steers s JOIN events e ON e.turn=s.turn AND e.sequence=s.sequence
-                                WHERE s.turn=? AND s.submission=?""",(tid,submission)).fetchone()
+            old = db.execute(
+                """SELECT e.body FROM steers s JOIN events e ON e.turn=s.turn AND e.sequence=s.sequence
+                                WHERE s.turn=? AND s.submission=?""",
+                (tid, submission),
+            ).fetchone()
             if old:
                 if json.loads(old[0])['data']['text'] != message:
-                    reject('Submission key has different text','conflict')
+                    reject('Submission key has different text', 'conflict')
                 return
-            origin = 'user'
             if from_queue:
-                queued = db.execute('SELECT forge_options FROM followups WHERE session=? AND submission=?',
-                                    (sid,submission)).fetchone()
-                if queued:
-                    origin = json.loads(queued['forge_options']).get('origin', 'user')
-                removed = db.execute('DELETE FROM followups WHERE session=? AND submission=? AND text=?',
-                                     (sid,submission,message)).rowcount
+                removed = db.execute(
+                    f'DELETE FROM followups WHERE session=? AND submission=? AND text=? AND {_HUMAN_FOLLOWUP}',
+                    (sid, submission, message),
+                ).rowcount
                 if not removed:
-                    reject('这条消息已离开队列，请核对会话。','conflict')
-            if turn['stop_at'] or turn['cleanup']=='complete' or turn['state'] not in (
-                    'preparing','starting','running','waiting_approval','waiting_input'):
+                    reject('这条消息已离开队列，请核对会话。', 'conflict')
+            if turn['stop_at'] or turn['cleanup'] == 'complete' or turn['state'] not in (
+                'preparing', 'starting', 'running', 'waiting_approval', 'waiting_input'
+            ):
                 reject('这一轮已经结束，请用 Enter 继续会话。', 'conflict')
-            if db.execute('SELECT count(*) FROM steers WHERE turn=?',(tid,)).fetchone()[0]>=8:
+            if db.execute('SELECT count(*) FROM steers WHERE turn=?', (tid,)).fetchone()[0] >= 8:
                 reject('本轮插话已达八条，可用 Enter 排队。', 'resource_limit')
-            event = self._event(db,sid,tid,turn['epoch'],'message.steer',{'item_id':'steer:'+submission,'text':message,'origin':origin})
-            db.execute('INSERT INTO steers VALUES(?,?,?,?)',(tid,submission,event['sequence'],'pending'))
+            event = self._event(
+                db, sid, tid, turn['epoch'], 'message.steer',
+                {'item_id': 'steer:' + submission, 'text': message, 'origin': 'user'},
+            )
+            db.execute('INSERT INTO steers VALUES(?,?,?,?)', (tid, submission, event['sequence'], 'pending'))
 
     def claim_steer(self, tid, epoch):
         with self.connect(write=True) as db:
-            row = db.execute("""SELECT s.submission,e.body FROM steers s JOIN turns t ON t.id=s.turn
+            row = db.execute(
+                """SELECT s.submission,e.body FROM steers s JOIN turns t ON t.id=s.turn
                 JOIN events e ON e.turn=s.turn AND e.sequence=s.sequence
                 WHERE t.id=? AND t.epoch=? AND t.stop_at IS NULL AND t.state='running'
-                AND t.cleanup!='complete' AND s.status='pending' ORDER BY s.sequence LIMIT 1""", (tid,epoch)).fetchone()
+                AND t.cleanup!='complete' AND s.status='pending' ORDER BY s.sequence LIMIT 1""",
+                (tid, epoch),
+            ).fetchone()
             if row:
-                db.execute("UPDATE steers SET status='sending' WHERE turn=? AND submission=?", (tid,row[0]))
+                db.execute("UPDATE steers SET status='sending' WHERE turn=? AND submission=?", (tid, row[0]))
                 return row[0], json.loads(row[1])['data']['text']
 
     def finish_steer(self, tid, submission, status):
         with self.connect(write=True) as db:
-            turn = db.execute('SELECT session,epoch FROM turns WHERE id=?',(tid,)).fetchone()
-            if db.execute("UPDATE steers SET status=? WHERE turn=? AND submission=? AND status='sending'",
-                          (status,tid,submission)).rowcount:
-                self._event(db,turn['session'],tid,turn['epoch'],'message.steer_status',
-                            {'item_id':'steer:'+submission,'status':status},control=True)
+            turn = db.execute('SELECT session,epoch FROM turns WHERE id=?', (tid,)).fetchone()
+            if db.execute(
+                "UPDATE steers SET status=? WHERE turn=? AND submission=? AND status='sending'",
+                (status, tid, submission),
+            ).rowcount:
+                self._event(
+                    db, turn['session'], tid, turn['epoch'], 'message.steer_status',
+                    {'item_id': 'steer:' + submission, 'status': status}, control=True,
+                )
 
     def enqueue(self, workspace, sid, turn_id, submission, message, *, forge_options=None):
+        """Persist human follow-up messages only."""
         identifier(submission)
         identifier(turn_id)
         text(message)
+        options = dict(forge_options or {})
+        if options.get('origin', 'user') != 'user':
+            reject('Followup queue accepts human messages only', 'invalid_request')
+        options['origin'] = 'user'
         with self.connect(write=True) as db:
             session = self._session(db, workspace, sid)
             if session['session_kind'] != 'development':
-                reject('此会话属于 Notebook 卡片。', 'conflict')
+                reject('此会话不支持排队消息。', 'conflict')
             sent = db.execute('SELECT text FROM turns WHERE session=? AND submission=?', (sid, submission)).fetchone()
-            old = db.execute('SELECT origin_turn,text,forge_options FROM followups WHERE session=? AND submission=?',
-                             (sid, submission)).fetchone()
-            steered = db.execute('''SELECT e.body FROM steers s JOIN events e ON e.turn=s.turn AND e.sequence=s.sequence
-                WHERE e.session=? AND s.submission=? LIMIT 1''',(sid,submission)).fetchone()
+            old = db.execute(
+                'SELECT origin_turn,text,forge_options FROM followups WHERE session=? AND submission=?',
+                (sid, submission),
+            ).fetchone()
+            steered = db.execute(
+                '''SELECT e.body FROM steers s JOIN events e ON e.turn=s.turn AND e.sequence=s.sequence
+                WHERE e.session=? AND s.submission=? LIMIT 1''',
+                (sid, submission),
+            ).fetchone()
             if steered:
                 if json.loads(steered[0])['data']['text'] != message:
                     reject('Submission key has different text', 'conflict')
                 return
             if old or sent:
-                if (old and old['origin_turn'] != turn_id) or (old or sent)['text'] != message or old and json.loads(old['forge_options']) != (forge_options or {}):
+                if (
+                    (old and old['origin_turn'] != turn_id)
+                    or (old or sent)['text'] != message
+                    or (old and json.loads(old['forge_options']) != options)
+                ):
                     reject('Submission key has different content', 'conflict')
                 return
-            latest = db.execute('SELECT id,operation,state FROM turns WHERE session=? ORDER BY created DESC LIMIT 1',
-                                (sid,)).fetchone()
+            latest = db.execute(
+                'SELECT id,operation,state FROM turns WHERE session=? ORDER BY created DESC LIMIT 1',
+                (sid,),
+            ).fetchone()
             if not latest or latest['id'] != turn_id or latest['operation'] != 'message':
                 reject('会话已进入下一轮，请核对后重新发送。', 'conflict')
-            if latest['state'] in ('stopping','cancelled','failed','interrupted'):
+            if latest['state'] in ('stopping', 'cancelled', 'failed', 'interrupted'):
                 reject('上一轮已停止，请核对后重新发送。', 'conflict')
-            if db.execute('SELECT count(*) FROM followups WHERE session=?', (sid,)).fetchone()[0] >= 8:
+            if db.execute(f'SELECT count(*) FROM followups WHERE session=? AND {_HUMAN_FOLLOWUP}', (sid,)).fetchone()[0] >= 8:
                 reject('此会话已有八条待发送消息。', 'resource_limit')
-            # Only active conversations normally queue. Bound retained messages
-            # too, including paused queues from earlier grants or restarts.
-            if db.execute('SELECT count(*) FROM followups').fetchone()[0] >= 128:
+            if db.execute(f'SELECT count(*) FROM followups WHERE {_HUMAN_FOLLOWUP}').fetchone()[0] >= 128:
                 reject('待发送消息已满，请稍后重试。', 'resource_limit')
-            db.execute('INSERT INTO followups(session,submission,origin_turn,text,forge_options) VALUES(?,?,?,?,?)',
-                       (sid, submission, turn_id, message, wire(forge_options or {}).decode()))
-
-    def discard_feedback(self, workspace, sid, submission, status):
-        with self.connect(write=True) as db:
-            self._session(db, workspace, sid)
-            row = db.execute('SELECT * FROM followups WHERE session=? AND submission=?', (sid, submission)).fetchone()
-            if not row or json.loads(row['forge_options']).get('origin') != 'forge':
-                reject('Not a pending Forge feedback', 'conflict')
-            self._discard_feedback(db, row, status)
-
-    def _discard_feedback(self, db, row, status):
-        turn = db.execute('SELECT epoch FROM turns WHERE id=?', (row['origin_turn'],)).fetchone()
-        self._event(db, row['session'], row['origin_turn'], turn['epoch'], 'forge.feedback_status',
-                    dict(id=row['submission'], status=status), control=True)
-        db.execute('DELETE FROM followups WHERE session=? AND submission=?', (row['session'], row['submission']))
+            db.execute(
+                'INSERT INTO followups(session,submission,origin_turn,text,forge_options) VALUES(?,?,?,?,?)',
+                (sid, submission, turn_id, message, wire(options).decode()),
+            )
 
     def hold_queue(self, sid, reason):
         with self.connect(write=True) as db:
-            db.execute('UPDATE followups SET error=? WHERE session=?', (reason[:220], sid))
+            db.execute(f'UPDATE followups SET error=? WHERE session=? AND {_HUMAN_FOLLOWUP}', (reason[:220], sid))
 
     def change_queue(self, workspace, sid, submission, action):
         identifier(submission)
         with self.connect(write=True) as db:
             self._session(db, workspace, sid)
             if action == 'remove':
-                row = db.execute('SELECT * FROM followups WHERE session=? AND submission=?', (sid, submission)).fetchone()
-                if row and json.loads(row['forge_options']).get('origin') == 'forge':
-                    self._discard_feedback(db, row, 'cancelled')
-                else:
-                    db.execute('DELETE FROM followups WHERE session=? AND submission=?', (sid, submission))
+                db.execute(f'DELETE FROM followups WHERE session=? AND submission=? AND {_HUMAN_FOLLOWUP}', (sid, submission))
             elif action == 'resume':
-                head = db.execute('SELECT submission FROM followups WHERE session=? ORDER BY rowid LIMIT 1',
-                                  (sid,)).fetchone()
+                head = db.execute(
+                    f'SELECT submission FROM followups WHERE session=? AND {_HUMAN_FOLLOWUP} ORDER BY rowid LIMIT 1',
+                    (sid,),
+                ).fetchone()
                 if not head or head[0] != submission:
                     reject('排队内容已变化，请刷新。', 'conflict')
-                db.execute("UPDATE followups SET error='' WHERE session=?", (sid,))
+                db.execute(f"UPDATE followups SET error='' WHERE session=? AND {_HUMAN_FOLLOWUP}", (sid,))
             else:
                 reject('Invalid queue action', 'invalid_request')
 
-    def submit(self, workspace, sid, submission_id, expected_revision, message, identity, policy_hash, operation="message", provider=None, forge_options=None):
-        text(message); identifier(submission_id); integer(expected_revision, 0, 2**31)
-        if operation not in {'message','compact','notebook_cell','notebook_cell_cli'}:reject('Unknown conversation operation')
-        hashed = digest({'text': message, **({'operation':operation} if operation!='message' else {})})
+    def submit(self, workspace, sid, submission_id, expected_revision, message, identity, policy_hash, operation='message', provider=None, forge_options=None):
+        text(message)
+        identifier(submission_id)
+        integer(expected_revision, 0, 2**31)
+        if operation not in {'message', 'compact'}:
+            reject('Unknown conversation operation', 'invalid_request')
+        hashed = digest({'text': message, **({'operation': operation} if operation != 'message' else {})})
         with self.connect(write=True) as db:
             session = self._session(db, workspace, sid)
             old = db.execute('SELECT * FROM turns WHERE session=? AND submission=?', (sid, submission_id)).fetchone()
             if old:
-                if old['body_hash'] != hashed: reject('Submission key has different text', 'conflict')
+                if old['body_hash'] != hashed:
+                    reject('Submission key has different text', 'conflict')
                 if json.loads(old['forge_options']) != (forge_options or {}):
                     reject('Submission key has different engineering options', 'conflict')
                 return dict(old), False
             if session['revision'] != expected_revision or json.loads(session['root']) != identity:
                 reject('Session root or revision changed', 'conflict')
+            if session['session_kind'] != 'development':
+                reject('此会话属于 Notebook 卡片。', 'conflict')
             if provider is not None and session['provider'] != provider:
-                db.execute('UPDATE sessions SET policy_hash=?,provider=?,provider_session=? WHERE id=?',
-                           (policy_hash, provider, '', sid))
+                db.execute(
+                    'UPDATE sessions SET policy_hash=?,provider=?,provider_session=? WHERE id=?',
+                    (policy_hash, provider, '', sid),
+                )
             elif session['policy_hash'] != policy_hash:
                 db.execute('UPDATE sessions SET policy_hash=? WHERE id=?', (policy_hash, sid))
-            if session['session_kind'] == 'development':
-                db.execute('INSERT OR IGNORE INTO project_conversation_members(workspace,session) VALUES(?,?)', (workspace, sid))
-            cell_turn = operation in ('notebook_cell', 'notebook_cell_cli')
-            if cell_turn and session['session_kind'] == 'development' and session['revision']:
-                reject('请从目标卡片开启独立会话。', 'conflict')
-            if not cell_turn and session['session_kind'] == 'notebook':
-                reject('此会话属于 Notebook 卡片。', 'conflict')
-            queued = db.execute('SELECT submission,text,error,forge_options FROM followups WHERE session=? ORDER BY rowid LIMIT 1',
-                                (sid,)).fetchone()
-            if queued and (queued['submission'] != submission_id or queued['text'] != message
-                           or queued['error'] or operation != 'message'):
+            db.execute('INSERT OR IGNORE INTO project_conversation_members(workspace,session) VALUES(?,?)', (workspace, sid))
+            queued = db.execute(
+                f'SELECT submission,text,error,forge_options FROM followups WHERE session=? AND {_HUMAN_FOLLOWUP} ORDER BY rowid LIMIT 1',
+                (sid,),
+            ).fetchone()
+            if queued and (
+                queued['submission'] != submission_id
+                or queued['text'] != message
+                or queued['error']
+                or operation != 'message'
+            ):
                 reject('请先发送或移除当前会话的排队消息。', 'conflict')
-            active = db.execute("SELECT t.*,s.root FROM turns t JOIN sessions s ON s.id=t.session WHERE t.cleanup != 'complete'").fetchall()
-            if len(active) >= self.limits.active: reject('Development capacity reserved', 'busy')
+            active = db.execute(
+                "SELECT t.*,s.root FROM turns t JOIN sessions s ON s.id=t.session WHERE t.cleanup != 'complete'"
+            ).fetchall()
+            # Capacity counts turns. A parked session is the warm pool's; this
+            # conversation's next turn reuses or closes it, and another conversation
+            # on the same project is admitted only once the host closed it.
+            if sum(not parked(turn) for turn in active) >= self.limits.active:
+                reject('Development capacity reserved', 'busy')
             root = Path(identity['path'])
             for turn in active:
+                if parked(turn) and turn['session'] == sid:
+                    continue
                 other = Path(json.loads(turn['root'])['path'])
                 if turn['session'] == sid or root == other or root in other.parents or other in root.parents:
                     reject('This physical project already has an active or unresolved writer', 'conflict')
             if db.execute('SELECT count(*) FROM turns WHERE session=?', (sid,)).fetchone()[0] >= self.limits.turns:
                 reject('Turn count budget exhausted', 'resource_limit')
-            reserve = (self.limits.output_bytes + self.limits.context_total * 4 +
-                       32 * (32768 + 16384) + 32768 + 2 * 16384 + 32 * 16384)
-            for where, args, maximum in [('id=?', (sid,), self.limits.session_bytes), ('workspace=?', (workspace,), self.limits.project_bytes), ('1=1', (), self.limits.global_bytes)]:
+            reserve = (
+                self.limits.output_bytes + self.limits.context_total * 4 +
+                32 * (32768 + 16384) + 32768 + 2 * 16384 + 32 * 16384
+            )
+            for where, args, maximum in [
+                ('id=?', (sid,), self.limits.session_bytes),
+                ('workspace=?', (workspace,), self.limits.project_bytes),
+                ('1=1', (), self.limits.global_bytes),
+            ]:
                 used = db.execute('SELECT coalesce(sum(bytes+metadata_bytes),0) FROM sessions WHERE ' + where, args).fetchone()[0]
-                held = db.execute("SELECT coalesce(sum(t.reserve),0) FROM turns t WHERE cleanup != 'complete' AND session IN (SELECT id FROM sessions WHERE " + where + ')', args).fetchone()[0]
-                if used + held + reserve > maximum: reject('Development history byte reservation exhausted', 'resource_limit')
+                held = db.execute(
+                    f"SELECT coalesce(sum(t.reserve),0) FROM turns t WHERE cleanup != 'complete' AND NOT {_PARKED} "
+                    "AND session IN (SELECT id FROM sessions WHERE " + where + ')',
+                    args,
+                ).fetchone()[0]
+                if used + held + reserve > maximum:
+                    reject('Development history byte reservation exhausted', 'resource_limit')
             tid, epoch = 't' + secrets.token_hex(16), secrets.token_hex(16)
-            db.execute('INSERT INTO turns(id,session,submission,body_hash,text,state,dispatch,cleanup,epoch,created,reserve,launch_phase,operation) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                       (tid, sid, submission_id, hashed, message, 'preparing', 'not_sent', 'pending', epoch, time.time(), reserve, 'admitted', operation))
+            db.execute(
+                'INSERT INTO turns(id,session,submission,body_hash,text,state,dispatch,cleanup,epoch,created,reserve,launch_phase,operation) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (tid, sid, submission_id, hashed, message, 'preparing', 'not_sent', 'pending', epoch, time.time(), reserve, 'admitted', operation),
+            )
             db.execute('UPDATE turns SET forge_options=? WHERE id=?', (wire(forge_options or {}).decode(), tid))
-            db.execute('UPDATE sessions SET revision=revision+1,title=CASE WHEN title=\'\' THEN ? ELSE title END WHERE id=?', (message[:80], sid))
+            db.execute(
+                "UPDATE sessions SET revision=revision+1,title=CASE WHEN title='' THEN ? ELSE title END WHERE id=?",
+                (message[:80], sid),
+            )
             db.execute('UPDATE sessions SET metadata_bytes=metadata_bytes+? WHERE id=?', (len(message.encode()), sid))
-            db.execute('DELETE FROM followups WHERE session=? AND submission=?', (sid, submission_id))
-            self._event(db,sid,tid,epoch,'compaction.requested' if operation=='compact' else 'message.user',{'text':message})
+            db.execute(f'DELETE FROM followups WHERE session=? AND submission=? AND {_HUMAN_FOLLOWUP}', (sid, submission_id))
+            self._event(
+                db, sid, tid, epoch,
+                'compaction.requested' if operation == 'compact' else 'message.user',
+                {'text': message},
+            )
             if (forge_options or {}).get('origin', 'user') == 'user' and operation == 'message':
+                # Feedback deferred behind a human request is never queued; the
+                # new user request supersedes it, and the receipt records that once.
                 deferred = db.execute("""SELECT e.turn,e.body FROM events e WHERE e.session=?
                     AND json_extract(e.body,'$.type')='forge.feedback'
                     AND json_extract(e.body,'$.data.status')='deferred'
@@ -619,13 +817,14 @@ class Store:
                         AND json_extract(s.body,'$.data.status')='superseded')""", (sid,)).fetchall()
                 for origin, body in deferred:
                     feedback = json.loads(body)['data']
-                    self._event(db, sid, tid, epoch, 'forge.feedback_status', dict(
-                        id=feedback['id'], origin_turn=origin, status='superseded'), control=True)
+                    self._event(db, sid, tid, epoch, 'forge.feedback_status',
+                                dict(id=feedback['id'], origin_turn=origin, status='superseded'), control=True)
             return dict(db.execute('SELECT * FROM turns WHERE id=?', (tid,)).fetchone()), True
 
     def _event(self, db, sid, tid, epoch, kind, data, *, control=False):
         turn = db.execute('SELECT bytes,events FROM turns WHERE id=? AND epoch=?', (tid, epoch)).fetchone()
-        if turn is None: reject('Worker epoch is stale', 'conflict')
+        if turn is None:
+            reject('Worker epoch is stale', 'conflict')
         seq = db.execute('SELECT sequence FROM sessions WHERE id=?', (sid,)).fetchone()[0] + 1
         value = dict(session_id=sid, turn_id=tid, sequence=seq, provider_epoch=epoch, type=kind, observed_at=time.time(), data=data)
         raw = wire(value, self.limits.event_bytes)
@@ -660,7 +859,8 @@ class Store:
 
     def _update(self, db, tid, changes):
         allowed = {'state', 'dispatch', 'cleanup', 'provider_turn', 'process', 'context', 'delivery', 'baseline', 'result', 'launch_phase'}
-        if changes.keys() - allowed: raise ValueError('Unknown turn fields')
+        if changes.keys() - allowed:
+            raise ValueError('Unknown turn fields')
         old = dict(db.execute('SELECT * FROM turns WHERE id=?', (tid,)).fetchone())
         delta = 0
         for key in ('context', 'baseline', 'result', 'process'):
@@ -670,45 +870,45 @@ class Store:
                 if size > maximum:
                     reject('Persistent turn metadata exceeds byte budget', 'resource_limit')
                 delta += size - len((old[key] or '').encode())
-        # A concurrent cancellation cannot be overwritten by running/awaiting.
         if old['stop_at'] and changes.get('state') not in TERMINAL:
             changes['state'] = 'stopping'
         db.execute('UPDATE turns SET ' + ','.join(k + '=?' for k in changes) + ' WHERE id=?', (*changes.values(), tid))
         if delta:
             db.execute('UPDATE sessions SET metadata_bytes=metadata_bytes+? WHERE id=?', (delta, old['session']))
         if 'state' in changes or 'delivery' in changes:
-            self._event(db, old['session'], tid, old['epoch'], 'turn.state', {k: v for k, v in changes.items() if k not in {'context', 'baseline', 'process'}}, control=True)
-        policy = json.loads(old['forge_options'])
-        if policy.get('origin') == 'forge' and ('delivery' in changes or changes.get('state') in TERMINAL):
-            delivery = changes.get('delivery', old['delivery'])
-            status = 'acknowledged' if delivery == 'acknowledged' else 'unknown' if delivery in ('sent', 'unknown') else 'not_sent'
-            self._event(db, old['session'], tid, old['epoch'], 'forge.feedback_status',
-                        dict(id=policy.get('feedback_id', old['submission']), status=status), control=True)
-        if changes.get('cleanup') in ('complete','unknown'):
-            for row in db.execute("SELECT submission,status FROM steers WHERE turn=? AND status IN ('pending','sending')",(tid,)).fetchall():
-                status = 'missed' if row['status']=='pending' else 'unknown'
-                db.execute('UPDATE steers SET status=? WHERE turn=? AND submission=?',(status,tid,row['submission']))
-                self._event(db,old['session'],tid,old['epoch'],'message.steer_status',
-                            {'item_id':'steer:'+row['submission'],'status':status},control=True)
-        if changes.get('state') in ('failed','interrupted','cancelled','stopping'):
-            db.execute("UPDATE followups SET error='上一轮未完成，排队已暂停。' WHERE session=?", (old['session'],))
-        if changes.get('cleanup') == 'complete':
+            self._event(
+                db, old['session'], tid, old['epoch'], 'turn.state',
+                {k: v for k, v in changes.items() if k not in {'context', 'baseline', 'process'}},
+                control=True,
+            )
+        if changes.get('cleanup') in ('complete', 'unknown', 'active'):
+            for row in db.execute("SELECT submission,status FROM steers WHERE turn=? AND status IN ('pending','sending')", (tid,)).fetchall():
+                status = 'missed' if row['status'] == 'pending' else 'unknown'
+                db.execute('UPDATE steers SET status=? WHERE turn=? AND submission=?', (status, tid, row['submission']))
+                self._event(
+                    db, old['session'], tid, old['epoch'], 'message.steer_status',
+                    {'item_id': 'steer:' + row['submission'], 'status': status}, control=True,
+                )
+        if changes.get('state') in ('failed', 'interrupted', 'cancelled', 'stopping'):
+            db.execute(f"UPDATE followups SET error='上一轮未完成，排队已暂停。' WHERE session=? AND {_HUMAN_FOLLOWUP}", (old['session'],))
+        if changes.get('cleanup') in ('complete', 'active'):
             db.execute("UPDATE pending SET status='expired' WHERE turn=? AND status IN ('waiting','claimed','responding')", (tid,))
 
     def claim_worker(self, tid, epoch, unit_identity, supervisor):
-        """A worker must bind the inherited fence before any tool can execute."""
+        """Bind the turn fence and supervisor identity before any tool executes."""
         with self.connect(write=True) as db:
             turn = dict(db.execute('SELECT * FROM turns WHERE id=?', (tid,)).fetchone())
             ownership = json.loads(turn['process'] or '{}')
-            if (turn['epoch'] != epoch or turn['launch_phase'] != 'spawning' or turn['cleanup'] == 'complete'
+            if (turn['epoch'] != epoch or turn['launch_phase'] != 'launching' or turn['cleanup'] == 'complete'
                     or ownership.get('nonce') != epoch or ownership.get('unit_identity') != unit_identity):
                 reject('Worker launch identity is stale', 'conflict')
             ownership['supervisor'] = supervisor
             self._update(db, tid, dict(process=wire(ownership).decode(), launch_phase='claimed', state='starting'))
 
     def finish_provider(self, tid, *, state, cleanup, result, review=None, forge=None):
-        """Commit the author terminal, Forge receipt and pending feedback atomically."""
+        """Commit the author terminal and Forge receipt atomically."""
         from demiflow.forge.development import receipt_summary
+        from demiflow.forge.review import report_events
         with self.connect(write=True) as db:
             turn = dict(db.execute('SELECT * FROM turns WHERE id=?', (tid,)).fetchone())
             if turn['stop_at']:
@@ -719,14 +919,15 @@ class Store:
                 if forge:
                     forge = dict(forge, status='incomplete', feedback=None, reason='工程交付已取消。')
             else:
-                from .pipeline_review import report_events
                 db.execute('SAVEPOINT engineering_report')
                 try:
                     if review is not None:
                         for kind, data in report_events(review):
                             self._event(db, turn['session'], tid, turn['epoch'], kind, data)
                         result['pipeline_review'] = review['status']
-                    # Full diagnostics remain replayable without growing terminal metadata.
+                        # What the verdict rests on, so an unchanged candidate can keep a passing review.
+                        result['review'] = dict(review_id=review.get('review_id'), status=review['status'],
+                                                basis=review.get('basis'))
                     checks = result.get('pipeline_checks')
                     if checks and len(wire(checks)) > 8000:
                         compact_checks = dict(checks)
@@ -735,32 +936,27 @@ class Store:
                             if not item:
                                 continue
                             for row in item.get('diagnostics', ()):
-                                self._event(db, turn['session'], tid, turn['epoch'], 'check.detail',
-                                            dict(field=field, item=row))
-                            compact_checks[field] = {k:v for k,v in item.items() if k != 'diagnostics'}
+                                self._event(db, turn['session'], tid, turn['epoch'], 'check.detail', dict(field=field, item=row))
+                            compact_checks[field] = {k: v for k, v in item.items() if k != 'diagnostics'}
                             compact_checks[field]['details_in_events'] = True
                         result['pipeline_checks'] = compact_checks
                     if forge:
                         feedback = forge.get('feedback')
                         if feedback is not None:
-                            if state != 'completed' or cleanup != 'complete':
+                            if state != 'completed' or cleanup not in ('complete', 'active'):
                                 feedback['status'] = 'cancelled'
-                            elif db.execute('SELECT 1 FROM followups WHERE session=? LIMIT 1', (turn['session'],)).fetchone():
-                                feedback['status'] = 'deferred'
-                            elif db.execute('SELECT count(*) FROM followups').fetchone()[0] >= 128:
-                                feedback['status'] = 'deferred'
-                            else:
-                                options = dict(feedback['options'], origin='forge', feedback_id=feedback['id'],
-                                               author=feedback['author'], candidate=feedback.get('candidate'),
-                                               policy_hash=db.execute('SELECT policy_hash FROM sessions WHERE id=?', (turn['session'],)).fetchone()[0],
-                                               quota_turn=json.loads(turn['forge_options']).get('quota_turn', tid))
-                                db.execute("""INSERT OR IGNORE INTO followups
-                                    (session,submission,origin_turn,text,forge_options) VALUES(?,?,?,?,?)""",
-                                    (turn['session'], feedback['id'], tid, feedback['text'], wire(options).decode()))
-                                feedback['status'] = 'queued'
+                            elif feedback.get('status') != 'acknowledged':
+                                has_human_queue = db.execute(
+                                    f'SELECT 1 FROM followups WHERE session=? AND {_HUMAN_FOLLOWUP} LIMIT 1', (turn['session'],)
+                                ).fetchone() is not None
+                                feedback['status'] = 'deferred' if has_human_queue else feedback.get('status', 'pending')
                             self._event(db, turn['session'], tid, turn['epoch'], 'forge.feedback', feedback)
-                            result['auto_rework'] = dict(scheduled=feedback['status'] == 'queued',
-                                status=feedback['status'], round=feedback['round'], max_rounds=1)
+                            result['auto_rework'] = dict(
+                                scheduled=feedback['status'] == 'acknowledged',
+                                status=feedback['status'],
+                                round=feedback['round'],
+                                max_rounds=1,
+                            )
                         result['forge'] = receipt_summary(forge)
                 except ValueError:
                     db.execute('ROLLBACK TO engineering_report')
@@ -773,58 +969,108 @@ class Store:
                 finally:
                     db.execute('RELEASE engineering_report')
             if len(wire(result)) > 12000:
-                # Retain terminal/drain truth even when optional projections exceed
-                # their budget. This does not turn unsaved diagnostics into a pass.
-                result = {k:v for k,v in result.items() if k not in {'pipeline_checks', 'protected_violations'}}
+                result = {k: v for k, v in result.items() if k not in {'pipeline_checks', 'protected_violations'}}
                 result['check_details'] = '完整检查见事件记录；终态摘要超过展示预算。'
             self._update(db, tid, dict(state=state, cleanup=cleanup, result=wire(result).decode()))
         self.retire_writer(tid)
 
     def retire_writer(self, tid):
-        """Project a committed host cleanup proof into the common admission domain."""
-        turn = self.turn(tid)
-        key = json.loads(turn.get('process') or '{}').get('forge_writer')
-        if key and turn['cleanup'] == 'complete' and turn['state'] in TERMINAL:
-            from demiflow.forge.development_state import retire_writer
+        """Project a committed host cleanup proof into the common admission domain.
+
+        Turns served by one warm session share its writer, which is retired only
+        once every one of them has a confirmed cleanup.
+        """
+        with self.connect() as db:
+            row = db.execute('SELECT state,cleanup,process FROM turns WHERE id=?', (identifier(tid),)).fetchone()
+            if row is None:
+                return False
+            key = json.loads(row['process'] or '{}').get('forge_writer')
+            shared = key and db.execute(
+                "SELECT 1 FROM turns WHERE json_extract(process,'$.forge_writer')=? AND id!=? AND cleanup!='complete' LIMIT 1",
+                (key, tid),
+            ).fetchone() is not None
+        if key and not shared and row['cleanup'] == 'complete' and row['state'] in TERMINAL:
+            from demiflow.forge.development.state import retire_writer
             try:
                 return retire_writer(key, terminal=True, cleanup='complete')
             except (OSError, ValueError):
-                return False  # The committed receipt remains authoritative; startup retries retirement.
+                return False
 
     def retire_completed_writers(self, root):
         """Recover this host's committed cleanup before retrying a conflicting admission."""
         root = Path(root)
-        # Stream the bounded host history; unknown and live intervals never
-        # qualify, including claims owned by another host or a standalone CLI.
         with self.connect() as db:
-            rows = db.execute("""SELECT t.id,s.root FROM turns t JOIN sessions s ON s.id=t.session
+            rows = db.execute(
+                """SELECT t.id,s.root FROM turns t JOIN sessions s ON s.id=t.session
                 WHERE t.cleanup='complete' AND t.state IN ('completed','failed','cancelled','interrupted')
-                AND json_extract(t.process,'$.forge_writer') IS NOT NULL""")
+                AND json_extract(t.process,'$.forge_writer') IS NOT NULL"""
+            )
             for tid, identity in rows:
                 previous = Path(json.loads(identity)['path'])
                 if root == previous or root in previous.parents or previous in root.parents:
                     self.retire_writer(tid)
 
+    def parked_writer(self, sid):
+        """The writer held by this conversation's parked warm session, if any."""
+        with self.connect() as db:
+            row = db.execute(
+                f"""SELECT json_extract(t.process,'$.forge_writer') FROM turns t WHERE t.session=? AND {_PARKED}
+                AND json_extract(t.process,'$.forge_writer') IS NOT NULL LIMIT 1""",
+                (identifier(sid),),
+            ).fetchone()
+        return row[0] if row else None
+
+    def settle_parked(self, sid, cleanup):
+        """Record the observed close of a parked warm session on the turns it served.
+
+        With `sid` None every parked turn is settled: a restarted host has no warm
+        pool, so their cleanup is unknown.
+        """
+        observed = 'complete' if cleanup == 'complete' else 'unknown'
+        with self.connect(write=True) as db:
+            rows = db.execute(
+                f'SELECT t.id,t.result FROM turns t WHERE {_PARKED}' + ('' if sid is None else ' AND t.session=?'),
+                () if sid is None else (sid,),
+            ).fetchall()
+            for row in rows:
+                result = json.loads(row['result'] or '{}')
+                result['cleanup'] = observed
+                db.execute('UPDATE turns SET cleanup=?,result=? WHERE id=?', (observed, wire(result).decode(), row['id']))
+        for row in rows:
+            self.retire_writer(row['id'])
+        return len(rows)
+
     def interrupt_unresolved(self, tid):
         with self.connect(write=True) as db:
             turn = dict(db.execute('SELECT * FROM turns WHERE id=?', (tid,)).fetchone())
-            # A surviving worker may finish while startup inventories its old
-            # turns. Never overwrite its committed drain/acknowledgement proof.
-            if turn['cleanup'] != 'complete':
-                self._update(db, tid, dict(state='interrupted', cleanup='unknown',
-                    dispatch='unknown' if turn['dispatch'] == 'sent' else turn['dispatch']))
+            if turn['cleanup'] != 'complete' and not parked(turn):
+                self._update(
+                    db, tid,
+                    dict(
+                        state='interrupted',
+                        cleanup='unknown',
+                        dispatch='unknown' if turn['dispatch'] == 'sent' else turn['dispatch'],
+                    ),
+                )
 
     def finish_unstarted(self, saved):
         """Caller holds service lock and, for spawning, proved the unit unlocked."""
         with self.connect(write=True) as db:
             current = dict(db.execute('SELECT * FROM turns WHERE id=?', (saved['id'],)).fetchone())
-            if current['cleanup'] == 'complete': return True
+            if current['cleanup'] == 'complete':
+                return True
             if (saved['launch_phase'] not in {'admitted', 'spawning'} or
                     any(current[k] != saved[k] for k in ('epoch', 'launch_phase', 'process'))):
                 return False
-            changes = dict(state='cancelled' if current['stop_at'] else 'failed', cleanup='complete',
-                result=wire(dict(reason='worker_not_started', cleanup='complete', proof='pre_spawn' if
-                    saved['launch_phase'] == 'admitted' else 'unclaimed_unit_stopped')).decode())
+            changes = dict(
+                state='cancelled' if current['stop_at'] else 'failed',
+                cleanup='complete',
+                result=wire(dict(
+                    reason='worker_not_started',
+                    cleanup='complete',
+                    proof='pre_spawn' if saved['launch_phase'] == 'admitted' else 'unclaimed_unit_stopped',
+                )).decode(),
+            )
             self._update(db, saved['id'], changes)
             return True
 
@@ -834,19 +1080,27 @@ class Store:
             db.execute('UPDATE sessions SET provider_session=? WHERE id=?', (provider_session, sid))
 
     def events(self, workspace, sid, after=0, limit=50):
-        integer(after, 0, 2**53); integer(limit, 1, 50)
+        integer(after, 0, 2**53)
+        integer(limit, 1, 50)
         with self.connect() as db:
             session = self._session(db, workspace, sid)
-            if after > session['sequence']: reject('Event cursor exceeds saved history', 'conflict')
+            if after > session['sequence']:
+                reject('Event cursor exceeds saved history', 'conflict')
             rows, used = [], 0
-            for row in db.execute('SELECT body,size FROM events WHERE session=? AND sequence>? ORDER BY sequence LIMIT ?', (sid, after, limit)):
-                if used + row['size'] > 256 * 1024: break
-                rows.append(json.loads(row['body'])); used += row['size']
+            for row in db.execute(
+                'SELECT body,size FROM events WHERE session=? AND sequence>? ORDER BY sequence LIMIT ?',
+                (sid, after, limit),
+            ):
+                if used + row['size'] > 256 * 1024:
+                    break
+                rows.append(json.loads(row['body']))
+                used += row['size']
             return dict(events=rows, next_sequence=rows[-1]['sequence'] if rows else after, last_sequence=session['sequence'])
 
     def replay(self, workspace, sid, *, limit=200, max_turns=12, before_sequence=None):
         """Return a bounded, display-compacted slice of turns without altering history."""
-        integer(limit, 1, 200); integer(max_turns, 1, 32)
+        integer(limit, 1, 200)
+        integer(max_turns, 1, 32)
         if before_sequence is not None:
             integer(before_sequence, 0, 2**62)
         with self.connect() as db:
@@ -856,27 +1110,34 @@ class Store:
             if before_sequence is not None:
                 archive_seq = 0
                 turns = db.execute(
-                    """SELECT t.id, t.cleanup FROM turns t
+                    """SELECT t.id, t.cleanup, t.state FROM turns t
                        WHERE t.session=?
                          AND EXISTS (SELECT 1 FROM events e WHERE e.turn=t.id AND e.sequence<?)
                        ORDER BY t.created DESC, t.id DESC LIMIT ?""",
                     (sid, upper_bound, max_turns + 1),
                 ).fetchall()
             else:
-                archived = db.execute("""SELECT e.sequence FROM events e JOIN turns t ON t.id=e.turn
+                archived = db.execute(
+                    """SELECT e.sequence FROM events e JOIN turns t ON t.id=e.turn
                     WHERE e.session=? AND t.operation='compact' AND t.state='completed' AND t.cleanup='complete'
                       AND json_extract(e.body,'$.type')='compaction.completed'
                       AND json_extract(e.body,'$.data.status')='compacted'
-                    ORDER BY e.sequence DESC LIMIT 1""", (sid,)).fetchone()
+                    ORDER BY e.sequence DESC LIMIT 1""",
+                    (sid,),
+                ).fetchone()
                 archive_seq = archived['sequence'] if archived else 0
-                turns = db.execute('SELECT id,cleanup FROM turns WHERE session=? ORDER BY created DESC,id DESC LIMIT ?',
-                                   (sid, max_turns + 1)).fetchall()
+                turns = db.execute(
+                    'SELECT id,cleanup,state FROM turns WHERE session=? ORDER BY created DESC,id DESC LIMIT ?',
+                    (sid, max_turns + 1),
+                ).fetchall()
             older_turns = len(turns) > max_turns
             selected = turns[:max_turns]
             if not selected or last_seq == 0 or upper_bound <= 1:
-                return dict(events=[], first_sequence=max(0, upper_bound - 1), next_sequence=last_seq,
-                            last_sequence=last_seq, has_earlier=bool(archive_seq > 0))
-            active_turns = {row['id'] for row in selected if row['cleanup'] != 'complete'}
+                return dict(
+                    events=[], first_sequence=max(0, upper_bound - 1), next_sequence=last_seq,
+                    last_sequence=last_seq, has_earlier=bool(archive_seq > 0),
+                )
+            active_turns = {row['id'] for row in selected if not finished(row)}
             oldest_seq_row = db.execute('SELECT min(sequence) FROM events WHERE turn=?', (selected[-1]['id'],)).fetchone()
             turn_start = oldest_seq_row[0] if oldest_seq_row and oldest_seq_row[0] is not None else 1
             window_end = upper_bound - 1
@@ -884,11 +1145,13 @@ class Store:
             scan_floor = max(archive_floor, turn_start - 1)
             start_after = max(scan_floor, max(0, window_end - 4096))
             truncated_scan = False
-            raw_rows = [(row['sequence'], row['size'], json.loads(row['body']))
-                        for row in db.execute(
-                            'SELECT sequence,size,body FROM events WHERE session=? AND sequence>? AND sequence<? ORDER BY sequence LIMIT 4096',
-                            (sid, start_after, upper_bound),
-                        )]
+            raw_rows = [
+                (row['sequence'], row['size'], json.loads(row['body']))
+                for row in db.execute(
+                    'SELECT sequence,size,body FROM events WHERE session=? AND sequence>? AND sequence<? ORDER BY sequence LIMIT 4096',
+                    (sid, start_after, upper_bound),
+                )
+            ]
             if start_after > scan_floor:
                 backfilled = []
                 for row in selected:
@@ -897,11 +1160,9 @@ class Store:
                     t_min = t_min_row[0] if t_min_row else None
                     if t_min is None or t_min > start_after:
                         continue
-                    if row['cleanup'] != 'complete':
+                    if not finished(row):
                         truncated_scan = True
                         continue
-                    # Backfill display-essential events for completed turns predating the
-                    # 4096-event tail scan so long sessions never drop earlier turns.
                     for erow in db.execute(
                         """SELECT sequence, size, body FROM events
                            WHERE turn=? AND sequence>? AND sequence<=? AND sequence<?
@@ -919,10 +1180,7 @@ class Store:
                     for seq, size, ev in raw_rows:
                         by_seq[seq] = (seq, size, ev)
                     raw_rows = [by_seq[seq] for seq in sorted(by_seq)]
-        # Compact display-redundant events in completed turns, and drop non-display noise
-        # plus already-closed message.delta chunks in active turns while keeping in-flight
-        # streaming deltas and tool rows verbatim.
-        # 1) Identify message spans terminated by message.completed without intervening tool events.
+
         completed_msg_final = {}
         span_id = {}
         tool_first = {}
@@ -973,6 +1231,8 @@ class Store:
             epoch = ev.get('provider_epoch') or ''
             if kind in ('usage.observed', 'context.bound', 'provider.bound'):
                 continue
+            if kind == 'review.progress' and tid not in active_turns:
+                continue
             if kind in ('message.delta', 'message.completed'):
                 mkey = (tid, epoch, data.get('channel') or 'answer', data.get('item_id'))
                 sid_span = span_id.setdefault(mkey, span_counter)
@@ -1018,10 +1278,6 @@ class Store:
                     size = len(json.dumps(ev, ensure_ascii=False).encode('utf-8'))
             compacted.append((seq, size, ev))
 
-        # Fit within limit and 256 KiB. If over budget, first drop non-latest completed
-        # turns' process/tool rows while preserving each turn's user prompt & final answer;
-        # if still over budget, also prune the newest completed turn's process/tool rows
-        # so its user prompt and final answer are never crowded out.
         newest_tid = selected[0]['id']
         budget_bytes = 256 * 1024
         if len(compacted) > limit or sum(s for _, s, _ in compacted) > budget_bytes:
@@ -1043,7 +1299,8 @@ class Store:
                         if kind in ('item.updated', 'item.started', 'output.delta'):
                             continue
                         if kind in ('message.delta', 'message.completed') and (
-                                data.get('channel') in ('process', 'summary') or seq != final_answer_seq.get(tid)):
+                            data.get('channel') in ('process', 'summary') or seq != final_answer_seq.get(tid)
+                        ):
                             continue
                     out.append(entry)
                 return out
@@ -1057,14 +1314,10 @@ class Store:
             if len(kept) >= limit or used + size > budget_bytes:
                 omitted = True
                 break
-            kept.append(ev); used += size
+            kept.append(ev)
+            used += size
         kept.reverse()
         first_seq = kept[0]['sequence'] if kept else last_seq
-        # Always preserve prior completed turns' compact summaries on initial/reconnect replay
-        # (so switching tabs during or after a long turn never hides earlier turns) and preserve
-        # the user prompt bubble (`message.user`) for every turn shown in the replay window
-        # (both initial tail and upward pagination pages), while keeping `first_seq` anchored to
-        # the contiguous tail so upward pagination never skips intermediate events.
         if kept:
             kept_seqs = {ev['sequence'] for ev in kept}
             anchored = []
@@ -1122,24 +1375,29 @@ class Store:
             if anchored:
                 kept = sorted(anchored + kept, key=lambda item: item['sequence'])
         has_earlier = bool(older_turns or truncated_scan or omitted or archive_seq > 0)
-        return dict(events=kept, first_sequence=first_seq, next_sequence=last_seq,
-                    last_sequence=last_seq, has_earlier=has_earlier)
+        return dict(
+            events=kept, first_sequence=first_seq, next_sequence=last_seq,
+            last_sequence=last_seq, has_earlier=has_earlier,
+        )
 
     def cancel(self, workspace, sid, tid):
         with self.connect(write=True) as db:
             self._session(db, workspace, sid)
             row = db.execute('SELECT * FROM turns WHERE id=? AND session=?', (identifier(tid), sid)).fetchone()
-            if row is None: reject('Turn does not belong to session', 'not_found')
-            if row['cleanup'] != 'complete' and row['stop_at'] is None:
+            if row is None:
+                reject('Turn does not belong to session', 'not_found')
+            if not finished(row) and row['stop_at'] is None:
                 db.execute('UPDATE turns SET stop_at=? WHERE id=?', (time.time(), tid))
                 self._update(db, tid, dict(state='stopping'))
             return self.public_turn(dict(db.execute('SELECT * FROM turns WHERE id=?', (tid,)).fetchone()))
 
     def request(self, tid, request):
-        raw = wire(request, 32768).decode(); hashed = digest(request)
+        raw = wire(request, 32768).decode()
+        hashed = digest(request)
         with self.connect(write=True) as db:
             turn = dict(db.execute('SELECT * FROM turns WHERE id=?', (tid,)).fetchone())
-            if turn['stop_at'] or turn['cleanup'] == 'complete': reject('Turn no longer accepts input', 'conflict')
+            if turn['stop_at'] or finished(turn):
+                reject('Turn no longer accepts input', 'conflict')
             if db.execute("SELECT count(*) FROM pending WHERE turn=? AND status IN ('waiting','claimed','responding')", (tid,)).fetchone()[0] >= 4:
                 reject('Too many pending requests', 'resource_limit')
             for previous in db.execute('SELECT request FROM pending WHERE turn=? LIMIT 32', (tid,)):
@@ -1159,25 +1417,10 @@ class Store:
         with self.connect(write=True) as db:
             turn = dict(db.execute('SELECT * FROM turns WHERE id=?', (tid,)).fetchone())
             deadline = turn_deadline(turn, self.limits)
-            if turn['epoch'] != epoch or turn['stop_at'] or turn['cleanup'] == 'complete' or time.time() >= deadline:
+            if turn['epoch'] != epoch or turn['stop_at'] or finished(turn) or time.time() >= deadline:
                 return False
             send()
             return True
-
-    def claim_cell_command(self, workspace, sid, tid, pending_id, expected_digest):
-        """Only the first live notebook subscriber may apply a command."""
-        with self.connect(write=True) as db:
-            self._session(db, workspace, sid)
-            row = db.execute("""SELECT p.*,t.stop_at,t.cleanup,t.operation FROM pending p
-                JOIN turns t ON t.id=p.turn AND t.epoch=p.epoch
-                WHERE p.id=? AND p.turn=? AND t.session=?""", (identifier(pending_id), tid, sid)).fetchone()
-            if (not row or row['digest'] != expected_digest or row['operation'] != 'notebook_cell_cli'
-                    or json.loads(row['request']).get('method') != 'notebook/command'):
-                reject('Notebook command identity mismatch', 'conflict')
-            if row['stop_at'] or row['cleanup'] != 'pending' or row['expires'] <= time.time():
-                reject('Notebook command expired', 'conflict')
-            updated = db.execute("UPDATE pending SET status='claimed' WHERE id=? AND status='waiting'", (pending_id,))
-            return {'claimed': bool(updated.rowcount)}
 
     def respond(self, workspace, sid, tid, pending_id, expected_digest, answer):
         raw = wire(answer, 16384).decode()
@@ -1188,21 +1431,24 @@ class Store:
             if turn is None or row is None or row['digest'] != expected_digest or row['epoch'] != turn['epoch']:
                 reject('Input identity mismatch', 'conflict')
             if row['answer'] is not None:
-                if row['answer'] != raw: reject('Input already has a different answer', 'conflict')
+                if row['answer'] != raw:
+                    reject('Input already has a different answer', 'conflict')
                 return dict(id=pending_id, status=row['status'])
-            if row['expires'] < time.time() or turn['stop_at'] or turn['cleanup'] == 'complete' or row['status'] not in {'waiting','claimed'}:
+            if row['expires'] < time.time() or turn['stop_at'] or finished(turn) or row['status'] not in {'waiting', 'claimed'}:
                 reject('Input request expired', 'conflict')
-            cell = json.loads(row['request']).get('method') == 'notebook/command'
-            if cell and row['status'] != 'claimed':
-                reject('Notebook command has not been claimed', 'conflict')
-            status = 'delivered' if cell else 'responding'
-            db.execute("UPDATE pending SET answer=?,status=? WHERE id=?", (raw, status, pending_id))
+            db.execute("UPDATE pending SET answer=?,status='responding' WHERE id=?", (raw, pending_id))
             db.execute('UPDATE sessions SET metadata_bytes=metadata_bytes+? WHERE id=?', (len(raw.encode()), sid))
-            return dict(id=pending_id, status=status)
+            return dict(id=pending_id, status='responding')
 
     def pending(self, tid):
         with self.connect() as db:
-            return [dict(row) for row in db.execute("SELECT * FROM pending WHERE turn=? AND status IN ('waiting','claimed','responding') LIMIT 4", (tid,))]
+            return [
+                dict(row)
+                for row in db.execute(
+                    "SELECT * FROM pending WHERE turn=? AND status IN ('waiting','claimed','responding') LIMIT 4",
+                    (tid,),
+                )
+            ]
 
     def resolved(self, key):
         with self.connect(write=True) as db:
@@ -1212,5 +1458,7 @@ class Store:
             self._event(db, turn['session'], turn['id'], turn['epoch'], 'input.resolved', dict(id=key, status='delivered'), control=True)
 
     def unresolved(self):
+        """Turns still running or without cleanup proof; parked turns are the warm pool's."""
         with self.connect() as db:
-            return [dict(row) for row in db.execute("SELECT * FROM turns WHERE cleanup != 'complete' LIMIT ?", (self.limits.active + 1,))]
+            return [dict(row) for row in db.execute(
+                f"SELECT * FROM turns t WHERE t.cleanup != 'complete' AND NOT {_PARKED} LIMIT ?", (self.limits.active + 1,))]

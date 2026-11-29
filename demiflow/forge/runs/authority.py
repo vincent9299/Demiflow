@@ -41,7 +41,7 @@ class LocalAuthority:
         yield
 
     def resolve_dependencies(self, root, *, python=None, verify_files=True, require_environment=False):
-        from demiflow.forge.dependencies import binding, declaration
+        from demiflow.forge.runtime.env import binding, declaration
         if declaration(root) is None:
             return None
         effective_py = str(python) if python else self.python

@@ -417,6 +417,6 @@ def create_file(root, path, text=None, *, authorize=None):
         atomic_write_text(target, content)
         if target.name in SECRET_DOTFILES:
             os.chmod(target, 0o600)
-            from demiflow.forge.project_env import ensure_gitignore_env
+            from demiflow.forge.project_io import ensure_gitignore_env
             ensure_gitignore_env(root)
     return dict(path=clean, sha256=hashlib.sha256(raw).hexdigest(), bytes=len(raw))

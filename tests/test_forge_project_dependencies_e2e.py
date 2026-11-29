@@ -18,22 +18,23 @@ import lance
 import pytest
 
 import demiflow
-from demiflow.forge import dependencies as deps
+from demiflow.forge.runtime.env import packages as deps
 from demiflow.cli import main as demiflow_cli
-from demiflow.forge.context import build_context, render_context
+from demiflow.forge.runtime.context import build_context, render_context
 from demiflow.forge.pipeline_check import check_project
-from demiflow.forge.project import initialize_project, register_flow
-from demiflow.forge.review_evidence import capture_evidence, verify_evidence
-from demiflow.forge.runtime import (
+from demiflow.forge.project import initialize_project
+from demiflow.forge.development.check import register_flow
+from demiflow.forge.review.evidence import capture_evidence, verify_evidence
+from demiflow.forge.runtime.env.interpreter import (
     ENVIRONMENT as SHARED_SOURCES_ENV,
     FORMAT as SHARED_SOURCES_FORMAT,
     install_bound_imports,
     interpreter_identity,
     probe_environment,
 )
-from demiflow.forge.sandbox.sandbox import SandboxSpec, backend_readiness, launch_sandbox
-from demiflow.forge.sandbox.sandbox_native import landlock_abi
-from demiflow.forge.sandbox.sandbox_shims import SandboxShims
+from demiflow.forge.runtime.sandbox.sandbox import SandboxSpec, backend_readiness, launch_sandbox
+from demiflow.forge.runtime.sandbox.sandbox_native import landlock_abi
+from demiflow.forge.runtime.sandbox.sandbox_shims import SandboxShims
 from demiflow.forge.schema import ForgeError
 
 
@@ -56,6 +57,29 @@ def _init_pipeline_project(root: Path, *, name: str = 'demo_proj') -> Path:
     (root / 'configs').mkdir(exist_ok=True)
     (root / 'tests').mkdir(exist_ok=True)
     return root
+
+
+def _workbench_sandbox_spec(deployment, project, executable, private_home, *, extra_read_paths=(), extra_runtime_paths=()):
+    """Workbench host facts handed to Forge's single sandbox policy, as `Service._build_session_options` does."""
+    from demiflow.forge.runtime.env import python_runtime_dirs, validate_python_executable
+    from demiflow.forge.runtime.sandbox import build_development_sandbox_spec, default_runtime_paths
+
+    python_dirs = python_runtime_dirs(validate_python_executable(project['python'])) if project.get('python') else ()
+    return build_development_sandbox_spec(
+        project['root'],
+        writes=project.get('writes', ()),
+        protected=project.get('protected', ()),
+        read_roots=project.get('read_roots') or (),
+        extra_read_paths=extra_read_paths,
+        runtime_paths=default_runtime_paths(executable=executable, extra_paths=(*python_dirs, *extra_runtime_paths)),
+        denied_paths=(deployment.state,),
+        private_home=private_home,
+        host_state_root=deployment.state if Path(private_home).is_relative_to(deployment.state) else None,
+        kind=project.get('kind', 'pipeline'),
+        phase=project.get('phase', 'implementation'),
+        direct_network=bool(deployment.direct_model),
+        seconds=deployment.limits.turn_seconds or 60,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -291,9 +315,9 @@ def test_sandbox_landlock_live_local_ref_and_bridge_vendor_remove(tmp_path):
     if sys.platform != 'linux' or landlock_abi() < 1 or not backend_readiness()['available']:
         pytest.skip('Linux Landlock sandbox required')
 
-    from demiflow.forge.bridge.server import BridgeServer
-    from demiflow.workbench.conversations.execution import runtime_paths
-    from demiflow.workbench.conversations.worker import sandbox_spec
+    from demiflow.forge.runtime.env import python_runtime_dirs, validate_python_executable
+    from demiflow.forge.runtime.sandbox import default_runtime_paths
+    from demiflow.forge.runtime.session.handle import _SessionBridgeServer
 
     root = _init_pipeline_project(tmp_path / 'proj')
     (root / 'packages').mkdir(exist_ok=True)
@@ -324,7 +348,7 @@ def test_sandbox_landlock_live_local_ref_and_bridge_vendor_remove(tmp_path):
         def require_active(self):
             return None
 
-    bridge = BridgeServer(
+    bridge = _SessionBridgeServer(
         _ActiveTurn(),
         project_root=root,
         allowed_read_roots=(shared_root,),
@@ -354,7 +378,10 @@ def test_sandbox_landlock_live_local_ref_and_bridge_vendor_remove(tmp_path):
         read_paths=(str(root.resolve()), str(shared_root.resolve())),
         write_paths=(str((root / 'flows').resolve()), str((root / 'tests').resolve()), str(toml_path.resolve())),
         runtime_paths=tuple(sorted({
-            *runtime_paths({'executable': sys.executable}, project_python=sys.executable),
+            *default_runtime_paths(
+                executable=sys.executable,
+                extra_paths=python_runtime_dirs(validate_python_executable(sys.executable)),
+            ),
             str(sdk_root),
             *(str(p) for p in shims.runtime_paths),
         })),
@@ -625,13 +652,50 @@ def test_workbench_sealed_run_and_resume_preserve_original_package_bytes(tmp_pat
     assert out_rows == [101, 102]
 
 
+def _notebook_forge_or_engine_imports() -> list[str]:
+    """Imports that would couple Notebook to Forge or the engine (architecture v1.13 §1.1, §2.2.1).
+
+    Notebook modules may import Workbench modules and only Forge's shared error type and file/digest
+    helpers (the Workbench HTTP error contract); the kernel launcher imports only the standard library.
+    """
+    import ast
+
+    allowed = ('demiflow.workbench', 'demiflow.forge.schema', 'demiflow.forge.io', 'demiflow.forge.platform')
+
+    def within(name, prefixes):
+        return any(name == prefix or name.startswith(prefix + '.') for prefix in prefixes)
+
+    coupled = []
+    for source in sorted((Path(demiflow.__file__).parent / 'workbench' / 'notebooks').glob('*.py')):
+        for node in ast.walk(ast.parse(source.read_text(encoding='utf-8'))):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                package = ['demiflow', 'workbench', 'notebooks'][:4 - node.level] if node.level else []
+                module = '.'.join([*package, *([node.module] if node.module else [])])
+                names = [module, *(module + '.' + alias.name for alias in node.names)]
+            elif (isinstance(node, ast.Call) and getattr(node.func, 'id', getattr(node.func, 'attr', None))
+                  in {'import_module', '__import__'} and node.args and isinstance(node.args[0], ast.Constant)):
+                names = [node.args[0].value]
+            else:
+                continue
+            for name in names:
+                if source.name == 'kernel_launcher.py':
+                    if name.partition('.')[0] not in sys.stdlib_module_names:
+                        coupled.append(f'{source.name}:{node.lineno}: {name}')
+                elif within(name, ('demiflow',)) and not within(name, allowed):
+                    coupled.append(f'{source.name}:{node.lineno}: {name}')
+    return coupled
+
+
 def test_notebook_old_kernel_keeps_frozen_bytes_while_new_kernel_gets_v2(tmp_path):
-    if sys.platform != 'linux' or landlock_abi() < 1:
-        pytest.skip('Linux Landlock required')
     from jupyter_client import BlockingKernelClient
     from jupyter_client.connect import write_connection_file
     from queue import Empty
     from demiflow.workbench.notebooks import kernel_launcher
+    from demiflow.workbench.notebooks.service import Notebooks
+
+    assert not _notebook_forge_or_engine_imports()
 
     root = tmp_path / 'nb_proj'
     (root / '.forge').mkdir(parents=True)
@@ -641,18 +705,22 @@ def test_notebook_old_kernel_keeps_frozen_bytes_while_new_kernel_gets_v2(tmp_pat
         f'nb_lib = {{source = "local_ref", path = "{pkg}"}}\n',
         encoding='utf-8',
     )
+    # The project registration the kernels use (explicit Python) and this host's read scope.
+    registration = {'root': str(root), 'python': sys.executable}
+    host = SimpleNamespace(inventory=lambda: {'projects': {'w1': registration}},
+                           source_scope=lambda project, project_root: ([str(pkg)], ()))
+    notebooks = Notebooks(host, sys.executable)
+    state = Path(notebooks.temp.name) / 'w1-native'
+    (state / 'runtime').mkdir(parents=True)
 
     def start_kernel(tag: str):
-        state = tmp_path / f'state_{tag}'
-        runtime = state / 'runtime'
-        runtime.mkdir(parents=True)
-        cfg = state / 'kernel.json'
-        cfg.write_text(json.dumps(dict(
-            python=sys.executable, root=str(root), code_root=str(Path(demiflow.__file__).parents[1]),
-            runtime_dir=str(runtime), tmp_dir=str(state / 'tmp'), sandbox_mode='readonly',
-            locations=[], write_paths=['data'], dependencies_active=True, allowed_read_roots=[str(pkg)],
-        )))
-        conn = str(runtime / 'connection.json')
+        # A kernel start through the Notebook gateway: the service freezes the declared packages
+        # through the project registration and hands the launcher plain directories in its config.
+        dependencies = notebooks._freeze_dependencies('w1', root, state)
+        assert set(dependencies) == {'package_paths'}, dependencies
+        notebooks._write_kernel_config('w1', root, state, dependencies)
+        cfg = state / 'kernel-config.json'
+        conn = str(state / 'runtime' / f'connection-{tag}.json')
         write_connection_file(fname=conn)
         client = BlockingKernelClient(connection_file=conn)
         client.load_connection_file()
@@ -682,23 +750,29 @@ def test_notebook_old_kernel_keeps_frozen_bytes_while_new_kernel_gets_v2(tmp_pat
                 assert reply['content']['status'] == 'ok', reply['content']
                 return
 
-    p1, c1 = start_kernel('k1')
-    p2, c2 = None, None
     try:
-        # Upgrade external package to v2 while k1 is running
-        (pkg / '__init__.py').write_text('VAL = "v2"\n', encoding='utf-8')
-        # k1 MUST still see v1
-        exec_ok(c1, 'import nb_lib; assert nb_lib.VAL == "v1"')
-        # New kernel k2 MUST see v2
-        p2, c2 = start_kernel('k2')
-        exec_ok(c2, 'import nb_lib; assert nb_lib.VAL == "v2"')
+        p1, c1 = start_kernel('k1')
+        p2, c2 = None, None
+        try:
+            # Upgrade external package to v2 while k1 is running
+            (pkg / '__init__.py').write_text('VAL = "v2"\n', encoding='utf-8')
+            # k1 MUST still see v1
+            exec_ok(c1, 'import nb_lib; assert nb_lib.VAL == "v1"')
+            # New kernel k2 MUST see v2
+            p2, c2 = start_kernel('k2')
+            exec_ok(c2, 'import nb_lib; assert nb_lib.VAL == "v2"')
+            # Plain frozen sources: no Forge loader runs inside either kernel.
+            for client in (c1, c2):
+                exec_ok(client, 'import sys; assert not [m for m in sys.modules if m.startswith("demiflow.forge")]')
+        finally:
+            for proc, client in ((p1, c1), (p2, c2)):
+                if client is not None:
+                    client.stop_channels()
+                if proc is not None:
+                    proc.terminate()
+                    proc.communicate(timeout=7)
     finally:
-        for proc, client in ((p1, c1), (p2, c2)):
-            if client is not None:
-                client.stop_channels()
-            if proc is not None:
-                proc.terminate()
-                proc.communicate(timeout=7)
+        notebooks.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1031,10 +1105,12 @@ def test_external_package_update_invalidates_review_and_queued_rework_feedback(t
     assert verify_evidence(proj, ev, allowed_roots=allowed) is False
     assert feedback_current(proj, options, author, allowed_roots=allowed) is False
 
-    # Verify paired behavior via Workbench Service:
-    #   (a) When external package is UNCHANGED -> feedback_current is True and queue drainer attempts delivery.
+    # Verify paired behavior via Workbench Service. v1.13 delivers rework feedback directly to the original
+    # author session (forge.development / Service.start); the human follow-up queue holds only human messages.
+    #   (a) When external package is UNCHANGED -> feedback_current is True and Service.start admits and
+    #       dispatches the rework for the original author session.
     #   (b) When external package is UPDATED -> review receipt & feedback_current both turn False,
-    #       Service.start rejects with conflict, and queue drainer discards stale feedback without starting a turn.
+    #       Service.start rejects with conflict, and a forge-origin row never surfaces or dispatches as a human follow-up.
     cfg_path, _, wid, _, _ = combined_configuration(tmp_path, proj, monkeypatch)
     cfg_val = json.loads(cfg_path.read_text(encoding='utf-8'))
     cfg_val['projects'][wid]['writes'] = ['flows']
@@ -1061,22 +1137,11 @@ def test_external_package_update_invalidates_review_and_queued_rework_feedback(t
         assert fb_allowed is None
 
         # (a) Paired POSITIVE check: restore external package to v1 -> both evidence & feedback are current,
-        #     and the queue drainer invokes start_project to deliver the queued rework feedback!
+        #     and Service.start admits the rework and dispatches it for the original author session.
         (ext / '__init__.py').write_text('FACTOR = 1\n', encoding='utf-8')
         assert verify_evidence(proj, ev, allowed_roots=fb_allowed, denied_paths=fb_denied) is True
         assert feedback_current(proj, forge_opts, author, allowed_roots=fb_allowed, denied_paths=fb_denied) is True
 
-        dispatched = []
-        orig_start_project = svc.start_project
-
-        def capture_start_project(ws, r, s, sub, rev, txt, **kw):
-            dispatched.append((sub, txt, kw.get('forge_options')))
-            # Mark delivered by removing from followups so drainer exits cleanly
-            with svc.store.connect(write=True) as db:
-                db.execute('DELETE FROM followups WHERE session=? AND submission=?', (s, sub))
-            return {'status': 'captured'}
-
-        monkeypatch.setattr(svc, 'start_project', capture_start_project)
         with svc.store.connect(write=True) as db:
             db.execute(
                 'INSERT INTO turns(id,session,submission,body_hash,text,state,dispatch,cleanup,epoch,created,reserve,launch_phase,operation) '
@@ -1084,31 +1149,31 @@ def test_external_package_update_invalidates_review_and_queued_rework_feedback(t
                 ('t-origin', sid, 'sub-origin', 'h0', 'initial', 'completed', 'acknowledged', 'complete',
                  'ep1', time.time(), 0, 'finished', 'message'),
             )
-            db.execute(
-                'INSERT INTO followups(session,submission,origin_turn,text,forge_options) VALUES(?,?,?,?,?)',
-                (sid, 'sub-queued-fresh', 't-origin', 'fresh rework prompt', json.dumps(forge_opts)),
-            )
-        svc._watch_queue(wid, proj, sid)
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline and not dispatched:
-            time.sleep(0.05)
-        assert len(dispatched) == 1 and dispatched[0][0] == 'sub-queued-fresh'
+        dispatched = []
+
+        def capture_dispatch(turn_row, session_row):
+            dispatched.append((turn_row['submission'], session_row['id']))
+            return {'status': 'captured'}
+
+        monkeypatch.setattr(svc, '_dispatch_turn', capture_dispatch)
+        svc.start(wid, proj, sid, 'sub-rework-fresh', svc.show(wid, sid)['revision'],
+                  'fresh rework prompt', forge_options=forge_opts)
+        assert dispatched == [('sub-rework-fresh', sid)]
+        assert json.loads(svc.store.submission(sid, 'sub-rework-fresh')['forge_options']) == forge_opts
 
         # (b) Paired NEGATIVE check: mutate ONLY external package (v1 -> v2) ->
         #     review receipt is stale, feedback_current is False, Service.start rejects,
-        #     and queue drainer discards stale feedback without calling start_project!
+        #     and a forge-origin row never surfaces or dispatches as a human follow-up.
         (ext / '__init__.py').write_text('FACTOR = 2\n', encoding='utf-8')
         assert verify_evidence(proj, ev, allowed_roots=fb_allowed, denied_paths=fb_denied) is False
         assert feedback_current(proj, forge_opts, author, allowed_roots=fb_allowed, denied_paths=fb_denied) is False
 
-        monkeypatch.setattr(svc, 'start_project', orig_start_project)
+        dispatched.clear()
         with pytest.raises(ForgeError) as exc_info:
             svc.start(wid, proj, sid, 'sub-rework-1', svc.show(wid, sid)['revision'],
                       'rework prompt', forge_options=forge_opts)
-        assert exc_info.value.code == 'conflict'
+        assert exc_info.value.code == 'conflict' and dispatched == []
 
-        dispatched.clear()
-        monkeypatch.setattr(svc, 'start_project', capture_start_project)
         with svc.store.connect(write=True) as db:
             db.execute(
                 'INSERT INTO followups(session,submission,origin_turn,text,forge_options) VALUES(?,?,?,?,?)',
@@ -1139,8 +1204,6 @@ def test_preview_and_first_probe_confine_untrusted_project_python_sitecustomize(
     if sys.platform != 'linux':
         pytest.skip('Linux Landlock sandbox required')
     import venv
-    from demiflow.forge import runtime
-    from demiflow.forge.sandbox import backend_readiness
     from demiflow.workbench.worker import operation as workbench_op
 
     if not backend_readiness().get('available'):
@@ -1161,7 +1224,7 @@ def test_preview_and_first_probe_confine_untrusted_project_python_sitecustomize(
     )
 
     # 1. Direct confined first probe MUST NOT allow sitecustomize.py to touch sentinel
-    info = runtime.probe_environment(venv_py, {'requirements': [], 'packages': {}}, confined=True)
+    info = probe_environment(venv_py, {'requirements': [], 'packages': {}}, confined=True)
     assert Path(info['interpreter']['path']).exists()
     assert not sentinel.exists(), 'Untrusted sitecustomize wrote outside sandbox during probe_environment!'
 
@@ -1207,12 +1270,7 @@ def test_terminal_forge_develop_and_workbench_share_forge_restricted_sandbox_pol
         pytest.skip('Linux Landlock sandbox required')
     from click.testing import CliRunner
     from demiflow.cli import main as cli_main
-    from demiflow.forge.sandbox import (
-        FORBIDDEN_DIRECT_WRITE_ROOTS,
-        backend_readiness,
-        build_review_sandbox_spec,
-    )
-    from demiflow.workbench.conversations.worker import sandbox_spec as wb_sandbox_spec
+    from demiflow.forge.runtime.sandbox import FORBIDDEN_DIRECT_WRITE_ROOTS, build_review_sandbox_spec
 
     if not backend_readiness().get('available'):
         pytest.skip('Linux sandbox backend unavailable')
@@ -1230,68 +1288,118 @@ def test_terminal_forge_develop_and_workbench_share_forge_restricted_sandbox_pol
     (codex_home / 'config.toml').write_text('# fixture\n', encoding='utf-8')
     monkeypatch.setenv('CODEX_HOME', str(codex_home))
 
-    # Fake native author CLI executed INSIDE the real terminal `demiflow forge develop --mode restricted` sandbox
+    # Codex app-server protocol double executed INSIDE the real terminal `demiflow forge develop --mode restricted`
+    # sandbox; its in-sandbox checks run when the turn starts.
     fake_author = tmp_path / 'fake_codex.py'
-    fake_author.write_text(f'''#!{sys.executable}
+    fake_author.write_text(
+        '#!' + sys.executable + '\n'
+        f'EXT_ALLOWED = {str(ext_allowed)!r}\n'
+        f'EXT_DENIED_SECRET = {str(ext_denied / "secret.txt")!r}\n'
+        f'SCOPED = {scoped!r}\n'
+        + r"""
 import json, os, subprocess, sys
 from pathlib import Path
 
-_ = sys.stdin.read()
+SESSION = 'cli-restricted-sess-1'
+
+
+def reply(msg, result):
+    print(json.dumps({'id': msg['id'], 'result': result}), flush=True)
+
+
+def announce(method, params):
+    print(json.dumps({'method': method, 'params': dict(params, threadId=SESSION)}), flush=True)
+
+
+def run_turn(root):
+    assert os.environ.get('DEMIFLOW_FORGE_SANDBOX_ACTIVE') == '1', 'Author did not run inside Forge OS sandbox!'
+
+    # 1. Authorized external read_root IS readable; unauthorized sibling MUST fail with PermissionError
+    assert Path(EXT_ALLOWED, '__init__.py').read_text(encoding='utf-8').strip() == 'VAL = "v1"'
+    try:
+        Path(EXT_DENIED_SECRET).read_text(encoding='utf-8')
+    except PermissionError:
+        assert SCOPED, 'Default sandbox should read ordinary external files'
+    else:
+        assert not SCOPED, 'Explicit scope should exclude this sibling'
+
+    # 2. Direct writes outside project_root MUST be blocked by OS Landlock
+    try:
+        Path(EXT_ALLOWED, 'rogue.py').write_text('bad', encoding='utf-8')
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError('Direct write outside project_root was not blocked by OS Landlock!')
+
+    # 3. Editing pyproject.toml directly MUST succeed
+    (root / 'pyproject.toml').write_text(
+        '[tool.demiflow.packages]\n'
+        'ext_allowed = {source = "vendored", path = "packages/ext_allowed"}\n',
+        encoding='utf-8',
+    )
+
+    # 4. Managed `demiflow forge dep vendor` and `remove` go through Forge's host control channel
+    v = subprocess.run(['demiflow', 'forge', 'dep', 'vendor', 'ext_allowed', EXT_ALLOWED, '--root', str(root), '--json'],
+                       capture_output=True, text=True)
+    assert v.returncode == 0, (v.stdout, v.stderr)
+    assert (root / 'packages' / 'ext_allowed' / '__init__.py').is_file()
+
+    r = subprocess.run(['demiflow', 'forge', 'dep', 'remove', 'ext_allowed', '--root', str(root), '--json'],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert not (root / 'packages' / 'ext_allowed').exists()
+
+    # 5. Same-turn edit of pyproject.toml AFTER dep remove MUST still succeed (inode preserved)
+    (root / 'pyproject.toml').write_text('[tool.demiflow.packages]\n', encoding='utf-8')
+
+    # 6. `demiflow forge dep install` MUST stay blocked offline
+    inst = subprocess.run(['demiflow', 'forge', 'dep', 'install', '--root', str(root)],
+                          capture_output=True, text=True)
+    assert inst.returncode != 0
+
+
 root = Path.cwd()
-assert os.environ.get('DEMIFLOW_FORGE_SANDBOX_ACTIVE') == '1', 'Author did not run inside Forge OS sandbox!'
-
-# 1. Authorized external read_root IS readable; unauthorized sibling MUST fail with PermissionError
-assert Path({str(ext_allowed / '__init__.py')!r}).read_text(encoding='utf-8').strip() == 'VAL = "v1"'
-try:
-    Path({str(ext_denied / 'secret.txt')!r}).read_text(encoding='utf-8')
-except PermissionError:
-    assert {scoped!r}, "Default sandbox should read ordinary external files"
-else:
-    assert not {scoped!r}, "Explicit scope should exclude this sibling"
-
-# 2. Direct writes outside project_root MUST be blocked by OS Landlock
-try:
-    Path({str(ext_allowed / 'rogue.py')!r}).write_text('bad', encoding='utf-8')
-except PermissionError:
-    pass
-else:
-    raise AssertionError('Direct write outside project_root was not blocked by OS Landlock!')
-
-# 3. Editing pyproject.toml directly MUST succeed
-(root / 'pyproject.toml').write_text(
-    '[tool.demiflow.packages]\\n'
-    'ext_allowed = {{source = "vendored", path = "packages/ext_allowed"}}\\n',
-    encoding='utf-8',
-)
-
-# 4. Managed `demiflow forge dep vendor` and `remove` go through Forge's host control channel
-v = subprocess.run(['demiflow', 'forge', 'dep', 'vendor', 'ext_allowed', {str(ext_allowed)!r}, '--root', str(root), '--json'],
-                   capture_output=True, text=True)
-assert v.returncode == 0, (v.stdout, v.stderr)
-assert (root / 'packages' / 'ext_allowed' / '__init__.py').is_file()
-
-r = subprocess.run(['demiflow', 'forge', 'dep', 'remove', 'ext_allowed', '--root', str(root), '--json'],
-                   capture_output=True, text=True)
-assert r.returncode == 0, (r.stdout, r.stderr)
-assert not (root / 'packages' / 'ext_allowed').exists()
-
-# 5. Same-turn edit of pyproject.toml AFTER dep remove MUST still succeed (inode preserved)
-(root / 'pyproject.toml').write_text('[tool.demiflow.packages]\\n', encoding='utf-8')
-
-# 6. `demiflow forge dep install` MUST stay blocked offline
-inst = subprocess.run(['demiflow', 'forge', 'dep', 'install', '--root', str(root)],
-                      capture_output=True, text=True)
-assert inst.returncode != 0
-
-for ev in (
-    {{'type': 'thread.started', 'thread_id': 'cli-restricted-sess-1'}},
-    {{'type': 'turn.started'}},
-    {{'type': 'item.completed', 'item': {{'type': 'agent_message', 'text': 'done'}}}},
-    {{'type': 'turn.completed'}},
-):
-    print(json.dumps(ev), flush=True)
-''', encoding='utf-8')
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    method, params = msg.get('method'), msg.get('params') or {}
+    if method == 'initialize':
+        reply(msg, {'userAgent': 'codex/0.164.0'})
+    elif method == 'config/read':
+        reply(msg, {'config': {
+            'features': {'apps': False, 'hooks': False, 'multi_agent': False, 'multi_agent_v2': False},
+            'shell_environment_policy': {'inherit': 'none'},
+            'web_search': 'disabled',
+        }})
+    elif method in ('thread/start', 'thread/resume'):
+        root = Path(params['cwd'])
+        reply(msg, {'cwd': params['cwd'], 'model': params['model'], 'approvalPolicy': 'on-request',
+                    'sandbox': {'type': 'dangerFullAccess'}, 'thread': {'id': SESSION}})
+    elif method == 'turn/start':
+        run_turn(root)
+        reply(msg, {'turn': {'id': 'turn-1'}})
+        announce('turn/started', {'turn': {'id': 'turn-1'}})
+        announce('item/completed', {'turnId': 'turn-1',
+                                    'item': {'id': 'ans', 'type': 'agentMessage', 'text': 'done'}})
+        announce('turn/completed', {'turn': {'id': 'turn-1', 'status': 'completed'}})
+""",
+        encoding='utf-8',
+    )
     fake_author.chmod(0o755)
+    # Codex is admitted only as a qualified app-server version declared in the host provider settings; the
+    # restricted model channel is bound to a local fixture endpoint that this turn never calls.
+    providers = tmp_path / 'providers.json'
+    providers.write_text(json.dumps({'providers': {'codex': dict(
+        executable=str(fake_author), version='0.164.0', model='fixture',
+        base_url='http://127.0.0.1:9/v1', credential_env='FORGE_TEST_CREDENTIAL',
+    )}}), encoding='utf-8')
+    monkeypatch.setenv('FORGE_TEST_CREDENTIAL', 'local-fixture')
+    # Writer admission uses a test-private ledger instead of the host's per-UID domain.
+    from demiflow.forge.development import state as development_state
+    writers = tmp_path / 'forge-writers'
+    writers.mkdir(mode=0o700)
+    monkeypatch.setattr(development_state, 'writer_domain', lambda: development_state._private(writers))
 
     res = CliRunner().invoke(cli_main, [
         'forge', 'develop',
@@ -1299,7 +1407,7 @@ for ev in (
         '--state-dir', str(state_dir),
         '--goal', 'Verify shared restricted Forge sandbox policy',
         '--agent', 'codex',
-        '--executable', str(fake_author),
+        '--model-config', str(providers),
         '--python', sys.executable,
         *(['--read-root', str(ext_allowed)] if scoped else []),
         '--mode', 'restricted',
@@ -1312,7 +1420,7 @@ for ev in (
     assert payload['author']['cleanup'] == 'complete'
     assert (proj / 'pyproject.toml').read_text(encoding='utf-8') == '[tool.demiflow.packages]\n'
 
-    # 7. Workbench sandbox_spec & build_review_sandbox_spec enforce the EXACT SAME Forge policy
+    # 7. Workbench host facts & build_review_sandbox_spec go through the EXACT SAME Forge policy
     wb_state = tmp_path / 'wb_state'
     wb_state.mkdir(mode=0o700)
     priv_home = wb_state / 's1' / 'provider'
@@ -1331,11 +1439,7 @@ for ev in (
         'writes': ['flows', 'packages', '.forge'], 'protected': [],
         'python': sys.executable, 'read_roots': [str(ext_allowed)] if scoped else [],
     }
-    wb_spec = wb_sandbox_spec(
-        deployment, wb_project, {'id': 's1', 'provider': 'codex'},
-        {'operation': 'message', 'created': 10**12}, {'sources': []},
-        {'executable': str(fake_author)}, priv_home,
-    )
+    wb_spec = _workbench_sandbox_spec(deployment, wb_project, str(fake_author), priv_home)
     assert wb_spec.read_policy == ('scoped' if scoped else 'inherit_os')
     assert wb_spec.write_policy == 'project_root'
     assert wb_spec.write_paths == (str(proj.resolve()),)
@@ -1344,11 +1448,7 @@ for ev in (
     for forbidden_parts in FORBIDDEN_DIRECT_WRITE_ROOTS:
         assert str((proj / forbidden_parts[0]).resolve()) in wb_spec.protected_paths
     # Scoped non-implementation specs still exclude FORBIDDEN_DIRECT_WRITE_ROOTS from write_paths.
-    scoped_spec = wb_sandbox_spec(
-        deployment, {**wb_project, 'phase': 'design'}, {'id': 's1', 'provider': 'codex'},
-        {'operation': 'message', 'created': 10**12}, {'sources': []},
-        {'executable': str(fake_author)}, priv_home,
-    )
+    scoped_spec = _workbench_sandbox_spec(deployment, {**wb_project, 'phase': 'design'}, str(fake_author), priv_home)
     assert scoped_spec.write_policy == 'scoped'
     for forbidden_parts in FORBIDDEN_DIRECT_WRITE_ROOTS:
         assert str((proj / forbidden_parts[0]).resolve()) not in scoped_spec.write_paths
@@ -1356,11 +1456,16 @@ for ev in (
 
     rev_home = wb_state / 'rev'
     rev_home.mkdir(mode=0o700)
-    rev_spec = build_review_sandbox_spec(wb_spec, private_home=rev_home)
+    # The Workbench review session gets the same host facts: its state root is denied, its own HOME inside it is not.
+    rev_spec = build_review_sandbox_spec(private_home=rev_home, project_root=proj, denied_paths=(wb_state,),
+                                         host_state_root=wb_state)
     assert rev_spec.role == 'readonly'
     assert rev_spec.read_policy == 'scoped'
     assert rev_spec.write_paths == ()
-    assert str(proj.resolve()) not in rev_spec.read_paths
+    # v1.13: the read-only reviewer reads the candidate in place (no write grant) and never the author's private home.
+    assert str(proj.resolve()) in rev_spec.read_paths
+    assert rev_spec.host_state_root == str(wb_state) and str(wb_state) in rev_spec.denied_paths
+    assert priv_home.is_relative_to(wb_state) and not rev_home.resolve().is_relative_to(priv_home)
 
 
 def test_workbench_run_prepare_preserves_operator_graph_source_locations(tmp_path, monkeypatch):
@@ -1408,6 +1513,7 @@ def test_workbench_run_prepare_preserves_operator_graph_source_locations(tmp_pat
         str(proj),
         'flows/rows.py:run',
         '--params', 'configs/rows.json',
+        '--python', sys.executable,
         '--json',
     ])
     assert res.exit_code == 0, (res.output, res.exception)
@@ -1433,7 +1539,7 @@ def test_workbench_run_prepare_preserves_operator_graph_source_locations(tmp_pat
 
 def test_http_routing_owned_by_workbench_not_forge():
     """Forge run_tools owns semantic specs only; Workbench owns HTTP routing & query decoding."""
-    from demiflow.forge.bridge import run_tools
+    from demiflow.forge.runs import tools as run_tools
     from demiflow.workbench.runs import http as wb_http
 
     for forbidden in ('HTTP_GET', 'HTTP_POST', 'http_arguments'):
@@ -1451,14 +1557,9 @@ def test_visibility_decoupled_from_dependencies_and_no_workbench_read_roots_conf
     """Visibility belongs strictly to the sandbox; Workbench needs no read_roots config and pyproject.toml never flips read_policy."""
     import threading
     from urllib import error as urlerror, request as urlreq
-    from demiflow.forge.bridge.server import BridgeServer
-    from demiflow.forge.sandbox import (
-        SandboxShims,
-        backend_readiness,
-        launch_sandbox,
-    )
+    from demiflow.forge.runtime.session.handle import _SessionBridgeServer
+    from demiflow.forge.runtime.sandbox import SandboxShims, backend_readiness, launch_sandbox
     from demiflow.workbench.api import WorkspaceServer
-    from demiflow.workbench.conversations.worker import sandbox_spec as wb_sandbox_spec
     from demiflow.workbench.projects import registry
 
     proj = _init_pipeline_project(tmp_path / 'decoupled_proj')
@@ -1484,11 +1585,7 @@ def test_visibility_decoupled_from_dependencies_and_no_workbench_read_roots_conf
         'root': str(proj), 'kind': 'pipeline', 'phase': 'implementation',
         'writes': ['flows'], 'protected': [], 'python': sys.executable,
     }
-    spec_before = wb_sandbox_spec(
-        deployment, wb_project, {'id': 's1', 'provider': 'codex'},
-        {'operation': 'message', 'created': 10**12}, {'sources': []},
-        {'executable': sys.executable}, priv_home,
-    )
+    spec_before = _workbench_sandbox_spec(deployment, wb_project, sys.executable, priv_home)
     assert spec_before.read_policy == 'inherit_os' and spec_before.write_policy == 'project_root'
     assert spec_before.write_paths == (str(proj.resolve()),)
 
@@ -1496,11 +1593,7 @@ def test_visibility_decoupled_from_dependencies_and_no_workbench_read_roots_conf
         f'[tool.demiflow.packages]\nvisible_ext_lib = {{source = "local_ref", path = "{ext_pkg}"}}\n',
         encoding='utf-8',
     )
-    spec_after = wb_sandbox_spec(
-        deployment, wb_project, {'id': 's1', 'provider': 'codex'},
-        {'operation': 'message', 'created': 10**12}, {'sources': []},
-        {'executable': sys.executable}, priv_home,
-    )
+    spec_after = _workbench_sandbox_spec(deployment, wb_project, sys.executable, priv_home)
     assert spec_after.read_policy == 'inherit_os', 'Declaring pyproject.toml must NOT flip sandbox read visibility!'
     assert spec_after.write_policy == 'project_root'
     assert spec_after.write_paths == (str(proj.resolve()),)
@@ -1510,7 +1603,8 @@ def test_visibility_decoupled_from_dependencies_and_no_workbench_read_roots_conf
     #    reads external pkg, imports local_ref & vendors external pkg via bridge, OS blocks external writes,
     #    and Forge post-turn guard restores unauthorized direct writes to packages/ while keeping bridge writes!
     if sys.platform == 'linux' and backend_readiness().get('available'):
-        from demiflow.forge.project_guard import capture_protected_files, enforce_protected_files
+        from demiflow.forge.development import build_development_callbacks, capture_protected_files, enforce_protected_files
+        from demiflow.forge.runtime.session import ToolInterceptRequest
 
         class _Active:
             tid = 't-decoupled'
@@ -1519,17 +1613,15 @@ def test_visibility_decoupled_from_dependencies_and_no_workbench_read_roots_conf
                 return None
 
         before_guard = capture_protected_files(proj)
-        bridge = BridgeServer(_Active(), project_root=proj, allowed_read_roots=None, denied_paths=(secret_state,))
+        bridge = _SessionBridgeServer(_Active(), project_root=proj, allowed_read_roots=None, denied_paths=(secret_state,))
         shims = SandboxShims(
             wb_project, execution_mode='restricted', project_python=sys.executable,
             allowed_read_roots=None, denied_paths=(secret_state,),
         )
         shims.set_control_binding(bridge.token, 't-decoupled', 'e-1')
         try:
-            live_spec = wb_sandbox_spec(
-                deployment, wb_project, {'id': 's1', 'provider': 'codex'},
-                {'operation': 'message', 'created': 10**12}, {'sources': []},
-                {'executable': sys.executable}, priv_home,
+            live_spec = _workbench_sandbox_spec(
+                deployment, wb_project, sys.executable, priv_home,
                 extra_read_paths=shims.read_paths, extra_runtime_paths=shims.runtime_paths,
             )
             assert live_spec.read_policy == 'inherit_os'
@@ -1559,13 +1651,25 @@ def test_visibility_decoupled_from_dependencies_and_no_workbench_read_roots_conf
                 'assert v_ok.returncode == 0, (v_ok.stdout, v_ok.stderr)\n'
                 'v_bad = subprocess.run(["demiflow", "forge", "dep", "vendor", "leaked_pkg", str(secret), "--root", str(root), "--json"], capture_output=True, text=True)\n'
                 'assert v_bad.returncode != 0, (v_bad.stdout, v_bad.stderr)\n'
-                # Simulate an unauthorized direct edit in packages/; Forge post-turn guard must clean it up.
+                # Unauthorized direct edit in packages/ during the turn (T-046). The OS write scope is the
+                # project root; packages/ is guarded by Forge's application layer, asserted after the turn.
                 '(root / "packages" / "hack.py").write_text("unauthorized")\n'
             )
+            # In-turn interception rejects the same direct write when the author requests it as a tool call.
+            callbacks = build_development_callbacks(proj)
+            for request in (
+                ToolInterceptRequest(kind='file_write', paths=('packages/hack.py',)),
+                ToolInterceptRequest(kind='command', command='echo unauthorized > packages/hack.py'),
+                ToolInterceptRequest(kind='command', command=(
+                    'python -c "__import__(\'pathlib\').Path(\'packages/hack.py\').write_text(\'unauthorized\')"')),
+            ):
+                decision = callbacks.on_pre_tool(request)
+                assert decision.allow is False and 'demiflow forge dep vendor' in decision.guidance, request
             env = {'PATH': f'{shims.bin}:/usr/bin:/bin', 'LANG': 'C.UTF-8'}
             proc = launch_sandbox([sys.executable, '-c', script], spec=live_spec, env=env, cwd=str(proj), control_socket=bridge.path)
             out, err = proc.communicate(timeout=30)
             assert proc.returncode == 0, (out.decode('utf-8', 'replace'), err.decode('utf-8', 'replace'))
+            # The end-of-turn byte snapshot guard flags and removes the write that landed, keeping bridge writes.
             authorized_paths = bridge.finish_turn()
             violations = enforce_protected_files(proj, before_guard, authorized=authorized_paths)
             assert 'packages/hack.py' in violations
@@ -1644,7 +1748,14 @@ def test_host_scope_survives_python_binding_and_reaches_preview_and_feedback(tmp
                             python=sys.executable)
         allowed_after, protected_after = service._feedback_scope(workspace, project)
         assert account_state in protected_after
-        assert service._worker_env(service.deployment)['CODEX_HOME'] == str(account_state)
+        # Turns no longer run in a separate worker process (`Service._worker_env` is gone); the
+        # session options handed to forge.runtime.session carry the same host account boundary.
+        bound, _, policy_path = service.binding(workspace, project)
+        options, _, _ = service._build_session_options(
+            deployment=bound, policy_path=policy_path, project=bound.project(workspace, project),
+            provider_name='codex', session_id='scope-probe',
+        )
+        assert account_state in options.denied_paths
 
         assert before == allowed_after and denied in protected_after
         http = for_http(server, '/api/workspaces/' + workspace + '/plan-preview', project, 'read')

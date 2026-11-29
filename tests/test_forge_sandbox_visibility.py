@@ -4,9 +4,9 @@ import sys
 
 import pytest
 
-from demiflow.forge.sandbox.policy import build_development_sandbox_spec
-from demiflow.forge.sandbox.sandbox import backend_readiness, launch_sandbox, specification
-from demiflow.forge.sandbox.backends.container_oci import build_oci_command
+from demiflow.forge.runtime.sandbox.policy import build_development_sandbox_spec
+from demiflow.forge.runtime.sandbox.sandbox import backend_readiness, launch_sandbox, specification
+from demiflow.forge.runtime.sandbox.backends.container_oci import build_oci_command
 
 
 def test_oci_masks_nested_private_paths_under_a_readable_project(tmp_path):
@@ -55,7 +55,7 @@ def test_oci_project_root_write_mounts_project_rw_and_protected_ro(tmp_path):
 def test_empty_project_allows_mkdir_atomic_pyproject_and_blocks_external_writes(tmp_path, monkeypatch):
     if sys.platform != 'linux' or not backend_readiness()['available']:
         pytest.skip('Requires the Linux development sandbox')
-    from demiflow.forge.project_guard import capture_protected_files, enforce_protected_files
+    from demiflow.forge.development.guard import capture_protected_files, enforce_protected_files
 
     project = tmp_path / 'empty_project'
     project.mkdir()
@@ -170,8 +170,11 @@ def test_explicit_direct_model_credential_remains_a_single_readable_file(tmp_pat
     sibling.write_text('fixture')
     monkeypatch.setenv('HOME', str(account))
     monkeypatch.setenv('CODEX_HOME', str(config))
+    # Client account directories are declared by the agent adapters; hosts hand them to the sandbox.
+    from demiflow.forge.runtime.session import all_session_private_paths
     spec = build_development_sandbox_spec(project, private_home=home, direct_network=True,
-                                          active_credential_path=selected, runtime_paths=('/usr', '/lib', '/lib64'))
+                                          active_credential_path=selected, runtime_paths=('/usr', '/lib', '/lib64'),
+                                          extra_private_read_paths=all_session_private_paths())
     script = """import sys
 from pathlib import Path
 assert Path(sys.argv[1]).read_text() == 'fixture'

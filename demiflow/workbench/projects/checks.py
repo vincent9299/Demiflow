@@ -13,7 +13,7 @@ FORMAT = 'demiflow_workbench_project_static_check_v3'
 
 def check(root, *, table_resolver, python=None, allowed_roots=None, denied_paths=()):
     from demiflow.workbench.projects import workspace as ws
-    from demiflow.forge.api_reference import sdk_identity
+    from demiflow.forge.runtime.context.sdk import sdk_identity
     from demiflow.forge.pipeline_check import check_project, verify_check_inputs
     root, control, snapshot = ws.load_workspace(root)
     destination = root / '.forge/project-check.json'
@@ -81,7 +81,7 @@ def status(root, *, table_resolver, python=None, allowed_roots=None, denied_path
         raise ForgeError('Invalid project check record')
     result['digest'] = digest
     reasons = []
-    from demiflow.forge.dependencies import inspect_dependencies
+    from demiflow.forge.runtime.env.packages import inspect_dependencies
     try:
         dep_info = inspect_dependencies(
             root, allowed_roots=allowed_roots, denied_paths=denied_paths, check_imports=False, check_environment=False, allow_partial=True,

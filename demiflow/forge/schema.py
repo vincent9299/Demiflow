@@ -1,4 +1,4 @@
-"""Structured errors and canonical JSON identity for Forge and the workbench."""
+"""Structured errors, bounded value checks, diagnostic records, and canonical JSON identity for Forge and the workbench."""
 from __future__ import annotations
 
 import hashlib
@@ -17,6 +17,22 @@ class ForgeError(ValueError):
         super().__init__(message)
 
 
+def reject(message, code='operation_rejected'):
+    raise ForgeError(message, code=code)
+
+
+def text(value, maximum=32768):
+    if type(value) is not str or not value.strip() or len(value.encode()) > maximum:
+        reject('Text is empty or exceeds byte budget', 'invalid_request')
+    return value
+
+
+def integer(value, low, high):
+    if type(value) is not int or not low <= value <= high:
+        reject('Integer outside development budget', 'invalid_request')
+    return value
+
+
 def canonical(value: Any) -> bytes:
     return json.dumps(
         value, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
@@ -26,6 +42,10 @@ def canonical(value: Any) -> bytes:
 
 def digest(value: Any) -> str:
     return hashlib.sha256(canonical(value)).hexdigest()
+
+
+def diagnostic(rule, path, detail, *, line=None, status='invalid'):
+    return dict(rule=rule, path=path, line=line, detail=detail, status=status)
 
 
 def required_text(value: Any, label: str, *, maximum: int = 100_000) -> str:

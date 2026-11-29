@@ -51,8 +51,6 @@ STATIC_ASSETS = {
     "/notebook-dataframe.js": ("notebook-dataframe.js", "text/javascript; charset=utf-8"),
     '/notebook-cell-save.js': ('notebook-cell-save.js', 'text/javascript; charset=utf-8'),
     '/notebook-cards.js': ('notebook-cards.js', 'text/javascript; charset=utf-8'),
-    '/notebook-transcript.js': ('notebook-transcript.js', 'text/javascript; charset=utf-8'),
-    '/notebook-assistant.js': ('notebook-assistant.js', 'text/javascript; charset=utf-8'),
     "/notebook-outputs.js": ("notebook-outputs.js", "text/javascript; charset=utf-8"),
     "/notebook-outputs.css": ("notebook-outputs.css", "text/css; charset=utf-8"),
     '/notebook-cards.css': ('notebook-cards.css', 'text/css; charset=utf-8'),
@@ -149,7 +147,6 @@ GET_FIELDS = {
 POST_FIELDS = {
     'development-settings': ({'expected','provider','model','effort','authentication','base_url','api_key'}, set()),
     'notebook-open': (set(), {'create'}),
-    'data-tool-write': ({'path', 'source'}, set()),
     'flow-arguments-save': ({'entry', 'revision', 'source_sha256', 'arguments'}, set()),
     'project-file-save': ({'path', 'text'}, {'expected_sha256'}),
     'project-file-create': ({'path'}, {'text'}),
@@ -161,7 +158,7 @@ POST_FIELDS = {
     'project-remove': ({'workspace_id', 'expected'}, set()),
     'project-permissions': ({'workspace_id', 'expected', 'run_submit', 'run_control', 'attach'}, set()),
     'project-python': ({'workspace_id', 'expected', 'python'}, set()),
-    'project-notebook-sandbox': ({'workspace_id', 'expected', 'mode'}, {'write_paths'}),
+    'project-notebook-sandbox': ({'workspace_id', 'expected', 'mode'}, set()),
     'project-dev-network': ({'workspace_id', 'expected', 'enabled'}, set()),
     'flow-register': ({'entry'}, {'params'}),
     'project-check': (set(), set()),
@@ -387,15 +384,15 @@ class WorkspaceServer(ThreadingHTTPServer):
         """Effective project source access for this host's previews, checks and kernels."""
         service = self.development
         if service is None:
-            from demiflow.forge.sandbox.policy import default_private_read_paths
-            return None, (*self.private_paths, *default_private_read_paths())
+            from demiflow.forge.development import host_private_paths
+            return None, (*self.private_paths, *host_private_paths())
         from demiflow.workbench.conversations.common import root_identity
         deployment = service.deployment
         extras = (service.policy_path, service.token_file) if service.remote else service.input_denied_paths
         denied = deployment.private_paths(*self.private_paths, *extras)
         project = deployment.explicit_project(workspace, root_identity(root))
-        from demiflow.forge.sandbox import development_read_scope
-        return development_read_scope(root, read_roots=(project or {}).get('read_roots'), denied_paths=denied), denied
+        from demiflow.forge.development import read_scope
+        return read_scope(root, read_roots=(project or {}).get('read_roots'), denied_paths=denied), denied
 
     def analysis_execution_profile(self):
         reader=getattr(self.analysis,'execution_profile',None)
@@ -671,14 +668,6 @@ class Handler(BaseHTTPRequestHandler):
             if sha_val is not None and (type(sha_val) is not str or (sha_val and not re.fullmatch(r'[0-9a-f]{64}', sha_val))):
                 raise ForgeError('Invalid expected_sha256 field', code='invalid_request')
             return request
-        if name == 'data-tool-write':
-            path_val = request.get('path')
-            source_val = request.get('source')
-            if type(path_val) is not str or not path_val.strip() or len(path_val.encode()) > 128:
-                raise ForgeError('Invalid path field', code='invalid_request')
-            if type(source_val) is not str or not source_val.strip() or len(source_val.encode()) > 65536:
-                raise ForgeError('Invalid source field', code='invalid_request')
-            return request
         if name == 'project-file-create':
             path_val = request.get('path')
             text_val = request.get('text')
@@ -693,10 +682,6 @@ class Handler(BaseHTTPRequestHandler):
             if name == 'project-python' and key == 'python':
                 if value is not None and (type(value) is not str or len(value.encode()) > 2048):
                     raise ForgeError('Invalid python field', code='invalid_request')
-                continue
-            if name == 'project-notebook-sandbox' and key == 'write_paths':
-                if type(value) is not list or len(value) > 16 or any(type(v) is not str for v in value):
-                    raise ForgeError('Invalid write_paths field', code='invalid_request')
                 continue
             if key in {'expected_attempt', 'attempt'}:
                 if value is not None and (type(value) is not int or not 1 <= value <= 32):
@@ -806,7 +791,7 @@ class Handler(BaseHTTPRequestHandler):
                                         attempt=int(query['attempt']) if 'attempt' in query else None,
                                         authority=run_authority(self.server, self.path, root, 'read'))
                 elif url.path == '/api/run-tools':
-                    from demiflow.forge.bridge.run_tools import describe
+                    from demiflow.forge.runs.tools import describe
                     value = describe()
                 elif url.path == '/api/graph':
                     from demiflow.workbench.graph.model import get
@@ -1115,15 +1100,6 @@ class Handler(BaseHTTPRequestHandler):
                 key = self.path.split('/')[3] if self.path.startswith('/api/workspaces/') else next(iter(self.server.single['projects']))
                 open_notebook(self, key, create=create)
                 return
-            if name == 'data-tool-write':
-                if not permissions.get('analysis_write'):
-                    raise PermissionError('此项目未开启 Notebook / 数据写入权限，无法写入 data_tools。')
-                request = self._body(name)
-                from demiflow.workbench.projects import definitions
-                with self._work():
-                    value = definitions.write_data_tool(root, path=request['path'], source=request['source'])
-                self._send(value)
-                return
             if name in {'project-create', 'project-register', 'project-remove', 'project-permissions','project-capabilities'}:
                 raise ForgeError('Project management requires a console endpoint', code='invalid_request')
             if name in development_http.POST_FIELDS:
@@ -1141,7 +1117,7 @@ class Handler(BaseHTTPRequestHandler):
             if name not in {'inspect','plan-preview','plan-node-detail','plan-pipeline-source','audit-check','project-check','run-admission'} and not permissions[permission]:
                 label = {'config_write': '文件与配置写入', 'run_submit': '管线运行', 'run_control': '管线停止与控制',
                          'attach': '保留结果为输入', 'analysis_execute': '运行 Notebook',
-                         'analysis_write': '保存 Notebook 与数据工具', 'case_annotate': 'Case 标注'}.get(permission, permission)
+                         'analysis_write': '保存 Notebook', 'case_annotate': 'Case 标注'}.get(permission, permission)
                 raise PermissionError(f'当前项目未开启「{label}」权限，请在右上角「项目设置」中开启。')
             request = self._body(name)
             if name == 'plan-pipeline-source':

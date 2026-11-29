@@ -76,7 +76,7 @@ def test_register_recognizes_original_without_execution_or_copies(original, tmp_
 
 def test_project_check_tracks_the_checker_revision(tmp_path, monkeypatch):
     from demiflow.forge import project_rules
-    from demiflow.forge.project import register_flow
+    from demiflow.forge.development.check import register_flow
     from demiflow.workbench.projects import checks as project_check
     from demiflow.forge.runs import manager as runs
 

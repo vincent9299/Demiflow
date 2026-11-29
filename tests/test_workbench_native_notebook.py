@@ -456,15 +456,10 @@ def test_reuse_annotation_tool_preset_in_native_notebook(browser,native_project)
             expect(dialog.get_by_label('工具预设')).to_have_count(0)
             dialog.get_by_text('查看源码').click()
             expect(dialog.locator('.tok-keyword').first).to_have_text('def')
-            dialog.get_by_role('button',name='在当前卡片中引用').click()
+            # The retired card assistant offers no "reference into card" action.
+            expect(dialog.get_by_role('button',name='在当前卡片中引用')).to_have_count(0)
+            dialog.get_by_role('button',name='关闭').click()
             expect(dialog).to_have_count(0)
-            expect(page.locator('.df-tool-chip')).to_contain_text('review_images')
-            # Inline @ 工具 picker in Card Assistant
-            page.get_by_role('button',name='@ 工具',exact=True).click()
-            expect(page.locator('.df-tool-popover')).to_be_visible()
-            page.locator('.df-tool-search').fill('count_accepted')
-            page.locator('.df-tool-popover-item',has_text='count_accepted').click()
-            expect(page.locator('.df-tool-chip',has_text='count_accepted')).to_be_visible()
             # Cell-level Tool Badge appears automatically when cell imports a data_tool
             cells=frame.locator('.jp-CodeCell')
             editor=cells.first.locator('.cm-content')
@@ -495,61 +490,20 @@ def test_reuse_annotation_tool_preset_in_native_notebook(browser,native_project)
             page.close()
 
 
-def test_card_assistant_generates_editable_notebook_widgets(browser,native_project,tmp_path,monkeypatch):
-    import threading
-    from test_forge_development_chat import configuration
+def test_cards_render_dataframes_and_resize_outputs_without_retired_assistant(browser,native_project):
     root,registry_path,project=native_project
-    fixture=tmp_path/'provider'
-    fixture.mkdir()
-    _,config,value=configuration(fixture)
-    grant=value['projects'].pop('wfixture')
-    value['projects'][project]=dict(grant,root=str(root),sources=['README.md'],writes=[],watch=[])
-    config.write_text(json.dumps(value))
-    tools=root/'data_tools'
-    tools.mkdir()
-    (tools/'scores.py').write_text('__demiflow_data_tools__={"mean_score":"analysis"}\n'
-        'def mean_score(values):\n    """返回分组均值。"""\n    return sum(values)/len(values)\n')
-    source=('from data_tools.scores import mean_score\nimport ipywidgets as w\n'
-            'group = w.Dropdown(options=["A", "B"], description="分组")\n'
-            'result = w.Label(value=f"平均分 {mean_score(scores[group.value])}")\n'
-            'def update(change):\n    result.value = f"平均分 {mean_score(scores[group.value])}"\n'
-            'group.observe(update, names="value")\nw.VBox([group,result])')
-    with service(None,registry=registry_path,notebook_python=PYTHON,development_config=config) as app:
-        # Substitute the provider reply only. The real HTTP routes, turn admission,
-        # durable events, source catalog and Jupyter kernel remain in the path.
-        development=app.development
-        capabilities=development.capabilities
-        monkeypatch.setattr(development,'capabilities',lambda *args:dict(capabilities(*args),notebook_cells=True))
-        submitted=[]
-        assistant_sessions=[]
-        editing,edited=threading.Event(),threading.Event()
-        updating,finish_update=threading.Event(),threading.Event()
-        def respond(turn,session):
-            assert turn['operation']=='notebook_cell'
-            submitted.append(turn['text'])
-            assistant_sessions.append(turn['session'])
-            if len(submitted)==3:
-                updating.set()
-                assert finish_update.wait(20)
-            if len(submitted)==2:
-                editing.set()
-                assert edited.wait(15)
-            store=development.store
-            code={1:source,2:'print("保留手动修改")',3:'print("当前卡片的新代码")',4:'print("另一张卡片")'}[len(submitted)]
-            store.event(turn['id'],'message.completed',dict(item_id='answer',text='切换分组可以查看这批样本的平均分。\n```python\n'+code+'\n```'))
-            store.update(turn['id'],state='completed',cleanup='complete',dispatch='acknowledged')
-            return store.public_turn(store.turn(turn['id']))
-        monkeypatch.setattr(development,'_launch_provider',respond)
+    with service(None,registry=registry_path,notebook_python=PYTHON) as app:
         page=browser.new_page(viewport={'width':1440,'height':950})
         try:
             view=quote(json.dumps(dict(v=2,workspace=project,kind='tables')))
             page.goto(app.origin+'/#token='+app.token+'&view='+view)
             frame=page.frame_locator('iframe.native-notebook-frame')
-            page.get_by_role('tab',name='工具',exact=True).click()
-            frame.get_by_role('button',name='卡片助手',exact=True).first.wait_for(timeout=60000)
+            frame.get_by_role('button',name='运行卡片',exact=True).first.wait_for(timeout=60000)
+            # The retired Notebook card assistant is not mounted next to the cards.
+            expect(frame.get_by_role('button',name='卡片助手',exact=True)).to_have_count(0)
+            expect(page.get_by_role('complementary',name='卡片助手')).to_have_count(0)
             cells=frame.locator('.jp-CodeCell')
             cells.first.locator('.cm-content').fill('# 本批样本\nimport pandas as pd\n'
-                'scores = {"A":[1,3], "B":[3,5]}\n'
                 'pd.DataFrame({"样本":["A-01","A-02","B-01","B-02"], "评分":[1,3,3,5]})')
             cells.first.get_by_role('button',name='运行卡片').click()
             expect(cells.first.locator('.jp-OutputArea-output')).to_contain_text('B-02',timeout=30000)
@@ -577,76 +531,6 @@ def test_card_assistant_generates_editable_notebook_widgets(browser,native_proje
             expect(grid).to_be_visible()
             expect(cells.first).to_have_css('border-left','1px solid rgb(188, 188, 188)')
             expect(cells.first).to_have_css('border-radius','8px')
-            page.get_by_role('button',name='新建卡片',exact=True).click()
-            page.get_by_text('data_tools/scores.py',exact=True).click()
-            page.get_by_role('button',name='mean_score 分析').click()
-            pane=page.get_by_role('complementary',name='卡片助手')
-            separator=page.get_by_role('separator',name='调整卡片助手宽度')
-            before=pane.bounding_box()['width']
-            separator.focus();page.keyboard.press('Shift+ArrowLeft')
-            expect(separator).to_have_attribute('aria-valuenow',str(round(before+40)))
-            pane.get_by_role('textbox',name='卡片要求').fill('按分组比较平均分')
-            pane.get_by_role('button',name='发送要求').click()
-            card=cells.nth(1)
-            expect(card.locator('.cm-content')).to_contain_text('from data_tools.scores import mean_score',timeout=30000)
-            assert all(term in submitted[0] for term in ('mean_score','samples','scores ='))
-            expect(card.locator('.jp-OutputArea-output')).to_have_count(0)
-            expect(card.locator('.df-cell-status')).to_have_text('代码已更新 · 待运行')
-            card.get_by_role('button',name='运行卡片').click()
-            output=card.locator('.jp-OutputArea-output')
-            expect(output.locator('select')).to_be_visible(timeout=30000)
-            expect(card.locator('.df-cell-status')).to_be_empty()
-            output.locator('select').select_option(label='B')
-            expect(output).to_contain_text('平均分 4.0',timeout=10000)
-            shots=os.environ.get('FORGE_ACCEPTANCE_DIR')
-            for width in (1920,1440):
-                page.set_viewport_size({'width':width,'height':950})
-                expect(page.locator('.df-book-header')).to_have_css('height','38px')
-                frame.locator('body').evaluate('''() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))''')
-                margins=card.evaluate('''c=>{const r=c.getBoundingClientRect();return [r.left,innerWidth-r.right]}''')
-                assert all(8 <= margin <= 17 for margin in margins), margins
-            if shots:page.screenshot(path=str(Path(shots)/'notebook-cards-assistant.png'))
-            card.get_by_role('button',name='编辑代码').click()
-            editor=card.locator('.cm-content')
-            card.get_by_role('button',name='收起代码').click()
-            expect(editor).to_be_hidden()
-            card.get_by_role('button',name='编辑代码').click()
-            editor.fill('manual_draft = 1')
-            pane.get_by_role('textbox',name='卡片要求').fill('打印修改结果')
-            pane.get_by_role('button',name='发送要求').click()
-            assert editing.wait(15)
-            expect(editor).to_contain_text('manual_draft = 1')
-            editor.fill('manual_draft = 2')
-            edited.set()
-            pane.get_by_role('button',name='作为新卡片插入').click()
-            expect(cells).to_have_count(3)
-            expect(card).to_contain_text('manual_draft = 2')
-            expect(cells.last).to_contain_text('print("保留手动修改")')
-
-            # Keep the target and its model session even when the user changes cells mid-turn.
-            card.locator('.df-cell-title').click()
-            pane.get_by_role('textbox',name='卡片要求').fill('更新当前卡片')
-            pane.get_by_role('button',name='发送要求').click()
-            assert updating.wait(15)
-            expect(card.locator('.df-cell-status')).to_have_text('正在更新…')
-            if shots:page.screenshot(path=str(Path(shots)/'notebook-cell-generating.png'))
-            cells.last.locator('.df-cell-title').click()
-            expect(pane.locator('.dfc-user')).to_have_count(0)
-            finish_update.set()
-            expect(card.locator('.cm-content')).to_contain_text('当前卡片的新代码')
-            expect(card.locator('.df-cell-status')).to_have_text('代码已更新 · 待运行')
-            expect(cells.last.locator('.cm-content')).to_contain_text('print("保留手动修改")')
-            expect(pane.locator('.dfc-user')).to_have_count(0)
-            pane.get_by_role('textbox',name='卡片要求').fill('改这一格')
-            pane.get_by_role('button',name='发送要求').click()
-            expect(cells.last.locator('.cm-content')).to_contain_text('另一张卡片')
-            assert len(set(assistant_sessions[:3]))==1 and assistant_sessions[3]!=assistant_sessions[0]
-            if shots:page.screenshot(path=str(Path(shots)/'notebook-cell-updated.png'))
-            page.set_viewport_size({'width':390,'height':844})
-            expect(pane).to_be_visible()
-            pane.get_by_role('button',name='关闭助手').click()
-            expect(cells.last).to_be_in_viewport()
-            assert page.evaluate('document.documentElement.scrollWidth<=innerWidth+1')
         finally:page.close()
 
 

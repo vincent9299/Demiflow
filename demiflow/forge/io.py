@@ -1,4 +1,4 @@
-"""Safe local JSON and durable file writes for Forge control files."""
+"""Safe local JSON, bounded file reads, and durable file writes for Forge control files."""
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -6,9 +6,10 @@ import errno
 import json
 import os
 from pathlib import Path
+import stat
 import uuid
 
-from .schema import ForgeError
+from .schema import ForgeError, reject
 
 
 @contextmanager
@@ -108,6 +109,20 @@ def no_symlinks(path: Path) -> Path:
     return path
 
 
+def read_file(path, maximum=1024 * 1024):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode) or before.st_size > maximum:
+            reject('Context file exceeds budget or is not regular', 'resource_limit')
+        raw = stream.read(maximum + 1)
+        after = os.fstat(fd)
+        keys = ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns')
+        if len(raw) > maximum or any(getattr(before, k) != getattr(after, k) for k in keys):
+            reject('File changed during bounded reading', 'conflict')
+        return raw
+
+
 def read_json(path: Path, *, maximum: int = 2 * 1024 * 1024):
     no_symlinks(path)
     if not path.is_file():
@@ -162,4 +177,4 @@ def fsync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
-__all__ = ["atomic_write_json", "atomic_write_text", "directory_handle", "ensure_directory", "no_symlinks", "publish_bytes", "read_json", "write_exclusive"]
+__all__ = ["atomic_write_json", "atomic_write_text", "directory_handle", "ensure_directory", "no_symlinks", "publish_bytes", "read_file", "read_json", "write_exclusive"]

@@ -25,7 +25,11 @@
  */
 (() => {
   'use strict';
+  // A turn is finished once its processes are drained, or once it ended with its live
+  // session parked for the next turn (cleanup 'active' until the host closes it).
+  const turnFinished=turn=>!!turn&&(turn.cleanup==='complete'||turn.cleanup==='active'&&['completed','failed','cancelled','interrupted'].includes(turn.state));
   const LIMITS=Object.freeze({items:100,itemBytes:65536,textBytes:1048576,summary:256});
+  const GATE_PROGRESS_TEXT='正在执行回合后静态检查与独立评审… 评审完成前本轮尚未定稿';
   const encoder=new TextEncoder(),decoder=new TextDecoder();
   const el=(tag,text,className)=>{const node=document.createElement(tag);if(text!==undefined)node.textContent=text;if(className)node.className=className;return node;};
   const paths={copy:'M8 7V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2M5 7h9a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2Z',check:'m5 12 4 4L19 6',chevron:'m6 9 6 6 6-6',bash:'m4 6 6 6-6 6m10 0h6',file:'M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9zM14 3v6h6M8 13h8M8 17h5',notice:'M12 8v5m0 4h.01M12 3 2 21h20Z'};
@@ -202,6 +206,31 @@
       if(content||!item.hasOutput)write(item,[command,content].filter(Boolean).join('\n\n')||JSON.stringify(data,null,2));
       else if(item.preview)item.preview.textContent=item.summary;
     }
+    function statusNode(){
+      return flow.closest('.development-stage')?.querySelector('.development-status')||flow.parentElement?.querySelector('.development-status')||null;
+    }
+    function syncGateProgress(turn){
+      if(!turn)return;
+      const bar=statusNode();
+      const active=!!(turn.gatePending&&!turn.done&&!turn.review?.reviewClosed&&!['failed','cancelled','interrupted'].includes(turn.state));
+      if(active){
+        const text=turn.gateDetail||GATE_PROGRESS_TEXT;
+        if(!turn.gateBanner){
+          turn.gateBanner=el('div',text,'dfc-review-progress');
+          turn.gateBanner.setAttribute('role','status');
+          turn.gateBanner.setAttribute('aria-live','polite');
+        }else turn.gateBanner.textContent=text;
+        if(turn.gateBanner.parentNode!==turn.node||turn.node.lastElementChild!==turn.gateBanner)turn.node.append(turn.gateBanner);
+        if(bar&&turn===latestTurn){bar.textContent=text;bar.dataset.reviewPending='true';}
+      }else{
+        turn.gatePending=false;
+        if(turn.gateBanner){turn.gateBanner.remove();turn.gateBanner=null;}
+        if(bar&&bar.dataset.reviewPending==='true'&&(!latestTurn||turn===latestTurn||!latestTurn.gatePending)){
+          delete bar.dataset.reviewPending;
+          if(turn.done&&turn.state==='completed')bar.textContent='';
+        }
+      }
+    }
     function system(event,label,body,rawId=null,identity=event.sequence){finishText();const key=scope(event,'system',identity),item=items.get(key)||addItem(key,'system',event,rawId);item.row.label.textContent=label;item.summary=excerpt(body);write(item,body);return item;}
     function review(event){
       finishText();
@@ -214,7 +243,16 @@
         item.inProcess=false;item.turn.processCount--;paintTurn(item.turn);
       }
       item.row.label.textContent='独立评审';
-      if(event.type==='review.detail'){
+      if(event.type==='review.progress'){
+        const raw=typeof data.detail==='string'&&data.detail.trim()?data.detail.trim():GATE_PROGRESS_TEXT;
+        const text=raw.includes(GATE_PROGRESS_TEXT)?raw:GATE_PROGRESS_TEXT+' · '+raw;
+        item.reviewClosed=false;
+        item.turn.gatePending=true;
+        item.turn.gateDetail=text;
+        item.summary=GATE_PROGRESS_TEXT;
+        item.preview.textContent=excerpt(item.summary);
+        syncGateProgress(item.turn);
+      }else if(event.type==='review.detail'){
         const value=data.item,location=value?.path?value.path+(value.line?':'+value.line:''):'';
         const body=typeof value==='string'?value:[location,value?.trigger,value?.impact,value?.suggestion,value?.reason,value?.detail].filter(Boolean).join(' · ');
         const label={findings:value?.severity==='blocking'?'需修正':'建议',gaps:'待核实',checks:'已核对',diagnostics:'说明'}[data.field]||'';
@@ -222,12 +260,17 @@
       }else{
         const status={passed:'已完成',invalid:'需要修改',incomplete:'未完成'}[data.status];
         item.reviewClosed=!!status;
-        item.summary=status||(event.type==='review.requested'?'已提交':'正在评审');
-        item.preview.textContent=item.summary;
+        if(item.reviewClosed){item.turn.gatePending=false;}
+        else if(event.type==='review.started'){item.turn.gatePending=true;item.turn.gateDetail||=GATE_PROGRESS_TEXT;}
+        item.summary=status||(event.type==='review.requested'?'已提交':GATE_PROGRESS_TEXT);
+        item.preview.textContent=excerpt(item.summary);
         if(status==='需要修改')showDefault(item.row,true);
+        syncGateProgress(item.turn);
       }
     }
     function closeReview(turn,event,result={}){
+      turn.gatePending=false;
+      syncGateProgress(turn);
       const item=turn.review;
       if(item?.reviewClosed||(!item&&!result.pipeline_review))return;
       review({...event,type:'review.completed',data:{status:result.pipeline_review||'incomplete'}});
@@ -256,7 +299,7 @@
       else if(event.type.startsWith('item.'))tool(event);
       else if(event.type==='turn.state'){
         const turn=newTurn(event);if(data.state)turn.state=data.state;
-        if(data.cleanup==='complete'){finishText();turn.done=true;turn.ended=timestamp(event.observed_at);for(const key of turn.ids){const item=items.get(key);if(item){item.running=false;item.node.classList.remove('dfc-streaming');if(item.preview)item.preview.textContent=excerpt(item.summary||item.text);}}}
+        if(turnFinished({state:turn.state,cleanup:data.cleanup})){finishText();turn.done=true;turn.ended=timestamp(event.observed_at);for(const key of turn.ids){const item=items.get(key);if(item){item.running=false;item.node.classList.remove('dfc-streaming');if(item.preview)item.preview.textContent=excerpt(item.summary||item.text);}}}
         paintTurn(turn);
         try{
           const result=(typeof data.result==='string'?JSON.parse(data.result):data.result)||{};
@@ -289,7 +332,7 @@
             }
           }
         }catch{}
-      }else if(['review.requested','review.started','review.detail','review.completed'].includes(event.type))review(event);
+      }else if(['review.requested','review.started','review.progress','review.detail','review.completed'].includes(event.type))review(event);
       else if(event.type==='change.observed'){
         const rawFiles=data.files||[];
         const isNoise=p=>{
@@ -335,18 +378,22 @@
     }
     function updateSession(session){
       if(disposed||!session?.turn)return;const value=session.turn,turn=turns.get(JSON.stringify([session.id,value.id]));if(!turn)return;
-      const nextStarted=timestamp(value.created)??turn.started,nextState=value.state||turn.state,nextDone=turn.done||value.cleanup==='complete';
-      if(nextStarted===turn.started&&nextState===turn.state&&nextDone===turn.done)return;
+      const nextStarted=timestamp(value.created)??turn.started,nextState=value.state||turn.state,nextDone=turn.done||turnFinished(value);
+      if(nextStarted===turn.started&&nextState===turn.state&&nextDone===turn.done){syncGateProgress(turn);return;}
       turn.started=nextStarted;turn.state=nextState;
       // A current session receipt can close a truncated history window, but no
       // duration is invented when the terminal event is outside that window.
       turn.done=nextDone;
-      if(turn.review&&!turn.review.reviewClosed&&(nextDone||['failed','cancelled','interrupted'].includes(nextState))){
-        const item=turn.review;item.reviewClosed=true;item.summary='未完成';item.preview.textContent=item.summary;
+      if(nextDone||['failed','cancelled','interrupted'].includes(nextState)){
+        turn.gatePending=false;
+        if(turn.review&&!turn.review.reviewClosed){
+          const item=turn.review;item.reviewClosed=true;item.summary='未完成';item.preview.textContent=item.summary;
+        }
       }
+      syncGateProgress(turn);
       paintTurn(turn);queueRender();changed();
     }
-    function reset(){clearTimeout(renderTimer);renderTimer=null;for(const item of items.values())item.view?.dispose();items.clear();turns.clear();textItems.clear();toolItems.clear();seen.clear();flow.replaceChildren();textBytes=0;lastText=pagedText=latestTurn=null;changed();}
+    function reset(){clearTimeout(renderTimer);renderTimer=null;const bar=statusNode();if(bar&&bar.dataset.reviewPending==='true')delete bar.dataset.reviewPending;for(const item of items.values())item.view?.dispose();items.clear();turns.clear();textItems.clear();toolItems.clear();seen.clear();flow.replaceChildren();textBytes=0;lastText=pagedText=latestTurn=null;changed();}
     const timer=setInterval(()=>{if(!disposed)for(const turn of turns.values())if(!turn.done)paintTurn(turn);},1000);
     function dispose(){if(disposed)return;disposed=true;clearInterval(timer);reset();flow.classList.remove('dfc-chat');}
     return {project,updateSession,reset,dispose,items,get textBytes(){return textBytes;},get stats(){return stats();}};

@@ -2,6 +2,7 @@
 from _forge_project_fixtures import declare_existing_flow
 import json
 from pathlib import Path
+import sys
 
 import pytest
 
@@ -79,8 +80,10 @@ def run(*, source, target):
         'source': dict(kind='table', alias=explicit), 'target': {'uri': str(native_target)}})
     (root / native_path).write_text(json.dumps(native_parameters))
     declare_existing_flow(root, native_entry, params=native_path)
+    from demiflow.workbench.runs.authority import local_authority
     native = operation('native_submission_inspect', root, entry=native_entry,
-        limits=runs.limits_with(), parameters=native_parameters)
+        limits=runs.limits_with(), parameters=native_parameters,
+        _authority=local_authority(root, python=Path(sys.executable)).bootstrap())
     assert native['status'] == 'compiled'
     assert native['binding']['tables'][explicit]['reference']['ref'] == output['result']['ref']
     assert not native_target.exists()
@@ -90,7 +93,7 @@ def run(*, source, target):
     proposed = parameters.preview(root, **request)
     applied = parameters.update(root, authorize=lambda: None, proposed_sha256=proposed['proposed_sha256'], **request)
     assert applied['applied']
-    plan = preview.preview(root, entry=native_entry, params=native_path)
+    plan = preview.preview(root, entry=native_entry, params=native_path, python=sys.executable)
     assert plan['available'] and plan['entry_completed'] is False
     assert not (root / 'data/consumer.lance').exists() and not native_target.exists()
     # Original omitted-attempt and effective explicit-attempt parameters both

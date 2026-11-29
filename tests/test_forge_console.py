@@ -1,6 +1,7 @@
 """Explicit project inventory and request-local routing, with real controls."""
 from demiflow.forge import project
-from demiflow.forge.project import initialize_project, register_flow
+from demiflow.forge.project import initialize_project
+from demiflow.forge.development.check import register_flow
 from _forge_project_fixtures import declare_existing_flow
 import json
 from pathlib import Path

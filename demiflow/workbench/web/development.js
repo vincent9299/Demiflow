@@ -27,6 +27,9 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
+  // A turn is finished once its processes are drained, or once it ended with its live
+  // session parked for the next turn (cleanup 'active' until the host closes it).
+  const turnFinished=turn=>!!turn&&(turn.cleanup==='complete'||turn.cleanup==='active'&&['completed','failed','cancelled','interrupted'].includes(turn.state));
   function scrollMetrics(element) {
   	const height = element.clientHeight;
   	return {
@@ -317,7 +320,7 @@ SOFTWARE.
     }
     const status=el('p','正在读取开发能力…','development-status');status.setAttribute('role','status');status.setAttribute('aria-live','polite');
     let capabilities=await api('dev-capabilities');state.capabilitiesAt=Date.now();if(state.disposed||!layout.isConnected)return handle;
-    const running=value=>!!(value?.turn&&value.turn.cleanup!=='complete');
+    const running=value=>!!value?.turn&&!turnFinished(value.turn);
     const sessionReadonly=value=>!!value&&(value.writable===false||value.writable!==true&&(capabilities.multiple_conversations===true||!state.createdHere&&value.id!==state.primaryId));
     function renderConversations(){
       const term=(externalSessionsHost?sessionFilter:navigation.search.value).trim().toLocaleLowerCase();
@@ -467,7 +470,7 @@ SOFTWARE.
       hero.hidden=!!state.items.size;layout.classList.toggle('development-empty',!state.items.size);
       busyNotice.hidden=!otherBusy||readonly||!!state.historyOnly;busyText.textContent='另一个会话正在使用此项目，可以继续编辑草稿，完成后再发送。';busyJump.hidden=!state.activeSession;
       status.dataset.turnState=t?.state||'';status.dataset.turnCleanup=t?.cleanup||'';
-      const terminalClean=t&&t.cleanup==='complete'&&t.state==='completed'&&t.operation!=='compact'&&t.dispatch!=='unknown';
+      const terminalClean=turnFinished(t)&&t.state==='completed'&&t.operation!=='compact'&&t.dispatch!=='unknown';
       status.textContent=unsupportedNew?'当前开发服务不支持新建独立会话，请从左侧打开已有会话。':state.historyOnly?'正在查看更早的历史记录，回到最新记录后可继续提问':readonly?'当前服务为只读模式':t?(terminalClean?'':(t.operation==='compact'?(t.cleanup!=='complete'?'正在归档历史…':t.state==='completed'?'归档处理完成':'归档未完成'):(labels[t.state]||t.state))+(t.dispatch==='unknown'?' · 发送结果未知，请先核对':'')):
         provider?.available?'':ForgeDevelopmentComposer.connectionStatus(capabilities).label;
     }
@@ -476,7 +479,7 @@ SOFTWARE.
       if(state.disposed||!capabilities.enabled||capabilities.read_only||capabilities.prewarm_api!==true)return;
       const sid=state.session?.id||null;
       if(state.session&&sessionReadonly(state.session))return;
-      if(state.session?.turn&&state.session.turn.cleanup!=='complete')return;
+      if(state.session?.turn&&!turnFinished(state.session.turn))return;
       const providerId=state.session?.provider||providers.value||'';
       if(!providerId)return;
       const key=(sid||'new')+':'+providerId;
@@ -515,7 +518,7 @@ SOFTWARE.
             state.files?.recordChecks({native_flow:result.pipeline_checks?.native_flow,project_layout:result.pipeline_checks?.project_layout,review:result.pipeline_review});
           }
         }catch{}
-        if(!replaying&&event.data?.cleanup==='complete'){state.files?.refreshChanges();onTurnCompleted?.();}
+        if(!replaying&&event.data&&turnFinished(event.data)){state.files?.refreshChanges();onTurnCompleted?.();}
       }else if(event.type==='review.requested'||event.type==='review.started'){
         state.files?.recordChecks({review:'running',reviewReset:event.type==='review.requested'});
       }else if(event.type==='review.detail'){
@@ -531,14 +534,15 @@ SOFTWARE.
     }
     function pending(request){
       if(state.pending.has(request.id))return;state.pending.add(request.id);
-      const card=el('section',undefined,'development-input');card.dataset.request=request.id;card.append(el('h3',request.request.method.endsWith('requestUserInput')?'需要你的回答':'操作许可'));
-      const fields=new Map(),r=request.request;
-      if(r.method.endsWith('requestUserInput')){
-        for(const q of r.params.questions){const label=el('label',q.question),answer=el('textarea');answer.rows=2;answer.setAttribute('aria-label',q.question);label.append(answer);card.append(label);fields.set(q.id,answer);if(q.options?.length)card.append(el('p',q.options.map(o=>o.label+': '+o.description).join('；'),'muted'));}
-      }else {const tool=r.params.known_tool;card.append(el('pre',tool?JSON.stringify({tool:tool.title||tool.kind,arguments:tool.rawInput},null,2):r.params.command||r.params.reason||'请求增加操作权限；本部署不允许扩权。'));}
-      const submit=el('button',r.method.endsWith('requestUserInput')?'提交回答':'允许一次','development-input-confirm'),deny=el('button','拒绝','development-input-deny');submit.disabled=!r.allow_once;
+      const r=request.request,asks=r.kind==='input';
+      const card=el('section',undefined,'development-input');card.dataset.request=request.id;card.append(el('h3',asks?'需要你的回答':'操作许可'));
+      const fields=new Map();
+      if(asks){
+        for(const q of r.questions){const label=el('label',q.question),answer=el('textarea');answer.rows=2;answer.setAttribute('aria-label',q.question);label.append(answer);card.append(label);fields.set(q.id,answer);if(q.options?.length)card.append(el('p',q.options.map(o=>o.label+': '+o.description).join('；'),'muted'));}
+      }else card.append(el('pre',r.tool?JSON.stringify({tool:r.tool.title,arguments:r.tool.arguments},null,2):r.command||r.reason||'请求增加操作权限；本部署不允许扩权。'));
+      const submit=el('button',asks?'提交回答':'允许一次','development-input-confirm'),deny=el('button','拒绝','development-input-deny');submit.disabled=!r.allow_once;
       async function respond(answer){submit.disabled=deny.disabled=true;try{await api('dev-input',{}, {session_id:state.session.id,turn_id:state.session.turn.id,pending_request_id:request.id,expected_digest:request.digest,answer});card.replaceChildren(el('p','回答已保存，等待代理接收。'));}catch(e){error(card,e);submit.disabled=!r.allow_once;deny.disabled=false;}}
-      submit.onclick=()=>respond(r.method.endsWith('requestUserInput')?Object.fromEntries([...fields].map(([k,v])=>[k,v.value])):'allow_once');deny.onclick=()=>respond('deny');card.append(submit);if(!r.method.endsWith('requestUserInput'))card.append(deny);pendingHost.append(card);
+      submit.onclick=()=>respond(asks?Object.fromEntries([...fields].map(([k,v])=>[k,v.value])):'allow_once');deny.onclick=()=>respond('deny');card.append(submit);if(!asks)card.append(deny);pendingHost.append(card);
     }
     function applySession(current){
       state.session=current;chat.updateSession(current);renderConversations();availability();
@@ -565,20 +569,20 @@ SOFTWARE.
           if(!state.session){availability();return;}
           let current=state.session;
           if(!state.historyOnly&&capabilities.events_include_session===true){
-            const busy=current.turn&&current.turn.cleanup!=='complete';
+            const busy=current.turn&&!turnFinished(current.turn);
             const epoch=state.feedEpoch;
             const page=await api('dev-events',{session_id:current.id,after_sequence:state.sequence,limit:50,wait_ms:busy?1500:0,include_session:1});
             if(state.disposed||epoch!==state.feedEpoch)return;
             if(page.session){current=page.session;applySession(current);}
             for(const event of page.events){recordRenderedEvent(event);project(event);}
             state.sequence=page.next_sequence;chat.updateSession(current);
-            const stillBusy=current.turn&&current.turn.cleanup!=='complete';
+            const stillBusy=current.turn&&!turnFinished(current.turn);
             delay=page.events.length||state.sequence<page.last_sequence?0:stillBusy?25:1500;
           }else{
             current=await api('dev-session',{session_id:state.session.id});if(state.disposed||(state.feedEpoch||0)!==startEpoch)return;
             applySession(current);
             if(!state.historyOnly){
-              const busy=current.turn&&current.turn.cleanup!=='complete';
+              const busy=current.turn&&!turnFinished(current.turn);
               const epoch=state.feedEpoch;const page=await api('dev-events',{session_id:current.id,after_sequence:state.sequence,limit:50,wait_ms:busy?1500:0});if(state.disposed||epoch!==state.feedEpoch)return;
               for(const event of page.events){recordRenderedEvent(event);project(event);}state.sequence=page.next_sequence;chat.updateSession(current);
               delay=state.sequence<page.last_sequence||busy?25:1500;

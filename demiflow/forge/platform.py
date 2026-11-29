@@ -24,6 +24,32 @@ PUBLIC_MODULES = (
     "demiflow.inference", "demiflow.services", "demiflow.objects", "demiflow.embeddings",
     "demiflow.collect.raw_contract", "demiflow.secrets", "demiflow.queue",
 )
+_SDK_ROOT = Path(__file__).resolve().parents[1]
+
+
+def discover_public_sdk_modules(*, include_unlisted: bool = False) -> tuple[str, ...]:
+    """Return active public SDK modules, including `demiflow.training` whenever public."""
+    candidates = (
+        'demiflow.data',
+        'demiflow.training',
+        'demiflow.execution',
+        'demiflow.operator_llm',
+        'demiflow.objects',
+        'demiflow.agent',
+    )
+    active: list[str] = []
+    for mod in candidates:
+        if mod in PUBLIC_MODULES:
+            active.append(mod)
+            continue
+        if include_unlisted:
+            rel = mod.removeprefix('demiflow.').replace('.', '/')
+            if (_SDK_ROOT / f'{rel}.py').is_file() or (_SDK_ROOT / rel / '__init__.py').is_file():
+                active.append(mod)
+    return tuple(active)
+
+
+SDK_MODULES = discover_public_sdk_modules(include_unlisted=False)
 LIMITS = {
     "entries": 8192, "depth": 32, "file_bytes": 32 * 1024**2,
     "source_bytes": 128 * 1024**2, "distributions": 512,

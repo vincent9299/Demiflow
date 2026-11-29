@@ -134,6 +134,17 @@ def service(root, **options):
         app.server_close()
 
 
+@contextmanager
+def explicit_python_service(root, registry_path, python):
+    """Serve one registered project with its explicit project Python; yield the app and API prefix."""
+    from demiflow.workbench.projects import registry
+    key = registry.add(registry_path, root)['workspace_id']
+    registry.set_python(registry_path, key, expected=registry.projects(registry.load_registry(registry_path))['digest'],
+                        python=str(python))
+    with service(None, registry=registry_path) as app:
+        yield app, '/api/workspaces/' + key + '/'
+
+
 def request(app, endpoint, body=None, *, headers=None):
     payload = json.dumps(body).encode() if isinstance(body, dict) else body
     req = urllib.request.Request(app.origin + endpoint, data=payload,

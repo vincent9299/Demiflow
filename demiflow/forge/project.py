@@ -6,18 +6,17 @@ from pathlib import Path
 import re
 import uuid
 
-from .api_reference import MODULES
-from .project_guard import publish_project_control
 from .io import directory_handle, ensure_directory, no_symlinks, publish_bytes
-from .platform import bounded_json, content_digest, module_scope
+from .platform import SDK_MODULES as MODULES, bounded_json, content_digest, module_scope
 from .platform_environment import read_bounded
 from .platform_snapshot import build_snapshot, load_snapshot, snapshot_complete, write_snapshot
 from .project_io import (
-    control_lock, identifier, read_control, relative_path, write_control,
+    control_lock, ensure_gitignore_env, identifier, publish_project_control, read_control, relative_path,
+    write_control,
 )
-from .project_rules import ROLE_DIRS
 from .schema import ForgeError
 
+ROLE_DIRS = ('flows', 'operators', 'prompts', 'configs', 'workflows')
 FORMAT = "demiflow_forge_workspace_v1"
 FORMAT_V2 = "demiflow_forge_workspace_v2"
 FORMAT_V3 = "demiflow_forge_workspace_v3"
@@ -219,7 +218,8 @@ def save_project(root, value, *, expected=None, create=False):
             if exc.code == 'not_found':
                 raise ForgeError('Expected control no longer exists', code='conflict') from exc
             raise
-        if content_digest(current) != expected:
+        raw_digest = content_digest(read_control(manifest)) if no_symlinks(manifest).exists() else None
+        if expected not in {content_digest(current), raw_digest}:
             raise ForgeError('Control changed; refresh before replacing', code='conflict')
     ws_doc = {"name": value["name"], "entries": value.get("entries", {})}
     if "budgets" in value:
@@ -349,8 +349,6 @@ def load_project_snapshot(root):
     return root, value, snapshot
 
 
-_EMPTY_PARAMS = {}
-_LEGACY_EMPTY_PARAMS = {'format': 'demiflow_forge_flow_parameters_v2', 'arguments': {}}
 _PROMPT_BYTES = 1024**2
 
 
@@ -465,7 +463,6 @@ def initialize_project(root, *, name=None, existing=False, extras=None, modules=
         save_project(root, value, create=True)
         created.append(STATE_PATH)
         if not existing:
-            from .project_env import ensure_gitignore_env
             if ensure_gitignore_env(root):
                 created.append('.gitignore')
         return _init_result(root, value, [*created, 'workspace.json'])
@@ -568,111 +565,3 @@ def create_role_file(root, role, name, *, content=None, actor=False):
     publish_bytes(target, raw)
     return dict(status='created', root=str(root), role=role, path=relative, created_paths=[relative],
                 diagnostics=[], **result)
-
-
-def register_flow(root, entry, *, params=None, authorize=None, table_resolver=None,
-                  python=None, allowed_roots=None, denied_paths=()):
-    """Publish a checked binding only while its file and declaration evidence still matches."""
-    from .pipeline_check import check_project, verify_check_inputs
-    root, value = load_project(root)
-    if value['format'] != FORMAT_V3:
-        raise ForgeError('Flow registration requires a v3 project', code='invalid_request')
-    source, _ = validate_entry(root, entry)
-    bound = value['entries'].get(entry, [])
-    if bound:
-        if params is None and len(bound) == 1:
-            params = bound[0]
-        if params not in bound:
-            raise ForgeError('Choose an existing parameter binding for this entry', code='conflict')
-    elif len(value['entries']) >= 256:
-        raise ForgeError('Registered entry count exceeds the project limit', code='resource_limit')
-    selected = params if params is not None else f'configs/{source.stem}.json'
-    parameter_file = validate_parameter_path(root, selected)
-    if params is None and any(selected in items for items in value['entries'].values()):
-        raise ForgeError('Default parameter path is bound to another entry', code='conflict')
-
-    check = check_project(root, entry=entry, params=params, table_resolver=table_resolver,
-                          python=python, allowed_roots=allowed_roots, denied_paths=denied_paths)
-    if (check['status'] != 'passed' or check['native_flow']['status'] != 'passed'
-            or check['project_layout']['status'] != 'passed' or len(check['entries']) != 1
-            or check['entries'][0]['entry'] != entry or check['entries'][0]['status'] != 'checked'):
-        detail = '; '.join(item['detail'][:256] for item in check['diagnostics'][:4])
-        kind = 'inspection_incomplete' if check['status'] in ('incomplete', 'not_applicable') else 'operation_rejected'
-        raise ForgeError('Flow registration requires a verified native flow and project layout: ' + detail, code=kind)
-
-    manifest = root / 'workspace.json'
-    with control_lock(root):
-        if authorize is not None:
-            authorize()
-        verify_check_inputs(root, check['basis'], allowed_roots=allowed_roots, denied_paths=denied_paths)
-        if load_project(root)[1] != value:
-            raise ForgeError('Project declaration changed before registration', code='inputs_changed')
-        created = []
-        if not bound:
-            expected = content_digest(value)
-            value['entries'][entry] = [selected]
-            bounded_json(value, 1024**2)
-            if params is None:
-                if no_symlinks(parameter_file).exists():
-                    if read_control(parameter_file, 65536) not in (_EMPTY_PARAMS, _LEGACY_EMPTY_PARAMS):
-                        raise ForgeError('Default parameter file has different contents', code='conflict')
-                else:
-                    ensure_directory(parameter_file.parent)
-                    write_control(parameter_file, _EMPTY_PARAMS, create=True)
-                    created.append(selected)
-                # Publishing the default may involve a durable write. Confirm its bytes
-                # and all checked inputs before recording the binding.
-                verify_check_inputs(root, check['basis'], allowed_roots=allowed_roots, denied_paths=denied_paths)
-                if read_control(parameter_file, 65536) not in (_EMPTY_PARAMS, _LEGACY_EMPTY_PARAMS):
-                    raise ForgeError('Default parameter file changed during registration', code='inputs_changed')
-            save_project(root, value, expected=expected)
-        return dict(status='unchanged' if bound else 'registered', role='flow', root=str(root),
-                    path=source.relative_to(root).as_posix(), entry=entry, params=selected,
-                    registered=True, created_paths=created, check_digest=check['check_digest'],
-                    manifest_sha256=sha256(read_bounded(manifest, 1024**2)).hexdigest(), diagnostics=[])
-
-
-def register_workflow(root, path, *, authorize=None):
-    """Validate and register a workflows/*.json file in workspace.json['workflows']."""
-    from .workflow import MAX_WORKFLOW_BYTES, MAX_WORKFLOWS_PER_PROJECT, validate_workflow, validate_workflow_path
-    root, value = load_project(root)
-    if value['format'] != FORMAT_V3:
-        raise ForgeError('Workflow registration requires a v3 project', code='invalid_request')
-    target = validate_workflow_path(root, path)
-    rel = target.relative_to(root).as_posix()
-    spec = validate_workflow(root, rel, control=value)
-    if spec['status'] != 'passed':
-        detail = '; '.join(item['detail'][:256] for item in spec['diagnostics'][:4])
-        raise ForgeError('Workflow registration requires a valid workflow definition: ' + detail,
-                         code='operation_rejected')
-    manifest = root / 'workspace.json'
-    with control_lock(root):
-        if authorize is not None:
-            authorize()
-        _, current = load_project(root)
-        try:
-            raw = read_bounded(validate_workflow_path(root, rel), MAX_WORKFLOW_BYTES)
-        except (OSError, ValueError) as exc:
-            raise ForgeError('Workflow changed before registration', code='inputs_changed') from exc
-        if current != value or sha256(raw).hexdigest() != spec['digest']:
-            raise ForgeError('Project declaration or workflow changed before registration', code='inputs_changed')
-        existing = list(current.get('workflows') or ())
-        already = rel in existing
-        if not already:
-            if len(existing) >= MAX_WORKFLOWS_PER_PROJECT:
-                raise ForgeError('Registered workflow count exceeds the project limit', code='resource_limit')
-            expected = content_digest(current)
-            current['workflows'] = [*existing, rel]
-            bounded_json(current, 1024**2)
-            save_project(root, current, expected=expected)
-        return dict(
-            status='unchanged' if already else 'registered',
-            role='workflow',
-            root=str(root),
-            path=rel,
-            name=spec['name'],
-            registered=True,
-            workflow_digest=spec['digest'],
-            manifest_sha256=sha256(read_bounded(manifest, 1024**2)).hexdigest(),
-            diagnostics=[],
-        )
