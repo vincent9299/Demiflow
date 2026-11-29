@@ -17,6 +17,9 @@ from .project_io import (
 from .schema import ForgeError
 
 ROLE_DIRS = ('flows', 'operators', 'prompts', 'configs', 'workflows')
+# The Workbench data page owns these directories (Notebook documents and data tools). Forge exempts them
+# from the project layout and never depends on them: Flow and operator code may not import their code.
+ASSET_DIRS = ('notebooks', 'data_tools')
 FORMAT = "demiflow_forge_workspace_v1"
 FORMAT_V2 = "demiflow_forge_workspace_v2"
 FORMAT_V3 = "demiflow_forge_workspace_v3"

@@ -66,7 +66,7 @@ demiflow forge add flow --root ./experiment --register --entry flows/counts.py:r
 | `operators/` | 算子：普通函数或类 |
 | `prompts/` | 提示词定义 |
 | `configs/` | Flow 参数和业务配置 |
-| `data_tools/`、`notebooks/` | 数据工具和 Notebook |
+| `data_tools/`、`notebooks/` | 工作台数据页的数据工具和 Notebook；Forge 豁免目录检查，Flow 与算子不得引用其中代码 |
 | `data/` | 数据表和运行产物 |
 | `logs/` | 运行日志 |
 
