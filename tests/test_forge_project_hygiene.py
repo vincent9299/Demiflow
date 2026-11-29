@@ -582,4 +582,3 @@ def test_forge_input_table_and_register_cli(tmp_path):
     assert res_reg.returncode == 0, res_reg.stdout + res_reg.stderr
     ws_doc = json.loads((root / 'workspace.json').read_text(encoding='utf-8'))
     assert 'flows/extra_flow.py:entry' in ws_doc['entries']
-

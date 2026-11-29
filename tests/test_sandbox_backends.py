@@ -1689,5 +1689,3 @@ def test_non_linux_backends_report_honest_capabilities(tmp_path):
     assert ('data_tools',) not in rt_policy.FORBIDDEN_DIRECT_WRITE_ROOTS
     with pytest.raises(ForgeError, match='Explicit perform callback is required'):
         run_tools.invoke('run.list', tmp_path, {}, perform=None)
-
-

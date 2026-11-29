@@ -670,5 +670,3 @@ def test_v113_architecture_doc_links_exist():
         if not resolved.exists():
             missing.append(f'{raw_target} -> {resolved}')
     assert not missing, 'Broken links in docs/demiflow-architecture.md:\n' + '\n'.join(missing)
-
-
