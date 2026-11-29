@@ -1,6 +1,7 @@
 """Run workspace acceptance against the real service and execution journal."""
 from _forge_project_fixtures import declare_existing_flow
 import json
+import sys
 import time
 from pathlib import Path
 
@@ -8,6 +9,7 @@ from playwright.sync_api import expect
 
 from demiflow.forge.runs import manager as runs
 
+from demiflow.workbench.projects import registry
 from demiflow.workbench.projects import workspace as ws
 from demiflow.forge.platform import content_digest
 from test_forge_runs import base, root, wait, custom
@@ -217,7 +219,12 @@ def run(*, directory):
         'format': 'demiflow_forge_flow_parameters_v1',
         'arguments': {'directory': str(root/'never-created')}}))
     declare_existing_flow(root, 'flows/native.py:run', params='flows/native.json')
-    with service(root, enable_runs=True) as app, page_for(browser, app) as (page, errors):
+    # Run admission uses the project's explicit Python (D15): register it with run permission.
+    registry_path = root.parent / 'registry.json'
+    key = registry.add(registry_path, root, allow_runs=True)['workspace_id']
+    registry.set_python(registry_path, key, python=sys.executable,
+                        expected=registry.projects(registry.load_registry(registry_path))['digest'])
+    with service(None, registry=registry_path, enable_runs=True) as app, page_for(browser, app) as (page, errors):
         page.locator('.function-nav').get_by_role('button', name='管线', exact=True).click()
         page.locator('.wb-flow-record[data-entry="flows/native.py:run"]').click()
         button = page.locator('.wb-actions').get_by_role('button', name='运行', exact=True)

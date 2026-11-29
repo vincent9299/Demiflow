@@ -1,5 +1,6 @@
 """Real HTTP/compiler/materials browser journey; no model or row execution."""
 import json
+import sys
 
 from playwright.sync_api import expect
 
@@ -9,6 +10,13 @@ from test_forge_project_discovery import original, snapshot, cached_snapshot, bu
 from test_forge_public_api import service
 from test_forge_web_redesign import opened
 from test_map_prompt_async import PACK
+
+
+def registered_with_python(path, root):
+    """Register the project with the explicit project Python its graph preview requires (D15)."""
+    key = registry.add(path, root)['workspace_id']
+    registry.set_python(path, key, expected=registry.projects(registry.load_registry(path))['digest'],
+                        python=sys.executable)
 
 
 def setup_materials(original):
@@ -31,7 +39,7 @@ def test_real_nodes_open_matching_function_and_prompt_with_unreferenced_tabs_hid
     setup_materials(original)
     before = business_bytes(original)
     path = tmp_path / 'registry.json'
-    registry.add(path, original)
+    registered_with_python(path, original)
     with service(None, registry=path) as app, opened(browser, app) as (page, requests):
         errors = []
         page.on('pageerror', lambda e: errors.append(str(e)))
@@ -95,7 +103,7 @@ def test_real_nodes_open_matching_function_and_prompt_with_unreferenced_tabs_hid
 def test_late_material_does_not_replace_new_selection_and_expiry_clears_old_text(original, tmp_path, browser):
     setup_materials(original)
     path = tmp_path / 'registry.json'
-    registry.add(path, original)
+    registered_with_python(path, original)
     with service(None, registry=path) as app, opened(browser, app) as (page, requests):
         page.locator('.function-nav').get_by_role('button', name='管线', exact=True).click()
         page.get_by_role('button', name='解析执行计划', exact=True).click()
@@ -138,7 +146,7 @@ def test_referenced_but_over_budget_prompt_keeps_an_honest_tab(original, tmp_pat
     pack['prompts']['enrich']['response_schema'] = schema
     (original / 'prompts/prompt.yaml').write_text(json.dumps(pack))
     path = tmp_path / 'registry.json'
-    registry.add(path, original)
+    registered_with_python(path, original)
     with service(None, registry=path) as app, opened(browser, app) as (page, requests):
         page.locator('.function-nav').get_by_role('button', name='管线', exact=True).click()
         expect(page.locator('.wb-node')).to_have_count(4, timeout=45000)
