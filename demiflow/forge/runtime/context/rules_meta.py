@@ -11,13 +11,13 @@ import re
 
 from demiflow.forge.platform import SDK_MODULES, content_digest, discover_public_sdk_modules
 from demiflow.forge.platform_environment import read_bounded
-from demiflow.forge.project import ROLE_DIRS
+from demiflow.forge.project import ASSET_DIRS, ROLE_DIRS
 from demiflow.forge.schema import ForgeError
 
 FORGE_ROOT = Path(__file__).resolve().parents[2]
 ALLOWED_ROOT_DIRS = frozenset({
     'flows', 'operators', 'prompts', 'configs', 'workflows',
-    'notebooks', 'data', 'logs', 'docs', 'tests', 'runs',
+    *ASSET_DIRS, 'data', 'logs', 'docs', 'tests', 'runs',
 })
 ROLE_TOPICS = {'flows': 'flow', 'operators': 'operator', 'prompts': 'prompt', 'workflows': 'workflow'}
 TOPICS = tuple(ROLE_TOPICS.values())

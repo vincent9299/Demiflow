@@ -7,7 +7,7 @@ import re
 import sys
 
 from .platform_environment import read_bounded
-from .project import ROLE_DIRS
+from .project import ASSET_DIRS, ROLE_DIRS
 from .runtime.context.rules_meta import (
     ALLOWED_ROOT_DIRS,
     GUIDE_DIGEST,
@@ -130,6 +130,70 @@ def _project_import_prefixes(root: Path) -> list[tuple[str, ...]]:
         if parent and parent.isidentifier():
             prefixes.append((parent, name))
     return prefixes
+
+
+def asset_dir_imports(root: Path, path: Path) -> list[tuple[int, str]]:
+    """[(lineno, target)] where a source imports code from the Workbench data-page directories (ASSET_DIRS).
+
+    Covers plain and from-imports by top-level name or through the project's package prefix, relative imports
+    naming such a directory, and importlib.import_module / __import__ calls with a literal module name.
+    """
+    try:
+        tree = ast.parse(read_bounded(path, 512 * 1024), filename=str(path))
+    except Exception:
+        return []
+    prefixes = _project_import_prefixes(root)
+
+    def names_asset(parts) -> bool:
+        if not parts:
+            return False
+        if parts[0] in ASSET_DIRS:
+            return True
+        return any(tuple(parts[:len(prefix)]) == prefix and len(parts) > len(prefix)
+                   and parts[len(prefix)] in ASSET_DIRS for prefix in prefixes)
+
+    found: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            found.extend((node.lineno, alias.name) for alias in node.names if names_asset(alias.name.split('.')))
+        elif isinstance(node, ast.ImportFrom):
+            parts = node.module.split('.') if node.module else []
+            if node.level == 0:
+                hit = names_asset(parts) or any(names_asset(parts + [alias.name]) for alias in node.names)
+            else:
+                hit = any(part in ASSET_DIRS for part in parts) or any(alias.name in ASSET_DIRS for alias in node.names)
+            if hit:
+                found.append((node.lineno, '.' * node.level + (node.module or '')))
+        elif (isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant)
+              and isinstance(node.args[0].value, str)):
+            func = node.func
+            name = func.attr if isinstance(func, ast.Attribute) else getattr(func, 'id', '')
+            if name in {'import_module', '__import__'} and names_asset(node.args[0].value.split('.')):
+                found.append((node.lineno, node.args[0].value))
+    return sorted(found)
+
+
+def is_pipeline_source(rel: str) -> bool:
+    """Flow and operator code governed by Forge: Python under flows/ or operators/, or a root-level module."""
+    parts = Path(rel).parts
+    return bool(parts) and Path(rel).suffix == '.py' and (parts[0] in _PIPELINE_ROLE_SEGMENTS or len(parts) == 1)
+
+
+def asset_dir_import_diagnostic(root: Path, rel: str) -> dict | None:
+    """DF-02 when Flow or operator code imports code from the Workbench data-page directories."""
+    if not is_pipeline_source(rel):
+        return None
+    found = asset_dir_imports(root, root / rel)
+    if not found:
+        return None
+    line, target = found[0]
+    extra = f' 等 {len(found)} 处' if len(found) > 1 else ''
+    return diagnostic(
+        'DF-02', rel,
+        f'Flow 与算子代码不得引用 notebooks/、data_tools/ 中的代码（{target}{extra}）：这两个目录属于工作台数据页，'
+        'Forge 对其豁免但不依赖；需要共用的逻辑请放到 operators/ 或已声明的 B 类源码包。',
+        line=line,
+    )
 
 
 def _module_exists(root: Path, rel_parts: tuple[str, ...]) -> bool:
@@ -405,9 +469,13 @@ def check_source_import_boundaries(root: Path, rel_paths, *, declared_packages=(
         p = Path(rel)
         if not p.parts or p.parts[0] not in _BOUNDARY_IMPORT_DIRS:
             continue
-        if p.suffix != '.py' or p.name == '__init__.py':
+        if p.suffix != '.py' or not (root / rel).is_file():
             continue
-        if not (root / rel).is_file():
+        asset_diag = asset_dir_import_diagnostic(root, rel)
+        if asset_diag is not None:
+            inspected.add(rel)
+            issues.append(asset_diag)
+        if p.name == '__init__.py':
             continue
         sdk_diag, cross_diag = _boundary_import_diagnostics(
             root, rel, check_cross_project=(p.parts[0] != 'tests'), declared_packages=declared_packages,
@@ -1579,6 +1647,10 @@ def check_project_hygiene(root: Path, control: dict, *, checked_sources: dict, p
             continue
         if item.is_file():
             suffix = item.suffix.lower()
+            root_asset = asset_dir_import_diagnostic(root, name) if suffix == '.py' else None
+            if root_asset is not None:
+                inspected.add(name)
+                by_category.setdefault('asset_dir_import', []).append(root_asset)
             if suffix == '.ipynb':
                 add('root_notebook', name, '根目录散落 Notebook 文件；按 DF-02 规范应迁入 notebooks/ 目录（保留原有输出）。')
             elif suffix in _ROOT_CONFIG_SUFFIXES and name != 'workspace.json':
@@ -1589,7 +1661,7 @@ def check_project_hygiene(root: Path, control: dict, *, checked_sources: dict, p
                 add('root_archive', name, '根目录存在压缩归档包；废弃代码或旧配置请直接清理，不要在项目内保留源码/配置打包归档。')
         elif item.is_dir():
             if name != 'parameters' and name not in ALLOWED_ROOT_DIRS and not (name == 'packages' and packages_approved):
-                add('root_dir', name, f'根目录存在非规范顶层目录 {name}/；按 DF-02 规范根目录仅允许标准目录（flows/、operators/、prompts/、configs/、workflows/、notebooks/、data/、logs/、docs/、tests/、runs/），请按职责归位或清理。')
+                add('root_dir', name, f'根目录存在非规范顶层目录 {name}/；按 DF-02 规范根目录仅允许标准目录（flows/、operators/、prompts/、configs/、workflows/、notebooks/、data_tools/、data/、logs/、docs/、tests/、runs/），请按职责归位或清理。')
 
     # 2. Deprecated parameters/ directory: unbound legacy files or empty leftover directory.
     param_dir = root / 'parameters'
@@ -1757,7 +1829,13 @@ def check_project_hygiene(root: Path, control: dict, *, checked_sources: dict, p
         check_cross = code_dir != 'tests'
         for rel in _iter_tree_files(root, code_dir, exclude=exclude):
             p = Path(rel)
-            if p.suffix != '.py' or p.name == '__init__.py':
+            if p.suffix != '.py':
+                continue
+            asset_diag = asset_dir_import_diagnostic(root, rel)
+            if asset_diag is not None:
+                inspected.add(rel)
+                by_category.setdefault('asset_dir_import', []).append(asset_diag)
+            if p.name == '__init__.py':
                 continue
             sdk_diag, cross_diag = _boundary_import_diagnostics(
                 root, rel, check_cross_project=check_cross, declared_packages=declared_packages,

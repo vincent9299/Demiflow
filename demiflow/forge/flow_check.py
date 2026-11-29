@@ -23,6 +23,7 @@ from .io import no_symlinks
 from .operator_check import OperatorChecker
 from .platform import bounded_json, content_digest, native_handlers
 from .platform_environment import read_bounded
+from .project import ASSET_DIRS
 from .schema import ForgeError
 from .source import (
     Definition,
@@ -874,7 +875,7 @@ class FlowChecker:
             return set(results)
         return results
 
-    _STATIC_PROTECTED_ROOTS = frozenset({'data', 'datasets', 'runs', 'results', 'outputs', 'logs', 'notebooks'})
+    _STATIC_PROTECTED_ROOTS = frozenset({'data', 'datasets', 'runs', 'results', 'outputs', 'logs', *ASSET_DIRS})
 
     def _resolve_project_path(self, path, node, module):
         candidate = path if path.is_absolute() else (self.tree.root / path)

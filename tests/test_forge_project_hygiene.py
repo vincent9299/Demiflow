@@ -83,8 +83,20 @@ def test_messy_project_fails_every_df02_hygiene_category(tmp_path):
     (root / 'flows' / 'dead_flow.py').write_text('def run():\n    return 1\n')
     (root / 'operators' / 'notebook_helper.py').write_text('def view_it():\n    return 1\n')
     (root / 'operators' / 'template.html').write_text('<div>hi</div>\n')
+    # data_tools/ belongs to the Workbench data page: exempt itself, but operator code may not import it.
     (root / 'data_tools').mkdir(exist_ok=True)
     (root / 'data_tools' / 'undeclared.py').write_text('def helper():\n    return 1\n')
+    (root / 'operators' / 'tool_bridge.py').write_text(
+        'from data_tools.undeclared import helper\n'
+        '__demiflow_operators__ = ["bridge"]\n'
+        'def bridge(row):\n'
+        '    """Bridge row.\n\n'
+        '    Example:\n'
+        '        输入: {"id": 1}\n'
+        '        输出: {"id": 1}\n'
+        '    """\n'
+        '    return row if helper() else None\n'
+    )
     (root / 'configs' / 'unused_exp.json').write_text('{"x": 1}\n')
     (root / 'configs' / 'old_batch').mkdir()
     (root / 'configs' / 'old_batch' / 'a.json').write_text('{"a": 1}\n')
@@ -108,7 +120,9 @@ def test_messy_project_fails_every_df02_hygiene_category(tmp_path):
     assert 'flows/dead_flow.py' in flagged_paths
     assert 'operators/notebook_helper.py' in flagged_paths
     assert 'operators/template.html' in flagged_paths
-    assert 'data_tools' in flagged_paths
+    assert not any(p == 'data_tools' or p.startswith('data_tools/') for p in flagged_paths)
+    assert any(d['path'] == 'operators/tool_bridge.py' and 'notebooks/、data_tools/' in d['detail']
+               for d in report['diagnostics'] if d['rule'] == 'DF-02')
     assert 'configs/unused_exp.json' in flagged_paths
     assert 'configs/old_batch' in flagged_paths  # collapsed to directory
     assert 'prompts/obsolete.yaml' in flagged_paths
