@@ -285,7 +285,6 @@ def test_fixed_three_way_join_selects_native_offsets_under_its_stage_grant(tmp_p
         pytest.fail('public three-way join launched a SQL process')
 
     monkeypatch.setattr(host, '_start_sql_worker', unexpected_sql)
-    monkeypatch.setattr(host, 'query_region_offsets', unexpected_sql)
     from demiflow.operators.relational_region import RegionSpool as _RegionSpool
     from collections import Counter
     reads, observed = Counter(), []

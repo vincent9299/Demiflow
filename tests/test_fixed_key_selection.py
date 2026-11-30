@@ -173,7 +173,7 @@ def test_public_fixed_lance_exclusion_needs_no_datafusion(tmp_path, monkeypatch)
     def reject_sql(*args, **kwargs):
         pytest.fail('fixed-key exclusion attempted to use the SQL process')
 
-    monkeypatch.setattr(retired_host, 'query_region_offsets', reject_sql)
+    monkeypatch.setattr(retired_host, '_start_sql_worker', reject_sql)
     membership = relational.key_membership
     probes = []
 

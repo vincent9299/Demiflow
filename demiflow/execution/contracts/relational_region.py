@@ -23,11 +23,6 @@ MAX_JOIN_DEPTH = 2
 REDUCER_MEMORY_FIELD = 'reducer_memory_v1'
 
 
-def selection_wire_bytes(child_rss):
-    """Anonymous IPC allowance for a compact key binding or its selection bitmap."""
-    return min(child_rss // 8, SQL_PARENT_WINDOW // 2)
-
-
 JOIN_PROBE_SUFFIX = '-join-probe1'
 JOIN_PROBE_WINDOW = 1 << 20
 

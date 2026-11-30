@@ -35,12 +35,12 @@ def test_large_business_helper_keeps_original_public_execution(tmp_path,monkeypa
 
 
 
-def test_business_closure_and_current_sql_column_identity():
+def test_business_closure_and_current_native_reference_identity():
     import cloudpickle
-    from demiflow.operators.relational_sql import Column
+    from demiflow.operators.relational_region import RowReference
     from demiflow.execution.seal.program_identity import describe
     def close_over(n):
         return lambda x: x + n
     fn, values = load_payload([cloudpickle.dumps((close_over(7), {'unchanged': [1, 2]}))])
     assert fn(4) == 11 and values == {'unchanged': [1, 2]}
-    assert describe(Column)['module'] == Column.__module__ == 'demiflow.operators.relational_sql'
+    assert describe(RowReference)['module'] == RowReference.__module__ == 'demiflow.operators.relational_region'

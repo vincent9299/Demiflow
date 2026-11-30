@@ -1,5 +1,4 @@
 """Explicit Arrow CSV options for local Dataset readers and native joins."""
-from pathlib import Path
 import csv
 import io
 
@@ -114,12 +113,6 @@ def fixed_csv_columns(path, *, options, stream, record_bytes, workspace_bytes, c
     if set(convert.column_types) != set(names):
         return None
     return names
-
-
-def assert_csv_unchanged(spec):
-    stat = Path(spec['uri']).stat()
-    if (stat.st_size, stat.st_mtime_ns, stat.st_ino) != tuple(spec['stat']):
-        raise ValueError('CSV source changed while executing Dataset: ' + spec['uri'])
 
 
 def arrow_csv_rows(source):
