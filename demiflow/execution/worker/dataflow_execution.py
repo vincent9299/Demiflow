@@ -983,6 +983,9 @@ class DataflowWorkerExecutor:
                     boundary_digest=handle.boundary_digest,
                     output_frontier=handle.output_frontier()))
             runner._cut_credit[command.cut.cut_id] = (runner._unconfirmed_rows, runner._unconfirmed_bytes)
+            window = getattr(runner, '_checkpoint_window', None)
+            if window is not None:
+                window.capture(command.cut.cut_id)
         self._mailbox.send(event)
         self._checkpoint_submitted_generation = self._checkpoint_generation
         self._checkpoint_submitted_memory = self._checkpoint_memory_generation

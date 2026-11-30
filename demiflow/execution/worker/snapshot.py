@@ -147,6 +147,9 @@ def _capture_snapshot(runner, command, *, deadline, captures):
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Material-only capture requires the original registered gap receiver')
     if any(not kernel.checkpoint_ready for kernel in e._kernels.values()):
         raise DataflowError('CAPACITY_PENDING', 'Capture awaits original kernel semantic safe point')
+    window = getattr(runner, '_checkpoint_window', None)
+    if window is not None and window.active:
+        raise DataflowError('CAPACITY_PENDING', 'Capture awaits admitted invocation output owners')
     if runner._checkpoint_finishes:
         raise DataflowError('CAPACITY_PENDING', 'Capture awaits original finite invocation safe point')
     terminal = capture_record_blocks(runner._terminal_blocks, bounds=bounds)
@@ -240,10 +243,28 @@ def _capture_snapshot(runner, command, *, deadline, captures):
         processed=value['coverage'], pending=next((item['coverage'] for item in pending_inputs
             if item['stream'] == value['stream']), dict(kind='edge', through_route=0, blocks=[])), bounds=bounds)
         for value in inputs if value['stream']['kind'] == 'edge')
+    captures.extend(gaps)
+    with runner._condition:
+        ingress = tuple(getattr(runner, '_checkpoint_ingress', {}).values())
     for gap in gaps:
         for previous in old_gaps:
             if previous['stream'] == gap.stream:
                 gap.adopt_saved_gap(previous)
+        # Inputs already admitted to the original queue still have no business
+        # progress. Give the saver a second actual body root, without changing
+        # their processed coverage or moving their original queue positions.
+        for item in ingress:
+            payload, borrowed = item['payload'], item['borrowed']
+            if item['processing'] or any(payload[name] != gap.stream[name] for name in
+                    ('edge_id', 'producer_partition', 'target_partition', 'route_epoch')):
+                continue
+            hold = None if borrowed is None else borrowed.retain()
+            try:
+                gap.adopt(payload, hold)
+            except BaseException:
+                if hold is not None:
+                    hold.close()
+                raise
     from demiflow.execution.contracts.record_codec import metadata_bytes
     retained = (sum(len(raw) for raw in images.values()) + len(frontier) + terminal.retained_bytes
                 + sum(value.retained_bytes for _, value in finite)

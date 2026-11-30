@@ -9,6 +9,7 @@ from contextvars import copy_context
 import time
 
 from ..contracts.dataflow_errors import DataflowError
+from ..worker.checkpoint_window import GROWTH_RESERVATION, growth_scope
 
 INVOCATION_SCOPE = ContextVar('dataflow_invocation_scope', default=None)
 _CALL_COMPLETION = ContextVar('dataflow_call_completion', default=None)
@@ -144,6 +145,7 @@ class ConcurrentCalls:
         self.output_reserve = output_reserve
         self.bytes_in_flight = 0
         self._charges = {}
+        self._growth_jobs = {}
         self.execution_slots = execution_slots
         self.occurrence_id = occurrence_id
         self.ordered = ordered
@@ -190,6 +192,9 @@ class ConcurrentCalls:
         yield from self.poll(max_records=1)
 
     def _launch(self, slot, compute, *, input, scope, emitted):
+        growth = GROWTH_RESERVATION.get()
+        if growth is not None:
+            self._growth_jobs[slot] = (growth, growth.hold())
         if self.execution_slots is not None:
             self._queue_controlled(slot, compute, input=input, scope=scope, emitted=emitted)
             return
@@ -204,6 +209,7 @@ class ConcurrentCalls:
                     pass
         def run():
             token = INVOCATION_SCOPE.set(scope)
+            growth_token = GROWTH_RESERVATION.set(growth)
             iterator = None
             try:
                 iterator = iter(compute(slot))
@@ -224,6 +230,7 @@ class ConcurrentCalls:
                     send(('error', exc))
                 finally:
                     INVOCATION_SCOPE.reset(token)
+                    GROWTH_RESERVATION.reset(growth_token)
                     send(_END)
         future = self.pool.submit(copy_context().run, run)
         from ...resources.capacity import track_owned_thread
@@ -314,8 +321,13 @@ class ConcurrentCalls:
             # Publish only the latest local fact; the original Worker service
             # owns the coalesced RPC, including reclaim of now-idle grants.
             self._report_demand()
+            if growth_finished is not None:
+                growth_finished()
+        growth = self._growth_jobs.get(slot, (None, None))[0]
+        growth_finished = None if growth is None else growth.hold()
         completion = _InvocationCompletion(self.execution_slots, permit, on_finished=finished)
         scope_token = INVOCATION_SCOPE.set(metadata['scope'])
+        growth_token = GROWTH_RESERVATION.set(growth)
         completion_token = _CALL_COMPLETION.set(completion)
         iterator = None
         emitted = metadata['emitted']
@@ -349,6 +361,7 @@ class ConcurrentCalls:
             finally:
                 _CALL_COMPLETION.reset(completion_token)
                 INVOCATION_SCOPE.reset(scope_token)
+                GROWTH_RESERVATION.reset(growth_token)
                 send(_END)
                 future.set_result(None)
 
@@ -415,6 +428,9 @@ class ConcurrentCalls:
                         if self.byte_limit is not None:
                             self.bytes_in_flight -= self._charges.pop(slot)
                         self.slots.append(slot)
+                        growth = self._growth_jobs.pop(slot, None)
+                    if growth is not None:
+                        growth[1]()
                     self._report_demand()
                     # Refill released capacity before blocking on another call.
                     return
@@ -430,7 +446,11 @@ class ConcurrentCalls:
                             f'for its input and declared output')
                 emitted += 1
                 metadata['emitted'] += 1
-                yield value[1]
+                # The job, not whichever input happens to drive poll(), owns
+                # all fused downstream output qualification for this result.
+                growth = self._growth_jobs.get(slot, (None, None))[0]
+                with growth_scope(growth):
+                    yield value[1]
                 if emitted >= max_records:
                     return
             if not available:
@@ -456,7 +476,11 @@ class ConcurrentCalls:
         if self.clock is not None and self.jobs:
             self.clock.end()
         with self._call_lock:
+            growth = tuple(self._growth_jobs.values())
+            self._growth_jobs.clear()
             self.jobs.clear()
             self._call_states.clear()
             self._charges.clear()
+        for _, release in growth:
+            release()
         self.bytes_in_flight = 0

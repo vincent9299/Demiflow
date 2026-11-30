@@ -89,6 +89,36 @@ def test_failed_original_callback_does_not_publish_processed_input_or_advance_fr
         assert replay.retained_bytes == 0
 
 
+def test_saved_gap_waits_before_next_original_read_and_callback_when_window_is_full(tmp_path):
+    from demiflow.execution.worker.checkpoint_budget import CheckpointEntryBound, WorkCheckpointWindow
+    from demiflow.execution.worker.checkpoint_window import CheckpointWindow, GROWTH_RESERVATION
+    with store_fixture(tmp_path) as (_, store, _):
+        runner, replay, _, _, graph = _case(store)
+        edge = graph.edges[0]
+        entry = CheckpointEntryBound((edge.consumer, edge.input_port), 1, ())
+        window = CheckpointWindow(WorkCheckpointWindow('stage', 1, {entry.entry: entry}, 1, 4096, {}),
+                                  wake=lambda: None)
+        runner._checkpoint_window = window
+        events, seen = [], []
+        runner._send = lambda kind, payload: events.append((kind, payload))
+        def callback(occurrence, port, record):
+            assert GROWTH_RESERVATION.get().window is window
+            seen.append(record.inline['value'])
+        runner._push = callback
+        try:
+            assert replay.step(runner) == 1 and seen == ['second']
+            remaining = replay.remaining()
+            assert replay.step(runner) == replay.step(runner) == 0
+            assert replay.remaining() == remaining and seen == ['second']
+            assert [kind for kind, _ in events] == ['checkpoint_pressure']
+            window.capture('actual-cut')
+            window.acknowledge('actual-cut')
+            assert replay.step(runner) == 1 and seen == ['second', 'third']
+            assert replay.remaining() == ((), ())
+        finally:
+            replay.close()
+
+
 def test_partial_replay_next_capture_keeps_original_remaining_material_without_rewriting(tmp_path, monkeypatch):
     from demiflow.execution.contracts import local_boundary as contract
     from demiflow.execution.contracts.dataflow import thaw_json
