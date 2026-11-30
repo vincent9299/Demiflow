@@ -1,5 +1,8 @@
 import gc
+import os
+import threading
 import weakref
+from contextvars import ContextVar, copy_context
 from types import SimpleNamespace
 
 import pytest
@@ -192,4 +195,214 @@ def test_v5_target_tails_use_real_ordinals_not_counts_or_another_partition():
     with pytest.raises(DataflowError, match='unversioned'):
         validate_restored_transport_frontier(dict(frontier, schema='demiflow.worker-frontier.v3'),
             outputs=(spec,), partition='p', routing={'channel': 4})
+
+
+def test_real_native_alias_releases_original_input_after_old_work_and_runner_are_gone():
+    """A -> B (derived native output) -> C; B's original service drains idle."""
+    import numpy as np
+    from demiflow.execution.contracts.dataflow import (
+        Record, TransportEndpoint, describe_buffer_block, restore_buffer_block, clone_record,
+    )
+    from demiflow.planning.dataflow_policy import resolve_runtime_policy
+    from demiflow.execution.exchange.dataflow_transport import PeerBuffers, read_peer
+    from demiflow.execution.worker.dataflow_execution import DataflowWorkerExecutor
+    from demiflow.execution.contracts.record_codec import row_bytes
+
+    bounds = resolve_runtime_policy({}, {}, provider='local')[1]
+    peers = [PeerBuffers(bounds=bounds) for _ in range(3)]
+    producer, middle, consumer = peers
+    endpoints = [TransportEndpoint(name, None, 'boot-' + name, 'host',
+        'pytest-process-' + str(os.getpid()), None,
+        ('local_ref', 'local_channel', 'tcp'), ('records', 'record_frames', 'buffer_views'))
+        for name in ('a', 'b', 'c')]
+    for peer, endpoint in zip(peers, endpoints):
+        peer.bind_endpoint(endpoint)
+    for left, right in ((0, 1), (1, 2)):
+        peers[left].bind_peer(endpoints[right], shared_allowed=True)
+        peers[right].bind_peer(endpoints[left], shared_allowed=True)
+
+    executor = DataflowWorkerExecutor.__new__(DataflowWorkerExecutor)
+    executor._instance_services = SimpleNamespace(bounds=bounds)
+    executor._identity = _Executor()._identity
+    events, released_original = [], threading.Event()
+
+    def emit(event):
+        events.append(event)
+        if event.kind == 'ack' and event.payload.get('phase') == 'consumer' and event.payload['released']:
+            released_original.set()
+
+    executor._mailbox = SimpleNamespace(send=emit)
+    executor._control_lock = threading.RLock()
+    executor._work_condition = threading.Condition(executor._control_lock)
+    executor._cancel_event = threading.Event()
+    executor._transport_dirty = threading.Event()
+    executor._execution_dirty = threading.Event()
+    executor._pending_work_command = None
+    executor._execution_slots = None
+    executor._peer = middle
+    executor._work_binding = None
+    executor._pump_execution_control = lambda: None
+    executor._transport = manager = WorkerTransport(executor, middle)
+    middle.set_wakeup(executor._wake_transport)
+    service = threading.Thread(target=executor._serve_work, daemon=True)
+    service.start()
+    source_borrow = sink_borrow = None
+    try:
+        value = {'array': np.arange(32, dtype=np.int32)}
+        source = Record('1' * 64, {'source': 's', 'position': 0}, None,
+            value, row_bytes(value, max_bytes=bounds.max_row_bytes), 0)
+        native = describe_buffer_block((source,), bounds=bounds)
+        locator = producer.put(native, format='buffer_views', row_count=1,
+            encoded_bytes=source.encoded_bytes, carriers=('local_channel',), deadline_ms=2000)
+        release = manager.consumer({'delivery_id': '2' * 64, 'producer_partition': 'a'},
+                                   owner=('3' * 64, 1), rows=1)
+        source_borrow = read_peer(locator, bounds=bounds, receiver=endpoints[1],
+            transport=middle, deadline_ms=2000, on_released=release.release)
+        body = source_borrow.body
+        row = restore_buffer_block(body.layout, body.buffers, owner=body.owner, bounds=bounds)[0]
+        projection = row.inline.project((('array', 'array'),))
+        output = clone_record(row, record_id='4' * 64, inline=projection)
+        assert np.shares_memory(output.inline['array'], row.inline['array'])
+        output_native = describe_buffer_block((output,), bounds=bounds)
+        output_locator = middle.put(output_native, format='buffer_views', row_count=1,
+            encoded_bytes=output.encoded_bytes, carriers=('local_channel',), deadline_ms=2000)
+        runner = _Runner()
+        old_runner = weakref.ref(runner)
+        manager.publish('5' * 64, owner=('3' * 64, 1), partition='b', key=output_locator['key'],
+                        lease=None, channels=None, notify=runner.notify)
+        command = {'kind': 'ack', 'delivery_id': '5' * 64,
+                   'work_id': '3' * 64, 'assignment_epoch': 1}
+        sink_borrow = read_peer(output_locator, bounds=bounds, receiver=endpoints[2],
+            transport=consumer, deadline_ms=2000,
+            on_released=lambda: manager.acknowledge(dict(command, phase='release_body')))
+        sink_body = sink_borrow.body
+        sink_row = restore_buffer_block(sink_body.layout, sink_body.buffers,
+                                       owner=sink_body.owner, bounds=bounds)[0]
+        child = sink_row.inline['array'][5:9]
+        assert np.shares_memory(child, output.inline['array'])
+        assert not child.flags.writeable
+        manager.acknowledge(dict(command, phase='input_admitted'))
+        release.admit(1)
+        source_borrow.close()
+        source_borrow = None
+        del row, body, projection, output, output_native, runner, value
+        # The physical Worker is idle/new-work-capable; no old runner survives.
+        gc.collect()
+        assert old_runner() is None
+        assert not released_original.wait(.05)
+        assert middle.retained_bytes > 0
+        assert child.tolist() == [5, 6, 7, 8]
+        sink_borrow.close()
+        sink_borrow = None
+        del sink_row, sink_body
+        consumer.drain_releases()
+        assert not released_original.is_set()  # A native child is still a user.
+        del child
+        gc.collect()
+        consumer.drain_releases()
+        assert released_original.wait(2), 'Original idle Worker did not drain the old input release'
+        final = [event for event in events if event.payload.get('phase') == 'consumer'][-1]
+        assert (final.work_id, final.assignment_epoch) == ('3' * 64, 1)
+        assert final.payload['consumed_rows'] == 1 and final.payload['released'] is True
+        producer.release(locator['key'])
+    finally:
+        if source_borrow is not None:
+            source_borrow.close()
+        if sink_borrow is not None:
+            sink_borrow.close()
+        with executor._work_condition:
+            executor._cancel_event.set()
+            executor._work_condition.notify_all()
+        service.join(timeout=2)
+        assert not service.is_alive()
+        for peer in reversed(peers):
+            peer.close(deadline_ms=2000, cancelled=True)
+
+
+def test_direct_receiver_uses_its_original_context_and_cannot_overlap_business_step():
+    from collections import deque
+    from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
+
+    marker = ContextVar('transport_test_original_work')
+    marker.set('receiver')
+    receiver_context = copy_context()
+    marker.set('producer')
+    runner = WorkerGraphRunner.__new__(WorkerGraphRunner)
+    work = SimpleNamespace(work_id='a' * 64)
+    runner._work_binding = (work, 2)
+    runner.e = SimpleNamespace(_work_binding=runner._work_binding, _cancel_event=threading.Event())
+    runner._condition = threading.Condition()
+    runner._step_lock = threading.Lock()
+    runner._paused = runner._inputs_sealed = False
+    runner._sealed_cut = None
+    runner._cut_controls = deque()
+    runner._queue = deque()
+    runner._direct_context = receiver_context
+    runner._wake_generation = 0
+    observed = []
+    runner._receive_delivery = lambda payload, prefetched: observed.append((marker.get(), threading.get_ident()))
+    payload = {'work_id': work.work_id, 'assignment_epoch': 2}
+    with runner._step_lock:
+        assert runner.try_receive_direct(payload, object()) is False
+    assert observed == []
+    assert runner.try_receive_direct(payload, object()) is True
+    assert observed == [('receiver', threading.get_ident())]
+    assert marker.get() == 'producer'
+    runner.e._work_binding = (SimpleNamespace(work_id='b' * 64), 3)
+    assert runner.try_receive_direct(payload, object()) is False
+    assert len(observed) == 1
+
+
+def test_physical_close_retries_real_held_view_without_closing_notification_ports():
+    import numpy as np
+    from demiflow.execution.contracts.dataflow import Record, TransportEndpoint, describe_buffer_block, restore_buffer_block
+    from demiflow.execution.contracts.record_codec import row_bytes
+    from demiflow.planning.dataflow_policy import resolve_runtime_policy
+    from demiflow.execution.exchange.dataflow_transport import PeerBuffers, read_peer
+    from demiflow.execution.worker.dataflow_execution import DataflowWorkerExecutor
+
+    bounds = resolve_runtime_policy({}, {}, provider='local')[1]
+    endpoints = [TransportEndpoint(name, None, 'boot-' + name, 'host', 'same-process', None,
+        ('local_channel', 'tcp'), ('records', 'buffer_views', 'record_frames')) for name in ('close-a', 'close-b')]
+    producer, receiver = [PeerBuffers(bounds=bounds, endpoint=endpoint) for endpoint in endpoints]
+    producer.bind_peer(endpoints[1], shared_allowed=True)
+    receiver.bind_peer(endpoints[0], shared_allowed=True)
+    closed, released = [], []
+    store = SimpleNamespace(close=lambda: closed.append('store'))
+    mailbox = SimpleNamespace(close=lambda: closed.append('mailbox'))
+    executor = DataflowWorkerExecutor(services=SimpleNamespace(bounds=bounds, store=store), mailbox=mailbox)
+    executor._peer = receiver
+    value = {'array': np.arange(16)}
+    source = Record('a' * 64, {'source': 's', 'position': 0}, None, value,
+                    row_bytes(value, max_bytes=bounds.max_row_bytes), 0)
+    native = describe_buffer_block((source,), bounds=bounds)
+    locator = producer.put(native, format='buffer_views', row_count=1,
+        encoded_bytes=source.encoded_bytes, carriers=('local_channel',), deadline_ms=2000)
+    borrowed = read_peer(locator, bounds=bounds, receiver=endpoints[1], transport=receiver,
+                         deadline_ms=2000, on_released=lambda: released.append(True))
+    body = borrowed.body
+    rows = restore_buffer_block(body.layout, body.buffers, owner=body.owner, bounds=bounds)
+    child = rows[0].inline['array'][2:5]
+    borrowed.close()
+    del rows, body, borrowed
+    try:
+        for _ in range(2):
+            with pytest.raises(BaseExceptionGroup, match='worker cleanup failed'):
+                executor.close()
+            assert executor._closed is False and closed == [] and released == []
+            assert child.tolist() == [2, 3, 4]
+        del child
+        gc.collect()
+        executor.close()
+        assert executor._closed is True and released == [True]
+        assert closed == ['store', 'mailbox']
+        executor.close()
+        assert closed == ['store', 'mailbox']
+    finally:
+        child = None
+        gc.collect()
+        receiver.drain_releases()
+        producer.release(locator['key'])
+        receiver.close(deadline_ms=2000, cancelled=True)
+        producer.close(deadline_ms=2000, cancelled=True)
 

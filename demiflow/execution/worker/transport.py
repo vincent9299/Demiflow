@@ -54,6 +54,8 @@ class _Published:
     lease: object
     channels: object
     notify: object
+    payload_digest: str | None = None
+    receiver: tuple | None = None
     admitted: bool = False
     released: bool = False
 
@@ -115,14 +117,29 @@ class WorkerTransport:
         with self._lock:
             return len(self._published) < self._maximum
 
-    def publish(self, delivery, *, owner, partition, key, lease, channels, notify):
+    def publish(self, delivery, *, owner, partition, key, lease, channels, notify,
+                payload=None, receiver=None):
+        from demiflow.execution.contracts.recovery_contract import identity
         with self._lock:
             if delivery in self._published or delivery in self._settled:
                 raise DataflowError('INVALID_CONTRACT', 'Delivery body is already registered')
             if len(self._published) >= self._maximum:
                 raise DataflowError('CAPACITY_PENDING', 'Physical delivery table is full', retryable=True)
             self._published[delivery] = _Published(owner, partition, key, lease, channels,
-                                                   weakref.WeakMethod(notify))
+                weakref.WeakMethod(notify), None if payload is None else identity(payload), receiver)
+
+    def authorize_local_delivery(self, command):
+        from demiflow.execution.contracts.transport import endpoint_from_document
+        from demiflow.execution.contracts.recovery_contract import identity
+        with self._lock:
+            entry = self._published.get(command['delivery_id'])
+            receiver = (endpoint_from_document(command['receiver']).identity,
+                        command['receiver_work_id'], command['receiver_assignment_epoch'])
+            if (entry is None or entry.owner != (command['producer_work_id'], command['producer_assignment_epoch'])
+                    or entry.receiver != receiver or entry.payload_digest != identity(command['payload'])
+                    or command['payload']['block']['peer']['key'] != entry.key):
+                raise DataflowError('FENCED', 'Local delivery differs from its original physical outbox owner')
+            return not entry.admitted
 
     def consumer(self, command, *, owner, rows):
         return _ConsumerRelease(self, owner=owner, delivery=command['delivery_id'],

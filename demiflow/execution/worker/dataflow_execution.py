@@ -88,6 +88,11 @@ class DataflowWorkerExecutor:
         self._execution_slots = None
         self._execution_ports = {}
         self._execution_dirty = threading.Event()
+        self._transport_dirty = threading.Event()
+        self._peer = None
+        self._transport = None
+        self._transport_routes = {}
+        self._terminal_transport = None
         self._pool_close_failure = None
         self._mailbox = mailbox
         self.assignment: "WorkerAssignment | None" = None
@@ -120,6 +125,8 @@ class DataflowWorkerExecutor:
         self._business_active = False
         self._admit_open = False
         self._closed = False
+        self._closing = False
+        self._physical_close_cancelled = None
         self._cache: Path | None = None
         self._owned_services_cache: Path | None = None
         self._event_sequence = 0
@@ -250,6 +257,7 @@ class DataflowWorkerExecutor:
                 self._instance_services = self._services = self._services.with_source_snapshots(snapshots)
                 self._prepare_factories(assignment, graph, physical)
                 self._prepare_execution_slots(assignment, graph)
+                self._prepare_transport(assignment)
             except BaseException:
                 self._cleanup_cache()
                 raise
@@ -261,6 +269,42 @@ class DataflowWorkerExecutor:
             self._input_specs = tuple(assignment.inputs)
             self._output_specs = tuple(assignment.outputs)
             self._state = "loaded"
+
+    def _prepare_transport(self, assignment):
+        from dataclasses import replace
+        from demiflow.execution.exchange.dataflow_transport import PeerBuffers
+        from demiflow.execution.worker.transport import WorkerTransport
+        from demiflow.resources.capacity import track_owned_thread
+
+        bounds = self._instance_services.bounds
+        physical_bytes = stage_resident_bytes(assignment)
+        if physical_bytes is not None:
+            bounds = replace(bounds, max_resident_bytes=min(bounds.max_resident_bytes, physical_bytes))
+        peer = PeerBuffers(bounds=bounds,
+            host=self._instance_services.peer_bind_host, store=self._instance_store,
+            shared_min_bytes=assignment.exchange_shared_min_bytes,
+            endpoint=None, admitted_peers=None, local_receiver=None)
+        self._peer = peer
+        self._transport = WorkerTransport(self, peer)
+        peer.set_wakeup(self._wake_transport)
+        peer.set_local_enqueue(self.receive_local)
+        for thread in (peer._thread, *peer._threads):
+            if thread is not None:
+                track_owned_thread(thread)
+
+    def _wake_transport(self):
+        with self._work_condition:
+            self._transport_dirty.set()
+            self._work_condition.notify_all()
+
+    def _drain_transport(self):
+        if self._peer is not None:
+            completed = self._peer.drain_releases(limit=64)
+            if completed == 64:
+                self._wake_transport()
+            runner = getattr(self, '_runner', None)
+            if runner is not None:
+                runner.wake()
 
     def _prepare_execution_slots(self, assignment, graph):
         from copy import copy
@@ -320,7 +364,8 @@ class DataflowWorkerExecutor:
         self._execution_ports = {key: value for key, value in self._execution_ports.items() if key in live}
 
     def _validate_assignment(self, assignment):
-        if assignment.schema not in ("demiflow.dataflow_assignment.v3", "demiflow.dataflow_assignment.v4"):
+        if assignment.schema not in ("demiflow.dataflow_assignment.v3", "demiflow.dataflow_assignment.v4",
+                                      "demiflow.dataflow_assignment.v5"):
             raise _dataflow_error("INVALID_CONTRACT", "unsupported assignment schema")
         if not assignment.stages:
             raise _dataflow_error("INVALID_CONTRACT", "assignment has no stages")
@@ -329,6 +374,9 @@ class DataflowWorkerExecutor:
         if assignment.plan_revision < 0 or assignment.attempt < 1:
             raise _dataflow_error("INVALID_CONTRACT", "assignment revision/attempt invalid")
         bounds = assignment.bounds
+        if (type(assignment.exchange_shared_min_bytes) is not int
+                or not 0 < assignment.exchange_shared_min_bytes < 2**63):
+            raise _dataflow_error('INVALID_CONTRACT', 'Shared transport threshold must be a positive int63')
         for name in ("max_resident_bytes", "max_pending_events", "max_row_bytes", "timeout_ms"):
             if int(getattr(bounds, name)) <= 0:
                 raise _dataflow_error("BUDGET_EXCEEDED", "assignment bound must be positive",
@@ -429,6 +477,18 @@ class DataflowWorkerExecutor:
         self._channels = restore_channels(self._input_specs + self._output_specs, channel_refs, services=services)
         self._restored_cursors = {cursor.split_id: cursor for cursor in contribution.sources}
         self._restored_states = dict(contribution.operator_states)
+        from demiflow.execution.contracts.recovery_contract import identity
+        from demiflow.execution.worker.transport import validate_restored_transport_frontier
+        frontier_ref = self._restored_states.get(identity(['worker-frontier', work.partition_id]))
+        if frontier_ref is None:
+            raise _dataflow_error('INCOMPATIBLE_HISTORY', 'Recovery lacks its original worker transport frontier')
+        frontier = json.loads(b''.join(services.store.read(frontier_ref,
+            max_bytes=services.bounds.max_state_bytes)))
+        if frontier.get('schema') == 'demiflow.worker-frontier.v5':
+            from demiflow.execution.contracts.worker_frontier import worker_frontier_roots
+            worker_frontier_roots(frontier, bounds=services.bounds)
+        validate_restored_transport_frontier(frontier, outputs=self._output_specs,
+            partition=work.partition_id, routing=self._channels.routing.values())
         self._restore_contribution = contribution
 
     # ---- B004 start ----
@@ -530,6 +590,7 @@ class DataflowWorkerExecutor:
             runner = WorkerGraphRunner(self)
             with self._control_lock:
                 self._runner = runner
+                self._peer.set_local_receiver(runner.try_receive_direct)
                 self._check_finite_stop()
                 self._admit_open = True
                 self._state = "started"
@@ -652,12 +713,15 @@ class DataflowWorkerExecutor:
                 with self._work_condition:
                     self._work_condition.wait_for(
                         lambda: self._pending_work_command is not None or self._cancel_event.is_set()
-                                or self._execution_dirty.is_set(),
+                                or self._execution_dirty.is_set() or self._transport_dirty.is_set(),
                         timeout=None if due is None else max(0, due - time.monotonic()))
-                    if self._cancel_event.is_set():
-                        return
+                    cancelled = self._cancel_event.is_set()
                     pending = self._pending_work_command
                     self._execution_dirty.clear()
+                    self._transport_dirty.clear()
+                self._drain_transport()
+                if cancelled:
+                    return
                 if pending is None:
                     self._pump_execution_control()
                     continue
@@ -773,6 +837,8 @@ class DataflowWorkerExecutor:
                 reader.close()
             del self._readers[split_id]
         runner.close(cancel=False)
+        self._peer.set_local_receiver(None)
+        self._drain_transport()
         if self._channels.outstanding_leases():
             raise _dataflow_error('CAPACITY_PENDING', 'Original channel still owns delivery credit')
         remaining_ms = int((deadline - time.monotonic()) * 1000)
@@ -809,6 +875,8 @@ class DataflowWorkerExecutor:
             outstanding.update(islice(history, room))
             self._last_work_receipts = outstanding
             self._last_delivery_acks = runner._settled_delivery_acks
+            self._transport_routes = {key: value for key, value in self._transport_routes.items()
+                                      if key[:2] != (work_id, assignment_epoch)}
             self._snapshot_contributions.clear()
             self._pending_cuts.clear()
             self._receipts.clear()
@@ -852,7 +920,21 @@ class DataflowWorkerExecutor:
         return progress
 
     def receive(self, command):
+        from demiflow.execution.contracts.transport import validate_transport_business_command
+        validate_transport_business_command(command, bounds=self._instance_services.bounds)
         kind = command.get('kind')
+        if kind == 'bind_transport':
+            return self._bind_transport(command)
+        if kind == 'deliver_local':
+            return self._receive_local_delivery(command)
+        if kind in ('prepare_transport_probe', 'check_transport_probe',
+                    'finish_transport_probe', 'retire_transport_peer'):
+            return self._transport_instance_command(command)
+        if kind == 'ack' and command.get('phase') in ('input_admitted', 'release_body'):
+            if self._transport is None:
+                raise _dataflow_error('FENCED', 'Transport acknowledgement precedes physical load')
+            self._transport.acknowledge(command)
+            return
         if kind == 'execution_share_wakeup' or (kind == 'share_reclaim' and 'command' in command):
             self._receive_execution_share_notice(command)
             return
@@ -906,6 +988,103 @@ class DataflowWorkerExecutor:
             if runner is None:
                 raise _dataflow_error('FENCED', 'Business input before work startup')
         runner.receive(command)
+
+    def receive_local(self, command):
+        """The authenticated local carrier may only enter the original queue."""
+        if command.get('kind') != 'data':
+            raise _dataflow_error('INVALID_CONTRACT', 'Local enqueue requires an original data delivery')
+        self.receive(command)
+
+    def _receive_local_delivery(self, command):
+        if self._transport is None or not self._transport.authorize_local_delivery(command):
+            return
+        with self._control_lock:
+            runner = getattr(self, '_runner', None)
+            work, epoch = self._work_binding or (None, None)
+            current = (work.work_id, epoch) if work is not None else (None, None)
+            usable = (current == (command['producer_work_id'], command['producer_assignment_epoch'])
+                      and self._state == 'started' and runner is not None
+                      and not runner._paused and runner._sealed_cut is None
+                      and not runner._inputs_sealed and not self._cancel_event.is_set())
+        if usable:
+            runner.receive(command)
+            return
+        self._deliver_local(command, direct=False)
+
+    def _deliver_local(self, command, *, direct):
+        from demiflow.execution.contracts.transport import endpoint_from_document
+        from demiflow.execution.exchange.dataflow_transport import deliver_local
+        if not self._transport.authorize_local_delivery(command):
+            return
+        payload = dict(command['payload'], kind='data', work_id=command['receiver_work_id'],
+                       assignment_epoch=command['receiver_assignment_epoch'])
+        return deliver_local(payload, producer=self._peer,
+            receiver=endpoint_from_document(command['receiver']),
+            deadline_ms=self._timeout_ms, direct=direct)
+
+    def _bind_transport(self, command):
+        from demiflow.execution.contracts.transport import decode_transport_binding
+        _, producer, receiver, shared_allowed, routes = decode_transport_binding(command)
+        with self._control_lock:
+            if self._peer is None or self._closed:
+                raise _dataflow_error('FENCED', 'Transport binding requires a live physical Worker')
+            lease = self.assignment.lease
+            local = (lease.allocation_id, lease.boot_id)
+            is_producer = (producer.allocation_id, producer.boot_id) == local
+            is_receiver = receiver is not None and (receiver.allocation_id, receiver.boot_id) == local
+            if receiver is None:
+                if not is_producer:
+                    raise _dataflow_error('FENCED', 'Transport endpoint belongs to another physical Worker')
+                self._peer.bind_endpoint(producer)
+                return
+            if not (is_producer or is_receiver):
+                raise _dataflow_error('FENCED', 'Transport pair does not contain this physical Worker')
+            if self._peer.endpoint != (producer if is_producer else receiver):
+                raise _dataflow_error('FENCED', 'Transport pair changes the installed endpoint')
+            terminal_reader = receiver.controller_id is not None
+            if terminal_reader:
+                if (not is_producer or routes
+                        or not any(node.kind == 'terminal' for node in self._node_specs.values())):
+                    raise _dataflow_error('FENCED', 'Control reader is not the assigned terminal consumer')
+                if (self._terminal_transport is not None
+                        and self._terminal_transport != (receiver, shared_allowed)):
+                    raise _dataflow_error('FENCED', 'Terminal reader changed its original physical binding')
+            work, epoch = self._work_binding or (None, None)
+            current = (work.work_id, epoch) if work is not None else (None, None)
+            additions = {}
+            for route in routes:
+                prefix = 'producer' if is_producer else 'receiver'
+                if (route[prefix + '_work_id'], route[prefix + '_assignment_epoch']) != current:
+                    raise _dataflow_error('FENCED', 'Transport route differs from current authorized work')
+                specs = self._output_specs if is_producer else self._input_specs
+                spec = next((item for item in specs if item.edge_id == route['edge_id']), None)
+                if (spec is None or spec.route_epoch != route['route_epoch']
+                        or route['target_partition'] not in spec.consumer_partitions
+                        or is_producer and work.partition_id not in spec.producer_partitions
+                        or is_receiver and work.partition_id != route['target_partition']):
+                    raise _dataflow_error('FENCED', 'Transport route exceeds its sealed physical edge')
+                if is_producer:
+                    key = (route['producer_work_id'], route['producer_assignment_epoch'],
+                           route['edge_id'], route['target_partition'], route['route_epoch'])
+                    value = (route, receiver, shared_allowed)
+                    if key in self._transport_routes and self._transport_routes[key] != value:
+                        raise _dataflow_error('FENCED', 'Transport route changed its original receiver')
+                    additions[key] = value
+            if len(set(self._transport_routes) | set(additions)) > self._max_pending:
+                raise _dataflow_error('BUDGET_EXCEEDED', 'Transport routes exceed physical control bound')
+            self._peer.bind_peer(receiver if is_producer else producer, shared_allowed=shared_allowed)
+            if terminal_reader:
+                self._terminal_transport = (receiver, shared_allowed)
+            self._transport_routes.update(additions)
+
+    def _transport_instance_command(self, command):
+        from demiflow.execution.contracts.transport import decode_transport_instance_command
+        _, method, kwargs = decode_transport_instance_command(command)
+        with self._control_lock:
+            if self._peer is None or self._closed:
+                raise _dataflow_error('FENCED', 'Transport operation requires a live physical Worker')
+            peer = self._peer
+        return getattr(peer, method)(**kwargs)
 
     def _receive_execution_share_notice(self, command):
         from demiflow.execution.contracts.execution_shares import (
@@ -1025,14 +1204,34 @@ class DataflowWorkerExecutor:
         deadline = time.monotonic() + self._timeout_ms / 1000
         with self._control_lock:
             if self._closed:
-                if self._pool_close_failure is not None:
-                    raise self._pool_close_failure
                 return
+            if self._closing:
+                raise _dataflow_error('CAPACITY_PENDING', 'Physical Worker cleanup is already in progress', retryable=True)
+            self._closing = True
             starter = self._work_start_thread
+            if self._physical_close_cancelled is None:
+                self._physical_close_cancelled = self._cancel_event.is_set()
+            actual_cancel = self._physical_close_cancelled or self._cancel_reason is not None
             self._cancel_event.set()
             self._work_condition.notify_all()
             if hasattr(self, '_runner'):
                 self._runner.wake()
+        try:
+            self._close_physical_resources(deadline=deadline, starter=starter, actual_cancel=actual_cancel)
+        except BaseException:
+            with self._control_lock:
+                self._state = 'cleanup_failed'
+            raise
+        else:
+            with self._control_lock:
+                self._closed = True
+                self._state = 'closed'
+        finally:
+            with self._work_condition:
+                self._closing = False
+                self._work_condition.notify_all()
+
+    def _close_physical_resources(self, *, deadline, starter, actual_cancel):
         if self._execution_slots is not None:
             self._execution_slots.close_admission()
         if starter is not None and starter is not threading.current_thread():
@@ -1044,23 +1243,19 @@ class DataflowWorkerExecutor:
             self._runner.close()
         from demiflow.execution.exchange.dataflow_channels import close_channels
         with self._control_lock:
-            if self._closed:
-                return
-            self._closed = True
             self._admit_open = False
-            self._cancel_event.set()
-            self._state = "closed"
         errors = []
-        original = None
         if self._channels is not None:
             try:
                 close_channels(self._channels, reason=self._cancel_reason or "closed",
-                               deadline_ms=self._timeout_ms)
+                               deadline_ms=max(1, int((deadline - time.monotonic()) * 1000)))
             except BaseException as exc:
                 errors.append(exc)
-        for key, kernel in list(self._kernels.items()):
+            else:
+                self._channels = None
+        kernels = tuple(self._kernels.items())
+        for key, kernel in kernels:
             try:
-                pass
                 with source_run_scope(self._source_run):
                     kernel.close()
                     aclose = getattr(kernel, "aclose", None)
@@ -1068,30 +1263,45 @@ class DataflowWorkerExecutor:
                         aclose()
             except BaseException as exc:
                 errors.append(exc)
+            else:
+                self._kernels.pop(key, None)
         try:
             self._instance_pool.close(deadline=deadline)
         except BaseException as exc:
             self._pool_close_failure = exc
             errors.append(exc)
+        else:
+            self._pool_close_failure = None
         # Shared owner close occurs at its last borrower; collect all final
         # observations only after every kernel has released its lifecycle.
         try:
-            final = self._closed_kernel_progress(tuple(self._kernels.items()), getattr(self, '_runner', None))
+            final = self._closed_kernel_progress(kernels, getattr(self, '_runner', None))
             if final:
                 self._final_progress = final
         except BaseException as exc:
             errors.append(exc)
         for split_id, reader in list(self._readers.items()):
             try:
-                pass
                 view = getattr(self, '_source_run', None) or source_run_view(self._services)
                 with source_run_scope(view):
                     reader.close()
             except BaseException as exc:
                 errors.append(exc)
-        self._kernels.clear()
-        self._readers.clear()
-        self._channels = None
+            else:
+                self._readers.pop(split_id, None)
+        if self._peer is not None:
+            try:
+                self._peer.set_local_receiver(None)
+                self._peer.set_local_enqueue(None)
+                self._drain_transport()
+                self._peer.close(deadline_ms=max(1, int((deadline - time.monotonic()) * 1000)),
+                                 cancelled=actual_cancel)
+            except BaseException as exc:
+                errors.append(exc)
+        if errors:
+            # A real late view can still release through this mailbox/store.
+            # Do not turn a failed first Drain into a successful second Drain.
+            raise BaseExceptionGroup("worker cleanup failed", errors)
         self._cleanup_cache()
         close_store = getattr(self._services.store, 'close', None)
         if close_store is not None:
