@@ -1078,7 +1078,7 @@ def compile_physical_dataflow(
 
 
 def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, constants_ref,
-                      _allow_offset_sql=True, _measured_relational=False,
+                      _allow_specialized_relations=True, _measured_relational=False,
                       _source_width=None) -> PhysicalDataflow:
     _check_bounds(bounds)
     snapshot_ids = {snapshot.source_id for snapshot in snapshots}
@@ -1119,14 +1119,14 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
         stages = fuse_thread_suffix(graph, stages, policy=policy, bounds=bounds, hosts=hosts)
         from .dataflow_relational_regions import fuse_relational_regions
         stages = fuse_relational_regions(graph, stages, policy=policy, bounds=bounds, hosts=hosts,
-                                        snapshots=snapshots if _allow_offset_sql else ())
+                                        snapshots=snapshots if _allow_specialized_relations else ())
         from .dataflow_finite_fusion import fuse_finite_suffix
         stages = fuse_finite_suffix(graph, stages, policy=policy, bounds=bounds, hosts=hosts)
     stages = select_fusion_groups(graph, stages, policy=policy)
     from .dataflow_graph_adapter import specialize_graph_stages, specialize_graph_exchanges
     stages = specialize_graph_stages(graph, stages, policy=policy, bounds=bounds, hosts=hosts)
     stages = tuple(stage for stage in stages if not refs.intersection(stage.occurrences))
-    if _allow_offset_sql:
+    if _allow_specialized_relations:
         from .dataflow_relational_regions import place_key_exclusion, place_join_probe, place_typed_join
         stages = place_join_probe(graph, snapshots, splits, stages, policy=policy, bounds=bounds, hosts=hosts)
         stages = place_key_exclusion(graph, snapshots, splits, stages, policy=policy, bounds=bounds, hosts=hosts)
@@ -1140,14 +1140,17 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
         exchanges, residency = _select_budgeted_residency(
             graph, snapshots, stages, exchanges, hosts=hosts, bounds=bounds, policy=policy)
     except DataflowError as exc:
-        from ..execution.contracts.relational_region import JOIN_PROBE_SUFFIX, KEY_BATCH_ARROW_SUFFIX, needs_native_offsets
-        if exc.code != 'RESOURCE_INFEASIBLE' or not any(
-                needs_native_offsets(s) or s.stage_id.endswith((KEY_BATCH_ARROW_SUFFIX, JOIN_PROBE_SUFFIX)) for s in stages):
+        from ..execution.contracts.relational_region import (
+            JOIN_PROBE_SUFFIX, KEY_BATCH_ARROW_SUFFIX, OFFSET_PREFIX, TYPED_JOIN_SUFFIX,
+        )
+        specialized_suffixes = (KEY_BATCH_ARROW_SUFFIX, JOIN_PROBE_SUFFIX, TYPED_JOIN_SUFFIX)
+        if not _allow_specialized_relations or exc.code != 'RESOURCE_INFEASIBLE' or not any(
+                s.stage_id.startswith(OFFSET_PREFIX) or s.stage_id.endswith(specialized_suffixes) for s in stages):
             raise
         # A larger optional stage may not coexist with other mandatory
         # reservations. Retry only this fresh physical choice, before sealing.
         return _compile_physical(graph, snapshots, splits, policy=policy, hosts=hosts, bounds=bounds,
-                                 constants_ref=constants_ref, _allow_offset_sql=False,
+                                 constants_ref=constants_ref, _allow_specialized_relations=False,
                                  _measured_relational=_measured_relational, _source_width=_source_width)
     from .dataflow_graph_adapter import pack_graph_residency
     exchanges, residency = pack_graph_residency(graph, stages, exchanges, residency,
