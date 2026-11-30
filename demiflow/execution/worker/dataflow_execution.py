@@ -624,6 +624,11 @@ class DataflowWorkerExecutor:
             runner = WorkerGraphRunner(self)
             with self._control_lock:
                 self._runner = runner
+                # A pause may have arrived during this already-admitted
+                # startup, before the business runner existed. Carry the same
+                # physical pause into it before any source/input step starts.
+                if self._storage_pause is not None:
+                    runner.request_storage_pause(self._storage_pause['command']['pause_id'])
                 self._peer.set_local_receiver(runner.try_receive_direct)
                 self._check_finite_stop()
                 self._admit_open = True
