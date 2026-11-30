@@ -1189,12 +1189,17 @@ def deliver_local(payload, *, producer, receiver, deadline_ms, direct=True):
     callback = None if target._local_receiver is None else target._local_receiver()
     if direct and callback is not None and 'local_ref' in block.peer['offers']:
         borrowed = producer.acquire(block.peer['key'], reader=receiver, deadline_ms=deadline_ms)
+        # The receiver may consume and actually release this borrow before its
+        # acceptance returns. Retain the original entry, not its lifetime root;
+        # looking it up again would race the legitimate release/ACK removal.
+        with target._lock:
+            original = target._borrows[borrowed._token]
         try:
             accepted = callback(payload, borrowed)
             if type(accepted) is not bool: _fail('INVALID_CONTRACT', 'direct receiver must return acceptance')
             if accepted:
                 with target._lock:
-                    if target._borrows[borrowed._token].callback is None:
+                    if original.callback is None:
                         _fail('INVALID_CONTRACT', 'accepted direct input omitted original release callback')
                 return True
         except BaseException:
