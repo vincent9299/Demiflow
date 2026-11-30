@@ -421,7 +421,15 @@ class DriverJournalService:
         return self._request_shares.next_wakeup(action_id=self._action.action_id)
 
     def fence_request_share_sender(self, binding):
-        if self._request_shares is not None:
+        if self._request_shares is None:
+            return
+        with self._lock:
+            scope = self._worker_request_scopes.get(binding.holder)
+            if scope is not None:
+                if (scope.binding.sender_id != binding.sender_id or scope.binding.scope_id != binding.scope_id
+                        or scope.binding.quota_epoch != binding.quota_epoch or scope.binding.fence != binding.fence):
+                    raise DataflowError('FENCED', 'Lost request control differs from its original physical sender')
+                binding = scope.binding
             self._request_shares.fence_sender(binding)
 
     def discard_prepared_worker(self, lease):

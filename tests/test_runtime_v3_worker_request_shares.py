@@ -16,6 +16,7 @@ from demiflow import data
 from demiflow.execution.action_driver import dataflow as driver
 from demiflow.execution.contracts.dataflow_codec import compute_graph_digest, worker_rpc_id
 from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.recovery_contract import identity as operation_identity
 from demiflow.execution.contracts.request_quota_keys import RequestQuotaKeys
 from demiflow.execution.contracts.request_shares import (
     QuotaLimit, RateLimit, RequestIdentity, RequestPolicyDeclaration, RequestResourceDeclaration,
@@ -158,9 +159,11 @@ def test_two_local_workers_wake_a_capacity_waiter_only_after_shared_slot_returns
     acquired, waiting, asked_to_stop, awakened = (threading.Event() for _ in range(4))
     lock = threading.Lock()
     participants, wakeups, work_rpcs = [], [], set()
+    billable_operation = operation_identity(['one-original-budget-reservation'])
     identity = RequestIdentity('http-policy', None, None, 'service', None)
     with RunContext.start(tmp_path / 'run', execution=controls, limits={
             'timeout_s': 25, 'cancel_grace_s': 3, 'max_row_bytes': 8192, 'max_batch_bytes': 65536,
+            'max_requests': 1,
     }) as run:
         quota_keys = RequestQuotaKeys(run.ref.run_id, controls.request_bindings)
         dispatch = DriverJournalService._dispatch_worker_request_share
@@ -187,6 +190,7 @@ def test_two_local_workers_wake_a_capacity_waiter_only_after_shared_slot_returns
                     and not getattr(self, '_observed_quota_control', False)):
                 self._observed_quota_control = True
                 sender, _ = client.request_share_sender()
+                client.reserve(billable_operation, {'requests': 1})
                 client.bind_request_share_receiver(lambda notice: asked_to_stop.set())
                 client.bind_request_share_wakeup(on_wakeup)
                 with lock:
@@ -219,6 +223,9 @@ def test_two_local_workers_wake_a_capacity_waiter_only_after_shared_slot_returns
         assert len(work_rpcs) == 2
         assert wakeups == ['1']
         assert not run.request_shares._senders
+        with run.journal._connection() as db:
+            assert db.execute("SELECT reservation_id, amount FROM runtime_reservations "
+                              "WHERE name='requests'").fetchall() == [(billable_operation, 1)]
 
 
 @pytest.mark.parametrize('change,detail', (
