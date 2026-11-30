@@ -51,7 +51,7 @@ def test_real_unfused_scalar_plan_has_independent_business_and_ingress(tmp_path)
         assert len(p.stages) > 1
         windows = query(execution)
         assert windows is not None and set(windows) == {stage.stage_id for stage in p.stages}
-        assert all(window.admission_units == 2 for window in windows.values())
+        assert all(window.admission_units == 4 for window in windows.values())
         terminals = {n.occurrence_id for n in execution._graph.nodes if n.kind == 'terminal'}
         for stage in p.stages:
             window = windows[stage.stage_id]
@@ -64,7 +64,7 @@ def test_real_unfused_scalar_plan_has_independent_business_and_ingress(tmp_path)
             if set(stage.occurrences) & terminals:
                 assert all(not entry.outputs for entry in window.entries.values())
             for ingress in window.ingress.values():
-                assert ingress.rows == 4  # Old ACK + current upstream window; never reset by ACK.
+                assert ingress.rows == 8  # Old ACK + current upstream window; never reset by ACK.
                 assert ingress.body_bytes > ingress.payload_bytes
                 assert ingress.descriptor_limit == ingress.rows
         # A resource grant is not a source of a larger hard window.

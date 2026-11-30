@@ -101,7 +101,9 @@ def _closed_row_sizes(*, bounds, policy):
     maximum = 2**63 - 1
     ref = dict(store_id=policy.store_id, key='f' * 64, digest='f' * 64,
                size_bytes=maximum, media_type=SCHEMA_MEDIA_TYPE)
-    meta = dict(v=3, sp={'index': maximum}, eb=maximum, p=None, r=None, s=ref)
+    meta = dict(v=3, sp={'index': maximum,
+        'dataflow_task': {'group': 'f' * 128, 'ordinal': maximum}},
+        eb=maximum, p=None, r=None, s=ref)
     metadata = len(document(meta, bounds.max_control_bytes))
     outer = len(document(dict(record_id='f' * 64, sequence=maximum), bounds.max_control_bytes))
     frame = frame_storage_bound(1, bounds.max_row_bytes, bounds=bounds,
@@ -131,6 +133,7 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds)
     this returned limit must be enforced before the first callback. No live
     allocation, measured row, callback, journal, or store is consulted.
     """
+    from demiflow.execution.kernels.dataflow import invocation_output_bound
     if graph.jobs or len(stages) < 2:
         return None
     nodes = {node.occurrence_id: node for node in graph.nodes}
@@ -169,20 +172,30 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds)
         values = {}
         for entry in sorted(roots, key=lambda value: (value[0], value[1] or '')):
             totals = {}
-            def visit(occ, active):
+            def visit(occ, active, multiplicity=1):
                 if occ in active:
                     raise ValueError('cycle in checkpoint entry graph')
+                node = nodes[occ]
+                if node.kind == 'terminal':
+                    return
+                bound = ((1, bounds.max_row_bytes) if node.kind == 'source'
+                         else invocation_output_bound(node.kernel, bounds=bounds, input_rows=1))
+                if bound is None:
+                    raise ValueError('whole callback output has no passive bound')
+                rows, payload = bound
                 for edge in outgoing.get(occ, ()):
                     if edge.edge_id not in cross:
-                        visit(edge.consumer, active | {occ})
+                        visit(edge.consumer, active | {occ}, multiplicity * rows)
                     else:
                         spec = ex[edge.edge_id]
                         targets = len(spec.consumer_partitions) if spec.routing == 'broadcast' else 1
-                        totals[edge.edge_id] = totals.get(edge.edge_id, 0) + targets
+                        old_rows, old_bytes = totals.get(edge.edge_id, (0, 0))
+                        totals[edge.edge_id] = (old_rows + multiplicity * rows * targets,
+                                               old_bytes + multiplicity * payload * targets)
             visit(entry[0], set())
             values[entry] = CheckpointEntryBound(entry, 1, tuple(
-                CheckpointOutputBound(key, count, count * bounds.max_row_bytes, count)
-                for key, count in sorted(totals.items())))
+                CheckpointOutputBound(key, rows, payload, rows)
+                for key, (rows, payload) in sorted(totals.items())))
         if not values:
             return None
         per_entry = max((int(entry[1] is not None) + sum(v.deliveries for v in value.outputs)
@@ -190,7 +203,11 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds)
         # The existing physical outbox has at most 64 outstanding entries.
         # The same finite value also bounds this first scalar unconfirmed
         # window; channel admitted credit does not replenish it.
-        size = min(policy.checkpoint_rows, 64, bounds.max_pending_events // max(1, per_entry))
+        # A trigger fixes one prefix while its saver runs beside later work.
+        # Keep the trigger separate from this enforced capacity: an admitted
+        # suffix needs a second trigger-sized window. Original hard limits may
+        # reduce that overlap; they never grow to satisfy this preference.
+        size = min(2 * policy.checkpoint_rows, 64, bounds.max_pending_events // max(1, per_entry))
         if size < 1:
             return None
         entries[stage.stage_id] = MappingProxyType(values)
