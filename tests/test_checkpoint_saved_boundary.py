@@ -126,4 +126,3 @@ def test_actual_natural_completion_can_finish_unused_capture_but_not_replace_fix
             capture_id=registration.capture_id, completion_ref=artifact_reference_fields(ref)))
         with pytest.raises(DataflowError, match='already fixed local capture'):
             coordinator.contribute_completed_capture(event)
-
