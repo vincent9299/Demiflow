@@ -24,6 +24,7 @@ from ..contracts.dataflow import (
     WorkerEvent, WorkerLease,
 )
 from ..contracts.dataflow_errors import DataflowError
+from ..contracts.dataflow_kinds import EXECUTION_SHARE_EVENTS
 from ..scheduler.placement import DataflowScheduler
 from demiflow.execution.action_driver.services import make_driver_services
 from demiflow.execution.outputs.terminals import open_terminal, TerminalSubscription
@@ -489,6 +490,8 @@ class DataflowExecution:
                     media_type='application/x-demiflow-cut-contribution-v4')
             self._work_restore_refs[work.work_id] = restore_ref
         restore_ref = self._work_restore_refs[work.work_id]
+        if self._services.execution_shares is not None:
+            self._action.context.record_execution_control_admission()
         epoch = self._scheduler.assign_work(lease, work, restore_ref=restore_ref)
         journal.register_worker(lease, stage.occurrences, work=work, assignment_epoch=epoch)
         self._works[work.work_id] = work
@@ -560,6 +563,39 @@ class DataflowExecution:
         return True
 
     # -- E003 prepare -----------------------------------------------------
+    def _compile_execution_controls(self, original=None):
+        """Compile against one frozen run map, then atomically accept its delta.
+
+        A concurrent action winning the same build token causes pure lowering
+        to repeat. No source is opened and no program is constructed here.
+        Replay rebuilds canonical identities from the sealed topology, including
+        for a completed action whose output will only be read.
+        """
+        from demiflow.execution.compiler_support.dataflow_compile_inputs import compile_inputs
+        from demiflow.execution.contracts.execution_shares import ExecutionLimits
+        from demiflow.planning.dataflow_compile import revalidate_action
+
+        context = self._action.context
+        replay = None if original is None else tuple(
+            (index, node.kernel.configuration['control_declaration_id'],
+             ExecutionLimits(node.kernel.configuration['concurrency'],
+                 node.kernel.configuration.get('node_concurrency'),
+                 node.kernel.configuration.get('concurrency_group')))
+            for index, node in enumerate(original.nodes)
+            if 'control_declaration_id' in node.kernel.configuration)
+        execution = getattr(context, 'execution', None)
+        groups = execution.node_groups if execution is not None else {}
+        for _ in range(self._bounds.max_nodes + 1):
+            inputs = compile_inputs(self._request,
+                control_declarations=getattr(context, 'control_declarations', {}),
+                control_replay=replay, node_groups=groups)
+            lower = lower_action if original is None else revalidate_action
+            compiled = lower(self._request, bounds=self._bounds, inputs=inputs)
+            if not compiled.control_bindings or context.commit_control_bindings(
+                    compiled.control_bindings, bounds=self._bounds):
+                return compiled
+        raise DataflowError('CAPACITY_PENDING', 'Concurrent execution declaration binding is busy', retryable=True)
+
     def prepare(self) -> SealedExecution:
         if self._prepared:
             return self._sealed
@@ -596,18 +632,20 @@ class DataflowExecution:
             from ..seal.plan import load_dataflow, verify_action_programs
             graph, physical, sealed = load_dataflow(self._action.context.directory,
                 self._action.action_id, store=self._store, bounds=self._bounds)
+            replay_compiled = self._compile_execution_controls(graph)
             if request_controls and self._action.record['result'] is None:
                 _check_request_transport(graph)
             from demiflow.execution.seal.program_identity import validate_shared_actor_binding
             validate_shared_actor_binding(self._request, graph, bounds=physical.bounds)
             from demiflow.execution.seal.plan import validate_literal_schema_replay
-            validate_literal_schema_replay(self._request, graph, bounds=self._bounds)
+            validate_literal_schema_replay(self._request, graph, bounds=self._bounds,
+                                          current_graph=replay_compiled.graph)
             from demiflow.execution.seal.plan import validate_execution_binding
             validate_execution_binding(self._request, graph)
             completed_live_nodes, self._unverified_business_import = verify_action_programs(
                 self._action, graph, physical, sealed, store=self._store, bounds=self._bounds)
         else:
-            compiled = lower_action(self._request, bounds=self._bounds)
+            compiled = self._compile_execution_controls()
             if request_controls:
                 _check_request_transport(compiled.graph)
             from demiflow.execution.pipeline.checked import current
@@ -662,7 +700,8 @@ class DataflowExecution:
             physical = compile_physical_dataflow(
                 graph, tuple(snapshots), tuple(splits), policy=self._policy, hosts=self._services.hosts,
                 bounds=self._bounds, constants_ref=constants_ref,
-                finite_spool_bound=finite_spool_storage_bound)
+                finite_spool_bound=finite_spool_storage_bound,
+                node_groups=execution_config.node_groups if execution_config is not None else {})
             from ..contracts.relational_region import JOIN_PROBE_SUFFIX, KEY_BATCH_ARROW_SUFFIX
             context = self._action.context
             if (any(s.stage_id.endswith((KEY_BATCH_ARROW_SUFFIX, JOIN_PROBE_SUFFIX)) for s in physical.stages)
@@ -674,7 +713,9 @@ class DataflowExecution:
                 from dataclasses import replace
                 self._policy = replace(self._policy, checkpoint_rows=context.limits['checkpoint_unconfirmed_rows'])
                 physical = compile_physical_dataflow(graph, tuple(snapshots), tuple(splits), policy=self._policy,
-                    hosts=self._services.hosts, bounds=self._bounds, constants_ref=constants_ref)
+                    hosts=self._services.hosts, bounds=self._bounds, constants_ref=constants_ref,
+                    finite_spool_bound=finite_spool_storage_bound,
+                    node_groups=execution_config.node_groups if execution_config is not None else {})
             from demiflow.execution.pipeline.checked import current
             from demiflow.execution.seal.identity_bridge import build_identity_bridge
             from ..contracts.dataflow import thaw_record_value
@@ -704,6 +745,10 @@ class DataflowExecution:
         live_policy = replace(physical.policy, native_limits=self._native_limits,
                               max_active_workers=self._active_worker_limit)
         self._services = replace(self._services, bounds=self._bounds, policy=live_policy)
+        if any('control_declaration_id' in node.kernel.configuration for node in graph.nodes):
+            execution_shares = self._action.context.get_execution_shares(bounds=self._bounds)
+            execution_shares.register_action(self._action.action_id, graph, physical)
+            self._services = replace(self._services, execution_shares=execution_shares)
         self._store.bind_driver_bounds(self._bounds)
         self._services.journal_service.bind_bounds(self._bounds)
         self._check_stop()
@@ -757,7 +802,8 @@ class DataflowExecution:
         self._scheduler = DataflowScheduler(physical, resources=self._services.resources, sealed=sealed,
             placements=placements, publication_reservation=publication_reservation,
             hosts=self._services.hosts, bounds=self._bounds, policy=live_policy,
-            scope_id=runtime_scope_id(physical.plan_id, self._attempt()), action_id=self._action.action_id)
+            scope_id=runtime_scope_id(physical.plan_id, self._attempt()), action_id=self._action.action_id,
+            execution_shares=self._services.execution_shares)
         budget_projections = {node.occurrence_id: node.kernel.configuration['resource_budget']
                               for node in graph.nodes if 'resource_budget' in node.kernel.configuration}
         if budget_projections:
@@ -789,8 +835,7 @@ class DataflowExecution:
                 raise DataflowError('INCOMPATIBLE_HISTORY',
                                     'attempt-only live program has no final ACKed result')
             from ..seal.plan import verify_completed_live_program
-            from ...planning.dataflow_compile import revalidate_action
-            current_declarations = revalidate_action(self._request, bounds=self._bounds).declarations
+            current_declarations = replay_compiled.declarations
             declarations = {d.occurrence_id: d for d in current_declarations}
             for node, expected_pin in completed_live_nodes:
                 verify_completed_live_program(node.program_ref,
@@ -1315,6 +1360,7 @@ class DataflowExecution:
                     delivered.append(completed)
         if not draining:
             self._deliver_request_share_notices(max_events)
+            self._deliver_execution_share_notices(max_events)
         # A destructive endpoint poll transfers ownership to the driver. Keep
         # unread RPCs through backpressure and a sibling failure in this batch.
         events = self._polled_events
@@ -1326,7 +1372,7 @@ class DataflowExecution:
                 try:
                     spoofed = False
                     for event in endpoint.poll(max_events=max_events, deadline_ms=remaining_ms):
-                        if event.kind in REQUEST_SHARE_EVENTS and event.allocation_id != allocation_id:
+                        if event.kind in REQUEST_SHARE_EVENTS | EXECUTION_SHARE_EVENTS and event.allocation_id != allocation_id:
                             spoofed = True
                         else:
                             events.append(event)
@@ -1347,7 +1393,9 @@ class DataflowExecution:
                 event = events.popleft()
                 try:
                     self._validate_event(event)
-                    if event.kind in JOURNAL_EVENT_KINDS:
+                    if event.kind in EXECUTION_SHARE_EVENTS:
+                        self._handle_execution_control(event)
+                    elif event.kind in JOURNAL_EVENT_KINDS:
                         if not self._services.journal_service.submit(event):
                             events.appendleft(event)
                             break
@@ -1365,6 +1413,32 @@ class DataflowExecution:
         processed = self._pending_events - len(events)
         self._pending_events = len(events)
         return processed, tuple(delivered)
+
+    def _handle_execution_control(self, event):
+        """Route authenticated control to 07 without a second journal authority."""
+        state = self._services.execution_shares
+        if state is None:
+            raise DataflowError('FENCED', 'This action has no shared execution declaration')
+        reply = self._services.journal_service.dispatch_execution_control(
+            event, dispatch=state.dispatch_authenticated)
+        self._endpoints[event.allocation_id].deliver_reply(reply)
+
+    def _deliver_execution_share_notices(self, max_events):
+        state = self._services.execution_shares
+        if state is None:
+            return
+        from demiflow.execution.contracts.execution_shares import encode_worker_execution_share_notice
+
+        for binding, occurrence, notice in state.take_notices(
+                action_id=self._action.action_id, max_notices=max_events):
+            endpoint = self._endpoints.get(binding.allocation_id)
+            lease = self._scheduler.leases.get(binding.allocation_id)
+            if endpoint is None or lease is None or lease.boot_id != binding.boot_id:
+                # Losing an endpoint is not an exit receipt. Capacity remains
+                # charged until 08 and 07 finish the original physical cleanup.
+                raise DataflowError('FENCED', 'Execution notice has no original live physical endpoint')
+            endpoint.send_business(encode_worker_execution_share_notice(
+                binding, occurrence, notice, bounds=self._bounds))
 
     def _deliver_request_share_notices(self, max_events):
         control = self._services.journal_service
@@ -1404,7 +1478,9 @@ class DataflowExecution:
             event = self._polled_events.popleft()
             try:
                 self._validate_event(event)
-                if event.kind in JOURNAL_EVENT_KINDS:
+                if event.kind in EXECUTION_SHARE_EVENTS:
+                    self._handle_execution_control(event)
+                elif event.kind in JOURNAL_EVENT_KINDS:
                     reply = self._services.journal_service.dispatch_reply(event)
                     self._endpoints[event.allocation_id].deliver_reply(reply)
                 elif (event.kind in {'progress', 'work_finished', 'work_released'}
@@ -2460,6 +2536,8 @@ class DataflowExecution:
                 reason = COOPERATIVE_FAILURE_STOP_REASON
         self._cancelled = True
         self._state = "cancelled"
+        if self._services.execution_shares is not None:
+            self._services.execution_shares.stop_action(self._action.action_id)
         if self._fit:
             self._fit.cancel()
         self._services.journal_service.stop_model_admission(reason)
@@ -2485,6 +2563,8 @@ class DataflowExecution:
     def close(self) -> None:
         if self._closed:
             return
+        if self._services.execution_shares is not None:
+            self._services.execution_shares.stop_action(self._action.action_id)
         cleanup_error = None
         try:
             self._drain_publication()

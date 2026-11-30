@@ -49,8 +49,8 @@ def controls(tmp_path, monkeypatch):
     monkeypatch.setenv('DEMIFLOW_RESOURCE_ROOT', str(tmp_path / 'capacity'))
     before = driver.lower_action
 
-    def named_policy(request, *, bounds):
-        return _with_one_policy(before(request, bounds=bounds))
+    def named_policy(request, *, bounds, inputs=None):
+        return _with_one_policy(before(request, bounds=bounds, inputs=inputs))
 
     monkeypatch.setattr(driver, 'lower_action', named_policy)
     return _configuration()

@@ -257,9 +257,9 @@ class _EndpointBase:
 
                 if event.payload.get('kind') in PROGRAM_SCRATCH_CLEANUP_KINDS:
                     return  # The original program scratch owner is checked by 15.
-            if event.kind == 'request_share_return' and event.work_id is not None:
-                # The journal checks the original held grant, including while
-                # the physical shell is between work assignments.
+            if event.kind in {'request_share_return', 'execution_share_return'} and event.work_id is not None:
+                # The original authority checks the exact held grant, including
+                # while the physical shell is between work assignments.
                 return
             raise DataflowError("FENCED", "Worker event differs from the dispatched work")
 

@@ -16,7 +16,7 @@ from demiflow.execution.storage.private_journals import inspect_private_journal 
 
 from demiflow.execution.contracts.dataflow_kinds import NATIVE_BATCH_SCHEMA as SCHEMA, NATIVE_BATCH_KINDS as KINDS, REQUEST_SHARE_EVENTS
 from demiflow.execution.contracts.dataflow_kinds import (
-    ARTIFACT_CLEANUP_KINDS, PROGRAM_SCRATCH_CLEANUP_KINDS, PROGRAM_SCRATCH_WRITE_KINDS,
+    ARTIFACT_CLEANUP_KINDS, PROGRAM_SCRATCH_CLEANUP_KINDS, PROGRAM_SCRATCH_WRITE_KINDS, EXECUTION_SHARE_EVENTS,
 )
 
 import json
@@ -728,11 +728,12 @@ class DriverJournalService:
                                 payload_ref=None, error_code=getattr(exc, 'code', 'UNKNOWN_EFFECT'))
 
     # -- validation + fixed dispatch (H002) ---------------------------------
-    def _authorize_worker_rpc(self, event, payload):
+    def _authorize_worker_rpc(self, event, payload, *, execution_cleanup=False):
         artifact_kind = payload.get('kind') if event.kind == 'artifact' else None
         if event.kind == 'artifact' and type(artifact_kind) is not str:
             raise DataflowError('INVALID_CONTRACT', 'Artifact RPC requires a closed command kind')
-        cleanup = artifact_kind in ARTIFACT_CLEANUP_KINDS or event.kind == 'request_share_return'
+        cleanup = (artifact_kind in ARTIFACT_CLEANUP_KINDS or event.kind == 'request_share_return'
+                   or execution_cleanup and event.kind == 'execution_share_return')
         lease = self._leases.get(event.allocation_id)
         if (lease is None or lease.boot_id != event.boot_id
                 or (not cleanup and lease.expires_at_ms <= _now_ms())):
@@ -743,7 +744,7 @@ class DriverJournalService:
                 or binding['action_id'] != self._action.action_id):
             raise DataflowError('FENCED', 'Worker has no current original authorization')
         if event.work_id is None:
-            if event.kind in REQUEST_SHARE_EVENTS:
+            if event.kind in REQUEST_SHARE_EVENTS | EXECUTION_SHARE_EVENTS:
                 raise DataflowError('FENCED', 'Worker request control has no original assigned work')
             if event.kind == 'artifact':
                 if (artifact_kind in PROGRAM_SCRATCH_CLEANUP_KINDS
@@ -759,11 +760,16 @@ class DriverJournalService:
         if not binding['business_enabled'] or source != current:
             if event.kind == 'request_share_return':
                 self._worker_request_scope(event)
+            elif execution_cleanup and event.kind == 'execution_share_return':
+                # 03's synchronous callback asks 07 to match the ORIGINAL held
+                # grant and work before retiring it, under this same lock.
+                # This exception cannot admit requests or change current work.
+                pass
             elif not cleanup or source != current:
                 raise DataflowError('FENCED', 'Journal command differs from the authorized logical work')
         if event.controller_epoch != self._action.context.attempt or event.payload is None:
             raise DataflowError('FENCED', 'Worker journal RPC has no original owner epoch or inline payload')
-        if event.kind not in REQUEST_SHARE_EVENTS:
+        if event.kind not in REQUEST_SHARE_EVENTS | EXECUTION_SHARE_EVENTS:
             try:
                 identifier(payload.get('operation_id'))
             except RecoveryContractError:
@@ -776,6 +782,53 @@ class DriverJournalService:
         if event.operation_id != expected:
             raise DataflowError('FENCED', 'Worker journal RPC identity differs from its work or payload')
         return lease, binding
+
+    def dispatch_execution_control(self, event, *, dispatch):
+        """Authenticate one execution RPC and call 03's narrow 07 handler.
+
+        Work authorization and the short quota mutation share the original
+        authority lock. This service keeps no execution counters, grant cache,
+        persistent quota table or background execution queue. A late return
+        still needs the original physical authority and 07's exact grant work.
+        """
+        from demiflow.execution.contracts.dataflow import thaw_record_value
+        from demiflow.execution.contracts.execution_shares import (
+            WorkerBinding, decode_execution_share_payload, encode_execution_share_reply,
+        )
+        from demiflow.execution.contracts.dataflow_failures import failure_payload
+
+        try:
+            if event.kind not in EXECUTION_SHARE_EVENTS:
+                raise DataflowError('INVALID_CONTRACT', 'Not an execution control command')
+            _lease_matches(self._action, event)
+            _payload_bytes(event, self._bounds)
+            payload = thaw_record_value(event.payload) if event.payload is not None else {}
+            if set(payload) != {'occurrence_id', 'command'}:
+                raise DataflowError('INVALID_CONTRACT', 'Execution control requires its closed work payload')
+            command = decode_execution_share_payload(event.kind, payload['command'], bounds=self._bounds)
+            occurrence = payload['occurrence_id']
+            with self._lock:
+                if self._closed:
+                    raise DataflowError('FENCED', 'Journal authority is closed')
+                lease, original = self._authorize_worker_rpc(event, payload, execution_cleanup=True)
+                members = tuple(sorted(self._worker_occurrences[(lease.allocation_id, lease.boot_id)]))
+                if (event.kind == 'execution_share_return' and occurrence is not None
+                        or event.kind != 'execution_share_return' and occurrence not in members):
+                    raise DataflowError('FENCED', 'Execution command has no original sealed occurrence')
+                binding = WorkerBinding(run_id=self._action.context.ref.run_id,
+                    attempt=self._action.context.attempt, fence=self._fence,
+                    action_id=self._action.action_id, allocation_id=lease.allocation_id,
+                    boot_id=lease.boot_id, work_id=event.work_id,
+                    assignment_epoch=event.assignment_epoch, occurrences=members)
+                result = dispatch(binding, occurrence, command)
+                if event.kind != 'execution_share_request' and result is not None:
+                    raise DataflowError('INVALID_CONTRACT', 'Execution cleanup requires an empty acknowledgement')
+                value = encode_execution_share_reply(result, bounds=self._bounds) if result is not None else None
+            return ControlReply(operation_id=event.operation_id, status='ok', payload=value,
+                                payload_ref=None, error_code=None)
+        except Exception as error:
+            return ControlReply(operation_id=event.operation_id, status='error', payload=failure_payload(error),
+                                payload_ref=None, error_code=getattr(error, 'code', 'UNKNOWN_EFFECT'))
 
     def dispatch(self, event: WorkerEvent) -> ControlReply:
         if self._closed:

@@ -946,7 +946,7 @@ def sealed_service_placements(graph, physical, *, store):
     return placements
 
 
-def validate_literal_schema_replay(request, graph, *, bounds):
+def validate_literal_schema_replay(request, graph, *, bounds, current_graph=None):
     """Compare only explicit new-seal type facts, without rewriting old identity.
 
     Historical literal action identities intentionally retain their old bytes.
@@ -958,7 +958,7 @@ def validate_literal_schema_replay(request, graph, *, bounds):
     if not expected:
         return
     from demiflow.planning.dataflow_compile import revalidate_action
-    current = revalidate_action(request, bounds=bounds).graph
+    current = current_graph if current_graph is not None else revalidate_action(request, bounds=bounds).graph
     actual = {node.occurrence_id: node.kernel.configuration.get(KEY)
         for node in current.nodes if node.kind == 'source'}
     for occurrence, value in expected.items():
