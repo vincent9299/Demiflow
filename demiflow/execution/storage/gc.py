@@ -11,7 +11,7 @@ import os
 import stat
 import time
 
-from ..contracts.dataflow import ArtifactRef
+from ..contracts.dataflow import ArtifactRef, WORK_COMPLETION_MEDIA
 from ..contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.errors import UnprovenGC
 from .lease import exclusive_access, exclusive_here, journal_identity
@@ -331,6 +331,27 @@ class _Trace:
         for raw in gc_owner_publications(self.journal, maximum=self.maximum):
             self.value(self.decode(raw.encode()))
 
+    def read_control_material(self, store, ref):
+        maximum = min(self.bounds.max_control_bytes, self.bounds.max_resident_bytes // 32)
+        if ref.size_bytes > maximum:
+            raise UnprovenGC('Control material exceeds the typed closure decode bound')
+        raw = b''.join(store.read(ref, max_bytes=max(1, maximum)))
+        self.check(len(raw))
+        return raw
+
+    def work_completion(self, raw):
+        from ..contracts.dataflow_codec import decode_wire
+        work = decode_wire(raw, type_name='WorkCompletion', bounds=self.bounds)
+        for cursor in work.sources:
+            if cursor.lease_ref is not None:
+                self.add(cursor.lease_ref)
+            for ref in cursor.pending_refs:
+                self.add(ref)
+        for frontier in work.channels.values():
+            self.add(frontier['state_ref'])
+        for ref in (*work.operator_states.values(), *work.buffers, *work.effects, *work.sinks.values()):
+            self.add(ref)
+
     def walk(self, *, roots=None):
         if roots is None:
             self.roots()
@@ -345,7 +366,9 @@ class _Trace:
             media = ref.media_type
             from demiflow.execution.contracts.state_codec import PACK_MEDIA
             from demiflow.execution.storage.streams import iter_kernel_images
-            if media == PACK_MEDIA:
+            if media == WORK_COMPLETION_MEDIA:
+                self.work_completion(self.read_control_material(store, ref))
+            elif media == PACK_MEDIA:
                 self.check(ref.size_bytes)
                 for _, raw in iter_kernel_images(store, ref, self.bounds):
                     self.value(self.decode(raw), store_id=ref.store_id)
