@@ -18,10 +18,12 @@ from test_runtime_v3_native_execution import PACK, native_server
 from test_unified_operator_execution import _kernel
 
 
+_ROWS = 64
+
 def _prompt(**kwargs):
-    return data.from_items([{'item': str(i)} for i in range(16)]).map_prompt_async(
+    return data.from_items([{'item': str(i)} for i in range(_ROWS)]).map_prompt_async(
         'enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'item'}, output='answer',
-        concurrency=1, max_requests=16, options={'trust_env': False}, **kwargs)
+        concurrency=1, max_requests=_ROWS, options={'trust_env': False}, **kwargs)
 
 
 def test_native_prompt_residency_is_a_passive_bound_ability(native_server, monkeypatch):
@@ -121,9 +123,9 @@ def test_native_prompt_reuses_two_actual_owners_across_eight_logical_partitions(
     native_server.barrier = Barrier(2)
     config = ExecutionConfig(workers=2, partitions=8, worker_mode='thread', memory_bytes=512 * 1024**2)
     with RunContext.start(tmp_path / 'run', execution=config, limits={'memory_bytes': config.memory_bytes}) as run:
-        rows = _prompt().take_all(max_rows=16, max_bytes=65536)
+        rows = _prompt().take_all(max_rows=_ROWS, max_bytes=65536)
         assert sorted(rows, key=lambda row: int(row['item'])) == [
-            {'item': str(i), 'answer': 'ok'} for i in range(16)
+            {'item': str(i), 'answer': 'ok'} for i in range(_ROWS)
         ]
         sealed = load_sealed_plan(run.directory, 'action-1')
         prompt = next(node for node in sealed['graph'].nodes if node.kernel.kind == 'prompt')
@@ -132,9 +134,9 @@ def test_native_prompt_reuses_two_actual_owners_across_eight_logical_partitions(
         assert len(stage.partitions) == 8 and stage.replica_target == stage.replica_max == 2
         assert all(len(group) == 1 for group in physical.residency.simultaneous_groups)
         with run.journal._connection() as db:
-            assert db.execute("SELECT consumed FROM runtime_budgets WHERE name='requests'").fetchone() == (16,)
-            assert db.execute('SELECT count(*) FROM calls WHERE response_json IS NOT NULL').fetchone() == (16,)
-    assert len(native_server) == 16
+            assert db.execute("SELECT consumed FROM runtime_budgets WHERE name='requests'").fetchone() == (_ROWS,)
+            assert db.execute('SELECT count(*) FROM calls WHERE response_json IS NOT NULL').fetchone() == (_ROWS,)
+    assert len(native_server) == _ROWS
     assert len(factories) == len(starts) == len(closes) == 2
     assert set(factories) == set(starts) == set(closes)
     assert len(bindings) == len(detaches) == 8
