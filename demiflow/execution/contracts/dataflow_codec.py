@@ -39,7 +39,7 @@ from demiflow.data.datasink import WriteResult
 from demiflow.resources.contracts import ResourceProfile
 
 from .dataflow import thaw_json as _thaw_json, AggregateState, ArtifactCommand, ArtifactRef, ArtifactReply, Bounds, CapabilityReport, CompletedControl, ControlReply, CreditLease, CutContribution, CutRequest, DataLocation, DataflowGraph, FitJobNode, FitJobStage, ValueEdge, DomainProof, EffectCommand, EffectReply, ExchangeSpec, ExecutionStatus, FiniteScope, GraphEdge, GraphNode, HistoricalBinding, HostDescriptor, InputPort, KernelSpec, NativeJournalCommand, NativeJournalReply, NodeObservation, OperatorDefinition, PhysicalDataflow, ProducerCompletion, QueueBinding, QueueCommand, QueueReply, ReadyWork, Record, BlockPartition, RecoveryImage, ResidencyPlan, RoutedRecord, RuntimePolicy, ScheduleChoice, SealedExecution, SourceCursor, SourceDefinition, SourcePoll, SourceSnapshot, SourceSplit, StageSpec, TerminalDefinition, TerminalResult, WorkerAssignment, WorkerEvent, WorkerLease, WorkerStep, _artifact_key
-from .dataflow import WORKER_PROVIDERS
+from .dataflow import NATIVE_JOURNAL_OPERATIONS, WORKER_PROVIDERS
 from .dataflow_errors import DATAFLOW_ERROR_CODES, DataflowError
 
 WIRE_SCHEMA = "demiflow.runtime_wire.v3"
@@ -76,10 +76,6 @@ _SCOPE_CONDITIONS = frozenset({"input_eoi", "terminal_limit", "queue_drain_decla
 _QUEUE_MODES = frozenset({"sink", "explicit", "raw_fetch", "producer", "native_search"})
 _QUEUE_OPS = frozenset({"poll", "acquire", "finalize", "status", "search"})
 _QUEUE_STATUSES = frozenset({"record", "pending", "eoi", "confirmed", "unknown"})
-_JOURNAL_OPS = frozenset({
-    "lookup", "reserve", "reserve_http_retry", "response", "failed",
-    "references", "media_references", "bind_membership", "stage_image", "offline_lookup", "stream_lance", "batch_membership",
-})
 _EXECUTION_STATES = frozenset({"preparing", "running", "draining", "succeeded", "failed", "cancelled"})
 
 
@@ -352,7 +348,7 @@ _WIRE_TYPES = {
         ("allocation_id", _I), ("boot_id", _I), ("reply", _dto("ControlReply")),
     )),
     "NativeJournalCommand": (NativeJournalCommand, (
-        ("operation_id", _S), ("operation", _e(_JOURNAL_OPS)), ("action_id", _I), ("node_id", _I),
+        ("operation_id", _S), ("operation", _e(NATIVE_JOURNAL_OPERATIONS)), ("action_id", _I), ("node_id", _I),
         ("request_key", _t(512)), ("request_ref", _R), ("value_ref", _OR),
         ("reservation", ("opt_reservation",)), ("options", _JM),
     )),
@@ -579,6 +575,8 @@ _V4_FIELDS = {
 
 def _wire_fields(type_name, payload):
     original = _WIRE_TYPES[type_name][1]
+    if type_name == "NativeJournalCommand" and payload.get("operation") == "resource_budget":
+        return tuple((name, ("lit", None) if name == "request_ref" else spec) for name, spec in original)
     variant = _V4_FIELDS.get(type_name)
     if variant is None:
         return original
@@ -675,6 +673,11 @@ def _cross_journalreply(p):
         raise _err("NativeJournalReply must have at most one of value/value_ref")
 
 
+def _cross_native_command(p):
+    if p["operation"] == "resource_budget":
+        decode_native_command(p)
+
+
 def _cross_queuecommand(p):
     if p['operation'] == 'search' and p['node_id'] is None:
         raise _err('Native search requires an explicit owning occurrence')
@@ -715,6 +718,7 @@ _CROSS_VALIDATORS = {
     "WorkerEvent": _cross_workerevent,
     "ControlReply": _cross_controlreply,
     "NativeJournalReply": _cross_journalreply,
+    "NativeJournalCommand": _cross_native_command,
     "QueueCommand": _cross_queuecommand,
     "ScheduleChoice": _cross_schedulechoice,
     "StageSpec": _cross_stagespec,
@@ -1266,6 +1270,10 @@ def decode_queue_command(payload) -> QueueCommand:
                         row_ref=decode_artifact_reference(payload.get("row_ref")), node_id=payload.get('node_id'))
 
 def decode_native_command(payload) -> NativeJournalCommand:
+    if payload.get("operation") == "resource_budget" and set(payload) != {
+            "operation_id", "operation", "action_id", "node_id", "request_key",
+            "request_ref", "value_ref", "reservation", "options"}:
+        raise _err("resource_budget native command fields are not closed")
     return NativeJournalCommand(operation_id=payload["operation_id"], operation=payload["operation"],
                                 action_id=payload["action_id"], node_id=payload["node_id"],
                                 request_key=payload["request_key"],
