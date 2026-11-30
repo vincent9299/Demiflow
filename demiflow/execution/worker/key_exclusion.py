@@ -1,6 +1,6 @@
 """Drive a co-located, sealed fixed-source key exclusion with ordinary worker credits and cuts."""
 from ..contracts.dataflow_errors import DataflowError
-from ..contracts.relational_region import KEY_BATCH_SUFFIXES, KEY_BATCH_SQL_SUFFIX, fixed_key_inputs
+from ..contracts.relational_region import KEY_BATCH_ARROW_SUFFIX, KEY_SET_WINDOW, fixed_key_inputs
 from ...operators.key_exclusion import BatchKeySelection
 from demiflow.execution.sources.source_readers import PinnedKeyPayload
 
@@ -9,7 +9,7 @@ class FixedKeyExclusion:
     @classmethod
     def open(cls, runner):
         executor = runner.e
-        stage = next((s for s in executor.assignment.stages if s.stage_id.endswith(KEY_BATCH_SUFFIXES)), None)
+        stage = next((s for s in executor.assignment.stages if s.stage_id.endswith(KEY_BATCH_ARROW_SUFFIX)), None)
         if stage is None:
             return None
         shape = fixed_key_inputs(executor._graph)
@@ -23,19 +23,20 @@ class FixedKeyExclusion:
         field = spec.configuration['on'][0]
         scans = {occ: executor._readers[split].pinned_keys(field, positions=occ == left)
                  for occ, split in splits.items()}
-        sql = stage.stage_id.endswith(KEY_BATCH_SQL_SUFFIX)
-        if any(s is None for s in scans.values()) or not BatchKeySelection.admits(scans[left], scans[right], sql=sql):
-            return None
         service = executor._finite_services
+        key_bytes = min(KEY_SET_WINDOW, service.bounds.max_resident_bytes)
+        if any(s is None for s in scans.values()) or not BatchKeySelection.admits(
+                scans[left], scans[right], max_resident_bytes=key_bytes):
+            return None
         payload = PinnedKeyPayload(spec, service)
         if not payload.supports_batch_output():
             return None
-        return cls(shape, splits, scans, payload, sql=sql)
+        return cls(shape, splits, scans, payload, max_resident_bytes=key_bytes)
 
-    def __init__(self, shape, splits, scans, payload, *, sql):
+    def __init__(self, shape, splits, scans, payload, *, max_resident_bytes):
         self.left, self.right, self.project, self.exclude, self.terminal = shape
         self.splits, self.scans, self.payload = splits, scans, payload
-        self.keys = BatchKeySelection(sql=sql, dtype=scans[self.left].dtype)
+        self.keys = BatchKeySelection(dtype=scans[self.left].dtype, max_resident_bytes=max_resident_bytes)
         self.selection = None
 
     def step(self, runner):
@@ -80,8 +81,7 @@ class FixedKeyExclusion:
                 runner._flush_metrics()
             return 1
         if self.selection is None:
-            self.selection = self.keys.survivors(query=runner.e._finite_services.query_region_offsets,
-                                                 check_stop=runner.services.check_stop, skip=runner._terminal_rows,
+            self.selection = self.keys.survivors(check_stop=runner.services.check_stop, skip=runner._terminal_rows,
                                                  batch_size=self.payload.hydration_rows(bulk=True))
         positions = next(self.selection, None)
         if positions is None:

@@ -9,7 +9,6 @@ SQL_PREFIX = PREFIX + 'sql1-'
 KEY_SQL_SUFFIX = '-key-sql1'
 KEY_BATCH_SQL_SUFFIX = '-batches' + KEY_SQL_SUFFIX
 KEY_BATCH_ARROW_SUFFIX = '-batches-key-set1'
-KEY_BATCH_SUFFIXES = (KEY_BATCH_SQL_SUFFIX, KEY_BATCH_ARROW_SUFFIX)
 # Separate from the v3 Python row/codec window. The child imports Arrow and
 # DataFusion, processes only bounded keys/offsets, and never owns business rows.
 SQL_CHILD_RSS = 256 << 20
@@ -88,7 +87,7 @@ def fixed_key_inputs(graph):
 
 
 def needs_native_offsets(stage):
-    return stage.stage_id.startswith(SQL_PREFIX) or stage.stage_id.endswith((KEY_SQL_SUFFIX, TYPED_JOIN_SUFFIX))
+    return stage.stage_id.startswith(SQL_PREFIX) or stage.stage_id.endswith(TYPED_JOIN_SUFFIX)
 
 
 def reducer_contract(spec):
