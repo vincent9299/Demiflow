@@ -26,6 +26,8 @@ def context(tmp_path_factory):
 
 @pytest.fixture(scope='module')
 def graphs(context):
+    from demiflow.execution.pipeline.managed_native import capture_pipeline
+
     compiled = {}
     for name in sorted(corpus.CASES):
         try:
@@ -34,6 +36,10 @@ def graphs(context):
             continue          # a refused declaration has no graph; refusals are pinned by the corpus test
     for name in sorted(corpus.CAPTURED):
         compiled['captured ' + name] = corpus.capture(name, context).compiled.graph
+    map_fetch = capture_pipeline(
+        lambda: context.rows([{'request': 'https://example.test/object'}]).map_fetch(
+            request_policy='shared').take_all(max_rows=1, max_bytes=65536), {})
+    compiled['captured map_fetch with request policy'] = map_fetch.compiled.graph
     return compiled
 
 
