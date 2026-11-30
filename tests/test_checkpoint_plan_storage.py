@@ -19,7 +19,7 @@ from test_checkpoint_capture_registration import _amounts
 
 
 @contextmanager
-def prepared(tmp_path, dataset):
+def prepared(tmp_path, dataset, *, admit_plan=True):
     from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.execution.executors.dataflow_api import make_action_request
     from demiflow.execution.action_driver.dataflow import DataflowExecution
@@ -35,7 +35,14 @@ def prepared(tmp_path, dataset):
             services = make_driver_services(request.action, policy=policy, bounds=bounds)
             execution = DataflowExecution(request, services=services)
             try:
-                execution.prepare()
+                from contextlib import nullcontext
+                from unittest.mock import patch
+                # Exercise explicit pre-admission failures/races on an actual
+                # sealed plan, before the production driver grants its P.
+                admission = (nullcontext() if admit_plan else
+                    patch.object(run.journal, 'reserve_checkpoint_plan', return_value=None))
+                with admission:
+                    execution.prepare()
                 yield execution, services
             finally:
                 execution.close()
@@ -79,7 +86,7 @@ def test_actual_sdk_compilation_seals_positive_p_and_preserves_execution_progres
 
 
 def test_two_actual_cuts_transfer_same_plan_and_refill_only_from_actual_free_space(tmp_path):
-    with prepared(tmp_path, data.range(3)) as (execution, services):
+    with prepared(tmp_path, data.range(3), admit_plan=False) as (execution, services):
         action, physical, store = execution._action, execution._physical, execution._store
         run, bounds = action.context, physical.bounds
         journal, fence = run.journal, run.fence
@@ -129,7 +136,7 @@ def test_two_actual_cuts_transfer_same_plan_and_refill_only_from_actual_free_spa
 
 
 def test_original_budget_race_does_not_oversubscribe_plan(tmp_path):
-    with prepared(tmp_path, data.range(3)) as (execution, services):
+    with prepared(tmp_path, data.range(3), admit_plan=False) as (execution, services):
         action, physical = execution._action, execution._physical
         journal, fence = action.context.journal, action.context.fence
         p, bounds = physical.checkpoint_storage_bytes, physical.bounds

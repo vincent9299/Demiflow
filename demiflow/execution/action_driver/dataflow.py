@@ -219,6 +219,8 @@ class DataflowExecution:
         self._limit = request.arguments.get("limit") if request.kind == "take" else None
         self._failure = None
         self._checkpoint_requested = False
+        self._capture_round = None
+        self._awaiting_capture_image = None
         self._checkpoint_deadline = None
         self._checkpoint_finite_wait = {}
         self._checkpoint_wait_sequence = {}
@@ -870,6 +872,9 @@ class DataflowExecution:
                  for occurrence, projection in budget_projections.items()},
                 scope_id=self._scheduler.scope_id, plan_revision=physical.plan_revision)
         self._checkpoint = DataflowCheckpointCoordinator(self._action, physical, store=self._store)
+        if physical.checkpoint_storage_bytes is not None:
+            self._action.context.journal.reserve_checkpoint_plan(self._fence(), self._action.action_id,
+                physical_digest=physical.plan_id)
         barriers = tuple(node for node in graph.nodes if 'completion_barrier' in node.kernel.configuration)
         self._graph_write = None
         if barriers:
@@ -1466,7 +1471,7 @@ class DataflowExecution:
         with commands:
             blocked = set()
             ordered = {'data', 'terminal', 'eoi', 'idle', 'work_finished', 'work_released',
-                       'cut', 'checkpoint_captured', 'checkpoint_saved', 'checkpoint_gap_saved'}
+                       'cut', 'checkpoint_captured', 'checkpoint_saved', 'checkpoint_gap_saved', 'checkpoint_completed'}
             for _ in range(len(events)):
                 event = events.popleft()
                 owner = event.allocation_id, getattr(event, 'work_id', None), getattr(event, 'assignment_epoch', None)
@@ -1652,6 +1657,12 @@ class DataflowExecution:
         payload = _thaw_json(event.payload) if event.payload is not None else {}
         endpoint = self._endpoints[event.allocation_id]
         lease = self._scheduler.leases[event.allocation_id]
+        from ..contracts.checkpoint_kinds import CHECKPOINT_EVENTS
+        if event.kind in CHECKPOINT_EVENTS:
+            if self._capture_round is None:
+                raise DataflowError('FENCED', 'Worker capture event has no original driver round')
+            self._capture_round.observe(event)
+            return
         if event.kind == 'work_finished':
             self._accept_work_completion(event)
             return
@@ -2088,7 +2099,8 @@ class DataflowExecution:
                 raise DataflowError('INVALID_CONTRACT', 'Work completion changed after being adopted')
             if not prior['released']:
                 if (self._cut is not None and work.work_id in (self._cut.work_specs or {})
-                        and prior['completion'].participant_id not in self._contributions):
+                        and prior['completion'].participant_id not in self._contributions
+                        and not self._capture_owns(work.work_id)):
                     contribution = self._checkpoint.contribute_completion(self._cut.cut_id, ref)
                     self._contributions[contribution.participant_id] = contribution
                 self._send_completion_accepted(work.work_id)
@@ -2126,7 +2138,7 @@ class DataflowExecution:
             accepted=False, released=False, committed=False, hold_released=False)
         self._idle.add(event.allocation_id)
         if (self._cut is not None and work.work_id in (self._cut.work_specs or {})
-                and value.participant_id not in self._contributions):
+                and value.participant_id not in self._contributions and not self._capture_owns(work.work_id)):
             contribution = self._checkpoint.contribute_completion(self._cut.cut_id, ref)
             self._contributions[contribution.participant_id] = contribution
         self._send_completion_accepted(work.work_id)
@@ -2202,6 +2214,14 @@ class DataflowExecution:
         return True
 
     def _advance_cut(self):
+        if self._awaiting_capture_image is not None:
+            if not self._capture_round.all_released:
+                return
+            image = self._awaiting_capture_image
+            self._awaiting_capture_image = None
+            self._capture_round = None
+            self._finish_publication_release(image)
+            return
         if self._awaiting_release_image is not None:
             if any(not item['released'] for key, item in self._pending_completions.items()
                    if key in self._phase_work_assignments):
@@ -2221,6 +2241,23 @@ class DataflowExecution:
         finished_workers = self._completed_allocations(workers)
         phase_drained = self._phase_drained(workers)
         self._idle.update(finished_workers)
+        if self._capture_round is not None:
+            self._capture_round.advance()
+            if set(self._cut.participants) <= self._contributions.keys():
+                self._start_publication()
+            return
+        if (self._cut is None and self._checkpoint_requested and not self._stopping
+                and self._physical.checkpoint_storage_bytes is not None and not phase_drained
+                and not finished_workers and not self._done):
+            from .checkpoint_capture import CaptureRound
+            owners = dict(self._phase_work_assignments)
+            if owners and all(self._owns_current_work(workers, key, owner) for key, owner in owners.items()):
+                if not self._ensure_checkpoint_capacity():
+                    return
+                self._capture_round = CaptureRound(self, {key: self._works[key] for key in owners}, owners)
+                self._cut = self._capture_round.cut
+                self._capture_round.advance()
+                return
         # EOI is earlier than durable completion capture. A finished business
         # thread must not be kept alive solely to answer another final snapshot.
         if (self._cut is None and not self._checkpoint_requested
@@ -2320,6 +2357,7 @@ class DataflowExecution:
             self._start_publication()
 
     def _finish_publication(self, image):
+        from ..contracts.dataflow import thaw_json
         durable = self._durable_residency
         # ObjectSink.prepare already transfers exactly its generation.
         # Calls finishing during publication append to the next generation.
@@ -2339,9 +2377,12 @@ class DataflowExecution:
                          and contribution.completion_ref is None)
             for contribution in snapshots:
                 try:
+                    extra = ({'capture_id': self._capture_round.registrations[contribution.work_id].capture_id,
+                              'next_prefix': thaw_json(self._checkpoint.confirmed_prefix(image, contribution.work_id))}
+                             if self._capture_round is not None else {})
                     endpoint.send_business({"kind": "receipt", "cut_id": contribution.cut_id,
                         "commit_id": image.commit_id, 'work_id': contribution.work_id,
-                        'assignment_epoch': contribution.assignment_epoch})
+                        'assignment_epoch': contribution.assignment_epoch, **extra})
                 except Exception:
                     if not self._publication_stopping:
                         raise
@@ -2359,6 +2400,14 @@ class DataflowExecution:
                         producer=self._endpoints[item['completion'].allocation_id],
                         completion=item['completion'],
                         frontier=item['durable_deliveries'])
+        if self._capture_round is not None and not self._capture_round.all_released:
+            self._awaiting_capture_image = image
+            return
+        self._capture_round = None
+        self._finish_publication_release(image)
+
+    def _finish_publication_release(self, image):
+        """Actual capture and natural-work releases precede the next phase."""
         if (self._phase_work_assignments.keys() <= self._pending_completions.keys()
                 and any(not item['released'] for key, item in self._pending_completions.items()
                         if key in self._phase_work_assignments)):
@@ -2430,7 +2479,18 @@ class DataflowExecution:
         self._checkpoint_deferred.clear()
         self._resume_workers()
 
+    def _capture_owns(self, work_id):
+        return self._capture_round is not None and work_id in self._capture_round.registrations
+
+    def _ensure_checkpoint_capacity(self):
+        if self._physical.checkpoint_storage_bytes is None:
+            return True
+        return self._action.context.journal.ensure_checkpoint_plan_capacity(self._fence(), self._action.action_id,
+            physical_digest=self._physical.plan_id)
+
     def _resume_workers(self, *, publishing=False):
+        if not publishing and not self._ensure_checkpoint_capacity():
+            raise DataflowError('CAPACITY_PENDING', 'Next checkpoint space is still owned by actual material')
         # Shares divide the original run ceilings, never one full allowance per
         # worker. Extremely small windows rotate the admitted source owners at
         # ACK boundaries; zero-share owners stay paused and still contribute.
@@ -2483,6 +2543,8 @@ class DataflowExecution:
             raise DataflowError('INVALID_CONTRACT', 'only one checkpoint publication may run')
         self._publication_frontiers = (*self._checkpoint_frontiers(), *self._exchange.snapshot_acks())
         self._publication_resumed = False
+        if self._capture_round is not None:
+            self._publication_resumed = True  # Business never stopped for local capture/save.
         self._source_credit_needs_rotation = False
         cut_id, context = self._cut.cut_id, copy_context()
         native_queue_state = (self._acquisition.checkpoint_state()
@@ -2588,6 +2650,8 @@ class DataflowExecution:
         self._checkpoint_requested = True
         self._clear_checkpoint_wait()
         self._start_checkpoint_deadline()
+        if self._physical.checkpoint_storage_bytes is not None:
+            return
         workers = self._current_work_endpoints()
         self._idle = self._completed_allocations(workers)
         sources = {allocation_id for allocation_id, endpoint in workers.items()

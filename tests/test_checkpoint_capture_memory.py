@@ -33,10 +33,9 @@ def test_controlled_serial_general_image_has_a_real_additional_worker_grant(tmp_
 
 
 def test_controlled_serial_sdk_keeps_business_running_during_actual_save(tmp_path, monkeypatch):
-    from demiflow.data.dataset import Dataset
     from demiflow.execution.worker import snapshot
     from demiflow.execution.worker.frame_workspace import FrameWorkspace
-    from test_worker_checkpoint_capture import test_public_dataset_continues_while_original_capture_store_is_blocked
+    from test_checkpoint_automatic_capture import test_automatic_capture_continues_inside_original_window_while_actual_save_blocks
     captured, claims, budgets = [], [], {}
     original_capture, original_claim = snapshot.capture_snapshot, FrameWorkspace.claim
     def capture(runner, *args, **kwargs):
@@ -57,13 +56,7 @@ def test_controlled_serial_sdk_keeps_business_running_during_actual_save(tmp_pat
         return result
     monkeypatch.setattr(snapshot, 'capture_snapshot', capture)
     monkeypatch.setattr(FrameWorkspace, 'claim', claim)
-    original = Dataset.map
-    def controlled(self, *args, **kwargs):
-        return original(self, *args, **dict(kwargs, concurrency=1, node_concurrency=1))
-    monkeypatch.setattr(Dataset, 'map', controlled)
-    # Capture the controlled instance before callback admission, then block
-    # actual saving while its original callbacks advance. Mid-call capture
-    # needs 03's semantic-safe-point coordination and is tested by that owner.
-    # The separate existing nonzero-tail fixture covers terminal prefix saving.
-    test_public_dataset_continues_while_original_capture_store_is_blocked(tmp_path, monkeypatch, False)
+    # The real controlled c1 Dataset now goes through automatic 03/13 capture,
+    # actual blocked persistence and original ACK, including rolling prefixes.
+    test_automatic_capture_continues_inside_original_window_while_actual_save_blocks(tmp_path, monkeypatch)
     assert captured and claims and max(claims) > 0

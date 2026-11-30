@@ -153,7 +153,7 @@ def test_post_publication_pause_only_targets_live_work():
         'checkpoint_timeout_s': 10, 'cancel_grace_s': 1},
         explicit_limits={'checkpoint_unconfirmed_bytes'}, unconfirmed_window='hard'))
     execution._scheduler = SimpleNamespace(leases={'live': SimpleNamespace(boot_id='boot-live')})
-    execution._physical = SimpleNamespace(plan_revision=0)
+    execution._physical = SimpleNamespace(plan_revision=0, checkpoint_storage_bytes=None)
     execution._works = {'active': SimpleNamespace(source_split_ids=('split',))}
     execution._stopping = execution._checkpoint_requested = False
     execution._state = 'running'
@@ -197,13 +197,14 @@ def test_tail_work_requires_startup_and_real_cut_membership_even_with_a_spare_sh
     execution._pending_completions = {}
     execution._works = {'tail-work': work}
     execution._awaiting_release_image = execution._durable_residency = execution._publication_future = None
+    execution._awaiting_capture_image = execution._capture_round = None
     execution._cut = execution._restore_image = None
     execution._done, execution._idle, execution._contributions = set(), {'live'}, {}
     execution._check_checkpoint_deadline = execution._start_checkpoint_deadline = lambda: None
     execution._state, execution._checkpoint_requested, execution._stopping = 'running', True, False
     execution._checkpoint_deferred = {'idle'}
     execution._phase_index, execution._phases, execution._completed_stages = 0, (('stage',),), set()
-    execution._physical = SimpleNamespace(stages=(SimpleNamespace(partitions=('tail',)),))
+    execution._physical = SimpleNamespace(stages=(SimpleNamespace(partitions=('tail',)),), checkpoint_storage_bytes=None)
     execution._exchange = SimpleNamespace(can_cut=lambda: True)
     execution._checkpoint = SimpleNamespace(sources_exhausted=lambda: False, inputs_complete=lambda: False,
         begin=lambda **membership: SimpleNamespace(**membership))
