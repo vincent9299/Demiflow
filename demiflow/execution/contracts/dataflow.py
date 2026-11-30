@@ -14,6 +14,7 @@ from abc import ABC, abstractmethod
 
 from collections.abc import Mapping
 
+import ipaddress
 import math
 import re
 from collections.abc import Mapping as _RuntimeMapping
@@ -1568,9 +1569,21 @@ class RuntimeServices:
     # snapshot here and does not load the sealed plan again.
     source_snapshots: Mapping[str, SourceSnapshot] | None = None
 
+    # The host supplies the actual address before this process runs an assignment.
+    # It is used for both the listener and its advertised peer locators.
+    peer_bind_host: str = "127.0.0.1"
+
     def __post_init__(self):
         if not isinstance(self.bounds, Bounds):
             raise _err("RuntimeServices.bounds must be a Bounds")
+        if type(self.peer_bind_host) is not str:
+            raise _err("RuntimeServices.peer_bind_host must be an IPv4 address")
+        try:
+            peer = ipaddress.IPv4Address(self.peer_bind_host)
+        except ValueError as exc:
+            raise _err("RuntimeServices.peer_bind_host must be an IPv4 address") from exc
+        if peer.is_unspecified or peer.is_multicast:
+            raise _err("RuntimeServices.peer_bind_host requires an advertised unicast address")
         if not isinstance(self.assignment, WorkerAssignment):
             raise _err("RuntimeServices.assignment must be a WorkerAssignment")
         object.__setattr__(self, "constants", _json_map(self.constants, "RuntimeServices.constants"))
