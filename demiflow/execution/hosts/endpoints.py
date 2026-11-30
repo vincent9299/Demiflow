@@ -127,6 +127,8 @@ class _EndpointBase:
         self._checkpoint_capture_sizes = {}
         self._last_checkpoint_release = None
         self._last_completed_capture = None
+        from .checkpoint_storage import StoragePauseRoute
+        self._checkpoint_storage_route = StoragePauseRoute(services.bounds)
         self._scope_id = None
         self._allocation_id = lease.allocation_id
         self._boot_id = lease.boot_id
@@ -334,6 +336,10 @@ class _EndpointBase:
                 or event.boot_id != self._boot_id or event.plan_revision != assignment.plan_revision):
             raise DataflowError("FENCED", "Worker event differs from its allocation/attempt")
         from demiflow.execution.contracts.checkpoint_kinds import CHECKPOINT_EVENTS
+        from demiflow.execution.contracts.checkpoint_storage_control import STORAGE_CHECKPOINT_EVENTS
+        if event.kind in STORAGE_CHECKPOINT_EVENTS:
+            self._checkpoint_storage_route.observe(event)
+            return
         if event.kind in CHECKPOINT_EVENTS:
             self._check_capture_event(event)
             return
@@ -542,7 +548,8 @@ class _EndpointBase:
         self._check_event_identity(event)
         from demiflow.execution.contracts.dataflow_kinds import EXECUTION_SHARE_EVENTS
         from demiflow.execution.contracts.checkpoint_kinds import CHECKPOINT_EVENTS
-        if event.kind in EXECUTION_SHARE_EVENTS | CHECKPOINT_EVENTS or event.kind in ("ready", "work_started", "work_finished", "work_released", "data", "ack", "idle", "terminal", "eoi", "cut", "failure", "closed", "progress", "checkpoint_wait"):
+        from demiflow.execution.contracts.checkpoint_storage_control import STORAGE_CHECKPOINT_EVENTS
+        if event.kind in EXECUTION_SHARE_EVENTS | CHECKPOINT_EVENTS | STORAGE_CHECKPOINT_EVENTS or event.kind in ("ready", "work_started", "work_finished", "work_released", "data", "ack", "idle", "terminal", "eoi", "cut", "failure", "closed", "progress", "checkpoint_wait"):
             if len(self._events) >= self._services.bounds.max_pending_events:
                 raise DataflowError("BUDGET_EXCEEDED", "activation event queue exceeds bound")
             self._events.append(event)
@@ -691,6 +698,20 @@ class _EndpointBase:
         self._last_completed_capture = identity, ref
         self._checkpoint_captures.pop(payload['capture_id'], None)
         self._checkpoint_capture_sizes.pop(payload['capture_id'], None)
+
+    def request_checkpoint_storage(self, command):
+        """Route original pause/resume; neither command is a quiescence proof."""
+        from demiflow.execution.contracts.dataflow import thaw_json
+        if not self._activated or self._closed_flag or self._cleanup_completed:
+            raise DataflowError('FENCED', 'Storage pause requires its original active physical Worker')
+        value = self._checkpoint_storage_route.request(command, current_work=self._work_binding)
+        self.send_business(thaw_json(value))
+        self.flush_business()
+
+    def acknowledge_checkpoint_storage_resumed(self, event):
+        """03 calls only after 15 accepts the actual original resume fact."""
+        self._check_event_identity(event)
+        self._checkpoint_storage_route.acknowledge_resumed(event)
 
     def _deliver_pending_journal_replies(self):
         # Normal pump may have submitted a paid response just before stopping.

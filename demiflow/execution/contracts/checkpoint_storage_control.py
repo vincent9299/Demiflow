@@ -29,7 +29,8 @@ def decode_store_lease_identity(value):
 
 
 def _facts(value):
-    _fields(value, {'pause_id', 'store_id', 'lease_identity', 'staging'})
+    if not isinstance(value, Mapping) or set(value) != {'pause_id', 'store_id', 'lease_identity', 'staging'}:
+        raise DataflowError('INVALID_CONTRACT', 'Storage pause observations require closed original fields')
     _digest(value['pause_id'])
     _id(value['store_id'])
     decode_store_lease_identity(value['lease_identity'])
@@ -37,7 +38,8 @@ def _facts(value):
         raise DataflowError('INVALID_CONTRACT', 'Storage pause requires original staging inode facts')
     previous = None
     for item in value['staging']:
-        _fields(item, {'reservation_id', 'device', 'inode'})
+        if not isinstance(item, Mapping) or set(item) != {'reservation_id', 'device', 'inode'}:
+            raise DataflowError('INVALID_CONTRACT', 'Storage staging observation has unknown fields')
         key = _digest(item['reservation_id'])
         if previous is not None and key <= previous:
             raise DataflowError('INVALID_CONTRACT', 'Storage staging facts must be unique in original identity order')
