@@ -49,6 +49,7 @@ def test_real_unfused_scalar_plan_has_independent_business_and_ingress(tmp_path)
     with prepared(tmp_path, data.range(16).map(identity_row)) as execution:
         p = execution._physical
         assert len(p.stages) > 1
+        assert p.checkpoint_storage_bytes is not None and p.checkpoint_storage_bytes > 0
         windows = query(execution)
         assert windows is not None and set(windows) == {stage.stage_id for stage in p.stages}
         assert all(window.admission_units == 4 for window in windows.values())
@@ -71,6 +72,37 @@ def test_real_unfused_scalar_plan_has_independent_business_and_ingress(tmp_path)
         altered = tuple(replace(stage, resident_bytes=stage.resident_bytes * 2) for stage in p.stages)
         assert checkpoint_work_windows(execution._graph, altered, exchanges=p.exchanges,
             splits=p.splits, policy=p.policy, bounds=p.bounds) == windows
+
+
+def test_sealed_multiworker_proof_rejects_missing_memory_or_global_state(tmp_path):
+    from demiflow.execution.contracts.dataflow import thaw_json
+    from demiflow.execution.worker.checkpoint_budget import work_snapshot_bounds
+    from demiflow.execution.checkpoint.coordinator import checkpoint_storage_bound
+    from demiflow.planning.dataflow_place import validate_physical_dataflow
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    with prepared(tmp_path, data.range(16).map(identity_row)) as execution:
+        graph, p = execution._graph, execution._physical
+        args = dict(exchanges=p.exchanges, splits=p.splits, policy=p.policy, bounds=p.bounds)
+        proof = work_snapshot_bounds(graph, p.stages, **args)
+        assert proof and sum(value.state_bytes for value in proof.values()) <= p.bounds.max_state_bytes
+        assert p.checkpoint_storage_bytes == checkpoint_storage_bound(graph, p.stages, **args)
+        stage = p.stages[1]
+        omitted = replace(stage, resident_bytes=1,
+            profile=replace(stage.profile, requests={**stage.profile.requests, 'memory_bytes': 1}))
+        with pytest.raises(DataflowError, match='capture/save memory'):
+            validate_physical_dataflow(graph, replace(p, stages=tuple(
+                omitted if value.stage_id == stage.stage_id else value for value in p.stages)))
+        # An unknown stateful image has the full original state ceiling. Its
+        # frontier and other works cannot be silently clipped into that sum.
+        target = next(node for node in graph.nodes if node.kind == 'transform')
+        changed = replace(target, kernel=replace(target.kernel,
+            configuration={**thaw_json(target.kernel.configuration), 'callable_scope': 'worker'}))
+        unknown = replace(graph, nodes=tuple(changed if node == target else node for node in graph.nodes))
+        assert checkpoint_storage_bound(unknown, p.stages, **args) is None
+        # P is not available for a natural completion's ordinary first put.
+        with pytest.raises(DataflowError, match='writer bounds'):
+            validate_physical_dataflow(graph, replace(p,
+                bounds=replace(p.bounds, max_spill_bytes=p.residency.required_spill_bytes)))
 
 
 def test_unknown_whole_generator_is_not_admitted_as_one_scalar_row(tmp_path):

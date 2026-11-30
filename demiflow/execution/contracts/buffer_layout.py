@@ -59,6 +59,11 @@ def layout_bytes(layout):
 
 @dataclass(frozen=True)
 class FrozenRowLayoutBound:
+    """Native wire metadata, resident metadata and complete backing ceilings.
+
+    encoded_bytes excludes the native body; metadata_bytes counts its closed
+    descriptor tree; backing_bytes retains the entire original owner.
+    """
     encoded_bytes: int
     metadata_bytes: int
     backing_bytes: int

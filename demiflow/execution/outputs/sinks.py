@@ -307,14 +307,14 @@ def publication_storage_bound(graph, stages, *, bounds):
 
     Original output bodies remain under their existing owners. Native targets
     own additional preparation and cannot obtain a guessed allowance here.
-    The current proof covers one original fully fused work; wider layouts need
-    their own enforced aggregate capture window before they can use this path.
+    One ordinary terminal partition has one writer even when upstream work is
+    placed elsewhere. Upstream channel/gap space belongs to its own owners.
     """
     from demiflow.execution.storage.block_capture import (
         forest_seal_storage_bound, record_tail_storage_bound,
     )
     from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES
-    if len(stages) != 1 or len(stages[0].partitions) != 1 or graph.jobs:
+    if graph.jobs:
         return None
     terminals = [node for node in graph.nodes if node.kind == 'terminal']
     ordinary = {'take', 'take_all', 'iter_rows', 'iter_batches', 'count', 'aggregate',
@@ -323,13 +323,35 @@ def publication_storage_bound(graph, stages, *, bounds):
             or any(n.kernel.kind == 'prompt' and n.kernel.configuration.get('response_format') == 'image'
                    for n in graph.nodes)):
         return None
+    owners = [stage for stage in stages if terminals[0].occurrence_id in stage.occurrences]
+    if len(owners) != 1 or len(owners[0].partitions) != 1:
+        return None
+    # These readers create no BlockPartition tag and these adapters preserve
+    # that fact. Project only this forest-cardinality fact into 14's query;
+    # runtime Bounds and business partition budgets are unchanged.
+    from dataclasses import replace
+    from demiflow.execution.contracts.dataflow_kinds import kinds_with
+    preserving = kinds_with('keeps_layout')
+    single_forest = all(node.kernel.kind in {'range', 'items'} if node.kind == 'source'
+        else node.kind == 'terminal' or node.kernel.kind in preserving for node in graph.nodes)
+    forest_bounds = replace(bounds, max_partitions=1) if single_forest else bounds
     # One frozen TerminalBlocks writer's bounded current tail and forest index,
     # one partition manifest, one publication
     # envelope, one existing native receipt with its atomic temporary. Schema
     # bytes use RecordSchemas' original bounded encoding if newly encountered.
-    return (record_tail_storage_bound(bounds=bounds) + forest_seal_storage_bound(bounds=bounds)
+    return (record_tail_storage_bound(bounds=bounds) + forest_seal_storage_bound(bounds=forest_bounds)
             + 2 * bounds.max_control_bytes
             + 2 * MAX_DOCUMENT_BYTES + min(65536, bounds.max_control_bytes, bounds.max_batch_bytes))
+
+
+def completion_business_minimum(*, bounds):
+    """Ordinary writer start, independent of a registered checkpoint P.
+
+    Worker completion and natural EOI use the original store.put path, whose
+    first staging request is min(max_bytes, 65536). This is a liveness minimum,
+    not a promise that an arbitrarily long retained result fits the run.
+    """
+    return min(bounds.max_spill_bytes, 65536)
 
 
 def prepare_sink_partition(records, *, spec: KernelSpec, services: RuntimeServices) -> ArtifactRef:

@@ -51,7 +51,7 @@ _MAX_PENDING_CUTS = 8
 
 
 def checkpoint_storage_bound(graph, stages, *, bounds, exchanges=(), residency=None,
-                             unconfirmed_window=None):
+                             unconfirmed_window=None, policy=None, splits=()):
     """Additional bytes for one genuinely capturable fully fused work.
 
     Every term belongs to an existing writer and format. This first executable
@@ -65,6 +65,29 @@ def checkpoint_storage_bound(graph, stages, *, bounds, exchanges=(), residency=N
     from demiflow.execution.contracts.record_codec import line_limit
     from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES
     from demiflow.execution.storage.staging import staging_growth_step
+    if len(stages) > 1:
+        from demiflow.execution.worker.checkpoint_budget import work_snapshot_bounds
+        if policy is None:
+            return None
+        works = work_snapshot_bounds(graph, stages, exchanges=exchanges,
+            splits=splits, policy=policy, bounds=bounds)
+        publication = publication_storage_bound(graph, stages, bounds=bounds)
+        if works is None or publication is None:
+            return None
+        # These are sums before any writer starts. The existing global state
+        # ceiling cannot be reused once per Worker or clipped after saving.
+        states = sum(value.state_bytes for value in works.values())
+        local = sum(value.local_bytes + 68 for value in works.values()) + 2
+        if states > bounds.max_state_bytes or local > bounds.max_state_bytes:
+            return None
+        channels = sum(value.channel_bytes for value in works.values())
+        gaps = sum(value.gap_bytes for value in works.values())
+        # All savers may coexist. Each original put retains its settled body
+        # and may request its next staging extent before settlement. Driver
+        # publication follows those savers, but using their sum is safe for
+        # both phases and includes atomic RecoveryImage/native-carrier copies.
+        staging = len(works) * staging_growth_step(bounds.max_spill_bytes)
+        return states + local + channels + gaps + publication + 2 * bounds.max_state_bytes + staging
     if (len(stages) != 1 or len(stages[0].partitions) != 1 or graph.jobs
             or set(stages[0].occurrences) != {node.occurrence_id for node in graph.nodes}):
         return None

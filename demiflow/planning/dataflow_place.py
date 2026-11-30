@@ -684,15 +684,19 @@ def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow)
     if physical.checkpoint_storage_bytes is not None:
         from demiflow.execution.compiler_support.capabilities import checkpoint_storage_requirement
         from demiflow.execution.compiler_support.capabilities import checkpoint_capture_memory
+        from demiflow.execution.compiler_support.capabilities import checkpoint_business_minimum
         expected = checkpoint_storage_requirement(graph, physical.stages, bounds=physical.bounds,
-            exchanges=physical.exchanges, residency=physical.residency)
+            exchanges=physical.exchanges, residency=physical.residency,
+            policy=physical.policy, splits=physical.splits)
         durable = sum(ex.storage_bytes for ex in physical.exchanges if ex.mode in _DURABLE_MODES)
         if (expected != physical.checkpoint_storage_bytes
                 or physical.residency.required_spill_bytes != durable + expected
-                or physical.residency.required_spill_bytes > physical.bounds.max_spill_bytes):
+                or physical.residency.required_spill_bytes + checkpoint_business_minimum(bounds=physical.bounds)
+                    > physical.bounds.max_spill_bytes):
             raise _error('INVALID_CONTRACT', 'Sealed checkpoint P differs from original writer bounds or spill decomposition')
         for stage in physical.stages:
-            memory = checkpoint_capture_memory(graph, stage, bounds=physical.bounds, splits=physical.splits)
+            memory = checkpoint_capture_memory(graph, stage, bounds=physical.bounds, splits=physical.splits,
+                stages=physical.stages, exchanges=physical.exchanges, policy=physical.policy)
             business = sum((stage.kernel_memory_bytes or {}).get(occ,
                 nodes[occ].kernel.profile.requests['memory_bytes']) for occ in stage.occurrences)
             if memory is None or min(stage.resident_bytes, stage.profile.requests['memory_bytes']) < business + memory.additional_bytes:
@@ -1426,8 +1430,9 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
     from demiflow.execution.compiler_support.capabilities import checkpoint_storage_requirement
     from demiflow.execution.compiler_support.capabilities import checkpoint_capture_memory
     checkpoint_bytes = checkpoint_storage_requirement(declared_graph, stages, bounds=bounds,
-        exchanges=exchanges, residency=residency)
-    checkpoint_memory = ([checkpoint_capture_memory(declared_graph, stage, bounds=bounds, splits=splits)
+        exchanges=exchanges, residency=residency, policy=policy, splits=splits)
+    checkpoint_memory = ([checkpoint_capture_memory(declared_graph, stage, bounds=bounds, splits=splits,
+                          stages=stages, exchanges=exchanges, policy=policy)
                           for stage in stages] if checkpoint_bytes is not None else [])
     if checkpoint_memory and all(value is not None for value in checkpoint_memory):
         stages = tuple(replace(stage,
@@ -1465,9 +1470,10 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
         for exchange in exchanges if exchange.mode == "finite_sealed"
     )
     if checkpoint_bytes is not None:
+        from demiflow.execution.compiler_support.capabilities import checkpoint_business_minimum
         required = residency.required_spill_bytes + checkpoint_bytes
-        if required > bounds.max_spill_bytes:
-            raise _error('RESOURCE_INFEASIBLE', 'Original spill plus next checkpoint P exceeds the storage budget')
+        if required + checkpoint_business_minimum(bounds=bounds) > bounds.max_spill_bytes:
+            raise _error('RESOURCE_INFEASIBLE', 'Original spill plus next checkpoint P and ordinary completion minimum exceed the storage budget')
         residency = replace(residency, required_spill_bytes=required)
     physical = PhysicalDataflow(
         schema=("demiflow.physical_dataflow.v6" if checkpoint_bytes is not None else

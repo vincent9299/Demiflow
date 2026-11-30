@@ -4,7 +4,8 @@ from __future__ import annotations
 VERSION = "demiflow_execution_capabilities_v1"
 
 
-def checkpoint_storage_requirement(graph, stages, *, bounds, exchanges=(), residency=None):
+def checkpoint_storage_requirement(graph, stages, *, bounds, exchanges=(), residency=None,
+                                   policy=None, splits=()):
     """Ask the checkpoint owner for a passive storage bound, or no proof.
 
     Only declared graph, placement and limits cross this compile boundary.
@@ -12,17 +13,28 @@ def checkpoint_storage_requirement(graph, stages, *, bounds, exchanges=(), resid
     """
     from demiflow.execution.checkpoint.coordinator import checkpoint_storage_bound
     return checkpoint_storage_bound(graph, stages, bounds=bounds,
-                                    exchanges=exchanges, residency=residency)
+        exchanges=exchanges, residency=residency, policy=policy, splits=splits)
 
 
-def checkpoint_capture_memory(graph, stage, *, bounds, splits):
+def checkpoint_capture_memory(graph, stage, *, bounds, splits, stages=(), exchanges=(), policy=None):
     """Ask the Worker owner for simultaneous capture/save space, or no proof.
 
     The original owner derives this from its formats and enforced windows;
     the compiler consumes the result without reaching live execution objects.
     """
     from demiflow.execution.worker.checkpoint_budget import capture_memory_bound
+    if len(stages) > 1 and policy is not None:
+        from demiflow.execution.worker.checkpoint_budget import work_snapshot_bounds
+        works = work_snapshot_bounds(graph, stages, exchanges=exchanges,
+            splits=splits, policy=policy, bounds=bounds)
+        return None if works is None else works[stage.stage_id].memory
     return capture_memory_bound(graph, stage, bounds=bounds, splits=splits)
+
+
+def checkpoint_business_minimum(*, bounds):
+    """Ask 12 for ordinary completion space, outside checkpoint authority."""
+    from demiflow.execution.outputs.sinks import completion_business_minimum
+    return completion_business_minimum(bounds=bounds)
 
 
 def check_action(kind, arguments=None):
