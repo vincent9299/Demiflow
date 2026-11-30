@@ -34,7 +34,8 @@ def compiled(workers=4, mode='process', *, streaming=False, dataset=None):
         dataset = dataset.map_async(lambda row: row, concurrency=1)
     action = RunAction(_CompileContext(), 'default-suffix', {})
     request = ActionRequest(kind='take_all', source=dataset._source, plan=dataset._plan,
-        arguments={}, sink=None, programs=(), provider='local', action=action)
+        arguments={'max_rows': 1_000_000, 'max_bytes': 1024**3},
+        sink=None, programs=(), provider='local', action=action)
     policy, bounds = resolve_runtime_policy({'max_active_workers': workers, 'worker_mode': mode}, {}, provider='local')
     from demiflow.planning.dataflow_budget import minimum_workspace_graph
     graph = minimum_workspace_graph(lower_action(request, bounds=bounds).graph, bounds)

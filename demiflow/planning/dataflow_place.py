@@ -128,17 +128,13 @@ def _is_multi_input(node) -> bool:
 
 def _replica_bounds(node, partitions: int, policy: RuntimePolicy) -> tuple[int, int, int]:
     kernel = node.kernel
-    pinned = (
-        kernel.state != "none"
-        or kernel.effect != "pure"
-        or node.kind == "terminal"
-        or kernel.kind in {"LimitOp", "RandomizeBlockOrderOp", "SortOp", "RandomShuffleOp",
-                           "RepartitionOp", "AggregateOp"}
-        or _is_multi_input(node)
-    )
-    if pinned:
-        # Stateful/effect/multi-input instances are never auto-scaled into a
-        # shared pool; model initialization must not be replicated.
+    if node.kind != 'source':
+        contract = kernel.configuration.get('execution_contract')
+        if (contract is None or not contract['row_local'] or contract['batch_membership'] != 'row'
+                or contract['state_ownership'] != 'none' or contract['instance_scope'] != 'work'
+                or kernel.effect not in ('pure', 'replayable_external')):
+            return 1, 1, 1
+    elif kernel.state != 'none' or kernel.effect != 'pure' or _is_multi_input(node):
         return 1, 1, 1
     ceiling = max(1, min(partitions, policy.max_replicas,
                          policy.max_active_workers or policy.max_replicas))

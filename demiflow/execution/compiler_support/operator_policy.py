@@ -97,13 +97,14 @@ def _json_fields(value, maximum):
 def _auto_json_eligible(owner):
     """Decide plain-data adaptability from type structure, without probing code."""
     cls = type(owner)
-    if cls.__getattribute__ is not object.__getattribute__:
+    if inspect.getattr_static(cls, '__getattribute__') is not object.__getattribute__:
         return False, "custom __getattribute__ requires a native state adapter"
-    if not any(isinstance(vars(k).get("__dict__"), types.GetSetDescriptorType)
-               for k in cls.__mro__):
+    classes = type.__getattribute__(cls, '__mro__')
+    if not any(isinstance(type.__getattribute__(k, '__dict__').get("__dict__"), types.GetSetDescriptorType)
+               for k in classes):
         return False, "auto_json requires a plain __dict__ instance; slots are unsupported"
-    for klass in cls.__mro__:
-        for name, attr in vars(klass).items():
+    for klass in classes:
+        for name, attr in type.__getattribute__(klass, '__dict__').items():
             if name in ("__dict__", "__weakref__"):
                 continue
             if isinstance(attr, property):
@@ -114,9 +115,16 @@ def _auto_json_eligible(owner):
                     or isinstance(attr, (classmethod, staticmethod)):
                 continue
             attr_type = type(attr)
-            if hasattr(attr_type, "__set__") or hasattr(attr_type, "__delete__"):
+            if any(inspect.getattr_static(attr_type, name, None) is not None for name in ("__set__", "__delete__")):
                 return False, "custom data descriptors require a native state adapter"
     return _json_fields(vars(owner), MAX_DOCUMENT_BYTES)
+
+
+def _declared_state_method(owner, name):
+    method = inspect.getattr_static(owner, name, None)
+    if type(method) in (classmethod, staticmethod):
+        method = method.__func__
+    return callable(method)
 
 
 def classify_operator_state(target, *, phase, ownership="none"):
@@ -132,8 +140,12 @@ def classify_operator_state(target, *, phase, ownership="none"):
         # the real instance is still verified after construction. Never built here.
         return StatePolicy("factory", _resolved_ownership("factory", ownership), True, None)
     owner = target.__self__ if inspect.ismethod(target) else target
-    snapshot = callable(getattr(owner, "snapshot_state", None))
-    restore = callable(getattr(owner, "restore_state", None))
+    if phase == 'declaration':
+        snapshot = _declared_state_method(owner, 'snapshot_state')
+        restore = _declared_state_method(owner, 'restore_state')
+    else:
+        snapshot = callable(getattr(owner, "snapshot_state", None))
+        restore = callable(getattr(owner, "restore_state", None))
     if snapshot and restore:
         return StatePolicy("hooks", _resolved_ownership("hooks", ownership), True, None)
     if snapshot != restore:

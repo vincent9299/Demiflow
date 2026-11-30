@@ -1,0 +1,94 @@
+"""The closed, passive execution facts of a sealed KernelSpec."""
+from collections.abc import Mapping
+
+from .dataflow_errors import DataflowError
+from .dataflow_kinds import binding_adapter_for
+
+
+EXECUTION_EFFECTS = frozenset({'pure', 'replayable_external', 'committing', 'unknown_replay_forbidden'})
+HISTORICAL_KERNEL_EFFECTS = EXECUTION_EFFECTS | {'journaled'}
+_FIELDS = frozenset({'row_local', 'batch_membership', 'state_ownership', 'instance_scope',
+    'input_distribution', 'field_lineage', 'output_cardinality', 'snapshot_mode', 'replay_equivalence'})
+_KEYS = ('execution_contract', 'ordered_output', 'binding_adapter')
+_INPUT_FIELDS = frozenset({'kind', 'keys', 'key_encoding_version', 'partition_function'})
+_DISTRIBUTIONS = ('unknown', 'single', 'hash', 'range', 'round_robin')
+
+
+def _text(value):
+    return type(value) is str and 0 < len(value) <= 256
+
+
+def _invalid(detail):
+    return DataflowError('INVALID_CONTRACT', 'Invalid sealed operator execution contract: ' + detail)
+
+
+def validate_execution_contract(spec):
+    """Validate the new facts if present, keeping old DTOs decodable for history."""
+    config = spec.configuration
+    if not any(key in config for key in _KEYS):
+        if spec.effect not in {'committing', 'replayable_external'}:
+            return
+        raise _invalid('new external effect lacks its original execution proof')
+    if not all(key in config for key in _KEYS) or spec.effect not in EXECUTION_EFFECTS:
+        raise _invalid('incomplete capability tuple or historical effect')
+    contract = config['execution_contract']
+    adapter = config['binding_adapter']
+    if (not isinstance(contract, Mapping) or set(contract) != _FIELDS
+            or type(config['ordered_output']) is not bool
+            or not isinstance(adapter, Mapping) or set(adapter) != {'adapter_id', 'version'}
+            or adapter != binding_adapter_for(spec.kind)):
+        raise _invalid('capability fields, ordered output or binding adapter')
+    row_local = contract['row_local']
+    membership = contract['batch_membership']
+    owner = contract['state_ownership']
+    lifetime = contract['instance_scope']
+    replay = contract['replay_equivalence']
+    snapshot = contract['snapshot_mode']
+    if (type(row_local) is not bool or membership not in ('row', 'fixed')
+            or owner not in ('none', 'partition', 'key', 'semantic_owner')
+            or lifetime not in ('work', 'instance', 'shared_owner')
+            or contract['output_cardinality'] not in ('one', 'at_most_one', 'bounded_many', 'unknown')
+            or snapshot not in ('none', 'quiescent', 'versioned', 'unsupported')
+            or replay not in ('exact', 'unproven')):
+        raise _invalid('unknown ownership, cardinality, snapshot or replay value')
+    if row_local and (membership != 'row' or owner != 'none' or spec.state != 'none'
+                      or len(spec.inputs) != 1 or spec.effect not in {'pure', 'replayable_external'}):
+        raise _invalid('row-local work requires a single independent row input')
+    if ((owner == 'none') != (snapshot == 'none')
+            or owner == 'none' and spec.state != 'none'
+            or spec.state == 'nonrecoverable' and snapshot != 'unsupported'
+            or lifetime == 'shared_owner' and owner != 'semantic_owner'):
+        raise _invalid('state, ownership, lifetime and snapshot facts disagree')
+    if lifetime == 'instance' or snapshot == 'versioned':
+        # No currently sealed adapter has demonstrated this lifetime or a
+        # versioned snapshot. A future adapter must add its frozen protocol.
+        raise _invalid('no versioned binding proves instance reuse or stable snapshots')
+    if replay == 'exact' and (spec.effect != 'pure' or owner != 'none'):
+        raise _invalid('effect or semantic state does not establish exact replay')
+
+    lineage = contract['field_lineage']
+    if lineage is not None and (not isinstance(lineage, Mapping) or
+            any(not _text(key) or not _text(value) for key, value in lineage.items())):
+        raise _invalid('field lineage is not an original column map')
+    distribution = contract['input_distribution']
+    if not isinstance(distribution, Mapping) or set(distribution) != {port.name for port in spec.inputs}:
+        raise _invalid('distribution must name exactly the declared input ports')
+    for requirement in distribution.values():
+        if not isinstance(requirement, Mapping) or set(requirement) != _INPUT_FIELDS:
+            raise _invalid('distribution fields')
+        kind = requirement['kind']
+        keys = requirement['keys']
+        keyed = kind in ('hash', 'range')
+        versions = (requirement['key_encoding_version'], requirement['partition_function'])
+        if (kind not in _DISTRIBUTIONS or not isinstance(keys, (list, tuple))
+                or any(not _text(key) for key in keys) or len(set(keys)) != len(keys)
+                or bool(keys) != keyed
+                or (not all(_text(value) for value in versions) if keyed else versions != (None, None))):
+            raise _invalid('distribution kind, keys or encoding')
+
+
+def require_execution_contract(graph):
+    """Reject active computation from a sealed graph without original facts."""
+    for node in graph.nodes:
+        if node.kind in {'transform', 'relational'} and 'execution_contract' not in node.kernel.configuration:
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Original graph lacks sealed operator execution capabilities')

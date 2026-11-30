@@ -82,8 +82,9 @@ def native_model_declaration(operation):
         validate_prompt_binding(operation, operation.config)
         # The execution occurrence supplies the per-node request namespace.
         return CallableSpec.create(PromptFactory, fn_constructor_args=(replace(operation, node_id=None), {}))
+    import types
     target = getattr(getattr(operation, 'callable', None), 'target', None)
-    actor = getattr(target, '__self__', target)
+    actor = target.__self__ if type(target) in (types.MethodType, types.BuiltinMethodType) else target
     from demiflow.data.plan import SaveLanceOp
     if type(operation) is SaveLanceOp:
         from demiflow.execution.native_queue.dataflow_stream_lance import StreamLanceFactory, declaration
@@ -91,7 +92,6 @@ def native_model_declaration(operation):
     # None and ordinary functions cannot be one of the exact native actor
     # classes below. Typed model operations retain their original fact guards,
     # including rejection of a forged function in place of their native actor.
-    import types
     if not isinstance(operation, EmbeddingMapOp) and (
             actor is None or type(actor) in (types.FunctionType, types.BuiltinFunctionType)):
         return None

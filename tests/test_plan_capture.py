@@ -165,7 +165,7 @@ def test_prompt_configuration_is_compiled_without_model_lifecycle(no_execution, 
     captured = capture_pipeline(entry, {})
     assert 'prompt' in kinds(captured)
     prompt = next(n for n in captured.compiled.graph.nodes if n.kernel.kind == 'prompt')
-    assert prompt.kernel.effect == 'journaled'
+    assert prompt.kernel.effect == 'replayable_external'
     view = build_logical_plan_view(captured.compiled.graph, declarations=captured.compiled.declarations)
     assert next(n for n in view['nodes'] if n['op_kind'] == 'prompt')['label'] == 'enrich'
 

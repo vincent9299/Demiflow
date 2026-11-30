@@ -192,6 +192,13 @@ def kind_records() -> Mapping[str, KindRecord]:
     return _KINDS
 
 
+def binding_adapter_for(kind):
+    """Return the frozen common adapter identity of this registered kernel."""
+    if kind in _KINDS:
+        return {'adapter_id': 'demiflow.operator.' + kind, 'version': '1'}
+    return None
+
+
 def kinds_with(role: str) -> frozenset:
     """The names of the kinds that have ``role``."""
     if role not in ROLES:

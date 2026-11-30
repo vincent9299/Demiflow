@@ -150,6 +150,9 @@ COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     _key('resource_budget', 'lowering', _mapping, 'sealed cumulative sender admission'),
     _key('material_output', 'lowering', _true, 'trusted adapter emits the common material sidecar'),
     _key('occurrence_id', 'capture', _text, 'the occurrence this kernel was captured as; equals the node identity'),
+    _key('execution_contract', 'lowering', _mapping, 'sealed operator execution capabilities'),
+    _key('ordered_output', 'lowering', _flag, 'original output ordering commitment'),
+    _key('binding_adapter', 'lowering', _mapping, 'trusted operator adapter identity and version'),
     _key('program', 'capture', _text, 'the occurrence whose sealed program this transform runs; equals the node identity'),
     _key('reducer_program', 'capture', _text, 'the occurrence whose sealed reducer a reduce node folds with'),
     _key('bulk_key_hydration', 'capture', _true, 'hydrate ordered surviving Lance row IDs in bounded batches'),
@@ -295,10 +298,13 @@ def _admitted(node) -> frozenset | None:
     kind = node.kernel.kind
     if node.kind == 'terminal':
         return TERMINAL_KEYS | {'occurrence_id', 'codec_min_bytes', 'publication_min_bytes'} | ({'sink_id'} if kind == 'fixed_dataset' else set())
+    contract = {'execution_contract', 'ordered_output', 'binding_adapter'}
     if node.kind in ('source', 'relational'):
         keys = SOURCE_KEYS.get(kind)
-        return None if keys is None else keys | {'occurrence_id', SCHEMA_KEY, 'graph_observe', 'codec_min_bytes'}
+        return None if keys is None else (keys | {'occurrence_id', SCHEMA_KEY, 'graph_observe', 'codec_min_bytes'}
+                                         | (contract if node.kind == 'relational' else set()))
     common = {'occurrence_id', 'program', 'codec_min_bytes', 'call_input_min_bytes', 'call_output_min_bytes'} | GRAPH_MARKS | SHARED_KEYS
+    common |= contract
     if kind in MODEL_KEYS:
         return MODEL_KEYS[kind] | common
     declared = declared_fields(kind)

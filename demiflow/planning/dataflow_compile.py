@@ -290,6 +290,13 @@ def compile_write(operation, *, program_ref, bounds):
                       output_bound_bytes=bounds.max_row_bytes, mergeable=False)
 
 
+def _with_operator_facts(kernel, *, operation=None, facts=None):
+    from demiflow.execution.compiler_support.operator_description import operator_execution_fields
+
+    fields, effect = operator_execution_fields(kernel, operation=operation, facts=facts)
+    return replace(kernel, configuration={**_plain(kernel.configuration), **fields}, effect=effect)
+
+
 def compile_kernel_spec(
     operation: LogicalOp, *, program_ref: ArtifactRef | None, bounds: Bounds
 ) -> KernelSpec:
@@ -316,46 +323,26 @@ def compile_kernel_spec(
     # Ray Data pool controls must not be silently discarded by this compiler.
     from ..data.native_options import validate_stream_native_options
     validate_stream_native_options(getattr(operation, 'native_options', None))
-    from demiflow.execution.operator_bindings.dataflow_model_factory import native_model_declaration
-    from demiflow.execution.compiler_support.dataflow_native import cache_runtime_state, declaration_lowering, model_variant, native_variant
-    native_declaration = native_model_declaration(operation)
-    # The compiler asks which declaration this is; the classes stay on the execution side.
-    model_kind = model_variant(native_declaration)
+    from demiflow.execution.compiler_support.dataflow_native import declaration_lowering
+    from demiflow.execution.compiler_support.operator_description import describe_operator
+
+    facts = describe_operator(operation, bounds=bounds)
     # A recognised model declaration is lowered by the function registered for it,
     # and a kind that registers its own lowering is lowered by that function. Both
     # are resolved from their registered symbols; neither module is named here.
-    declared = declaration_lowering(model_kind)
+    declared = declaration_lowering(facts['model'])
     if declared is not None:
-        return _lowering(declared)(operation, native_declaration, program_ref=program_ref, bounds=bounds)
+        selected = _lowering(declared)(operation, facts['declaration'], program_ref=program_ref, bounds=bounds)
+        return _with_operator_facts(selected, operation=operation, facts=facts)
     if definition.compiler_symbol != _GENERIC_LOWERING:
-        return _lowering(definition.compiler_symbol)(operation, program_ref=program_ref, bounds=bounds)
+        selected = _lowering(definition.compiler_symbol)(operation, program_ref=program_ref, bounds=bounds)
+        return _with_operator_facts(selected, operation=operation, facts=facts)
     traits = (_NATIVE_TRAITS if isinstance(operation, NativeOperation) else _TRAITS).get(kind)
     if traits is None:
         raise _error("UNSUPPORTED_CAPABILITY", "operator traits are not registered: " + kind)
     state, effect, role, mergeable = traits
-    declaration = getattr(operation, "callable", None)
-    if isinstance(declaration, CallableSpec):
-        import functools
-        import types
-        from demiflow.execution.compiler_support.operator_policy import classify_operator_state
-        target = declaration.target
-        if (type(target) is types.MethodWrapperType and target.__name__ == '__call__'
-                and type(target.__self__) is functools.partial):
-            target = target.__self__
-        while isinstance(target, functools.partial):
-            target = target.func
-        policy = classify_operator_state(target, phase="declaration")
-        state = {"function": "none", "factory": "auto_json", "auto_json": "auto_json",
-                 "hooks": "adapter", "unsupported": "nonrecoverable"}[policy.mode]
-        if policy.mode == 'function':
-            from demiflow.execution.compiler_support.operator_policy import function_residency_kind
-            state = function_residency_kind(declaration.target, call_args=declaration.call_args,
-                                            call_kwargs=declaration.call_kwargs)
-        elif model_kind == 'cache':
-            if cache_runtime_state(declaration) is not None:
-                # The wrapper's hooks do not make unadapted nested callback
-                # state safe to park and reconstruct within the same attempt.
-                state = 'nonrecoverable'
+    if facts['state'] is not None:
+        state = facts['state']
         if state != "none":
             mergeable = False
     # Semantic descriptions are for identity, not executable parameters. The
@@ -375,7 +362,7 @@ def compile_kernel_spec(
         configuration[SHUFFLE_ORDER_FIELD] = SHUFFLE_ORDER_VERSION
     # Ordinary CPU kernels do not use native services. Importing every native
     # adapter here initializes Lance/Arrow and model modules even for a map.
-    variant = native_variant(operation, native_declaration, bounds=bounds)
+    variant = facts['variant']
     if variant is not None:
         configuration.update(variant.configuration)
         if variant.name in _VARIANT_TRAITS:
@@ -394,7 +381,7 @@ def compile_kernel_spec(
     profile = default_profile(operation, bounds=bounds, state=state)
     if profile.requests.get("accelerators"):
         role, mergeable = "gpu", False
-    return KernelSpec(
+    kernel = KernelSpec(
         kind=kind,
         implementation_ref=program_ref,
         configuration=configuration,
@@ -406,6 +393,7 @@ def compile_kernel_spec(
         output_bound_bytes=bounds.max_row_bytes,
         mergeable=mergeable,
     )
+    return _with_operator_facts(kernel, operation=operation, facts=facts)
 
 
 def expand_relational_inputs(
@@ -664,6 +652,8 @@ class _Capture:
                   arguments: Mapping[str, Any], code_identity: Mapping[str, Any],
                   program_ref: ArtifactRef | None) -> int:
         self._check_node_budget()
+        if kind in {'transform', 'relational'} and 'execution_contract' not in kernel.configuration:
+            kernel = _with_operator_facts(kernel)
         index = len(self.nodes)
         occurrence = _hash(["dataflow-occurrence-v3", self.request.action.action_id, index])
         configuration = _plain(kernel.configuration)
@@ -817,7 +807,7 @@ class _Capture:
             if kernel.kind == 'MapBatchesOp' and not kernel.configuration.get('batch_size'):
                 default_batch = self.defaults.map_batch_size
                 if default_batch is not None:
-                    kernel = replace(kernel, configuration={**dict(kernel.configuration),
+                    kernel = replace(kernel, configuration={**_plain(kernel.configuration),
                         'default_batch_size': int(default_batch)})
             if kernel.configuration.get('completion_barrier') == 'ordered_fixed_write':
                 kernel = replace(kernel, configuration={**_plain(kernel.configuration),
@@ -825,7 +815,7 @@ class _Capture:
             if kernel.kind == 'RandomShuffleOp' and kernel.configuration.get('num_blocks') is None:
                 partitions = self.defaults.partitions
                 if partitions is not None:
-                    kernel = replace(kernel, configuration={**dict(kernel.configuration),
+                    kernel = replace(kernel, configuration={**_plain(kernel.configuration),
                         'num_blocks': int(partitions)})
             if kernel.kind == 'RepartitionOp':
                 config = kernel.configuration

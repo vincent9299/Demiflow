@@ -90,7 +90,7 @@ def capture_predict(capture, operation, holdout, path):
                  "predict_input_schema": prediction_columns(operation.inputs, predictor.input_schema),
                  "predict_model_format": recipe.model_format,
                  "predict_output_schema": _plain(predictor.output_schema)}
-        member = replace(kernel, configuration={**kernel.configuration, **facts}, mergeable=False)
+        member = replace(kernel, configuration={**_plain(kernel.configuration), **facts}, mergeable=False)
         index = capture._add_node("transform", member, _plain(member.configuration), {}, identity, None)
         capture._remember_codec_window(index, batch)
         occurrence = capture.nodes[index].occurrence_id
