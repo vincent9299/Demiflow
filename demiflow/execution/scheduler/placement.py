@@ -43,7 +43,7 @@ def _grant_bytes(document_value: dict) -> bytes:
 class DataflowScheduler:
     def __init__(self, physical: PhysicalDataflow, *, resources: ResourceManager, sealed=None, placements=None,
                  publication_reservation=None, hosts=(), bounds=None, policy=None, scope_id=None,
-                 action_id=None) -> None:
+                 action_id=None, execution_shares=None) -> None:
         if not isinstance(physical, PhysicalDataflow):
             raise DataflowError("INVALID_CONTRACT", "scheduler requires a sealed PhysicalDataflow")
         if resources is None:
@@ -109,6 +109,14 @@ class DataflowScheduler:
         # the content identity, the driver reconciles it with the stored ref.
         self.grants: dict[str, bytes] = {}
         self.grant_refs: dict[str, ArtifactRef] = {}
+        self._execution_shares = execution_shares
+        if execution_shares is not None:
+            from .execution_shares import ExecutionShareState
+
+            if type(execution_shares) is not ExecutionShareState:
+                raise DataflowError('INVALID_CONTRACT', 'Scheduler requires the original execution share authority')
+            run_id, attempt, fence = self._owner_binding()
+            execution_shares.check_action(action_id, physical, run_id=run_id, quota_epoch=attempt, fence=fence)
 
     # -- resource binding -------------------------------------------------
     def _owner_binding(self) -> tuple[str, int, str]:
@@ -245,9 +253,43 @@ class DataflowScheduler:
         return resident + reserved <= self._resident_budget
 
     def _feasible(self, work: ReadyWork) -> bool:
+        if (self._execution_shares is not None and not self._execution_shares.can_reserve_progress(
+                self._action_id, self._execution_cohorts((work.stage_id,)))):
+            return False
         if self._reusable_lease(work) is not None:
             return True
         return self._can_allocate(work)
+
+    def _execution_cohorts(self, stages):
+        return self._execution_shares.stage_cohorts(self._action_id, tuple(stages))
+
+    def _reserve_execution_progress(self, stages):
+        if (self._execution_shares is not None and not self._execution_shares.reserve_progress(
+                self._action_id, self._execution_cohorts(stages))):
+            raise DataflowError('CAPACITY_PENDING', 'Original execution progress capacity is in use', retryable=True)
+
+    def _release_inactive_execution_progress(self):
+        if self._execution_shares is None:
+            return
+        # An admitted worker may not have sent its first share request yet.
+        # Preserve its cohort from the scheduler's original work/lease facts,
+        # not just the share table's observed callers.
+        active = {work.stage_id for work, _, _ in self._work_assignments.values()}
+        active.update(work.stage_id for work in self._ready)
+        active.update(lease.stage_id for allocation, lease in self.leases.items()
+                      if allocation not in self._released_works and allocation not in self._retirements)
+        if self._pending_apply is not None:
+            active.add(self._pending_apply[0].stage_id)
+        held = set(self._execution_cohorts(active))
+        for cohort in self._execution_cohorts(self._stages):
+            if cohort not in held:
+                self._execution_shares.release_progress(self._action_id, (cohort,))
+
+    def _confirm_execution_scope_exit(self):
+        if self._execution_shares is not None:
+            for lease in self.leases.values():
+                self._execution_shares.confirm_holder_exit((lease.allocation_id, lease.boot_id))
+            self._execution_shares.release_progress(self._action_id, self._execution_cohorts(self._stages))
 
     def _can_allocate(self, work: ReadyWork) -> bool:
         if self._pending_apply is not None:
@@ -444,6 +486,7 @@ class DataflowScheduler:
         stage = self._stages.get(work.stage_id)
         if stage is None or work.partition_id not in stage.partitions:
             raise DataflowError("INVALID_CONTRACT", "unknown stage/partition")
+        self._reserve_execution_progress((work.stage_id,))
         run_id, attempt, fence = self._owner_binding()
         placement = self._allocation_by_operation.get(work.operation_id)
         allocation_id = None
@@ -563,6 +606,9 @@ class DataflowScheduler:
             raise DataflowError('FENCED', 'Work already has an assignment or release')
         if not self._matches_running_worker(current, self._observation(lease.allocation_id), work_authority=True):
             raise DataflowError('FENCED', 'Work has no current running physical allocation')
+        self._reserve_execution_progress((work.stage_id,))
+        if self._execution_shares is not None:
+            self._execution_shares.admit_holder(self._action_id, lease.allocation_id, lease.boot_id)
         self._assignment_epoch += 1
         if self._assignment_epoch >= 2**63:
             raise DataflowError('BUDGET_EXCEEDED', 'Work assignment epoch exhausted')
@@ -573,6 +619,8 @@ class DataflowScheduler:
     def close(self, *, deadline_ms: int) -> None:
         if self._closed:
             return
+        if self._execution_shares is not None:
+            self._execution_shares.stop_action(self._action_id)
         _, _, fence = self._owner_binding()
         try:
             if self._pending_apply is not None or self._pending_retirement is not None:
@@ -588,6 +636,7 @@ class DataflowScheduler:
             try:
                 self._retire_after_close_failure(deadline_ms=deadline_ms)
                 self._physical_exit_confirmed = True
+                self._confirm_execution_scope_exit()
             except Exception as cleanup:
                 failure.add_note("Owned worker retirement also failed: " + str(cleanup))
             raise
@@ -604,6 +653,7 @@ class DataflowScheduler:
                 self._allocation_by_work.clear()
                 self._closed = True
                 self._physical_exit_confirmed = True
+                self._confirm_execution_scope_exit()
                 return
             if time.monotonic() >= deadline:
                 raise DataflowError("DEADLINE_EXCEEDED", "worker exit remains unconfirmed")
@@ -666,6 +716,10 @@ class DataflowScheduler:
             raise DataflowError('FENCED', 'Work release does not own an occupied logical slot')
         if len(self._released_for_phase) >= self._bounds.max_partitions:
             raise DataflowError('BUDGET_EXCEEDED', 'Unacknowledged work releases exceed the partition budget')
+        if self._execution_shares is not None:
+            lease = self.leases[allocation]
+            self._execution_shares.complete_work((allocation, lease.boot_id),
+                work_id=work_id, assignment_epoch=assignment_epoch)
         self._released_works[allocation] = released
         self._released_for_phase.add(work_id)
         del self._work_assignments[allocation]
@@ -678,6 +732,7 @@ class DataflowScheduler:
                 or len(set(members)) != len(members) or self._allocation_by_work.keys() & set(members)):
             raise DataflowError('INVALID_CONTRACT', 'Phase ACK does not match released logical work')
         self._released_for_phase.difference_update(members)
+        self._release_inactive_execution_progress()
 
     @property
     def physical_exit_confirmed(self):
@@ -722,6 +777,9 @@ class DataflowScheduler:
             observation = self._observation(allocation_id)
             if (observation is not None and observation.get('cleanup') == 'CONFIRMED'
                     and observation.get('boot_id') in (None, self.leases[allocation_id].boot_id)):
+                if self._execution_shares is not None:
+                    self._execution_shares.confirm_holder_exit(
+                        (allocation_id, self.leases[allocation_id].boot_id))
                 self._resident_used -= self._resident_by_allocation.pop(allocation_id, 0)
                 assignment = self._work_assignments.pop(allocation_id, None)
                 if assignment is not None:
@@ -769,3 +827,4 @@ class DataflowScheduler:
         self.grant_refs.pop(allocation, None)
         self.grants.pop(allocation, None)
         self.grant_refs.pop(allocation, None)
+        self._release_inactive_execution_progress()
