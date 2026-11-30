@@ -19,6 +19,7 @@ from demiflow.forge.runtime.sandbox.policy import (
     default_private_read_paths as _host_private_read_paths,
     development_read_scope as _development_read_scope,
 )
+from demiflow.forge.runtime.sandbox.sandbox import link_resolves_inside as _link_resolves_inside
 from .contracts import (
     AgentEvent,
     CleanupStatus,
@@ -129,6 +130,11 @@ def is_session_helper_symlink(
     return False
 
 
+def is_session_contained_link(home: Path, link: Path) -> bool:
+    """Whether a link in a session's private HOME resolves inside that HOME, aliasing nothing outside it."""
+    return _link_resolves_inside(home, link)
+
+
 __all__ = [
     'AgentEvent',
     'CleanupStatus',
@@ -141,6 +147,7 @@ __all__ = [
     'TurnResult',
     'all_session_private_paths',
     'host_private_read_paths',
+    'is_session_contained_link',
     'is_session_helper_symlink',
     'list_session_agents',
     'model_channel_readiness',

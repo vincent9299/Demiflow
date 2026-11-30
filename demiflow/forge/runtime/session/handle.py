@@ -38,6 +38,7 @@ from demiflow.forge.runtime.sandbox import (
     build_development_sandbox_spec,
     build_review_sandbox_spec,
     default_runtime_paths,
+    link_resolves_inside,
     model_channel_capabilities,
     proxy_environment,
 )
@@ -769,7 +770,8 @@ class _ManagedAgentSession(ManagedSession):
 
 
 def _validate_agent_home(home: Path, adapter: AgentAdapter, executable: str | None) -> None:
-    """Reject untrusted symlinks or special files in a persistent agent HOME before adapter preparation."""
+    """Reject links leaving a persistent agent HOME (except the adapter's own helpers) and special files
+    before adapter preparation."""
     info = home.lstat()
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
         raise ValueError('Provider private HOME contains a link alias or non-directory')
@@ -787,6 +789,8 @@ def _validate_agent_home(home: Path, adapter: AgentAdapter, executable: str | No
                 child = Path(entry.path)
                 rel = child.relative_to(home)
                 if stat.S_ISLNK(st.st_mode):
+                    if link_resolves_inside(home, child):
+                        continue
                     target = child.readlink()
                     resolved_target = (child.parent / target).resolve(strict=False)
                     if not adapter.is_internal_helper_symlink(rel, resolved_target, executable):

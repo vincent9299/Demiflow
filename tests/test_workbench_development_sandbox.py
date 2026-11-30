@@ -370,6 +370,85 @@ def test_untrusted_home_link_poison_is_rejected_before_trusted_adapter(scope, tm
     assert (secret / 'receipt').read_text() == 'authoritative-preserved'
 
 
+def _pytest_like_home_links(home):
+    """What pytest leaves under TMPDIR (= the private HOME): absolute, relative and dangling links, all inside."""
+    runs = home / 'pytest-of-agent'
+    (runs / 'pytest-0' / 'test_case0').mkdir(parents=True)
+    (runs / 'pytest-current').symlink_to(runs / 'pytest-0', target_is_directory=True)
+    (runs / 'pytest-0' / 'test_casecurrent').symlink_to('test_case0', target_is_directory=True)
+    (runs / 'pytest-stale').symlink_to(runs / 'pytest-9', target_is_directory=True)
+    return runs
+
+
+def test_home_links_that_stay_inside_home_admit_launch_and_reopen(scope, monkeypatch):
+    from demiflow.forge.runtime.agents import AgentAdapter, AgentCapabilities, registry as agents_registry
+    from demiflow.forge.runtime.session import SessionOptions, open_session
+
+    spec, source, _, secret = scope
+    runs = _pytest_like_home_links(Path(spec.private_home))
+    # A scoped launch (read-only and compaction sessions) checks every writable tree, HOME included.
+    result = run_code(spec, source, r"""
+import json,os,sys
+print(json.dumps({'current':os.path.realpath(sys.argv[1])}))
+""", runs / 'pytest-current')
+    assert result['current'] == os.path.realpath(runs / 'pytest-0')
+
+    class _ReachedAdapter(AgentAdapter):
+        name = 'reached_spy'
+        capabilities = AgentCapabilities()
+
+        def validate_installation(self, config):
+            return {'agent': self.name}
+
+        def prepare_launch(self, *args, **kwargs):
+            raise LookupError('HOME validation passed')
+
+        def create_driver(self, *args, **kwargs):
+            raise AssertionError('unreachable')
+
+    monkeypatch.setitem(agents_registry._ADAPTERS, 'reached_spy', _ReachedAdapter())
+    with pytest.raises(LookupError, match='HOME validation passed'):
+        open_session(SessionOptions(
+            project_root=source,
+            mode='restricted',
+            agent='reached_spy',
+            agent_config={'_session_home': spec.private_home, 'executable': sys.executable},
+        ))
+    assert (secret / 'receipt').read_text() == 'authoritative-preserved'
+
+
+@pytest.mark.parametrize('escape', ['absolute', 'climb', 'through_link', 'sibling_prefix', 'loop'])
+def test_home_links_that_leave_home_are_still_rejected(scope, escape):
+    from demiflow.forge.runtime.sandbox.sandbox import link_resolves_inside, specification
+
+    spec, source, _, secret = scope
+    home = Path(spec.private_home)
+    nested = home / 'd1' / 'd2'
+    nested.mkdir(parents=True)
+    (home / 'inside').mkdir()
+    sibling = home.parent / (home.name + '-sibling')
+    sibling.mkdir()
+    link = nested / 'escape'
+    if escape == 'absolute':
+        link.symlink_to(secret, target_is_directory=True)
+    elif escape == 'climb':
+        link.symlink_to(os.path.relpath(secret, nested), target_is_directory=True)
+    elif escape == 'through_link':
+        # Spelled inside HOME (d1/d2/hop/../../control normalizes to d1/control), but `hop` names HOME/inside,
+        # so the kernel climbs from there: inside -> HOME -> the fixture root -> control.
+        (nested / 'hop').symlink_to(home / 'inside', target_is_directory=True)
+        link.symlink_to('hop/../../' + secret.name, target_is_directory=True)
+        assert os.path.realpath(link) == os.path.realpath(secret)
+    elif escape == 'sibling_prefix':
+        link.symlink_to(sibling, target_is_directory=True)
+    else:
+        (nested / 'other').symlink_to('escape')
+        link.symlink_to('other')
+    assert not link_resolves_inside(home, link)
+    with pytest.raises(ValueError, match='Writable tree contains a link alias'):
+        specification(spec, [PYTHON, '-I', '-c', 'pass'], {'PATH': '/usr/bin:/bin'}, str(source))
+
+
 def test_private_disk_budget_terminates_the_owned_domain(scope):
     spec, source, _, _ = scope
     spec = dataclasses.replace(spec, private_bytes=1024)
