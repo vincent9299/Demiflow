@@ -307,6 +307,7 @@ def invoke_unary(
                   "prompt", "agent", "fetch", "document", "VectorSearchOp", "SearchWebOp",
                   "RegisterDocumentsOp", "ReadDocumentsOp"):
         import time
+        one_row = kind in ('MapOp', 'BoundMapOp') and cfg.get('row_result') == 'mapping'
         started, miss = time.perf_counter_ns(), None
         try:
             try:
@@ -316,7 +317,7 @@ def invoke_unary(
                 if miss is None:
                     raise
                 return
-            if result is None:
+            if result is None and not one_row:
                 miss = 'drop'
         finally:
             if observe is not None:
@@ -325,6 +326,11 @@ def invoke_unary(
                 and not isinstance(result, Mapping)):
             from demiflow.execution.contracts.recovery_contract import RecoveryContractError
             raise RecoveryContractError('Task map must preserve exactly one row')
+        if one_row:
+            from demiflow.operators.arrow_batches import map_row
+
+            yield output_record(record.record_id, position, map_row(result), sequence, services)
+            return
         if result is None:
             return
         rows = (result,) if isinstance(result, Mapping) else result

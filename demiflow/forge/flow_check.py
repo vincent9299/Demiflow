@@ -1272,14 +1272,14 @@ class FlowChecker:
                         "callable_scope",
                     )
                 )
-                if lifecycle and not streaming_options:
+                if lifecycle and not (streaming_options or kind == 'map' and description['async']):
                     self.fail(
                         "OP-07",
                         "Lifecycle hooks require the native streaming actor protocol",
                         node,
                         module,
                     )
-                if description["async"] and sem["execution"] != "stream":
+                if description["async"] and kind != 'map' and sem["execution"] != "stream":
                     self.fail(
                         "OP-02",
                         "Synchronous node cannot accept an async callable",

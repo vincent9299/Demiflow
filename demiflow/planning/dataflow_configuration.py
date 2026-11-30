@@ -52,7 +52,7 @@ STAGES = ('capture', 'graph', 'budget', 'final')
 # or future 'invariant' category. The shape predicates remain in COMPILER_KEYS.
 _REJECT_BINDINGS = frozenset({'occurrence_binding', 'program_binding', 'terminal_kind'})
 _REJECT_SHAPES = frozenset({'actor_binding_version', 'occurrence_id', 'program',
-    'publication_workspace', 'task_batch_rows', 'task_group', 'task_origin', 'terminal_memory'})
+    'publication_workspace', 'row_result', 'task_batch_rows', 'task_group', 'task_origin', 'terminal_memory'})
 _NEW = object()
 _HISTORY_REVALIDATION = object()
 
@@ -160,6 +160,7 @@ COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     _key('task_origin', 'capture', _flag, 'whether this kernel started its task group'),
     _key('shuffle_order_version', 'lowering', _text, 'shuffle formula of a newly compiled random_shuffle; absent in older sealed plans'),
     _key('streaming_map', 'lowering', _true, 'the map declared stream options and runs as a streaming actor'),
+    _key('row_result', 'lowering', lambda value: value == 'mapping', 'a standard map returns a single row mapping'),
     _key('callable_scope', 'lowering', _text, 'stream option: one callable per stage or per worker'),
     _key('native_operation', 'lowering', lambda v: _text(v) and v in NATIVE_OPERATIONS, 'the service a recognised declaration performs'),
     _key('native_key', 'lowering', _text, 'declaration key of an acquire or search service'),
@@ -194,7 +195,8 @@ COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
 
 # Stream options are copied onto a map that declares them; on the operations that
 # declare the same names as fields they are ordinary declaration keys.
-STREAM_KEYS = frozenset({'streaming_map', 'concurrency', 'callable_scope', 'execution', 'queue_depth', 'catch'})
+STREAM_KEYS = frozenset({'streaming_map', 'concurrency', 'callable_scope', 'execution', 'queue_depth', 'catch',
+                         'row_result', 'hard_timeout'})
 VARIANT_KEYS = frozenset({'native_operation', 'native_key'})
 GRAPH_MARKS = frozenset({'graph_route', 'graph_reader', 'graph_observe', 'graph_private_tag', 'graph_literal_prefix'})
 SHARED_KEYS = frozenset({'actor_binding_version', 'actor_recovery_rows', 'shared_actor'})

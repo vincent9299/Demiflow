@@ -182,7 +182,10 @@ def operation_facts(operation):
             arguments.update(inputs=dict(operation.inputs), output=operation.output,
                              outputs=dict(operation.outputs) if operation.outputs is not None else None)
         if operation.stream_options is not None:
-            arguments.update({f.name: getattr(operation.stream_options, f.name) for f in fields(ops.MapStreamOptions)})
+            for field in fields(ops.MapStreamOptions):
+                value = getattr(operation.stream_options, field.name)
+                if value is not None or field.name not in ('row_result', 'hard_timeout'):
+                    arguments[field.name] = value
             arguments["catch"] = _catch_facts(arguments["catch"])
             arguments["queue_depth"] = arguments["queue_depth"] or arguments["concurrency"]
     elif kind in {"async_map", "batch_map"}:

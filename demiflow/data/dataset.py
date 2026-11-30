@@ -382,20 +382,21 @@ class Dataset:
         catch: Optional[tuple] = None,
         label: Optional[str] = None,
         callable_scope: Optional[str] = None,
+        hard_timeout: Optional[float] = None,
     ) -> "Dataset":
-        """Append a synchronous Python row transformation and optional stream policy.
+        """Append a synchronous or asynchronous one-row transformation.
 
         Without ``inputs``, ``fn`` receives the complete row mapping and its
         returned mapping becomes the complete output row. With ``inputs``, the
-        mapping direction is callable argument name to Dataset row field name;
-        existing fields are preserved. ``output`` stores the complete callable
+        mapping direction is callable argument name to Dataset row field name.
+        The returned mapping is the complete row unless a field projection is
+        declared. ``output`` stores the complete callable
         return value in one row field. ``outputs`` maps callable return keys to
         destination row fields. Use at most one of ``output`` and ``outputs``.
         Demiflow plans worker resources and parallelism at action time.
 
-        map accepts a synchronous callable; map_async accepts synchronous or
-        asynchronous callables. Local and Ray Core use the same dataflow runtime
-        for lazy iteration, materialization and run_stream(). Explicit stream
+        Local and Ray Core use the same dataflow runtime for lazy iteration and
+        materialization. Explicit stream
         options belong to the operator and are checked against the action's
         capabilities and budgets. Worker placement and bounded handoff are
         chosen from the complete plan. Resource-only backend options remain
@@ -413,8 +414,7 @@ class Dataset:
 
         Concurrent output is unordered. catch only accepts Exception subclasses;
         listed row errors are dropped and counted, other errors stop the stream.
-        This API does not add operator checkpoint or hard_timeout support; the
-        existing run_stream(checkpoint=...) sink recovery remains available.
+        An asynchronous inline callable may use ``hard_timeout``.
         Queues bound row counts, not payload bytes or arbitrary callback memory.
         See docs/streaming-map.md for lifecycle, resource and replay contracts.
         """
@@ -426,11 +426,14 @@ class Dataset:
             fn_constructor_kwargs=fn_constructor_kwargs,
         )
         native_options = parse_native_options(backend_options, family="row_transform")
+        from .plan import is_async_callable
         values = dict(concurrency=concurrency, queue_depth=queue_depth, execution=execution,
-                      catch=catch, label=label, callable_scope=callable_scope)
+                      catch=catch, label=label, callable_scope=callable_scope, hard_timeout=hard_timeout)
         stream_options = None
-        if any(value is not None for value in values.values()):
-            stream_options = MapStreamOptions(**{key: value for key, value in values.items() if value is not None})
+        if (any(value is not None for value in values.values()) or is_async_callable(spec.target)
+                or inputs is not None and output is None and outputs is None):
+            stream_options = MapStreamOptions(row_result='mapping',
+                **{key: value for key, value in values.items() if value is not None})
             stream_options.validate_callable(spec)
             from .native_options import validate_stream_native_options
             validate_stream_native_options(native_options)

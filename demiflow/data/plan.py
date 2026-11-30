@@ -11,6 +11,7 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 import inspect
 import copy
+import math
 import uuid
 from ..operator_llm.model import PromptPack
 from dataclasses import dataclass, field
@@ -81,6 +82,8 @@ class MapStreamOptions:
     catch: Tuple[type[Exception], ...] = ()
     label: str | None = None
     callable_scope: str = "stage"
+    row_result: str | None = None
+    hard_timeout: float | None = None
 
     def __post_init__(self):
         for name in ("concurrency", "queue_depth"):
@@ -99,13 +102,29 @@ class MapStreamOptions:
             not isinstance(exc, type) or not issubclass(exc, Exception) for exc in self.catch
         ):
             raise TypeError("map catch must be a tuple of Exception classes; cancellation is never caught")
+        if self.row_result not in (None, 'mapping'):
+            raise ValueError('map must declare mapping row results')
+        if self.hard_timeout is not None and (type(self.hard_timeout) not in (int, float)
+                or not math.isfinite(self.hard_timeout) or self.hard_timeout <= 0):
+            raise ValueError('map hard_timeout must be finite and positive')
 
     def validate_callable(self, spec):
         if self.callable_scope == "worker" and not spec.is_class:
             raise TypeError("map callable_scope='worker' requires a callable class and fn_constructor_args/kwargs")
-        target = spec.target
-        if inspect.iscoroutinefunction(target) or inspect.iscoroutinefunction(getattr(target, '__call__', None)):
-            raise TypeError("map requires a synchronous callable; use map_async for async work")
+        asynchronous = is_async_callable(spec.target)
+        if asynchronous and (self.execution == 'thread' or self.row_result is None):
+            raise TypeError('map thread and legacy synchronous execution require a synchronous callable')
+        if self.hard_timeout is not None and (self.execution == 'thread' or not asynchronous):
+            raise ValueError('map hard_timeout requires an asynchronous inline callable')
+
+
+def is_async_callable(target) -> bool:
+    """Inspect a declaration without invoking an instance descriptor."""
+    owner = target if inspect.isclass(target) else type(target)
+    call = inspect.getattr_static(owner, '__call__', None)
+    if type(call) in (staticmethod, classmethod):
+        call = call.__func__
+    return inspect.iscoroutinefunction(target) or inspect.iscoroutinefunction(call)
 
 
 @dataclass(frozen=True)
@@ -432,7 +451,7 @@ class BoundCallable:
         from .runtime_contract import validator
         self._validation = validator(self._fn, operation.callable.runtime_contract)
 
-    def __call__(self, row: Mapping[str, Any]) -> dict[str, Any]:
+    def __call__(self, row: Mapping[str, Any]):
         if not isinstance(row, Mapping):
             raise TypeError(f"{self._operation.callable.name}: field-bound map expects a mapping row")
         kwargs = {}
@@ -450,12 +469,21 @@ class BoundCallable:
         if self._validation is not None:
             self._validation.inputs(args, kwargs)
         result = self._fn(*args, **kwargs)
-        if self._validation is not None:
-            result = self._validation.output(result)
-        if self._operation.stream_options is not None and inspect.isawaitable(result):
+        options = self._operation.stream_options
+        if options is not None and inspect.isawaitable(result):
+            if options.row_result == 'mapping' and options.execution != 'thread':
+                async def project_completed():
+                    return self._project(row, await result)
+
+                return project_completed()
             if inspect.iscoroutine(result):
                 result.close()
-            raise TypeError('map synchronous callable returned an awaitable; use map_async')
+            raise TypeError('sealed synchronous map callable returned an awaitable')
+        return self._project(row, result)
+
+    def _project(self, row, result):
+        if self._validation is not None:
+            result = self._validation.output(result)
         if self._operation.output is not None:
             return {**row, self._operation.output: result}
         if self._operation.outputs is not None:
@@ -471,6 +499,10 @@ class BoundCallable:
                     )
                 updates[row_field] = result[result_key]
             return {**row, **updates}
+        if self._operation.stream_options is not None and self._operation.stream_options.row_result == 'mapping':
+            if not isinstance(result, Mapping):
+                raise TypeError(f'{self._operation.callable.name}: field-bound map must return a mapping row')
+            return dict(result)
         if result is not None:
             raise TypeError(
                 f"{self._operation.callable.name}: field-bound map without output(s) must return None"
