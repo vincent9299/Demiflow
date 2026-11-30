@@ -268,6 +268,14 @@ class _SpoolPort:
             self._borrowed_proofs.clear()
         self._count += entry['rows']
 
+    def whole_seal(self):
+        if not self._eoi or self._pending or self._refs or not self._borrowed:
+            raise _err('INVALID_CONTRACT', 'Whole write requires a completed finite exchange')
+        distinct = {item['input']['seal_ref'] for item in self._borrowed}
+        if len(distinct) != 1:
+            raise _err('FENCED', 'Whole write input spans different finite seals')
+        return next(iter(distinct))
+
     def records(self) -> Iterator[Record]:
         return _SpoolRecords(self)
 
@@ -1343,6 +1351,14 @@ class OperatorKernel:
                         records.close()
                     finally:
                         order_iterator.close()
+        elif kind == 'WriteOp':
+            from contextlib import closing
+            from demiflow.execution.outputs.write_operator import submit_write
+
+            port = self._ports[self._port_order[0]]
+            submit_write(self._spec, port.whole_seal(), services=self._services, ordinal=0)
+            with closing(port.records()) as records:
+                yield from self._emit(records)
         elif kind == 'AggregateOp':
             from demiflow.execution.kernels.aggregate import finish_aggregate
             yield from self._emit(iter((finish_aggregate(self._ports['main'], spec=self._spec, services=services),)))

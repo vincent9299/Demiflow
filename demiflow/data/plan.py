@@ -354,6 +354,14 @@ class PredictOp(LogicalOp):
 
 
 @dataclass(frozen=True)
+class WriteOp(LogicalOp):
+    target: object
+    mode: str
+    commit_scope: str
+    request_policy: str | None
+
+
+@dataclass(frozen=True)
 class AggregateOp(LogicalOp):
     aggregates: tuple
 

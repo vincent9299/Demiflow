@@ -262,6 +262,21 @@ def compile_aggregate(operation, *, program_ref, bounds):
     )
 
 
+def compile_write(operation, *, program_ref, bounds):
+    from demiflow.execution.compiler_support.dataflow_native import file_write_configuration
+    from demiflow.execution.scheduler.dataflow_publication_budget import FIELD, PHASE_SCHEMA
+    from .dataflow_budget import payload_workspace
+
+    config = file_write_configuration(operation)
+    config['completion_barrier'] = 'authenticated_finite_input'
+    config[FIELD] = {'schema': PHASE_SCHEMA,
+                     'resident_bytes': payload_workspace(bounds) + bounds.max_batch_bytes}
+    return KernelSpec(kind='WriteOp', implementation_ref=program_ref, configuration=config,
+                      inputs=(_input_port('main', 'WriteOp'),), state='none', effect='journaled',
+                      resource_role='cpu', profile=default_profile(operation, bounds=bounds),
+                      output_bound_bytes=bounds.max_row_bytes, mergeable=False)
+
+
 def compile_kernel_spec(
     operation: LogicalOp, *, program_ref: ArtifactRef | None, bounds: Bounds
 ) -> KernelSpec:
@@ -912,10 +927,37 @@ class _Capture:
         return index
 
 
+def has_required_completion(source, plan):
+    """Find SDK effects even when hidden behind a source-side branch."""
+    from demiflow.data.sources import KeyedSource, UnionSource
+
+    pending = [(source, plan)]
+    seen = set()
+    while pending:
+        source, plan = pending.pop()
+        key = (id(source), id(plan))
+        if key in seen:
+            continue
+        seen.add(key)
+        if any(type(op) is ops.WriteOp for op in plan.operations):
+            return True
+        if type(source) is UnionSource:
+            pending.extend((part.source, part.plan) for part in source.inputs)
+        elif type(source) is KeyedSource:
+            pending.append((source.left.source, source.left.plan))
+            if source.right is not None:
+                pending.append((source.right.source, source.right.plan))
+    return False
+
+
 def _lower_request(request: ActionRequest) -> ActionRequest:
     """Zero-row take terminals become an explicit literal_empty zero-read plan."""
     if request.kind == "take" and request.arguments.get("limit") == 0:
-        return replace(request, source=ItemsSource(()), plan=LogicalPlan())
+        if any(type(op) is ops.WriteOp for op in request.plan.operations):
+            last = max(index for index, op in enumerate(request.plan.operations) if type(op) is ops.WriteOp)
+            return replace(request, plan=LogicalPlan(request.plan.operations[:last + 1]))
+        if not has_required_completion(request.source, request.plan):
+            return replace(request, source=ItemsSource(()), plan=LogicalPlan())
     return request
 
 
@@ -937,6 +979,10 @@ def capture_graph(request: ActionRequest, *, bounds: Bounds, inputs=None, on_com
         inputs = compile_inputs(request)
     capture = _Capture(request, bounds, inputs)
     producer = capture.capture_chain(request.source, request.plan, ())
+    barriers = tuple(node for node in capture.nodes
+                     if node.kernel.configuration.get('completion_barrier') == 'authenticated_finite_input')
+    if len(barriers) > 1 or barriers and not any(type(op) is ops.WriteOp for op in request.plan.operations):
+        raise _error('UNSUPPORTED_CAPABILITY', 'Whole graph write requires one target on the consumed Dataset path')
     captured_terminal = producer if _explain else capture.capture_terminal(producer)
     from .dataflow_configuration import report_configuration_stage
     def report_stage(stage):

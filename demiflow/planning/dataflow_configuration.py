@@ -171,6 +171,9 @@ COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     _key('integer_aggregate_blocks', 'budget', _flag, 'allow the sealed builtin reducer to combine exact integer rows'),
     _key('aggregate_batch_rows', 'capture', _count, 'largest integer fold block permitted by the captured input batch ceilings'),
     _key('terminal_memory', 'budget', _terminal_memory, 'terminal index and payload windows, or one bounded workspace; bytes'),
+    _key('completion_barrier', 'lowering', lambda value: value == 'authenticated_finite_input',
+         'the effect requires an authenticated complete finite input'),
+    _key('target_kind', 'lowering', _text, 'the passive native target carrier'),
     _key('publication_workspace', 'budget', _publication, 'resident window of a native publication; bytes'),
     _key('input_carrier', 'budget', _text, 'the terminal consumes stored row references from its producer'),
     _key('wide_body_refs', 'capture', _true, 'sort may retain wide record bodies once across merge passes'),
@@ -303,6 +306,8 @@ def _admitted(node) -> frozenset | None:
         keys |= {'wide_body_refs'}
     if kind == 'AggregateOp':
         keys = (keys - {'aggregates'}) | {'aggregate_names', 'integer_aggregate_blocks', 'aggregate_batch_rows'}
+    if kind == 'WriteOp':
+        keys |= {'completion_barrier', 'target_kind', 'publication_workspace'}
     if kind == 'RandomShuffleOp':
         keys |= {'shuffle_order_version'}
     if kind in TASK_KINDS:

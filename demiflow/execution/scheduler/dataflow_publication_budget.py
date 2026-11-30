@@ -55,7 +55,9 @@ class PublicationReservation:
     scheduler retains those stages until its original physical-exit proof.
     """
     def __init__(self, graph, stages, bounds, *, declared=None):
-        terminals = [n for n in graph.nodes if n.kind == 'terminal']
+        terminals = [n for n in graph.nodes if FIELD in n.kernel.configuration]
+        if not any(n.kind != 'terminal' for n in terminals):
+            terminals = [n for n in graph.nodes if n.kind == 'terminal']
         self.bytes = max((workspace_bytes(n.kernel.configuration) for n in terminals), default=0)
         self.scoped = bool(self.bytes) and all(phased(n.kernel.configuration) for n in terminals)
         occurrences = {n.occurrence_id for n in terminals}
@@ -82,7 +84,7 @@ class PublicationReservation:
 
 def graph_workspace_bytes(graph):
     values = [workspace_bytes(node.kernel.configuration) for node in graph.nodes
-              if node.kind == 'terminal']
+              if FIELD in node.kernel.configuration]
     # The original CommitCoordinator prepares native sinks serially. No new
     # parallel publication executor may multiply this one reservation.
     return max(values, default=0)

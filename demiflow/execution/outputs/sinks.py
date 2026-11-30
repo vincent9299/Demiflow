@@ -378,7 +378,7 @@ def combine_prepared_sinks(refs, *, sink_id: str, store, bounds):
     return combined
 
 def publication_blocks(manifest, *, store, bounds, batch_rows, publication_workspace,
-                       publication_metadata, declared_schema=None, fixed_scan_batches=False):
+                       publication_metadata, declared_schema=None, fixed_scan_batches=False, finite=False):
     """Read an ACKed or pending row publication inside its admitted memory envelope."""
     import contextlib
     import itertools
@@ -510,7 +510,7 @@ def publication_blocks(manifest, *, store, bounds, batch_rows, publication_works
                     line = stream.readline(line_limit(bounds))
                     if not line:
                         break
-                    raw, item = call(decode_frame, line, bounds,
+                    raw, item = call(decode_frame, line, bounds, finite=finite,
                                      _frame_retained=stream.buffered_bytes)
                     del line
                     record = call(decode_document, raw, record_id=item['record_id'],

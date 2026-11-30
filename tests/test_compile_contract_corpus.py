@@ -51,6 +51,18 @@ def test_real_terminal_methods_reach_the_compiler_without_running(result):
     assert all(item['action_id'] == 'preview' and item['provider'] == 'local' for item in result['captured'].values())
 
 
+def test_whole_write_captures_one_effect_and_preserves_zero_limit_barrier(result):
+    captured = result['captured']
+    for key in ('whole_file_write', 'whole_file_write_take_zero'):
+        nodes = captured[key]['nodes']
+        write, = (node for node in nodes if node['kernel_kind'] == 'WriteOp')
+        assert write['effect'] == 'journaled'
+        assert write['inputs'] == [['main', 'finite_complete', 'global']]
+    assert [node['kernel_kind'] for node in captured['whole_file_write_take_zero']['nodes']][1:] == ['WriteOp', 'take']
+    refused = result['cases']['whole_file_write_unsupported_batch']
+    assert not refused['ok'] and refused['error'].startswith('DataflowError:UNSUPPORTED_CAPABILITY')
+
+
 def test_coverage_is_stated_not_assumed(result):
     tables = inventory.tables()
     compiled = [item for item in result['cases'].values() if item['ok']]

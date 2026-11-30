@@ -223,3 +223,23 @@ def collect_fixed_residency(operation, *, concurrency):
     # The original declaration already includes its concurrency. A public map
     # may override that value: use the actual scheduled concurrency exactly once.
     return facts['reserved_bytes'] // actor.arguments['concurrency'] * concurrency
+
+
+def file_write_configuration(operation):
+    """Read the sealed whole-file capability without binding a native target."""
+    from demiflow.data.datasink import FileWriteTarget
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.execution.contracts.recovery_contract import document
+    from demiflow.execution.outputs.sinks import describe_target
+
+    target = operation.target
+    if type(target) is not FileWriteTarget:
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Graph write requires a supported passive target declaration')
+    options = {'mode': operation.mode, 'commit_scope': operation.commit_scope,
+               'request_policy': operation.request_policy}
+    capabilities = describe_target(target, mode=operation.mode, commit_scope=operation.commit_scope)
+    if operation.request_policy is not None and not capabilities['controlled_attempts']:
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Write target cannot control its actual request attempts')
+    declaration = target.declaration()
+    document(declaration)
+    return {'target_kind': 'file', 'target': declaration, **options}

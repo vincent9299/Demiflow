@@ -8,7 +8,6 @@ coordinates platform writers; unrelated external mutation is detected at each
 inspection and is never adopted as our successful publication.
 """
 from contextlib import contextmanager
-from dataclasses import dataclass
 import csv
 import fcntl
 import hashlib
@@ -18,7 +17,7 @@ import os
 from pathlib import Path
 import stat
 
-from demiflow.data.datasink import Datasink
+from demiflow.data.datasink import Datasink, FileWriteTarget
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, UnresolvedCommit, identity
 
@@ -61,38 +60,6 @@ class _BudgetFile:
     def close(self):
         self.flush()
         self.closed = True
-
-
-@dataclass(frozen=True)
-class FileWriteTarget:
-    """The passive declaration of the existing whole-file replacement."""
-
-    format: str
-    path: str
-    options: tuple
-
-    def __post_init__(self):
-        if self.format not in ('json', 'csv', 'parquet'):
-            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Unknown file output format')
-        if type(self.path) is not str or not self.path:
-            raise DataflowError('INVALID_CONTRACT', 'File output requires a path')
-        if '..' in Path(self.path).parts:
-            raise RecoveryContractError('File output destination contains a symlink or traversal')
-        options = dict(self.options)
-        if options.pop('filesystem', None) is not None:
-            raise DataflowError('UNSUPPORTED_CAPABILITY', 'File output requires a local filesystem')
-        if self.format == 'json' and not options.pop('lines', True):
-            raise DataflowError('UNSUPPORTED_CAPABILITY', 'write_json requires lines=True for bounded streaming')
-        if self.format != 'parquet' and options:
-            raise TypeError('unsupported write_' + self.format + ' options: ' + str(sorted(options)))
-        object.__setattr__(self, 'options', tuple(options.items()))
-
-    @classmethod
-    def from_arguments(cls, arguments):
-        if arguments.get('native_options'):
-            raise DataflowError('UNSUPPORTED_CAPABILITY', 'File output requires a local filesystem')
-        return cls(arguments.get('format'), arguments.get('path'),
-                   tuple((arguments.get('options') or {}).items()))
 
 
 class FileSink(Datasink):
