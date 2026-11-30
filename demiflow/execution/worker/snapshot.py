@@ -61,6 +61,9 @@ class SnapshotHandle:
     workspace: object = None
     prefix: object = None
     pending_inputs: tuple = ()
+    physical: object = None
+    completion_refs: dict = field(default_factory=dict, compare=False)
+    completion_lock: object = field(default_factory=threading.Lock, compare=False)
     saved: dict = field(default_factory=dict, compare=False)  # Single saver-owned persistence progress.
 
     @property
@@ -72,6 +75,29 @@ class SnapshotHandle:
         if self.prefix is not None:
             value.update(schema=boundary_contract.LOGICAL_FRONTIER_SCHEMA_V2, prefix=thaw_json(self.prefix))
         return value
+
+    def register_completed_frontier(self, ref):
+        """Control only retains a bounded immutable ref; no artifact read here."""
+        from demiflow.execution.contracts.record_codec import metadata_bytes
+        with self.completion_lock:
+            if ref in self.completion_refs:
+                return False
+            if len(self.completion_refs) >= self.services.bounds.max_pending_events:
+                raise DataflowError('CAPACITY_PENDING', 'Completed frontier references fill the original capture window')
+            proposed = tuple(self.completion_refs) + (ref,)
+            charge = metadata_bytes(proposed)
+            if charge > self.services.bounds.max_control_bytes:
+                raise DataflowError('CAPACITY_PENDING', 'Completed frontier metadata exceeds its original bound')
+            if self.workspace is not None:
+                self.workspace.hold_capture(self.command.capture_id, self.retained_bytes + charge)
+            self.completion_refs[ref] = False
+        return True
+
+    @property
+    def retained_control_bytes(self):
+        from demiflow.execution.contracts.record_codec import metadata_bytes
+        with self.completion_lock:
+            return metadata_bytes(tuple(self.completion_refs)) if self.completion_refs else 0
 
     def check_deadline(self):
         if time.monotonic() >= self.deadline:
@@ -88,7 +114,7 @@ class SnapshotHandle:
     def frame_call(self, function, *args, retained=0, _frame_retained=0, **kwargs):
         self.check_deadline()
         return function(*args, resident_bytes=stage_resident_bytes(self.services.assignment),
-                        retained=self.retained_bytes + retained + max(0, _frame_retained), **kwargs)
+                        retained=self.retained_bytes + self.retained_control_bytes + retained + max(0, _frame_retained), **kwargs)
 
 
 def capture_snapshot(runner, command, *, deadline):
@@ -235,7 +261,7 @@ def _capture_snapshot(runner, command, *, deadline, captures):
         channels, frontier, terminal, runner._terminal_spec, runner._terminal_schema_ref,
         runner._terminal_non_mapping_values, finite, tuple(e._effect_refs), retained, gaps,
         tuple(occurrence for occurrence, node in e._node_specs.items() if node.kind == 'terminal'),
-        e._frame_workspace, prefix=prefix, pending_inputs=tuple(_freeze(item) for item in pending_inputs))
+        e._frame_workspace, prefix=prefix, pending_inputs=tuple(_freeze(item) for item in pending_inputs), physical=e._physical)
     from functools import partial
     object.__setattr__(captured_services, 'check_stop', partial(_check_deadline, deadline))
     return handle
@@ -285,6 +311,53 @@ def _persist_terminal(handle, retained):
         blocks.close()
 
 
+def _apply_completed_frontiers(handle):
+    """Authenticate original completion bytes in the sole actual saving call."""
+    from demiflow.execution.contracts.dataflow import WORK_COMPLETION_MEDIA
+    from demiflow.execution.contracts.dataflow_codec import decode_wire, compute_whole_work_id
+    from demiflow.execution.contracts.record_codec import decode_metadata, json_copy_workspace, metadata_bytes
+    from demiflow.execution.storage.reading import read_sealed_chunks
+    from demiflow.execution.exchange.finite_boundary import project_completed_streams
+    with handle.completion_lock:
+        pending = tuple(ref for ref, done in handle.completion_refs.items() if not done)
+    for ref in pending:
+        handle.check_deadline()
+        bounds = handle.services.bounds
+        handle.frame_call(admit_workspace, 2 * ref.size_bytes + 512, bounds)
+        raw = b''.join(read_sealed_chunks(handle.services.store, ref,
+            media_type=WORK_COMPLETION_MEDIA, max_bytes=min(bounds.max_control_bytes, bounds.max_state_bytes)))
+        # Use the original JSON format measurement before decode_wire copies
+        # and freezes its nested closed data. This executes no user program.
+        shape = handle.frame_call(decode_metadata, raw, bounds)
+        handle.frame_call(admit_workspace, len(raw) + 2 * json_copy_workspace(shape), bounds,
+                          retained=metadata_bytes(shape))
+        completion = decode_wire(raw, type_name='WorkCompletion', bounds=bounds)
+        # The closed wire's actual shape bounds its reconstructed and frozen
+        # metadata. Preserve that per-value charge without copying the DTO on
+        # every nested read/codec call.
+        completion_workspace = 2 * json_copy_workspace(shape)
+        del raw, shape
+        assignment = handle.services.assignment
+        if ((completion.run_id, completion.action_id, completion.plan_id, completion.plan_revision)
+                != (assignment.run_id, assignment.action_id, assignment.plan_id, assignment.plan_revision)
+                or completion.work_id != compute_whole_work_id(assignment.action_id,
+                    assignment.plan_revision, completion.stage_id, completion.partition_id)):
+            raise DataflowError('FENCED', 'Completed frontier differs from the original run/action/plan/work')
+        def call(function, *args, retained=0, **kwargs):
+            return handle.frame_call(function, *args,
+                retained=completion_workspace + retained, **kwargs)
+        projected = project_completed_streams(completion, physical=handle.physical,
+            store=handle.services.store, bounds=bounds, frame_call=call)
+        matched = [gap for gap in handle.gaps if any(item['stream'] == gap.stream
+                                                    for item in projected['outputs'])]
+        if not matched:
+            raise DataflowError('FENCED', 'Completed frontier has no original receiver input stream')
+        for gap in matched:
+            gap.set_completed_frontier(projected)
+        with handle.completion_lock:
+            handle.completion_refs[ref] = True
+
+
 def persist_snapshot(handle):
     """Persist fixed values only; every temporary writer exits before return.
 
@@ -300,6 +373,7 @@ def persist_snapshot(handle):
     handle.check_deadline()
     services, command = handle.services, handle.command
     store, bounds = services.store, services.bounds
+    _apply_completed_frontiers(handle)
     states = handle.saved.get('states')
     if states is None:
         states = snapshot_kernel_images(handle.images, store=store, bounds=bounds,

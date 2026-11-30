@@ -174,7 +174,7 @@ def verify_finite_manifest(*, spec, producer_partition, manifest_ref, total_fram
     return FiniteManifestProof(manifest_ref,total_frames,MappingProxyType(counts),MappingProxyType(selected))
 
 
-def project_completed_streams(completion, *, physical, store, bounds):
+def project_completed_streams(completion, *, physical, store, bounds, frame_call=None):
     """Read exact completed channel ranges for gap consumers; never fake capture.
 
     Finite ranges come from actual successful manifests/seals, not the routing
@@ -186,7 +186,12 @@ def project_completed_streams(completion, *, physical, store, bounds):
     from .streams import exchange_stream_producers
     result = dict(inputs=[],outputs=[],prefix=dict(inputs=[],outputs=[],output_positions=[]))
     specs = {spec.channel_id:spec for spec in physical.exchanges}
-    for channel,doc in read_completion_frontiers(completion,physical=physical,store=store,bounds=bounds).items():
+    docs = read_completion_frontiers(completion,physical=physical,store=store,bounds=bounds,frame_call=frame_call)
+    def call(function, *args, retained=0, **kwargs):
+        from ..contracts.record_codec import metadata_bytes
+        return frame_call(function,*args,retained=metadata_bytes((docs,result)) + retained,**kwargs)
+    actual_call = call if frame_call is not None else None
+    for channel,doc in docs.items():
         spec = specs[channel]
         if spec.mode != 'finite_sealed':
             if doc['schema'] != 'demiflow.channel_completion.v3':
@@ -204,7 +209,7 @@ def project_completed_streams(completion, *, physical, store, bounds):
             directions['outputs'] = [(own.partition_id,target) for target in exchange_stream_targets(spec,own.partition_id)]
         if completion.partition_id in spec.consumer_partitions:
             if state['seal_ref'] is None: _fail('completed finite input lacks its original seal','CAPACITY_PENDING')
-            sealed = read_finite_seal_members(ArtifactRef(**state['seal_ref']),spec=spec,store=store,bounds=bounds)
+            sealed = read_finite_seal_members(ArtifactRef(**state['seal_ref']),spec=spec,store=store,bounds=bounds,frame_call=actual_call)
             for member in sealed:
                 if member.partition_id in members and members[member.partition_id] != member:
                     _fail('one completed channel changes its original manifest','FENCED')
@@ -215,13 +220,16 @@ def project_completed_streams(completion, *, physical, store, bounds):
             total = member.last_sequence + 1
             verify_finite_manifest(spec=spec,producer_partition=member.partition_id,manifest_ref=member.manifest_ref,
                 total_frames=total,selections={target:([[0,total]] if total else [])
-                    for target in exchange_stream_targets(spec,member.partition_id)},store=store,bounds=bounds)
+                    for target in exchange_stream_targets(spec,member.partition_id)},store=store,bounds=bounds,frame_call=actual_call)
         for direction,pairs in directions.items():
             for producer,target in pairs:
                 member = members[producer]; total = member.last_sequence + 1
                 result[direction].append(dict(stream=dict(kind='edge',edge_id=spec.edge_id,
                     producer_partition=producer,target_partition=target,route_epoch=spec.route_epoch),
                     coverage=dict(kind='finite',manifest_ref=asdict(member.manifest_ref),ranges=[[0,total]] if total else [])))
+    if actual_call is not None:
+        from ..contracts.record_codec import json_copy_workspace
+        actual_call(admit_workspace, 2 * json_copy_workspace(result), bounds)
     canonical = decode_completion_coverage(result,bounds=bounds)
     return MappingProxyType({direction: tuple(MappingProxyType(dict(
         stream=contract.decode_checkpoint_stream(item['stream'],bounds=bounds),

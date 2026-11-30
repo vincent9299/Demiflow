@@ -879,14 +879,25 @@ class DataflowWorkerExecutor:
                     != (handle.work.work_id, handle.command.assignment_epoch)):
                 raise _dataflow_error('FENCED', 'Frontier differs from its original registered capture')
             # The producer work in the frontier is independent of the receiver
-            # work above. Each gap only adopts matching sealed edge streams.
-            for gap in handle.gaps:
-                edge = next(edge for edge in self._graph.edges if edge.edge_id == gap.stream['edge_id'])
-                if any(output['occurrence_id'] == edge.producer and output['output_port'] == edge.output_port
-                       and output['partition_id'] == gap.stream['producer_partition']
-                       for output in command['output_frontier']['outputs']):
-                    gap.set_frontier(command['output_frontier'])
-            self._checkpoint_generation += 1
+            # work above. Completion material is read only by the original
+            # saver; the control pump must remain able to transport its RPCs.
+            if 'completion_ref' in command:
+                from demiflow.execution.contracts.dataflow_codec import artifact_reference_from_fields
+                ref = artifact_reference_from_fields(dict(command['completion_ref']))
+                if self._checkpoint_saved and ref not in handle.completion_refs:
+                    raise _dataflow_error('FENCED', 'A saved capture cannot add another producer frontier')
+                changed = handle.register_completed_frontier(ref)
+            else:
+                changed = False
+                for gap in handle.gaps:
+                    edge = next(edge for edge in self._graph.edges if edge.edge_id == gap.stream['edge_id'])
+                    if any(output['occurrence_id'] == edge.producer and output['output_port'] == edge.output_port
+                           and output['partition_id'] == gap.stream['producer_partition']
+                           for output in command['output_frontier']['outputs']):
+                        gap.set_frontier(command['output_frontier'])
+                        changed = True
+            if changed:
+                self._checkpoint_generation += 1
         self._wake_checkpoint()
 
     def _capture_delivery_gap(self, payload, borrowed):

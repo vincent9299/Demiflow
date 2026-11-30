@@ -89,16 +89,32 @@ def _nonneg_int(value, label):
     return value
 
 
-def _read_bounded(store, ref, *, max_bytes):
+def _read_bounded(store, ref, *, max_bytes, frame_call=None, bounds=None):
     """Accumulate store chunks under an explicit ceiling before joining."""
     chunks = []
     total = 0
     try:
-        for chunk in store.read(ref, max_bytes=max_bytes):
-            total += len(chunk)
-            if total > max_bytes:
-                _fail("BUDGET_EXCEEDED", "artifact exceeds the read budget")
-            chunks.append(chunk)
+        from demiflow.execution.contracts.record_codec import admit_workspace, read_chunk_bytes
+        options = {} if frame_call is None else {'chunk_bytes': read_chunk_bytes(bounds)}
+        source = iter(store.read(ref, max_bytes=max_bytes, **options))
+        try:
+            while True:
+                if frame_call is not None:
+                    frame_call(admit_workspace, total + read_chunk_bytes(bounds) + 64 * (len(chunks) + 1), bounds)
+                try:
+                    chunk = next(source)
+                except StopIteration:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    _fail("BUDGET_EXCEEDED", "artifact exceeds the read budget")
+                chunks.append(chunk)
+            if frame_call is not None:
+                frame_call(admit_workspace, 2 * total + 64 * len(chunks), bounds)
+        finally:
+            close = getattr(source, 'close', None)
+            if close is not None:
+                close()
     except FileNotFoundError as exc:
         raise DataflowError("CORRUPT_ARTIFACT", "referenced artifact is missing") from exc
     return b"".join(chunks)
@@ -171,7 +187,7 @@ def encode_record(record, *, bounds):
 
 # -- X003 ---------------------------------------------------------------------
 
-def resolve_record(encoded, *, store, bounds):
+def resolve_record(encoded, *, store, bounds, frame_call=None):
     """Resolve an encoded record back to the original Record, verifying content.
 
     The declared decode ceiling is checked before any allocation. Inline
@@ -192,11 +208,15 @@ def resolve_record(encoded, *, store, bounds):
     # EncodedRecord owns exactly one *transfer document*: inline bytes or a
     # reference to those bytes. A business payload ref lives inside that
     # document together with provenance; it is not a second EncodedRecord body.
+    if frame_call is not None and encoded.data is None:
+        from ..contracts.record_codec import admit_workspace
+        frame_call(admit_workspace, 2 * encoded.ref.size_bytes + 512, bounds)
     raw = encoded.data if encoded.data is not None else read_document(encoded.ref, store, bounds)
     if len(raw) != encoded.encoded_bytes:
         _fail("CORRUPT_ARTIFACT", "encoded record size mismatch")
-    skeleton = decode_document(raw, record_id=encoded.record_id,
-                               sequence=encoded.sequence, bounds=bounds)
+    options = dict(record_id=encoded.record_id, sequence=encoded.sequence, bounds=bounds)
+    skeleton = (decode_document(raw, **options) if frame_call is None else
+                frame_call(decode_document, raw, **options))
     ref = skeleton.payload_ref
     if ref is None:
         return skeleton
@@ -208,9 +228,13 @@ def resolve_record(encoded, *, store, bounds):
     if is_arrow_record(skeleton):
         batch_cache(store, bounds).locate(skeleton)
         return skeleton
-    payload = _read_bounded(store, ref, max_bytes=bounds.max_row_bytes)
+    payload = _read_bounded(store, ref, max_bytes=bounds.max_row_bytes, frame_call=frame_call, bounds=bounds)
     if len(payload) != ref.size_bytes or hashlib.sha256(payload).hexdigest() != ref.digest:
         _fail("CORRUPT_ARTIFACT", "record payload size/digest mismatch")
+    if frame_call is not None:
+        from ..contracts.record_codec import raw_workspace, admit_workspace, retained_record_bytes
+        frame_call(admit_workspace, raw_workspace(payload), bounds,
+                   retained=len(raw) + retained_record_bytes(skeleton, bounds))
     _decode_payload(payload, max_bytes=bounds.max_row_bytes)
     return skeleton
 
@@ -616,16 +640,21 @@ def _completion_document(doc, maximum):
         raise DataflowError("BUDGET_EXCEEDED", "channel completion exceeds its bounded metadata") from exc
 
 
-def _read_verified_json(ref, *, store, media_type, max_bytes):
+def _read_verified_json(ref, *, store, media_type, max_bytes, frame_call=None, bounds=None):
     if ref.media_type != media_type:
         _fail("CORRUPT_ARTIFACT", "channel evidence has an unexpected media type")
     if ref.size_bytes > max_bytes:
         _fail("BUDGET_EXCEEDED", "channel evidence exceeds its read bound")
-    raw = _read_bounded(store, ref, max_bytes=max_bytes)
+    raw = _read_bounded(store, ref, max_bytes=max_bytes, frame_call=frame_call, bounds=bounds)
     if len(raw) != ref.size_bytes or hashlib.sha256(raw).hexdigest() != ref.digest:
         _fail("CORRUPT_ARTIFACT", "channel evidence differs from its content identity")
     try:
-        doc = json.loads(raw)
+        if frame_call is None:
+            doc = json.loads(raw)
+        else:
+            from demiflow.execution.contracts.record_codec import decode_metadata, admit_workspace, json_copy_workspace, metadata_bytes
+            doc = frame_call(decode_metadata, raw, bounds)
+            frame_call(admit_workspace, len(raw) + json_copy_workspace(doc), bounds, retained=metadata_bytes(doc))
         canonical = type(doc) is dict and document(doc, max_bytes) == raw
     except (ValueError, RecoveryContractError):
         canonical = False
@@ -751,14 +780,17 @@ def _segment_record(entry):
                          decoded_upper_bytes=len(data), sequence=entry["sequence"])
 
 
-def _verify_completion_buffer(doc, spec, *, store, bounds):
+def _verify_completion_buffer(doc, spec, *, store, bounds, frame_call=None):
     if doc["buffer_segment"] is None:
         if doc["buffer_bytes"]:
             _fail("CORRUPT_ARTIFACT", "channel completion omitted its buffer segment")
         return
     ref = _ref_from_doc(doc["buffer_segment"])
     manifest = _read_verified_json(ref, store=store, media_type=SEGMENT_MEDIA_TYPE,
-                                   max_bytes=min(MAX_DOCUMENT_BYTES, bounds.max_spill_bytes))
+                                   max_bytes=min(MAX_DOCUMENT_BYTES, bounds.max_spill_bytes), frame_call=frame_call, bounds=bounds)
+    if frame_call is not None:
+        from demiflow.execution.contracts.record_codec import admit_workspace, json_copy_workspace
+        frame_call(admit_workspace, 2 * json_copy_workspace(manifest), bounds)
     if (set(manifest) != {"schema", "channel_id", "edge_id", "route_epoch", "producer_partitions",
                           "sequence_start", "sequence_end", "count", "segment_id", "content_digest", "records"}
             or not _bounded_integer(manifest["route_epoch"])
@@ -786,7 +818,10 @@ def _verify_completion_buffer(doc, spec, *, store, bounds):
                 or (index == 0 and entry["sequence"] != manifest["sequence_start"])):
             _fail("CORRUPT_ARTIFACT", "completion buffer has an invalid record interval")
         encoded = _segment_record(entry)
-        resolve_record(encoded, store=store, bounds=bounds)
+        def call(function, *args, retained=0, **kwargs):
+            from ..contracts.record_codec import metadata_bytes
+            return frame_call(function, *args, retained=metadata_bytes(manifest) + retained, **kwargs)
+        resolve_record(encoded, store=store, bounds=bounds, frame_call=call if frame_call is not None else None)
         previous = entry["sequence"]
         size += encoded.encoded_bytes
     buffer_limit = spec.storage_bytes if spec.mode == "finite_sealed" else spec.credit_bytes
@@ -794,13 +829,17 @@ def _verify_completion_buffer(doc, spec, *, store, bounds):
         _fail("CORRUPT_ARTIFACT", "completion buffer does not conserve its original rows and bytes")
 
 
-def _verify_completion_seal(doc, spec, *, store, bounds):
+def _verify_completion_seal(doc, spec, *, store, bounds, frame_call=None):
     if doc["seal_ref"] is None:
         return
     if spec.mode != "finite_sealed":
         _fail("CORRUPT_ARTIFACT", "incremental completion cannot carry a finite seal")
     ref = _ref_from_doc(doc["seal_ref"])
-    seal = _read_verified_json(ref, store=store, media_type=SEAL_MEDIA_TYPE, max_bytes=bounds.max_control_bytes)
+    seal = _read_verified_json(ref, store=store, media_type=SEAL_MEDIA_TYPE, max_bytes=bounds.max_control_bytes,
+                               frame_call=frame_call, bounds=bounds)
+    if frame_call is not None:
+        from demiflow.execution.contracts.record_codec import admit_workspace, json_copy_workspace
+        frame_call(admit_workspace, json_copy_workspace(seal), bounds)
     if (set(seal) != {"schema", "scope_id", "generation", "membership", "producers", "status"}
             or (seal["schema"], seal["scope_id"], seal["status"]) != (_SEAL_SCHEMA, spec.scope_id, "success")
             or not _bounded_integer(seal["generation"]) or seal["membership"] != sorted(spec.producer_partitions)
@@ -818,17 +857,17 @@ def _verify_completion_seal(doc, spec, *, store, bounds):
         item['last_sequence'], _ref_from_doc(item['manifest_ref'])) for item in seal['producers'])
 
 
-def read_finite_seal_members(seal_ref, *, spec, store, bounds):
+def read_finite_seal_members(seal_ref, *, spec, store, bounds, frame_call=None):
     """Read the original complete finite membership without granting confirmation."""
     if type(seal_ref) is not ArtifactRef or spec.mode != 'finite_sealed':
         _fail('INVALID_CONTRACT', 'Finite membership requires the original sealed scope')
-    members = _verify_completion_seal({'seal_ref': _ref_document(seal_ref)}, spec, store=store, bounds=bounds)
+    members = _verify_completion_seal({'seal_ref': _ref_document(seal_ref)}, spec, store=store, bounds=bounds, frame_call=frame_call)
     if any(member.generation != spec.route_epoch for member in members):
         _fail('FENCED', 'Finite member generation differs from its sealed exchange')
     return members
 
 
-def _verify_completion_deliveries(deliveries, state, spec, *, store, bounds, partition):
+def _verify_completion_deliveries(deliveries, state, spec, *, store, bounds, partition, frame_call=None):
     if not deliveries:
         return
     from demiflow.execution.contracts.record_codec import decode_document
@@ -846,13 +885,30 @@ def _verify_completion_deliveries(deliveries, state, spec, *, store, bounds, par
             digest = hashlib.sha256()
             def chunks():
                 nonlocal observed_bytes
-                for piece in store.read(ref, max_bytes=ref.size_bytes):
-                    observed_bytes += len(piece)
-                    digest.update(piece)
-                    yield piece
-            for record in iter_record_frames(chunks(), bounds, max_bytes=ref.size_bytes, max_rows=block.row_count):
+                from ..contracts.record_codec import read_chunk_bytes, admit_workspace
+                options = {} if frame_call is None else {'chunk_bytes': read_chunk_bytes(bounds)}
+                source = iter(store.read(ref, max_bytes=ref.size_bytes, **options))
+                try:
+                    while True:
+                        if frame_call is not None:
+                            frame_call(admit_workspace, read_chunk_bytes(bounds), bounds)
+                        try:
+                            piece = next(source)
+                        except StopIteration:
+                            return
+                        observed_bytes += len(piece)
+                        digest.update(piece)
+                        yield piece
+                        del piece
+                finally:
+                    close = getattr(source, 'close', None)
+                    if close is not None:
+                        close()
+            for record in iter_record_frames(chunks(), bounds, max_bytes=ref.size_bytes, max_rows=block.row_count,
+                                             frame_call=frame_call):
                 observed_rows += 1
                 encoded += record.encoded_bytes
+
                 # Per-row route ordinals are deliberately not invented from a
                 # block envelope: target rows may have holes in route sequence.
                 # Key-based/forward routes can still verify membership exactly.
@@ -868,8 +924,13 @@ def _verify_completion_deliveries(deliveries, state, spec, *, store, bounds, par
         ref = _ref_from_doc(payload["ref"])
         if payload["producer_partition"] != partition or ref.media_type != "application/x-demiflow-record-v3":
             _fail("CORRUPT_ARTIFACT", "completion delivery lacks its original producer and record ref")
+        if frame_call is not None:
+            from ..contracts.record_codec import admit_workspace
+            frame_call(admit_workspace, 2 * ref.size_bytes + 512, bounds)
         raw = read_document(ref, store, bounds)
-        record = decode_document(raw, record_id=payload["record_id"], sequence=payload["sequence"], bounds=bounds)
+        options = dict(record_id=payload["record_id"], sequence=payload["sequence"], bounds=bounds)
+        record = (decode_document(raw, **options) if frame_call is None else
+                  frame_call(decode_document, raw, **options))
         targets = _route_targets(record, spec=spec, ordinal=payload["route_sequence"], window=spec.credit_bytes)
         if payload["target_partition"] not in targets or record.encoded_bytes != credits[delivery_id]:
             _fail("CORRUPT_ARTIFACT", "completion delivery differs from its route or charged size")
@@ -963,10 +1024,16 @@ def channel_material_refs(value, *, media_type):
     return tuple(refs)
 
 
-def read_completion_frontiers(completion, *, physical, store, bounds):
+def read_completion_frontiers(completion, *, physical, store, bounds, frame_call=None):
     """Read and verify the no-cut evidence of each channel owned by a finished work."""
+    from ..contracts.record_codec import admit_workspace, json_copy_workspace
     specs = _completion_specs(completion, physical, bounds)
     docs = {}
+    current = [None]
+    def call(function, *args, retained=0, **kwargs):
+        from ..contracts.record_codec import metadata_bytes
+        return frame_call(function, *args, retained=metadata_bytes((docs, current[0])) + retained, **kwargs)
+    actual_call = call if frame_call is not None else None
     remaining = min(bounds.max_control_bytes, bounds.max_state_bytes)
     partition = completion.partition_id
     observed_totals = set()
@@ -975,7 +1042,13 @@ def read_completion_frontiers(completion, *, physical, store, bounds):
         ref = _ref_from_doc(dict(completion.channels[channel_id]["state_ref"]))
         if ref.media_type not in (CHANNEL_COMPLETION_MEDIA, LEGACY_CHANNEL_COMPLETION_MEDIA, CHANNEL_COMPLETION_MEDIA_V3):
             _fail('CORRUPT_ARTIFACT', 'unsupported channel completion media')
-        doc = _read_verified_json(ref, store=store, media_type=ref.media_type, max_bytes=remaining)
+        current[0] = None
+        doc = _read_verified_json(ref, store=store, media_type=ref.media_type, max_bytes=remaining,
+                                  frame_call=actual_call, bounds=bounds)
+        current[0] = doc
+        if actual_call is not None:
+            from ..contracts.record_codec import admit_workspace, json_copy_workspace
+            actual_call(admit_workspace, 2 * json_copy_workspace(doc), bounds)
         state = _channel_evidence_state(doc, ref.media_type)
         if doc["work_id"] != completion.work_id:
             _fail("FENCED", "channel completion belongs to another work")
@@ -1029,13 +1102,13 @@ def read_completion_frontiers(completion, *, physical, store, bounds):
             if (item.partition_id != partition or item.generation != spec.route_epoch
                     or item.manifest_ref not in completion.buffers):
                 _fail("CORRUPT_ARTIFACT", "finite producer completion differs from its original bound output")
-            rows, size = block_totals(store, item.manifest_ref, bounds)
+            rows, size = block_totals(store, item.manifest_ref, bounds, frame_call=actual_call)
             if rows is None and size == 0 and item.manifest_ref.media_type == RECORDS_MEDIA and store.inspect(item.manifest_ref):
                 rows = 0  # An empty original SegmentForest seals as an empty records artifact.
             if rows != item.last_sequence + 1 or size > spec.storage_bytes:
                 _fail("CORRUPT_ARTIFACT", "finite producer manifest disagrees with its original range")
-        _verify_completion_buffer(state, spec, store=store, bounds=bounds)
-        sealed_members = _verify_completion_seal(state, spec, store=store, bounds=bounds)
+        _verify_completion_buffer(state, spec, store=store, bounds=bounds, frame_call=actual_call)
+        sealed_members = _verify_completion_seal(state, spec, store=store, bounds=bounds, frame_call=actual_call)
         if spec.mode == 'finite_sealed' and input_owned and doc['schema'] == _COMPLETION_SCHEMA_V3:
             if sealed_members is None:
                 _fail('CORRUPT_ARTIFACT', 'Finite exact input lacks its original scope seal')
@@ -1047,7 +1120,7 @@ def read_completion_frontiers(completion, *, physical, store, bounds):
                         or item['coverage']['ranges'] != ranges):
                     _fail('CORRUPT_ARTIFACT', 'Finite exact input differs from its actual original manifest')
         _verify_completion_deliveries(doc["durable_deliveries"], state, spec,
-                                      store=store, bounds=bounds, partition=partition)
+                                      store=store, bounds=bounds, partition=partition, frame_call=actual_call)
         observed_totals.add((state["resident_bytes"], state["lease_bytes"]))
         buffer_bytes += state["buffer_bytes"]
         lease_bytes += sum(entry["size_bytes"] for entry in state["leases"])
@@ -1055,6 +1128,9 @@ def read_completion_frontiers(completion, *, physical, store, bounds):
         remaining -= ref.size_bytes
     if docs and observed_totals != {(buffer_bytes, lease_bytes)}:
         _fail("CORRUPT_ARTIFACT", "whole completion does not conserve the shared channel ledger")
+    current[0] = None
+    if actual_call is not None:
+        actual_call(admit_workspace, 2 * json_copy_workspace(docs), bounds)
     exact_docs = [doc['exact_coverage'] for doc in docs.values() if 'exact_coverage' in doc]
     if exact_docs:
         from .completion_coverage import decode_completion_coverage
