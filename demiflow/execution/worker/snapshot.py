@@ -113,6 +113,9 @@ def _capture_snapshot(runner, command, *, deadline, captures):
     from demiflow.execution.exchange.boundary_prefix import has_prefix
     prefix = runner._checkpoint_prefix if has_prefix(runner._checkpoint_prefix) else None
     work, epoch = runner._work_binding
+    if not runner._checkpoint_exact and (e._input_specs or e._output_specs):
+        raise DataflowError('INCOMPATIBLE_HISTORY',
+            'Legacy whole recovery lacks exact edge evidence for a new local checkpoint')
     if command.role != 'business':
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Material-only capture requires the original registered gap receiver')
     if any(not kernel.checkpoint_ready for kernel in e._kernels.values()):

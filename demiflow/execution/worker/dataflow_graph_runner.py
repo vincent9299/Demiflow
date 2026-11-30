@@ -111,6 +111,9 @@ class WorkerGraphRunner:
         self._checkpoint_metadata_bytes = 0
         self._restored_checkpoint_gaps = ()
         boundary = getattr(executor, '_restored_boundary', None)
+        # A legacy whole contribution has route counters, not the exact
+        # descriptor certificate required for a mixed local candidate.
+        self._checkpoint_exact = self._restore_contribution is None or boundary is not None
         if boundary is not None:
             from demiflow.execution.exchange.boundary_prefix import next_boundary_prefix
             for item in boundary['inputs']:
@@ -2505,7 +2508,7 @@ class WorkerGraphRunner:
             raise DataflowError('CAPACITY_PENDING', 'Whole work has an unproven source EOF')
         store = self.services.store
         refs = snapshot_channels(channels, cut=None, store=store, work_id=work.work_id, frontier=frontier,
-                                 exact_coverage=self.checkpoint_exchange_coverage())
+                                 exact_coverage=(self.checkpoint_exchange_coverage() if self._checkpoint_exact else None))
         buffers = tuple(completion.manifest_ref for spec in self.e._output_specs
                         for completion in channels.completions(spec.channel_id).values())
         sinks = self._terminal_manifests(final=True, retained=(refs, buffers, sources))
