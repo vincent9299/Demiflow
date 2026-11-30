@@ -252,6 +252,7 @@
    ],
    "execution": [
     "execution/kernels/operator.py",
+    "execution/pipeline/run_context.py",
     "execution/seal/plan.py",
     "planning/dataflow_graph_adapter.py"
    ],
@@ -634,6 +635,7 @@
     "execution/kernels/relational.py"
    ],
    "execution": [
+    "execution/pipeline/run_context.py",
     "planning/dataflow_compile.py"
    ],
    "hard_timeout": [

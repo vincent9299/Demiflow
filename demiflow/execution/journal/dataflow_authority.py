@@ -225,7 +225,9 @@ class DriverJournalService:
         """Register an in-process sender binding from the already authenticated work authority."""
         self._check_grant()
         with self._lock:
-            self._request_share_worker(binding, admit=True).register_sender(binding)
+            shares = self._request_share_worker(binding, admit=True)
+            self._action.context.record_request_sender_admission()
+            shares.register_sender(binding)
 
     def request_share(self, binding, command):
         from demiflow.execution.contracts.request_shares import RequestShareReturn

@@ -8,6 +8,7 @@ from demiflow.execution.contracts.dataflow import PAYLOAD_FIELDS
 from demiflow.execution.compiler_support.payload_limits import stream_limits
 from contextlib import contextmanager, ExitStack
 from contextvars import ContextVar, copy_context
+from dataclasses import replace
 from pathlib import Path
 import fcntl
 import os
@@ -19,10 +20,12 @@ import uuid
 from demiflow.execution.contracts.recovery_contract import RunRef, RecoveryContractError, identity
 from demiflow.planning.dataflow_policy import execution_limits, declared_limit_keys
 from demiflow.execution.journal.run_journal import RunJournal
+from demiflow.execution.pipeline.execution_config import ExecutionConfig
 
 _CURRENT = ContextVar("demiflow_run_context", default=None)
 _ACTION = ContextVar("demiflow_run_action", default=None)
 _PERSISTING_EFFECT = ContextVar("demiflow_persisting_admitted_effect", default=None)
+_REQUEST_SENDER_ORIGIN = 'request-share-sender-origin'
 
 
 def current_run():
@@ -231,6 +234,10 @@ def _validate_runtime_protocol(configuration):
         raise RecoveryContractError('Unsupported or missing runtime identity format')
     if configuration.get('stream_protocol') != 'aligned-barrier-v2':
         raise RecoveryContractError('Unsupported or missing runtime stream protocol')
+    if 'execution' in configuration:
+        value = configuration['execution']
+        if type(value) is not dict or value.get('schema') != 'demiflow.execution-config.v1':
+            raise RecoveryContractError('Unsupported stored execution configuration')
 
 
 class RunContext:
@@ -238,7 +245,7 @@ class RunContext:
 
     def __init__(self, directory, *, entry_identity=None, limits=None, resume=False,
                  journal=None, check_stop=None, training=None, explicit_limits=None,
-                 worker_host_ref=None):
+                 worker_host_ref=None, execution: ExecutionConfig | None = None):
         from demiflow.execution.executors.plan_capture import current_capture
         if current_capture() is not None:
             from demiflow.execution.contracts.dataflow_errors import DataflowError
@@ -250,6 +257,18 @@ class RunContext:
         self.directory = raw
         self.entry_identity = entry_identity
         self.requested_limits = limits
+        if execution is not None and type(execution) is not ExecutionConfig:
+            raise TypeError('execution must be an ExecutionConfig')
+        if execution is not None and execution.worker_host_ref is not None:
+            if worker_host_ref is not None and worker_host_ref != execution.worker_host_ref:
+                raise RecoveryContractError('Execution configuration and Worker deployment differ')
+            worker_host_ref = execution.worker_host_ref
+        self.requested_execution = execution
+        self.execution = None
+        self.execution_binding = None
+        self.request_shares = None
+        self.default_executor = None
+        self._sdk_executor_scope = None
         self.explicit_limits = declared_limit_keys(limits, explicit_limits)
         self.unconfirmed_window = 'hard'
         self.resuming = resume
@@ -287,13 +306,15 @@ class RunContext:
         _validate_runtime_protocol(configuration)
 
     @classmethod
-    def start(cls, directory=None, *, entry_identity=None, limits=None, training=None, worker_host_ref=None):
+    def start(cls, directory=None, *, entry_identity=None, limits=None, training=None,
+              worker_host_ref=None, execution=None):
         directory = directory or Path(tempfile.gettempdir()) / "demiflow-runs" / uuid.uuid4().hex
         return cls(directory, entry_identity=entry_identity, limits=limits, training=training,
-                   worker_host_ref=worker_host_ref)
+                   worker_host_ref=worker_host_ref, execution=execution)
 
     @classmethod
-    def resume(cls, reference, *, entry_identity=None, limits=None, training=None, worker_host_ref=None):
+    def resume(cls, reference, *, entry_identity=None, limits=None, training=None,
+               worker_host_ref=None, execution=None):
         if not isinstance(reference, RunRef):
             raise TypeError("Resume requires the original platform RunRef")
         # Unified history admission before any business start: the run must carry a
@@ -309,8 +330,8 @@ class RunContext:
         _validate_runtime_protocol(binding)
         if binding.get("run_id") != reference.run_id:
             raise RecoveryContractError("RunRef identity does not match its directory")
-        context = cls(reference.directory, entry_identity=entry_identity, limits=limits, resume=True, training=training,
-                      worker_host_ref=worker_host_ref)
+        context = cls(reference.directory, entry_identity=entry_identity, limits=limits, resume=True,
+                      training=training, worker_host_ref=worker_host_ref, execution=execution)
         context.expected_run_id = reference.run_id
         return context
 
@@ -324,20 +345,107 @@ class RunContext:
         return journal.transition({'running', 'starting'}, 'stopping')
 
     @classmethod
-    def attach(cls, journal, *, entry_identity=None, limits=None, explicit_limits=None, check_stop=None, training_project_root=None):
+    def attach(cls, journal, *, entry_identity=None, limits=None, explicit_limits=None, check_stop=None,
+               training_project_root=None, execution=None):
         """Adopt a supervisor's existing run/attempt; do not invent another run."""
+        if execution is not None and not journal.path.is_file():
+            raise RecoveryContractError('Execution configuration requires an admitted host run')
         state = journal.execution_status()
+        if execution is not None and state is None:
+            raise RecoveryContractError('Execution configuration requires an admitted host run')
         resuming = state is not None and state['attempt'] > 1
         binding = journal.recovery_identity() if resuming else None
         if binding is not None and limits is not None and explicit_limits is None:
             # Older manifests recorded provenance only in the original run identity.
             explicit_limits = binding.get('limits_explicit', ())
-        context = cls(journal.directory, journal=journal, entry_identity=entry_identity,
-                      limits=limits, explicit_limits=explicit_limits, check_stop=check_stop, resume=resuming)
+        context = cls(journal.directory, journal=journal, entry_identity=entry_identity, limits=limits,
+                      explicit_limits=explicit_limits, check_stop=check_stop, resume=resuming, execution=execution)
         context.training_project_root = training_project_root
         if resuming:
             context.expected_run_id = binding['run_id'] if binding is not None else None
         return context
+
+    def _bind_execution_configuration(self, configuration, *, existing):
+        requested = self.requested_execution
+        stored = configuration.get('execution')
+        if requested is None and stored is None:
+            return None
+        if requested is not None and requested.worker_host_ref is None and self.worker_host_ref is not None:
+            requested = replace(requested, worker_host_ref=self.worker_host_ref)
+        from demiflow.planning.dataflow_policy import resolve_runtime_policy
+        _, bounds = resolve_runtime_policy({}, configuration['limits'], provider='local')
+        if existing:
+            original = (ExecutionConfig.from_durable_value(stored, bounds=bounds)
+                        if stored is not None else ExecutionConfig(worker_host_ref=self.worker_host_ref))
+            if original.worker_host_ref != self.worker_host_ref:
+                raise RecoveryContractError('Stored execution configuration has a mismatched Worker deployment')
+            if requested is not None and requested.durable_value() != original.durable_value():
+                raise RecoveryContractError('Execution configuration changed on resume')
+            self.execution = original if requested is None else replace(original,
+                diagnostics=requested.diagnostics, diagnostics_root=requested.diagnostics_root,
+                diagnostic_buffer_bytes=requested.diagnostic_buffer_bytes,
+                exchange_shared_min_bytes=requested.exchange_shared_min_bytes)
+        else:
+            self.execution = requested
+            configuration['execution'] = requested.durable_value()
+        self.execution.validate_run_ceiling(configuration['limits'], bounds)
+        return bounds
+
+    def _bind_execution_executor(self):
+        execution = self.execution
+        if execution is None or all(value is None for value in (
+                execution.resource_root, execution.diagnostics_root, execution.planning)):
+            return
+        from demiflow.execution.executors.local import LocalDatasetExecutor
+        from demiflow.execution.pipeline.local_kernel import current_dataset_executor, dataset_executor_scope
+        from demiflow.planning.policy import parse_platform_planning_policy
+        if current_dataset_executor() is not None:
+            raise RecoveryContractError('Execution configuration cannot replace an already-bound Dataset executor')
+        planning = parse_platform_planning_policy(execution.planning)
+        self.default_executor = LocalDatasetExecutor(
+            workers=execution.workers or min(4, planning.max_parallelism), block_size=execution.block_size,
+            resource_root=execution.resource_root, diagnostics_root=execution.diagnostics_root,
+            planning_policy=planning)
+        self._journal_connections.callback(self.default_executor.close)
+        scope = dataset_executor_scope(self.default_executor)
+        scope.__enter__()
+        self._sdk_executor_scope = scope
+
+    def _unbind_execution_executor(self):
+        # ContextVar tokens belong to this Driver thread. The object itself
+        # can remain in the original asynchronous drain stack until safe close.
+        if self._sdk_executor_scope is not None:
+            scope, self._sdk_executor_scope = self._sdk_executor_scope, None
+            scope.__exit__(None, None, None)
+
+    def _bind_request_share_authority(self, bounds):
+        if self.execution is None:
+            return
+        self.execution_binding = (self.ref.run_id, self.attempt, self.fence, identity(self.execution.durable_value()))
+        if not self.execution.has_request_quotas:
+            return
+        from demiflow.execution.journal.request_shares import RequestShareState
+        prior = self.attempt - 1 if self.attempt > 1 else None
+        self.request_shares = RequestShareState(run_id=self.ref.run_id, quota_epoch=self.attempt, fence=self.fence,
+            policies=self.execution.request_policies, resources=self.execution.request_resources,
+            bounds=bounds, prior_quota_epoch=prior)
+        origin = self.journal.source_binding(_REQUEST_SENDER_ORIGIN)
+        self._request_sender_admitted = origin is not None
+        # All grants under the stored configuration protocol require a durable
+        # admission first. Absence proves no earlier attempt could use this port.
+        if prior is not None and origin is None:
+            self.request_shares.confirm_prior_sender_exit(prior_quota_epoch=prior)
+
+    def record_request_sender_admission(self):
+        """Pin the original grant authority before the first trusted sender can use it."""
+        if self.execution is None or not self.execution.has_request_quotas:
+            return
+        with self._object_resource_lock:
+            if not self._request_sender_admitted:
+                self.journal.bind_source(self.fence, _REQUEST_SENDER_ORIGIN, {
+                    'schema': 'demiflow.request-share-sender-origin.v1', 'run_id': self.ref.run_id,
+                })
+                self._request_sender_admitted = True
 
     def __enter__(self):
         if current_run() is not None:
@@ -386,6 +494,7 @@ class RunContext:
             self.limits = configuration["limits"]
             self.explicit_limits = frozenset(configuration.get("limits_explicit", ()))
             self.unconfirmed_window = configuration.get('unconfirmed_window', 'hard')
+            bounds = self._bind_execution_configuration(configuration, existing=old is not None)
             self.deadline = configuration["started_at"] + self.limits["timeout_s"]
             if not self.external_control:
                 if not self.resuming:
@@ -406,20 +515,26 @@ class RunContext:
             self.journal = RunJournal(self.directory, attempt=self.attempt)
             self._journal_connections.enter_context(self.journal.connection_scope())
             self.journal.clean_orphans(self.fence)
+            self._bind_request_share_authority(bounds)
+            self._bind_execution_executor()
             self.active = True
             self.started = time.monotonic()
             self._token = _CURRENT.set(self)
             return self
         except BaseException:
             try:
-                self._journal_connections.close()
+                self._unbind_execution_executor()
             finally:
-                os.close(self._lease)
-                self._lease = None
+                try:
+                    self._journal_connections.close()
+                finally:
+                    os.close(self._lease)
+                    self._lease = None
             raise
 
     def __exit__(self, exc_type, exc, tb):
         failure = exc
+        self._unbind_execution_executor()
         finish_worker_hosts = getattr(self, '_finish_worker_hosts', None)
         workers = [worker for worker in self._quarantined_workers if worker.is_alive()]
         if workers:
