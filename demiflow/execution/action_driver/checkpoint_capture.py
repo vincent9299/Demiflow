@@ -4,7 +4,7 @@ import time
 from ..contracts.checkpoint_control import (checkpoint_capture_command, decode_checkpoint_captured,
                                           decode_checkpoint_saved, decode_checkpoint_completed)
 from ..contracts.dataflow import thaw_json
-from ..contracts.dataflow_codec import compute_participant_id
+from ..contracts.dataflow_codec import artifact_reference_fields, compute_participant_id
 from ..contracts.dataflow_errors import DataflowError
 
 
@@ -15,6 +15,7 @@ class CaptureRound:
         self.registrations, self.captured, self.saved, self.released = {}, {}, set(), set()
         self.boundary_digests = {}
         self.completed = {}
+        self.completion_frontiers = {}
         self.sent = set()
         self.work_order = self._downstream_first(works)
         self.cut = execution._checkpoint.begin(final=False,
@@ -59,6 +60,9 @@ class CaptureRound:
             e._endpoints[event.allocation_id].acknowledge_completed_capture(event, completion_ref=ref)
             self.saved.add(work_id)
             self.released.add(work_id)
+            self.completion_frontiers[work_id] = ref
+            for receiver_id in self.captured:
+                self._forward(receiver_id, work_id)
         for work_id in self.work_order:
             if work_id in self.captured or work_id in self.saved:
                 continue
@@ -90,10 +94,11 @@ class CaptureRound:
             self.boundary_digests[event.work_id] = facts['boundary_digest']
             # Both arrival orders are handled. No frontier is inferred from a
             # mutable endpoint, and zero-output producers are sent too.
+            for producer_id in self.captured.keys() | self.completion_frontiers.keys():
+                self._forward(event.work_id, producer_id)
             for receiver_id in self.captured:
-                for producer_id in self.captured:
-                    if receiver_id == event.work_id or producer_id == event.work_id:
-                        self._forward(receiver_id, producer_id)
+                if receiver_id != event.work_id:
+                    self._forward(receiver_id, event.work_id)
             self.advance()
         elif event.kind == 'checkpoint_saved':
             value = decode_checkpoint_saved(event, bounds=e._bounds)
@@ -133,9 +138,12 @@ class CaptureRound:
                    for edge in e._physical.exchanges):
             return
         allocation, _, epoch = self.cut.work_assignments[receiver_id]
+        frontier = ({'completion_ref': artifact_reference_fields(self.completion_frontiers[producer_id])}
+                    if producer_id in self.completion_frontiers
+                    else {'output_frontier': thaw_json(self.captured[producer_id])})
         e._endpoints[allocation].send_checkpoint_frontier(dict(kind='checkpoint_frontier',
             cut_id=self.cut.cut_id, capture_id=self.registrations[receiver_id].capture_id,
-            work_id=receiver_id, assignment_epoch=epoch, output_frontier=thaw_json(self.captured[producer_id])))
+            work_id=receiver_id, assignment_epoch=epoch, **frontier))
 
     @property
     def all_released(self):
