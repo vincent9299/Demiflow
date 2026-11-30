@@ -403,7 +403,7 @@ class LocalHostEndpoint(_EndpointBase):
                                 context=context)
         return register
 
-    def _read_control(self, *, max_messages, deadline):
+    def _read_control(self, *, max_messages, deadline, polling=False):
         try:
             return self._control_reader.read_ready(max_messages=max_messages)
         except (ConnectionResetError, ConnectionAbortedError) as exc:
@@ -462,7 +462,7 @@ class LocalHostEndpoint(_EndpointBase):
             events.append(self._events.popleft())
         if len(events) < max_events:
             frames = self._read_control(max_messages=max_events - len(events),
-                                        deadline=time.monotonic() + deadline_ms / 1000)
+                                        deadline=time.monotonic() + deadline_ms / 1000, polling=True)
             if frames is None:
                 raise DataflowError("UNKNOWN_EFFECT", "worker connection closed during execution")
             for frame in frames:
@@ -481,8 +481,18 @@ class NativeHostEndpoint(LocalHostEndpoint):
     """Use the same process Worker through an authenticated host session."""
 
     def prepare(self, assignment: "WorkerAssignment", *, recovery_image=None) -> None:
+        from demiflow.execution.hosts.native_provider import allocation_binding_name
+
         self._connector.offer_lease(self._lease)
         super().prepare(assignment, recovery_image=recovery_image)
+        run = self._services.action.context
+        deployment, host, host_boot = self._connector.original_host(self._lease.host_id)
+        run.journal.bind_source(run.fence, allocation_binding_name(self._allocation_id), {
+            'schema': 'demiflow.native-allocation-binding.v1',
+            'deployment': deployment, 'host_id': host, 'host_boot': host_boot,
+            'run_id': run.ref.run_id, 'attempt': run.attempt, 'fence': run.fence,
+            'scope': self._scope_id, 'allocation': self._allocation_id, 'worker_boot': self._boot_id,
+        })
 
     def _open_process_control(self):
         # The remote host owns the already staged socketpair and its reader.
@@ -506,16 +516,25 @@ class NativeHostEndpoint(LocalHostEndpoint):
             self._wait_for_process_control(max(0, deadline - time.monotonic()))
         raise DataflowError('DEADLINE_EXCEEDED', 'native worker registration exceeded its deadline')
 
-    def _read_control(self, *, max_messages, deadline):
+    def _read_control(self, *, max_messages, deadline, polling=False):
         from demiflow.execution.hosts.worker_bootstrap import _CONTROL_BATCH_EVENTS
 
+        request_deadline = deadline
+        if polling:
+            # The driver pump's time slice controls when to start another read.
+            # This RPC consumes a frame, so its reply needs the configured control
+            # deadline even when the pump only has a few milliseconds left.
+            run = self._services.action.context
+            run_deadline = time.monotonic() + max(0, run.deadline - time.time())
+            request_deadline = min(self._operation_deadline(), run_deadline)
+            deadline = min(deadline, request_deadline)
         messages = []
         for _ in range(min(max_messages, _CONTROL_BATCH_EVENTS)):
             # Leave partially read messages with the remote socket reader.
             # A received prefix remains owned by this endpoint.
             if time.monotonic() >= deadline:
                 break
-            result = self._connector.pull(self._allocation_id, deadline=deadline)
+            result = self._connector.pull(self._allocation_id, deadline=request_deadline)
             if result['status'] == 'empty':
                 break
             if result['status'] == 'eof':

@@ -728,7 +728,8 @@ class DataflowExecution:
         from demiflow.execution.hosts.configuration import resource_scope_binding
         self._services.resources.state.operation_scope = self._scheduler.scope_id
         self._services.resources.state.open_scope(self._fence(), ResourceScope(
-            self._scheduler.scope_id, self._run_id(), resource_scope_binding(self._services.resources, self._policy),
+            self._scheduler.scope_id, self._run_id(),
+            resource_scope_binding(self._services.resources, self._policy, attempt=self._attempt()),
             self._fence(), budget))
         self._scope_open = True
         self._services.journal_service.check_model_recovery()
