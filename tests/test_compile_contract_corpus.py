@@ -63,6 +63,15 @@ def test_whole_write_captures_one_effect_and_preserves_zero_limit_barrier(result
     assert not refused['ok'] and refused['error'].startswith('DataflowError:UNSUPPORTED_CAPABILITY')
 
 
+def test_batch_write_captures_one_incremental_ordered_effect(result):
+    captured = result['captured']
+    write, = (node for node in captured['batch_lance_write']['nodes'] if node['kernel_kind'] == 'WriteOp')
+    assert write['effect'] == 'journaled'
+    assert write['inputs'] == [['main', 'incremental', 'global']]
+    assert 'batch_size' in write['configuration']
+    assert all(node['kernel_kind'] != 'WriteOp' for node in captured['batch_lance_write_take_zero']['nodes'])
+
+
 def test_coverage_is_stated_not_assumed(result):
     tables = inventory.tables()
     compiled = [item for item in result['cases'].values() if item['ok']]

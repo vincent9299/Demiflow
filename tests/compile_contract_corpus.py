@@ -285,6 +285,14 @@ def _whole_file_write(context, *, scope='whole'):
     return context.rows().write(target, mode='overwrite', commit_scope=scope)
 
 
+def _batch_lance_write(context):
+    import pyarrow as pa
+    from demiflow.lance.model import LanceWriteSpec
+
+    target = LanceWriteSpec(context.path('batch-written.lance'), mode='create', schema=pa.schema([('x', pa.int64())]))
+    return context.rows().write(target, mode='create', commit_scope='batch')
+
+
 def _lance_write_case(context, dataset):
     from demiflow.execution.contracts.dataflow import ActionProgram
     from demiflow.lance.model import LanceWriteSpec
@@ -476,6 +484,7 @@ CASES = {
     'whole_file_write': lambda c: case(_whole_file_write(c)),
     'whole_file_write_take_zero': lambda c: case(_whole_file_write(c).map(identity), 'take', {'limit': 0}),
     'whole_file_write_unsupported_batch': lambda c: case(_whole_file_write(c, scope='batch')),
+    'batch_lance_write': lambda c: case(_batch_lance_write(c)),
     'terminal_take_all': lambda c: case(c.rows().map(identity), 'take_all', {'max_rows': 1000, 'max_bytes': 65536}),
     'terminal_take_zero': lambda c: case(c.rows().map(identity), 'take', {'limit': 0}),
     'terminal_take_formatted': lambda c: case(c.rows().map(identity), 'take', {'limit': 2, 'format': 'default'}),
@@ -610,6 +619,8 @@ for _name, _build in _BUDGET_PLANS.items():
 CAPTURED = {
     'whole_file_write': lambda c: _whole_file_write(c).map(identity).take_all(max_rows=4, max_bytes=65536),
     'whole_file_write_take_zero': lambda c: _whole_file_write(c).map(identity).take(0),
+    'batch_lance_write': lambda c: _batch_lance_write(c).map(identity).take_all(max_rows=4, max_bytes=65536),
+    'batch_lance_write_take_zero': lambda c: _batch_lance_write(c).map(identity).take(0),
     'take': lambda c: c.rows().map(identity).take(2),
     'take_zero': lambda c: c.rows().map(identity).take(0),
     'take_all': lambda c: c.rows().map(identity).take_all(max_rows=1_000_000, max_bytes=1024**3),

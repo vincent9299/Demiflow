@@ -410,18 +410,33 @@ class _BatchSink:
     sink_id='lance'
     def __init__(self, scope, declaration):
         self.scope,self.declaration=scope,declaration
+        from demiflow.execution.outputs.write_operator import WRITE_SCHEMA
+        self.graph_write = declaration.get('schema') == WRITE_SCHEMA
+        if self.graph_write:
+            from demiflow.execution.outputs.sinks import resolve_native_target
+            self.sink_id = declaration['sink_id']
+            self.spec = spec_from_identity(declaration['target'])
+            self.native = (resolve_native_target(scope, self.spec, write_options=declaration['write_options'])
+                           if declaration['no_effect'] is None else None)
+            if self.native is not None:
+                self._marker = self.native._marker
+            return
         spec=declaration['spec']
         if spec is not None:
-            from demiflow.execution.outputs.lance_sink import spec_from_identity
             self.native=LanceSink(scope,spec_from_identity(spec))
             self._marker=self.native._marker  # Original coordinator releases its atomic marker staging grant.
         else:self.native=None
 
     def prepare(self, blocks, context):
-        return {'native':self.native.prepare(blocks,context) if self.native else None,
-                'reference':self.declaration['reference'],'request_key':self.declaration['request_key']}
+        result = {'native':self.native.prepare(blocks,context) if self.native else None,
+                  'reference':self.declaration['reference'],'request_key':self.declaration['request_key']}
+        if self.graph_write:
+            result['no_effect'] = self.declaration['no_effect']
+        return result
 
     def inspect(self, prepared, context):
+        if self.graph_write:
+            return self._inspect_graph_batch(prepared, context)
         if prepared['request_key']!=self.declaration['request_key']:
             raise DataflowError('CORRUPT_ARTIFACT','Stream prepared request differs')
         if prepared['reference'] != self.declaration['reference']:
@@ -444,6 +459,49 @@ class _BatchSink:
                     raise DataflowError('CORRUPT_ARTIFACT','Stream saved reference schema differs')
         return {'commit_id':context.commit_id,'sink_id':'lance','status':'committed',
                 'data':{'reference':reference,'native':native,'request_key':self.declaration['request_key']}}
+
+    def _inspect_graph_batch(self, prepared, context):
+        from demiflow.execution.contracts.recovery_contract import validate_receipt
+
+        if (set(prepared) != {'native', 'reference', 'request_key', 'no_effect'}
+                or any(prepared[key] != self.declaration[key] for key in ('reference', 'request_key', 'no_effect'))
+                or (prepared['native'] is None) != (self.native is None)):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Prepared fixed write differs from the original scope')
+        if self.native is not None:
+            native = self.native.inspect(prepared['native'], context)
+            if native is None:
+                return None
+            validate_receipt(native, context, self.native.sink_id)
+        else:
+            native = self._verify_graph_no_effect(prepared)
+        return dict(commit_id=context.commit_id, sink_id=self.sink_id, status='committed',
+                    data=dict(reference=prepared['reference'], native=native,
+                              request_key=prepared['request_key'], no_effect=prepared['no_effect']))
+
+    def _verify_graph_no_effect(self, prepared):
+        no_effect = prepared['no_effect']
+        reference = prepared['reference']
+        from demiflow.lance.storage import require_compatible_schema
+        if no_effect['reason'] != 'finish' or reference['uri'] != self.spec.uri:
+            raise DataflowError('CORRUPT_ARTIFACT', 'No-effect finish differs from the original target scope')
+        dataset = open_lance_dataset(self.spec.uri, reference['version'])
+        require_compatible_schema(dataset.schema, self.spec.schema)
+        scope, commit, sink = (no_effect[key] for key in (
+            'previous_scope_key', 'previous_commit_id', 'previous_sink_id'))
+        if scope is None:
+            if (commit is not None or sink is not None or self.spec.expected_version != dataset.version
+                    or self.spec.mode != 'append'):
+                raise DataflowError('CORRUPT_ARTIFACT', 'No-effect finish has no fixed Lance baseline')
+            return None
+        fact = self.scope.context.journal.latest_execution_commit(scope)
+        if (fact is None or fact['status'] != 'acked' or fact['commit_id'] != commit
+                or sink != self.sink_id or sink not in fact['receipts']):
+            raise DataflowError('CORRUPT_ARTIFACT', 'No-effect finish has no original preceding receipt')
+        native = fact['receipts'][sink]['data']['native']
+        if (native is None or native['commit_id'] != commit or native['status'] != 'committed'
+                or native['data']['uri'] != self.spec.uri or native['data']['committed_version'] != dataset.version):
+            raise DataflowError('CORRUPT_ARTIFACT', 'No-effect finish differs from the preceding target receipt')
+        return native
 
     def commit(self, prepared, context):
         if self.native:self.native.commit(prepared['native'],context)
