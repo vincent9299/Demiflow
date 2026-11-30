@@ -553,9 +553,12 @@ class DataflowCheckpointCoordinator:
                     carrier["native_queue"] = native_queue_state
                 states = {_CUT_STATE_KEY: carrier}
             outputs = {}
+            use_cumulative = (current_work or self._physical.jobs or pending.residency is not None and
+                pending.residency.get('schema') in ('demiflow.durable_residency.v1', 'demiflow.durable_residency.v2'))
+            # The existing whole-partition combiner operates on cumulative
+            # manifests. A retired worker still owns its original part.
+            sink_contributions = contributions if use_cumulative else fresh
             for sink_id, sink in sinks.items():
-                sink_contributions = (contributions if self._physical.jobs or pending.residency is not None and
-                    pending.residency.get('schema') in ('demiflow.durable_residency.v1', 'demiflow.durable_residency.v2') else fresh)
                 refs = tuple(c.sinks[sink_id] for c in sink_contributions if sink_id in c.sinks)
                 manifest = combine_prepared_sinks(refs, sink_id=sink_id, store=self._store, bounds=self._physical.bounds)
                 outputs[sink_id] = (sink, {**manifest, "final": request.final})

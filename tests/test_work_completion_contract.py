@@ -259,7 +259,8 @@ def test_whole_checkpoint_inherits_only_acked_completion_and_reads_only_current_
         finished, active = (_work_for(env.action, physical, stage) for stage in stages)
         owner = lambda work: compute_participant_id(work.stage_id, work.partition_id)
         leaf = env.store.put(iter((b'first-output',)), max_bytes=12, media_type='application/octet-stream')
-        ref = _actual_completion(env, physical, finished, buffers=(leaf,))
+        original_output = prepare_partition(env.action, physical, env.store, 'p0', [{'x': 1}])
+        ref = _actual_completion(env, physical, finished, buffers=(leaf,), sinks={SINK_ID: original_output})
         sink = make_adapter(env.action, physical, env.store)
         sinks = {SINK_ID: sink}
         coord = DataflowCheckpointCoordinator(env.action, physical, store=env.store)
@@ -292,8 +293,9 @@ def test_whole_checkpoint_inherits_only_acked_completion_and_reads_only_current_
             assert decode_wire(json.dumps(carrier['image']).encode(), type_name='RecoveryImage',
                                bounds=physical.bounds) == current
             assert carrier['image']['payload']['confirmed_sinks'][SINK_ID] == prepared['sinks'][SINK_ID]['ref']
+            assert prepared['sinks'][SINK_ID]['rows'] == 2
             material, evidence = recovery_image_roots(carrier['image']['payload'], bounds=physical.bounds)
-            assert {ref, leaf, output, current.confirmed_sinks[SINK_ID]} <= set(material)
+            assert {ref, leaf, original_output, output, current.confirmed_sinks[SINK_ID]} <= set(material)
             assert evidence == ()
             invalid = carrier['image']['payload']
             invalid['material_roots'].append(invalid['material_roots'][0])
