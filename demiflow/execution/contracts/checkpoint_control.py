@@ -81,7 +81,7 @@ def decode_checkpoint_saved(event, *, bounds):
     """
     value = _saved_payload(event, 'checkpoint_saved', bounds)
     contribution = decode_wire(value['contribution_wire'].encode(), type_name='CutContribution', bounds=bounds)
-    if (contribution.schema != 'demiflow.dataflow_cut_contribution.v4'
+    if (contribution.schema not in ('demiflow.dataflow_cut_contribution.v4', 'demiflow.dataflow_cut_contribution.v5')
             or contribution.cut_id != value['cut_id'] or contribution.work_id != event.work_id
             or contribution.allocation_id != event.allocation_id or contribution.boot_id != event.boot_id
             or contribution.assignment_epoch != event.assignment_epoch):

@@ -630,11 +630,15 @@ def _wire_fields(type_name, payload):
         return tuple((name, ("lit", None) if name == "request_ref" else spec) for name, spec in original)
     work_schema = {'CutRequest': 'demiflow.dataflow_cut_request.v4',
                    'CutContribution': 'demiflow.dataflow_cut_contribution.v4'}.get(type_name)
+    if type_name == 'CutContribution' and payload.get('schema') == 'demiflow.dataflow_cut_contribution.v5':
+        work_schema = 'demiflow.dataflow_cut_contribution.v5'
     if work_schema is not None and payload.get('schema') == work_schema:
         extra = (("work_assignments", _JM), ("work_specs", ("dtomap", "PartitionWork")),
                  ("chunk_frontiers", _JM), ("handoff_completions", _RM)) if type_name == 'CutRequest' else (
                  ("work_id", _S), ("allocation_id", _I), ("assignment_epoch", _i(1)),
                  ("chunk", ("lit", None)), ("completion_ref", _OR))
+        if work_schema == 'demiflow.dataflow_cut_contribution.v5':
+            extra += (("local_boundary_ref", _R),)
         return (("schema", ("lit", work_schema)), *original, *extra)
     if type_name == 'RecoveryImage' and payload.get('schema') == RECOVERY_IMAGE_SCHEMA:
         return (("schema", ("lit", RECOVERY_IMAGE_SCHEMA)), *original,
@@ -666,7 +670,8 @@ def _frame_schema(type_name, payload):
     if type_name == 'RecoveryImage' and type(payload) is dict and payload.get('schema') == RECOVERY_IMAGE_SCHEMA:
         return "demiflow.runtime_wire.v5"
     if (type_name in {'CutRequest', 'CutContribution'} and type(payload) is dict
-            and payload.get('schema') in {'demiflow.dataflow_cut_request.v4', 'demiflow.dataflow_cut_contribution.v4'}):
+            and payload.get('schema') in {'demiflow.dataflow_cut_request.v4', 'demiflow.dataflow_cut_contribution.v4',
+                                          'demiflow.dataflow_cut_contribution.v5'}):
         return "demiflow.runtime_wire.v5"
     if type_name in {"PartitionWork", "WorkCompletion", "ArtifactCommand"} or (type_name == "WorkerEvent" and type(payload) is dict
                                       and payload.get("schema") == "demiflow.dataflow_event.v4"):

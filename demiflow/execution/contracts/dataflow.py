@@ -1419,6 +1419,7 @@ class CutContribution:
     assignment_epoch: int | None = None
     chunk: None = None
     completion_ref: ArtifactRef | None = None
+    local_boundary_ref: ArtifactRef | None = None
 
     def __post_init__(self):
         _sha256(self.cut_id, "CutContribution.cut_id")
@@ -1440,10 +1441,10 @@ class CutContribution:
 
         if self.schema == 'demiflow.dataflow_cut_contribution.v3':
             if any(value is not None for value in (self.work_id, self.allocation_id,
-                    self.assignment_epoch, self.chunk, self.completion_ref)):
+                    self.assignment_epoch, self.chunk, self.completion_ref, self.local_boundary_ref)):
                 raise _err('Legacy contribution cannot carry inferred logical work')
             return
-        if self.schema != 'demiflow.dataflow_cut_contribution.v4' or self.chunk is not None:
+        if self.schema not in ('demiflow.dataflow_cut_contribution.v4', 'demiflow.dataflow_cut_contribution.v5') or self.chunk is not None:
             raise _err('Unsupported work contribution schema')
         _sha256(self.work_id, 'CutContribution.work_id')
         _ident(self.allocation_id, 'CutContribution.allocation_id')
@@ -1451,6 +1452,14 @@ class CutContribution:
         _opt_ref(self.completion_ref, 'CutContribution.completion_ref')
         if self.completion_ref is not None and self.operator_states:
             raise _err('Completion contribution cannot carry resumable operator state')
+        if self.schema == 'demiflow.dataflow_cut_contribution.v5':
+            from .local_boundary import LOCAL_BOUNDARY_MEDIA
+            if (not isinstance(self.local_boundary_ref, ArtifactRef)
+                    or self.local_boundary_ref.media_type != LOCAL_BOUNDARY_MEDIA
+                    or self.completion_ref is not None):
+                raise _err('Local contribution requires its own boundary material and no completion substitute')
+        elif self.local_boundary_ref is not None:
+            raise _err('Legacy contribution cannot acquire a local boundary by inference')
 
 
 def _is_cursor(value, label):
@@ -1508,7 +1517,7 @@ class RecoveryImage:
         work_ids = set()
         from .dataflow_codec import compute_participant_id
         for contribution in self.contributions:
-            if contribution.schema != 'demiflow.dataflow_cut_contribution.v4':
+            if contribution.schema not in ('demiflow.dataflow_cut_contribution.v4', 'demiflow.dataflow_cut_contribution.v5'):
                 raise _err('Current RecoveryImage cannot inherit participant-only contributions')
             if contribution.participant_id in participants or contribution.work_id in work_ids:
                 raise _err('RecoveryImage repeats a participant or logical work')
@@ -1569,6 +1578,8 @@ def recovery_material_lower_bound(cut, contributions, source_vector, confirmed_s
     for work in cut.work_specs.values():
         roots.update(work.input_refs)
     for contribution in contributions:
+        if contribution.local_boundary_ref is not None:
+            roots.add(contribution.local_boundary_ref)
         roots.update(contribution.operator_states.values())
         roots.update(contribution.buffers)
         roots.update(contribution.effects)
@@ -2656,7 +2667,7 @@ class Kernel(Protocol):
     def start(self) -> None: ...
     def push(self, port: str, record: Record) -> Iterator[Record]: ...
     def finish(self, port: str) -> Iterator[Record]: ...
-    def snapshot(self) -> ArtifactRef | None: ...
+    def snapshot(self) -> bytes | None: ...
     def restore(self, ref: ArtifactRef | None) -> None: ...
     def close(self, *, cancel: bool = True, deadline: float | None = None) -> None:
         """Drain by the monotonic deadline; accepted completion may detach a healthy owner."""
