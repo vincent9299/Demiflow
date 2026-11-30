@@ -817,6 +817,10 @@ class DataflowExecution:
                 self._started = True
                 self._set_result(self._restore_image)
                 return
+            from demiflow.execution.contracts.dataflow import RECOVERY_IMAGE_SCHEMA
+            if self._restore_image.schema != RECOVERY_IMAGE_SCHEMA:
+                raise DataflowError('INCOMPATIBLE_HISTORY',
+                    'Continuing this action needs original logical work recovery evidence. Start a new run.')
             restore_node_metrics(self, self._restore_image)
             self._last_checkpoint_rows, self._last_checkpoint_outputs = self._checkpoint_frontiers()
             # Validate all actor images before ANY participant executes again.
@@ -892,6 +896,7 @@ class DataflowExecution:
         # promise phased residency then leave an unstarted participant forever
         # pending. Check before native acquisition or any business activation.
         self._configure_phases()
+        self._restore_completed_channels()
         if self._acquisition is not None:
             self._acquisition.start(recovery_image=self._restore_image,
                                     residency=self._checkpoint.residency,
@@ -904,10 +909,16 @@ class DataflowExecution:
     def _configure_phases(self):
         from demiflow.execution.scheduler.residency import pack_finite_phases
         stages = self._stage_order()
+        if all(self._work_completed(stage, partition) for stage in stages for partition in stage.partitions):
+            # A crash after a non-final ACK may leave only final publication.
+            # No original business owner is needed to confirm those same facts.
+            self._phases = (tuple(stage.stage_id for stage in stages),)
+            return
         def phase_fits(phase):
             group = [s for s in stages if s.stage_id in phase]
             try:
-                self._scheduler.place_hosts([(s, self._initial_work(s, p)) for s in group for p in s.partitions])
+                self._scheduler.place_hosts([(s, self._initial_work(s, p)) for s in group for p in s.partitions
+                                             if not self._work_completed(s, p)])
             except DataflowError as exc:
                 if exc.code != 'RESOURCE_INFEASIBLE':
                     raise
@@ -943,11 +954,14 @@ class DataflowExecution:
             group = [s for s in stages if s.stage_id in phase]
             members = (set(self._durable_residency.partition_groups[index])
                        if self._durable_residency is not None else {p for s in group for p in s.partitions})
-            self._scheduler.place_hosts([(s, self._initial_work(s, p)) for s in group for p in s.partitions if p in members])
+            self._scheduler.place_hosts([(s, self._initial_work(s, p)) for s in group for p in s.partitions
+                                         if p in members and not self._work_completed(s, p)])
         if prior is not None and self._durable_residency is None:
             self._completed_stages = set(prior['completed_stages'])
             if prior['phase_complete']:
                 self._completed_stages.update(prior['active_stages'])
+            self._completed_stages.update(stage.stage_id for stage in stages
+                if all(self._work_completed(stage, partition) for partition in stage.partitions))
             self._exchange.restore_finite(prior['finite_seals'])
             self._phase_index = next((i for i, group in enumerate(self._phases)
                 if not set(group) <= self._completed_stages), len(self._phases))
@@ -980,7 +994,8 @@ class DataflowExecution:
         members = (set(self._durable_residency.partition_groups[phase_index])
                    if self._durable_residency is not None else {p for s in stages for p in s.partitions})
         pending = [(stage, self._initial_work(stage, partition))
-                   for stage in stages for partition in stage.partitions if partition in members]
+                   for stage in stages for partition in stage.partitions
+                   if partition in members and not self._work_completed(stage, partition)]
         hosts = self._scheduler.place_hosts(pending)
         ready = []
         from demiflow.execution.scheduler.native_limits import admission_timeout_ms
@@ -1027,6 +1042,16 @@ class DataflowExecution:
         if self._durable_residency is not None:
             for target in self._durable_residency.launched(self._endpoints, self._by_partition):
                 self._idle.discard(target._allocation_id)
+        else:
+            # These are original ACKed producer tails, not a restarted producer.
+            # The consumer's restored channel ledger makes repeat EOI idempotent.
+            for edge_id, producer in sorted(self._exchange.edge_eoi):
+                spec = next(item for item in self._physical.exchanges if item.edge_id == edge_id)
+                for partition in spec.consumer_partitions:
+                    target = self._by_partition.get(partition)
+                    if target is not None:
+                        target.send_business({'kind': 'edge_eoi', 'edge_id': edge_id,
+                                              'producer_partition': producer})
         for spec in self._physical.exchanges:
             seal = self._exchange.finite_seals.get(spec.channel_id)
             if seal is not None:
@@ -1593,6 +1618,49 @@ class DataflowExecution:
         return {owner[0] for work_id, owner in self._phase_work_assignments.items()
                 if work_id in self._pending_completions}
 
+    def _work_completed(self, stage, partition):
+        from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
+        image = self._restore_image
+        return image is not None and compute_whole_work_id(self._action.action_id,
+            self._physical.plan_revision, stage.stage_id, partition) in image.completed_work
+
+    def _restore_completed_channels(self):
+        """Restore acknowledged output facts without constructing completed kernels."""
+        from demiflow.execution.contracts.dataflow_codec import decode_wire
+        from demiflow.execution.exchange.dataflow_channels import read_completion_frontiers
+        image = self._restore_image
+        if image is None or not image.completed_work:
+            return
+        remaining = self._bounds.max_state_bytes
+        specs = {item.channel_id: item for item in self._physical.exchanges}
+        for ref in image.completed_work.values():
+            remaining -= ref.size_bytes
+            if remaining < 0:
+                raise DataflowError('BUDGET_EXCEEDED', 'Completed work recovery exceeds the control envelope')
+            completed = decode_wire(b''.join(self._store.read(ref,
+                max_bytes=self._bounds.max_control_bytes)), type_name='WorkCompletion', bounds=self._bounds)
+            channels = read_completion_frontiers(completed, physical=self._physical,
+                                                  store=self._store, bounds=self._bounds)
+            for channel_id, frontier in channels.items():
+                spec = specs[channel_id]
+                if frontier['closed_inputs']:
+                    self._exchange.record_input_satisfied(spec.edge_id, completed.partition_id)
+                if frontier['emitted_eoi'] and spec.mode != 'finite_sealed':
+                    self._exchange.edge_eoi.add((spec.edge_id, completed.partition_id))
+                seal = frontier['channel_state']['seal_ref']
+                if seal is not None:
+                    existing = self._exchange.finite_seals.get(channel_id)
+                    restored = ArtifactRef(**seal)
+                    if existing is not None and existing != restored:
+                        raise DataflowError('CORRUPT_ARTIFACT', 'Completed finite seal differs from the recovery image')
+                    self._exchange.finite_seals[channel_id] = restored
+
+    def _pause_active_workers(self):
+        self._idle = self._completed_allocations()
+        for key, endpoint in self._endpoints.items():
+            if key not in self._idle:
+                endpoint.send_business({'kind': 'pause'})
+
     def _accept_work_completion(self, event):
         from demiflow.execution.contracts.dataflow_codec import decode_wire
         from demiflow.execution.exchange.dataflow_channels import read_completion_frontiers
@@ -1766,33 +1834,40 @@ class DataflowExecution:
                     self._idle.discard(allocation_id)
                     self._endpoints[allocation_id].send_business({'kind': 'pause'})
                 self._checkpoint_deferred.clear()
-        if (self._cut is None and all_workers and self._exchange.can_cut()
+        completed_ids = set(self._restore_image.completed_work) if self._restore_image is not None else set()
+        all_confirmed = len(completed_ids) == sum(len(stage.partitions) for stage in self._physical.stages)
+        if (self._cut is None and (all_workers or all_confirmed) and self._exchange.can_cut()
                 and all_workers <= self._idle and (durable is not None or self._stopping or self._checkpoint_requested or all_workers <= self._done)):
             self._start_checkpoint_deadline()
             self._source_exhausted = self._checkpoint.sources_exhausted()
             phase_done = all_workers <= finished_workers
-            membership = dict(work_specs={key: self._works[key] for key in self._phase_work_assignments},
-                work_assignments=dict(self._phase_work_assignments), completed_work={},
+            owners = {key: owner for key, owner in self._phase_work_assignments.items() if key not in completed_ids}
+            membership = dict(work_specs={key: self._works[key] for key in owners},
+                work_assignments=owners, completed_work={},
                 chunk_frontiers={}, handoff_completions={})
+            from demiflow.execution.contracts.dataflow_codec import compute_participant_id
+            participants = tuple(compute_participant_id(work.stage_id, work.partition_id)
+                                 for work in membership['work_specs'].values())
             final = (phase_done and phase_index == len(self._phases) - 1
                      and self._checkpoint.inputs_complete())
-            if durable is not None:
-                from demiflow.execution.checkpoint.residency import participant_ids
+            if not participants and all_confirmed:
+                self._cut = self._checkpoint.begin(final=True, participants=(), **membership)
+            elif durable is not None:
                 final = durable.final(phase_done) and self._checkpoint.inputs_complete()
                 self._cut = self._checkpoint.begin(final=final,
-                    participants=participant_ids(self._physical, durable.partition_groups[phase_index]),
+                    participants=participants,
                     residency=durable.metadata(phase_done, self._checkpoint.satisfied_splits()), **membership)
             elif len(self._phases) > 1 or self._completed_stages:
-                from demiflow.execution.checkpoint.residency import finite_metadata, participants_for
+                from demiflow.execution.checkpoint.residency import finite_metadata
                 residency = finite_metadata(active_stages=self._phases[phase_index],
                     completed_stages=self._completed_stages, phase_done=phase_done,
                     satisfied_splits=self._checkpoint.satisfied_splits(), finite_seals=self._exchange.finite_seals)
                 self._cut = self._checkpoint.begin(final=final,
-                    participants=participants_for(self._physical, self._phases[phase_index]),
+                    participants=participants,
                     residency=residency, **membership)
             else:
-                self._cut = self._checkpoint.begin(final=final, **membership)
-            for work_id, owner in self._phase_work_assignments.items():
+                self._cut = self._checkpoint.begin(final=final, participants=participants, **membership)
+            for work_id, owner in owners.items():
                 completed = self._pending_completions.get(work_id)
                 if completed is not None:
                     contribution = self._checkpoint.contribute_completion(self._cut.cut_id, completed['ref'])
@@ -1800,7 +1875,7 @@ class DataflowExecution:
                 else:
                     self._endpoints[owner[0]].request_cut(self._cut)
         if self._cut is not None and set(self._cut.participants) <= self._contributions.keys():
-            if durable is not None:
+            if durable is not None and self._cut.participants:
                 from demiflow.execution.checkpoint.residency import prove_durable_contributions
                 prove_durable_contributions(self._physical, self._cut, self._contributions,
                     store=self._store, bounds=self._bounds,
@@ -1867,11 +1942,8 @@ class DataflowExecution:
                 for key in self._phase_work_assignments)):
             self._cut = None
             self._contributions.clear()
-            self._idle = self._completed_allocations()
             self._checkpoint_requested = True
-            for key, endpoint in self._endpoints.items():
-                if key not in self._idle:
-                    endpoint.send_business({'kind': 'pause'})
+            self._pause_active_workers()
             return
         if self._stopping and self._publication_resumed and not image.cut.final:
             # A user may have received a newer prefix while this older cut was
@@ -1879,10 +1951,8 @@ class DataflowExecution:
             # still-live owners once more and commit the actual delivered cut.
             self._cut = None
             self._contributions.clear()
-            self._idle.clear()
             self._checkpoint_requested = True
-            for endpoint in self._endpoints.values():
-                endpoint.send_business({'kind': 'pause'})
+            self._pause_active_workers()
             return
         if durable is not None:
             if self._cut.final:
@@ -1893,9 +1963,7 @@ class DataflowExecution:
                 # owner; never relabel an already committed cut as final.
                 self._cut = None
                 self._contributions.clear()
-                self._idle.clear()
-                for endpoint in self._endpoints.values():
-                    endpoint.send_business({'kind': 'pause'})
+                self._pause_active_workers()
             elif self._stopping:
                 self._set_result(image)
             elif not all_workers <= self._done and durable.can_drain_in_place():
@@ -1914,9 +1982,7 @@ class DataflowExecution:
             # a real final contribution before declaring the action done.
             self._cut = None
             self._contributions.clear()
-            self._idle.clear()
-            for endpoint in self._endpoints.values():
-                endpoint.send_business({'kind': 'pause'})
+            self._pause_active_workers()
         elif self._stopping or all_workers <= self._done:
             self._set_result(image)
         else:
