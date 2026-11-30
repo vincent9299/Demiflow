@@ -226,7 +226,8 @@ def _run_v3_worker(launch_spec, sock):
         store_id=config["store_id"], journal=None, bounds=bounds)
     config.update(transport=mailbox, mailbox=mailbox)
     launch_spec = dict(launch_spec, dataflow_v3=config)
-    runtime = WorkerRuntime(launch_spec, control=send)
+    runtime = WorkerRuntime(launch_spec, control=send,
+                            peer_bind_host=config.get("peer_bind_host", "127.0.0.1"))
     commands = queue.Queue(maxsize=bounds.max_pending_events)
 
     def serve_commands():

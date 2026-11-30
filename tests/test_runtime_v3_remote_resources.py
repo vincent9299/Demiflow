@@ -127,7 +127,7 @@ def invocation(environment, allocation="alloc-a", *, wrong_grant=None, bootstrap
         WORKER_ARGV if bootstrap else argv,
         "bootstrap-ref", {}, RESOURCE_PROTOCOL_VERSION)
     request = WorkerRequest("worker-a", allocation, ResourceProfile({"cpu_millis": 1, "memory_bytes": 1 << 20}),
-                            launch, expires).to_dict()
+                            launch, 45_000).to_dict()
     return request, ref
 
 

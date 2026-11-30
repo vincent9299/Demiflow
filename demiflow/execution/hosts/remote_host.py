@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from contextlib import ExitStack, closing
 from dataclasses import asdict
+from functools import partial
 import os
 from pathlib import Path
 import sys
@@ -16,9 +17,10 @@ from demiflow.execution.contracts.envelope import WORKER_PROTOCOL_VERSION
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, identity
 from demiflow.execution.hosts.remote_session import (
     HostObservation, HostRunIdentity, MAX_FRAME_BYTES, MAX_OPERATION_MS, MAX_PROBE_BYTES,
-    _ERROR_MESSAGES, _FramedPipes, _RESOURCE_OPERATIONS, _challenge_answer, _check_challenge,
-    _check_frame, _check_identity, _fields, _frame, _identifier, _peer_deadline, _remaining,
-    _resource_operation_id, _same_run,
+    _DIGEST, _ERROR_MESSAGES, _FramedPipes, _RESOURCE_OPERATIONS, _WORKER_CONTROL_OPERATIONS,
+    _challenge_answer, _check_challenge, _check_frame, _check_identity, _decode_worker,
+    _encode_worker, _fields, _frame, _identifier, _peer_deadline, _remaining,
+    _resource_operation_id, _same_run, _valid, _worker_metadata,
 )
 from demiflow.resources.contracts import ResourceError
 
@@ -73,11 +75,12 @@ def _reply_error(pipes, request, code, deadline):
     pipes.send(_frame("error", request["session"], request["operation_id"], {"code": code}), deadline)
 
 
-def _default_resources(roots, run, observed):
+def _default_resources(roots, run, observed, *, data_ipv4=None, transport_domain=None):
     from demiflow.execution.hosts.remote_resources import RemoteResources
     from demiflow.execution.hosts.worker_bootstrap import LocalControlConnector
 
-    return RemoteResources(roots, run, observed, connector=LocalControlConnector())
+    return RemoteResources(roots, run, observed, connector=LocalControlConnector(),
+                           data_ipv4=data_ipv4, transport_domain=transport_domain)
 
 
 def serve_host_session(input_fd, output_fd, *, deployment_id, artifact_root=None, store_id=None,
@@ -120,6 +123,37 @@ def serve_host_session(input_fd, output_fd, *, deployment_id, artifact_root=None
         _serve_requests(pipes, nonce, run, observed, resources, artifact_root, store_id)
 
 
+def _worker_request(pipes, operation, target, resources, deadline):
+    fields = ("scope_id", "allocation_id", "worker_boot_id")
+    outbound = None
+    if operation == "worker_send":
+        # An announced sidecar must be consumed to its exact boundary before
+        # returning a recoverable FENCED result for an unauthorized target.
+        try:
+            _fields(target, (*fields, "worker_frame"))
+            raw = pipes.receive_worker(target["worker_frame"], deadline)
+            _decode_worker(raw)
+        except DataflowError as exc:
+            if exc.code in ("UNKNOWN_EFFECT", "DEADLINE_EXCEEDED", "BUDGET_EXCEEDED"):
+                raise
+            raise DataflowError("INTERNAL_PROTOCOL", "Invalid incoming Worker control sidecar") from exc
+        if resources is None:
+            raise DataflowError("UNSUPPORTED_CAPABILITY", "This host entry has no admitted Worker")
+        resources.worker_send(*(target[field] for field in fields), raw, deadline=deadline)
+        return {"accepted": True}, None
+    _fields(target, (*fields, "poll_id"))
+    if not _valid(_DIGEST, target["poll_id"]):
+        raise DataflowError("INTERNAL_PROTOCOL", "Worker control pull has an invalid occurrence")
+    if resources is None:
+        raise DataflowError("UNSUPPORTED_CAPABILITY", "This host entry has no admitted Worker")
+    status, message = resources.worker_pull(*(target[field] for field in fields), deadline=deadline)
+    result = {"status": status}
+    if status == "frame":
+        outbound = _encode_worker(message)
+        result["worker_frame"] = _worker_metadata(outbound)
+    return result, outbound
+
+
 def _serve_requests(pipes, nonce, run, observed, resources, artifact_root, store_id):
     while True:
         outer = time.monotonic() + MAX_OPERATION_MS / 1000
@@ -131,8 +165,19 @@ def _serve_requests(pipes, nonce, run, observed, resources, artifact_root, store
         if request["session"] != nonce:
             _reply_error(pipes, request, "FENCED", outer)
             return
+        outbound = None
         try:
-            if operation in _RESOURCE_OPERATIONS:
+            if operation in _WORKER_CONTROL_OPERATIONS:
+                _fields(body, ("run", "resource", "remaining_ms"))
+                outer = _peer_deadline(body, outer)
+                operation_id = _resource_operation_id(operation, run, body["resource"])
+                if request["operation_id"] != operation_id or not _same_run(body["run"], run):
+                    # A corrupt envelope gives no trustworthy sidecar boundary.
+                    _reply_error(pipes, request, "INTERNAL_PROTOCOL", outer)
+                    return
+                result, outbound = _worker_request(pipes, operation, body["resource"], resources, outer)
+                reply = {"run": run, "host_id": observed.host_id, "host_boot": observed.boot_id, "result": result}
+            elif operation in _RESOURCE_OPERATIONS:
                 if resources is None:
                     raise DataflowError("UNSUPPORTED_CAPABILITY", "This host entry has no admitted resource domain")
                 _fields(body, ("run", "resource", "remaining_ms"))
@@ -160,10 +205,18 @@ def _serve_requests(pipes, nonce, run, observed, resources, artifact_root, store
                     "UNSATISFIABLE_CONSTRAINT": "RESOURCE_INFEASIBLE",
                     "ARTIFACT_MISMATCH": "FENCED"}.get(exc.code, "UNKNOWN_EFFECT")
             _reply_error(pipes, request, code, outer)
+            continue
         except DataflowError as exc:
             _reply_error(pipes, request, exc.code, outer)
-            if operation not in _RESOURCE_OPERATIONS and exc.code not in ("CORRUPT_ARTIFACT", "RESOURCE_INFEASIBLE"):
+            if operation in _WORKER_CONTROL_OPERATIONS:
+                if exc.code not in ("FENCED", "UNSUPPORTED_CAPABILITY"):
+                    return
+            elif operation not in _RESOURCE_OPERATIONS and exc.code not in ("CORRUPT_ARTIFACT", "RESOURCE_INFEASIBLE"):
                 return
+            continue
+        if outbound is not None:
+            # After announcing a binary frame, only that frame can follow.
+            pipes.send_worker(outbound, outer)
 
 
 def main(*, resource_factory=_default_resources):
@@ -175,6 +228,8 @@ def main(*, resource_factory=_default_resources):
     parser.add_argument("--store-id")
     parser.add_argument("--shared-root", type=Path)
     parser.add_argument("--run-bindings-root", type=Path)
+    parser.add_argument("--data-ipv4")
+    parser.add_argument("--transport-domain")
     args = parser.parse_args()
     bound = args.shared_root is not None and args.run_bindings_root is not None
     direct = args.artifact_root is not None and args.store_id is not None
@@ -182,6 +237,11 @@ def main(*, resource_factory=_default_resources):
             or direct and (args.shared_root is not None or args.run_bindings_root is not None)
             or not (bound or direct)):
         parser.error("Configure either the deployment run roots or one read-only artifact domain")
+    network = args.data_ipv4 is not None or args.transport_domain is not None
+    if network and (not bound or args.data_ipv4 is None or args.transport_domain is None):
+        parser.error("Configure both data IPv4 and transport domain on a deployment run root")
+    if network:
+        resource_factory = partial(resource_factory, data_ipv4=args.data_ipv4, transport_domain=args.transport_domain)
     try:
         roots = None
         if bound:

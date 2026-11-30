@@ -39,6 +39,7 @@ from demiflow.data.datasink import WriteResult
 from demiflow.resources.contracts import ResourceProfile
 
 from .dataflow import thaw_json as _thaw_json, AggregateState, ArtifactCommand, ArtifactRef, ArtifactReply, Bounds, CapabilityReport, CompletedControl, ControlReply, CreditLease, CutContribution, CutRequest, DataLocation, DataflowGraph, FitJobNode, FitJobStage, ValueEdge, DomainProof, EffectCommand, EffectReply, ExchangeSpec, ExecutionStatus, FiniteScope, GraphEdge, GraphNode, HistoricalBinding, HostDescriptor, InputPort, KernelSpec, NativeJournalCommand, NativeJournalReply, NodeObservation, OperatorDefinition, PhysicalDataflow, ProducerCompletion, QueueBinding, QueueCommand, QueueReply, ReadyWork, Record, BlockPartition, RecoveryImage, ResidencyPlan, RoutedRecord, RuntimePolicy, ScheduleChoice, SealedExecution, SourceCursor, SourceDefinition, SourcePoll, SourceSnapshot, SourceSplit, StageSpec, TerminalDefinition, TerminalResult, WorkerAssignment, WorkerEvent, WorkerLease, WorkerStep, _artifact_key
+from .dataflow import WORKER_PROVIDERS
 from .dataflow_errors import DATAFLOW_ERROR_CODES, DataflowError
 
 WIRE_SCHEMA = "demiflow.runtime_wire.v3"
@@ -49,7 +50,6 @@ _DECIMAL = re.compile(r"[0-9]{1,20}\Z")
 _WIRE_MAX_NODES = 65536
 _JSON_ESCAPES = re.compile(r'["\\\x00-\x1f]')
 
-_PROVIDERS = frozenset({"local", "ray_core"})
 _MODES = frozenset({"memory_incremental", "durable_incremental", "finite_sealed"})
 _RECOVERIES = frozenset({"checkpoint", "final_commit", "delivery_only", "attempt_only"})
 _NODE_KINDS = frozenset({"source", "transform", "relational", "terminal"})
@@ -217,7 +217,7 @@ _WIRE_TYPES = {
         ("read_domain", _I), ("reason", _t(1024)),
     )),
     "RuntimePolicy": (RuntimePolicy, (
-        ("provider", _e(_PROVIDERS)), ("durability", _e(_DURABILITIES)), ("default_partitions", _i(1)),
+        ("provider", _e(WORKER_PROVIDERS)), ("durability", _e(_DURABILITIES)), ("default_partitions", _i(1)),
         ("max_replicas", _i(1)), ("fusion", _B), ("checkpoint_rows", _i(1)), ("checkpoint_interval_ms", _i(1)),
         ("fairness_quantum_bytes", _i(1)), ("control_timeout_ms", _i(1)), ("store_id", _I),
         ("required_recovery", _e(_RECOVERIES)),
@@ -291,7 +291,7 @@ _WIRE_TYPES = {
         ("required_domains", _STRS), ("required_profiles", _PS),
     )),
     "HostDescriptor": (HostDescriptor, (
-        ("host_id", _I), ("provider", _e(_PROVIDERS)), ("runtime_revision", _t()),
+        ("host_id", _I), ("provider", _e(WORKER_PROVIDERS)), ("runtime_revision", _t()),
         ("store_domains", _STRS), ("logical_resources", _FM), ("isolation_capabilities", _STRS),
     )),
     "HistoricalBinding": (HistoricalBinding, (

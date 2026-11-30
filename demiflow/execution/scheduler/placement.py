@@ -263,7 +263,7 @@ class DataflowScheduler:
         return ScheduleChoice(None, self._policy.control_timeout_ms, "deficit_wait")
 
     # -- E012 place -------------------------------------------------------
-    def _launch_spec(self, stage) -> WorkerLaunchSpec:
+    def _launch_spec(self, stage, host_id=None) -> WorkerLaunchSpec:
         artifact_refs = {}
         # The sealed physical artifact already names every stage/kernel ref.
         # One authenticated root keeps WorkerLaunchSpec's original eight-ref
@@ -277,9 +277,12 @@ class DataflowScheduler:
         artifact_refs["constants"] = {
             "digest": self._physical.constants_ref.digest,
             "location": "store://" + self._physical.constants_ref.store_id + "/" + self._physical.constants_ref.key}
+        worker_argv = getattr(self._resources.provider, 'worker_argv', None)
+        argv = ((sys.executable, "-B", "-m", 'demiflow.execution.hosts.worker_bootstrap')
+                if worker_argv is None else worker_argv(host_id))
         return WorkerLaunchSpec(
             artifact_refs=artifact_refs, entrypoint="demiflow-worker",
-            argv=(sys.executable, "-B", "-m", 'demiflow.execution.hosts.worker_bootstrap'),
+            argv=argv,
             bootstrap_ref="bootstrap-ref", access_refs={},
             runtime_protocol_version=RESOURCE_PROTOCOL_VERSION)
 
@@ -381,7 +384,7 @@ class DataflowScheduler:
             allocation_id, boot_id = uuid.uuid4().hex, uuid.uuid4().hex
             from demiflow.execution.scheduler.native_limits import admission_timeout_ms
             request = WorkerRequest(uuid.uuid4().hex, allocation_id, stage.profile,
-                self._launch_spec(stage), provision_deadline_ms=admission_timeout_ms(self._policy),
+                self._launch_spec(stage, host_id), provision_deadline_ms=admission_timeout_ms(self._policy),
                 placement=self._placements.get(work.stage_id), reservation_group=work.stage_id)
             plan = ResourcePlan(self.scope_id, (*self._requests.values(), request), tuple(self._retirements.values()))
             context = self._context(uuid.uuid4().hex)

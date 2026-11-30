@@ -677,6 +677,9 @@
    ],
    "wide_body_refs": [
     "planning/dataflow_compile.py"
+   ],
+   "worker_host_ref": [
+    "execution/pipeline/run_context.py"
    ]
   }
  },

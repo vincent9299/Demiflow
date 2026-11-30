@@ -18,6 +18,7 @@ import time
 from demiflow.execution.contracts.dataflow import ArtifactRef
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.envelope import WORKER_PROTOCOL_VERSION
+from demiflow.execution.hosts.worker_bootstrap import _MAX_CONTROL_BYTES as MAX_WORKER_CONTROL_BYTES
 from demiflow.execution.contracts.recovery_contract import (
     RecoveryContractError, document, identifier, identity,
 )
@@ -69,6 +70,18 @@ def _ssh_host(value):
     except ValueError:
         return False
     return True
+
+
+def _data_address(value):
+    if type(value) is not str:
+        raise DataflowError("INVALID_CONTRACT", "Native data address must be a specific IPv4 address")
+    try:
+        address = ipaddress.IPv4Address(value)
+    except ValueError as exc:
+        raise DataflowError("INVALID_CONTRACT", "Native data address must be a specific IPv4 address") from exc
+    if address.is_unspecified or address.is_multicast or value == "255.255.255.255":
+        raise DataflowError("INVALID_CONTRACT", "Native data address must be a specific IPv4 unicast address")
+    return str(address)
 
 
 @dataclass(frozen=True)
@@ -187,7 +200,7 @@ class _FramedPipes:
             _remaining(deadline)
         _remaining(deadline)
 
-    def _read(self, count, deadline, *, before_frame=False):
+    def _read(self, count, deadline, *, before_frame=False, truncated_code="INTERNAL_PROTOCOL"):
         result = bytearray()
         while len(result) < count:
             try:
@@ -200,7 +213,7 @@ class _FramedPipes:
             if not part:
                 if before_frame and not result:
                     return None
-                raise DataflowError("INTERNAL_PROTOCOL", "Truncated remote host control frame")
+                raise DataflowError(truncated_code, "Truncated remote host control frame")
             result.extend(part)
         return result
 
@@ -224,6 +237,29 @@ class _FramedPipes:
             raw = document(value, maximum=MAX_FRAME_BYTES)
         except RecoveryContractError as exc:
             raise DataflowError("BUDGET_EXCEEDED", _ERROR_MESSAGES["BUDGET_EXCEEDED"]) from exc
+        self._send_frame(raw, deadline)
+
+    def send_worker(self, raw, deadline):
+        if not 1 <= len(raw) <= MAX_WORKER_CONTROL_BYTES:
+            raise DataflowError("BUDGET_EXCEEDED", "Worker control sidecar exceeds its original frame bound")
+        self._send_frame(raw, deadline)
+
+    def receive_worker(self, metadata, deadline):
+        _fields(metadata, ("bytes", "sha256"))
+        count = metadata["bytes"]
+        if type(count) is not int or not 1 <= count <= MAX_WORKER_CONTROL_BYTES:
+            raise DataflowError("BUDGET_EXCEEDED", "Worker control sidecar exceeds its original frame bound")
+        if not _valid(_DIGEST, metadata["sha256"]):
+            raise DataflowError("INTERNAL_PROTOCOL", "Worker control sidecar digest is invalid")
+        header = self._read(4, deadline, truncated_code="UNKNOWN_EFFECT")
+        if int.from_bytes(header, "big") != count:
+            raise DataflowError("INTERNAL_PROTOCOL", "Worker control sidecar has inconsistent frame length")
+        raw = self._read(count, deadline, truncated_code="UNKNOWN_EFFECT")
+        if not secrets.compare_digest(hashlib.sha256(raw).hexdigest(), metadata["sha256"]):
+            raise DataflowError("INTERNAL_PROTOCOL", "Worker control sidecar differs from its frame digest")
+        return raw
+
+    def _send_frame(self, raw, deadline):
         for segment in (len(raw).to_bytes(4, "big"), raw):
             remaining = memoryview(segment)
             while remaining:
@@ -304,7 +340,32 @@ def _challenge_answer(nonce, operation_id, payload):
         + bytes.fromhex(nonce) + bytes.fromhex(operation_id) + payload).hexdigest()
 
 
-_RESOURCE_OPERATIONS = frozenset(("describe_and_normalize", "ensure_present", "inspect", "ensure_absent"))
+_RESOURCE_OPERATIONS = frozenset(("describe_host", "describe_and_normalize", "ensure_present", "inspect", "ensure_absent"))
+_WORKER_CONTROL_OPERATIONS = frozenset(("worker_send", "worker_pull"))
+
+
+def _worker_metadata(raw):
+    return {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def _encode_worker(message):
+    if type(message) is not dict:
+        raise DataflowError("INVALID_CONTRACT", "Worker control message must be an object")
+    try:
+        return document(message, maximum=MAX_WORKER_CONTROL_BYTES)
+    except RecoveryContractError as exc:
+        raise DataflowError("BUDGET_EXCEEDED", "Worker control message exceeds its original frame budget") from exc
+
+
+def _decode_worker(raw):
+    try:
+        message = json.loads(raw, object_pairs_hook=_reject_duplicates)
+        if type(message) is not dict or document(message, maximum=MAX_WORKER_CONTROL_BYTES) != raw:
+            raise ValueError("Expected the original canonical Worker control frame")
+    except (ValueError, RecursionError, RecoveryContractError) as exc:
+        raise DataflowError("INTERNAL_PROTOCOL", "Worker control sidecar is not a canonical frame") from exc
+    return message
+
 
 
 def _resource_operation_id(operation, run, body):
@@ -325,10 +386,15 @@ class HostSession:
         self._observation = None
 
     @property
+    def closed(self):
+        """The original control stream can no longer admit calls."""
+        return self._closed
+
+    @property
     def observation(self):
         return self._observation
 
-    def _exchange(self, kind, operation_id, body, deadline):
+    def _exchange(self, kind, operation_id, body, deadline, *, raw=None, consume=None):
         duration = min(_remaining(deadline), MAX_OPERATION_MS / 1000)
         deadline = min(deadline, time.monotonic() + duration)
         if not self._calls.acquire(timeout=duration):
@@ -340,6 +406,8 @@ class HostSession:
                              {**body, "remaining_ms": _remaining_ms(deadline)})
             try:
                 self._pipes.send(request, deadline)
+                if raw is not None:
+                    self._pipes.send_worker(raw, deadline)
                 response = self._pipes.receive(deadline)
                 if response is None:
                     raise DataflowError("UNKNOWN_EFFECT", "Remote host control channel closed before its reply")
@@ -351,16 +419,19 @@ class HostSession:
                     code = response["body"]["code"]
                     if type(code) is not str or code not in _ERROR_MESSAGES:
                         raise DataflowError("INTERNAL_PROTOCOL", "Unknown remote host control error")
-                    if kind in _RESOURCE_OPERATIONS or (
-                            code in ("CORRUPT_ARTIFACT", "RESOURCE_INFEASIBLE") and kind == "read_artifact"):
+                    if (kind in _RESOURCE_OPERATIONS
+                            or kind in _WORKER_CONTROL_OPERATIONS and code in ("FENCED", "UNSUPPORTED_CAPABILITY")
+                            or code in ("CORRUPT_ARTIFACT", "RESOURCE_INFEASIBLE") and kind == "read_artifact"):
                         # A completed negative read probe preserves framing and the session.
                         return response
                     raise DataflowError(code, _ERROR_MESSAGES[code])
                 if response["kind"] != kind + "_ok":
                     raise DataflowError("INTERNAL_PROTOCOL", "Unexpected remote host control reply")
-                return response
-            except DataflowError:
+                return response if consume is None else consume(response, deadline)
+            except DataflowError as exc:
                 self.close()
+                if kind in _WORKER_CONTROL_OPERATIONS and exc.code == "DEADLINE_EXCEEDED":
+                    raise DataflowError("UNKNOWN_EFFECT", "Worker control completion was not observed") from exc
                 raise
         finally:
             self._calls.release()
@@ -414,6 +485,9 @@ class HostSession:
         run = asdict(self._run)
         correlation = _resource_operation_id(operation, run, body)
         reply = self._exchange(operation, correlation, {"run": run, "resource": body}, deadline)
+        return self._bound_result(reply, run)
+
+    def _bound_result(self, reply, run):
         result = reply["body"]
         if reply["kind"] == "error":
             code = result["code"]
@@ -430,6 +504,21 @@ class HostSession:
         except DataflowError:
             self.close()
             raise
+
+    def describe_host(self, *, deadline):
+        result = self._resource("describe_host", {}, deadline)
+        try:
+            _fields(result, ("cpu_millis", "memory_bytes", "data_ipv4", "transport_domain"))
+            if any(type(result[key]) is not int or result[key] <= 0 for key in ("cpu_millis", "memory_bytes")):
+                raise DataflowError("INTERNAL_PROTOCOL", "Remote host capacity facts are invalid")
+            address, domain = result["data_ipv4"], result["transport_domain"]
+            if address is not None or domain is not None:
+                _data_address(address)
+                _identifier(domain)
+        except DataflowError:
+            self.close()
+            raise
+        return result
 
     def describe_and_normalize(self, scope_id, request, *, deadline):
         return self._resource("describe_and_normalize", {"scope_id": scope_id, "request": request}, deadline)
@@ -450,6 +539,49 @@ class HostSession:
             "scope_id": scope_id, "allocation_id": allocation_id, "worker_boot_id": worker_boot_id,
             "provider_uid": provider_uid, "operation_id": operation_id,
         }, deadline)
+
+    def _worker_control(self, kind, scope, allocation, boot, deadline, *, raw=None):
+        run = asdict(self._run)
+        target = {"scope_id": _identifier(scope), "allocation_id": _identifier(allocation),
+                  "worker_boot_id": _identifier(boot)}
+        if raw is not None:
+            target["worker_frame"] = _worker_metadata(raw)
+        else:
+            # Pull consumes a frame, so every poll has its own transport occurrence.
+            target["poll_id"] = secrets.token_hex(32)
+        correlation = _resource_operation_id(kind, run, target)
+
+        def consume(response, remaining_deadline):
+            result = self._bound_result(response, run)
+            if kind == "worker_send":
+                _fields(result, ("accepted",))
+                if result["accepted"] is not True:
+                    raise DataflowError("INTERNAL_PROTOCOL", "Worker control did not acknowledge delivery")
+                return None
+            status = result.get("status")
+            if status == "frame":
+                _fields(result, ("status", "worker_frame"))
+                inbound = self._pipes.receive_worker(result["worker_frame"], remaining_deadline)
+                return {"status": status, "message": _decode_worker(inbound)}
+            _fields(result, ("status",))
+            if status not in ("empty", "eof"):
+                raise DataflowError("INTERNAL_PROTOCOL", "Unknown Worker control pull status")
+            return {"status": status, "message": None}
+
+        reply = self._exchange(kind, correlation, {"run": run, "resource": target}, deadline,
+                               raw=raw, consume=consume)
+        if type(reply) is dict and reply.get("kind") == "error":
+            self._bound_result(reply, run)
+        return reply
+
+    def worker_send(self, scope_id, allocation_id, worker_boot_id, message, *, deadline):
+        """Deliver the original Worker control frame to its authenticated socket."""
+        return self._worker_control("worker_send", scope_id, allocation_id, worker_boot_id, deadline,
+                                    raw=_encode_worker(message))
+
+    def worker_pull(self, scope_id, allocation_id, worker_boot_id, *, deadline):
+        """Drain at most one original Worker frame without waiting for the Worker."""
+        return self._worker_control("worker_pull", scope_id, allocation_id, worker_boot_id, deadline)
 
     def reconnect(self, *, deadline: float) -> HostSession:
         """Open a fresh channel under the observed boot. No request is replayed."""

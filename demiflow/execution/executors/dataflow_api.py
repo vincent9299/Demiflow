@@ -102,6 +102,7 @@ def action_execution_inputs(executor, run=None) -> ActionExecutionInputs:
         native_resources_inherited=inherited,
         limits=run.limits if run is not None else None,
         explicit_limits=frozenset(run.explicit_limits) if run is not None else frozenset(),
+        worker_host_ref=getattr(run, 'worker_host_ref', None),
     )
 
 
@@ -153,9 +154,14 @@ def make_action_request(executor: "DatasetExecutor", source: SourcePlan, plan: L
         # Reuse the caller's run; bind admission exactly once, never nest a run.
         with run.action(declaration) as created:
             action = created
+    execution = action_execution_inputs(executor, action.context)
+    if execution.worker_host_ref is not None:
+        if provider != 'local':
+            raise DataflowError('INVALID_CONTRACT', 'executor conflicts with the run Worker deployment')
+        provider = 'native_remote'
     return ActionRequest(kind=kind, source=source, plan=plan, arguments=args, sink=sink,
                          programs=tuple(programs), provider=provider, action=action,
-                         execution=action_execution_inputs(executor, action.context),
+                         execution=execution,
                          observe=partial(_retain_observation, executor))
 
 
