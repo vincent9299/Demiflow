@@ -243,7 +243,8 @@ def normalize_arguments(kind, execution, arguments):
         if execution == "stream":
             result = normalize_stream_parameters(result, batch=kind == 'batch_map')
             result['execution'] = result.get('execution') or 'inline'
-        elif any(result.get(key) is not None for key in ("concurrency", "queue_depth", "execution", "catch", "label", "callable_scope")):
+        elif any(result.get(key) is not None for key in (
+                "concurrency", "queue_depth", "execution", "catch", "label", "callable_scope", "hard_timeout")):
             result["concurrency"] = result.get("concurrency") or 1
             result["queue_depth"] = result.get("queue_depth") or result["concurrency"]
             result["execution"] = result.get("execution") or "inline"
@@ -323,7 +324,8 @@ def analyze_fields(kind, execution, arguments, *, inputs, callables, resources):
             raise ValueError('Managed from_items requires a bounded row list')
         return {'fields': row_fields(declared['item']), 'driver': 'pull', 'cardinality': 'bounded', 'order': 'preserved'}
     returns = callables[0]["returns"] if callables else None
-    stream = execution == "stream" or kind == "map" and arguments.get("execution") is not None
+    stream = (execution == "stream" or kind == "map" and
+              (arguments.get("execution") is not None or callables and callables[0].get('async')))
     if kind == "read_table":
         schema = resources["fields"]
         if arguments.get("columns"):
@@ -541,8 +543,10 @@ def transfer_fields(kind, schema, arguments, *, returns=None, other=None):
                 if type(target) is not str or not target:
                     raise ValueError("outputs destination must be a nonempty field")
                 result[target] = copy.deepcopy(actual)
-        elif returns != scalar("none"):
-            raise ValueError("Field-bound map without output(s) must return None")
+        else:
+            if returns is None or returns['kind'] != 'record':
+                raise ValueError('Field-bound map without output(s) requires a declared record return')
+            return copy.deepcopy(returns['fields'])
     elif kind == "filter":
         if returns != scalar("bool"):
             raise ValueError("filter must declare a non-null bool return")

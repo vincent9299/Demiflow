@@ -358,6 +358,10 @@ def compile_kernel_spec(
             callable_scope=stream_options.callable_scope, execution=stream_options.execution,
             queue_depth=stream_options.queue_depth,
             catch=[c.__module__ + '.' + c.__qualname__ for c in stream_options.catch])
+        if stream_options.row_result is not None:
+            configuration['row_result'] = stream_options.row_result
+        if stream_options.hard_timeout is not None:
+            configuration['hard_timeout'] = stream_options.hard_timeout
     inputs = tuple(_input_port(name, kind) for name in definition.inputs)
     profile = default_profile(operation, bounds=bounds, state=state)
     if profile.requests.get("accelerators"):

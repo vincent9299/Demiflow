@@ -552,7 +552,7 @@ def test_bound_worker_class_and_none_output_are_regular_field_values(data):
             output='null', execution='thread').materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)) == [{'i': 1, 'null': None}]
 
 
-def test_callable_instance_is_copied_per_action_and_list_results_expand(data):
+def test_flat_map_callable_instance_is_copied_per_action_and_list_results_expand(data):
     class CounterActor:
         def __init__(self):
             self.count = 0
@@ -560,7 +560,7 @@ def test_callable_instance_is_copied_per_action_and_list_results_expand(data):
             self.count += 1
             return [row, {**row, 'i': self.count + 10}]
     actor = CounterActor()
-    pipeline = data.from_items([{'i': 1}]).map(actor, execution='inline')
+    pipeline = data.from_items([{'i': 1}]).flat_map(actor)
     for _ in range(2):
         assert pipeline.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'i': 1}, {'i': 11}]
     assert actor.count == 0

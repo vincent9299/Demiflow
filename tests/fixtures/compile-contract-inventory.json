@@ -483,6 +483,9 @@
     "execution/operator_bindings/dataflow_routed_prompt.py",
     "execution/seal/history.py"
    ],
+   "row_result": [
+    "execution/kernels/operator.py"
+   ],
    "run_id": [
     "execution/hosts/execution_recovery.py",
     "execution/journal/run_journal.py",
@@ -624,6 +627,9 @@
    "execution": [
     "planning/dataflow_compile.py"
    ],
+   "hard_timeout": [
+    "planning/dataflow_compile.py"
+   ],
    "input_carrier": [
     "planning/dataflow_budget.py"
    ],
@@ -672,6 +678,9 @@
     "planning/dataflow_compile.py"
    ],
    "reducer_program": [
+    "planning/dataflow_compile.py"
+   ],
+   "row_result": [
     "planning/dataflow_compile.py"
    ],
    "sink_id": [

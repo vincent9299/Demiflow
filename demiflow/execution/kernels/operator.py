@@ -68,7 +68,10 @@ def _resolve_instance(spec: KernelSpec, services: RuntimeServices, *, declaratio
             from demiflow.data.plan import BoundMapOp, MapStreamOptions
             op = BoundMapOp(callable=declaration, inputs=dict(spec.configuration["inputs"]),
                             output=spec.configuration.get("output"),
-                            outputs=spec.configuration.get("outputs"), stream_options=MapStreamOptions())
+                            outputs=spec.configuration.get("outputs"), stream_options=MapStreamOptions(
+                                row_result=spec.configuration.get('row_result'),
+                                execution=spec.configuration.get('execution', 'inline'),
+                            ))
             return _FieldCallable(op, shared=bool(spec.configuration.get('shared_actor')))
         instance = declaration.target if spec.configuration.get('shared_actor') else declaration.instantiate()
         if declaration.call_args or declaration.call_kwargs:
@@ -722,19 +725,20 @@ class OperatorKernel:
         owner = self._state_owner(instance)
         lifecycle = (None if inspect.isroutine(owner) or inspect.isclass(owner)
                      else self.observations.lifecycle)
+        await_calls = (self._spec.configuration.get('execution') != 'thread'
+                       and (self._spec.kind not in {'MapOp', 'BoundMapOp'}
+                            or self._spec.configuration.get('row_result') == 'mapping'))
         if self._shared_actor is not None:
             if owner is not self._shared_actor.owner:
                 raise _err('CORRUPT_ARTIFACT', 'Shared actor call resolved to a different owner')
             instance = self._shared_actor.acquire(self._occurrence, instance, self._services,
                 lifecycle=lifecycle, timeout=self._spec.configuration.get('hard_timeout'),
-                await_calls=self._spec.kind not in {'MapOp', 'BoundMapOp'}
-                    and self._spec.configuration.get('execution') != 'thread')
+                await_calls=await_calls)
         else:
             instance = AsyncInstance(instance, self._services,
                                      owner=owner, lifecycle=lifecycle,
                                      timeout=self._spec.configuration.get('hard_timeout'),
-                                     await_calls=self._spec.kind not in {'MapOp', 'BoundMapOp'}
-                    and self._spec.configuration.get('execution') != 'thread')
+                                     await_calls=await_calls)
         instance.native_scope = (self._occurrence, self._partition_id) + ((slot,) if self._worker_scope else ())
         self._instances[slot] = instance
         if slot == 0:
