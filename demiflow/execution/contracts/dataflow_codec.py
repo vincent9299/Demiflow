@@ -422,6 +422,13 @@ def _check_int(value, label, minimum):
 
 def _validate_field(value, spec, label):
     kind = spec[0]
+    if kind == 'dtomap':
+        if type(value) is not dict:
+            raise _err(label + ' must be a typed mapping')
+        for key, item in value.items():
+            _check_ident(key, label + ' key')
+            _validate_payload(item, spec[1])
+        return
     if kind == "sha256":
         _check_sha(value, label)
     elif kind == "opt_sha256":
@@ -593,6 +600,14 @@ def _wire_fields(type_name, payload):
     original = _WIRE_TYPES[type_name][1]
     if type_name == "NativeJournalCommand" and payload.get("operation") == "resource_budget":
         return tuple((name, ("lit", None) if name == "request_ref" else spec) for name, spec in original)
+    work_schema = {'CutRequest': 'demiflow.dataflow_cut_request.v4',
+                   'CutContribution': 'demiflow.dataflow_cut_contribution.v4'}.get(type_name)
+    if work_schema is not None and payload.get('schema') == work_schema:
+        extra = (("work_assignments", _JM), ("work_specs", ("dtomap", "PartitionWork")),
+                 ("chunk_frontiers", _JM), ("handoff_completions", _RM)) if type_name == 'CutRequest' else (
+                 ("work_id", _S), ("allocation_id", _I), ("assignment_epoch", _i(1)),
+                 ("chunk", ("lit", None)), ("completion_ref", _OR))
+        return (("schema", ("lit", work_schema)), *original, *extra)
     variant = _V4_FIELDS.get(type_name)
     if variant is None:
         return original
@@ -605,6 +620,9 @@ def _wire_fields(type_name, payload):
 
 
 def _frame_schema(type_name, payload):
+    if (type_name in {'CutRequest', 'CutContribution'} and type(payload) is dict
+            and payload.get('schema') in {'demiflow.dataflow_cut_request.v4', 'demiflow.dataflow_cut_contribution.v4'}):
+        return "demiflow.runtime_wire.v5"
     if type_name in {"PartitionWork", "WorkCompletion"} or (type_name == "WorkerEvent" and type(payload) is dict
                                       and payload.get("schema") == "demiflow.dataflow_event.v4"):
         return "demiflow.runtime_wire.v5"
@@ -763,6 +781,8 @@ _CROSS_VALIDATORS = {
 
 def _construct_field(value, spec, label):
     kind = spec[0]
+    if kind == 'dtomap':
+        return {key: _construct_payload(item, spec[1]) for key, item in value.items()}
     if kind in ("ref",):
         return _construct_payload(value, "ArtifactRef")
     if kind == "opt_ref":
@@ -814,6 +834,8 @@ def _construct_payload(payload, type_name):
 
 def _project_field(value, spec):
     kind = spec[0]
+    if kind == 'dtomap':
+        return {key: _project_payload(item, spec[1]) for key, item in value.items()}
     if kind in ("json", "jmap", "opt_jmap", "opt_row"):
         return _thaw_json(value)
     if kind == "ref":

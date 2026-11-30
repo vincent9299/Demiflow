@@ -1253,6 +1253,11 @@ class CutRequest:
     route_epoch: int
     participants: tuple[str, ...]
     final: bool
+    schema: str = 'demiflow.dataflow_cut_request.v3'
+    work_assignments: Mapping[str, tuple[str, str, int]] | None = None
+    work_specs: Mapping[str, PartitionWork] | None = None
+    chunk_frontiers: Mapping[str, Json] | None = None
+    handoff_completions: Mapping[str, ArtifactRef] | None = None
 
     def __post_init__(self):
         _sha256(self.cut_id, "CutRequest.cut_id")
@@ -1263,6 +1268,39 @@ class CutRequest:
         if len(self.participants) != len(set(self.participants)):
             raise _err("CutRequest.participants must be unique")
         _bool(self.final, "CutRequest.final")
+
+        extras = (self.work_assignments, self.work_specs, self.chunk_frontiers, self.handoff_completions)
+        if self.schema == 'demiflow.dataflow_cut_request.v3':
+            if any(value is not None for value in extras):
+                raise _err('Legacy cut cannot carry inferred logical-work authority')
+            return
+        if self.schema != 'demiflow.dataflow_cut_request.v4' or any(not isinstance(value, _RuntimeMapping) for value in extras):
+            raise _err('Current cut requires explicit work membership maps')
+        if self.chunk_frontiers or self.handoff_completions:
+            raise _err('This cut supports whole work only')
+        if set(self.work_specs) != set(self.work_assignments):
+            raise _err('Cut work specs and owner assignments differ')
+        owners, specs, participants = {}, {}, []
+        from .dataflow_codec import compute_participant_id
+        for work_id, work in self.work_specs.items():
+            if type(work) is not PartitionWork or work.work_id != work_id:
+                raise _err('Cut work spec differs from its map identity')
+            owner = self.work_assignments[work_id]
+            if not isinstance(owner, (tuple, list)) or len(owner) != 3:
+                raise _err('Cut work owner requires allocation, boot and epoch')
+            allocation, boot, epoch = owner
+            _ident(allocation, 'CutRequest allocation')
+            _ident(boot, 'CutRequest boot')
+            _int(epoch, 'CutRequest assignment_epoch', minimum=1, maximum=2**63-1)
+            owners[work_id] = (allocation, boot, epoch)
+            specs[work_id] = work
+            participants.append(compute_participant_id(work.stage_id, work.partition_id))
+        if len(set(participants)) != len(participants) or set(participants) != set(self.participants):
+            raise _err('Cut participants differ from the frozen logical works')
+        object.__setattr__(self, 'work_assignments', MappingProxyType(owners))
+        object.__setattr__(self, 'work_specs', MappingProxyType(specs))
+        object.__setattr__(self, 'chunk_frontiers', MappingProxyType({}))
+        object.__setattr__(self, 'handoff_completions', MappingProxyType({}))
 
 
 @dataclass(frozen=True)
@@ -1277,6 +1315,12 @@ class CutContribution:
     effects: tuple[ArtifactRef, ...]
     sinks: Mapping[str, ArtifactRef]
     final: bool
+    schema: str = 'demiflow.dataflow_cut_contribution.v3'
+    work_id: str | None = None
+    allocation_id: str | None = None
+    assignment_epoch: int | None = None
+    chunk: None = None
+    completion_ref: ArtifactRef | None = None
 
     def __post_init__(self):
         _sha256(self.cut_id, "CutContribution.cut_id")
@@ -1295,6 +1339,20 @@ class CutContribution:
         object.__setattr__(self, "effects", _ref_tuple(self.effects, "CutContribution.effects"))
         object.__setattr__(self, "sinks", _ref_map(self.sinks, "CutContribution.sinks"))
         _bool(self.final, "CutContribution.final")
+
+        if self.schema == 'demiflow.dataflow_cut_contribution.v3':
+            if any(value is not None for value in (self.work_id, self.allocation_id,
+                    self.assignment_epoch, self.chunk, self.completion_ref)):
+                raise _err('Legacy contribution cannot carry inferred logical work')
+            return
+        if self.schema != 'demiflow.dataflow_cut_contribution.v4' or self.chunk is not None:
+            raise _err('Unsupported work contribution schema')
+        _sha256(self.work_id, 'CutContribution.work_id')
+        _ident(self.allocation_id, 'CutContribution.allocation_id')
+        _int(self.assignment_epoch, 'CutContribution.assignment_epoch', minimum=1, maximum=2**63-1)
+        _opt_ref(self.completion_ref, 'CutContribution.completion_ref')
+        if self.completion_ref is not None and self.operator_states:
+            raise _err('Completion contribution cannot carry resumable operator state')
 
 
 def _is_cursor(value, label):

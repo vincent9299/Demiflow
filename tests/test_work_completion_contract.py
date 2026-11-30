@@ -1,9 +1,10 @@
 """Finished work evidence is immutable and cannot impersonate another work/cut."""
 import json
+from dataclasses import replace
 
 import pytest
 
-from demiflow.execution.contracts.dataflow import ArtifactRef, SourceCursor, WorkCompletion
+from demiflow.execution.contracts.dataflow import ArtifactRef, SourceCursor, WorkCompletion, CutRequest, CutContribution, PartitionWork
 from demiflow.execution.contracts.dataflow_codec import (
     compute_participant_id, compute_whole_work_id, decode_wire, encode_wire,
 )
@@ -67,3 +68,43 @@ def test_whole_channel_descriptor_is_closed_and_detached_from_mutable_input():
     channels['channel-1']['cut_id'] = 'c' * 64
     with pytest.raises(DataflowError, match='closed whole_frontier'):
         completion(channels=channels)
+
+
+def cut_for(value):
+    work = PartitionWork('demiflow.partition_work.v1', value.work_id, value.stage_id,
+                         value.partition_id, (), ())
+    return CutRequest('d' * 64, 1, 0, 0, (value.participant_id,), True,
+        schema='demiflow.dataflow_cut_request.v4', work_specs={work.work_id: work},
+        work_assignments={work.work_id: (value.allocation_id, value.boot_id, value.assignment_epoch)},
+        chunk_frontiers={}, handoff_completions={})
+
+
+def test_cut_freezes_logical_work_and_owner_for_wire_and_original_checkpoint():
+    from demiflow.execution.contracts.checkpoint import cut_json, cut_from_json
+    value = completion()
+    cut = cut_for(value)
+    raw = encode_wire(cut, type_name='CutRequest', bounds=make_bounds())
+    assert json.loads(raw)['schema'] == 'demiflow.runtime_wire.v5'
+    assert decode_wire(raw, type_name='CutRequest', bounds=make_bounds()) == cut
+    assert cut_from_json(cut_json(cut)) == cut
+    with pytest.raises(DataflowError, match='participants differ'):
+        replace(cut, participants=('other-participant',))
+    with pytest.raises(DataflowError, match='work specs and owner'):
+        replace(cut, work_assignments={})
+    with pytest.raises(DataflowError, match='Legacy cut'):
+        replace(cut, schema='demiflow.dataflow_cut_request.v3')
+
+
+def test_completion_contribution_binds_original_evidence_to_one_cut():
+    from demiflow.execution.contracts.checkpoint import contribution_json, contribution_from_json
+    value = completion()
+    cut = cut_for(value)
+    ref = ArtifactRef('b' * 64, 1, 'store', 'b' * 64, 'application/x-demiflow-work-completion-v1')
+    contribution = CutContribution(cut.cut_id, value.participant_id, value.boot_id, (), {}, {}, (), (), {}, True,
+        schema='demiflow.dataflow_cut_contribution.v4', work_id=value.work_id,
+        allocation_id=value.allocation_id, assignment_epoch=value.assignment_epoch, completion_ref=ref)
+    assert contribution_from_json(contribution_json(contribution)) == contribution
+    assert decode_wire(encode_wire(contribution, type_name='CutContribution', bounds=make_bounds()),
+                       type_name='CutContribution', bounds=make_bounds()) == contribution
+    with pytest.raises(DataflowError, match='resumable operator state'):
+        replace(contribution, operator_states={'operator': ref})

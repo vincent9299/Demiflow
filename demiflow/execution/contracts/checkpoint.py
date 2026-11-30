@@ -313,48 +313,30 @@ def cursor_from_json(value) -> SourceCursor:
 
 
 def cut_json(cut: CutRequest) -> dict:
-    return {"cut_id": cut.cut_id, "sequence": cut.sequence,
-            "plan_revision": cut.plan_revision, "route_epoch": cut.route_epoch,
-            "participants": list(cut.participants), "final": cut.final}
+    from .dataflow_codec import _project_payload
+    return _project_payload(cut, 'CutRequest')
 
 
 def cut_from_json(value) -> CutRequest:
-    if type(value) is not dict or set(value) != {
-            "cut_id", "sequence", "plan_revision", "route_epoch", "participants", "final"}:
-        raise DataflowError("CORRUPT_ARTIFACT", "Invalid cut request in recovery image")
-    return CutRequest(cut_id=value["cut_id"], sequence=value["sequence"],
-                      plan_revision=value["plan_revision"], route_epoch=value["route_epoch"],
-                      participants=tuple(value["participants"]), final=value["final"])
+    return _checkpoint_value(value, 'CutRequest')
 
 
 def contribution_json(contribution: CutContribution) -> dict:
-    from demiflow.execution.contracts.dataflow import thaw_record_value
-    return {"cut_id": contribution.cut_id, "participant_id": contribution.participant_id,
-            "boot_id": contribution.boot_id,
-            "sources": [cursor_json(c) for c in contribution.sources],
-            "operator_states": {k: artifact_json(v) for k, v in contribution.operator_states.items()},
-            "channels": thaw_record_value(contribution.channels),
-            "buffers": [artifact_json(r) for r in contribution.buffers],
-            "effects": [artifact_json(r) for r in contribution.effects],
-            "sinks": {k: artifact_json(v) for k, v in contribution.sinks.items()},
-            "final": contribution.final}
+    from .dataflow_codec import _project_payload
+    return _project_payload(contribution, 'CutContribution')
 
 
 def contribution_from_json(value) -> CutContribution:
-    if type(value) is not dict or set(value) != {
-            "cut_id", "participant_id", "boot_id", "sources", "operator_states",
-            "channels", "buffers", "effects", "sinks", "final"}:
-        raise DataflowError("CORRUPT_ARTIFACT", "Invalid cut contribution in recovery image")
-    return CutContribution(
-        cut_id=value["cut_id"], participant_id=value["participant_id"],
-        boot_id=value["boot_id"],
-        sources=tuple(cursor_from_json(c) for c in value["sources"]),
-        operator_states={k: artifact_from_json(v) for k, v in value["operator_states"].items()},
-        channels={k: dict(v) for k, v in value["channels"].items()},
-        buffers=tuple(artifact_from_json(r) for r in value["buffers"]),
-        effects=tuple(artifact_from_json(r) for r in value["effects"]),
-        sinks={k: artifact_from_json(v) for k, v in value["sinks"].items()},
-        final=value["final"])
+    return _checkpoint_value(value, 'CutContribution')
+
+
+def _checkpoint_value(value, kind):
+    from .dataflow_codec import _validate_payload, _construct_payload
+    try:
+        _validate_payload(value, kind)
+        return _construct_payload(value, kind)
+    except DataflowError as error:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Invalid ' + kind + ' in recovery image') from error
 
 
 def contribution_digest(contribution: CutContribution) -> str:
