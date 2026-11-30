@@ -150,6 +150,62 @@ def test_two_actual_local_workers_share_rate_and_report_authentic_reclaim(tmp_pa
         assert not run.request_shares._senders
 
 
+def test_two_local_workers_wake_a_capacity_waiter_only_after_shared_slot_returns(tmp_path, monkeypatch, controls):
+    original_push = WorkerGraphRunner._push_node
+    resource = replace(controls.request_resources['service'], limit=QuotaLimit(1))
+    controls = replace(controls, request_resources={'service': resource})
+    acquired, waiting, asked_to_stop, awakened = (threading.Event() for _ in range(4))
+    lock = threading.Lock()
+    participants, wakeups = [], []
+    identity = RequestIdentity('http-policy', None, None, 'service', None)
+    with RunContext.start(tmp_path / 'run', execution=controls, limits={
+            'timeout_s': 25, 'cancel_grace_s': 3, 'max_row_bytes': 8192, 'max_batch_bytes': 65536,
+    }) as run:
+        quota_keys = RequestQuotaKeys(run.ref.run_id, controls.request_bindings)
+
+        def on_wakeup(operation_id):
+            wakeups.append(operation_id)
+            awakened.set()
+
+        def exercise(self, occurrence, input_port, record):
+            client = self.services.journal
+            if (client._request_policy_refs and occurrence in client._request_policy_refs
+                    and not getattr(self, '_observed_quota_control', False)):
+                self._observed_quota_control = True
+                sender, _ = client.request_share_sender()
+                client.bind_request_share_receiver(lambda notice: asked_to_stop.set())
+                client.bind_request_share_wakeup(on_wakeup)
+                with lock:
+                    primary = not participants
+                    participants.append(sender)
+                command = _scope_request(client, quota_keys, identity, 1)
+                if primary:
+                    grant, = client.request_quota_shares(occurrence, command)
+                    acquired.set()
+                    assert waiting.wait(5) and asked_to_stop.wait(5)
+                    # Receiving the stop request leaves the original slot in use.
+                    assert not awakened.is_set()
+                    _return(client, grant, 2, concurrency=1)
+                else:
+                    assert acquired.wait(5)
+                    assert client.request_quota_shares(occurrence, command) == ShareWait('capacity')
+                    waiting.set()
+                    # Pure concurrency has no retry timer. The exact return
+                    # above must produce the original awaited control signal.
+                    assert awakened.wait(5)
+                    assert wakeups == [command.operation_id]
+                    grant, = client.request_quota_shares(occurrence, _scope_request(client, quota_keys, identity, 2))
+                    _return(client, grant, 3, concurrency=1)
+            return original_push(self, occurrence, input_port, record)
+
+        monkeypatch.setattr(WorkerGraphRunner, '_push_node', exercise)
+        dataset = data.range(20).repartition(2).map(lambda row: row)
+        assert sorted(row['id'] for row in dataset.take_all(max_rows=20, max_bytes=256 << 10)) == list(range(20))
+        assert len(set(participants)) == 2
+        assert wakeups == ['1']
+        assert not run.request_shares._senders
+
+
 @pytest.mark.parametrize('change,detail', (
     ('allocation_id', 'different allocation connection'),
     ('boot_id', 'boot_id differs from lease'),

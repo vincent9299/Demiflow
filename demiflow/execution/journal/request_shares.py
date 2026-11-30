@@ -13,7 +13,7 @@ from demiflow.execution.contracts.recovery_contract import RecoveryContractError
 from demiflow.execution.contracts.request_quota_keys import RequestQuotaKeys
 from demiflow.execution.contracts.request_shares import (
     QuotaGrant, QuotaLimit, RequestBindings, RequestResourceDeclaration, RequestSenderBinding,
-    RequestShareReclaim, RequestShareRequest, RequestShareReturn, ShareWait,
+    RequestShareReclaim, RequestShareRequest, RequestShareReturn, RequestShareWakeup, ShareWait,
     check_request_bindings_bounds, encode_request_share_payload, encode_request_share_reply,
     request_operation_sequence, request_pool_membership,
 )
@@ -27,6 +27,9 @@ class _Sender:
     last_digest: str | None = None
     last_reply: object = None
     waiting: set[str] = field(default_factory=set)
+    waiting_operation: str | None = None
+    wake_pending: bool = False
+    wake_sent: bool = False
     grants: dict = field(default_factory=dict)
 
 
@@ -151,8 +154,18 @@ class RequestShareState:
 
     def _clear_waiting(self, sender, except_keys=()):
         for key in sender.waiting - set(except_keys):
-            self._quotas[key].waiters.pop(sender.binding.sender_id, None)
+            quota = self._quotas[key]
+            quota.waiters.pop(sender.binding.sender_id, None)
+            self._wake_waiters(quota)
         sender.waiting.intersection_update(except_keys)
+        sender.waiting_operation = None
+        sender.wake_pending = sender.wake_sent = False
+
+    def _wake_waiters(self, quota):
+        for sender_id in quota.waiters:
+            sender = self._senders[sender_id]
+            if sender.active and sender.waiting_operation is not None and not sender.wake_sent:
+                sender.wake_pending = True
 
     def cancel_wait(self, binding):
         with self._lock:
@@ -218,6 +231,8 @@ class RequestShareState:
             quota = self._quotas[key]
             self._add_cooling(quota, now, held.rate)
             del quota.holders[sender.binding.sender_id]
+            if held.concurrency:
+                self._wake_waiters(quota)
         self._clear_waiting(sender)
         del self._senders[sender.binding.sender_id]
 
@@ -260,8 +275,10 @@ class RequestShareState:
 
     def _advance(self, now):
         for quota in self._quotas.values():
-            while quota.cooling and quota.cooling[0][0] <= now:
-                quota.cooling.popleft()
+            if quota.cooling and quota.cooling[0][0] <= now:
+                while quota.cooling and quota.cooling[0][0] <= now:
+                    quota.cooling.popleft()
+                self._wake_waiters(quota)
             if not quota.waiters:
                 continue
             for sender_id, held in quota.holders.items():
@@ -297,6 +314,9 @@ class RequestShareState:
         with self._lock:
             now = self._clock()
             self._advance(now)
+            if any(sender.wake_pending and (action_id is None or action_id == sender.binding.action_id)
+                   for sender in self._senders.values()):
+                return now
             return self._wakeup(now, self._quotas, action_id=action_id)
 
     def poll_reclaims(self, *, max_replies, action_id=None):
@@ -319,11 +339,27 @@ class RequestShareState:
                         return tuple(results)
         return tuple(results)
 
-    def _wait(self, sender, keys, now):
+    def poll_waiter_wakeups(self, *, max_replies, action_id=None):
+        if type(max_replies) is not int or max_replies < 1:
+            raise DataflowError('INVALID_CONTRACT', 'Request share wakeup limit must be positive')
+        results = []
+        with self._lock:
+            self._advance(self._clock())
+            for sender in self._senders.values():
+                if not sender.wake_pending or (action_id is not None and sender.binding.action_id != action_id):
+                    continue
+                results.append((sender.binding, RequestShareWakeup(self.quota_epoch, sender.waiting_operation)))
+                sender.wake_pending, sender.wake_sent = False, True
+                if len(results) >= min(max_replies, self._bounds.max_pending_events):
+                    break
+        return tuple(results)
+
+    def _wait(self, sender, keys, now, operation_id):
         self._clear_waiting(sender, keys)
         for key in keys:
             self._quotas[key].waiters.setdefault(sender.binding.sender_id, None)
         sender.waiting.update(keys)
+        sender.waiting_operation = operation_id
         self._advance(now)
         relevant = self._wakeup(now, keys)
         retry = None
@@ -368,7 +404,7 @@ class RequestShareState:
                 else:
                     new[key] = size
             if waiting:
-                reply = self._wait(sender, waiting, now)
+                reply = self._wait(sender, waiting, now, command.operation_id)
                 return self._save_receipt(sender, sequence, digest, reply)
             for index, (key, (concurrency, rate)) in enumerate(new.items(), self._next_grant):
                 limit = matching[key].rate
@@ -410,6 +446,8 @@ class RequestShareState:
             if not (held.concurrency or held.rate):
                 del quota.holders[binding.sender_id]
                 del sender.grants[held.grant.quota_key]
+            if command.idle_concurrency:
+                self._wake_waiters(quota)
             return self._save_receipt(sender, sequence, digest, None)
 
     def dispatch_authenticated(self, binding, command):

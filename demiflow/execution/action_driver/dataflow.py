@@ -1144,7 +1144,7 @@ class DataflowExecution:
                     if not draining:
                         raise
         if not draining:
-            self._deliver_request_share_reclaims(max_events)
+            self._deliver_request_share_notices(max_events)
         # A destructive endpoint poll transfers ownership to the driver. Keep
         # unread RPCs through backpressure and a sibling failure in this batch.
         events = self._polled_events
@@ -1189,15 +1189,17 @@ class DataflowExecution:
         self._update_checkpoint_wait_clock()
         return self._pending_events - len(events), replies
 
-    def _deliver_request_share_reclaims(self, max_events):
+    def _deliver_request_share_notices(self, max_events):
         control = self._services.journal_service
-        poll = getattr(control, 'poll_request_share_reclaims', None)
+        poll = getattr(control, 'poll_request_share_notices', None)
         if poll is None:
             return
         notifications = poll(max_replies=max_events)
         if not notifications:
             return
-        from demiflow.execution.contracts.request_shares import encode_worker_request_share_reclaim
+        from demiflow.execution.contracts.request_shares import (
+            RequestShareWakeup, encode_worker_request_share_reclaim, encode_worker_request_share_wakeup,
+        )
 
         failure = None
         for binding, notice in notifications:
@@ -1208,7 +1210,9 @@ class DataflowExecution:
                 control.fence_request_share_sender(binding)
                 continue
             try:
-                endpoint.send_business(encode_worker_request_share_reclaim(binding, notice, bounds=self._bounds))
+                encode = (encode_worker_request_share_wakeup if type(notice) is RequestShareWakeup
+                          else encode_worker_request_share_reclaim)
+                endpoint.send_business(encode(binding, notice, bounds=self._bounds))
             except Exception as exc:
                 control.fence_request_share_sender(binding)
                 failure = failure or exc
