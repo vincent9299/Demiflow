@@ -1661,6 +1661,9 @@ class WorkerEvent:
         _exactly_one(self.payload_ref, self.payload, "WorkerEvent payload")
         if self.payload is not None:
             object.__setattr__(self, "payload", _json_map(self.payload, "WorkerEvent.payload"))
+            from .transport import validate_event_transport
+            validate_event_transport(self.kind, self.payload, work_id=self.work_id,
+                                     assignment_epoch=self.assignment_epoch)
         if self.kind == 'work_finished':
             if self.payload is not None or self.payload_ref.media_type != WORK_COMPLETION_MEDIA:
                 raise _err('Whole work_finished requires its original completion ArtifactRef')

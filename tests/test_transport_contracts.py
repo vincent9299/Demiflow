@@ -198,7 +198,7 @@ def test_block_route_holes_and_consumed_prefix_are_not_contiguous_route_ordinals
                    route_epoch=3, block=transfer_document(block), first_route_sequence=0, last_route_sequence=2)
     assert validate_transfer_payload(payload).row_count == 2
     with pytest.raises(DataflowError, match='contiguous'):
-        validate_transfer_payload(dict(payload, edge_id=None, target_partition=None), terminal=True)
+        validate_transfer_payload(dict(payload, edge_id=None, target_partition=None, route_epoch=0), terminal=True)
     ack = dict(phase='consumer', delivery_id='d' * 64, producer_partition='p', consumed_rows=1,
                admitted=False, released=False)
     validate_transport_ack(ack)
@@ -226,6 +226,36 @@ def test_probe_commands_only_describe_the_original_instance_operation(kind):
     assert kwargs
     with pytest.raises(DataflowError, match='unexpected fields'):
         decode_transport_instance_command(dict(command, grant_shared=True))
+
+
+def test_original_worker_event_wire_checks_release_shape_and_keeps_old_work(bounds):
+    from test_runtime_v3_c import make
+    payload = dict(phase='producer_released', delivery_id='b' * 64, producer_partition='p0')
+    event = make('WorkerEvent', schema='demiflow.dataflow_event.v4', kind='ack',
+                 work_id='c' * 64, assignment_epoch=1, payload=payload)
+    raw = encode_wire(event, type_name='WorkerEvent', bounds=bounds)
+    restored = decode_wire(raw, type_name='WorkerEvent', bounds=bounds)
+    assert restored.work_id == 'c' * 64 and restored.assignment_epoch == 1
+    with pytest.raises(DataflowError, match='original work'):
+        make('WorkerEvent', kind='ack', payload=payload)
+    with pytest.raises(DataflowError, match='unexpected fields'):
+        replace(event, payload=dict(payload, refunded_bytes=32))
+
+
+def test_instance_control_has_no_none_work_escape_hatch_and_terminal_uses_zero(bounds):
+    from demiflow.execution.contracts.transport import validate_transport_business_command, validate_transfer_payload, transfer_document
+    command = dict(kind='bind_transport', operation_id='a' * 64, producer=endpoint_document(endpoint()),
+                   receiver=None, shared_allowed=False, routes=[])
+    validate_transport_business_command(command, bounds=bounds)
+    with pytest.raises(DataflowError, match='unexpected fields'):
+        validate_transport_business_command(dict(command, work_id=None, assignment_epoch=None), bounds=bounds)
+    block = TransferBlock('demiflow.transfer_block.v1', 'b' * 64, 1, 4,
+                          ArtifactRef('c' * 64, 4, 'run', 'c' * 64, 'application/octet-stream'), None)
+    payload = dict(delivery_id='d' * 64, producer_partition='p0', target_partition=None, edge_id=None,
+                   route_epoch=0, block=transfer_document(block), first_route_sequence=0, last_route_sequence=0)
+    validate_transfer_payload(payload, terminal=True)
+    with pytest.raises(DataflowError, match='no-edge route epoch'):
+        validate_transfer_payload(dict(payload, route_epoch=1), terminal=True)
 
 
 @pytest.mark.parametrize('mutation', ['cycle', 'offset', 'stride', 'dtype', 'unknown', 'row', 'material'])

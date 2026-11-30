@@ -754,6 +754,9 @@ def _cross_sourcepoll(p):
 def _cross_workerevent(p):
     if (p["payload"] is not None) == (p["payload_ref"] is not None):
         raise _err("WorkerEvent payload must have exactly one of payload/payload_ref")
+    from .transport import validate_event_transport
+    validate_event_transport(p['kind'], p['payload'], work_id=p.get('work_id'),
+                             assignment_epoch=p.get('assignment_epoch'))
     if p['kind'] in {'work_finished', 'work_released'}:
         from .dataflow import WORK_COMPLETION_MEDIA
         if p['schema'] != 'demiflow.dataflow_event.v4':

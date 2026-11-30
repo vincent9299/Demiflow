@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 
 CARRIERS = frozenset({'local_ref', 'local_channel', 'shm', 'tcp'})
 FORMATS = frozenset({'records', 'record_frames', 'buffer_views'})
+TERMINAL_ROUTE_EPOCH = 0  # Explicitly no ExchangeSpec edge, never plan_revision.
 _PEER_FIELDS = frozenset({'schema', 'producer', 'key', 'format', 'bytes',
     'body_bytes', 'sha256', 'layout', 'offers', 'tcp', 'local', 'max_batch_records'})
 _ENDPOINT_FIELDS = frozenset({'allocation_id', 'controller_id', 'boot_id',
@@ -275,6 +276,8 @@ def validate_transfer_payload(payload, *, terminal=False):
     if terminal:
         if payload['edge_id'] is not None or payload['target_partition'] is not None:
             _fail('terminal block cannot claim a routed edge')
+        if type(payload['route_epoch']) is not int or payload['route_epoch'] != TERMINAL_ROUTE_EPOCH:
+            _fail('terminal block requires the no-edge route epoch')
     else:
         _sha256(payload['edge_id'], 'delivery edge')
         _ident(payload['target_partition'], 'target partition')
@@ -314,6 +317,70 @@ def validate_transport_ack(payload):
             _fail('acknowledgement flags must be bool')
         if payload['released'] and not payload['admitted']:
             _fail('released acknowledgement requires admission')
+
+
+def validate_event_transport(kind, payload, *, work_id, assignment_epoch):
+    """Apply transport checks at the original WorkerEvent construction/codec."""
+    from .dataflow import _sha256
+    if not isinstance(payload, Mapping):
+        return
+    if kind in {'data', 'terminal'} and 'block' in payload:
+        _sha256(work_id, 'transport event original work')
+        _integer(assignment_epoch, 'transport event original assignment', minimum=1)
+        validate_transfer_payload(payload, terminal=kind == 'terminal')
+    elif kind == 'ack' and payload.get('phase') in ('consumer', 'producer_released'):
+        _sha256(work_id, 'transport acknowledgement original work')
+        _integer(assignment_epoch, 'transport acknowledgement original assignment', minimum=1)
+        validate_transport_ack(payload)
+
+
+def validate_transport_business_command(command, *, bounds):
+    """Validate D11 commands on the existing business control transport.
+
+    Instance binding/probe/retirement has no work permission. Data, producer
+    ACKs and direct delivery retain explicit original work identities. Other
+    command families remain with their original validators.
+    """
+    from .dataflow import _sha256, thaw_json
+    from .dataflow_codec import _walk_budget
+    if not isinstance(command, Mapping) or type(command.get('kind')) is not str:
+        _fail('transport command must carry its kind')
+    state = _walk_budget(thaw_json(command), bounds.max_depth)
+    if state[1] > bounds.max_control_bytes:
+        raise DataflowError('BUDGET_EXCEEDED', 'transport command exceeds its control bound')
+    kind = command['kind']
+    if kind == 'bind_transport':
+        decode_transport_binding(command)
+    elif kind in {'prepare_transport_probe', 'check_transport_probe', 'finish_transport_probe', 'retire_transport_peer'}:
+        decode_transport_instance_command(command)
+    elif kind == 'data' and 'block' in command:
+        _sha256(command.get('work_id'), 'data receiver original work')
+        _integer(command.get('assignment_epoch'), 'data receiver original assignment', minimum=1)
+        if 'activity_generation' in command:
+            _integer(command['activity_generation'], 'data activity generation', minimum=1)
+        validate_transfer_payload({key: value for key, value in command.items()
+            if key not in {'kind', 'work_id', 'assignment_epoch', 'activity_generation'}})
+    elif kind == 'ack' and command.get('phase') in ('input_admitted', 'release_body'):
+        if set(command) != {'kind', 'phase', 'delivery_id', 'work_id', 'assignment_epoch'}:
+            _fail('producer transport acknowledgement has unexpected fields')
+        _sha256(command['delivery_id'], 'producer acknowledgement delivery')
+        _sha256(command['work_id'], 'producer acknowledgement original work')
+        _integer(command['assignment_epoch'], 'producer acknowledgement original assignment', minimum=1)
+    elif kind == 'deliver_local':
+        fields = {'kind', 'delivery_id', 'producer_work_id', 'producer_assignment_epoch',
+                  'receiver', 'receiver_work_id', 'receiver_assignment_epoch', 'payload'}
+        if set(command) != fields:
+            _fail('direct delivery command has unexpected fields')
+        _sha256(command['delivery_id'], 'direct delivery identity')
+        for name in ('producer_work_id', 'receiver_work_id'):
+            _sha256(command[name], 'direct delivery original work')
+        for name in ('producer_assignment_epoch', 'receiver_assignment_epoch'):
+            _integer(command[name], 'direct delivery original assignment', minimum=1)
+        if endpoint_from_document(command['receiver']).allocation_id is None:
+            _fail('direct delivery cannot execute a controller reader')
+        validate_transfer_payload(command['payload'])
+        if command['payload']['delivery_id'] != command['delivery_id']:
+            _fail('direct delivery changed the original delivery identity')
 
 
 def validate_probe_descriptor(value):
