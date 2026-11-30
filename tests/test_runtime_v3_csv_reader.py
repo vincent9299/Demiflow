@@ -227,9 +227,7 @@ def test_string_csv_bounds_physical_logical_and_field_amplification(tmp_path, ov
 
 @pytest.mark.parametrize('arrow', [False, True])
 def test_csv_split_uses_its_bound_file_options_and_descriptor(tmp_path, monkeypatch, arrow):
-    import os
-
-    from demiflow.execution.sources.snapshots import plan_source_splits
+    from demiflow.execution.sources import snapshots
 
     monkeypatch.chdir(tmp_path)
     Path('first.csv').write_text('n\nold\n')
@@ -240,7 +238,7 @@ def test_csv_split_uses_its_bound_file_options_and_descriptor(tmp_path, monkeypa
     source = FileSource('csv', ('first.csv', 'other.csv'), options)
     store = FakeStore()
     snapshot = make_snapshot(source, store)
-    first, other = plan_source_splits(snapshot, source, target_partitions=8, bounds=make_bounds())
+    first, other = snapshots.plan_source_splits(snapshot, source, target_partitions=8, bounds=make_bounds())
     services = make_services(store, source, snapshot.source_id)
     different = make_services(store, FileSource('csv', source.paths, {}), snapshot.source_id)
     with pytest.raises(DataflowError, match='declaration differs') as failure:
@@ -267,19 +265,37 @@ def test_csv_split_uses_its_bound_file_options_and_descriptor(tmp_path, monkeypa
         open_reader(snapshot, other, services)
     assert failure.value.code == 'SOURCE_CHANGED'
 
+    # Model a same-size overwrite on a filesystem that exposes the same stamp.
+    monkeypatch.setattr(snapshots, '_version_stamp', lambda stat: ())
     reader = open_reader(snapshot, first, services)
     try:
-        pinned = tmp_path / 'first.csv'
-        pinned.write_text('n\nnew\n')
-        stat = pinned.stat()
-        # Exercise the live version guard even on filesystems with coarse timestamps.
-        os.utime(pinned, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
+        (tmp_path / 'first.csv').write_text('n\nnew\n')
         with pytest.raises(DataflowError, match='file changed') as failure:
             reader.next_record()
         assert failure.value.code == 'SOURCE_CHANGED'
         assert reader._next_sequence == 0
     finally:
         reader.close()
+
+
+def test_csv_fingerprint_spill_is_bounded_and_closed_with_reader(tmp_path):
+    path = tmp_path / 'many-blocks.csv'
+    path.write_text('n\n' + '1\n' * 20_000)
+    bounds = make_bounds(max_control_bytes=512, max_row_bytes=384, max_batch_bytes=1024,
+                         max_spill_bytes=2048)
+    reader, snapshot, split, services = reader_for(path, options={}, bounds=bounds)
+    fingerprints = reader._stream.raw._fingerprints
+    try:
+        assert dict(reader.next_record().record.inline) == {'n': '1'}
+    finally:
+        reader.close()
+    assert fingerprints.closed
+    too_small = make_services(services.store, FileSource('csv', (str(path),), {}), snapshot.source_id,
+                              bounds=make_bounds(max_control_bytes=512, max_row_bytes=384,
+                                                 max_batch_bytes=1024, max_spill_bytes=1024))
+    with pytest.raises(DataflowError, match='fingerprint index exceeds') as failure:
+        open_reader(snapshot, split, too_small)
+    assert failure.value.code == 'BUDGET_EXCEEDED'
 
 
 def test_public_csv_runs_in_local_worker_with_datafusion_import_blocked(tmp_path):

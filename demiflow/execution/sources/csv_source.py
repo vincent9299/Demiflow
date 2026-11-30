@@ -80,7 +80,7 @@ def arrow_csv_input(stream, path):
     return pa.input_stream(stream, compression=codec.name if codec else None)
 
 
-def fixed_csv_columns(source, *, stream, bounds, check_stop):
+def fixed_csv_options(source):
     options = dict(source.options)
     if not options or set(options) - {'read_options', 'parse_options', 'convert_options'}:
         return None
@@ -96,12 +96,15 @@ def fixed_csv_columns(source, *, stream, bounds, check_stop):
             or not parse.ignore_empty_lines or convert.include_columns or convert.strings_can_be_null
             or not convert.column_types or not all(pa.types.is_string(t) for t in convert.column_types.values())):
         return None
-    stream.seek(0)
-    with (arrow_csv_input(stream, source.paths[0]) as binary,
+    return parse, convert
+
+
+def fixed_csv_columns(path, *, options, stream, record_bytes, workspace_bytes, check_stop):
+    parse, convert = options
+    with (arrow_csv_input(stream, path) as binary,
           io.TextIOWrapper(binary, newline='', encoding='utf-8-sig') as text):
         names = next(bounded_csv_rows(
-            text, record_bytes=bounds.max_control_bytes,
-            workspace_bytes=min(bounds.max_batch_bytes, bounds.max_resident_bytes),
+            text, record_bytes=record_bytes, workspace_bytes=workspace_bytes,
             check_stop=check_stop, delimiter=parse.delimiter, quotechar=parse.quote_char or '"',
             quoting=csv.QUOTE_MINIMAL if parse.quote_char else csv.QUOTE_NONE), None)
     if names is None:

@@ -505,7 +505,8 @@ class FileReader(_BaseReader):
             from demiflow.execution.sources.csv_source import string_csv_rows
             bounds = self._services.bounds
             resident = resident_limit(bounds, stage_resident_bytes(getattr(self._services, 'assignment', None)))
-            workspace = min(bounds.max_batch_bytes, resident - bounds.max_row_bytes)
+            workspace = min(bounds.max_batch_bytes,
+                            resident - bounds.max_row_bytes - self._stream.raw.workspace_bytes)
             self._stream.raw.check_version()
             payload = self._stream
             if self._csv_read_path.endswith(".gz"):
@@ -559,7 +560,8 @@ class FileReader(_BaseReader):
         # input block and lookahead together with the converted batch within
         # the first window; the yielded Python row uses the second window.
         resident = resident_limit(bounds, stage_resident_bytes(getattr(self._services, 'assignment', None)))
-        batch_window = min(bounds.max_batch_bytes, resident - bounds.max_row_bytes)
+        batch_window = min(bounds.max_batch_bytes,
+                           resident - bounds.max_row_bytes - self._stream.raw.workspace_bytes)
         if 2 * block_bytes >= batch_window:
             raise DataflowError('BUDGET_EXCEEDED',
                                 'CSV input blocks leave no decoded batch budget')

@@ -14,6 +14,7 @@ import io
 import json
 import os
 import pickle
+import tempfile
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -184,17 +185,114 @@ class _FixedCsvFile(io.FileIO):
         return count
 
 
+class _AuthenticatedCsvInput(io.RawIOBase):
+    """Offer only blocks present in the previously verified whole-file digest."""
+
+    _DIGEST_BYTES = hashlib.sha256().digest_size
+
+    def __init__(self, stream, *, bounds, resident, check_stop):
+        self._stream = stream
+        self._block = b''
+        self._position = 0
+        available = resident - bounds.max_row_bytes
+        self._block_bytes = min(1024 * 1024, bounds.max_batch_bytes, available // 16)
+        index_memory = min(64 * 1024, bounds.max_control_bytes, available // 16)
+        if self._block_bytes < 1 or index_memory < self._DIGEST_BYTES:
+            raise DataflowError('BUDGET_EXCEEDED', 'CSV verification leaves no input workspace')
+        file_size = stream.raw._sealed_stat.st_size
+        count = (file_size + self._block_bytes - 1) // self._block_bytes
+        index_bytes = count * self._DIGEST_BYTES
+        self.workspace_bytes = min(file_size, self._block_bytes) + min(index_bytes, index_memory)
+        if index_bytes > max(index_memory, bounds.max_spill_bytes):
+            raise DataflowError('BUDGET_EXCEEDED', 'CSV fingerprint index exceeds input workspace')
+        self._fingerprints = tempfile.SpooledTemporaryFile(max_size=index_memory, mode='w+b')
+        try:
+            if index_bytes > index_memory:
+                self._fingerprints.rollover()
+            digest = hashlib.sha256()
+            size = 0
+            while True:
+                if check_stop is not None:
+                    check_stop()
+                chunk = stream.read(self._block_bytes)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > file_size:
+                    raise DataflowError('SOURCE_CHANGED', f'CSV source file changed: {stream.name}')
+                digest.update(chunk)
+                self._fingerprints.write(hashlib.sha256(chunk).digest())
+                del chunk
+            if size != file_size:
+                raise DataflowError('SOURCE_CHANGED', f'CSV source file changed: {stream.name}')
+            stream.seek(0)
+            self._fingerprints.seek(0)
+            self.size, self.digest = size, digest.hexdigest()
+        except BaseException:
+            self.close()
+            raise
+
+    def readable(self):
+        return True
+
+    def check_version(self):
+        self._stream.raw.check_version()
+
+    def readinto(self, buffer):
+        target = memoryview(buffer).cast('B')
+        if not target:
+            return 0
+        if self._position == len(self._block):
+            self._block = b''
+            self._position = 0
+            token = self._fingerprints.read(self._DIGEST_BYTES)
+            chunk = self._stream.read(self._block_bytes if token else 1)
+            if not token and not chunk:
+                return 0
+            if not token or hashlib.sha256(chunk).digest() != token:
+                raise DataflowError('SOURCE_CHANGED', f'CSV source file changed: {self._stream.name}')
+            self._block = chunk
+        count = min(len(target), len(self._block) - self._position)
+        end = self._position + count
+        target[:count] = memoryview(self._block)[self._position:end]
+        self._position = end
+        return count
+
+    def close(self):
+        if not self.closed:
+            try:
+                fingerprints = getattr(self, '_fingerprints', None)
+                if fingerprints is not None:
+                    fingerprints.close()
+            finally:
+                try:
+                    self._stream.close()
+                finally:
+                    super().close()
+
+
 def _csv_file_entry(path, *, source, bounds, check_stop):
     resolved = Path(path)
     if not resolved.is_file():
         raise DataflowError("INVALID_CONTRACT", f"source file is missing: {path}")
+    from demiflow.execution.sources.csv_source import fixed_csv_columns, fixed_csv_options
+    options = fixed_csv_options(source)
+    columns = None
     with _FixedCsvFile(resolved) as raw, io.BufferedReader(raw) as stream:
-        size, digest = _hash_file(
-            stream, chunk_bytes=min(1024 * 1024, bounds.max_batch_bytes, bounds.max_resident_bytes),
-            check_stop=check_stop)
         stat = raw._sealed_stat
-        from demiflow.execution.sources.csv_source import fixed_csv_columns
-        columns = fixed_csv_columns(source, stream=stream, bounds=bounds, check_stop=check_stop)
+        if options is None:
+            size, digest = _hash_file(
+                stream, chunk_bytes=min(1024 * 1024, bounds.max_batch_bytes, bounds.max_resident_bytes),
+                check_stop=check_stop)
+        else:
+            verified = _AuthenticatedCsvInput(stream, bounds=bounds, resident=bounds.max_resident_bytes,
+                                              check_stop=check_stop)
+            size, digest = verified.size, verified.digest
+            with io.BufferedReader(verified) as original:
+                columns = fixed_csv_columns(path, options=options, stream=original,
+                    record_bytes=bounds.max_control_bytes,
+                    workspace_bytes=min(bounds.max_batch_bytes, bounds.max_resident_bytes - verified.workspace_bytes),
+                    check_stop=check_stop)
     entry = {"path": str(resolved), "size": size, "sha256": digest,
              "mtime_ns": stat.st_mtime_ns, "inode": stat.st_ino}
     if not resolved.is_absolute():
@@ -489,13 +587,12 @@ def open_csv_split(snapshot, plan, *, index, empty, services):
         from demiflow.execution.contracts.record_codec import resident_limit
         bounds = services.bounds
         resident = resident_limit(bounds, stage_resident_bytes(getattr(services, 'assignment', None)))
-        size, digest = _hash_file(
-            stream, chunk_bytes=min(1024 * 1024, bounds.max_batch_bytes, resident),
-            check_stop=services.check_stop)
-        if digest != entry['sha256'] or size != entry['size']:
+        verified = _AuthenticatedCsvInput(stream, bounds=bounds, resident=resident,
+                                          check_stop=services.check_stop)
+        if verified.digest != entry['sha256'] or verified.size != entry['size']:
+            verified.close()
             raise DataflowError("SOURCE_CHANGED", f"CSV source file changed: {path}")
-        stream.seek(0)
-        return path, stream
+        return path, io.BufferedReader(verified)
     except BaseException:
         stream.close()
         raise
