@@ -83,3 +83,37 @@ def test_physical_lease_can_serve_several_partitions_without_claiming_a_work():
     frame = encode_wire(value, type_name='WorkerLease', bounds=make_bounds())
     assert decode_wire(frame, type_name='WorkerLease', bounds=make_bounds()) == value
     assert 'work_id' not in json.loads(frame)['payload']
+
+
+def test_runtime_work_view_preserves_physical_services_and_sealed_limits(tmp_path, monkeypatch):
+    from demiflow import data
+    from demiflow.execution.hosts.endpoints import _EndpointBase
+    from demiflow.execution.pipeline.run_context import RunContext
+
+    original = _EndpointBase.assign_work
+    seen = []
+
+    def assign(endpoint, current, *, assignment_epoch, **kwargs):
+        executor = endpoint._connector._host(endpoint._allocation_id)._runtime._v3_executor
+        parent = executor._instance_services
+        view = parent.with_work(current, assignment_epoch=assignment_epoch,
+                                journal=parent.journal, store=parent.store)
+        assert parent.work is None and parent.assignment_epoch is None
+        assert view.sealed_bounds is parent.sealed_bounds
+        assert view.store is parent.store and view.journal is parent.journal
+        assert view.constants is parent.constants and view.programs is parent.programs
+        assert view.with_source_snapshots({}).work is current
+        assert view.with_journal(view.journal).assignment_epoch == assignment_epoch
+        for changes in ({'work': None}, {'assignment_epoch': None}, {'assignment_epoch': True},
+                        {'work': replace(current, partition_id='other-partition')},
+                        {'work': replace(current, work_id='f' * 64)},
+                        {'bounds': replace(parent.bounds, max_open_files=parent.bounds.max_open_files+1)}):
+            with pytest.raises(DataflowError):
+                replace(view, **changes)
+        seen.append(current.work_id)
+        return original(endpoint, current, assignment_epoch=assignment_epoch, **kwargs)
+
+    monkeypatch.setattr(_EndpointBase, 'assign_work', assign)
+    with RunContext.start(tmp_path / 'run'), data.local_execution(worker_mode='thread', workers=1):
+        assert data.range(2).take_all(max_rows=2, max_bytes=65536) == [{'id': 0}, {'id': 1}]
+    assert seen

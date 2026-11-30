@@ -1945,6 +1945,11 @@ class RuntimeServices:
     # It is used for both the listener and its advertised peer locators.
     peer_bind_host: str = "127.0.0.1"
 
+    # Physical services have neither field; every business view fixes both.
+    work: PartitionWork | None = None
+    assignment_epoch: int | None = None
+    sealed_bounds: Bounds | None = None
+
     def __post_init__(self):
         if not isinstance(self.bounds, Bounds):
             raise _err("RuntimeServices.bounds must be a Bounds")
@@ -1958,6 +1963,7 @@ class RuntimeServices:
             raise _err("RuntimeServices.peer_bind_host requires an advertised unicast address")
         if not isinstance(self.assignment, WorkerAssignment):
             raise _err("RuntimeServices.assignment must be a WorkerAssignment")
+        self._validate_work_view()
         object.__setattr__(self, "constants", _json_map(self.constants, "RuntimeServices.constants"))
         if not isinstance(self.programs, _RuntimeMapping):
             raise _err("RuntimeServices.programs must be a mapping")
@@ -1970,6 +1976,46 @@ class RuntimeServices:
         object.__setattr__(self, "programs", MappingProxyType(programs))
         if self.source_snapshots is not None:
             object.__setattr__(self, "source_snapshots", _source_snapshots(self.source_snapshots))
+
+    def _validate_work_view(self):
+        if not isinstance(self.bounds, Bounds):
+            raise _err('RuntimeServices.bounds must be a Bounds')
+        sealed = self.assignment.bounds if self.sealed_bounds is None else self.sealed_bounds
+        if not isinstance(sealed, Bounds) or sealed != self.assignment.bounds:
+            raise _err('RuntimeServices.sealed_bounds must preserve the physical assignment bounds')
+        if any(getattr(self.bounds, name) > getattr(sealed, name) for name in Bounds.__dataclass_fields__):
+            raise _err('RuntimeServices.bounds exceeds the sealed bounds')
+        object.__setattr__(self, 'sealed_bounds', sealed)
+        if (self.work is None) != (self.assignment_epoch is None):
+            raise _err('RuntimeServices work and assignment_epoch must be bound together')
+        if self.work is not None:
+            if not isinstance(self.work, PartitionWork):
+                raise _err('RuntimeServices.work must be a PartitionWork')
+            _int(self.assignment_epoch, 'RuntimeServices.assignment_epoch', minimum=1, maximum=2**63-1)
+            lease = self.assignment.lease
+            if self.work.stage_id != lease.stage_id or self.work.partition_id not in lease.partition_ids:
+                raise _err('RuntimeServices.work is outside the physical service range')
+            from .dataflow_codec import compute_whole_work_id
+            if self.work.work_id != compute_whole_work_id(self.assignment.action_id,
+                    self.assignment.plan_revision, self.work.stage_id, self.work.partition_id):
+                raise _err('RuntimeServices.work differs from its sealed logical identity')
+
+    def with_work(self, work, *, assignment_epoch, journal, store, bounds=None):
+        """Make a private work view while borrowing the physical sealed services.
+
+        The caller supplies already authenticated journal/store views. This
+        projection checks identity and bounds; it does not grant authorization.
+        Constants, programs and source snapshots retain their original objects.
+        """
+        if self.work is not None or work is None:
+            raise _err('A work view must be created from physical services')
+        bound = copy(self)
+        for name, value in (('work', work), ('assignment_epoch', assignment_epoch),
+                            ('journal', journal), ('store', store),
+                            ('bounds', self.bounds if bounds is None else bounds)):
+            object.__setattr__(bound, name, value)
+        bound._validate_work_view()
+        return bound
 
     def with_source_snapshots(self, snapshots):
         """This value plus the worker's verified snapshots.
