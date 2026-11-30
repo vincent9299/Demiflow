@@ -60,6 +60,22 @@ def test_capture_ack_prefix_has_closed_owner_fields_and_bounded_coordinates():
             decode_checkpoint_receipt(invalid, bounds=bounds)
 
 
+def test_completed_frontier_carries_original_material_without_forging_capture():
+    from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_frontier_command
+    from demiflow.execution.contracts.dataflow import ArtifactRef, WORK_COMPLETION_MEDIA, thaw_json
+    from demiflow.execution.contracts.dataflow_codec import artifact_reference_fields
+    command, _, work, bounds = case()
+    ref = ArtifactRef('b' * 64, 123, 'store', 'b' * 64, WORK_COMPLETION_MEDIA)
+    value = dict(kind='checkpoint_frontier', cut_id='a' * 64, capture_id=command['capture_id'],
+        work_id=work.work_id, assignment_epoch=3, completion_ref=artifact_reference_fields(ref))
+    assert thaw_json(decode_checkpoint_frontier_command(value, bounds=bounds)) == value
+    for invalid in ({**value, 'output_frontier': dict(work_id='c' * 64, outputs=[])},
+                    {**value, 'completion_ref': artifact_reference_fields(replace(ref, media_type='application/json'))},
+                    {**value, 'completion_ref': artifact_reference_fields(replace(ref, size_bytes=bounds.max_state_bytes + 1))}):
+        with pytest.raises(DataflowError):
+            decode_checkpoint_frontier_command(invalid, bounds=bounds)
+
+
 @pytest.mark.parametrize('change', [
     {'deadline_ms': True}, {'deadline_ms': 0}, {'deadline_ms': 2**63},
     {'work_id': 'f' * 64}, {'assignment_epoch': 4},

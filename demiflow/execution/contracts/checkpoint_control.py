@@ -165,13 +165,24 @@ def decode_checkpoint_frontier_command(value, *, bounds):
     """
     from .local_boundary import decode_logical_output_frontier
     value = _Budget(bounds, durable=False).copy(value)
-    _fields(value, {'kind', 'cut_id', 'capture_id', 'work_id', 'assignment_epoch', 'output_frontier'})
+    common = {'kind', 'cut_id', 'capture_id', 'work_id', 'assignment_epoch'}
+    if set(value) not in (common | {'output_frontier'}, common | {'completion_ref'}):
+        raise DataflowError('INVALID_CONTRACT', 'Frontier requires exactly one captured or original completed source')
     if value['kind'] != 'checkpoint_frontier':
         raise DataflowError('INVALID_CONTRACT', 'Unknown checkpoint frontier command')
     for name in ('cut_id', 'capture_id', 'work_id'):
         _digest(value[name])
     _uint(value['assignment_epoch'], positive=True)
-    value['output_frontier'] = decode_logical_output_frontier(value['output_frontier'], bounds=bounds)
+    if 'output_frontier' in value:
+        value['output_frontier'] = decode_logical_output_frontier(value['output_frontier'], bounds=bounds)
+    else:
+        from .dataflow import WORK_COMPLETION_MEDIA
+        from .dataflow_codec import artifact_reference_from_fields
+        ref = artifact_reference_from_fields(value['completion_ref'])
+        if ref.media_type != WORK_COMPLETION_MEDIA:
+            raise DataflowError('INVALID_CONTRACT', 'Completed frontier requires original WorkCompletion material')
+        if ref.size_bytes > min(bounds.max_control_bytes, bounds.max_state_bytes):
+            raise DataflowError('BUDGET_EXCEEDED', 'Completed frontier exceeds original material bound')
     return _freeze(value)
 
 
