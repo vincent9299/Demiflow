@@ -4,6 +4,27 @@ from __future__ import annotations
 VERSION = "demiflow_execution_capabilities_v1"
 
 
+def checkpoint_storage_requirement(graph, stages, *, bounds, exchanges=(), residency=None):
+    """Ask the checkpoint owner for a passive storage bound, or no proof.
+
+    Only declared graph, placement and limits cross this compile boundary.
+    No coordinator, run journal, store or worker is created by this query.
+    """
+    from demiflow.execution.checkpoint.coordinator import checkpoint_storage_bound
+    return checkpoint_storage_bound(graph, stages, bounds=bounds,
+                                    exchanges=exchanges, residency=residency)
+
+
+def checkpoint_capture_memory(graph, stage, *, bounds, splits):
+    """Ask the Worker owner for simultaneous capture/save space, or no proof.
+
+    The original owner derives this from its formats and enforced windows;
+    the compiler consumes the result without reaching live execution objects.
+    """
+    from demiflow.execution.worker.checkpoint_budget import capture_memory_bound
+    return capture_memory_bound(graph, stage, bounds=bounds, splits=splits)
+
+
 def check_action(kind, arguments=None):
     """Shared declaration/runtime gate; no alternate checkpoint execution path."""
     arguments = arguments or {}

@@ -288,6 +288,7 @@
     "planning/dataflow_place.py"
    ],
    "fixed_worker_min_bytes": [
+    "execution/worker/checkpoint_budget.py",
     "planning/dataflow_place.py"
    ],
    "flush_interval": [
@@ -534,7 +535,8 @@
     "execution/operator_bindings/work.py"
    ],
    "response_format": [
-    "execution/operator_bindings/dataflow_models.py"
+    "execution/operator_bindings/dataflow_models.py",
+    "execution/outputs/sinks.py"
    ],
    "right_on": [
     "execution/kernels/operator.py",
@@ -578,8 +580,10 @@
    ],
    "sink_id": [
     "execution/action_driver/dataflow.py",
+    "execution/outputs/checkpoint_evidence.py",
     "execution/outputs/sinks.py",
     "execution/worker/dataflow_graph_runner.py",
+    "execution/worker/snapshot.py",
     "planning/dataflow_training.py"
    ],
    "small_right_index": [

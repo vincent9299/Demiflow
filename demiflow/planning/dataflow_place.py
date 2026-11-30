@@ -682,9 +682,9 @@ def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow)
     _check_bounds(physical.bounds)
     nodes = _node_map(graph)
     if physical.checkpoint_storage_bytes is not None:
-        from demiflow.execution.checkpoint.coordinator import checkpoint_storage_bound
-        from demiflow.execution.worker.checkpoint_budget import capture_memory_bound
-        expected = checkpoint_storage_bound(graph, physical.stages, bounds=physical.bounds,
+        from demiflow.execution.compiler_support.capabilities import checkpoint_storage_requirement
+        from demiflow.execution.compiler_support.capabilities import checkpoint_capture_memory
+        expected = checkpoint_storage_requirement(graph, physical.stages, bounds=physical.bounds,
             exchanges=physical.exchanges, residency=physical.residency)
         durable = sum(ex.storage_bytes for ex in physical.exchanges if ex.mode in _DURABLE_MODES)
         if (expected != physical.checkpoint_storage_bytes
@@ -692,7 +692,7 @@ def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow)
                 or physical.residency.required_spill_bytes > physical.bounds.max_spill_bytes):
             raise _error('INVALID_CONTRACT', 'Sealed checkpoint P differs from original writer bounds or spill decomposition')
         for stage in physical.stages:
-            memory = capture_memory_bound(graph, stage, bounds=physical.bounds, splits=physical.splits)
+            memory = checkpoint_capture_memory(graph, stage, bounds=physical.bounds, splits=physical.splits)
             business = sum((stage.kernel_memory_bytes or {}).get(occ,
                 nodes[occ].kernel.profile.requests['memory_bytes']) for occ in stage.occurrences)
             if memory is None or min(stage.resident_bytes, stage.profile.requests['memory_bytes']) < business + memory.additional_bytes:
@@ -1423,11 +1423,11 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
     # The saver and its immutable capture coexist with business. Keep their
     # proven owner windows in the same original Worker grant before allocating
     # optional codec slack; do not enlarge a kernel's per-call business window.
-    from demiflow.execution.checkpoint.coordinator import checkpoint_storage_bound
-    from demiflow.execution.worker.checkpoint_budget import capture_memory_bound
-    checkpoint_bytes = checkpoint_storage_bound(declared_graph, stages, bounds=bounds,
+    from demiflow.execution.compiler_support.capabilities import checkpoint_storage_requirement
+    from demiflow.execution.compiler_support.capabilities import checkpoint_capture_memory
+    checkpoint_bytes = checkpoint_storage_requirement(declared_graph, stages, bounds=bounds,
         exchanges=exchanges, residency=residency)
-    checkpoint_memory = ([capture_memory_bound(declared_graph, stage, bounds=bounds, splits=splits)
+    checkpoint_memory = ([checkpoint_capture_memory(declared_graph, stage, bounds=bounds, splits=splits)
                           for stage in stages] if checkpoint_bytes is not None else [])
     if checkpoint_memory and all(value is not None for value in checkpoint_memory):
         stages = tuple(replace(stage,
