@@ -353,3 +353,57 @@ def require_retired_object(db, purpose, *, store_id, digest, charge_id):
             'WHERE s.reservation_id=? AND s.checkpoint_cut_key IS NOT NULL AND t.charged=t.bytes AND t.charged>0 '
             'AND t.store_id=? AND t.digest=?', (charge_id, store_id, digest)).fetchone():
         raise DataflowError('FENCED', 'Object was not allocated from original checkpoint P')
+
+
+def _retired_state(db, purpose, path, bounds):
+    row = db.execute('SELECT a.bytes,c.commit_id,c.recovery_generation_revision,c.prepared '
+        'FROM runtime_artifacts a JOIN runtime_commits c ON c.commit_id=a.reference_commit_id '
+        'WHERE a.path=? AND a.protected=0 AND a.checkpoint_cut_key IS NOT NULL '
+        "AND a.commit_id IS NULL AND c.status='acked' AND c.action_id=? "
+        'AND c.recovery_generation_revision>0 AND c.recovery_generation_revision<?',
+        (path, purpose['action_id'], purpose['expected_revision'])).fetchone()
+    if row is None or len(row[3].encode()) > bounds.max_control_bytes:
+        raise DataflowError('FENCED', 'Native state lacks its retired checkpoint allocation and ACK')
+    prepared = json.loads(row[3])
+    refs = prepared.get('state', {})
+    if set(refs) != {'dataflow-cut-v3'}:
+        raise DataflowError('FENCED', 'Native state is not the original recovery image carrier')
+    ref = refs['dataflow-cut-v3']
+    if (set(ref) != {'state_id', 'path', 'bytes', 'sha256'} or ref['state_id'] != 'dataflow-cut-v3'
+            or ref['path'] != path or path != 'state/' + _digest(ref['sha256']) + '.json'
+            or type(ref['bytes']) is not int or not 0 < ref['bytes'] == row[0] <= bounds.max_state_bytes):
+        raise DataflowError('FENCED', 'Native state differs from its original four-field reference')
+    # The original provisional owner check forbids a new prepare from stealing
+    # this old immutable reference. Independent/current owners also keep the
+    # existing protected bit set during the original generation retirement.
+    return ref
+
+
+def retired_state_page(journal, fence, action_id, pause_id, *, bounds, after):
+    with journal.execution_guard(fence) as db:
+        purpose = require_ready(db, fence, action_id, pause_id, bounds)
+        rows = db.execute('SELECT a.path FROM runtime_artifacts a JOIN runtime_commits c '
+            'ON c.commit_id=a.reference_commit_id WHERE a.path>? AND a.protected=0 '
+            "AND a.commit_id IS NULL AND a.checkpoint_cut_key IS NOT NULL AND c.status='acked' "
+            'AND c.action_id=? AND c.recovery_generation_revision>0 AND c.recovery_generation_revision<? '
+            'ORDER BY a.path LIMIT 64', (after, action_id, purpose['expected_revision'])).fetchall()
+        return tuple(_retired_state(db, purpose, row[0], bounds) for row in rows)
+
+
+def finish_retired_state(journal, fence, action_id, pause_id, reference, *, bounds):
+    """Debit the original native artifact row only after actual verified unlink.
+
+    A missing file before verification never reaches this call. If unlink is
+    interrupted before this transaction, its charge remains conservative until
+    the original stopped-run cleanup reconciles it; no active absence refund.
+    """
+    from demiflow.execution.storage.lease import exclusive_here
+    if not exclusive_here(journal.directory / '.dataflow-store'):
+        raise DataflowError('FENCED', 'Native checkpoint removal requires the original exclusive lease')
+    with journal.execution_guard(fence) as db:
+        purpose = require_ready(db, fence, action_id, pause_id, bounds)
+        actual = _retired_state(db, purpose, reference['path'], bounds)
+        if actual != reference or (journal.directory / reference['path']).exists():
+            raise DataflowError('FENCED', 'Native checkpoint removal is not physically complete')
+        db.execute('DELETE FROM runtime_artifacts WHERE path=? AND protected=0', (reference['path'],))
+        return reference['bytes']

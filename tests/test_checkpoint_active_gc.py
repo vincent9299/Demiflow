@@ -12,6 +12,7 @@ from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.storage.gc import collect_retired_checkpoint_material
 from demiflow.execution.storage.staging import DriverArtifactPort, StagingLease, staging_paths, recover_staging
+from demiflow.execution.storage.state_artifacts import StateArtifacts
 from test_checkpoint_plan_storage import root_for
 
 
@@ -19,10 +20,12 @@ class FirstGeneration(Exception):
     pass
 
 
-def test_only_retired_p_material_is_removed_during_original_live_action(tmp_path, monkeypatch):
+@pytest.mark.parametrize('missing_native', [False, True])
+def test_only_retired_p_material_is_removed_during_original_live_action(tmp_path, monkeypatch, missing_native):
     begin, project, finish = (DataflowCheckpointCoordinator.begin,
         DataflowCheckpointCoordinator._project_whole_image, DataflowExecution._finish_publication)
-    old, pinned, ordinary, evidence, cuts = [], [], [], [], []
+    old, pinned, ordinary, evidence, cuts, state_refs, state_scopes = [], [], [], [], [], [], []
+    state_put = StateArtifacts.put
     def extra(coordinator, *args):
         image = project(coordinator, *args)
         action, physical = coordinator._action, coordinator._physical
@@ -33,26 +36,35 @@ def test_only_retired_p_material_is_removed_during_original_live_action(tmp_path
         cut = run.journal.register_checkpoint_storage(run.fence, binding=root, bounds=bounds)
         cuts.append(cut)
         store = coordinator._store.with_journal(DriverArtifactPort(action, bounds=bounds).for_checkpoint(cut))
+        state_scopes.append(store.checkpoint_context())
         a = store.put(iter((b'retired checkpoint allocation',)), max_bytes=128, media_type='application/octet-stream')
         b = store.put(iter((b'independently retained checkpoint allocation',)), max_bytes=128, media_type='application/octet-stream')
         coordinator._store.retain(b, owner='independent-live-owner')
         old.append(a); pinned.append(b)
-        run.journal.close_checkpoint_storage(run.fence, cut_key=cut, bounds=bounds)
         assert not run.journal.retire_checkpoint_storage(run.fence, cut_key=cut, bounds=bounds, contributions={})
         store.close()
         return replace(image, material_roots=(*image.material_roots, a, b))
     def stop(execution, image):
         run = execution._action.context
+        run.journal.close_checkpoint_storage(run.fence, cut_key=cuts[0], bounds=execution._bounds)
         assert run.journal.retire_checkpoint_storage(run.fence, cut_key=cuts[0],
             bounds=execution._bounds, contributions={})
         evidence.append(image)
         raise FirstGeneration()
+    def save_state(artifacts, state_id, value):
+        if state_id == 'dataflow-cut-v3' and state_scopes:
+            scoped = StateArtifacts(artifacts.context, checkpoint=state_scopes[-1])
+            reference = state_put(scoped, state_id, value)
+            state_refs.append(reference)
+            return reference
+        return state_put(artifacts, state_id, value)
     with pytest.raises(FirstGeneration):
         with RunContext.start(tmp_path / 'run') as run, data.local_execution(worker_mode='thread', workers=1):
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowCheckpointCoordinator, '_project_whole_image', extra)
                 patch.setattr(DataflowExecution, '_finish_publication', stop)
+                patch.setattr(StateArtifacts, 'put', save_state)
                 def nonfinal(coordinator, **kwargs):
                     return begin(coordinator, **dict(kwargs, final=False))
                 patch.setattr(DataflowCheckpointCoordinator, 'begin', nonfinal)
@@ -63,6 +75,7 @@ def test_only_retired_p_material_is_removed_during_original_live_action(tmp_path
         run, action, store, bounds = execution._action.context, execution._action, execution._store, execution._bounds
         generation = run.journal.recovery_generation(action.action_id)
         assert generation['revision'] == 2
+        assert len(state_refs) == 1 and (run.directory / state_refs[0]['path']).exists()
         ordinary.append(store.put(iter((b'ordinary orphan is outside active GC',)), max_bytes=128,
                                   media_type='application/octet-stream'))
         scratch = store.scratch(max_bytes=65536, max_io_bytes=32)
@@ -89,10 +102,23 @@ def test_only_retired_p_material_is_removed_during_original_live_action(tmp_path
             unknown = None
             recovered = recover_staging(action, bounds=bounds)
             assert recovered['reconciled'] >= 1
+            if missing_native:
+                path = run.directory / state_refs[0]['path']
+                hidden = path.with_suffix('.held-for-test')
+                path.rename(hidden)
+                try:
+                    missing = collect_retired_checkpoint_material(action, pause_id=pause, bounds=bounds)
+                    assert missing['blocked']
+                    with run.journal._connection() as db:
+                        assert db.execute('SELECT bytes FROM runtime_artifacts WHERE path=?',
+                            (state_refs[0]['path'],)).fetchone() == (state_refs[0]['bytes'],)
+                finally:
+                    hidden.rename(path)
             before = run.journal.storage_usage()
             result = collect_retired_checkpoint_material(action, pause_id=pause, bounds=bounds)
             assert result['blocked'] is None, result
             assert result['bytes'] >= old[0].size_bytes
+            assert not (run.directory / state_refs[0]['path']).exists()
             assert run.journal.storage_usage() == before - result['bytes']
             with run.journal._connection() as db:
                 receipt = db.execute('SELECT bytes,status FROM runtime_dataflow_gc WHERE digest=?', (old[0].digest,)).fetchone()
@@ -113,6 +139,8 @@ def test_only_retired_p_material_is_removed_during_original_live_action(tmp_path
         assert not store.inspect(old[0])
         assert store.inspect(pinned[0]) and store.inspect(ordinary[0])
         execution._checkpoint._verify_whole_material(image)
+        fact = run.journal.execution_commit(image.commit_id)
+        StateArtifacts(run).read(fact['prepared']['state']['dataflow-cut-v3'])
         return finish(execution, image)
     monkeypatch.setattr(DataflowExecution, '_finish_publication', collect)
     with RunContext.resume(ref) as run, data.local_execution(worker_mode='thread', workers=1):

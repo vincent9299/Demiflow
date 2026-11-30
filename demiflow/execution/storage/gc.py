@@ -707,7 +707,8 @@ def _collect(journal, fence, *, bounds, max_objects=64, deadline=None, checkpoin
             legacy = has_unowned_staging_reservation(journal)
             if legacy:
                 raise UnprovenGC('Legacy unowned reservation prevents complete root proof')
-            protected = _Trace(journal, bounds, deadline=deadline).walk()
+            trace = _Trace(journal, bounds, deadline=deadline)
+            protected = trace.walk()
             after = ('', '')
             while result['removed'] < max_objects:
                 _check_time(deadline)
@@ -737,6 +738,30 @@ def _collect(journal, fence, *, bounds, max_objects=64, deadline=None, checkpoin
                     result['removed'] += 1
                     if result['removed'] >= max_objects:
                         break
+            if checkpoint is not None:
+                from demiflow.execution.journal.checkpoint_gc import retired_state_page, finish_retired_state
+                after = ''
+                while result['removed'] < max_objects:
+                    _check_time(deadline)
+                    rows = retired_state_page(journal, fence, checkpoint[0], checkpoint[1], bounds=bounds, after=after)
+                    if not rows:
+                        break
+                    for reference in rows:
+                        after = reference['path']
+                        if after in trace.states:
+                            continue
+                        path = journal.directory / after
+                        _no_symlink(path)
+                        st = path.lstat()  # Missing/UNKNOWN native bytes are not a refund.
+                        _verify_file(path, dict(device=st.st_dev, inode=st.st_ino,
+                            bytes=reference['bytes'], digest=reference['sha256']), deadline=deadline)
+                        if unlink_unprotected_artifact(path) != 1:
+                            raise UnprovenGC('Retired native checkpoint disappeared without physical proof')
+                        _sync_directory(path.parent)
+                        result['bytes'] += finish_retired_state(journal, fence, checkpoint[0], checkpoint[1], reference, bounds=bounds)
+                        result['removed'] += 1
+                        if result['removed'] >= max_objects:
+                            break
     except Exception as exc:
         result['blocked'] = str(exc)
     return result
