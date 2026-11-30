@@ -70,3 +70,66 @@ def test_capture_total_envelope_is_bounded_before_decoding_nested_cut():
     command, _, _, bounds = case()
     with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
         decode_checkpoint_capture_command(command, bounds=replace(bounds, max_control_bytes=128))
+
+
+def captured_event(**changes):
+    from demiflow.execution.contracts.dataflow import WorkerEvent
+    value = completion()
+    payload = dict(cut_id='a' * 64, capture_id='c' * 64, boundary_digest='b' * 64,
+                   output_frontier=dict(work_id=value.work_id, outputs=[]))
+    payload.update(changes)
+    return WorkerEvent('demiflow.dataflow_event.v4', 'checkpoint_captured', 'd' * 64,
+        value.run_id, value.attempt, value.fence, value.allocation_id, value.boot_id,
+        value.plan_revision, 'scope', 1, None, payload, value.work_id, value.assignment_epoch)
+
+
+def test_captured_event_retains_original_work_and_wire_identity():
+    from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_captured
+    from demiflow.execution.contracts.dataflow_codec import encode_wire, decode_wire
+    event, bounds = captured_event(), make_bounds()
+    saved = decode_wire(encode_wire(event, type_name='WorkerEvent', bounds=bounds),
+                        type_name='WorkerEvent', bounds=bounds)
+    assert saved == event
+    payload = decode_checkpoint_captured(saved, bounds=bounds)
+    assert payload['output_frontier']['work_id'] == event.work_id
+    assert payload['output_frontier']['outputs'] == ()
+    with pytest.raises(TypeError):
+        payload['output_frontier']['work_id'] = 'e' * 64
+
+
+@pytest.mark.parametrize('changes', [
+    {'output_frontier': {'work_id': 'e' * 64, 'outputs': []}},
+    {'saved': True}, {'boundary_digest': 'short'},
+    {'output_frontier': {'work_id': completion().work_id, 'outputs': [], 'material': True}},
+])
+def test_capture_event_rejects_foreign_or_open_shapes(changes):
+    with pytest.raises(DataflowError):
+        captured_event(**changes)
+
+
+def test_capture_event_rejects_bad_nested_outputs_and_large_envelope():
+    from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_captured
+    event = captured_event(output_frontier={'work_id': completion().work_id, 'outputs': [{}]})
+    with pytest.raises(DataflowError):
+        decode_checkpoint_captured(event, bounds=make_bounds())
+    with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
+        decode_checkpoint_captured(captured_event(), bounds=make_bounds(max_control_bytes=32))
+
+
+def test_saved_event_checks_actual_contribution_against_original_physical_owner():
+    from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_saved
+    from demiflow.execution.contracts.dataflow import CutContribution
+    from demiflow.execution.contracts.dataflow_codec import encode_wire
+    event, bounds = captured_event(), make_bounds()
+    value = CutContribution(event.payload['cut_id'], completion().participant_id, event.boot_id,
+        (), {}, {}, (), (), {}, False, schema='demiflow.dataflow_cut_contribution.v4',
+        work_id=event.work_id, allocation_id=event.allocation_id, assignment_epoch=event.assignment_epoch)
+    payload = dict(cut_id=event.payload['cut_id'], capture_id=event.payload['capture_id'],
+        boundary_digest=event.payload['boundary_digest'],
+        contribution_wire=encode_wire(value, type_name='CutContribution', bounds=bounds).decode())
+    saved = replace(event, kind='checkpoint_saved', payload=payload)
+    assert decode_checkpoint_saved(saved, bounds=bounds) == value
+    for bad in (replace(saved, boot_id='other-boot'), replace(saved, allocation_id='other-allocation'),
+                replace(saved, assignment_epoch=4)):
+        with pytest.raises(DataflowError, match='FENCED'):
+            decode_checkpoint_saved(bad, bounds=bounds)

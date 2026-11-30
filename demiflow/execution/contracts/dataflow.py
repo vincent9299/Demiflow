@@ -92,6 +92,8 @@ JOURNAL_EVENT_KINDS = frozenset({
 _EVENT_KINDS = JOURNAL_EVENT_KINDS | frozenset({
     "ready", "work_started", "work_finished", "work_released", "progress", "cut", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait",
 })
+from .checkpoint_kinds import CHECKPOINT_EVENTS
+_EVENT_KINDS |= CHECKPOINT_EVENTS
 _COMPLETIONS = frozenset({"source_exhausted", "terminal_satisfied", "cancelled", "incomplete"})
 _PRODUCER_STATUSES = frozenset({"succeeded", "failed", "cancelled", "unknown"})
 _POLL_STATUSES = frozenset({"record", "pending", "eoi"})
@@ -1625,7 +1627,7 @@ class EffectReply:
 @dataclass(frozen=True)
 class WorkerEvent:
     schema: Literal["demiflow.dataflow_event.v3", "demiflow.dataflow_event.v4"]
-    kind: Literal["ready", "work_started", "work_finished", "work_released", "progress", "cut", "effect", "artifact", "reserve", "read_action", "read_configuration", "restrict_recovery", "check_grant", "queue", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait"]
+    kind: Literal["ready", "work_started", "work_finished", "work_released", "progress", "cut", "effect", "artifact", "reserve", "read_action", "read_configuration", "restrict_recovery", "check_grant", "queue", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_captured", "checkpoint_saved", "checkpoint_gap_saved"]
     operation_id: str
     run_id: str
     attempt: int
@@ -1659,6 +1661,9 @@ class WorkerEvent:
         _int(self.controller_epoch, "WorkerEvent.controller_epoch")
         _opt_ref(self.payload_ref, "WorkerEvent.payload_ref")
         _exactly_one(self.payload_ref, self.payload, "WorkerEvent payload")
+        from .checkpoint_control import validate_checkpoint_event_shape
+        validate_checkpoint_event_shape(self.kind, self.payload, work_id=self.work_id,
+                                        assignment_epoch=self.assignment_epoch)
         if self.payload is not None:
             object.__setattr__(self, "payload", _json_map(self.payload, "WorkerEvent.payload"))
             from .transport import validate_event_transport

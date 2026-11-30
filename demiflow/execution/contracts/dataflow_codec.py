@@ -69,6 +69,8 @@ _EVENT_KINDS = frozenset({
     "ready", "progress", "cut", "effect", "artifact", "reserve", "read_action",
     "read_configuration", "restrict_recovery", "check_grant", "queue", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "work_started", "work_finished", "work_released",
 }) | REQUEST_SHARE_EVENTS | EXECUTION_SHARE_EVENTS
+from .checkpoint_kinds import CHECKPOINT_EVENTS
+_EVENT_KINDS |= CHECKPOINT_EVENTS
 _COMPLETIONS = frozenset({"source_exhausted", "terminal_satisfied", "cancelled", "incomplete"})
 _PRODUCER_STATUSES = frozenset({"succeeded", "failed", "cancelled", "unknown"})
 _POLL_STATUSES = frozenset({"record", "pending", "eoi"})
@@ -753,6 +755,9 @@ def _cross_sourcepoll(p):
 
 
 def _cross_workerevent(p):
+    from .checkpoint_control import validate_checkpoint_event_shape
+    validate_checkpoint_event_shape(p['kind'], p['payload'], work_id=p.get('work_id'),
+                                    assignment_epoch=p.get('assignment_epoch'))
     if (p["payload"] is not None) == (p["payload_ref"] is not None):
         raise _err("WorkerEvent payload must have exactly one of payload/payload_ref")
     from .transport import validate_event_transport

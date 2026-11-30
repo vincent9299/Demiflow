@@ -15,6 +15,87 @@ from .local_boundary import (
     checkpoint_capture_key, checkpoint_gap_capture_key, checkpoint_storage_key,
 )
 
+from .checkpoint_kinds import CHECKPOINT_EVENTS
+
+
+def validate_checkpoint_event_shape(kind, payload, *, work_id, assignment_epoch):
+    """Cheap closed-shape validation shared by the DTO and its wire codec.
+
+    Full nested validation additionally needs the original runtime bounds.
+    """
+    if kind not in CHECKPOINT_EVENTS:
+        return
+    _digest(work_id)
+    _uint(assignment_epoch, positive=True)
+    detail = {'checkpoint_captured': 'output_frontier', 'checkpoint_saved': 'contribution_wire',
+              'checkpoint_gap_saved': 'gap'}[kind]
+    if not isinstance(payload, Mapping) or set(payload) != {'cut_id', 'capture_id', 'boundary_digest', detail}:
+        raise DataflowError('INVALID_CONTRACT', 'Checkpoint event has unexpected or missing fields')
+    _digest(payload['cut_id'])
+    _digest(payload['capture_id'])
+    _digest(payload['boundary_digest'])
+    if kind == 'checkpoint_captured':
+        if (not isinstance(payload['output_frontier'], Mapping)
+                or set(payload['output_frontier']) != {'work_id', 'outputs'}):
+            raise DataflowError('INVALID_CONTRACT', 'Captured output frontier has an unknown shape')
+        if payload['output_frontier']['work_id'] != work_id:
+            raise DataflowError('FENCED', 'Captured frontier belongs to another work')
+    elif kind == 'checkpoint_saved' and type(payload['contribution_wire']) is not str:
+        raise DataflowError('INVALID_CONTRACT', 'Saved capture requires its original contribution wire')
+
+
+def decode_checkpoint_captured(event, *, bounds):
+    """Decode the original captured event; this does not prove durable saving.
+
+    03 must authenticate the original physical event before supplying it to 11.
+    11 then compares the logical output frontier with the actual local boundary.
+    """
+    from .dataflow import WorkerEvent
+    from .local_boundary import decode_logical_output_frontier
+    if (type(event) is not WorkerEvent or event.schema != 'demiflow.dataflow_event.v4'
+            or event.kind != 'checkpoint_captured' or event.payload_ref is not None):
+        raise DataflowError('INVALID_CONTRACT', 'Capture proof requires the original inline work event')
+    value = _Budget(bounds, durable=False).copy(event.payload)
+    validate_checkpoint_event_shape(event.kind, value, work_id=event.work_id,
+                                    assignment_epoch=event.assignment_epoch)
+    value['output_frontier'] = decode_logical_output_frontier(value['output_frontier'], bounds=bounds)
+    return _freeze(value)
+
+
+def _saved_payload(event, kind, bounds):
+    from .dataflow import WorkerEvent
+    if (type(event) is not WorkerEvent or event.schema != 'demiflow.dataflow_event.v4'
+            or event.kind != kind or event.payload_ref is not None):
+        raise DataflowError('INVALID_CONTRACT', 'Saved capture requires its original inline work event')
+    value = _Budget(bounds, durable=False).copy(event.payload)
+    validate_checkpoint_event_shape(event.kind, value, work_id=event.work_id,
+                                    assignment_epoch=event.assignment_epoch)
+    return value
+
+
+def decode_checkpoint_saved(event, *, bounds):
+    """Decode one original business contribution after actual saver completion.
+
+    Event authentication, registered capture identity and actual completion are
+    checked by 03/13; this codec cannot manufacture those lifecycle facts.
+    """
+    value = _saved_payload(event, 'checkpoint_saved', bounds)
+    contribution = decode_wire(value['contribution_wire'].encode(), type_name='CutContribution', bounds=bounds)
+    if (contribution.schema != 'demiflow.dataflow_cut_contribution.v4'
+            or contribution.cut_id != value['cut_id'] or contribution.work_id != event.work_id
+            or contribution.allocation_id != event.allocation_id or contribution.boot_id != event.boot_id
+            or contribution.assignment_epoch != event.assignment_epoch):
+        raise DataflowError('FENCED', 'Saved contribution differs from the original event owner')
+    return contribution
+
+
+def decode_checkpoint_gap_saved(event, *, bounds):
+    """Validate a material-only gap without constructing a business contribution."""
+    from .local_boundary import _gap
+    value = _saved_payload(event, 'checkpoint_gap_saved', bounds)
+    value['gap'] = _gap(value['gap'], _Budget(bounds))
+    return _freeze(value)
+
 
 @dataclass(frozen=True)
 class CheckpointCaptureCommand:
