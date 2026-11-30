@@ -14,9 +14,9 @@ from demiflow.execution.contracts.dataflow import ArtifactRef, Bounds
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.envelope import check_grant
 from demiflow.execution.contracts.errors import ProtocolError
-from demiflow.execution.contracts.recovery_contract import identity
+from demiflow.execution.contracts.recovery_contract import RecoveryContractError, identity
 from demiflow.execution.hosts.capacity import local_capacity
-from demiflow.execution.hosts.remote_session import _fields, _identifier, _remaining, _same_run
+from demiflow.execution.hosts.remote_session import MAX_OPERATION_MS, _fields, _identifier, _remaining, _same_run
 from demiflow.execution.storage.objects import RunArtifactStore, _no_symlink
 from demiflow.resources.capacity import LocalCapacityPool
 from demiflow.resources.contracts import ResourceError, parse_plan
@@ -104,6 +104,8 @@ class RemoteResources:
         self.connector = connector
         self.provider = None
         self._owned = {}
+        self._control_readers = {}
+        self._control_timeouts = {}
         self._controller = {"run": self.run, "host_id": observed.host_id, "host_boot": observed.boot_id}
 
     @contextmanager
@@ -250,6 +252,54 @@ class RemoteResources:
                             _identifier(body["worker_boot_id"]), body["provider_uid"],
                             _identifier(body["operation_id"]), deadline)
 
+    def _worker_socket(self, scope, allocation, worker_boot, deadline):
+        self.check_binding()
+        _remaining(deadline)
+        for value in (scope, allocation, worker_boot):
+            _identifier(value)
+        _, record = self._record(scope, allocation)
+        if record is None or record["worker_boot"] != worker_boot:
+            raise DataflowError("FENCED", "Worker control differs from its original allocation and boot")
+        if self.recovery_only or self._owned.get((scope, allocation)) != worker_boot:
+            raise DataflowError("FENCED", "This remote session does not own the original Worker control")
+        if self.connector is None:
+            raise DataflowError("UNSUPPORTED_CAPABILITY", "Native resource entry has no Worker control")
+        sock = self.connector.driver_socks.get(allocation)
+        if sock is None:
+            raise DataflowError("UNKNOWN_EFFECT", "Original Worker control socket is unavailable")
+        return sock
+
+    def worker_send(self, scope, allocation, worker_boot, raw, *, deadline):
+        from demiflow.execution.hosts.worker_bootstrap import _send_encoded_messages
+
+        sock = self._worker_socket(scope, allocation, worker_boot, deadline)
+        timeout = sock.gettimeout()
+        try:
+            sock.settimeout(_remaining(deadline))
+            _send_encoded_messages(sock, (raw,))
+        except OSError as exc:
+            raise DataflowError("UNKNOWN_EFFECT", "Original Worker control send could not be confirmed") from exc
+        finally:
+            sock.settimeout(timeout)
+
+    def worker_pull(self, scope, allocation, worker_boot, *, deadline):
+        from demiflow.execution.hosts.worker_bootstrap import ControlFrameReader
+
+        sock = self._worker_socket(scope, allocation, worker_boot, deadline)
+        reader = self._control_readers.get(allocation)
+        if reader is None:
+            reader = ControlFrameReader(sock, timeout_s=self._control_timeouts[allocation])
+            self._control_readers[allocation] = reader
+        try:
+            messages = reader.read_ready(max_messages=1)
+        except (OSError, ValueError, RecoveryContractError) as exc:
+            raise DataflowError("UNKNOWN_EFFECT", "Original Worker control frame could not be confirmed") from exc
+        if messages is None:
+            return "eof", None
+        if not messages:
+            return "empty", None
+        return "frame", messages[0]
+
     def _present(self, provider, scope, body, bounds, deadline):
         _fields(body, ("scope_id", "request", "spec_hash", "worker_boot_id", "grant_ref",
                        "operation_id", "launch_context"))
@@ -282,9 +332,14 @@ class RemoteResources:
             raise DataflowError("FENCED", "Recovered native host session can only reconcile original allocations")
         if not retry and len(self._owned) >= _MAX_SESSION_UNITS:
             raise DataflowError("RESOURCE_INFEASIBLE", "Native host session allocation count exceeds its bound")
-        if parsed.provision_deadline_ms <= int(time.time() * 1000):
-            raise DataflowError("DEADLINE_EXCEEDED", "Native worker provision deadline elapsed")
         grant = self._grant(body["grant_ref"], scope, allocation, body["worker_boot_id"], bounds, deadline)
+        provision_ms = min(parsed.provision_deadline_ms, grant["expires_at_ms"] - int(time.time() * 1000),
+                           MAX_OPERATION_MS)
+        # The request stores a relative provisioning allowance. Preserve its
+        # original spec bytes and inherit the caller's remaining durable limit.
+        deadline = min(deadline, time.monotonic() + provision_ms / 1000)
+        _remaining(deadline)
+        provider = self._provider(deadline)
         context = self._launch_context(body["launch_context"], grant)
         if provider.pool.record(allocation) is not None or (not retry and path.parent.exists()):
             raise DataflowError("FENCED", "Native worker allocation already belongs to another binding")
@@ -296,6 +351,8 @@ class RemoteResources:
         self._owned[(scope, allocation)] = key["worker_boot"]
         if context is not None:
             self.connector.stage(allocation, context)
+            self._control_timeouts[allocation] = min(context["dataflow_v3"]["bounds"]["timeout_ms"],
+                                                     MAX_OPERATION_MS) / 1000
         observation = provider.ensure_present(allocation, {
             "scope_id": scope, "spec_hash": body["spec_hash"], "request": request,
             "requirements": parsed.profile.requirements,
@@ -337,6 +394,8 @@ class RemoteResources:
             self.unit.persist_provider_binding({**record, "state": "closed",
                 "cleanup_evidence": result["evidence_ref"]}, scope_id=scope, allocation_id=allocation)
             self._owned.pop((scope, allocation), None)
+            self._control_readers.pop(allocation, None)
+            self._control_timeouts.pop(allocation, None)
         return result
 
     def _cleanup_owned(self):

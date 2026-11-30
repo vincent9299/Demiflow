@@ -1,0 +1,230 @@
+"""Original Worker bootstrap and K3 protocol over the native host sidecar."""
+
+from dataclasses import asdict
+import json
+import os
+import time
+import uuid
+
+import pytest
+
+from demiflow import data
+from demiflow.execution.contracts.dataflow import JOURNAL_EVENT_KINDS, WorkerLease
+from demiflow.execution.contracts.dataflow_codec import encode_wire, event_from_dict, reply_frame
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.envelope import WORKER_PROTOCOL_VERSION
+from demiflow.execution.contracts.recovery_contract import document
+from demiflow.execution.contracts.worker import make_worker_control_assignment
+from demiflow.execution.hosts import remote_host, remote_session
+from demiflow.execution.hosts.remote_session import HostRunIdentity, RemoteHostRef, open_host_session
+from demiflow.resources.contracts import WorkerRequest
+from test_runtime_v3_real_seams import prepared
+from test_runtime_v3_remote_host_session import deadline, launch
+
+ALLOCATION = "remote-k3-allocation"
+BOOT = "remote-k3-boot"
+
+
+class OriginalK3:
+    def __init__(self, session, assignment, grant, services):
+        self.session = session
+        self.assignment = assignment
+        self.grant = grant
+        self.services = services
+        self.events = []
+        self.target = (grant["scope_id"], assignment.lease.allocation_id, grant["boot_id"])
+
+    def send(self, message, until):
+        self.session.worker_send(*self.target, message, deadline=until)
+
+    def wait(self, condition, until):
+        while time.monotonic() < until:
+            reply = self.session.worker_pull(*self.target, deadline=until)
+            if reply["status"] == "empty":
+                time.sleep(.005)
+                continue
+            assert reply["status"] == "frame", reply
+            frame = reply["message"]
+            if frame.get("type") == "worker_event":
+                event = event_from_dict(frame["event"], bounds=self.assignment.bounds)
+                self.events.append(event.kind)
+                if event.kind in JOURNAL_EVENT_KINDS:
+                    response = self.services.journal_service.dispatch_reply(event)
+                    self.send(reply_frame(response, bounds=self.assignment.bounds), until)
+                    continue
+            if condition(frame):
+                return frame
+        pytest.fail("No original Worker frame before the test deadline")
+
+    def command(self, kind, payload, until):
+        operation = uuid.uuid4().hex
+        command = {"protocol_version": WORKER_PROTOCOL_VERSION, "kind": kind, "payload": payload,
+                   "scope_id": self.grant["scope_id"], "run_id": self.assignment.run_id,
+                   "operation_id": operation, "controller_epoch": self.assignment.attempt,
+                   "authority_ref": self.grant["grant_id"], "allocation_id": self.assignment.lease.allocation_id,
+                   "boot_id": self.assignment.lease.boot_id}
+        self.send(command, until)
+        frame = self.wait(lambda frame: frame.get("response_to") == operation, until)
+        assert "error" not in frame, frame
+        return command, frame["receipt"]
+
+
+@pytest.fixture
+def remote_worker(tmp_path, monkeypatch):
+    actual = remote_host.observe_host("native-worker-control")
+    host = RemoteHostRef(actual.deployment_id, actual.host_id, actual.runtime_revision,
+                         "worker.example", "engine", "/tmp/public-hosts", "/tmp/identity")
+    bindings = tmp_path / "bindings"
+    bindings.mkdir()
+    monkeypatch.setenv("DEMIFLOW_RESOURCE_ROOT", str(tmp_path / "resource-domain"))
+    fault = {"partial": False, "lost_send_reply": False}
+    children = []
+
+    def start(_host):
+        options = ("--deployment-id", actual.deployment_id, "--shared-root", str(tmp_path),
+                   "--run-bindings-root", str(bindings))
+        if fault["partial"]:
+            cmd = ("-c", """
+import os
+from demiflow.execution.hosts import remote_host
+def lose_tail(self, raw, deadline):
+    os.write(self._write_fd, len(raw).to_bytes(4, "big") + raw[:10])
+    os._exit(94)
+remote_host._FramedPipes.send_worker = lose_tail
+raise SystemExit(remote_host.main())
+""")
+        elif fault["lost_send_reply"]:
+            cmd = ("-c", """
+import os
+from demiflow.execution.hosts import remote_host
+original = remote_host._FramedPipes.send
+def drop_reply(self, frame, deadline):
+    if frame["kind"] == "worker_send_ok":
+        os._exit(95)
+    original(self, frame, deadline)
+remote_host._FramedPipes.send = drop_reply
+raise SystemExit(remote_host.main())
+""")
+        else:
+            cmd = ("-m", "demiflow.execution.hosts.remote_host")
+        child = launch(*cmd, *options)
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(remote_session, "_start_transport", start)
+    with prepared(tmp_path, data.from_items([{"x": 1}])) as (ex, services):
+        run = services.action.context
+        run_identity = HostRunIdentity(run.ref.run_id, run.attempt, run.fence)
+        (bindings / (run_identity.run_id + ".json")).write_text(json.dumps({
+            "run": asdict(run_identity), "relative_run": run.directory.name, "store_id": services.store.store_id,
+        }))
+        stage = ex._physical.stages[0]
+        scheduler = ex._scheduler
+        work = ex._initial_work(stage, stage.partitions[0])
+        scheduler._grant(ALLOCATION, BOOT, work, run_identity.run_id, run_identity.attempt, run_identity.fence)
+        grant_bytes = scheduler.grants[ALLOCATION]
+        grant = json.loads(grant_bytes)
+        ref = services.store.put(iter([grant_bytes]), max_bytes=len(grant_bytes), media_type="application/json")
+        request = WorkerRequest("worker-control", ALLOCATION, stage.profile, scheduler._launch_spec(stage),
+                                45_000).to_dict()
+        lease = WorkerLease(ALLOCATION, BOOT, stage.stage_id, stage.partitions, host.host_id, "remote-control",
+                            ref, grant["expires_at_ms"])
+        services.journal_service.register_worker(lease, stage.occurrences)
+        assignment = ex._assignment(lease, stage)
+        raw = encode_wire(assignment, type_name="WorkerAssignment", bounds=assignment.bounds)
+        assignment_ref = services.store.put(iter([raw]), max_bytes=assignment.bounds.max_control_bytes,
+                                           media_type="application/x-demiflow-worker-assignment-v3")
+        context = {"entrypoint": "dataflow_worker_v3", "bounds": asdict(assignment.bounds),
+                   "limits": dict(run.limits), "code_pin": assignment.sealed.code_pin_ref.digest,
+                   "assignment": {"ref": asdict(assignment_ref)}}
+
+        def connect():
+            session = open_host_session(host, run_identity, deadline=deadline())
+            scope = grant["scope_id"]
+            try:
+                spec_hash = session.describe_and_normalize(scope, request, deadline=deadline())["spec_hash"]
+                started = session.ensure_present(scope, request, spec_hash=spec_hash, worker_boot_id=BOOT,
+                    grant_ref=ref, operation_id="start-k3-worker", launch_context=context, deadline=deadline())
+                assert started["phase"] == "RUNNING", started
+            except BaseException:
+                session.close()
+                raise
+            return OriginalK3(session, assignment, grant, services), started
+
+        yield connect, fault, children
+    for child in children:
+        remote_session._close_process(child)
+
+
+def test_remote_sidecar_preserves_full_k3_and_large_original_frames(remote_worker):
+    connect, _, _ = remote_worker
+    worker, started = connect()
+    assignment, grant = worker.assignment, worker.grant
+    until = deadline()
+    with worker.session:
+        register = worker.wait(lambda frame: frame.get("kind") == "Register", until)
+        assert register["allocation_id"] == ALLOCATION and register["boot_id"] == BOOT
+        assert worker.session.worker_pull(*worker.target, deadline=until) == {"status": "empty", "message": None}
+        with pytest.raises(DataflowError) as wrong:
+            worker.session.worker_send(*worker.target[:-1], "wrong-boot", {"kind": "test"}, deadline=until)
+        assert wrong.value.code == "FENCED"
+        with pytest.raises(DataflowError) as oversized:
+            worker.send({"payload": "z" * remote_session.MAX_WORKER_CONTROL_BYTES}, until)
+        assert oversized.value.code == "BUDGET_EXCEEDED"
+        pin = assignment.sealed.code_pin_ref.digest
+        manifest = {"manifest_id": pin, "sha256": pin}
+        _, verified = worker.command("VerifyArtifactAndCapabilities", {
+            "artifact_manifest_ref": manifest, "required_capabilities": ["cpu-map", "stream"]}, until)
+        assert verified["kind"] == "Verified"
+        state_refs = [{"state_id": "legacy-" + str(i), "path": "reference", "bytes": 0, "sha256": pin}
+                      for i in range(420)]
+        original, restored = worker.command("Restore", {
+            "assignment_ref": assignment.action_id, "restore_point": None, "state_refs": state_refs}, until)
+        assert min(len(document(original)), len(document(restored))) > remote_session.MAX_FRAME_BYTES
+        assert restored["state_checksums"] == [pin] * len(state_refs)
+        ready = worker.wait(lambda frame: frame.get("kind") == "Ready", until)
+        assert ready["payload"]["assignment_id"] == assignment.action_id
+        _, activated = worker.command("Activate", {
+            "grant_ref": grant["grant_id"], "controller_epoch": assignment.attempt,
+            "operation_id": "k3-activate"}, until)
+        assert activated["kind"] == "Activated"
+        _, assigned = worker.command("Assign", {"assignment": make_worker_control_assignment(
+            assignment, grant=grant, manifest_ref=manifest, ready_deadline_ms=30000)}, until)
+        assert assigned["kind"] == "Assigned"
+        assert "check_grant" in worker.events
+        _, drained = worker.command("Drain", {"deadline_ms": 1500, "reason": "test finished"}, until)
+        assert drained["kind"] == "DrainProof"
+        retired = worker.session.ensure_absent(*worker.target[:2], worker_boot_id=BOOT,
+            provider_uid=started["provider_uid"], operation_id="retire-k3-worker", deadline=until)
+        assert retired["cleanup"] == "CONFIRMED"
+
+
+@pytest.mark.parametrize(("fault_kind", "exit_code"), [("partial", 94), ("lost_send_reply", 95)])
+def test_lost_original_control_closes_session_and_reconciles_only_existing_unit(remote_worker, fault_kind, exit_code):
+    connect, fault, children = remote_worker
+    fault[fault_kind] = True
+    worker, started = connect()
+    with worker.session:
+        if fault_kind == "partial":
+            with pytest.raises(DataflowError) as failure:
+                worker.wait(lambda frame: frame.get("kind") == "Register", deadline())
+            assert failure.value.code == "UNKNOWN_EFFECT"
+        else:
+            worker.wait(lambda frame: frame.get("kind") == "Register", deadline())
+            with pytest.raises(DataflowError) as failure:
+                worker.command("Drain", {"deadline_ms": 1500, "reason": "lose reply"}, deadline())
+            assert failure.value.code == "UNKNOWN_EFFECT"
+        assert children[-1].wait(timeout=5) == exit_code
+        with pytest.raises(DataflowError) as closed:
+            worker.session.worker_pull(*worker.target, deadline=deadline())
+        assert closed.value.code == "CANCELLED"
+        fault[fault_kind] = False
+        with worker.session.reconnect(deadline=deadline()) as recovered:
+            existing = recovered.inspect(*worker.target[:2], deadline=deadline())
+            assert existing["provider_uid"] == started["provider_uid"]
+            with pytest.raises(DataflowError) as old_control:
+                recovered.worker_send(*worker.target, {"kind": "test"}, deadline=deadline())
+            assert old_control.value.code == "FENCED"
+            retired = recovered.ensure_absent(*worker.target[:2], worker_boot_id=BOOT,
+                provider_uid=started["provider_uid"], operation_id="retire-k3-worker", deadline=deadline())
+            assert retired["cleanup"] == "CONFIRMED"
