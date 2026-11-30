@@ -11,20 +11,15 @@ class InterruptedAfterAcknowledgement(Exception):
     pass
 
 
-def _uneven_work(row):
-    import time
-    if row['id'] >= 16:
-        time.sleep(.03)
-    return row
-
-
 def test_partial_completed_work_is_inherited_without_dispatch_on_resume(tmp_path, monkeypatch):
     from test_runtime_v3_public_budgets import _require_separate_stages
     from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
+    from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
     _require_separate_stages(monkeypatch)
     accept = DataflowExecution._accept_work_completion
     finish = DataflowExecution._finish_publication
     prepare = DataflowExecution._prepare_launch
+    drained = WorkerGraphRunner._whole_drained
     acknowledged = []
     activated = []
 
@@ -41,15 +36,21 @@ def test_partial_completed_work_is_inherited_without_dispatch_on_resume(tmp_path
         return finish(execution, image)
 
     def pipeline():
-        return data.range(32).map(_uneven_work, execution='inline')
+        return data.range(32)
+
+    def delay_terminal_completion(runner):
+        # Delay the completion capture, not its computation or real cut. This
+        # retains the original live terminal owner while its producers finish.
+        return False if runner._terminal_spec is not None else drained(runner)
 
     with pytest.raises(InterruptedAfterAcknowledgement):
         with RunContext.start(tmp_path / 'run', limits={'checkpoint_interval_ms': 60000}) as run, \
-                data.local_execution(partitions=2, workers=8):
+                data.local_execution(partitions=2, workers=8, worker_mode='thread'):
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, '_accept_work_completion', cut_after_completion)
                 patch.setattr(DataflowExecution, '_finish_publication', crash_after_partial_ack)
+                patch.setattr(WorkerGraphRunner, '_whole_drained', delay_terminal_completion)
                 pipeline().take_all(max_rows=100, max_bytes=1024**2)
     assert acknowledged
 
@@ -61,7 +62,7 @@ def test_partial_completed_work_is_inherited_without_dispatch_on_resume(tmp_path
             activated.append(key)
         return prepare(execution, lease, stage)
 
-    with RunContext.resume(ref) as run, data.local_execution(partitions=2, workers=8):
+    with RunContext.resume(ref) as run, data.local_execution(partitions=2, workers=8, worker_mode='thread'):
         before = run.journal.execution_commits('action-1')
         with monkeypatch.context() as patch:
             patch.setattr(DataflowExecution, '_prepare_launch', prepare_unfinished)
