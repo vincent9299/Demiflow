@@ -6,6 +6,7 @@ cursors need their owners' enforced windows before this function can prove them.
 No live reader, kernel, writer, or resource authority is constructed here.
 """
 from dataclasses import dataclass, replace
+from types import MappingProxyType
 import sys
 
 from demiflow.execution.contracts.record_codec import metadata_bytes
@@ -20,6 +21,216 @@ class CheckpointMemory:
     @property
     def additional_bytes(self):
         return self.capture_bytes + self.save_bytes
+
+
+@dataclass(frozen=True)
+class CheckpointOutputBound:
+    edge_id: str
+    rows: int
+    payload_bytes: int
+    deliveries: int
+
+
+@dataclass(frozen=True)
+class CheckpointEntryBound:
+    entry: tuple
+    input_rows: int
+    outputs: tuple[CheckpointOutputBound, ...]
+
+
+@dataclass(frozen=True)
+class CheckpointIngressBound:
+    rows: int
+    payload_bytes: int
+    frame_bytes: int
+    body_bytes: int
+    descriptor_limit: int
+    metadata_bytes: int
+
+
+@dataclass(frozen=True)
+class WorkCheckpointWindow:
+    """Passive limits for one original work, not a mutable quota authority.
+
+    Every output rows/payload/delivery value includes all actual targets:
+    broadcast multiplies all three; forward has only its original paired
+    target. descriptor_limit covers both original input and output block tables.
+    Source entries consume admission_units but never invent an input block.
+
+    Ingress is separate from business admission. It includes delivered inputs
+    awaiting their callback and the previous ACK's still-unconsumed gaps. An
+    ACK never resets ingress or releases physical bodies. Natural callback
+    return only retires an execution permit; unused output reservations may
+    retire only after the complete result stream and owned children finish.
+    """
+    stage_id: str
+    admission_units: int
+    entries: object
+    descriptor_limit: int
+    metadata_bytes: int
+    ingress: object
+
+
+_SCALAR_KINDS = frozenset({'MapOp', 'BoundMapOp', 'FilterOp', 'SelectColumnsOp',
+                         'DropColumnsOp', 'RenameColumnsOp', 'AddColumnOp', 'RandomSampleOp'})
+
+
+def _block_description(*, output, spec, partition, index=0):
+    maximum = 2**63 - 1
+    block = dict(delivery_id=f'{index:064x}', block_id='f' * 64,
+        first_route_sequence=maximum, last_route_sequence=maximum,
+        row_count=maximum, rows=[[maximum - 1, maximum]])
+    if not output:
+        return block
+    return dict(stream=dict(kind='edge', edge_id=spec.edge_id,
+        producer_partition=partition, target_partition=max(spec.consumer_partitions, key=len),
+        route_epoch=maximum), block=block)
+
+
+def _closed_row_sizes(*, bounds, policy):
+    """range/items + original scalar adapters preserve this source metadata.
+
+    The scope below excludes native Arrow sources and block-layout mutations.
+    Ordinary Record construction detaches NumPy parents via freeze_array.
+    Schema refs are original RecordSchemas objects in the declared run store.
+    """
+    from demiflow.execution.contracts.record_codec import (
+        frame_storage_bound, frozen_payload_memory_bound, json_metadata_memory_bound,
+    )
+    from demiflow.execution.contracts.record_schema import SCHEMA_MEDIA_TYPE
+    maximum = 2**63 - 1
+    ref = dict(store_id=policy.store_id, key='f' * 64, digest='f' * 64,
+               size_bytes=maximum, media_type=SCHEMA_MEDIA_TYPE)
+    meta = dict(v=3, sp={'index': maximum}, eb=maximum, p=None, r=None, s=ref)
+    metadata = len(document(meta, bounds.max_control_bytes))
+    outer = len(document(dict(record_id='f' * 64, sequence=maximum), bounds.max_control_bytes))
+    frame = frame_storage_bound(1, bounds.max_row_bytes, bounds=bounds,
+        metadata_bytes=metadata, outer_metadata_bytes=outer)
+    native, tree = frozen_payload_memory_bound(bounds.max_row_bytes)
+    # The current native layout has <=one descriptor per typed value and a
+    # bounded shape/stride pair (32 int63 dimensions) for a primitive array.
+    # Use its actual control ceiling until the native layout owner proves a
+    # tighter serialization; do not treat the visible array slice as backing.
+    layout = bounds.max_control_bytes
+    layout_tree = json_metadata_memory_bound(layout)
+    body = max(native + metadata_bytes(meta) + 256,
+               frame + 256,
+               bounds.max_row_bytes + 3 * layout + layout_tree + 256)
+    codec = max(native + tree + metadata_bytes(meta) + 2 * (bounds.max_row_bytes + metadata) + 512,
+                3 * frame + native + 4096,
+                3 * layout_tree + 1024 + bounds.max_row_bytes)
+    return frame, body, codec
+
+
+def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds):
+    """Derive the same hard window from sealed facts for planning and execution.
+
+    This first executable shape accepts independent scalar entry calls. It
+    does not infer a whole generator/batch bound from its first yielded row.
+    The original target checkpoint_rows selects a window; unlike the trigger,
+    this returned limit must be enforced before the first callback. No live
+    allocation, measured row, callback, journal, or store is consulted.
+    """
+    if graph.jobs or len(stages) < 2:
+        return None
+    nodes = {node.occurrence_id: node for node in graph.nodes}
+    owners = {occ: stage for stage in stages for occ in stage.occurrences}
+    if set(owners) != set(nodes) or any(len(stage.partitions) != 1 for stage in stages):
+        return None
+    for node in nodes.values():
+        spec = node.kernel
+        if node.kind == 'source':
+            if spec.kind not in {'range', 'items'}:
+                return None
+        elif node.kind == 'terminal':
+            if spec.kind not in {'take_all', 'count', 'materialize', 'iter_rows', 'iter_batches'}:
+                return None
+        elif (spec.kind not in _SCALAR_KINDS or spec.state != 'none' or spec.effect != 'pure'
+              or spec.configuration.get('streaming_map')
+              or spec.configuration.get('fixed_worker_min_bytes') is not None
+              or spec.configuration.get('batch_size') not in (None, 1)
+              or any(port.requirement != 'incremental' for port in spec.inputs)):
+            return None
+    if any(any(type(v) is not int or not 0 <= v < 2**63 for v in split.locator.values()) for split in splits):
+        return None
+    ex = {item.edge_id: item for item in exchanges}
+    cross = {edge.edge_id: edge for edge in graph.edges
+             if owners[edge.producer].stage_id != owners[edge.consumer].stage_id}
+    if any(key not in ex or ex[key].mode not in {'memory_incremental', 'durable_incremental'} for key in cross):
+        return None
+    outgoing = {}
+    for edge in graph.edges:
+        outgoing.setdefault(edge.producer, []).append(edge)
+    entries, units, descriptors = {}, {}, {}
+    for stage in stages:
+        roots = {(occ, None) for occ in stage.occurrences if nodes[occ].kind == 'source'}
+        roots.update((edge.consumer, edge.input_port) for edge in cross.values()
+                     if owners[edge.consumer].stage_id == stage.stage_id)
+        values = {}
+        for entry in sorted(roots, key=lambda value: (value[0], value[1] or '')):
+            totals = {}
+            def visit(occ, active):
+                if occ in active:
+                    raise ValueError('cycle in checkpoint entry graph')
+                for edge in outgoing.get(occ, ()):
+                    if edge.edge_id not in cross:
+                        visit(edge.consumer, active | {occ})
+                    else:
+                        spec = ex[edge.edge_id]
+                        targets = len(spec.consumer_partitions) if spec.routing == 'broadcast' else 1
+                        totals[edge.edge_id] = totals.get(edge.edge_id, 0) + targets
+            visit(entry[0], set())
+            values[entry] = CheckpointEntryBound(entry, 1, tuple(
+                CheckpointOutputBound(key, count, count * bounds.max_row_bytes, count)
+                for key, count in sorted(totals.items())))
+        if not values:
+            return None
+        per_entry = max((int(entry[1] is not None) + sum(v.deliveries for v in value.outputs)
+                         for entry, value in values.items()), default=0)
+        # The existing physical outbox has at most 64 outstanding entries.
+        # The same finite value also bounds this first scalar unconfirmed
+        # window; channel admitted credit does not replenish it.
+        size = min(policy.checkpoint_rows, 64, bounds.max_pending_events // max(1, per_entry))
+        if size < 1:
+            return None
+        entries[stage.stage_id] = MappingProxyType(values)
+        units[stage.stage_id], descriptors[stage.stage_id] = size, size * per_entry
+    try:
+        frame, body, _ = _closed_row_sizes(bounds=bounds, policy=policy)
+    except (ValueError, OverflowError):
+        return None
+    result = {}
+    for stage in stages:
+        incoming = {}
+        for key, edge in cross.items():
+            if owners[edge.consumer].stage_id != stage.stage_id:
+                continue
+            producer = owners[edge.producer]
+            count = max(sum(value.rows for value in entry.outputs if value.edge_id == key)
+                        for entry in entries[producer.stage_id].values()) * units[producer.stage_id]
+            # Current producer window and the preceding ACK's not-yet-consumed
+            # original gap coexist. This is a hard aggregate ingress cap, not
+            # an allowance refreshed on each ACK. Runtime must keep old use.
+            count *= 2
+            descriptor = _block_description(output=False, spec=ex[key], partition=stage.partitions[0])
+            incoming[key] = CheckpointIngressBound(count, count * bounds.max_row_bytes,
+                count * frame if ex[key].mode == 'memory_incremental' else 0,
+                count * body, count, count * metadata_bytes(descriptor))
+        metadata = 0
+        for key, edge in cross.items():
+            if owners[edge.producer].stage_id == stage.stage_id:
+                count = max(sum(value.deliveries for value in entry.outputs if value.edge_id == key)
+                            for entry in entries[stage.stage_id].values()) * units[stage.stage_id]
+                metadata += count * metadata_bytes(_block_description(output=True, spec=ex[key],
+                    partition=stage.partitions[0]))
+            if owners[edge.consumer].stage_id == stage.stage_id:
+                metadata += units[stage.stage_id] * metadata_bytes(_block_description(output=False,
+                    spec=ex[key], partition=stage.partitions[0]))
+        if metadata > bounds.max_control_bytes or sum(v.descriptor_limit for v in incoming.values()) > bounds.max_pending_events:
+            return None
+        result[stage.stage_id] = WorkCheckpointWindow(stage.stage_id, units[stage.stage_id],
+            entries[stage.stage_id], descriptors[stage.stage_id], metadata, MappingProxyType(incoming))
+    return MappingProxyType(result)
 
 
 def _frozen_size(value):
