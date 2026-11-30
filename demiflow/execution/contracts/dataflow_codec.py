@@ -39,7 +39,7 @@ from demiflow.data.datasink import WriteResult
 from demiflow.resources.contracts import ResourceProfile
 
 from .dataflow import thaw_json as _thaw_json, AggregateState, ArtifactCommand, ArtifactRef, ArtifactReply, Bounds, CapabilityReport, CompletedControl, ControlReply, CreditLease, CutContribution, CutRequest, DataLocation, DataflowGraph, FitJobNode, FitJobStage, ValueEdge, DomainProof, EffectCommand, EffectReply, ExchangeSpec, ExecutionStatus, FiniteScope, GraphEdge, GraphNode, HistoricalBinding, HostDescriptor, InputPort, KernelSpec, NativeJournalCommand, NativeJournalReply, NodeObservation, OperatorDefinition, PhysicalDataflow, ProducerCompletion, QueueBinding, QueueCommand, QueueReply, ReadyWork, Record, BlockPartition, RecoveryImage, ResidencyPlan, RoutedRecord, RuntimePolicy, ScheduleChoice, SealedExecution, SourceCursor, SourceDefinition, SourcePoll, SourceSnapshot, SourceSplit, StageSpec, TerminalDefinition, TerminalResult, WorkerAssignment, WorkerEvent, WorkerLease, WorkerStep, _artifact_key
-from .dataflow import JOURNAL_EVENT_KINDS, NATIVE_JOURNAL_OPERATIONS, WORKER_PROVIDERS, PartitionWork
+from .dataflow import JOURNAL_EVENT_KINDS, NATIVE_JOURNAL_OPERATIONS, WORKER_PROVIDERS, PartitionWork, WorkCompletion
 from .dataflow_errors import DATAFLOW_ERROR_CODES, DataflowError
 from .dataflow_kinds import REQUEST_SHARE_EVENTS
 
@@ -250,6 +250,15 @@ _WIRE_TYPES = {
         ("schema", ("lit", "demiflow.partition_work.v1")), ("work_id", _S),
         ("stage_id", _I), ("partition_id", _I), ("source_split_ids", _STRS),
         ("input_refs", _RS), ("chunk", ("lit", None)),
+    )),
+    "WorkCompletion": (WorkCompletion, (
+        ("schema", ("lit", "demiflow.work_completion.v1")), ("run_id", _I), ("action_id", _I),
+        ("attempt", _i(1)), ("fence", _I), ("plan_id", _S), ("plan_revision", _i()),
+        ("stage_id", _I), ("partition_id", _I), ("work_id", _S), ("participant_id", _I),
+        ("allocation_id", _I), ("boot_id", _I), ("assignment_epoch", _i(1)),
+        ("sources", _dtos("SourceCursor")), ("operator_states", _RM), ("channels", _JMM),
+        ("buffers", _RS), ("effects", _RS), ("sinks", _RM),
+        ("completion_reason", _e({"source_exhausted", "terminal_satisfied"})), ("chunk", ("lit", None)),
     )),
     "WorkerAssignment": (WorkerAssignment, (
         ("schema", ("lit", "demiflow.dataflow_assignment.v3")), ("run_id", _I), ("action_id", _I),
@@ -596,7 +605,7 @@ def _wire_fields(type_name, payload):
 
 
 def _frame_schema(type_name, payload):
-    if type_name == "PartitionWork" or (type_name == "WorkerEvent" and type(payload) is dict
+    if type_name in {"PartitionWork", "WorkCompletion"} or (type_name == "WorkerEvent" and type(payload) is dict
                                       and payload.get("schema") == "demiflow.dataflow_event.v4"):
         return "demiflow.runtime_wire.v5"
     if type_name in {"FitJobNode", "FitJobStage", "ValueEdge"}:

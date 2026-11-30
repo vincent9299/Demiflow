@@ -1087,6 +1087,78 @@ class PartitionWork:
         object.__setattr__(self, "input_refs", _ref_tuple(self.input_refs, "PartitionWork.input_refs"))
 
 
+WORK_COMPLETION_MEDIA = "application/x-demiflow-work-completion-v1"
+
+
+@dataclass(frozen=True)
+class WorkCompletion:
+    """A finished whole work and its held evidence, never a commit receipt."""
+    schema: Literal["demiflow.work_completion.v1"]
+    run_id: str
+    action_id: str
+    attempt: int
+    fence: str
+    plan_id: str
+    plan_revision: int
+    stage_id: str
+    partition_id: str
+    work_id: str
+    participant_id: str
+    allocation_id: str
+    boot_id: str
+    assignment_epoch: int
+    sources: tuple[SourceCursor, ...]
+    operator_states: Mapping[str, ArtifactRef]
+    channels: Mapping[str, Mapping[str, Json]]
+    buffers: tuple[ArtifactRef, ...]
+    effects: tuple[ArtifactRef, ...]
+    sinks: Mapping[str, ArtifactRef]
+    completion_reason: Literal["source_exhausted", "terminal_satisfied"]
+    chunk: None = None
+
+    def __post_init__(self):
+        if self.schema != "demiflow.work_completion.v1" or self.chunk is not None:
+            raise _err("WorkCompletion requires a supported whole-work schema")
+        for name in ('run_id', 'action_id', 'fence', 'stage_id', 'partition_id',
+                     'allocation_id', 'boot_id', 'participant_id'):
+            _ident(getattr(self, name), 'WorkCompletion.' + name)
+        _sha256(self.plan_id, 'WorkCompletion.plan_id')
+        _sha256(self.work_id, 'WorkCompletion.work_id')
+        _int(self.attempt, 'WorkCompletion.attempt', minimum=1, maximum=2**63-1)
+        _int(self.plan_revision, 'WorkCompletion.plan_revision', maximum=2**63-1)
+        _int(self.assignment_epoch, 'WorkCompletion.assignment_epoch', minimum=1, maximum=2**63-1)
+        from .dataflow_codec import compute_whole_work_id, compute_participant_id
+        if self.work_id != compute_whole_work_id(self.action_id, self.plan_revision, self.stage_id, self.partition_id):
+            raise _err('WorkCompletion.work_id differs from its stable logical identity')
+        if self.participant_id != compute_participant_id(self.stage_id, self.partition_id):
+            raise _err('WorkCompletion.participant_id differs from its stage and partition')
+        _enum(self.completion_reason, 'WorkCompletion.completion_reason', {'source_exhausted', 'terminal_satisfied'})
+        object.__setattr__(self, 'sources', _tuple(self.sources, 'WorkCompletion.sources', _is_cursor))
+        if len({c.split_id for c in self.sources}) != len(self.sources):
+            raise _err('WorkCompletion has duplicate source cursors')
+        if self.completion_reason == 'source_exhausted' and any(not c.end_of_input for c in self.sources):
+            raise _err('Whole source exhaustion requires actual source EOF cursors')
+        states = _ref_map(self.operator_states, 'WorkCompletion.operator_states')
+        if states:
+            raise _err('A finished work cannot carry resumable operator state')
+        object.__setattr__(self, 'operator_states', states)
+        if not isinstance(self.channels, _RuntimeMapping):
+            raise _err('WorkCompletion.channels must be a mapping')
+        channels = {}
+        for channel, value in self.channels.items():
+            _ident(channel, 'WorkCompletion.channels key')
+            if (not isinstance(value, _RuntimeMapping) or set(value) != {'kind', 'state_ref'}
+                    or value['kind'] != 'whole_frontier' or not isinstance(value['state_ref'], _RuntimeMapping)
+                    or set(value['state_ref']) != {'digest', 'size_bytes', 'store_id', 'key', 'media_type'}):
+                raise _err('Whole completion channels require closed whole_frontier descriptors')
+            ArtifactRef(**dict(value['state_ref']))
+            channels[channel] = _json_map(thaw_json(value), 'WorkCompletion.channels.' + channel)
+        object.__setattr__(self, 'channels', MappingProxyType(channels))
+        object.__setattr__(self, 'buffers', _ref_tuple(self.buffers, 'WorkCompletion.buffers'))
+        object.__setattr__(self, 'effects', _ref_tuple(self.effects, 'WorkCompletion.effects'))
+        object.__setattr__(self, 'sinks', _ref_map(self.sinks, 'WorkCompletion.sinks'))
+
+
 @dataclass(frozen=True)
 class ReadyWork:
     stage_id: str

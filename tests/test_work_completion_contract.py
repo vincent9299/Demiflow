@@ -1,0 +1,69 @@
+"""Finished work evidence is immutable and cannot impersonate another work/cut."""
+import json
+
+import pytest
+
+from demiflow.execution.contracts.dataflow import ArtifactRef, SourceCursor, WorkCompletion
+from demiflow.execution.contracts.dataflow_codec import (
+    compute_participant_id, compute_whole_work_id, decode_wire, encode_wire,
+)
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from test_runtime_v3_x import make_bounds
+
+
+def completion(**changes):
+    values = dict(schema='demiflow.work_completion.v1', run_id='run', action_id='action-1',
+                  attempt=1, fence='fence', plan_id='a' * 64, plan_revision=0,
+                  stage_id='stage-1', partition_id='partition-1', allocation_id='allocation',
+                  boot_id='boot', assignment_epoch=3, sources=(), operator_states={},
+                  channels={}, buffers=(), effects=(), sinks={}, completion_reason='source_exhausted',
+                  work_id=compute_whole_work_id('action-1', 0, 'stage-1', 'partition-1'),
+                  participant_id=compute_participant_id('stage-1', 'partition-1'))
+    values.update(changes)
+    return WorkCompletion(**values)
+
+
+def test_finished_work_has_its_own_wire_and_no_commit_or_cut_identity():
+    value = completion()
+    raw = encode_wire(value, type_name='WorkCompletion', bounds=make_bounds())
+    assert json.loads(raw)['schema'] == 'demiflow.runtime_wire.v5'
+    assert decode_wire(raw, type_name='WorkCompletion', bounds=make_bounds()) == value
+    assert 'cut_id' not in json.loads(raw)['payload']
+    assert 'commit_id' not in json.loads(raw)['payload']
+    with pytest.raises(DataflowError):
+        encode_wire(value, type_name='WorkCompletion', bounds=make_bounds(max_control_bytes=16))
+
+
+@pytest.mark.parametrize('changes', [
+    {'work_id': 'b' * 64}, {'participant_id': 'someone-else'}, {'assignment_epoch': 0},
+    {'assignment_epoch': 2**63}, {'attempt': True}, {'completion_reason': 'cancelled'},
+    {'chunk': {}},
+])
+def test_completion_requires_actual_supported_work_identity(changes):
+    with pytest.raises(DataflowError):
+        completion(**changes)
+
+
+def test_completion_never_uses_operator_state_as_fake_finished_evidence():
+    ref = ArtifactRef('b' * 64, 1, 'store', 'b' * 64, 'application/json')
+    with pytest.raises(DataflowError, match='resumable operator state'):
+        completion(operator_states={'operator': ref})
+    source = SourceCursor('c' * 64, {'ordinal': 3}, 3, False, None, ())
+    with pytest.raises(DataflowError, match='EOF'):
+        completion(sources=(source,))
+    # Early stop remains a distinct fact which still needs driver authorization.
+    assert completion(sources=(source,), completion_reason='terminal_satisfied').sources == (source,)
+
+
+def test_whole_channel_descriptor_is_closed_and_detached_from_mutable_input():
+    ref = dict(digest='b' * 64, size_bytes=1, store_id='store', key='b' * 64,
+               media_type='application/vnd.demiflow.channel_completion.v1')
+    channels = {'channel-1': {'kind': 'whole_frontier', 'state_ref': ref}}
+    value = completion(channels=channels)
+    ref['size_bytes'] = 2
+    assert value.channels['channel-1']['state_ref']['size_bytes'] == 1
+    assert decode_wire(encode_wire(value, type_name='WorkCompletion', bounds=make_bounds()),
+                       type_name='WorkCompletion', bounds=make_bounds()) == value
+    channels['channel-1']['cut_id'] = 'c' * 64
+    with pytest.raises(DataflowError, match='closed whole_frontier'):
+        completion(channels=channels)
