@@ -15,6 +15,9 @@ import json
 
 from demiflow.execution.contracts.dataflow import ArtifactRef
 from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.record_codec import line_limit
+from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES
+from demiflow.execution.storage.staging import staging_growth_step
 
 RECORDS_MEDIA = 'application/x-demiflow-records-v3'
 MATERIAL_RECORDS_MEDIA = 'application/x-demiflow-material-records.v1'
@@ -22,6 +25,26 @@ ARROW_STREAM_MEDIA = 'application/vnd.apache.arrow.stream'
 FINITE_RECORDS_MEDIA = 'application/x-demiflow-finite-records-v3'
 SEGMENTS_MEDIA = 'application/x-demiflow-terminal-segments.v1'
 SCHEMA = 'demiflow.terminal-segments.v1'
+
+
+def finite_spool_storage_bound(rows, producers, bounds):
+    """Bound one ordinary finite channel's spool for its routed row count.
+
+    Includes encoded frames, scratch duplication and growth, and index and
+    seal publication. Referenced object bodies and other work use their own
+    original reservations. The planner still checks the shared run ceiling.
+    """
+    if (type(rows) is not int or rows < 0 or type(producers) is not int
+            or not 0 < producers <= bounds.max_partitions):
+        raise DataflowError('INVALID_CONTRACT', 'Finite spool requires bounded rows and producers')
+    # Each nonempty tail includes at least one row. Flush publishes a second
+    # copy before closing the original scratch; original charges may linger.
+    frames_and_staging = rows * (2 * line_limit(bounds) + staging_growth_step(bounds.max_spill_bytes))
+    # A tail creates at most one leaf. Binary merges create fewer than one
+    # index per leaf in total; each changed seal needs at most one extra root.
+    # Reserve one more slot per producer to include empty manifests.
+    metadata = (2 * rows + producers) * bounds.max_control_bytes + MAX_DOCUMENT_BYTES
+    return frames_and_staging + metadata
 
 
 def _fail(message):

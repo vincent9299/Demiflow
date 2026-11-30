@@ -214,13 +214,18 @@ def recover_staging(action, *, bounds, max_items=1024, released_work=None):
             'inspected_bytes': inspected_bytes, 'limit_reached': scanned == max_items}
 
 
+def staging_growth_step(spill_budget):
+    """Largest extra staging extent attempted under the original disk grant."""
+    return 1 << 20 if spill_budget is None else max(1 << 20, min(8 << 20, spill_budget // 64))
+
+
 def grow_staging(journal, operation, *, reserved, required, maximum, spill_budget=None):
     # Disk reservation only: this does not allocate a resident byte buffer.
     # Start small and grow geometrically. Large disk grants amortize control
     # round-trips in at most 8 MiB steps, also capped at 1/64 of the task grant
     # (with the original 1 MiB step retained for small grants).
     # Every unused byte is charged to the SAME original journal until settlement.
-    step = 1 << 20 if spill_budget is None else max(1 << 20, min(8 << 20, spill_budget // 64))
+    step = staging_growth_step(spill_budget)
     extent = min(maximum, max(required, reserved + min(max(reserved, 65536), step)))
 
     def admit(size):
