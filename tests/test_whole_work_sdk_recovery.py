@@ -132,7 +132,7 @@ def test_all_finished_nonfinal_ack_resumes_by_publishing_without_workers(tmp_pat
 
 
 def test_post_publication_pause_only_targets_live_work():
-    """A late terminal stop cannot address an already released empty Worker."""
+    """Only the active tail work receives controls when an idle shell is retained."""
     from types import SimpleNamespace
     execution = DataflowExecution.__new__(DataflowExecution)
     sent = []
@@ -140,12 +140,82 @@ def test_post_publication_pause_only_targets_live_work():
                                         'active': ('live', 'boot-live', 1)}
     execution._pending_completions = {'finished': {'released': True}}
     execution._endpoints = {
-        key: SimpleNamespace(send_business=lambda command, key=key: sent.append((key, command)))
-        for key in ('old', 'live')}
+        key: SimpleNamespace(_boot_id=f'boot-{key}', _work_binding=binding,
+            send_business=lambda command, key=key: sent.append((key, command)))
+        for key, binding in (('old', None), ('spare', None), ('live', ('active', 1)))}
     execution._idle = set()
+    execution._done = {'old'}
+    execution._source_done = set()
+    execution._publication_resumed = False
+    execution._source_credit_rotation = 0
+    execution._action = SimpleNamespace(context=SimpleNamespace(attempt=1, fence='fence', limits={
+        'checkpoint_unconfirmed_rows': 8, 'checkpoint_unconfirmed_bytes': 1024,
+        'checkpoint_timeout_s': 10, 'cancel_grace_s': 1},
+        explicit_limits={'checkpoint_unconfirmed_bytes'}, unconfirmed_window='hard'))
+    execution._scheduler = SimpleNamespace(leases={'live': SimpleNamespace(boot_id='boot-live')})
+    execution._physical = SimpleNamespace(plan_revision=0)
+    execution._works = {'active': SimpleNamespace(source_split_ids=('split',))}
+    execution._stopping = execution._checkpoint_requested = False
+    execution._state = 'running'
+    execution._cut = execution._durable_residency = execution._checkpoint_deadline = None
+    execution._limit = execution._terminal_seen = 1
+    execution._terminal_stop_sources = {}
+
     execution._pause_active_workers()
-    assert execution._idle == {'old'}
-    assert sent == [('live', {'kind': 'pause'})]
+    assert not execution._idle
+    assert not execution._phase_drained(execution._current_work_endpoints())
+    execution._resume_workers()
+    assert execution._source_credit_shares == {'live': {'rows': 8, 'bytes': 1024}}
+    execution.request_checkpoint()
+    assert not execution._checkpoint_deferred
+    execution.satisfy_terminal()
+    assert execution._terminal_stop_sources == {'live': ('boot-live', 1, 'fence', 0, frozenset({'split'}))}
+    assert [(key, command['kind']) for key, command in sent] == [
+        ('live', 'pause'), ('live', 'resume'), ('live', 'pause'), ('live', 'pause'), ('live', 'satisfy')]
+
+
+def test_tail_work_requires_startup_and_real_cut_membership_even_with_a_spare_shell():
+    import time
+    from types import SimpleNamespace
+    from demiflow.execution.contracts.dataflow_codec import compute_participant_id
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+
+    execution = DataflowExecution.__new__(DataflowExecution)
+    work = SimpleNamespace(stage_id='stage', partition_id='tail')
+    idle = SimpleNamespace(_work_binding=None)
+    cuts = []
+    live = SimpleNamespace(_boot_id='live-boot', _work_binding=('tail-work', 5), request_cut=cuts.append)
+    execution._endpoints = {'idle': idle, 'live': live}
+    execution._phase_work_assignments = {'tail-work': ('live', 'live-boot', 4)}
+    execution._started_works = {'tail-work'}
+    deadline = time.monotonic() + 1
+    with pytest.raises(DataflowError, match='original reservation'):
+        execution._await_work_starts(('tail-work',), deadline=deadline)
+    live._work_binding = ('tail-work', 4)
+    execution._await_work_starts(('tail-work',), deadline=deadline)
+
+    execution._pending_completions = {}
+    execution._works = {'tail-work': work}
+    execution._awaiting_release_image = execution._durable_residency = execution._publication_future = None
+    execution._cut = execution._restore_image = None
+    execution._done, execution._idle, execution._contributions = set(), {'live'}, {}
+    execution._check_checkpoint_deadline = execution._start_checkpoint_deadline = lambda: None
+    execution._state, execution._checkpoint_requested, execution._stopping = 'running', True, False
+    execution._checkpoint_deferred = {'idle'}
+    execution._phase_index, execution._phases, execution._completed_stages = 0, (('stage',),), set()
+    execution._physical = SimpleNamespace(stages=(SimpleNamespace(partitions=('tail',)),))
+    execution._exchange = SimpleNamespace(can_cut=lambda: True)
+    execution._checkpoint = SimpleNamespace(sources_exhausted=lambda: False, inputs_complete=lambda: False,
+        begin=lambda **membership: SimpleNamespace(**membership))
+    live._work_binding = None  # A shell without this Work cannot stand for its cut evidence.
+    execution._advance_cut()
+    assert execution._cut is None and not cuts
+    live._work_binding = ('tail-work', 4)
+    execution._advance_cut()
+    assert cuts == [execution._cut]
+    assert execution._cut.participants == (compute_participant_id('stage', 'tail'),)
+    assert execution._cut.work_assignments == {'tail-work': ('live', 'live-boot', 4)}
+    assert not execution._cut.final and not execution._checkpoint_deferred
 
 
 def test_one_worker_recovers_after_acknowledged_producer_stop_without_restarting_it(tmp_path, monkeypatch):

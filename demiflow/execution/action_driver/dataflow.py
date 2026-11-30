@@ -263,10 +263,10 @@ class DataflowExecution:
             self._action.context.limits['cancel_grace_s'])
         self._start_checkpoint_deadline()
         self._checkpoint_deferred.clear()
-        self._idle.clear()
-        for allocation_id, endpoint in self._endpoints.items():
-            if allocation_id in self._completed_allocations():
-                self._idle.add(allocation_id)
+        workers = self._current_work_endpoints()
+        self._idle = self._completed_allocations(workers)
+        for allocation_id, endpoint in workers.items():
+            if allocation_id in self._idle:
                 continue
             endpoint.send_business({"kind": "pause"})
             # Reaching a declared terminal limit completes its demand. An
@@ -280,7 +280,7 @@ class DataflowExecution:
             work = self._current_work(endpoint)
             self._terminal_stop_sources[allocation_id] = (
                 lease.boot_id, self._attempt(), self._fence(), self._physical.plan_revision,
-                frozenset(work.source_split_ids if work is not None else ()))
+                frozenset(work.source_split_ids))
 
     # -- helpers ----------------------------------------------------------
     def _fence(self) -> str:
@@ -325,11 +325,12 @@ class DataflowExecution:
         if (self._cut is not None or self._publication_future is not None or self._stopping
                 or not self._checkpoint_requested or now >= self._checkpoint_deadline):
             return
-        pending = set(self._endpoints) - self._idle
+        workers = self._current_work_endpoints()
+        pending = workers.keys() - self._idle
         proofs = getattr(self, '_checkpoint_finite_wait', {})
         if pending and all(key in proofs and proofs[key] == (
-                self._endpoints[key]._activity_generation,
-                self._scheduler.leases[key].boot_id) for key in pending):
+                workers[key]._activity_generation, workers[key]._boot_id,
+                workers[key]._work_binding) for key in pending):
             self._checkpoint_wait_at = now
 
     def _clear_checkpoint_wait(self):
@@ -505,14 +506,21 @@ class DataflowExecution:
 
     def _await_work_starts(self, work_ids, *, deadline):
         """Keep every original control channel live while work construction runs."""
-        expected = set(work_ids)
-        while not expected <= self._started_works:
+        expected = {work_id: self._phase_work_assignments.get(work_id) for work_id in work_ids}
+        if any(owner is None for owner in expected.values()):
+            raise DataflowError('FENCED', 'Work startup has no original reservation')
+        while not expected.keys() <= self._started_works:
             self._check_stop()
             self._renew_workers()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise DataflowError('DEADLINE_EXCEEDED', 'Work startup exceeded the original admission deadline')
             self._poll_control(min(deadline, time.monotonic() + .05))
+        workers = self._current_work_endpoints()
+        for work_id, owner in expected.items():
+            if (self._phase_work_assignments.get(work_id) != owner
+                    or not self._owns_current_work(workers, work_id, owner)):
+                raise DataflowError('FENCED', 'Work startup no longer owns its original reservation')
 
     def read_materialized_count(self):
         from ...planning.dataflow_compile import is_materialized_count
@@ -1257,7 +1265,7 @@ class DataflowExecution:
         # A finite input may already be completely committed while its join or
         # sort still emits many rows. Actual output/ACK progress must also drive
         # the original checkpoint policy; source-only progress stalls that cut.
-        if (progress > 0 and set(self._endpoints) - self._done
+        if (progress > 0 and self._current_work_endpoints().keys() - self._done
                 and (progress >= self._policy.checkpoint_rows
                      or (time.monotonic() - self._checkpoint_at) * 1000 >= self._policy.checkpoint_interval_ms)):
             self.request_checkpoint()
@@ -1705,7 +1713,8 @@ class DataflowExecution:
                 self._checkpoint_finite_wait.pop(event.allocation_id, None)
             else:
                 self._idle.discard(event.allocation_id)
-                self._checkpoint_finite_wait[event.allocation_id] = (generation, event.boot_id)
+                self._checkpoint_finite_wait[event.allocation_id] = (
+                    generation, event.boot_id, (event.work_id, event.assignment_epoch))
         elif event.kind == "idle":
             generation = payload.get('activity_generation', 0)
             expected = getattr(endpoint, '_activity_generation', 0)
@@ -1752,9 +1761,27 @@ class DataflowExecution:
             self._checkpoint.contribute(contribution)
             self._contributions[contribution.participant_id] = contribution
 
-    def _completed_allocations(self):
-        return {owner[0] for work_id, owner in self._phase_work_assignments.items()
-                if work_id in self._pending_completions}
+    def _current_work_endpoints(self):
+        """Select business owners while the original pump still services every physical shell."""
+        return {allocation: endpoint for allocation, endpoint in self._endpoints.items()
+                if endpoint._work_binding is not None}
+
+    def _completed_allocations(self, workers):
+        return {allocation for allocation, endpoint in workers.items()
+                if endpoint._work_binding[0] in self._pending_completions}
+
+    @staticmethod
+    def _owns_current_work(workers, work_id, owner):
+        allocation, boot, epoch = owner
+        endpoint = workers.get(allocation)
+        return endpoint is not None and (endpoint._boot_id, endpoint._work_binding) == (boot, (work_id, epoch))
+
+    def _phase_drained(self, workers):
+        # A released Work can still be a completed participant. An idle shell
+        # has no bearing on whether a planned Work has drained.
+        return all(work_id in self._pending_completions
+                   or (owner[0] in self._done and self._owns_current_work(workers, work_id, owner))
+                   for work_id, owner in self._phase_work_assignments.items())
 
     def _current_work(self, endpoint):
         binding = endpoint._work_binding
@@ -1832,8 +1859,9 @@ class DataflowExecution:
             self._exchange.record_output_stopped(specs[channel_id], partition)
 
     def _pause_active_workers(self):
-        self._idle = self._completed_allocations()
-        for key, endpoint in self._endpoints.items():
+        workers = self._current_work_endpoints()
+        self._idle = self._completed_allocations(workers)
+        for key, endpoint in workers.items():
             if key not in self._idle:
                 endpoint.send_business({'kind': 'pause'})
 
@@ -1930,6 +1958,9 @@ class DataflowExecution:
         self._endpoints[event.allocation_id].release_work(event.work_id,
             assignment_epoch=event.assignment_epoch, completion_ref=ref)
         self._last_released_work[event.allocation_id] = released
+        self._idle.discard(event.allocation_id)
+        self._done.discard(event.allocation_id)
+        self._source_done.discard(event.allocation_id)
         item['released'] = True
         self._release_completed_hold(item)
 
@@ -1979,18 +2010,19 @@ class DataflowExecution:
         self._check_checkpoint_deadline()
         if self._state in ("succeeded", "failed", "cancelled"):
             return
-        all_workers = set(self._endpoints)
-        finished_workers = self._completed_allocations()
+        workers = self._current_work_endpoints()
+        finished_workers = self._completed_allocations(workers)
+        phase_drained = self._phase_drained(workers)
         self._idle.update(finished_workers)
         # EOI is earlier than durable completion capture. A finished business
         # thread must not be kept alive solely to answer another final snapshot.
-        if (self._cut is None and not self._checkpoint_requested and all_workers
-                and all_workers <= self._done and not all_workers <= finished_workers):
+        if (self._cut is None and not self._checkpoint_requested
+                and phase_drained and workers.keys() - finished_workers):
             return
         durable = self._durable_residency
         if (self._cut is None
                 and not self._checkpoint_requested and not self._stopping):
-            sources = {allocation_id for allocation_id, endpoint in self._endpoints.items()
+            sources = {allocation_id for allocation_id, endpoint in workers.items()
                        if self._has_source_work(endpoint)}
             queue_full = (durable is not None and self._acquisition is not None
                           and self._acquisition.claim_window_full())
@@ -2002,26 +2034,29 @@ class DataflowExecution:
                 # Existing pause stops new source reads; it still drains input,
                 # memory ACKs and pending native calls before reporting idle.
                 self.request_checkpoint()
+        self._checkpoint_deferred.intersection_update(workers.keys() - finished_workers)
         if self._checkpoint_deferred:
-            sources = all_workers - self._checkpoint_deferred
+            sources = workers.keys() - self._checkpoint_deferred
             if sources <= self._idle | self._done:
                 # Stop admission before freezing consumers. A slow source read
                 # must not prevent an already admitted batch from reaching its
                 # downstream consumer while we wait for the input frontier.
                 for allocation_id in self._checkpoint_deferred:
-                    if allocation_id in finished_workers:
-                        continue
                     self._idle.discard(allocation_id)
-                    self._endpoints[allocation_id].send_business({'kind': 'pause'})
+                    workers[allocation_id].send_business({'kind': 'pause'})
                 self._checkpoint_deferred.clear()
         completed_ids = set(self._restore_image.completed_work) if self._restore_image is not None else set()
         all_confirmed = len(completed_ids) == sum(len(stage.partitions) for stage in self._physical.stages)
-        if (self._cut is None and (all_workers or all_confirmed) and self._exchange.can_cut()
-                and all_workers <= self._idle and (durable is not None or self._stopping or self._checkpoint_requested or all_workers <= self._done)):
+        owners = ({key: owner for key, owner in self._phase_work_assignments.items() if key not in completed_ids}
+                  if self._cut is None else {})
+        if (self._cut is None and (owners or all_confirmed) and self._exchange.can_cut()
+                and workers.keys() <= self._idle
+                and (durable is not None or self._stopping or self._checkpoint_requested or phase_drained)
+                and all(key in self._pending_completions or self._owns_current_work(workers, key, owner)
+                        for key, owner in owners.items())):
             self._start_checkpoint_deadline()
             self._source_exhausted = self._checkpoint.sources_exhausted()
-            phase_done = all_workers <= finished_workers
-            owners = {key: owner for key, owner in self._phase_work_assignments.items() if key not in completed_ids}
+            phase_done = self._phase_work_assignments.keys() <= self._pending_completions.keys()
             membership = dict(work_specs={key: self._works[key] for key in owners},
                 work_assignments=owners, completed_work={},
                 chunk_frontiers={}, handoff_completions={})
@@ -2078,8 +2113,6 @@ class DataflowExecution:
             self._start_publication()
 
     def _finish_publication(self, image):
-        phase_index = (self._durable_residency.active_index if self._durable_residency is not None else self._phase_index)
-        all_workers = set(self._endpoints)
         durable = self._durable_residency
         # ObjectSink.prepare already transfers exactly its generation.
         # Calls finishing during publication append to the next generation.
@@ -2119,7 +2152,7 @@ class DataflowExecution:
                         producer=self._endpoints[item['completion'].allocation_id],
                         completion=item['completion'],
                         frontier=item['durable_deliveries'])
-        if (set(self._endpoints) <= self._completed_allocations()
+        if (self._phase_work_assignments.keys() <= self._pending_completions.keys()
                 and any(not item['released'] for key, item in self._pending_completions.items()
                         if key in self._phase_work_assignments)):
             self._awaiting_release_image = image
@@ -2128,11 +2161,11 @@ class DataflowExecution:
 
     def _advance_after_publication(self, image):
         phase_index = self._durable_residency.active_index if self._durable_residency is not None else self._phase_index
-        all_workers = set(self._endpoints)
+        phase_drained = self._phase_drained(self._current_work_endpoints())
         durable = self._durable_residency
         if self._publication_stopping:
             return
-        if (all_workers <= self._done and any(key not in getattr(image, 'completed_work', {})
+        if (phase_drained and any(key not in getattr(image, 'completed_work', {})
                 for key in self._phase_work_assignments)):
             self._cut = None
             self._contributions.clear()
@@ -2151,7 +2184,7 @@ class DataflowExecution:
         if durable is not None:
             if self._cut.final:
                 self._set_result(image)
-            elif durable.final(all_workers <= self._done) and self._checkpoint.inputs_complete():
+            elif durable.final(phase_drained) and self._checkpoint.inputs_complete():
                 # Completion may arrive after begin froze a non-final cut.
                 # Obtain an actual final contribution from the still-live
                 # owner; never relabel an already committed cut as final.
@@ -2160,16 +2193,16 @@ class DataflowExecution:
                 self._pause_active_workers()
             elif self._stopping:
                 self._set_result(image)
-            elif not all_workers <= self._done and durable.can_drain_in_place():
+            elif not phase_drained and durable.can_drain_in_place():
                 # The same admitted owners can finish against their sealed
                 # inputs. ACK the real cut and keep their live output iterators.
                 durable.committed(image, False, residency=self._checkpoint.residency)
                 self._continue_after_cut()
             else:
                 self._retire_phase(image)
-        elif all_workers <= self._done and phase_index < len(self._phases) - 1:
+        elif phase_drained and phase_index < len(self._phases) - 1:
             self._retire_phase(image)
-        elif (all_workers <= self._done and self._checkpoint.inputs_complete()
+        elif (phase_drained and self._checkpoint.inputs_complete()
               and not image.cut.final):
             # Native calls can finish after begin froze a non-final cut.
             # Receipt that cut unchanged, then ask the same live owners for
@@ -2177,7 +2210,7 @@ class DataflowExecution:
             self._cut = None
             self._contributions.clear()
             self._pause_active_workers()
-        elif self._stopping or all_workers <= self._done:
+        elif self._stopping or phase_drained:
             self._set_result(image)
         else:
             self._continue_after_cut()
@@ -2194,13 +2227,16 @@ class DataflowExecution:
         # Shares divide the original run ceilings, never one full allowance per
         # worker. Extremely small windows rotate the admitted source owners at
         # ACK boundaries; zero-share owners stay paused and still contribute.
-        sources = sorted(key for key, endpoint in self._endpoints.items()
+        workers = self._current_work_endpoints()
+        finished = self._completed_allocations(workers)
+        sources = sorted(key for key, endpoint in workers.items()
                          if self._has_source_work(endpoint)
-                         and key not in self._completed_allocations()
+                         and key not in finished
                          and (self._publication_resumed or key not in self._source_done))
         limits = self._action.context.limits
         rows, size = limits['checkpoint_unconfirmed_rows'], limits['checkpoint_unconfirmed_bytes']
-        shares = dict(getattr(self, '_source_credit_shares', {})) if publishing else {}
+        shares = ({key: credit for key, credit in getattr(self, '_source_credit_shares', {}).items() if key in sources}
+                  if publishing else {})
         if sources and not publishing:
             # An owner reserves max_row_bytes before reading its next record. A
             # run created with a target default window gives each share that
@@ -2222,10 +2258,9 @@ class DataflowExecution:
             shares.setdefault(key, {'rows': 0, 'bytes': 0})
         self._source_credit_shares = shares
         self._clear_checkpoint_wait()
-        self._idle.clear()
-        for key, endpoint in self._endpoints.items():
-            if key in self._completed_allocations():
-                self._idle.add(key)
+        self._idle = finished
+        for key, endpoint in workers.items():
+            if key in finished:
                 continue
             endpoint.send_business({'kind': 'resume', 'publishing': publishing,
                 'observation_rows': getattr(self._action, '_observation_rows', 0),
@@ -2295,12 +2330,13 @@ class DataflowExecution:
                 or self._stopping or self._durable_residency is not None
                 or len(self._phases) != 1):
             return
-        sources = [endpoint for key, endpoint in self._endpoints.items()
+        workers = self._current_work_endpoints()
+        sources = [endpoint for key, endpoint in workers.items()
                    if self._has_source_work(endpoint) and key not in self._done]
         limits = self._action.context.limits
         if len(sources) > min(limits['checkpoint_unconfirmed_rows'], limits['checkpoint_unconfirmed_bytes']):
             return  # A serial source grant rotates only at a real ACK boundary.
-        if (len(self._endpoints) == 1 and len(self._graph.nodes) == 2 and len(sources) == 1
+        if (len(workers) == 1 and len(self._graph.nodes) == 2 and len(sources) == 1
                 and self._publication_frontiers[0] - self._last_checkpoint_rows
                 >= limits['checkpoint_unconfirmed_rows']):
             # A single source connected directly to its terminal exhausted the
@@ -2320,9 +2356,11 @@ class DataflowExecution:
         if self._publication_future is None:
             return
         self._publication_stopping = True
-        for endpoint in self._endpoints.values():
+        workers = self._current_work_endpoints()
+        finished = self._completed_allocations(workers)
+        for key in workers.keys() - finished:
             try:
-                endpoint.send_business({'kind': 'pause'})
+                workers[key].send_business({'kind': 'pause'})
             except Exception:
                 pass
         # A started native publisher cannot be killed safely. Keep the original
@@ -2343,19 +2381,16 @@ class DataflowExecution:
         self._checkpoint_requested = True
         self._clear_checkpoint_wait()
         self._start_checkpoint_deadline()
-        self._idle.clear()
-        sources = {allocation_id for allocation_id, endpoint in self._endpoints.items()
-                   if self._has_source_work(endpoint) and allocation_id not in self._completed_allocations()}
+        workers = self._current_work_endpoints()
+        self._idle = self._completed_allocations(workers)
+        sources = {allocation_id for allocation_id, endpoint in workers.items()
+                   if self._has_source_work(endpoint) and allocation_id not in self._idle}
         # Durable residency has its own parked-frontier protocol. Finite phases
         # without sources likewise retain the ordinary all-participant pause.
-        self._checkpoint_deferred = (set(self._endpoints) - sources
+        self._checkpoint_deferred = (workers.keys() - sources - self._idle
             if sources and self._durable_residency is None else set())
-        self._checkpoint_deferred.difference_update(self._completed_allocations())
-        for allocation_id, endpoint in self._endpoints.items():
-            if allocation_id in self._completed_allocations():
-                self._idle.add(allocation_id)
-                continue
-            if allocation_id not in self._checkpoint_deferred:
+        for allocation_id, endpoint in workers.items():
+            if allocation_id not in self._idle and allocation_id not in self._checkpoint_deferred:
                 endpoint.send_business({"kind": "pause"})
 
     def _publication(self, image):
