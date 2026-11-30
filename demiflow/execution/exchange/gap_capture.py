@@ -11,7 +11,8 @@ import threading
 from ..contracts import local_boundary as contract
 from ..contracts.dataflow import ArtifactRef, restore_buffer_block, thaw_json
 from ..contracts.dataflow_errors import DataflowError
-from ..contracts.record_codec import RECORD_FRAMES_MEDIA_TYPE, encode_frame, iter_record_frames
+from ..contracts.record_codec import (RECORD_FRAMES_MEDIA_TYPE, encode_frame, iter_record_frames,
+                                     admit_workspace, metadata_bytes, read_chunk_bytes)
 from ..contracts.transport import validate_transfer_payload
 from .dataflow_transport import BorrowedBlock
 
@@ -61,6 +62,14 @@ class _Entry:
     descriptor: dict
     hold: object
     materials: tuple = ()
+
+
+def _restore_rows(body, bounds, *, resident_bytes=None, retained=0):
+    # Validation/freeze/Record construction coexist, while native bytes keep
+    # their already charged physical owner. No new native body is allocated.
+    metadata = 3 * metadata_bytes(body.layout) + 1024 * len(body.layout['records'])
+    admit_workspace(metadata, bounds, resident_bytes=resident_bytes, retained=retained)
+    return restore_buffer_block(body.layout, body.buffers, owner=body.owner, bounds=bounds)
 
 
 class GapCapture:
@@ -166,31 +175,58 @@ class GapCapture:
                     _fail('FENCED', 'frontier differs from the actually received block')
             self._frontier, self._expected = frontier, expected
 
-    def _records(self, entry, store):
+    def _records(self, entry, store, frame_call):
         if entry.block.artifact is not None:
             ref = entry.block.artifact
             if ref.media_type != RECORD_FRAMES_MEDIA_TYPE:
                 _fail('INVALID_CONTRACT', 'gap artifact is not original record frames')
-            chunks = store.read(ref, max_bytes=ref.size_bytes)
-            return iter_record_frames(chunks, self._bounds, max_bytes=ref.size_bytes,
-                                      max_rows=entry.block.row_count)
+            step = read_chunk_bytes(self._bounds)
+            def chunks():
+                source = iter(store.read(ref, max_bytes=ref.size_bytes, chunk_bytes=step))
+                try:
+                    while True:
+                        frame_call(admit_workspace, step, self._bounds)
+                        try:
+                            chunk = next(source)
+                        except StopIteration:
+                            return
+                        yield chunk
+                        del chunk
+                finally:
+                    close = getattr(source, 'close', None)
+                    if close is not None:
+                        close()
+            return iter_record_frames(chunks(), self._bounds, max_bytes=ref.size_bytes,
+                                      max_rows=entry.block.row_count, frame_call=frame_call)
         hold = entry.hold
         if hold.format == 'records':
             return iter(hold.body)
         if hold.format == 'buffer_views':
             body = hold.body
-            return iter(restore_buffer_block(body.layout, body.buffers, owner=body.owner, bounds=self._bounds))
+            return iter(frame_call(_restore_rows, body, self._bounds))
         if hold.format == 'record_frames':
             view = hold.body
             step = min(65536, max(1, self._bounds.max_row_bytes // 4))
-            chunks = (bytes(view[offset:offset + step]) for offset in range(0, len(view), step))
-            return iter_record_frames(chunks, self._bounds, max_bytes=len(view), max_rows=entry.block.row_count)
+            def chunks():
+                for offset in range(0, len(view), step):
+                    frame_call(admit_workspace, min(step, len(view) - offset), self._bounds)
+                    yield bytes(view[offset:offset + step])
+            return iter_record_frames(chunks(), self._bounds, max_bytes=len(view),
+                                      max_rows=entry.block.row_count, frame_call=frame_call)
         _fail('INVALID_CONTRACT', 'gap holds an unsupported original body')
 
-    def persist(self, *, store, owner):
-        """Save on the existing saver slot under its registered checkpoint P view."""
+    def persist(self, *, store, owner, frame_call):
+        """Save through the original P view and physical saver workspace.
+
+        The view's ordinary staging settlement owns new material. This method
+        never requests a general pin. The caller preserves the original
+        capture/reader/physical owner until 13 adopts the candidate closure;
+        a returned saver alone does not permit closing these holds.
+        """
         if type(owner) is not str or not owner:
             _fail('INVALID_CONTRACT', 'gap saving requires original checkpoint owner')
+        if not callable(frame_call):
+            _fail('INVALID_CONTRACT', 'gap saving requires the existing physical workspace admission')
         with self._lock:
             self._open()
             if self._saving:
@@ -212,17 +248,19 @@ class GapCapture:
                 count, size, digest = 0, 0, hashlib.sha256()
                 def frames():
                     nonlocal count, size
-                    records = self._records(entry, store)
+                    records = self._records(entry, store, frame_call)
                     try:
                         for index, record in enumerate(records):
                             count += 1
                             if any(start <= index < end for start, end in selected):
-                                raw = encode_frame(record, self._bounds)
+                                raw = frame_call(encode_frame, record, self._bounds)
                                 size += len(raw)
                                 if size + self._saved_bytes > self._bounds.max_spill_bytes:
                                     _fail('BUDGET_EXCEEDED', 'gap materials exceed the original spill bound')
                                 digest.update(raw)
                                 yield raw
+                                del raw
+                            del record
                         if count != entry.block.row_count:
                             _fail('CORRUPT_ARTIFACT', 'gap body row count differs from original transfer')
                     finally:
@@ -233,7 +271,7 @@ class GapCapture:
                     # Existing durable material already contains these original
                     # frame positions. Validate it once and transfer its hold;
                     # do not rewrite it merely to create a checkpoint wrapper.
-                    records = self._records(entry, store)
+                    records = self._records(entry, store, frame_call)
                     try:
                         count = sum(1 for _ in records)
                     finally:
@@ -246,10 +284,9 @@ class GapCapture:
                 else:
                     ref = store.put(frames(), max_bytes=self._bounds.max_spill_bytes - self._saved_bytes,
                                     media_type=RECORD_FRAMES_MEDIA_TYPE)
-                    if (type(ref) is not ArtifactRef or ref.size_bytes != size
+                    if (count != entry.block.row_count or type(ref) is not ArtifactRef or ref.size_bytes != size
                             or ref.digest != digest.hexdigest() or ref.media_type != RECORD_FRAMES_MEDIA_TYPE):
                         _fail('CORRUPT_ARTIFACT', 'gap store returned a mismatched saved body')
-                store.retain(ref, owner=owner)
                 materials, offset = [], 0
                 for start, end in selected:
                     if entry.block.artifact is not None:

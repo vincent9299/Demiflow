@@ -725,6 +725,7 @@ def metadata_bytes(value):
     References alias immutable strings, so identity de-duplicates those leaves.
     """
     from demiflow.execution.contracts.dataflow import ArtifactRef
+    from types import MappingProxyType
     seen = set()
     def visit(item):
         key = id(item)
@@ -744,6 +745,10 @@ def metadata_bytes(value):
             if proof is not None:
                 size += tuple.__sizeof__(proof) + tuple.__sizeof__(proof[-1]) + 64
             return size
+        if type(item) is MappingProxyType:
+            # A frozen platform mapping hides its backing dictionary. Bound
+            # its table without copying it merely to measure that table.
+            return 256 + 64 * len(item) + sum(visit(k) + visit(v) for k, v in item.items())
         if type(item) in (tuple, list, frozenset):
             return sys.getsizeof(item) + sum(visit(child) for child in item)
         if type(item) in (str, bytes, int, float, bool, type(None)):
@@ -1978,20 +1983,27 @@ def encode_record(record: Record, bounds, *, resident_bytes=None, retained=0) ->
 RECORD_FRAMES_MEDIA_TYPE = 'application/x-demiflow-record-frames-v1'
 
 
-def iter_record_frames(chunks, bounds, *, max_bytes, max_rows, resident_bytes=None):
+def iter_record_frames(chunks, bounds, *, max_bytes, max_rows, resident_bytes=None, frame_call=None):
     """Decode the original JSONL frames incrementally, never a second framing.
 
     The media is concatenated ``encode_frame`` output, including each newline.
     Every item is the original complete Record (including material_refs and
     payload_ref); outer artifact digest verification remains the store owner's.
     Callers must exhaust the iterator before trusting the enclosing artifact.
+    An optional frame_call(function, *args, retained=0, **kwargs) runs each
+    allocation/codec operation under the caller's existing physical workspace;
+    it must merge that local retained amount with other live owners. The caller
+    still owns admission of the incoming chunks themselves.
     """
     if (type(max_bytes) is not int or max_bytes < 0 or type(max_rows) is not int
             or max_rows < 0):
         raise DataflowError('INVALID_CONTRACT', 'record stream needs bounded byte/row ceilings')
     pending = bytearray()
     total = rows = 0
-    maximum = resident_limit(bounds, resident_bytes)
+    def call(function, *args, retained=0, **kwargs):
+        if frame_call is not None:
+            return frame_call(function, *args, retained=retained, **kwargs)
+        return function(*args, resident_bytes=resident_bytes, retained=retained, **kwargs)
     source = iter(chunks)
     try:
         for chunk in source:
@@ -2004,7 +2016,7 @@ def iter_record_frames(chunks, bounds, *, max_bytes, max_rows, resident_bytes=No
                 stop = len(chunk) if end < 0 else end + 1
                 if len(pending) + stop - offset > line_limit(bounds):
                     _frame_budget_error('record stream frame exceeds row ceiling')
-                _admit(len(chunk) + 3 * (len(pending) + stop - offset) + 512, maximum)
+                call(admit_workspace, len(chunk) + 3 * (len(pending) + stop - offset) + 512, bounds)
                 pending.extend(memoryview(chunk)[offset:stop])
                 offset = stop
                 if end >= 0:
@@ -2012,11 +2024,10 @@ def iter_record_frames(chunks, bounds, *, max_bytes, max_rows, resident_bytes=No
                         raise DataflowError('BUDGET_EXCEEDED', 'record stream exceeds row ceiling')
                     line = bytes(pending)
                     pending.clear()
-                    raw, metadata = decode_frame(line, bounds, resident_bytes=resident_bytes,
-                                                 retained=len(chunk))
-                    record = decode_document(raw, record_id=metadata['record_id'],
+                    raw, metadata = call(decode_frame, line, bounds, retained=len(chunk))
+                    record = call(decode_document, raw, record_id=metadata['record_id'],
                         sequence=metadata['sequence'], bounds=bounds,
-                        resident_bytes=resident_bytes, retained=len(chunk) + len(line))
+                        retained=len(chunk) + len(line))
                     rows += 1
                     del line, raw, metadata
                     yield record
