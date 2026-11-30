@@ -26,7 +26,7 @@ from demiflow.execution.contracts.dataflow import (
     ProducerCompletion, Record, RecoveryImage, RoutedRecord,
 )
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-from demiflow.execution.contracts.recovery_contract import document, identifier, identity
+from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES, RecoveryContractError, document, identifier, identity
 from demiflow.execution.contracts.record_codec import RECORD_ENCODING, SEAL_MEDIA_TYPE, SEGMENT_MEDIA_TYPE, STATE_MEDIA_TYPE, _codec_dumps, _decode_payload, _decode_record_document, _encode_payload, _encode_record_document, _encode_value, _ref_document, _validate_artifact_ref, _validate_record, _validate_tree
 from demiflow.execution.exchange.dataflow_bridge import artifact_to_data_ref, record_to_envelope, to_channel_plan_v1
 from demiflow.execution.exchange.dataflow_state import ChannelSetState, RoutingCounters
@@ -35,6 +35,18 @@ _ROUTINGS = frozenset({"forward", "hash", "rebalance", "broadcast", "target"})
 _SEGMENT_SCHEMA = "demiflow.segment.v3"
 _SEAL_SCHEMA = "demiflow.seal.v3"
 _STATE_SCHEMA = "demiflow.channel_state.v3"
+CHANNEL_COMPLETION_MEDIA = "application/vnd.demiflow.channel_completion.v1"
+_COMPLETION_SCHEMA = "demiflow.channel_completion.v1"
+_FRONTIER_KEYS = frozenset({"closed_inputs", "emitted_eoi", "durable_deliveries", "consumed_deliveries"})
+_STATE_KEYS = frozenset({
+    "schema", "channel_id", "edge_id", "mode", "routing", "route_epoch", "sequence_next",
+    "routing_ordinal", "readers", "eoi", "tombstone", "buffer_bytes", "resident_bytes",
+    "lease_bytes", "leases", "buffer_segment", "seal_ref",
+})
+_DELIVERY_KEYS = frozenset({
+    "delivery_id", "producer_partition", "target_partition", "edge_id", "record_id",
+    "sequence", "route_epoch", "route_sequence", "ref",
+})
 
 
 def _fail(code, message):
@@ -419,7 +431,7 @@ def seal_scope(scope_id, producers, *, store):
 
 # -- X008 ---------------------------------------------------------------------
 
-def snapshot_channels(channels, *, cut, store):
+def snapshot_channels(channels, *, cut, store, work_id=None, frontier=None):
     """Seal every channel's cut state into one durable document per channel.
 
     Buffered records are published as a durable segment (even in memory mode:
@@ -430,24 +442,17 @@ def snapshot_channels(channels, *, cut, store):
     also produces the scope seal. Nothing is released here - reclaim owns that.
     """
     state = _require_state(channels)
-    if not isinstance(cut, CutRequest):
-        _fail("INVALID_CONTRACT", "cut must be a CutRequest")
-    _ident(cut.cut_id, "cut_id")
     if state.closed:
         _fail("FENCED", "channel set is closed")
+    if cut is None:
+        return _snapshot_completion(state, store=store, work_id=work_id, frontier=frontier)
+    if not isinstance(cut, CutRequest) or work_id is not None or frontier is not None:
+        _fail("INVALID_CONTRACT", "live channel snapshots require their original CutRequest")
+    _ident(cut.cut_id, "cut_id")
     refs = {}
     for channel_id in state.channel_ids():
         spec = state.spec(channel_id)
-        items = state.buffer_items(channel_id)
-        segment_ref = None
-        if items:
-            segment_ref = publish_segment(tuple(encoded for _, encoded in items), spec=spec,
-                                          store=store, operation_id=cut.cut_id)
-            state.register_segment(channel_id, segment_ref, seq_end=items[-1][0])
-        doc = state.snapshot_document(channel_id)
-        doc["buffer_segment"] = _ref_document(segment_ref) if segment_ref is not None else None
-        seal_ref = state.seal_ref(channel_id)
-        doc["seal_ref"] = _ref_document(seal_ref) if seal_ref is not None else None
+        doc = _snapshot_channel(state, spec, store=store, operation_id=cut.cut_id)
         doc["cut_id"] = cut.cut_id
         doc["plan_revision"] = cut.plan_revision
         if cut.final and spec.mode == "finite_sealed":
@@ -461,6 +466,412 @@ def snapshot_channels(channels, *, cut, store):
                 doc["seal_ref"] = _ref_document(seal_ref)
         raw = document(doc)
         refs[channel_id] = _put_verified(store, raw, media_type=STATE_MEDIA_TYPE)
+    return refs
+
+
+def _snapshot_channel(state, spec, *, store, operation_id):
+    channel_id = spec.channel_id
+    items = state.buffer_items(channel_id)
+    segment_ref = None
+    if items:
+        segment_ref = publish_segment(tuple(encoded for _, encoded in items), spec=spec,
+                                      store=store, operation_id=operation_id)
+        state.register_segment(channel_id, segment_ref, seq_end=items[-1][0])
+    doc = state.snapshot_document(channel_id)
+    seal_ref = state.seal_ref(channel_id)
+    doc["buffer_segment"] = _ref_document(segment_ref) if segment_ref is not None else None
+    doc["seal_ref"] = _ref_document(seal_ref) if seal_ref is not None else None
+    return doc
+
+
+def _frontier_projection(state, frontier):
+    """Split one bounded runner frontier by its real physical channels."""
+    if not isinstance(frontier, Mapping) or set(frontier) != _FRONTIER_KEYS:
+        _fail("INVALID_CONTRACT", "whole channel completion requires the four frontier fields")
+    from demiflow.execution.contracts.dataflow import thaw_json
+
+    specs = {spec.edge_id: spec.channel_id for spec in state.specs}
+    values = {channel_id: {"closed_inputs": [], "emitted_eoi": [],
+                           "durable_deliveries": {}, "consumed_deliveries": {}}
+              for channel_id in state.channel_ids()}
+    for name in ("closed_inputs", "emitted_eoi"):
+        edges = frontier[name]
+        if type(edges) not in (tuple, list) or any(type(edge) is not str for edge in edges):
+            _fail("INVALID_CONTRACT", "channel EOI frontier must be an edge sequence")
+        if len(edges) > len(specs) or len(edges) != len(set(edges)) or set(edges) - specs.keys():
+            _fail("INVALID_CONTRACT", "channel EOI frontier names an unowned or repeated edge")
+        for edge in sorted(edges):
+            values[specs[edge]][name].append(edge)
+    for name in ("durable_deliveries", "consumed_deliveries"):
+        deliveries = frontier[name]
+        if not isinstance(deliveries, Mapping):
+            _fail("INVALID_CONTRACT", "channel delivery frontier must be a mapping")
+        if len(deliveries) > state.bounds.max_pending_events:
+            _fail("BUDGET_EXCEEDED", "channel delivery frontier exceeds the original control window")
+        for delivery_id, item in deliveries.items():
+            _ident(delivery_id, "delivery_id")
+            channel_id = item
+            if name == "durable_deliveries":
+                if not isinstance(item, Mapping) or set(item) != _DELIVERY_KEYS or type(item["edge_id"]) is not str:
+                    _fail("INVALID_CONTRACT", "durable channel frontier requires its original delivery facts")
+                channel_id = specs.get(item["edge_id"])
+            if type(channel_id) is not str or channel_id not in values:
+                _fail("INVALID_CONTRACT", "delivery frontier names an unowned channel")
+            values[channel_id][name][delivery_id] = thaw_json(item)
+    return values
+
+
+def _snapshot_completion(state, *, store, work_id, frontier):
+    if not _is_digest(work_id):
+        _fail("INVALID_CONTRACT", "channel completion requires its original whole work id")
+    by_channel = _frontier_projection(state, frontier)
+    metadata_limit = min(state.bounds.max_state_bytes, state.bounds.max_control_bytes)
+    saved = {}
+    used = 0
+    for spec in state.specs:
+        fields = by_channel[spec.channel_id]
+        _validate_frontier(fields, spec, state.snapshot_document(spec.channel_id), state.bounds)
+        doc = {"schema": _COMPLETION_SCHEMA, "work_id": work_id, **fields,
+               "channel_state": _snapshot_channel(state, spec, store=store, operation_id=work_id)}
+        raw = _completion_document(doc, metadata_limit - used)
+        saved[spec.channel_id] = _put_verified(store, raw, media_type=CHANNEL_COMPLETION_MEDIA)
+        used += len(raw)
+    return saved
+
+
+def _is_digest(value):
+    return type(value) is str and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def _bounded_integer(value, minimum=0):
+    return type(value) is int and minimum <= value < 2**63
+
+
+def _completion_document(doc, maximum):
+    try:
+        return document(doc, maximum)
+    except RecoveryContractError as exc:
+        raise DataflowError("BUDGET_EXCEEDED", "channel completion exceeds its bounded metadata") from exc
+
+
+def _read_verified_json(ref, *, store, media_type, max_bytes):
+    if ref.media_type != media_type:
+        _fail("CORRUPT_ARTIFACT", "channel evidence has an unexpected media type")
+    if ref.size_bytes > max_bytes:
+        _fail("BUDGET_EXCEEDED", "channel evidence exceeds its read bound")
+    raw = _read_bounded(store, ref, max_bytes=max_bytes)
+    if len(raw) != ref.size_bytes or hashlib.sha256(raw).hexdigest() != ref.digest:
+        _fail("CORRUPT_ARTIFACT", "channel evidence differs from its content identity")
+    try:
+        doc = json.loads(raw)
+        canonical = type(doc) is dict and document(doc, max_bytes) == raw
+    except (ValueError, RecoveryContractError):
+        canonical = False
+    if not canonical:
+        _fail("CORRUPT_ARTIFACT", "channel evidence is not a canonical object")
+    return doc
+
+
+def _validate_completion_state(doc, spec, bounds):
+    if (type(doc) is not dict or set(doc) != _STATE_KEYS or doc["schema"] != _STATE_SCHEMA
+            or (doc["channel_id"], doc["edge_id"], doc["mode"], doc["routing"])
+            != (spec.channel_id, spec.edge_id, spec.mode, spec.routing)):
+        _fail("CORRUPT_ARTIFACT", "saved completion belongs to a different channel spec")
+    if not _bounded_integer(doc["route_epoch"]) or doc["route_epoch"] != spec.route_epoch:
+        _fail("FENCED", "saved completion belongs to another route epoch")
+    if any(not _bounded_integer(doc[key]) for key in (
+            "sequence_next", "routing_ordinal", "buffer_bytes", "resident_bytes", "lease_bytes")):
+        _fail("CORRUPT_ARTIFACT", "channel completion has an invalid sequence or budget")
+    if (doc["buffer_bytes"] > doc["resident_bytes"]
+            or doc["resident_bytes"] + doc["lease_bytes"] > bounds.max_resident_bytes):
+        _fail("CORRUPT_ARTIFACT", "channel completion exceeds its recorded resident or lease window")
+    eoi = doc["eoi"]
+    if (type(eoi) is not list or any(type(part) is not str for part in eoi)
+            or eoi != sorted(set(eoi)) or set(eoi) - set(spec.producer_partitions)):
+        _fail("CORRUPT_ARTIFACT", "channel completion contains foreign EOI members")
+    readers = doc["readers"]
+    if type(readers) is not dict or set(readers) != set(spec.consumer_partitions):
+        _fail("CORRUPT_ARTIFACT", "channel completion differs from the sealed reader set")
+    leases = doc["leases"]
+    if type(leases) is not list or len(leases) > bounds.max_pending_events:
+        _fail("CORRUPT_ARTIFACT", "channel completion has an invalid lease table")
+    outstanding = {reader: [0, 0] for reader in readers}
+    operation_ids = set()
+    for lease in leases:
+        if (type(lease) is not dict or set(lease) != {"operation_id", "reader_id", "rows", "size_bytes"}
+                or type(lease["reader_id"]) is not str or lease["reader_id"] not in readers
+                or not _is_digest(lease["operation_id"]) or lease["operation_id"] in operation_ids
+                or not _bounded_integer(lease["rows"], 1) or not _bounded_integer(lease["size_bytes"])):
+            _fail("CORRUPT_ARTIFACT", "channel completion contains an invalid outstanding lease")
+        operation_ids.add(lease["operation_id"])
+        costs = outstanding[lease["reader_id"]]
+        costs[0] += lease["rows"]
+        costs[1] += lease["size_bytes"]
+    if sum(cost[1] for cost in outstanding.values()) > doc["lease_bytes"]:
+        _fail("CORRUPT_ARTIFACT", "channel completion omits original lease bytes")
+    for reader, saved in readers.items():
+        rows, size = outstanding[reader]
+        if (type(saved) is not dict or set(saved) != {"cursor", "rows_left", "bytes_left", "tombstone"}
+                or not _bounded_integer(saved["cursor"], -1) or not _bounded_integer(saved["rows_left"])
+                or not _bounded_integer(saved["bytes_left"])
+                or saved["rows_left"] + rows != spec.credit_rows
+                or saved["bytes_left"] + size != min(spec.credit_bytes, bounds.max_resident_bytes)
+                or (saved["tombstone"] is not None and type(saved["tombstone"]) is not str)):
+            _fail("CORRUPT_ARTIFACT", "channel completion reader credit does not conserve its original grant")
+    if doc["tombstone"] is not None and type(doc["tombstone"]) is not str:
+        _fail("CORRUPT_ARTIFACT", "channel completion has an invalid tombstone")
+
+
+def _validate_frontier(fields, spec, doc, bounds):
+    for name in ("closed_inputs", "emitted_eoi"):
+        if fields[name] not in ([], [spec.edge_id]):
+            _fail("CORRUPT_ARTIFACT", "channel completion names another edge frontier")
+    deliveries, consumed = fields["durable_deliveries"], fields["consumed_deliveries"]
+    if (type(deliveries) is not dict or type(consumed) is not dict
+            or any(not _is_digest(key) or ch != spec.channel_id for key, ch in consumed.items())):
+        _fail("CORRUPT_ARTIFACT", "channel completion has an invalid delivery frontier")
+    if max(len(deliveries), len(consumed)) > bounds.max_pending_events:
+        _fail("BUDGET_EXCEEDED", "channel completion delivery window is full")
+    if (deliveries or consumed) and spec.mode != "durable_incremental":
+        _fail("CORRUPT_ARTIFACT", "only durable delivery ids belong in completion")
+    leases = {lease["operation_id"]: lease for lease in doc["leases"]}
+    if set(leases) != set(deliveries):
+        _fail("CAPACITY_PENDING", "whole channel has an unproven or non-durable outstanding delivery")
+    for delivery_id, payload in deliveries.items():
+        if (type(payload) is not dict or set(payload) != _DELIVERY_KEYS
+                or payload["delivery_id"] != delivery_id or not _is_digest(delivery_id)
+                or not _is_digest(payload["record_id"]) or payload["edge_id"] != spec.edge_id
+                or payload["producer_partition"] not in spec.producer_partitions
+                or payload["target_partition"] != leases[delivery_id]["reader_id"]
+                or not _bounded_integer(payload["sequence"]) or not _bounded_integer(payload["route_epoch"])
+                or payload["route_epoch"] != spec.route_epoch or not _bounded_integer(payload["route_sequence"])
+                or payload["route_sequence"] >= doc["routing_ordinal"] or leases[delivery_id]["rows"] != 1):
+            _fail("CORRUPT_ARTIFACT", "channel completion changed an original delivery binding")
+        routed_id = identity(["dataflow-delivery-v3", payload["record_id"], spec.edge_id,
+                              payload["target_partition"], payload["route_sequence"]])
+        if delivery_id != identity(["producer-delivery-v3", payload["producer_partition"], routed_id]):
+            _fail("CORRUPT_ARTIFACT", "channel completion changed a routed delivery identity")
+        if _ref_from_doc(payload["ref"]).media_type != "application/x-demiflow-record-v3":
+            _fail("CORRUPT_ARTIFACT", "channel completion delivery has no durable record ref")
+
+
+def _segment_record(entry):
+    try:
+        data = base64.b64decode(entry["data_b64"], validate=True)
+    except (ValueError, TypeError) as exc:
+        raise DataflowError("CORRUPT_ARTIFACT", "buffer segment record is not valid base64") from exc
+    ref = _ref_from_doc(entry["ref"]) if entry["ref"] is not None else None
+    return EncodedRecord(record_id=entry["record_id"], encoding=RECORD_ENCODING,
+                         data=data, ref=ref, encoded_bytes=entry["encoded_bytes"],
+                         decoded_upper_bytes=len(data), sequence=entry["sequence"])
+
+
+def _verify_completion_buffer(doc, spec, *, store, bounds):
+    if doc["buffer_segment"] is None:
+        if doc["buffer_bytes"]:
+            _fail("CORRUPT_ARTIFACT", "channel completion omitted its buffer segment")
+        return
+    ref = _ref_from_doc(doc["buffer_segment"])
+    manifest = _read_verified_json(ref, store=store, media_type=SEGMENT_MEDIA_TYPE,
+                                   max_bytes=min(MAX_DOCUMENT_BYTES, bounds.max_spill_bytes))
+    if (set(manifest) != {"schema", "channel_id", "edge_id", "route_epoch", "producer_partitions",
+                          "sequence_start", "sequence_end", "count", "segment_id", "content_digest", "records"}
+            or not _bounded_integer(manifest["route_epoch"])
+            or (manifest["schema"], manifest["channel_id"], manifest["edge_id"], manifest["route_epoch"],
+                manifest["producer_partitions"]) != (_SEGMENT_SCHEMA, spec.channel_id, spec.edge_id,
+                                                      spec.route_epoch, list(spec.producer_partitions))):
+        _fail("CORRUPT_ARTIFACT", "completion buffer differs from its sealed channel")
+    records = manifest["records"]
+    if (type(records) is not list or not records or not _bounded_integer(manifest["count"], 1)
+            or manifest["count"] != len(records) or not _bounded_integer(manifest["sequence_start"])
+            or not _bounded_integer(manifest["sequence_end"])
+            or manifest["sequence_end"] >= doc["sequence_next"]):
+        _fail("CORRUPT_ARTIFACT", "completion buffer exceeds its issued sequence frontier")
+    content_digest = hashlib.sha256(document(records)).hexdigest()
+    segment_id = identity(["dataflow-segment-v3", spec.channel_id, spec.route_epoch,
+        list(spec.producer_partitions), manifest["sequence_start"], manifest["sequence_end"], content_digest])
+    if (manifest["content_digest"], manifest["segment_id"]) != (content_digest, segment_id):
+        _fail("CORRUPT_ARTIFACT", "completion buffer changed its original content digest")
+    previous = -1
+    size = 0
+    for index, entry in enumerate(records):
+        if (type(entry) is not dict or set(entry) != {"record_id", "sequence", "encoded_bytes", "data_b64", "ref", "data_ref"}
+                or not _is_digest(entry["record_id"]) or not _bounded_integer(entry["encoded_bytes"], 1)
+                or not _bounded_integer(entry["sequence"]) or entry["sequence"] <= previous
+                or (index == 0 and entry["sequence"] != manifest["sequence_start"])):
+            _fail("CORRUPT_ARTIFACT", "completion buffer has an invalid record interval")
+        encoded = _segment_record(entry)
+        resolve_record(encoded, store=store, bounds=bounds)
+        previous = entry["sequence"]
+        size += encoded.encoded_bytes
+    buffer_limit = spec.storage_bytes if spec.mode == "finite_sealed" else spec.credit_bytes
+    if previous != manifest["sequence_end"] or size != doc["buffer_bytes"] or size > buffer_limit:
+        _fail("CORRUPT_ARTIFACT", "completion buffer does not conserve its original rows and bytes")
+
+
+def _verify_completion_seal(doc, spec, *, store, bounds):
+    if doc["seal_ref"] is None:
+        return
+    if spec.mode != "finite_sealed":
+        _fail("CORRUPT_ARTIFACT", "incremental completion cannot carry a finite seal")
+    ref = _ref_from_doc(doc["seal_ref"])
+    seal = _read_verified_json(ref, store=store, media_type=SEAL_MEDIA_TYPE, max_bytes=bounds.max_control_bytes)
+    if (set(seal) != {"schema", "scope_id", "generation", "membership", "producers", "status"}
+            or (seal["schema"], seal["scope_id"], seal["status"]) != (_SEAL_SCHEMA, spec.scope_id, "success")
+            or not _bounded_integer(seal["generation"]) or seal["membership"] != sorted(spec.producer_partitions)
+            or type(seal["producers"]) is not list or len(seal["producers"]) != len(spec.producer_partitions)):
+        _fail("CORRUPT_ARTIFACT", "completion seal differs from the original finite scope")
+    for member, partition in zip(seal["producers"], seal["membership"]):
+        if (type(member) is not dict or set(member) != {"partition_id", "generation", "status", "last_sequence", "manifest_ref"}
+                or member["partition_id"] != partition or not _bounded_integer(member["generation"])
+                or member["generation"] != seal["generation"] or member["status"] != "succeeded"
+                or not _bounded_integer(member["last_sequence"], -1)
+                or not store.inspect(_ref_from_doc(member["manifest_ref"]))):
+            _fail("CORRUPT_ARTIFACT", "completion seal lacks an original succeeded producer")
+
+
+def _verify_completion_deliveries(deliveries, state, spec, *, store, bounds, partition):
+    if not deliveries:
+        return
+    from demiflow.execution.contracts.record_codec import decode_document
+    from demiflow.execution.storage.streams import read_document
+
+    credits = {lease["operation_id"]: lease["size_bytes"] for lease in state["leases"]}
+    for delivery_id, payload in deliveries.items():
+        ref = _ref_from_doc(payload["ref"])
+        if payload["producer_partition"] != partition or ref.media_type != "application/x-demiflow-record-v3":
+            _fail("CORRUPT_ARTIFACT", "completion delivery lacks its original producer and record ref")
+        raw = read_document(ref, store, bounds)
+        record = decode_document(raw, record_id=payload["record_id"], sequence=payload["sequence"], bounds=bounds)
+        targets = _route_targets(record, spec=spec, ordinal=payload["route_sequence"], window=spec.credit_bytes)
+        if payload["target_partition"] not in targets or record.encoded_bytes != credits[delivery_id]:
+            _fail("CORRUPT_ARTIFACT", "completion delivery differs from its route or charged size")
+
+
+def _completion_specs(completion, physical, bounds):
+    from demiflow.execution.contracts.dataflow import PhysicalDataflow, WorkCompletion
+
+    if type(completion) is not WorkCompletion or not isinstance(physical, PhysicalDataflow) or bounds != physical.bounds:
+        _fail("INVALID_CONTRACT", "completion validation requires the original whole work and physical bounds")
+    if (completion.plan_id, completion.plan_revision) != (physical.plan_id, physical.plan_revision):
+        _fail("FENCED", "channel completion belongs to another physical plan")
+    stage = next((item for item in physical.stages if item.stage_id == completion.stage_id), None)
+    partition = completion.partition_id
+    if stage is None or partition not in stage.partitions:
+        _fail("FENCED", "channel completion partition is not owned by its stage")
+    stage_partitions = set(stage.partitions)
+    # The original assignment opens the stage boundary on each worker.
+    # Physically co-resident edges never enter its exchange ledger.
+    specs = {spec.channel_id: spec for spec in physical.exchanges
+             if bool(stage_partitions.intersection(spec.producer_partitions))
+             != bool(stage_partitions.intersection(spec.consumer_partitions))}
+    if specs.keys() != completion.channels.keys():
+        _fail("CORRUPT_ARTIFACT", "channel completion must cover every owned input and output")
+    return specs
+
+
+def _channel_evidence_state(value, media_type):
+    if type(value) is not dict:
+        _fail("CORRUPT_ARTIFACT", "channel evidence must be an object")
+    if media_type == CHANNEL_COMPLETION_MEDIA:
+        if (set(value) != _FRONTIER_KEYS | {"schema", "work_id", "channel_state"}
+                or value["schema"] != _COMPLETION_SCHEMA or not _is_digest(value["work_id"])):
+            _fail("CORRUPT_ARTIFACT", "artifact is not an unbound channel completion")
+        state = value["channel_state"]
+    elif media_type == STATE_MEDIA_TYPE:
+        state_keys = _STATE_KEYS | {"cut_id", "plan_revision"}
+        if (set(value) not in (state_keys, state_keys | _FRONTIER_KEYS | {"work_id"})
+                or not _is_digest(value["cut_id"]) or not _bounded_integer(value["plan_revision"])
+                or "work_id" in value and not _is_digest(value["work_id"])):
+            _fail("CORRUPT_ARTIFACT", "artifact is not a recognized channel cut state")
+        state = {key: value[key] for key in _STATE_KEYS}
+    else:
+        _fail("CORRUPT_ARTIFACT", "artifact media does not carry channel evidence")
+    if type(state) is not dict or set(state) != _STATE_KEYS or state["schema"] != _STATE_SCHEMA:
+        _fail("CORRUPT_ARTIFACT", "artifact has an invalid channel state")
+    return state
+
+
+def channel_material_refs(value, *, media_type):
+    """Project the typed durable children of channel evidence for ArtifactStore GC."""
+    state = _channel_evidence_state(value, media_type)
+    refs = [_ref_from_doc(state[key]) for key in ("buffer_segment", "seal_ref") if state[key] is not None]
+    deliveries = value.get("durable_deliveries", {})
+    if type(deliveries) is not dict:
+        _fail("CORRUPT_ARTIFACT", "channel evidence has an invalid durable delivery table")
+    for delivery, payload in deliveries.items():
+        if (type(payload) is not dict or not _is_digest(delivery) or set(payload) != _DELIVERY_KEYS
+                or payload["delivery_id"] != delivery):
+            _fail("CORRUPT_ARTIFACT", "channel evidence does not carry a typed delivery")
+        refs.append(_ref_from_doc(payload["ref"]))
+    return tuple(refs)
+
+
+def read_completion_frontiers(completion, *, physical, store, bounds):
+    """Read and verify the no-cut evidence of each channel owned by a finished work."""
+    specs = _completion_specs(completion, physical, bounds)
+    docs = {}
+    remaining = min(bounds.max_control_bytes, bounds.max_state_bytes)
+    partition = completion.partition_id
+    observed_totals = set()
+    buffer_bytes = lease_bytes = 0
+    for channel_id, spec in specs.items():
+        ref = _ref_from_doc(dict(completion.channels[channel_id]["state_ref"]))
+        doc = _read_verified_json(ref, store=store, media_type=CHANNEL_COMPLETION_MEDIA, max_bytes=remaining)
+        state = _channel_evidence_state(doc, CHANNEL_COMPLETION_MEDIA)
+        if doc["work_id"] != completion.work_id:
+            _fail("FENCED", "channel completion belongs to another work")
+        _validate_completion_state(state, spec, bounds)
+        _validate_frontier(doc, spec, state, bounds)
+        input_owned = partition in spec.consumer_partitions
+        output_owned = partition in spec.producer_partitions
+        if ((doc["closed_inputs"] or doc["consumed_deliveries"]) and not input_owned
+                or (doc["emitted_eoi"] or doc["durable_deliveries"]) and not output_owned):
+            _fail("CORRUPT_ARTIFACT", "whole completion frontier has the wrong channel direction")
+        if input_owned and not doc["closed_inputs"] and set(state["eoi"]) != set(spec.producer_partitions):
+            _fail("CAPACITY_PENDING", "whole completion is missing authenticated input EOI or closure")
+        if output_owned and completion.completion_reason == "source_exhausted" and not doc["emitted_eoi"]:
+            _fail("CAPACITY_PENDING", "whole completion is missing its original output EOI")
+        _verify_completion_buffer(state, spec, store=store, bounds=bounds)
+        _verify_completion_seal(state, spec, store=store, bounds=bounds)
+        _verify_completion_deliveries(doc["durable_deliveries"], state, spec,
+                                      store=store, bounds=bounds, partition=partition)
+        observed_totals.add((state["resident_bytes"], state["lease_bytes"]))
+        buffer_bytes += state["buffer_bytes"]
+        lease_bytes += sum(entry["size_bytes"] for entry in state["leases"])
+        docs[channel_id] = doc
+        remaining -= ref.size_bytes
+    if docs and observed_totals != {(buffer_bytes, lease_bytes)}:
+        _fail("CORRUPT_ARTIFACT", "whole completion does not conserve the shared channel ledger")
+    return docs
+
+
+def bind_completion_channels(completion, *, cut, physical, store, bounds):
+    """Build cut-state wrappers from verified whole work without rewriting the evidence."""
+    from demiflow.execution.contracts.dataflow import WorkCompletion
+
+    if (type(completion) is not WorkCompletion or not isinstance(cut, CutRequest)
+            or getattr(cut, "schema", None) != "demiflow.dataflow_cut_request.v4"):
+        _fail("INVALID_CONTRACT", "binding channel completion requires a whole work and a v4 cut")
+    work = cut.work_specs.get(completion.work_id)
+    if (work is None or (work.stage_id, work.partition_id, work.chunk)
+            != (completion.stage_id, completion.partition_id, completion.chunk)
+            or cut.work_assignments.get(completion.work_id)
+            != (completion.allocation_id, completion.boot_id, completion.assignment_epoch)
+            or completion.participant_id not in cut.participants or completion.plan_revision != cut.plan_revision):
+        _fail("FENCED", "channel completion does not belong to a frozen cut owner")
+    docs = read_completion_frontiers(completion, physical=physical, store=store, bounds=bounds)
+    if any(doc["channel_state"]["route_epoch"] != cut.route_epoch for doc in docs.values()):
+        _fail("FENCED", "channel completion differs from the cut route epoch")
+    remaining = min(bounds.max_control_bytes, bounds.max_state_bytes)
+    refs = {}
+    for channel_id, doc in docs.items():
+        state = doc["channel_state"]
+        wrapper = {**state, **{name: doc[name] for name in _FRONTIER_KEYS}, "work_id": completion.work_id,
+                   "cut_id": cut.cut_id, "plan_revision": cut.plan_revision}
+        raw = _completion_document(wrapper, remaining)
+        refs[channel_id] = _put_verified(store, raw, media_type=STATE_MEDIA_TYPE)
+        remaining -= len(raw)
     return refs
 
 
@@ -523,11 +934,7 @@ def restore_channels(specs, refs, *, services):
             if hashlib.sha256(document(manifest["records"])).hexdigest() != manifest["content_digest"]:
                 _fail("CORRUPT_ARTIFACT", "buffer segment content digest mismatch")
             for entry in manifest["records"]:
-                data = base64.b64decode(entry["data_b64"], validate=True)
-                ref = _ref_from_doc(entry["ref"]) if entry["ref"] is not None else None
-                encoded = EncodedRecord(record_id=entry["record_id"], encoding=RECORD_ENCODING,
-                                        data=data, ref=ref, encoded_bytes=entry["encoded_bytes"],
-                                        decoded_upper_bytes=len(data), sequence=entry["sequence"])
+                encoded = _segment_record(entry)
                 resolve_record(encoded, store=store, bounds=bounds)
                 state.enqueue(channel_id, entry["sequence"], encoded)
             state.register_segment(channel_id, segment_ref, seq_end=manifest["sequence_end"])

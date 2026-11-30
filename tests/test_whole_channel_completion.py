@@ -1,0 +1,232 @@
+"""Whole-work exchange material through the real channel ledger and run store."""
+
+from dataclasses import asdict, replace
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from demiflow.execution.contracts.dataflow import (
+    CutRequest, ExchangeSpec, FiniteScope, PartitionWork, PhysicalDataflow,
+    ProducerCompletion, ResidencyPlan, StageSpec, WorkCompletion,
+)
+from demiflow.execution.contracts.dataflow_codec import (
+    compute_participant_id, compute_physical_digest, compute_whole_work_id,
+)
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.record_codec import STATE_MEDIA_TYPE
+from demiflow.execution.contracts.recovery_contract import document, identity
+from demiflow.execution.exchange import dataflow_channels as exchange
+from demiflow.planning.dataflow_policy import resolve_runtime_policy
+from demiflow.resources.contracts import ResourceProfile
+from test_runtime_v3_artifact_accounting import store_fixture
+from test_runtime_v3_x import make_record
+
+
+def _channel(name, producer, consumer, *, mode='durable_incremental'):
+    return ExchangeSpec(name, identity(['edge', name]), (producer,), (consumer,), mode,
+        'forward', (), f'scope-{name}' if mode == 'finite_sealed' else None,
+        2, 8, 16384, 65536, 'local', 'original exchange')
+
+
+def _services(store):
+    return SimpleNamespace(store=store, bounds=store._bounds, check_stop=lambda: None,
+                           assignment=SimpleNamespace(plan_revision=1))
+
+
+def _put(store, value, media):
+    raw = document(value)
+    return store.put(iter((raw,)), max_bytes=len(raw), media_type=media)
+
+
+def _read(store, ref):
+    return b''.join(store.read(ref, max_bytes=ref.size_bytes))
+
+
+def _stage(partition):
+    return StageSpec(f'stage-{partition}', (identity(['occurrence', partition]),), (partition,),
+        ResourceProfile(requests={'cpu_millis': 1000, 'memory_bytes': 65536}), 1, 1, 1, 65536, 0, 0, ())
+
+
+def _physical(store, scopes, *specs):
+    policy, _ = resolve_runtime_policy({}, {}, provider='local')
+    partitions = sorted({part for spec in specs for part in spec.producer_partitions + spec.consumer_partitions})
+    physical = PhysicalDataflow(
+        schema='demiflow.physical_dataflow.v3', dag_id=identity('dag'), plan_id=identity('plan'), plan_revision=1,
+        stages=tuple(_stage(partition) for partition in partitions), exchanges=specs,
+        residency=ResidencyPlan((), 0, 0, 0), scopes=scopes, sources=(), splits=(), policy=policy,
+        bounds=store._bounds, recovery='checkpoint', limitations=(), constants_ref=_put(store, {}, 'application/json'),
+    )
+    return replace(physical, plan_id=compute_physical_digest(physical))
+
+
+def _completion(physical, refs, *, partition='p1', reason='source_exhausted'):
+    stage = f'stage-{partition}'
+    action = 'action-1'
+    revision = physical.plan_revision
+    return WorkCompletion('demiflow.work_completion.v1', 'run-1', action, 1, 'fence',
+        physical.plan_id, revision, stage, partition, compute_whole_work_id(action, revision, stage, partition),
+        compute_participant_id(stage, partition), 'allocation', 'boot', 3, (), {},
+        {name: {'kind': 'whole_frontier', 'state_ref': asdict(ref)} for name, ref in refs.items()},
+        (), (), {}, reason)
+
+
+def _frontier(*, closed=(), emitted=(), durable=None, consumed=None):
+    return {'closed_inputs': closed, 'emitted_eoi': emitted,
+            'durable_deliveries': durable or {}, 'consumed_deliveries': consumed or {}}
+
+
+def _cut(value, ident='one', *, allocation=None, epoch=None, route_epoch=2):
+    work = PartitionWork('demiflow.partition_work.v1', value.work_id, value.stage_id, value.partition_id, (), ())
+    return CutRequest(identity(['cut', ident]), 1, value.plan_revision, route_epoch, (value.participant_id,), False,
+        schema='demiflow.dataflow_cut_request.v4',
+        work_assignments={work.work_id: (allocation or value.allocation_id, value.boot_id, epoch or value.assignment_epoch)},
+        work_specs={work.work_id: work}, chunk_frontiers={}, handoff_completions={})
+
+
+def _snapshot(state, physical, store, frontier, *, reason='source_exhausted'):
+    work = _completion(physical, {}, reason=reason)
+    refs = exchange.snapshot_channels(state, cut=None, store=store, work_id=work.work_id, frontier=frontier)
+    return _completion(physical, refs, reason=reason), refs
+
+
+def test_whole_channel_refs_bind_two_cuts_and_restore_the_same_ledgers(tmp_path):
+    with store_fixture(tmp_path) as (_, store, _port):
+        inbound = _channel('incoming', 'p0', 'p1')
+        outbound = _channel('outgoing', 'p1', 'p2')
+        physical = _physical(store, (), inbound, outbound)
+        services = _services(store)
+        state = exchange.open_channels(physical.exchanges, services=services)
+        state.mark_eoi(inbound.channel_id, 'p0')
+        seq = state.issue_sequence(outbound.channel_id)
+        record = make_record({'result': 1}, sequence=seq)
+        state.enqueue(outbound.channel_id, seq, exchange.encode_record(record, bounds=physical.bounds))
+        (routed,), wire = exchange._route_record_document(
+            record, spec=outbound, state=state.routing, bounds=physical.bounds)
+        delivery_id = identity(['producer-delivery-v3', 'p1', routed.delivery_id])
+        exchange.reserve_credit(outbound.channel_id, 'p2', rows=1, size_bytes=record.encoded_bytes,
+                                operation_id=delivery_id, state=state)
+        row_ref = store.put(iter((wire,)), max_bytes=len(wire), media_type='application/x-demiflow-record-v3')
+        delivery = {'delivery_id': delivery_id, 'producer_partition': 'p1', 'target_partition': 'p2',
+            'edge_id': outbound.edge_id, 'record_id': record.record_id, 'sequence': seq,
+            'route_epoch': outbound.route_epoch, 'route_sequence': 0, 'ref': asdict(row_ref)}
+        consumed = identity(['known consumed'])
+        completion, refs = _snapshot(state, physical, store, _frontier(emitted=(outbound.edge_id,),
+            durable={delivery_id: delivery}, consumed={consumed: inbound.channel_id}))
+        original = {name: _read(store, ref) for name, ref in refs.items()}
+        facts = exchange.read_completion_frontiers(completion, physical=physical, store=store, bounds=physical.bounds)
+        assert facts['incoming']['channel_state']['eoi'] == ['p0']
+        assert facts['incoming']['consumed_deliveries'] == {consumed: inbound.channel_id}
+        assert facts['outgoing']['durable_deliveries'] == {delivery_id: delivery}
+        assert all('cut_id' not in doc and 'cut_id' not in doc['channel_state'] for doc in facts.values())
+        cuts = [_cut(completion, ident) for ident in ('one', 'two')]
+        projections = [exchange.bind_completion_channels(completion, cut=cut, physical=physical,
+                       store=store, bounds=physical.bounds) for cut in cuts]
+        assert all(refs[name] != projections[0][name] != projections[1][name] for name in refs)
+        assert exchange.bind_completion_channels(completion, cut=cuts[0], physical=physical,
+                store=store, bounds=physical.bounds) == projections[0]
+        assert {name: _read(store, ref) for name, ref in refs.items()} == original
+        for cut, projection in zip(cuts, projections):
+            bound = json.loads(_read(store, projection['outgoing']))
+            assert bound['cut_id'] == cut.cut_id and bound['work_id'] == completion.work_id
+            assert bound['durable_deliveries'] == {delivery_id: delivery}
+            children = exchange.channel_material_refs(bound, media_type=STATE_MEDIA_TYPE)
+            assert children == exchange.channel_material_refs(
+                facts['outgoing'], media_type=exchange.CHANNEL_COMPLETION_MEDIA)
+            assert row_ref in children
+            restored = exchange.restore_channels(physical.exchanges, projection, services=services)
+            assert restored.eoi_partitions('incoming') == ('p0',)
+            assert restored.buffer_items('outgoing') == state.buffer_items('outgoing')
+            assert restored.outstanding_leases() == state.outstanding_leases()
+
+
+@pytest.mark.parametrize('fault, code', [
+    ('other-work', 'FENCED'), ('other-owner', 'FENCED'), ('old-cut', 'INVALID_CONTRACT'),
+    ('old-state', 'CORRUPT_ARTIFACT'), ('route-epoch', 'FENCED'), ('missing-channel', 'CORRUPT_ARTIFACT'),
+    ('unproven-input', 'CAPACITY_PENDING'), ('foreign-consumption', 'CORRUPT_ARTIFACT'),
+    ('reader-credit', 'CORRUPT_ARTIFACT'), ('budget', 'BUDGET_EXCEEDED'),
+])
+def test_whole_channel_fails_closed_on_wrong_evidence(tmp_path, fault, code):
+    with store_fixture(tmp_path) as (_, store, _port):
+        inbound = _channel('incoming', 'p0', 'p1')
+        physical = _physical(store, (), inbound)
+        state = exchange.open_channels((inbound,), services=_services(store))
+        state.mark_eoi(inbound.channel_id, 'p0')
+        completion, refs = _snapshot(state, physical, store, _frontier())
+        cut = _cut(completion)
+        doc = json.loads(_read(store, refs['incoming']))
+        if fault == 'other-work':
+            doc['work_id'] = identity('wrong work')
+        elif fault == 'other-owner':
+            cut = _cut(completion, allocation='wrong-allocation', epoch=4)
+        elif fault == 'old-cut':
+            cut = CutRequest(cut.cut_id, cut.sequence, cut.plan_revision, cut.route_epoch, cut.participants, cut.final)
+        elif fault == 'old-state':
+            refs = exchange.snapshot_channels(state, cut=cut, store=store)
+            completion = _completion(physical, refs)
+        elif fault == 'route-epoch':
+            cut = _cut(completion, route_epoch=3)
+        elif fault == 'missing-channel':
+            completion = _completion(physical, {})
+        elif fault == 'unproven-input':
+            doc['channel_state']['eoi'] = []
+        elif fault == 'foreign-consumption':
+            doc['consumed_deliveries'] = {identity('delivery'): 'wrong-channel'}
+        elif fault == 'reader-credit':
+            doc['channel_state']['readers']['p1']['rows_left'] += 1
+        elif fault == 'budget':
+            physical = replace(physical, bounds=replace(physical.bounds, max_state_bytes=32))
+        if fault in {'other-work', 'unproven-input', 'foreign-consumption', 'reader-credit'}:
+            completion = _completion(physical, {'incoming': _put(store, doc, exchange.CHANNEL_COMPLETION_MEDIA)})
+        with pytest.raises(DataflowError) as denied:
+            exchange.bind_completion_channels(completion, cut=cut, physical=physical,
+                                              store=store, bounds=physical.bounds)
+        assert denied.value.code == code
+
+
+def test_early_closure_survives_wrapping_without_inventing_eoi(tmp_path):
+    with store_fixture(tmp_path) as (_, store, _port):
+        inbound = _channel('incoming', 'p0', 'p1', mode='memory_incremental')
+        outbound = _channel('outgoing', 'p1', 'p2', mode='memory_incremental')
+        physical = _physical(store, (), inbound, outbound)
+        state = exchange.open_channels(physical.exchanges, services=_services(store))
+        completion, _ = _snapshot(state, physical, store, _frontier(closed=(inbound.edge_id,)),
+                                  reason='terminal_satisfied')
+        refs = exchange.bind_completion_channels(completion, cut=_cut(completion), physical=physical,
+                                                  store=store, bounds=physical.bounds)
+        input_doc = json.loads(_read(store, refs['incoming']))
+        assert input_doc['closed_inputs'] == [inbound.edge_id]
+        assert input_doc['eoi'] == []
+        assert json.loads(_read(store, refs['outgoing']))['emitted_eoi'] == []
+        exchange.reserve_credit(outbound.channel_id, 'p2', rows=1, size_bytes=16,
+                                operation_id=identity('live memory delivery'), state=state)
+        with pytest.raises(DataflowError, match='non-durable outstanding delivery'):
+            exchange.snapshot_channels(state, cut=None, store=store, work_id=completion.work_id,
+                                       frontier=_frontier(closed=(inbound.edge_id,)))
+
+
+def test_completion_preserves_a_real_finite_seal_but_rejects_foreign_members(tmp_path):
+    with store_fixture(tmp_path) as (_, store, _port):
+        finite = _channel('finite', 'p0', 'p1', mode='finite_sealed')
+        scope = FiniteScope(finite.scope_id, 1, ('p0',), 'input_eoi')
+        physical = _physical(store, (scope,), finite)
+        state = exchange.open_channels((finite,), services=_services(store))
+        state.mark_eoi(finite.channel_id, 'p0')
+        manifest = _put(store, {'rows': 0}, 'application/json')
+        producer = ProducerCompletion(partition_id='p0', generation=1, status='succeeded',
+                                      last_sequence=-1, manifest_ref=manifest)
+        seal = exchange.seal_scope(finite.scope_id, (producer,), store=store)
+        state.set_seal(finite.channel_id, seal)
+        completion, refs = _snapshot(state, physical, store, _frontier())
+        bound = exchange.bind_completion_channels(completion, cut=_cut(completion), physical=physical,
+                                                   store=store, bounds=physical.bounds)
+        assert exchange.channel_material_refs(json.loads(_read(store, bound['finite'])),
+                                              media_type=STATE_MEDIA_TYPE) == (seal,)
+        assert exchange.channel_material_refs(json.loads(_read(store, refs['finite'])),
+                                              media_type=exchange.CHANNEL_COMPLETION_MEDIA) == (seal,)
+        bad = exchange.seal_scope(finite.scope_id, (replace(producer, partition_id='wrong-member'),), store=store)
+        state.set_seal(finite.channel_id, bad)
+        completion, _ = _snapshot(state, physical, store, _frontier())
+        with pytest.raises(DataflowError, match='original finite scope'):
+            exchange.bind_completion_channels(completion, cut=_cut(completion), physical=physical,
+                                               store=store, bounds=physical.bounds)
