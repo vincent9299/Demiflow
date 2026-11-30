@@ -356,6 +356,14 @@ def build_development_callbacks(
     )
 
 
+_PLAN_INPUTS = ('flows/', 'operators/', 'prompts/', 'configs/', 'packages/')
+
+
+def _plan_relevant(paths):
+    """Whether a turn changed what a registered entry's execution plan is built from."""
+    return any(p.startswith(_PLAN_INPUTS) or p in {'pyproject.toml', 'workspace.json'} for p in paths)
+
+
 def build_rework_prompt(pipeline_checks, review_report, *, project_root=None, project_python=None,
                         protected_violations=()):
     """Construct a bounded, deduplicated structured rework prompt for hard check failures or blocking findings."""
@@ -542,6 +550,18 @@ def assess_turn(root, *, author, goal, changes=(), prior_sources=None, selection
                 'status', 'native_flow', 'project_layout', 'catalog_id', 'rules_id',
                 'source_digest', 'source_count', 'check_digest', 'coverage', 'project_dependencies',
             ) if key in check}
+            if receipt['checks'].get('status') == 'passed' and _plan_relevant(paths):
+                from demiflow.forge.runs.plan import check_plans, registered_pairs
+                plan = check_plans(root, registered_pairs(root), python=project_python, read_roots=allowed_roots)
+                receipt['checks']['execution_plan'] = plan
+                if plan['status'] in {'failed', 'incomplete'}:
+                    # Resolving the plan is part of the native dataflow check that hosts already show and the
+                    # rework prompt already carries; its DF-08 findings join that item.
+                    receipt['checks']['status'] = plan['status']
+                    flow = dict(receipt['checks'].get('native_flow') or {})
+                    flow['status'] = plan['status']
+                    flow['diagnostics'] = [*(flow.get('diagnostics') or ()), *plan['diagnostics']]
+                    receipt['checks']['native_flow'] = flow
             if require_candidate and not paths and not check.get('entries') and not definitions:
                 missing = check_result(
                     [diagnostic('DF-02', 'workspace.json', '实施交付需要已登记并通过检查的业务候选或既有入口。')],
