@@ -536,6 +536,8 @@ class DataflowCheckpointCoordinator:
             self._check_open()
             facts = decode_checkpoint_captured(event, bounds=self._physical.bounds)
             pending, _ = self._capture_event(event)
+            if any(value.work_id == event.work_id for value in pending.completion_contributions.values()):
+                raise DataflowError('FENCED', 'Local capture cannot follow an adopted natural completion')
             previous = pending.captured_events.get(event.work_id)
             if previous is not None:
                 if previous != event:
@@ -553,6 +555,23 @@ class DataflowCheckpointCoordinator:
         if sealed['physical'] != self._physical:
             raise DataflowError('FENCED', 'Boundary proof differs from the original sealed physical plan')
         return sealed['graph']
+
+    def contribute_completed_capture(self, event):
+        """Accept actual natural completion that won the original capture race."""
+        from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_completed
+        with self._lock:
+            self._check_open()
+            ref = decode_checkpoint_completed(event, bounds=self._physical.bounds)
+            pending, capture = self._capture_event(event)
+            if event.work_id in pending.captured_events:
+                raise DataflowError('FENCED', 'Natural completion cannot replace an already fixed local capture')
+            self._read_completion(capture.request, ref)
+            value = self.contribute_completion(pending.request.cut_id, ref)
+            # Original retirement needs proof that this purpose has no live
+            # writer. A real completion outcome provides that proof without
+            # manufacturing a saver event or mutating the immutable binding.
+            pending.saved_captures[capture.capture_id] = (value,)
+            return value
 
     def contribute_saved(self, capture_id, contribution, *, event=None):
         """Accept only 03's authenticated post-saver-exit contribution path.

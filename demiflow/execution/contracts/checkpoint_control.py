@@ -27,6 +27,19 @@ def validate_checkpoint_event_shape(kind, payload, *, work_id, assignment_epoch)
         return
     _digest(work_id)
     _uint(assignment_epoch, positive=True)
+    if kind == 'checkpoint_completed':
+        if not isinstance(payload, Mapping) or set(payload) != {'cut_id', 'capture_id', 'completion_ref'}:
+            raise DataflowError('INVALID_CONTRACT', 'Completed capture requires its original completion reference')
+        _digest(payload['cut_id'])
+        _digest(payload['capture_id'])
+        if not isinstance(payload['completion_ref'], Mapping):
+            raise DataflowError('INVALID_CONTRACT', 'Completed capture requires a typed original material reference')
+        from .dataflow_codec import artifact_reference_from_fields
+        from .dataflow import WORK_COMPLETION_MEDIA
+        ref = artifact_reference_from_fields(dict(payload['completion_ref']))
+        if ref.media_type != WORK_COMPLETION_MEDIA:
+            raise DataflowError('INVALID_CONTRACT', 'Completed capture must name original WorkCompletion material')
+        return
     if kind == 'checkpoint_released':
         if not isinstance(payload, Mapping) or set(payload) != {'cut_id', 'capture_id'}:
             raise DataflowError('INVALID_CONTRACT', 'Capture release requires its original cut and capture')
@@ -108,6 +121,20 @@ def decode_checkpoint_gap_saved(event, *, bounds):
 def decode_checkpoint_released(event, *, bounds):
     """Decode actual handle retirement; sending a receipt is not retirement."""
     return _freeze(_saved_payload(event, 'checkpoint_released', bounds))
+
+
+def decode_checkpoint_completed(event, *, bounds):
+    """Natural completion won admission; no local capture or saver was created.
+
+    This is not a synthetic saved/released fact. 13 still reads and authenticates
+    the original WorkCompletion, and 03 separately adopts work_finished.
+    """
+    from .dataflow_codec import artifact_reference_from_fields
+    value = _saved_payload(event, 'checkpoint_completed', bounds)
+    ref = artifact_reference_from_fields(value['completion_ref'])
+    if ref.size_bytes > min(bounds.max_control_bytes, bounds.max_state_bytes):
+        raise DataflowError('BUDGET_EXCEEDED', 'Completed capture reference exceeds original material bound')
+    return ref
 
 
 def decode_checkpoint_frontier_command(value, *, bounds):

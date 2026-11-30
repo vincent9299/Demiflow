@@ -92,3 +92,30 @@ def test_original_ack_and_recovery_recheck_saved_boundary_and_terminal_manifest(
         assert image.resume_work_ids == (value.work_id,)
         assert coordinator.recover(sinks={SINK_ID: sink}) == image
 
+
+def test_actual_natural_completion_can_finish_unused_capture_but_not_replace_fixed_boundary(tmp_path):
+    from demiflow.execution.contracts.dataflow import WORK_COMPLETION_MEDIA
+    from test_work_completion_contract import completion
+    with saved_boundary(tmp_path) as (coordinator, registration, captured, _, value, store, service):
+        context = service._action.context
+        work = registration.request.work_specs[value.work_id]
+        done = completion(run_id=context.ref.run_id, action_id=service._action.action_id,
+            attempt=context.attempt, fence=context.fence, plan_id=coordinator._physical.plan_id,
+            stage_id=work.stage_id, partition_id=work.partition_id, work_id=work.work_id,
+            participant_id=value.participant_id, allocation_id=value.allocation_id, boot_id=value.boot_id,
+            assignment_epoch=value.assignment_epoch, sinks=value.sinks)
+        raw = encode_wire(done, type_name='WorkCompletion', bounds=coordinator._physical.bounds)
+        ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=WORK_COMPLETION_MEDIA)
+        event = replace(captured, kind='checkpoint_completed', payload=dict(cut_id=value.cut_id,
+            capture_id=registration.capture_id, completion_ref=artifact_reference_fields(ref)))
+        result = coordinator.contribute_completed_capture(event)
+        assert result.completion_ref == ref and result.local_boundary_ref is None
+        coordinator.abort(registration.request.cut_id, reason='complete test')
+        assert service._journal.source_binding(registration.capture_id) is None
+    with saved_boundary(tmp_path / 'fixed') as (coordinator, registration, captured, _, value, store, service):
+        coordinator.observe_captured(captured)
+        event = replace(captured, kind='checkpoint_completed', payload=dict(cut_id=value.cut_id,
+            capture_id=registration.capture_id, completion_ref=artifact_reference_fields(ref)))
+        with pytest.raises(DataflowError, match='already fixed local capture'):
+            coordinator.contribute_completed_capture(event)
+

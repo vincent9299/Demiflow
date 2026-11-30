@@ -126,6 +126,7 @@ class _EndpointBase:
         self._checkpoint_captures = {}
         self._checkpoint_capture_sizes = {}
         self._last_checkpoint_release = None
+        self._last_completed_capture = None
         self._scope_id = None
         self._allocation_id = lease.allocation_id
         self._boot_id = lease.boot_id
@@ -649,19 +650,22 @@ class _EndpointBase:
     def _check_capture_event(self, event):
         from demiflow.execution.contracts.checkpoint_control import (
             decode_checkpoint_captured, decode_checkpoint_saved,
-            decode_checkpoint_gap_saved, decode_checkpoint_released)
+            decode_checkpoint_gap_saved, decode_checkpoint_released, decode_checkpoint_completed)
         decoders = {'checkpoint_captured': decode_checkpoint_captured, 'checkpoint_saved': decode_checkpoint_saved,
-                    'checkpoint_gap_saved': decode_checkpoint_gap_saved, 'checkpoint_released': decode_checkpoint_released}
-        decoders[event.kind](event, bounds=self._services.bounds)
+                    'checkpoint_gap_saved': decode_checkpoint_gap_saved, 'checkpoint_released': decode_checkpoint_released,
+                    'checkpoint_completed': decode_checkpoint_completed}
+        decoded = decoders[event.kind](event, bounds=self._services.bounds)
         payload = event.payload
         identity = (payload['cut_id'], payload['capture_id'], event.work_id, event.assignment_epoch)
         if event.kind == 'checkpoint_released' and identity == self._last_checkpoint_release:
+            return
+        if event.kind == 'checkpoint_completed' and (identity, decoded) == self._last_completed_capture:
             return
         capture = self._checkpoint_captures.get(payload['capture_id'])
         if (capture is None or (capture.cut.cut_id, capture.capture_id, capture.work_id,
                                capture.assignment_epoch) != identity):
             raise DataflowError('FENCED', 'Checkpoint observation has no original capture route')
-        if (event.kind in {'checkpoint_captured', 'checkpoint_saved'} and capture.role != 'business'
+        if (event.kind in {'checkpoint_captured', 'checkpoint_saved', 'checkpoint_completed'} and capture.role != 'business'
                 or event.kind == 'checkpoint_gap_saved' and capture.role != 'material_only'):
             raise DataflowError('FENCED', 'Checkpoint event exceeds its registered capture role')
 
@@ -672,6 +676,19 @@ class _EndpointBase:
         self._check_event_identity(event)
         payload = event.payload
         self._last_checkpoint_release = (payload['cut_id'], payload['capture_id'], event.work_id, event.assignment_epoch)
+        self._checkpoint_captures.pop(payload['capture_id'], None)
+        self._checkpoint_capture_sizes.pop(payload['capture_id'], None)
+
+    def acknowledge_completed_capture(self, event, *, completion_ref):
+        """Retire unused capture routing after 13 authenticates natural completion."""
+        from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_completed
+        ref = decode_checkpoint_completed(event, bounds=self._services.bounds)
+        self._check_event_identity(event)
+        if ref != completion_ref:
+            raise DataflowError('FENCED', 'Unused capture differs from the adopted natural completion')
+        payload = event.payload
+        identity = (payload['cut_id'], payload['capture_id'], event.work_id, event.assignment_epoch)
+        self._last_completed_capture = identity, ref
         self._checkpoint_captures.pop(payload['capture_id'], None)
         self._checkpoint_capture_sizes.pop(payload['capture_id'], None)
 
