@@ -229,7 +229,8 @@ def test_original_p_saver_call_must_really_return_before_completion_and_close(tm
         assert not saver._thread.is_alive()
 
 
-def test_public_dataset_continues_while_original_capture_store_is_blocked(tmp_path, monkeypatch):
+@pytest.mark.parametrize('capture_after_row', [False, True])
+def test_public_dataset_continues_while_original_capture_store_is_blocked(tmp_path, monkeypatch, capture_after_row):
     """Real SDK/09/15 writer lifecycle; candidate commit/proof is a separate gate."""
     from threading import Event
     import time
@@ -252,7 +253,8 @@ def test_public_dataset_continues_while_original_capture_store_is_blocked(tmp_pa
     def callback(row):
         import os
         import time
-        if row['id'] == 4:
+        time.sleep(.02)
+        if row['id'] == 6:
             end = time.monotonic() + 5
             while not os.path.exists(marker):
                 if time.monotonic() >= end:
@@ -260,7 +262,13 @@ def test_public_dataset_continues_while_original_capture_store_is_blocked(tmp_pa
                 time.sleep(.005)
         return row
 
-    put, event = RunArtifactStore.put, DataflowExecution._handle_event
+    put, event, prepare = RunArtifactStore.put, DataflowExecution._handle_event, DataflowExecution.prepare
+    def prepared(execution):
+        result = prepare(execution)
+        context = execution._action.context
+        context.journal.reserve_checkpoint_plan(context.fence, execution._action.action_id,
+            physical_digest=execution._physical.plan_id)
+        return result
     def blocked(store, chunks, **kwargs):
         if isinstance(store._journal, CheckpointArtifactPort) and not entered.is_set():
             entered.set()
@@ -268,7 +276,8 @@ def test_public_dataset_continues_while_original_capture_store_is_blocked(tmp_pa
         return put(store, chunks, **kwargs)
 
     def handle(execution, value):
-        if value.kind == 'work_started' and 'capture_id' not in observed:
+        trigger = 'terminal' if capture_after_row else 'work_started'
+        if value.kind == trigger and 'capture_id' not in observed:
             result = event(execution, value)
             work = execution._works[value.work_id]
             bounds, context = execution._bounds, execution._action.context
@@ -278,7 +287,8 @@ def test_public_dataset_continues_while_original_capture_store_is_blocked(tmp_pa
             root = dict(schema='demiflow.checkpoint_storage.v1', run_id=context.ref.run_id,
                 action_id=execution._action.action_id, attempt=context.attempt, fence=context.fence,
                 cut_id=cut_id, plan_id=execution._physical.plan_id, plan_revision=execution._physical.plan_revision,
-                physical_digest=compute_physical_digest(execution._physical), reserved_bytes=8*2**20,
+                physical_digest=compute_physical_digest(execution._physical),
+                reserved_bytes=execution._physical.checkpoint_storage_bytes,
                 logical_units=[unit])
             key = context.journal.register_checkpoint_storage(context.fence, binding=root, bounds=bounds)
             cut = CutRequest(cut_id, 0, root['plan_revision'], 0,
@@ -336,13 +346,14 @@ def test_public_dataset_continues_while_original_capture_store_is_blocked(tmp_pa
         return event(execution, value)
 
     monkeypatch.setattr(RunArtifactStore, 'put', blocked)
+    monkeypatch.setattr(DataflowExecution, 'prepare', prepared)
     monkeypatch.setattr(DataflowExecution, '_handle_event', handle)
     try:
         with RunContext.start(tmp_path / 'sdk', limits={'timeout_s': 10}), data.local_execution(
                 workers=1, partitions=1, worker_mode='thread'):
             assert data.range(8).map(callback).take_all(max_rows=8, max_bytes=65536) == [{'id': i} for i in range(8)]
         assert observed['captured'].payload['boundary_digest']
-        assert observed['saved'].sources[0].next_sequence == 0
+        assert (observed['saved'].sources[0].next_sequence > 0) is capture_after_row
         assert observed['released'].payload['capture_id'] == observed['capture_id']
     finally:
         resume_write.set()

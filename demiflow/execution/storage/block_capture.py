@@ -10,7 +10,7 @@ from dataclasses import dataclass, asdict
 from demiflow.execution.contracts.dataflow import ArtifactRef, BlockPartition
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.record_codec import admit_workspace, metadata_bytes
-from .segments import RecordBlocks
+from .segments import RecordBlocks, record_tail_storage_bound
 
 _CAPTURE_FOREST_BYTES = 1024
 _CAPTURE_ROOT_BYTES = 2048
@@ -28,6 +28,15 @@ class FrozenForest:
 
 
 @dataclass(frozen=True)
+class FrozenTail:
+    tag: BlockPartition | None
+    rows: int
+    size: int
+    materials: bool
+    prefix: object  # Original charged scratch; no copied body or business cursor.
+
+
+@dataclass(frozen=True)
 class FrozenRecordBlocks:
     partition_id: str
     partitioned: bool
@@ -38,14 +47,20 @@ class FrozenRecordBlocks:
     rows: int
     size: int
     retained_bytes: int
+    tail: FrozenTail | None = None
+
+    def close(self):
+        if self.tail is not None:
+            self.tail.prefix.close()
 
 
 def forest_seal_storage_bound(*, bounds):
     """Maximum new SegmentForest index bytes from one accepted frozen capture.
 
     Capture charges 1024 per forest and 2048 per original root, plus its
-    metadata. Sealing writes at most one index per forest and copies no leaf
-    body. Use the actual index JSON grammar and the closed ref field limits;
+    metadata. Sealing writes at most one index per forest. The one captured
+    scratch tail may additionally merge through the original binary roots.
+    Use the actual index JSON grammar and the closed ref field limits;
     unknown Unicode key/media values use JSON's longest six-byte escape.
     """
     import json
@@ -57,19 +72,21 @@ def forest_seal_storage_bound(*, bounds):
         key='\uffff' * 1024, media_type='\uffff' * 256), rows=largest, bytes=largest, height=largest)
     header = dict(schema=SCHEMA, height=largest, rows=largest, bytes=largest, children=[])
     encoded = lambda value: len(json.dumps(value, sort_keys=True, separators=(',', ':')).encode())
-    return min(forests * bounds.max_control_bytes, forests * encoded(header) + roots * (encoded(entry) + 1))
+    seals = min(forests * bounds.max_control_bytes,
+                forests * encoded(header) + roots * (encoded(entry) + 1))
+    merges = min(bounds.max_depth + 1, roots)
+    return seals + merges * min(bounds.max_control_bytes, encoded(header) + 2 * (encoded(entry) + 1))
 
 
 def capture_record_blocks(blocks, *, bounds):
-    """Freeze sealed roots without flushing, reading or writing any material.
-
-    An unsealed scratch tail needs a later normal flush boundary. Capturing it
-    by flushing here would turn local capture into synchronous persistence.
-    """
+    """Freeze sealed roots and one bounded complete scratch prefix without I/O."""
     if not isinstance(blocks, RecordBlocks) or blocks.bounds != bounds:
         raise DataflowError('INVALID_CONTRACT', 'Block capture requires its original bounds and owner')
-    if blocks._tail is not None or blocks._tail_rows or blocks._tail_bytes or blocks._pending_resident:
-        raise DataflowError('CAPACITY_PENDING', 'Block capture awaits an ordinary sealed-tail boundary')
+    if blocks._pending_resident:
+        raise DataflowError('CAPACITY_PENDING', 'Block capture awaits its current append boundary')
+    if (bool(blocks._tail) != bool(blocks._tail_rows) or bool(blocks._tail_rows) != bool(blocks._tail_bytes)
+            or blocks._tail_bytes > record_tail_storage_bound(bounds=bounds)):
+        raise DataflowError('INVALID_CONTRACT', 'Block tail differs from its ordinary complete extent')
     if len(blocks.blocks) > bounds.max_partitions:
         raise DataflowError('BUDGET_EXCEEDED', 'Captured block count exceeds its original bound')
     if blocks.columns is not None and any(type(name) is not str for name in blocks.columns):
@@ -80,7 +97,8 @@ def capture_record_blocks(blocks, *, bounds):
     if any(len(forest.roots) > bounds.max_depth + 1 for _, forest in blocks.blocks.values()):
         raise DataflowError('BUDGET_EXCEEDED', 'Captured forest exceeds its original depth bound')
     retained = (metadata_bytes([blocks.columns, tuple(blocks._layouts)])
-                + _CAPTURE_FOREST_BYTES * len(blocks.blocks) + _CAPTURE_ROOT_BYTES * roots + _CAPTURE_BASE_BYTES)
+                + _CAPTURE_FOREST_BYTES * len(blocks.blocks) + _CAPTURE_ROOT_BYTES * roots + _CAPTURE_BASE_BYTES
+                + (512 if blocks._tail is not None else 0))
     if retained > bounds.max_state_bytes:
         raise DataflowError('BUDGET_EXCEEDED', 'Block capture exceeds its original state window')
     blocks._index_call(admit_workspace, retained, bounds)
@@ -88,12 +106,18 @@ def capture_record_blocks(blocks, *, bounds):
         tuple((ArtifactRef(**entry['ref']), entry['rows'], entry['bytes'], entry['height'])
               for entry in forest.roots), forest.rows, forest.bytes, forest._sealed)
         for tag, forest in blocks.blocks.values())
-    if sum(f.rows for f in forests) != blocks.rows or sum(f.size for f in forests) != blocks.bytes:
+    if (sum(f.rows for f in forests) + blocks._tail_rows != blocks.rows
+            or sum(f.size for f in forests) + blocks._tail_bytes != blocks.bytes):
         raise DataflowError('INVALID_CONTRACT', 'Captured forest totals differ from their original blocks')
+    tail = None
+    if blocks._tail is not None:
+        tag = blocks.blocks[blocks._tail_key][0]
+        tail = FrozenTail(tag, blocks._tail_rows, blocks._tail_bytes, blocks._tail_materials,
+                          blocks._tail.retain_prefix(blocks._tail_bytes))
     return FrozenRecordBlocks(blocks.partition_id, blocks.partitioned,
         None if blocks._capture_budget is None else tuple(sorted(blocks._capture_budget.items())),
         None if blocks.columns is None else tuple(blocks.columns), tuple(sorted(blocks._layouts)),
-        forests, blocks.rows, blocks.bytes, retained)
+        forests, blocks.rows, blocks.bytes, retained, tail)
 
 
 def restore_record_blocks(capture, *, services, frame_call, blocks_type):
@@ -123,4 +147,10 @@ def restore_record_blocks(capture, *, services, frame_call, blocks_type):
     result.columns = None if capture.columns is None else list(capture.columns)
     result.rows, result.bytes = capture.rows, capture.size
     result._admit_metadata()
+    if capture.tail is not None:
+        tail = capture.tail
+        result._tail_key = result._block(tail.tag)
+        result._tail = tail.prefix.fork()
+        result._tail_rows, result._tail_bytes = tail.rows, tail.size
+        result._tail_materials = tail.materials
     return result

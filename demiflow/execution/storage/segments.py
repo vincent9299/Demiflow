@@ -27,6 +27,11 @@ SEGMENTS_MEDIA = 'application/x-demiflow-terminal-segments.v1'
 SCHEMA = 'demiflow.terminal-segments.v1'
 
 
+def record_tail_storage_bound(*, bounds):
+    """The actual ordinary append rotation threshold, including one frame."""
+    return min(bounds.max_spill_bytes, max(bounds.max_batch_bytes, line_limit(bounds)))
+
+
 def finite_spool_storage_bound(rows, producers, bounds):
     """Bound one ordinary finite channel's spool for its routed row count.
 
@@ -464,6 +469,12 @@ class RecordBlocks:
                 self._block(BlockPartition(tag.occurrence_id, index, tag.count))
         key = self._block(tag)
         self._check_workspace()
+        if size > record_tail_storage_bound(bounds=self.bounds):
+            raise DataflowError('BUDGET_EXCEEDED', 'Record frame exceeds its bounded scratch tail')
+        if self._tail_bytes and self._tail_bytes + size > record_tail_storage_bound(bounds=self.bounds):
+            # Ordinary output work seals an old finite segment before append.
+            # Checkpoint capture never flushes or changes business row/batch.
+            self.flush()
         if self._tail_key != key:
             self.flush()
             self._tail_key = key

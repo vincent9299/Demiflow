@@ -867,8 +867,7 @@ class DataflowWorkerExecutor:
             return
         if self._checkpoint_saver.busy or not self._checkpoint_saved:
             raise _dataflow_error('CAPACITY_PENDING', 'Checkpoint handle still owns an actual save call')
-        for gap in handle.gaps:
-            gap.close()
+        handle.close_roots()
         handle.services.store.close()
         self._frame_workspace.release_capture(handle.command.capture_id)
         with self._work_condition:
@@ -1497,8 +1496,7 @@ class DataflowWorkerExecutor:
             self._runner.close()
         handle = self._checkpoint_handle
         if handle is not None:
-            for gap in handle.gaps:
-                gap.close()
+            handle.close_roots()
             handle.services.store.close()
             self._frame_workspace.release_capture(handle.command.capture_id)
             self._checkpoint_handle = None

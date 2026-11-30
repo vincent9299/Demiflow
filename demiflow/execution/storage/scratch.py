@@ -5,6 +5,7 @@ staging. A killed worker leaves a journal-owned pending file that the existing
 reconciler can remove; it never leaves an uncharged native temporary directory.
 """
 import os
+import threading
 
 from demiflow.execution.contracts.dataflow import ArtifactCommand, ArtifactRef
 from demiflow.execution.contracts.dataflow_errors import DataflowError
@@ -171,6 +172,122 @@ class KernelScratch:
             self._release_file_slots()
 
 
+class _ScratchRetention:
+    """One original charged inode, including immutable prefix readers.
+
+    The lock only changes ownership. Actual pread/close runs outside it. A
+    business stream may append while a prefix is read; it cannot overwrite a
+    registered prefix or release the original FD/staging lease before readers.
+    """
+    def __init__(self, file):
+        self.file = file
+        self._lock = threading.Lock()
+        self._prefixes = {}
+        self._readers = 0
+        self._stream_closed = self._closing = self._closed = False
+
+    def retain(self, size):
+        with self._lock:
+            if self._closed or self._closing or not 0 <= size <= self.file.size:
+                raise DataflowError('FENCED', 'Scratch prefix has no original live extent')
+            if self._stream_closed and not self._prefixes:
+                raise DataflowError('FENCED', 'Scratch prefix cannot reopen a released extent')
+            self._prefixes[size] = self._prefixes.get(size, 0) + 1
+        return ScratchPrefix(self, size)
+
+    def check_write(self, offset):
+        with self._lock:
+            if offset < max(self._prefixes, default=0):
+                raise DataflowError('FENCED', 'Scratch write would change an immutable captured prefix')
+
+    def read(self, size, offset, count):
+        with self._lock:
+            if self._closed or size not in self._prefixes or offset + count > size:
+                raise DataflowError('FENCED', 'Scratch read exceeds its original retained prefix')
+            self._readers += 1
+        try:
+            return self.file.read_at(offset, count)
+        finally:
+            with self._lock:
+                self._readers -= 1
+            self.drain()
+
+    def release(self, size):
+        with self._lock:
+            count = self._prefixes.get(size, 0)
+            if count <= 0:
+                raise DataflowError('INVALID_CONTRACT', 'Scratch prefix was released twice')
+            if count == 1:
+                del self._prefixes[size]
+            else:
+                self._prefixes[size] = count - 1
+        self.drain()
+
+    def close_stream(self):
+        with self._lock:
+            self._stream_closed = True
+        self.drain()
+
+    def drain(self):
+        with self._lock:
+            if self._closed or self._closing or not self._stream_closed or self._prefixes or self._readers:
+                return
+            self._closing = True
+        try:
+            self.file.close_local()
+        except BaseException:
+            with self._lock:
+                self._closing = False
+            raise
+        with self._lock:
+            self._closing = False
+            self._closed = True
+
+
+class ScratchPrefix:
+    """Independent read cursor over a fixed original scratch extent."""
+    def __init__(self, owner, size):
+        self._owner, self.size = owner, size
+        self._io = owner.file.max_io_bytes
+        self._position = 0
+        self.closed = False
+
+    def fork(self):
+        self.flush()
+        return self._owner.retain(self.size)
+
+    def flush(self):
+        if self.closed:
+            raise ValueError('Scratch prefix is closed')
+
+    def seek(self, offset, whence=0):
+        self.flush()
+        if type(offset) is not int or whence not in (0, 1, 2):
+            raise ValueError('Invalid scratch prefix seek')
+        position = offset + (self._position if whence == 1 else self.size if whence == 2 else 0)
+        if not 0 <= position <= self.size:
+            raise ValueError('Scratch prefix seek exceeds its fixed extent')
+        self._position = position
+        return position
+
+    def read(self, count=-1):
+        self.flush()
+        remaining = self.size - self._position
+        count = remaining if count is None or count < 0 else min(count, remaining)
+        if count > self._io:
+            raise DataflowError('BUDGET_EXCEEDED', 'Scratch prefix read exceeds its original I/O window')
+        raw = self._owner.read(self.size, self._position, count) if count else b''
+        self._position += len(raw)
+        return raw
+
+    def close(self):
+        if self.closed:
+            self._owner.drain()
+            return
+        self.closed = True
+        self._owner.release(self.size)
+
+
 class ScratchStream:
     """Lazy bounded file interface for worker finite/terminal buffers.
 
@@ -181,6 +298,7 @@ class ScratchStream:
     def __init__(self, store, *, max_bytes, max_io_bytes):
         self._store, self._maximum, self._io = store, max_bytes, max_io_bytes
         self._file = None
+        self._retention = None
         self._position = 0
         self.closed = False
 
@@ -215,6 +333,8 @@ class ScratchStream:
             file = self._store.scratch(max_bytes=self._maximum, max_io_bytes=self._io)
             file.__enter__()
             self._file = file
+            self._retention = _ScratchRetention(file)
+        self._retention.check_write(self._position)
         self._file.write_at(self._position, raw)
         self._position += len(raw)
         return len(raw)
@@ -251,10 +371,19 @@ class ScratchStream:
     def flush(self):
         self._check()
 
+    def retain_prefix(self, size):
+        """Called at the original completed-write boundary; performs no I/O."""
+        self._check()
+        if type(size) is not int or size <= 0 or self._retention is None or size > self._file.size:
+            raise DataflowError('INVALID_CONTRACT', 'Scratch capture requires a complete nonempty prefix')
+        return self._retention.retain(size)
+
     def close(self):
         if self.closed:
+            if self._retention is not None:
+                self._retention.drain()
             return
-        if self._file is not None:
-            self._file.close_local()
         self.closed = True
+        if self._retention is not None:
+            self._retention.close_stream()
 

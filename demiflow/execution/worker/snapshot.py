@@ -69,6 +69,14 @@ class SnapshotHandle:
         if time.monotonic() >= self.deadline:
             raise DataflowError('DEADLINE_EXCEEDED', 'Original checkpoint capture save deadline')
 
+    def close_roots(self):
+        for gap in self.gaps:
+            gap.close()
+        if self.terminal_blocks is not None:
+            self.terminal_blocks.close()
+        for _, frozen in self.finite_blocks:
+            frozen.close()
+
     def frame_call(self, function, *args, retained=0, _frame_retained=0, **kwargs):
         self.check_deadline()
         return function(*args, resident_bytes=stage_resident_bytes(self.services.assignment),
@@ -77,6 +85,16 @@ class SnapshotHandle:
 
 def capture_snapshot(runner, command, *, deadline):
     """Called only under the original business step lock; perform no writes."""
+    captures = []
+    try:
+        return _capture_snapshot(runner, command, deadline=deadline, captures=captures)
+    except BaseException:
+        for capture in captures:
+            capture.close()
+        raise
+
+
+def _capture_snapshot(runner, command, *, deadline, captures):
     from demiflow.execution.sources.source_readers import capture_source_state
     from demiflow.execution.storage.block_capture import capture_record_blocks
     from demiflow.execution.kernels.operator import kernel_image_bound
@@ -92,8 +110,14 @@ def capture_snapshot(runner, command, *, deadline):
     if runner._checkpoint_finishes:
         raise DataflowError('CAPACITY_PENDING', 'Capture awaits original finite invocation safe point')
     terminal = capture_record_blocks(runner._terminal_blocks, bounds=bounds)
-    finite = tuple((spec, capture_record_blocks(runner._finite[spec.channel_id], bounds=bounds))
-                   for spec in e._output_specs if spec.channel_id in runner._finite)
+    captures.append(terminal)
+    finite = []
+    for spec in e._output_specs:
+        if spec.channel_id in runner._finite:
+            frozen = capture_record_blocks(runner._finite[spec.channel_id], bounds=bounds)
+            captures.append(frozen)
+            finite.append((spec, frozen))
+    finite = tuple(finite)
     # These hard bounds are admitted before running any user state hook. The
     # same retained capture is added to ordinary business codec admission.
     maximum = sum(kernel_image_bound(kernel.spec, bounds=bounds) for kernel in e._kernels.values())
