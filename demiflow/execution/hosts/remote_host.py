@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from contextlib import ExitStack, closing
 from dataclasses import asdict
+from functools import partial
 import os
 from pathlib import Path
 import sys
@@ -74,11 +75,12 @@ def _reply_error(pipes, request, code, deadline):
     pipes.send(_frame("error", request["session"], request["operation_id"], {"code": code}), deadline)
 
 
-def _default_resources(roots, run, observed):
+def _default_resources(roots, run, observed, *, data_ipv4=None, transport_domain=None):
     from demiflow.execution.hosts.remote_resources import RemoteResources
     from demiflow.execution.hosts.worker_bootstrap import LocalControlConnector
 
-    return RemoteResources(roots, run, observed, connector=LocalControlConnector())
+    return RemoteResources(roots, run, observed, connector=LocalControlConnector(),
+                           data_ipv4=data_ipv4, transport_domain=transport_domain)
 
 
 def serve_host_session(input_fd, output_fd, *, deployment_id, artifact_root=None, store_id=None,
@@ -226,6 +228,8 @@ def main(*, resource_factory=_default_resources):
     parser.add_argument("--store-id")
     parser.add_argument("--shared-root", type=Path)
     parser.add_argument("--run-bindings-root", type=Path)
+    parser.add_argument("--data-ipv4")
+    parser.add_argument("--transport-domain")
     args = parser.parse_args()
     bound = args.shared_root is not None and args.run_bindings_root is not None
     direct = args.artifact_root is not None and args.store_id is not None
@@ -233,6 +237,11 @@ def main(*, resource_factory=_default_resources):
             or direct and (args.shared_root is not None or args.run_bindings_root is not None)
             or not (bound or direct)):
         parser.error("Configure either the deployment run roots or one read-only artifact domain")
+    network = args.data_ipv4 is not None or args.transport_domain is not None
+    if network and (not bound or args.data_ipv4 is None or args.transport_domain is None):
+        parser.error("Configure both data IPv4 and transport domain on a deployment run root")
+    if network:
+        resource_factory = partial(resource_factory, data_ipv4=args.data_ipv4, transport_domain=args.transport_domain)
     try:
         roots = None
         if bound:

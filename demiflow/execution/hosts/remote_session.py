@@ -72,6 +72,18 @@ def _ssh_host(value):
     return True
 
 
+def _data_address(value):
+    if type(value) is not str:
+        raise DataflowError("INVALID_CONTRACT", "Native data address must be a specific IPv4 address")
+    try:
+        address = ipaddress.IPv4Address(value)
+    except ValueError as exc:
+        raise DataflowError("INVALID_CONTRACT", "Native data address must be a specific IPv4 address") from exc
+    if address.is_unspecified or address.is_multicast or value == "255.255.255.255":
+        raise DataflowError("INVALID_CONTRACT", "Native data address must be a specific IPv4 unicast address")
+    return str(address)
+
+
 @dataclass(frozen=True)
 class RemoteHostRef:
     """A trusted deployment entry; no shell or process arguments are part of it."""
@@ -328,7 +340,7 @@ def _challenge_answer(nonce, operation_id, payload):
         + bytes.fromhex(nonce) + bytes.fromhex(operation_id) + payload).hexdigest()
 
 
-_RESOURCE_OPERATIONS = frozenset(("describe_and_normalize", "ensure_present", "inspect", "ensure_absent"))
+_RESOURCE_OPERATIONS = frozenset(("describe_host", "describe_and_normalize", "ensure_present", "inspect", "ensure_absent"))
 _WORKER_CONTROL_OPERATIONS = frozenset(("worker_send", "worker_pull"))
 
 
@@ -372,6 +384,11 @@ class HostSession:
         self._nonce = secrets.token_hex(32)
         self._pipes = _FramedPipes(process.stdout.fileno(), process.stdin.fileno())
         self._observation = None
+
+    @property
+    def closed(self):
+        """The original control stream can no longer admit calls."""
+        return self._closed
 
     @property
     def observation(self):
@@ -487,6 +504,21 @@ class HostSession:
         except DataflowError:
             self.close()
             raise
+
+    def describe_host(self, *, deadline):
+        result = self._resource("describe_host", {}, deadline)
+        try:
+            _fields(result, ("cpu_millis", "memory_bytes", "data_ipv4", "transport_domain"))
+            if any(type(result[key]) is not int or result[key] <= 0 for key in ("cpu_millis", "memory_bytes")):
+                raise DataflowError("INTERNAL_PROTOCOL", "Remote host capacity facts are invalid")
+            address, domain = result["data_ipv4"], result["transport_domain"]
+            if address is not None or domain is not None:
+                _data_address(address)
+                _identifier(domain)
+        except DataflowError:
+            self.close()
+            raise
+        return result
 
     def describe_and_normalize(self, scope_id, request, *, deadline):
         return self._resource("describe_and_normalize", {"scope_id": scope_id, "request": request}, deadline)

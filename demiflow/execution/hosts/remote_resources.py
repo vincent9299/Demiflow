@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from contextlib import contextmanager, closing
+import ctypes
 import fcntl
 import json
 import os
+import socket
 from pathlib import Path
 import sys
 import time
@@ -16,7 +18,9 @@ from demiflow.execution.contracts.envelope import check_grant
 from demiflow.execution.contracts.errors import ProtocolError
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, identity
 from demiflow.execution.hosts.capacity import local_capacity
-from demiflow.execution.hosts.remote_session import MAX_OPERATION_MS, _fields, _identifier, _remaining, _same_run
+from demiflow.execution.hosts.remote_session import (
+    MAX_OPERATION_MS, _data_address, _fields, _identifier, _remaining, _same_run,
+)
 from demiflow.execution.storage.objects import RunArtifactStore, _no_symlink
 from demiflow.resources.capacity import LocalCapacityPool
 from demiflow.resources.contracts import ResourceError, parse_plan
@@ -89,10 +93,61 @@ class RemoteRunRoots:
         return directory, root, store_id
 
 
+class _InterfaceAddress(ctypes.Structure):
+    pass
+
+
+_InterfacePointer = ctypes.POINTER(_InterfaceAddress)
+_InterfaceAddress._fields_ = [
+    ("next", _InterfacePointer), ("name", ctypes.c_char_p),
+    ("flags", ctypes.c_uint), ("address", ctypes.c_void_p),
+]
+
+
+def _owns_ipv4(address):
+    # Linux getifaddrs reports every address, including secondary assignments.
+    # A bind alone can succeed for a foreign address with ip_nonlocal_bind.
+    wanted = socket.inet_aton(address)
+    libc = ctypes.CDLL(None, use_errno=True)
+    get = libc.getifaddrs
+    get.argtypes, get.restype = [ctypes.POINTER(_InterfacePointer)], ctypes.c_int
+    free = libc.freeifaddrs
+    free.argtypes, free.restype = [_InterfacePointer], None
+    head = _InterfacePointer()
+    if get(ctypes.byref(head)) != 0:
+        raise DataflowError("RESOURCE_INFEASIBLE", "Native host interface addresses are unavailable")
+    try:
+        current = head
+        for _ in range(4096):
+            if not current:
+                return False
+            entry = current.contents
+            if (entry.address and ctypes.c_ushort.from_address(entry.address).value == socket.AF_INET
+                    and ctypes.string_at(entry.address + 4, 4) == wanted):
+                return True
+            current = entry.next
+        raise DataflowError("RESOURCE_INFEASIBLE", "Native host interface inventory exceeds its probe bound")
+    finally:
+        free(head)
+
+
+def _verified_data_ipv4(value):
+    address = _data_address(value)
+    if not _owns_ipv4(address):
+        raise DataflowError("RESOURCE_INFEASIBLE", "Native data IPv4 is not assigned to this host")
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind((address, 0))
+    except OSError as exc:
+        raise DataflowError("RESOURCE_INFEASIBLE", "Native data IPv4 is not usable by this host") from exc
+    return address
+
+
 class RemoteResources:
     """Retain only host-side binding and process evidence in original unit directories."""
 
-    def __init__(self, roots, run, observed, *, argv=WORKER_ARGV, connector=None):
+    def __init__(self, roots, run, observed, *, argv=WORKER_ARGV, connector=None,
+                 data_ipv4=None, transport_domain=None):
         self.roots = roots
         self.run = run
         self.observed = observed
@@ -100,6 +155,11 @@ class RemoteResources:
         domain, self.capacity = local_capacity()
         self.pool_root = domain / "capacity"
         self.unit = ManagedProcessUnit(domain / "remote-units" / run["run_id"])
+        if data_ipv4 is None and transport_domain is None:
+            self.data_ipv4, self.transport_domain = None, None
+        else:
+            self.data_ipv4 = _verified_data_ipv4(data_ipv4)
+            self.transport_domain = _identifier(transport_domain)
         self.argv = tuple(argv)
         self.connector = connector
         self.provider = None
@@ -228,12 +288,20 @@ class RemoteResources:
                 "dataflow_v3": {**context, "host_id": self.observed.host_id,
                     "cache": str(self.directory / "worker-cache"), "store_root": str(self.artifact_root),
                     "store_id": self.store_id}}
+        if self.data_ipv4 is not None:
+            result["dataflow_v3"]["peer_bind_host"] = _verified_data_ipv4(self.data_ipv4)
         from demiflow.execution.hosts.worker_bootstrap import _validate_v3_launch
         _validate_v3_launch(result)
         return result
 
     def invoke(self, operation, body, *, bounds, deadline):
         self.check_binding()
+        if operation == "describe_host":
+            _fields(body, ())
+            address = _verified_data_ipv4(self.data_ipv4) if self.data_ipv4 is not None else None
+            _remaining(deadline)
+            return {"cpu_millis": self.capacity["cpu_millis"], "memory_bytes": self.capacity["memory_bytes"],
+                    "data_ipv4": address, "transport_domain": self.transport_domain}
         provider = self._provider(deadline)
         scope = _identifier(body.get("scope_id") if type(body) is dict else None)
         if operation == "describe_and_normalize":

@@ -16,6 +16,7 @@ from demiflow.execution.contracts.envelope import WORKER_PROTOCOL_VERSION
 from demiflow.execution.contracts.recovery_contract import document
 from demiflow.execution.contracts.worker import make_worker_control_assignment
 from demiflow.execution.hosts import remote_host, remote_session
+from demiflow.execution.hosts.capacity import local_capacity
 from demiflow.execution.hosts.remote_session import HostRunIdentity, RemoteHostRef, open_host_session
 from demiflow.resources.contracts import WorkerRequest
 from test_runtime_v3_real_seams import prepared
@@ -77,12 +78,14 @@ def remote_worker(tmp_path, monkeypatch):
     bindings = tmp_path / "bindings"
     bindings.mkdir()
     monkeypatch.setenv("DEMIFLOW_RESOURCE_ROOT", str(tmp_path / "resource-domain"))
-    fault = {"partial": False, "lost_send_reply": False}
+    fault = {"partial": False, "lost_send_reply": False, "data_ipv4": None}
     children = []
 
     def start(_host):
         options = ("--deployment-id", actual.deployment_id, "--shared-root", str(tmp_path),
                    "--run-bindings-root", str(bindings))
+        if fault["data_ipv4"] is not None:
+            options += ("--data-ipv4", fault["data_ipv4"], "--transport-domain", "native-test-domain")
         if fault["partial"]:
             cmd = ("-c", """
 import os
@@ -215,6 +218,7 @@ def test_lost_original_control_closes_session_and_reconciles_only_existing_unit(
                 worker.command("Drain", {"deadline_ms": 1500, "reason": "lose reply"}, deadline())
             assert failure.value.code == "UNKNOWN_EFFECT"
         assert children[-1].wait(timeout=5) == exit_code
+        assert worker.session.closed
         with pytest.raises(DataflowError) as closed:
             worker.session.worker_pull(*worker.target, deadline=deadline())
         assert closed.value.code == "CANCELLED"
@@ -228,3 +232,29 @@ def test_lost_original_control_closes_session_and_reconciles_only_existing_unit(
             retired = recovered.ensure_absent(*worker.target[:2], worker_boot_id=BOOT,
                 provider_uid=started["provider_uid"], operation_id="retire-k3-worker", deadline=deadline())
             assert retired["cleanup"] == "CONFIRMED"
+
+
+@pytest.mark.parametrize("ipv4", [None, "127.0.0.1"])
+def test_host_description_reports_real_capacity_and_only_deployed_address(remote_worker, ipv4):
+    connect, configuration, _ = remote_worker
+    configuration["data_ipv4"] = ipv4
+    worker, started = connect()
+    with worker.session:
+        assert not worker.session.closed
+        expected = {"data_ipv4": ipv4, "transport_domain": "native-test-domain" if ipv4 else None}
+        assert worker.session.describe_host(deadline=deadline()) == {**local_capacity()[1], **expected}
+        with pytest.raises(DataflowError) as unsolicited:
+            worker.session._resource("describe_host", {"data_ipv4": "192.0.2.1"}, deadline())
+        assert unsolicited.value.code == "INTERNAL_PROTOCOL"
+        retired = worker.session.ensure_absent(*worker.target[:2], worker_boot_id=BOOT,
+            provider_uid=started["provider_uid"], operation_id="retire-k3-worker", deadline=deadline())
+        assert retired["cleanup"] == "CONFIRMED"
+    assert worker.session.closed
+
+
+def test_host_description_refuses_data_address_not_assigned_in_target_namespace(remote_worker):
+    connect, configuration, _ = remote_worker
+    configuration["data_ipv4"] = "192.0.2.129"
+    with pytest.raises(DataflowError) as foreign:
+        connect()
+    assert foreign.value.code == "RESOURCE_INFEASIBLE"
