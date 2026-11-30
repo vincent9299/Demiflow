@@ -78,7 +78,7 @@ def _validate_ref(ref, *, what: str) -> None:
 class _PendingCut:
     __slots__ = ("request", "contributions", "digests", "boots", "aborted", "residency", "inherited",
                  "completion_contributions", "owned_refs", "storage_key", "logical_units", "captures", "initial_request",
-                 "saved_captures", "publication_store")
+                 "saved_captures", "publication_store", "captured_events", "local_boundaries", "boundary_digests")
 
     def __init__(self, request: CutRequest):
         self.request = request
@@ -96,6 +96,9 @@ class _PendingCut:
         self.initial_request = request
         self.saved_captures = {}
         self.publication_store = None
+        self.captured_events = {}
+        self.local_boundaries = {}
+        self.boundary_digests = {}
 
 
 @dataclass(frozen=True)
@@ -468,11 +471,52 @@ class DataflowCheckpointCoordinator:
             self._fence, cut_key=pending.storage_key, bounds=self._physical.bounds,
             contributions=pending.saved_captures))
 
-    def contribute_saved(self, capture_id, contribution):
+    def _capture_event(self, event):
+        from demiflow.execution.contracts.dataflow import WorkerEvent
+        if type(event) is not WorkerEvent or event.payload is None:
+            raise DataflowError('INVALID_CONTRACT', 'Capture requires an original Worker event')
+        pending = self._pending.get(event.payload.get('cut_id'))
+        capture = pending.captures.get(event.payload.get('capture_id')) if pending is not None else None
+        context = self._action.context
+        if (pending is None or pending.aborted or capture is None or capture.role != 'business'
+                or (event.run_id, event.attempt, event.fence, event.plan_revision)
+                != (context.ref.run_id, context.attempt, self._fence, self._physical.plan_revision)
+                or capture.request.work_assignments.get(event.work_id)
+                != (event.allocation_id, event.boot_id, event.assignment_epoch)):
+            raise DataflowError('FENCED', 'Capture event differs from its registered original owner')
+        return pending, capture
+
+    def observe_captured(self, event):
+        """Keep the authenticated fixed frontier; this does not confirm saving."""
+        from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_captured
+        with self._lock:
+            self._check_open()
+            facts = decode_checkpoint_captured(event, bounds=self._physical.bounds)
+            pending, _ = self._capture_event(event)
+            previous = pending.captured_events.get(event.work_id)
+            if previous is not None:
+                if previous != event:
+                    raise DataflowError('FENCED', 'Original capture changed its fixed event')
+                return facts
+            document({**{key: thaw_json(value.payload) for key, value in pending.captured_events.items()},
+                      event.work_id: thaw_json(event.payload)}, self._physical.bounds.max_control_bytes)
+            pending.captured_events[event.work_id] = event
+            return facts
+
+    def _boundary_graph(self):
+        """Query the original 06 seal, never a currently edited business graph."""
+        from demiflow.execution.seal.sealed_plans import load_sealed_plan
+        sealed = load_sealed_plan(self._action.context.directory, self._action.action_id)
+        if sealed['physical'] != self._physical:
+            raise DataflowError('FENCED', 'Boundary proof differs from the original sealed physical plan')
+        return sealed['graph']
+
+    def contribute_saved(self, capture_id, contribution, *, event=None):
         """Accept only 03's authenticated post-saver-exit contribution path.
 
         The caller must have observed the new 09 control-pump event emitted after
-        actual thread exit. A generic contribution, cancelled future or frozen
+        the actual persistence call and temporary I/O exiting. The resident
+        reusable saver thread remains physically charged. A generic contribution, cancelled future or frozen
         snapshot is not sufficient. Material and original owner checks remain
         in the existing contribute implementation.
         """
@@ -485,8 +529,63 @@ class DataflowCheckpointCoordinator:
             if capture is None or capture.role != 'business':
                 raise DataflowError('FENCED', 'Saved contribution has no original business capture')
             self._validate_contribution_owner(capture.request, contribution)
-            self.contribute(contribution)
+            if contribution.local_boundary_ref is not None:
+                from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_saved
+                from .local_capture import read_saved_boundary
+                if event is None or decode_checkpoint_saved(event, bounds=self._physical.bounds) != contribution:
+                    raise DataflowError('FENCED', 'Local contribution requires its actual saved event')
+                original, registered = self._capture_event(event)
+                captured = pending.captured_events.get(contribution.work_id)
+                if (original is not pending or registered != capture or captured is None
+                        or event.payload['capture_id'] != capture_id):
+                    raise DataflowError('FENCED', 'Saved contribution lacks its original captured frontier')
+                boundary, digest = read_saved_boundary(contribution,
+                    work=capture.request.work_specs[contribution.work_id], graph=self._boundary_graph(),
+                    physical=self._physical, store=self._store, bounds=self._physical.bounds)
+                if digest != captured.payload['boundary_digest'] or digest != event.payload['boundary_digest']:
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Saved state bytes differ from the fixed capture digest')
+                document({**{key: thaw_json(value) for key, value in pending.local_boundaries.items()},
+                          contribution.work_id: thaw_json(boundary)}, self._physical.bounds.max_state_bytes)
+                previous = pending.boundary_digests.get(contribution.work_id)
+                if previous is not None and (previous != digest or pending.local_boundaries[contribution.work_id] != boundary):
+                    raise DataflowError('FENCED', 'Saved boundary changed within one capture')
+                pending.local_boundaries[contribution.work_id] = boundary
+                pending.boundary_digests[contribution.work_id] = digest
+            self._contribute(contribution)
             pending.saved_captures[capture_id] = (contribution,)
+
+    def _prove_local_candidate(self, pending):
+        from demiflow.execution.exchange.boundary_proof import prove_local_boundaries
+        from demiflow.execution.outputs.checkpoint_evidence import terminal_boundary_evidence
+        if pending.inherited or any(c.local_boundary_ref is None for c in pending.contributions.values()):
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Mixed local and completed boundaries require their exact delivery proof')
+        graph, terminals = self._boundary_graph(), {}
+        for value in pending.contributions.values():
+            terminals.update(terminal_boundary_evidence(pending.local_boundaries[value.work_id], value,
+                work=pending.request.work_specs[value.work_id], graph=graph, store=self._store, bounds=self._physical.bounds))
+        return prove_local_boundaries(pending.local_boundaries, cut=pending.request, physical=self._physical,
+            graph=graph, store=self._store, bounds=self._physical.bounds,
+            delivery_evidence=pending.captured_events, terminal_evidence=terminals)
+
+    def _verify_confirmed_boundaries(self, image):
+        from demiflow.execution.exchange.boundary_proof import prove_confirmed_local_boundaries
+        from demiflow.execution.outputs.checkpoint_evidence import terminal_boundary_evidence
+        from .local_capture import read_saved_boundary
+        if not any(c.local_boundary_ref is not None for c in image.contributions):
+            return
+        graph, boundaries, digests, terminals = self._boundary_graph(), {}, {}, {}
+        for value in image.contributions:
+            work = image.cut.work_specs.get(value.work_id)
+            if value.local_boundary_ref is None or work is None:
+                raise DataflowError('UNSUPPORTED_CAPABILITY', 'Mixed recovery boundaries require their exact original delivery proof')
+            boundary, digest = read_saved_boundary(value, work=work, graph=graph,
+                physical=self._physical, store=self._store, bounds=self._physical.bounds)
+            boundaries[value.work_id], digests[value.work_id] = boundary, digest
+            terminals.update(terminal_boundary_evidence(boundary, value, work=work, graph=graph,
+                store=self._store, bounds=self._physical.bounds))
+        return prove_confirmed_local_boundaries(boundaries, image=image, physical=self._physical,
+            graph=graph, store=self._store, bounds=self._physical.bounds,
+            boundary_digests=digests, terminal_evidence=terminals)
 
     def _inherit_whole_participants(self, request, residency):
         from demiflow.execution.checkpoint.residency import FINITE_SCHEMA, SCHEMAS, member_partitions, participant_ids
@@ -537,6 +636,11 @@ class DataflowCheckpointCoordinator:
 
     # -- D003 -------------------------------------------------------------
     def contribute(self, contribution: CutContribution) -> None:
+        if isinstance(contribution, CutContribution) and contribution.local_boundary_ref is not None:
+            raise DataflowError('FENCED', 'Local boundary requires the authenticated saved capture path')
+        self._contribute(contribution)
+
+    def _contribute(self, contribution: CutContribution) -> None:
         with self._lock:
             self._check_open()
             if not isinstance(contribution, CutContribution):
@@ -548,6 +652,8 @@ class DataflowCheckpointCoordinator:
                 raise DataflowError("INVALID_CONTRACT", "Contribution from a non-participant")
             if contribution.final != pending.request.final:
                 raise DataflowError('INVALID_CONTRACT', 'Contribution finality differs from its cut')
+            if contribution.local_boundary_ref is not None and contribution.work_id not in pending.local_boundaries:
+                raise DataflowError('FENCED', 'Local boundary requires the authenticated saved capture path')
             if pending.request.work_specs is not None:
                 self._validate_contribution_owner(pending.request, contribution)
                 if (contribution.completion_ref is not None
@@ -577,7 +683,7 @@ class DataflowCheckpointCoordinator:
         from demiflow.execution.contracts.dataflow_codec import compute_participant_id
         work = request.work_specs.get(contribution.work_id)
         owner = request.work_assignments.get(contribution.work_id)
-        if (contribution.schema != 'demiflow.dataflow_cut_contribution.v4'
+        if (contribution.schema not in ('demiflow.dataflow_cut_contribution.v4', 'demiflow.dataflow_cut_contribution.v5')
                 or work is None or owner != (contribution.allocation_id,
                     contribution.boot_id, contribution.assignment_epoch)
                 or contribution.participant_id != compute_participant_id(work.stage_id, work.partition_id)):
@@ -657,6 +763,8 @@ class DataflowCheckpointCoordinator:
         roots.update(_artifact_from_json(dict(value)) for value in contribution.channels.values())
         if contribution.completion_ref is not None:
             roots.add(contribution.completion_ref)
+        if contribution.local_boundary_ref is not None:
+            roots.add(contribution.local_boundary_ref)
         for cursor in contribution.sources:
             roots.update(cursor.pending_refs)
             if cursor.lease_ref is not None:
@@ -680,6 +788,8 @@ class DataflowCheckpointCoordinator:
 
     def _validate_contribution_bounds(self, contribution: CutContribution) -> None:
         refs = 0
+        if contribution.local_boundary_ref is not None:
+            _validate_ref(contribution.local_boundary_ref, what='local boundary'); refs += 1
         for ref in contribution.operator_states.values():
             _validate_ref(ref, what="operator state"); refs += 1
         for ref in contribution.buffers:
@@ -749,6 +859,8 @@ class DataflowCheckpointCoordinator:
             current_work = request.work_specs is not None
             if current_work:
                 self._validate_whole_candidate(pending, fresh)
+            if any(c.local_boundary_ref is not None for c in contributions):
+                self._prove_local_candidate(pending)
             # State images are external artifacts, but moving them out of the
             # carrier must not multiply the original whole-cut state ceiling.
             # Packed images and shared-owner aliases count their physical bytes
@@ -1071,6 +1183,7 @@ class DataflowCheckpointCoordinator:
             if carrier.get('schema') == _WHOLE_CUT_STATE_SCHEMA:
                 image, residency, native_state = self._read_whole_image(fact, carrier, sinks)
                 self._verify_whole_material(image)
+                self._verify_confirmed_boundaries(image)
                 self._validate_whole_residency(image, residency, recovering=True)
                 self._verify_model_bindings(thaw_json(image.model_bindings), image.contributions)
                 if self._merge_source_vector(image.contributions) != image.source_vector:
