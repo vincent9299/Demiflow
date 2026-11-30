@@ -1,11 +1,12 @@
-"""Original typed SQL reached through public Dataset actions and real source batches."""
+"""Typed matching through public Dataset actions and real source batches."""
 import pytest
 import pyarrow as pa
 import pyarrow.csv as pacsv
 
 from demiflow import data
 from demiflow.execution import RunContext
-from demiflow.execution.hosts import datafusion as host
+from demiflow.execution.contracts.relational_region import TYPED_JOIN_SUFFIX
+from demiflow.operators import typed_join
 from demiflow.execution.seal.sealed_plans import load_sealed_plan
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
@@ -22,7 +23,7 @@ def csv_table(path, columns, rows):
 
 @pytest.mark.parametrize('how', ['inner', 'left', 'semi', 'anti'])
 @pytest.mark.parametrize('mixed', [False, True])
-def test_original_string_join_uses_raw_columns_after_structural_chain(tmp_path, monkeypatch, how, mixed):
+def test_string_join_uses_raw_columns_after_structural_chain(tmp_path, monkeypatch, how, mixed):
     import lance
     def build():
         left = csv_table(tmp_path/'left.csv', ['k','body','drop'],
@@ -36,25 +37,21 @@ def test_original_string_join_uses_raw_columns_after_structural_chain(tmp_path, 
         return left.join(right, on="key", right_on="j", how=how)
     from demiflow.execution.sources import arrow_payload
     monkeypatch.setattr(arrow_payload, 'fallback_row', lambda *a, **k: pytest.fail('qualified typed source lost original batch'))
-    queries = []
-    original = host.query_region_offsets
-    def query(sql, **kwargs):
-        assert 'ORDER BY' not in sql.upper()  # Ordinary join adds no business-key sort.
-        assert all(isinstance(value, pa.Table) for value in kwargs['tables'].values())
-        assert kwargs['tables']['lkeys'].column('k0').to_pylist() == ['x','','x','absent']
-        queries.append((sql, kwargs['key_functions']))
-        # Native hash output can vary between processes; only bounded occurrence
-        # offsets, including duplicate-key pairs, define the replay prefix.
-        return list(reversed(original(sql, **kwargs)))
-    monkeypatch.setattr(host, 'query_region_offsets', query)
+    selections = []
+    original = typed_join.typed_join_positions
+    def select(left, right, **kwargs):
+        assert len(left) == len(right) == 1
+        assert left[0].to_pylist() == ['x', '', 'x', 'absent']
+        selections.append(kwargs['how'])
+        return original(left, right, **kwargs)
+    monkeypatch.setattr(typed_join, 'typed_join_positions', select)
     with RunContext.start(tmp_path/'run', limits={'memory_bytes': 1<<30, 'max_row_bytes':8192,
                                                  'max_batch_bytes':65536}) as run, data.local_execution(
             workers=1, partitions=1, worker_mode='thread', memory_bytes=1<<30):
         rows = build().take_all()
         plan = load_sealed_plan(run.directory, 'action-1')['physical']
-        assert any(s.stage_id.endswith('-typed-join1') for s in plan.stages)
-    assert len(queries) == 1
-    assert len(queries[0][1]) == 1  # Canonicalize survivors, not both raw input columns.
+        assert any(stage.stage_id.endswith(TYPED_JOIN_SUFFIX) for stage in plan.stages)
+    assert selections == [how]
     expected = []
     for key, body in [('x','first'), ('','empty'), ('x','second'), ('absent','tail')]:
         matches = [r for j,r in [('x','a'), ('x','b'), ('','blank')] if j == key]
@@ -67,7 +64,7 @@ def test_original_string_join_uses_raw_columns_after_structural_chain(tmp_path, 
     assert rows == expected
 
 
-def test_fixed_typed_lance_join_keeps_original_sql_when_right_payload_exceeds_index(tmp_path, monkeypatch):
+def test_fixed_typed_lance_join_admits_keys_when_right_payload_exceeds_index(tmp_path, monkeypatch):
     import lance
     for name, keys in [('left', [1,1,2,None,123]), ('right', [2,1,1,3,4,None] + list(range(200,550)))]:
         columns = {'k':pa.array(keys, type=pa.int32()), name:list(range(len(keys)))}
@@ -76,17 +73,21 @@ def test_fixed_typed_lance_join_keeps_original_sql_when_right_payload_exceeds_in
         lance.write_dataset(pa.table(columns), str(tmp_path/name))
     from demiflow.execution.sources import arrow_payload
     monkeypatch.setattr(arrow_payload, 'fallback_row', lambda *a, **k: pytest.fail('qualified typed source lost original batch'))
-    queries = []
-    original = host.query_region_offsets
-    def query(sql, **kwargs):
-        queries.append(kwargs['key_functions'])
-        return original(sql, **kwargs)
-    monkeypatch.setattr(host, 'query_region_offsets', query)
+    selections = []
+    original = typed_join.typed_join_positions
+    def select(left, right, **kwargs):
+        assert len(left) == len(right) == 1
+        assert left[0].type == right[0].type == pa.int32()
+        result = original(left, right, **kwargs)
+        assert result is not None
+        selections.append(len(result[0]))
+        return result
+    monkeypatch.setattr(typed_join, 'typed_join_positions', select)
     with RunContext.start(tmp_path/'run', limits={'memory_bytes':1<<30,'max_row_bytes':8192,'max_batch_bytes':65536}), \
             data.local_execution(workers=1, partitions=1, worker_mode='thread', memory_bytes=1<<30):
         rows = data.read_lance(str(tmp_path/'left'), version=1).join(
             data.read_lance(str(tmp_path/'right'), version=1), on='k', how='left').take_all()
-    assert len(queries) == 1 and len(queries[0]) == 2
+    assert selections == [7]
     assert sorted((r['left'],r.get('right',-1)) for r in rows) == [(0,1),(0,2),(1,1),(1,2),(2,0),(3,-1),(4,-1)]
 
 
@@ -114,11 +115,12 @@ def test_typed_projection_preserves_schema_and_field_metadata_at_both_public_ter
 
 @pytest.mark.parametrize('reason', ['udf', 'native_grant'])
 def test_typed_join_ineligible_conditions_keep_the_original_input(tmp_path, monkeypatch, reason):
-    def no_sql(*args, **kwargs):
-        pytest.fail('ineligible join requested SQL')
-    monkeypatch.setattr(host, 'query_region_offsets', no_sql)
-    grant = 128 << 20 if reason == 'native_grant' else 1 << 30
-    with RunContext.start(tmp_path/'run', limits={'memory_bytes':grant}), data.local_execution(
+    def no_typed_match(*args, **kwargs):
+        pytest.fail('ineligible join requested a typed match')
+    monkeypatch.setattr(typed_join, 'typed_join_positions', no_typed_match)
+    grant = 32 << 20 if reason == 'native_grant' else 1 << 30
+    with RunContext.start(tmp_path/'run', limits={'memory_bytes':grant, 'max_row_bytes':8192,
+                                                 'max_batch_bytes':65536}), data.local_execution(
             workers=1, partitions=1, worker_mode='thread', memory_bytes=grant):
         left = csv_table(tmp_path/'left.csv', ['k','v'], [('a','1'),('b','2'),('a','3')])
         right = csv_table(tmp_path/'right.csv', ['k','r'], [('a','4')])
@@ -128,7 +130,7 @@ def test_typed_join_ineligible_conditions_keep_the_original_input(tmp_path, monk
     assert sorted(rows, key=lambda row:row['v']) == [{'k':'a','v':'1','r':'4'}, {'k':'a','v':'3','r':'4'}]
 
 
-def test_typed_join_completed_resume_does_not_scan_or_run_sql(tmp_path, monkeypatch):
+def test_typed_join_completed_resume_does_not_scan_or_match(tmp_path, monkeypatch):
     left_path, right_path = tmp_path/'left.csv', tmp_path/'right.csv'
     csv_table(left_path, ['k','v'], [('x','a'), ('x','b'), ('z','c')])
     csv_table(right_path, ['k','r'], [('x','c')])
@@ -148,7 +150,7 @@ def test_typed_join_completed_resume_does_not_scan_or_run_sql(tmp_path, monkeypa
             raise Interrupted()
     def forbidden(*args, **kwargs):
         pytest.fail('completed result re-executed')
-    monkeypatch.setattr(host, 'query_region_offsets', forbidden)
+    monkeypatch.setattr(typed_join, 'typed_join_positions', forbidden)
     monkeypatch.setattr(pacsv, 'open_csv', forbidden)
     with RunContext.resume(ref) as run, data.local_execution(workers=1, partitions=1, worker_mode='thread', memory_bytes=1<<30):
         assert build().take_all() == expected
@@ -242,30 +244,41 @@ def test_csv_shared_batch_cursor_and_projection_keep_authenticated_occurrences(t
 def test_typed_join_output_bound_falls_back_on_the_same_finite_inputs(tmp_path, monkeypatch):
     opened = []
     original = pacsv.open_csv
+    selections = []
+    original_match = typed_join.typed_join_positions
+
     def opening(*args, **kwargs):
         opened.append(args[0])
         return original(*args, **kwargs)
+
+    def constrained(*args, **kwargs):
+        assert kwargs['retained_bytes'] < kwargs['max_resident_bytes']
+        kwargs['max_resident_bytes'] = kwargs['retained_bytes']
+        result = original_match(*args, **kwargs)
+        selections.append(result)
+        return result
+
     monkeypatch.setattr(pacsv, 'open_csv', opening)
-    monkeypatch.setattr(host, 'query_region_offsets', lambda *a, **k: pytest.fail('unbounded pairs reached SQL'))
+    monkeypatch.setattr(typed_join, 'typed_join_positions', constrained)
     with RunContext.start(tmp_path/'run', limits={'memory_bytes':1<<30}), data.local_execution(
             workers=1, partitions=1, worker_mode='thread', memory_bytes=1<<30):
         left = csv_table(tmp_path/'left.csv', ['k'], [('left'+str(i),) for i in range(300)])
         right = csv_table(tmp_path/'right.csv', ['k'], [('right'+str(i),) for i in range(300)])
         assert left.join(right, on='k').take_all() == []
     assert len(opened) == 2
+    assert selections == [None]
 
 
-def test_typed_join_sql_failure_is_not_retried_through_a_second_algorithm(tmp_path, monkeypatch):
+def test_typed_join_failure_is_not_retried_through_a_second_algorithm(tmp_path, monkeypatch):
     from demiflow.execution.kernels import join_spool
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     calls = []
-    original = host.query_region_offsets
-    def failing(sql, **kwargs):
-        calls.append(sql)
-        return original('SELECT absent_column FROM lkeys', **kwargs)
-    monkeypatch.setattr(host, 'query_region_offsets', failing)
-    monkeypatch.setattr(join_spool, 'join_pairs', lambda *a, **k: pytest.fail('SQL failure retried'))
-    with pytest.raises(DataflowError, match='absent_column'):
+    def failing(*args, **kwargs):
+        calls.append(kwargs['how'])
+        raise DataflowError('INTERNAL_PROTOCOL', 'injected typed matching failure')
+    monkeypatch.setattr(typed_join, 'typed_join_positions', failing)
+    monkeypatch.setattr(join_spool, 'join_pairs', lambda *a, **k: pytest.fail('typed matching failure retried'))
+    with pytest.raises(DataflowError, match='injected typed matching failure'):
         with RunContext.start(tmp_path/'run', limits={'memory_bytes':1<<30}) as run, data.local_execution(
                 workers=1, partitions=1, worker_mode='thread', memory_bytes=1<<30):
             left = csv_table(tmp_path/'left.csv', ['k'], [('x',)])
@@ -275,4 +288,4 @@ def test_typed_join_sql_failure_is_not_retried_through_a_second_algorithm(tmp_pa
             except DataflowError:
                 assert not run.journal.execution_commits('action-1')
                 raise
-    assert len(calls) == 1
+    assert calls == ['inner']

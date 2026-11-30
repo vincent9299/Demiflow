@@ -806,10 +806,11 @@ class DataflowExecution:
         # carrier. Continuing execution does: prepare retained the sealed
         # policy, while services/hosts were assembled for the current request.
         # Never start those hosts under another provider's physical contract.
-        from ..contracts.relational_region import KEY_SQL_SUFFIX
-        if any(stage.stage_id.endswith(KEY_SQL_SUFFIX) for stage in self._physical.stages):
+        from ..contracts.relational_region import KEY_SQL_SUFFIX, SQL_PREFIX, TYPED_JOIN_SQL_SUFFIX
+        if any(stage.stage_id.startswith(SQL_PREFIX) or stage.stage_id.endswith((KEY_SQL_SUFFIX, TYPED_JOIN_SQL_SUFFIX))
+               for stage in self._physical.stages):
             raise DataflowError('INCOMPATIBLE_HISTORY',
-                                'This action requires retired SQL key selection. Start a new run to compute more rows.')
+                                'This action requires retired SQL matching. Start a new run to compute more rows.')
         if self._unverified_business_import is not None:
             raise DataflowError('INCOMPATIBLE_HISTORY',
                                 'Original seal cannot verify a project import. Start a new run to compute more rows.',

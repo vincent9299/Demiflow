@@ -529,13 +529,9 @@ def make_runtime_services(assignment: WorkerAssignment, *, transport: "ControlTr
             guard.check()
             transport.check_stop()
             journal.check_lease()
-        from demiflow.execution.contracts.relational_region import needs_native_offsets
-        query_region_offsets = None
-        if any(needs_native_offsets(stage) for stage in assignment.stages):
-            from demiflow.execution.hosts.datafusion import query_region_offsets
         return RuntimeServices(store=store, journal=journal, bounds=bounds, assignment=assignment,
                                clock_ms=lambda: int(time.time() * 1000), check_stop=check_stop,
-                               constants=constants, programs=programs, query_region_offsets=query_region_offsets,
+                               constants=constants, programs=programs,
                                peer_bind_host=peer_bind_host)
     except BaseException as failure:
         try:

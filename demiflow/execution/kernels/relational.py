@@ -47,23 +47,22 @@ def _program(services: RuntimeServices, key: str, kind: str) -> Any:
 
 def typed_join_pairs(left, right, *, spec, services, retained_key):
     """Compute with raw declared key columns; finite ports keep the fallback input."""
-    from demiflow.execution.contracts.relational_region import TYPED_JOIN_SUFFIX, SQL_CHILD_RSS, SQL_PARENT_WINDOW
+    from demiflow.execution.contracts.relational_region import TYPED_JOIN_SUFFIX, TYPED_JOIN_WINDOW
     from demiflow.execution.contracts.record_codec import ARROW_MEDIA_TYPES
     from demiflow.execution.storage.arrow_payload import batch_cache
-    from demiflow.operators.relational_sql import query_typed_join, json_key_type
+    from demiflow.operators.typed_join import supports_typed_join_key, typed_join_positions
     if not any(s.stage_id.endswith(TYPED_JOIN_SUFFIX) for s in services.assignment.stages):
         return None
-    if services.query_region_offsets is None:
-        raise _err('UNSUPPORTED_CAPABILITY', 'sealed typed join requires its SQL host')
     import pyarrow as pa
-    window = min(SQL_PARENT_WINDOW // 4, SQL_CHILD_RSS // 16)
+    workspace = min(TYPED_JOIN_WINDOW, services.bounds.max_resident_bytes)
+    window = workspace // 4
     columns = (tuple(spec.configuration['on']), tuple(spec.configuration.get('right_on') or spec.configuration['on']))
-    tables, inputs, types = {}, [], None
+    key_inputs, inputs, types = [], [], None
     retained = 4096
     cache = batch_cache(services.store, services.bounds, assignment=getattr(services, 'assignment', None))
     from demiflow.execution.storage.record_schema import RecordSchemas
     schemas = RecordSchemas(services)
-    for name, port, fields in zip(('lkeys', 'rkeys'), (left, right), columns):
+    for port, fields in zip((left, right), columns, strict=True):
         scan = port.within_offset_budget(window // 2048)
         if scan is None:
             return None
@@ -111,7 +110,7 @@ def typed_join_pairs(left, right, *, spec, services, retained_key):
                     del row
                 if types is None:
                     types = declared
-                if declared != types or not all(json_key_type(t) for t in declared):
+                if declared != types or not all(supports_typed_join_key(t) for t in declared):
                     return None
                 records.append(record)
             flush()
@@ -121,16 +120,14 @@ def typed_join_pairs(left, right, *, spec, services, retained_key):
         if not records:
             # Keep empty-source error/typing behavior on the original path.
             return None
-        arrays = [pa.chunked_array(parts, type=dtype) for parts, dtype in zip(chunks, types)]
-        arrays.append(pa.chunked_array([pa.array(range(len(records)), type=pa.int64())]))
-        tables[name] = pa.table(arrays, names=[*('k' + str(i) for i in range(len(fields))), 'off'])
-    pairs = query_typed_join(tables, types, how=spec.configuration.get('how', 'inner'),
-        left_count=len(inputs[0]), right_count=len(inputs[1]), retained=retained,
-        query=services.query_region_offsets, check_stop=services.check_stop)
-    if pairs is None:
+        key_inputs.append(tuple(pa.chunked_array(parts, type=dtype) for parts, dtype in zip(chunks, types, strict=True)))
+    selection = typed_join_positions(*key_inputs, how=spec.configuration.get('how', 'inner'),
+        max_resident_bytes=workspace, retained_bytes=retained, check_stop=services.check_stop)
+    if selection is None:
         return None
+    pairs, peak = selection
     services.check_stop()
-    retained_key(retained + len(pairs) * 256)
+    retained_key(peak)
     def output():
         try:
             for li, ri in pairs:

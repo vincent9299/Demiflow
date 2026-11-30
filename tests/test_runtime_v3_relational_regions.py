@@ -265,11 +265,11 @@ def test_group_after_left_join_keeps_composite_null_groups_and_typed_keys(tmp_pa
         ('s',1,'third'), (None,1,'first'), (None,2,'second')]
 
 
-def test_fixed_three_way_join_selects_sql_only_under_its_actual_stage_grant(tmp_path, monkeypatch, record_property):
+def test_fixed_three_way_join_selects_native_offsets_under_its_stage_grant(tmp_path, monkeypatch, record_property):
     import lance
     import pyarrow as pa
     from demiflow.execution.hosts import datafusion as host
-    from demiflow.execution.contracts.relational_region import SQL_CHILD_RSS, SQL_PARENT_WINDOW, interpret_region
+    from demiflow.execution.contracts.relational_region import OFFSET_WINDOW, interpret_region
     from _native_relational_fixtures import native_region_evidence
 
     # Duplicates on both joins, a null, and an unmatched nullable right side.
@@ -279,18 +279,13 @@ def test_fixed_three_way_join_selects_sql_only_under_its_actual_stage_grant(tmp_
         ('b', [{'j':i,'v':i+100} for i in range(48)] + [{'j':7,'v':1070}]),
         ('c', [{'j':i,'v':i+200} for i in range(47)] + [{'j':7,'v':2070}])):
         lance.write_dataset(pa.Table.from_pylist(rows), str(tmp_path/name))
-    processes, queries, selections = [], [], []
-    old_start, obtain = host._start_sql_worker, host.query_region_offsets
-    def start(*args):
-        child = old_start(*args)
-        processes.append(child)
-        return child
-    def query(sql, **kw):
-        result = obtain(sql, **kw)
-        queries.append((sql, [len(t) for t in kw['tables'].values()], len(result), kw['rss_bytes']))
-        return result
-    monkeypatch.setattr(host, '_start_sql_worker', start)
-    monkeypatch.setattr(host, 'query_region_offsets', query)
+    selections = []
+
+    def unexpected_sql(*args, **kwargs):
+        pytest.fail('public three-way join launched a SQL process')
+
+    monkeypatch.setattr(host, '_start_sql_worker', unexpected_sql)
+    monkeypatch.setattr(host, 'query_region_offsets', unexpected_sql)
     from demiflow.operators.relational_region import RegionSpool as _RegionSpool
     from collections import Counter
     reads, observed = Counter(), []
@@ -303,7 +298,7 @@ def test_fixed_three_way_join_selects_sql_only_under_its_actual_stage_grant(tmp_
         return raw_header(self, offset)
     monkeypatch.setattr(_RegionSpool, 'key', count_key)
     monkeypatch.setattr(_RegionSpool, 'header', count_header)
-    for grant in (128, 1024):
+    for grant in (32, 1024):
         reads.clear()
         limits = {'memory_bytes': grant << 20, 'max_row_bytes':65536, 'max_batch_bytes':1 << 20}
         with RunContext.start(tmp_path/str(grant), limits=limits), data.local_execution(
@@ -315,23 +310,22 @@ def test_fixed_three_way_join_selects_sql_only_under_its_actual_stage_grant(tmp_
             graph, physical, counters = native_region_evidence(local)
         stage = next(s for s in physical.stages if s.stage_id.startswith('relational-v1-'))
         selected = interpret_region(graph, stage)
-        assert selected.sql_offsets == (grant == 1024)
-        if selected.sql_offsets:
-            assert stage.resident_bytes >= SQL_CHILD_RSS + SQL_PARENT_WINDOW
-            assert counters[0]['offset_sql_queries'] == 1
-            assert counters[0]['offset_sql_pairs'] == 50 + len(rows)
+        assert not selected.sql_offsets
+        assert selected.native_offsets == (grant == 1024)
+        if selected.native_offsets:
+            assert stage.resident_bytes >= OFFSET_WINDOW
+            assert counters[0]['native_offset_regions'] == 1
+            assert counters[0]['native_offset_inputs'] == 146
+            assert counters[0]['native_offset_pairs'] == 50 + len(rows)
         observed.append(reads.copy())
         selections.append(rows)
-        assert len(queries) == len(processes) == int(selected.sql_offsets)
-    for index, strategy in enumerate(('bounded_hash', 'offset_sql')):
+    for index, strategy in enumerate(('bounded_hash', 'native_offsets')):
         for kind, count in observed[index].items():
             record_property(strategy + '_' + kind, count)
     assert observed[1]['keys'] < observed[0]['keys']
     assert observed[1]['headers'] < observed[0]['headers']
     assert selections[0] == selections[1]
     assert len(selections[0]) == 52
-    assert len(queries) == 1 and queries[0][1:] == ([49,49,48],102,SQL_CHILD_RSS)
-    assert queries[0][0].count('JOIN') == 2 and processes[0].returncode == 0
 
 
 def test_skewed_bucket_refuses_unbounded_native_sort_before_spawning(tmp_path, monkeypatch):
@@ -362,29 +356,30 @@ def test_skewed_bucket_refuses_unbounded_native_sort_before_spawning(tmp_path, m
         assert a.join(b,on='k',how='left').join(c,on='k',how='left').take_all() == [
             {'k':keys[0],'a':i} for i in range(34)]
         _, _, counters = native_region_evidence(local)
-        assert counters[0]['offset_sql_queries'] == 0
+        assert counters[0]['native_offset_regions'] == 0
 
 
-def test_public_join_propagates_overflow_after_sql_started(tmp_path, monkeypatch):
+def test_public_join_propagates_native_offset_failure_without_replaying(tmp_path, monkeypatch):
     import lance
     import pyarrow as pa
     import pytest
-    from demiflow.execution.hosts import datafusion
+    from demiflow.execution.kernels import relational_region as runtime_region
     from demiflow.operators import relational_region
 
     for name in ('a', 'b', 'c'):
         lance.write_dataset(pa.table({'k': [3, 6, 9], name: [1, 2, 3]}), str(tmp_path / name))
-    original = datafusion.query_region_offsets
     launched = []
-    def reduce_output_budget(sql, **kwargs):
+
+    def fail_offset_selection(*args, **kwargs):
         launched.append(True)
-        kwargs['max_pairs'] = 0
-        return original(sql, **kwargs)
+        raise DataflowError('BUDGET_EXCEEDED', 'injected native offset failure')
+
     def unexpected_hash(*args, **kwargs):
-        pytest.fail('SQL has started; replaying the action with hash join is invalid')
-    monkeypatch.setattr(datafusion, 'query_region_offsets', reduce_output_budget)
+        pytest.fail('failed offset selection replayed through hash join')
+
+    monkeypatch.setattr(runtime_region, 'select_offsets', fail_offset_selection)
     monkeypatch.setattr(relational_region, 'hash_join_pairs', unexpected_hash)
-    with pytest.raises(DataflowError, match='more offset pairs than admitted'):
+    with pytest.raises(DataflowError, match='injected native offset failure'):
         with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 1 << 30,
                 'max_row_bytes': 65536, 'max_batch_bytes': 1 << 20}) as run, data.local_execution(
                 workers=2, partitions=2, worker_mode='thread', memory_bytes=1 << 30):
