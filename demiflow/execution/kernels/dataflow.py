@@ -249,10 +249,10 @@ def invoke_unary(
     else:
         row = _materialize_row(record, store=services.store, bounds=services.bounds, assignment=getattr(services, 'assignment', None))
 
-    def output_record(*args, **kwargs):
+    def output_record(*args, material_refs=record.material_refs, **kwargs):
         current = state_bytes() if state_bytes else 0
         retained = input_bytes + current if low_memory or state_bytes is not None else None
-        return _output_record(*args, **kwargs, retained=retained, material_refs=record.material_refs)
+        return _output_record(*args, **kwargs, retained=retained, material_refs=material_refs)
 
     position = record.source_position
     sequence = record.sequence
@@ -322,6 +322,15 @@ def invoke_unary(
         finally:
             if observe is not None:
                 observe(time.perf_counter_ns() - started, miss)
+        from demiflow.execution.contracts.dataflow import MaterialOutput
+        materials = record.material_refs
+        if cfg.get('material_output'):
+            if type(result) is not MaterialOutput:
+                raise _err('INVALID_CONTRACT', 'Sealed adapter did not supply its typed material result')
+            materials = tuple(dict.fromkeys((*materials, *result.material_refs)))
+            result = result.value
+        elif type(result) is MaterialOutput:
+            raise _err('INVALID_CONTRACT', 'Ordinary callback cannot attach runtime materials')
         if (position.get('queue_delivery_ref') and position.get('queue_delivery_kind') != 'producer'
                 and not isinstance(result, Mapping)):
             from demiflow.execution.contracts.recovery_contract import RecoveryContractError
@@ -340,7 +349,7 @@ def invoke_unary(
             from demiflow.operators.arrow_batches import async_map_row
             out_row = async_map_row(out_row)
             child = record.record_id if index == 0 else _hash_id([RECORD_DOMAIN, record.record_id, _occurrence(spec), index])
-            out = output_record(child, position, out_row, sequence, services)
+            out = output_record(child, position, out_row, sequence, services, material_refs=materials)
             budget.charge(out)
             yield out
     elif kind == "SelectColumnsOp":

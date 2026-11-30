@@ -109,7 +109,7 @@ class RawBudget:
         now = getattr(self.store,'database_time',None)
         return now(db) if now else time.time()
 
-    def start_attempt(self):
+    def start_attempt(self, *, reserve_released=False):
         with self._guard() as db:
             self.run.check_stop()
             row = db.execute('SELECT deadline FROM runtime_raw_scopes WHERE scope_id=?',(self.scope_id,)).fetchone()
@@ -123,7 +123,7 @@ class RawBudget:
             bound=min(declaration['request'].get('expected_size',self.policy.max_object_bytes),self.policy.max_object_bytes)
             previous=db.execute('SELECT disk_closed FROM runtime_raw_attempts WHERE scope_id=? AND attempt=?',(self.scope_id,n-1)).fetchone()
             current_owner=db.execute('SELECT owner FROM runtime_raw_scopes WHERE scope_id=?',(self.scope_id,)).fetchone()[0]
-            if previous is not None and not previous[0]:
+            if previous is not None and (not previous[0] or reserve_released):
                 # An interrupted writer may still occupy its complete grant.
                 # A replacement attempt never spends that grant a second time.
                 budget_delta(db,'output_admission_bytes',bound,self.run.limits['max_output_bytes'])
@@ -251,6 +251,7 @@ class ResourceBudgetAuthority:
             raise DataflowError('INVALID_CONTRACT', 'Invalid resource budget plan revision')
         self.scope_id, self.plan_revision = scope_id, plan_revision
         self._run = action.context
+        self._store = store
         self._declarations = dict(declarations)
         root = self._run.directory / '.dataflow-store'
         if store.root != root:
@@ -320,14 +321,12 @@ class ResourceBudgetAuthority:
         if step == 'totals':
             return budget.totals()
         if step == 'release_storage':
-            staged = db.execute('SELECT owner FROM runtime_raw_attempts WHERE scope_id=? AND attempt=?',
+            staged = db.execute('SELECT owner,disk_bytes,disk_closed FROM runtime_raw_attempts WHERE scope_id=? AND attempt=?',
                                 (scope, options['attempt'])).fetchone()
             if (staged is None or staged[0] != budget.owner
                     or options['stage_id'] != self._stage_id(budget, options['attempt'])):
                 raise DataflowError('FENCED', 'Resource budget staging identity differs')
-            # The original storage owner must record a matching closed staging
-            # inode first. This branch has no such adapter in the current wire.
-            raise DataflowError('UNKNOWN_EFFECT', 'Staging closure is unproven; retain its granted storage')
+            return self._release_storage(budget, db, options, staged)
         attempt = db.execute('SELECT attempt,grant_no,granted,requests,finalized,owner '
                              'FROM runtime_raw_attempts WHERE scope_id=? ORDER BY attempt DESC LIMIT 1',
                              (scope,)).fetchone()
@@ -336,7 +335,7 @@ class ResourceBudgetAuthority:
                 raise DataflowError('FENCED', 'Resource budget attempt sequence differs')
             if attempt is not None and not attempt[4]:
                 raise DataflowError('UNKNOWN_EFFECT', 'Previous transfer has no confirmed drain')
-            result = budget.start_attempt()
+            result = budget.start_attempt(reserve_released=True)
             if result is None:
                 raise DataflowError('BUDGET_EXCEEDED', 'Resource budget attempt window is exhausted')
             number, remaining = result
@@ -360,6 +359,27 @@ class ResourceBudgetAuthority:
     @staticmethod
     def _stage_id(budget, attempt):
         return identity(['resource-budget-stage-v1', budget.scope_id, attempt, budget.owner])
+
+    def _release_storage(self, budget, db, options, staged):
+        stage_id = options['stage_id']
+        settlement = self._run.journal.staging_settlement_in_transaction(db, stage_id)
+        kept = self._store.closed_staging_bytes(stage_id, settlement)
+        if kept is None:
+            raise DataflowError('UNKNOWN_EFFECT', 'Staging closure is unproven; retain its granted storage')
+        _, reserved, closed = staged
+        if not closed:
+            if kept > reserved:
+                raise DataflowError('INVALID_CONTRACT', 'Settled artifact exceeds the original storage window')
+            limits = self._run.limits
+            budget_delta(db, 'raw_disk_bytes', -reserved, limits['max_scratch_bytes'])
+            budget_delta(db, 'output_admission_bytes', kept-reserved, limits['max_output_bytes'])
+            if kept:
+                budget_delta(db, 'output_bytes', kept, limits['max_output_bytes'])
+            db.execute('UPDATE runtime_raw_scopes SET disk=disk-?,retained=COALESCE(retained,0)+? WHERE scope_id=?',
+                       (reserved, kept, budget.scope_id))
+            db.execute('UPDATE runtime_raw_attempts SET disk_bytes=0,disk_closed=1 WHERE scope_id=? AND attempt=?',
+                       (budget.scope_id, options['attempt']))
+        return {'released': True, 'stored_bytes': kept}
 
     def _extend(self, budget, db, attempt, options):
         declaration = budget.policy

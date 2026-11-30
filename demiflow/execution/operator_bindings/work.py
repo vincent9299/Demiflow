@@ -29,6 +29,14 @@ def bind_work(instance, spec: KernelSpec, *, occurrence: str, services: RuntimeS
     from demiflow.execution.operator_bindings.dataflow_search import NativeSearchCall
     import sys
 
+    budget = spec.configuration.get('resource_budget')
+    if budget is not None:
+        from demiflow.execution.operator_bindings.dataflow_fetch import FetchCall
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        if type(instance) is not FetchCall or not spec.configuration.get('material_output'):
+            raise DataflowError('FENCED', 'Sealed budget has no matching bound sender adapter')
+        instance.bind(services, occurrence, budget)
+
     # A sealed legacy writer has already loaded its implementation. Binding an
     # ordinary callable should leave the publication stack unloaded.
     stream_lance = sys.modules.get('demiflow.execution.native_queue.dataflow_stream_lance')

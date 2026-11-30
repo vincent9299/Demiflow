@@ -765,6 +765,30 @@ class Dataset:
             bindings={"column": column})
         return self.map_async(actor, concurrency=concurrency, queue_depth=queue_depth, label=label, execution='thread')
 
+    @_flow_api('map_fetch', datasets=('self',), execution='stream', effects=('network',))
+    def map_fetch(self, *, request='request', output='result', policy=None,
+                  layout='reference', max_bytes=8 * 1024**2, concurrency=4, queue_depth=None,
+                  label='map_fetch', node_concurrency=None, concurrency_group=None, request_policy=None):
+        """Fetch into an ordinary result row backed by the run's artifact store."""
+        from demiflow.collect.raw_contract import fetch_policy, integer
+        from demiflow.execution.operator_bindings.dataflow_fetch import FetchDeclaration, FetchFactory
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        from demiflow.execution.contracts.recovery_contract import identifier
+
+        if layout != 'reference':
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'map_fetch currently supports the reference layout')
+        if request_policy is not None:
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'map_fetch request_policy requires an authenticated sender share port')
+        if node_concurrency is not None or concurrency_group is not None:
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'map_fetch currently uses its whole worker concurrency limit')
+        integer(max_bytes, 'max_bytes', 1, 2**63-1)
+        identifier(label)
+        plan = FetchDeclaration(request, output, fetch_policy(policy), concurrency)
+        depth = concurrency if queue_depth is None else integer(queue_depth, 'queue_depth', 1, 256)
+        operation = AsyncMapOp(CallableSpec.create(FetchFactory, fn_constructor_args=(plan,)),
+                               concurrency, depth, (), label)
+        return Dataset(self._source, self._plan.append(operation), self._executor, self._stages)
+
     @_flow_api('fetch',datasets=('self',),execution='stream',effects=('network','objects'),
                normalize=_fetch_flow.normalize_fetch,resource_references=_fetch_flow.fetch_resources,
                analyze=_fetch_flow.analyze_fetch)

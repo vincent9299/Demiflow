@@ -6,15 +6,15 @@ reconciler can remove; it never leaves an uncharged native temporary directory.
 """
 import os
 
-from demiflow.execution.contracts.dataflow import ArtifactCommand
+from demiflow.execution.contracts.dataflow import ArtifactCommand, ArtifactRef
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.storage.staging import StagingLease, staging_paths
-from demiflow.execution.storage.objects import _sync_directory
+from demiflow.execution.storage.objects import _file_digest, _sync_directory
 from demiflow.execution.contracts.recovery_contract import identity, RecoveryContractError
 
 
 class KernelScratch:
-    def __init__(self, store, *, max_bytes, max_io_bytes):
+    def __init__(self, store, *, max_bytes, max_io_bytes, stage_id=None):
         if type(max_bytes) is not int or max_bytes <= 0 or type(max_io_bytes) is not int or max_io_bytes <= 0:
             raise ValueError('Scratch limits must be positive integers')
         if store._readonly:
@@ -27,8 +27,9 @@ class KernelScratch:
         self.lease = None
         self.begun = False
         self._file_slots = None
-        self.operation = store._staging_operation()
+        self.operation = store._staging_operation() if stage_id is None else stage_id
         self.owner, self.path = staging_paths(store.root, store.store_id, self.operation)
+        self._promoting = False
 
     def __enter__(self):
         self._file_slots = self.store.file_slots(self.store.SCRATCH_FILES)
@@ -109,12 +110,34 @@ class KernelScratch:
         self.write_at(start, raw)
         return start
 
+    def promote(self, *, digest, media_type):
+        """Hand the exact staged inode to the existing immutable publication path."""
+        self._check(0, 0)
+        os.fsync(self.fd)
+        ref = ArtifactRef(digest, self.size, self.store.store_id, digest, media_type)
+        if _file_digest(self.path, max_bytes=self.size) != digest:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Staged bytes differ from the verified response')
+        self.store.require_file_slots(self.store.READ_FILES)
+        os.close(self.fd)
+        self.fd = None
+        self._promoting = True
+        try:
+            self.store._publish_staged(self.operation, self.path, ref)
+            self.lease.remove()
+            return ref
+        finally:
+            self.lease.close()
+            self.lease = None
+            self._release_file_slots()
+
     def close_local(self):
         """Close physical ownership after control shutdown; driver reconciles.
 
         No refund is claimed here. The original journal row and owner inode stay
         available for the driver's bounded lease-proven reconciliation.
         """
+        if self._promoting:
+            return
         try:
             if self.fd is not None:
                 os.close(self.fd)
@@ -128,6 +151,8 @@ class KernelScratch:
             self._release_file_slots()
 
     def __exit__(self, kind, value, traceback):
+        if self._promoting:
+            return
         try:
             if self.fd is not None:
                 os.close(self.fd)

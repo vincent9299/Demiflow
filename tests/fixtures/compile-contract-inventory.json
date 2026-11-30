@@ -354,6 +354,9 @@
    "managed_http_service_digest": [
     "execution/operator_bindings/dataflow_prompt_service.py"
    ],
+   "material_output": [
+    "execution/operator_bindings/work.py"
+   ],
    "max_batch": [
     "execution/journal/dataflow_authority.py",
     "execution/kernels/operator.py",
@@ -478,6 +481,10 @@
    ],
    "reducer_kwargs": [
     "execution/kernels/relational.py"
+   ],
+   "resource_budget": [
+    "execution/action_driver/dataflow.py",
+    "execution/operator_bindings/work.py"
    ],
    "response_format": [
     "execution/operator_bindings/dataflow_models.py"

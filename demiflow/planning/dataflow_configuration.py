@@ -147,6 +147,8 @@ PREDICTION_KEYS = {key.name: key for key in (
 
 COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     *PREDICTION_KEYS.values(),
+    _key('resource_budget', 'lowering', _mapping, 'sealed cumulative sender admission'),
+    _key('material_output', 'lowering', _true, 'trusted adapter emits the common material sidecar'),
     _key('occurrence_id', 'capture', _text, 'the occurrence this kernel was captured as; equals the node identity'),
     _key('program', 'capture', _text, 'the occurrence whose sealed program this transform runs; equals the node identity'),
     _key('reducer_program', 'capture', _text, 'the occurrence whose sealed reducer a reduce node folds with'),

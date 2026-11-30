@@ -265,10 +265,23 @@ class RunArtifactStore:
     def _staging_operation(self) -> str:
         return secrets.token_hex(32)
 
-    def scratch(self, *, max_bytes, max_io_bytes):
+    def scratch(self, *, max_bytes, max_io_bytes, stage_id=None):
         """Borrow bounded random-access scratch from this store's authority."""
         from demiflow.execution.storage.scratch import KernelScratch
-        return KernelScratch(self, max_bytes=max_bytes, max_io_bytes=max_io_bytes)
+        return KernelScratch(self, max_bytes=max_bytes, max_io_bytes=max_io_bytes, stage_id=stage_id)
+
+    def object_uri(self, ref: ArtifactRef) -> str:
+        """Local business locator for an already authenticated run artifact."""
+        return self._object_path(ref).as_uri()
+
+    def closed_staging_bytes(self, stage_id, settlement):
+        from .lease import shared_access
+        from .staging import closed_staging_bytes
+        try:
+            with shared_access(self._root, self._lease_identity, require_protocol=self._protocol_required):
+                return closed_staging_bytes(self._root, self.store_id, stage_id, settlement)
+        except (OSError, DataflowError):
+            return None
 
     def put(self, chunks: Iterator[bytes], *, max_bytes: int, media_type: str) -> ArtifactRef:
         from .lease import shared_access
@@ -304,7 +317,6 @@ class RunArtifactStore:
         begun = settled = prepared = False
         digest = hashlib.sha256()
         size = 0
-        published = False
         try:
             try:
                 self._journal.artifact(ArtifactCommand(operation_id, 'begin_staging', None, self.store_id, reserved))
@@ -345,30 +357,8 @@ class RunArtifactStore:
             ref = ArtifactRef(digest=hex_digest, size_bytes=size, store_id=self.store_id,
                               key=hex_digest, media_type=media_type)
             prepared = True  # An unknown prepare/publication reply must keep its charge.
-            self._journal.artifact(ArtifactCommand(identity([operation_id, 'prepare']),
-                'prepare_staging', ref, operation_id, size))
-            target = self._objects / hex_digest
-            _no_symlink(target)
-            if target.exists():
-                if target.is_symlink():
-                    raise DataflowError("INVALID_CONTRACT", "artifact target is a symlink")
-                if target.stat().st_size != size or _file_digest(target, max_bytes=size) != hex_digest:
-                    raise DataflowError("INVALID_CONTRACT", "content digest collision on publish")
-            else:
-                try:
-                    os.link(staging, target)
-                except FileExistsError:
-                    if target.stat().st_size != size or _file_digest(target, max_bytes=size) != hex_digest:
-                        raise DataflowError("INVALID_CONTRACT", "content digest collision on publish")
-            published = True
-            _sync_directory(self._objects)
-            # A deduplicated temporary still occupies a separate inode until
-            # unlink. Release that physical ownership before refunding budget.
-            staging.unlink()
-            _sync_directory(self._staging)
-            staging = None  # Already removed durably before refunding its staging space.
-            self._journal.artifact(ArtifactCommand(identity([operation_id, 'settle']),
-                'settle_staging', ref, operation_id, size))
+            self._publish_staged(operation_id, staging, ref)
+            staging = None
             settled = True
             return ref
         finally:
@@ -376,7 +366,7 @@ class RunArtifactStore:
                 if staging is not None:
                     staging.unlink(missing_ok=True)
                     _sync_directory(self._staging)
-                if begun and not published and not prepared:
+                if begun and not prepared:
                     try:
                         self._journal.artifact(ArtifactCommand(identity([operation_id, 'release']),
                             'release_staging', None, operation_id, 0))
@@ -389,6 +379,27 @@ class RunArtifactStore:
                     lease.remove()
             finally:
                 lease.close()
+
+    def _publish_staged(self, operation_id, staging, ref):
+        """Publish the already fsynced, admitted staged inode through the original authority."""
+        from .staging import staging_paths
+        if staging != staging_paths(self._root, self.store_id, operation_id)[1]:
+            raise DataflowError('FENCED', 'Artifact publication differs from the owned staging path')
+        self._journal.artifact(ArtifactCommand(identity([operation_id, 'prepare']),
+            'prepare_staging', ref, operation_id, ref.size_bytes))
+        target = self._object_path(ref)
+        try:
+            os.link(staging, target)
+        except FileExistsError:
+            _no_symlink(target)
+            if (target.stat().st_size != ref.size_bytes
+                    or _file_digest(target, max_bytes=ref.size_bytes) != ref.digest):
+                raise DataflowError('INVALID_CONTRACT', 'content digest collision on publish')
+        _sync_directory(self._objects)
+        staging.unlink()
+        _sync_directory(self._staging)
+        self._journal.artifact(ArtifactCommand(identity([operation_id, 'settle']),
+            'settle_staging', ref, operation_id, ref.size_bytes))
 
     def read(self, ref: ArtifactRef, *, max_bytes: int, chunk_bytes: int | None = None) -> Iterator[bytes]:
         from .lease import shared_access

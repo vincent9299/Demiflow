@@ -76,6 +76,7 @@ _VARIANT_TRAITS: Mapping[str, tuple[str, str, str, bool]] = MappingProxyType({
     "producer": ("adapter", "journaled", "io", False),
     "search": ("adapter", "journaled", "io", False),
     "stream_write": ("adapter", "journaled", "io", False),
+    "resource_material_output": ("none", "journaled", "io", False),
 })
 _ORDERING_KINDS = kinds_with("global_ordering")
 _FINITE_COMPLETE_KINDS = kinds_with("finite_complete")
@@ -370,7 +371,7 @@ def compile_kernel_spec(
         configuration[SHUFFLE_ORDER_FIELD] = SHUFFLE_ORDER_VERSION
     # Ordinary CPU kernels do not use native services. Importing every native
     # adapter here initializes Lance/Arrow and model modules even for a map.
-    variant = native_variant(operation, native_declaration)
+    variant = native_variant(operation, native_declaration, bounds=bounds)
     if variant is not None:
         configuration.update(variant.configuration)
         if variant.name in _VARIANT_TRAITS:

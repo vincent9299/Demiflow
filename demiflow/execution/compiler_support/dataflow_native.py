@@ -81,12 +81,30 @@ def cache_runtime_state(callable_spec):
     return owner.validate_runtime_state()
 
 
-def native_variant(operation, declaration) -> NativeVariant | None:
-    """Recognise a service declaration and compute the configuration it adds.
+def _ordinary_fetch_declaration(operation):
+    from sys import modules
+    fetch = modules.get('demiflow.execution.operator_bindings.dataflow_fetch')
+    callable_spec = getattr(operation, 'callable', None)
+    if fetch is not None and getattr(callable_spec, 'target', None) is fetch.FetchFactory:
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        from demiflow.data.plan import AsyncMapOp
 
-    The imports and the checks run in the order the compiler ran them, and every
-    module is imported whether or not an earlier check matched, as before.
-    """
+        args = callable_spec.constructor_args
+        if (type(operation) is not AsyncMapOp or len(args) != 1
+                or type(args[0]) is not fetch.FetchDeclaration
+                or callable_spec.constructor_kwargs or callable_spec.call_args or callable_spec.call_kwargs
+                or operation.execution != 'inline' or operation.concurrency != args[0].concurrency):
+            raise DataflowError('INVALID_CONTRACT', 'Download requires its passive ordinary declaration')
+        return args[0]
+    return None
+
+
+def native_variant(operation, declaration, *, bounds=None) -> NativeVariant | None:
+    """Recognise a service declaration and compute the configuration it adds."""
+    fetch = _ordinary_fetch_declaration(operation)
+    if fetch is not None:
+        return NativeVariant('resource_material_output',
+                             {'resource_budget': fetch.budget_projection(bounds), 'material_output': True})
     if declaration is None:
         return None
     name, configuration = None, {}
@@ -168,6 +186,9 @@ def declared_output_growth(operation, *, row_bytes):
     Only actors whose own code bounds what they append supply it, from their
     declared facts. Never probe an unknown callable or run its constructor.
     """
+    fetch = _ordinary_fetch_declaration(operation)
+    if fetch is not None:
+        return TYPED_ROW_EXPANSION * fetch.policy.max_receipt_bytes + OUTPUT_FIELD_BYTES
     import types
     from demiflow.data.plan import CallableSpec
     declaration = getattr(operation, 'callable', None)
@@ -203,6 +224,9 @@ def collect_fixed_residency(operation, *, concurrency):
     Only exact platform actors supply facts. Never probe attributes of an
     unknown callable or execute its constructor while compiling a plan.
     """
+    fetch = _ordinary_fetch_declaration(operation)
+    if fetch is not None:
+        return concurrency * (9 * 65536 + 2 * fetch.policy.chunk_bytes)
     import types
     from demiflow.data.plan import CallableSpec
     declaration = getattr(operation, 'callable', None)

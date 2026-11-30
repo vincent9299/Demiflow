@@ -745,6 +745,16 @@ def validate_record_material_refs(refs):
 
 
 @dataclass(frozen=True)
+class MaterialOutput:
+    """In-process result from an adapter with a sealed material-output capability."""
+    value: object
+    material_refs: tuple[ArtifactRef, ...] = ()
+
+    def __post_init__(self):
+        validate_record_material_refs(self.material_refs)
+
+
+@dataclass(frozen=True)
 class Record:
     """One typed business value or payload ref; None still means no inline value.
 

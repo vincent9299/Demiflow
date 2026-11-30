@@ -1331,6 +1331,9 @@ class RunJournal:
             if old is not None:
                 if old != expected:
                     raise RecoveryContractError('Staging ownership changed')
+                if db.execute('SELECT 1 FROM runtime_dataflow_settlements WHERE reservation_id=?',
+                              (reservation_id,)).fetchone():
+                    raise RecoveryContractError('Settled staging identity cannot be reopened')
                 return size
             if db.execute("SELECT 1 FROM runtime_reservations WHERE name='artifact_staging_bytes' AND reservation_id=?", (reservation_id,)).fetchone():
                 raise RecoveryContractError('Cannot attach new ownership to a legacy reservation')
@@ -1360,6 +1363,14 @@ class RunJournal:
         with self.execution_guard(fence) as db:
             row = db.execute('SELECT s.store_id,s.device,s.inode,s.publication,d.reservation_id IS NOT NULL FROM runtime_dataflow_staging s LEFT JOIN runtime_dataflow_settlements d ON d.reservation_id=s.reservation_id WHERE s.reservation_id=?', (reservation_id,)).fetchone()
         return (row[0], row[1], row[2], json.loads(row[3]) if row[3] else None, bool(row[4])) if row else None
+
+    @staticmethod
+    def staging_settlement_in_transaction(db, reservation_id):
+        """Read only a closure backed by the original registered staging inode."""
+        return db.execute(
+            'SELECT s.store_id,s.device,s.inode,d.store_id,d.digest,d.bytes '
+            'FROM runtime_dataflow_staging s JOIN runtime_dataflow_settlements d USING (reservation_id) '
+            'WHERE s.reservation_id=?', (reservation_id,)).fetchone()
 
     def dataflow_recovery_cursor(self, fence, *, value=None):
         # Bounded recovery rotates through unknown/live owners instead of forever

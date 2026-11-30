@@ -33,6 +33,31 @@ def staging_paths(root, store_id, reservation_id):
     return directory / ('.owner-' + reservation_id), directory / ('.pending-' + reservation_id + '-data')
 
 
+def closed_staging_bytes(root, store_id, reservation_id, settlement):
+    """Use the original settlement plus observed closure of its exact physical paths."""
+    if settlement is None:
+        return None
+    stored_at, device, inode, object_store, digest, size = settlement
+    if (stored_at != store_id or type(device) is not int or type(inode) is not int
+            or type(size) is not int or size < 0
+            or (digest is None and (object_store is not None or size != 0))
+            or (digest is not None and object_store != store_id)):
+        return None
+    try:
+        paths = staging_paths(root, store_id, reservation_id)
+        if not stat.S_ISDIR(paths[0].parent.lstat().st_mode):
+            return None
+        for path in paths:
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                continue
+            return None
+    except (OSError, DataflowError):
+        return None
+    return size
+
+
 def _same_inode(path, fd):
     current, held = path.lstat(), os.fstat(fd)
     if (not stat.S_ISREG(current.st_mode) or current.st_nlink != 1

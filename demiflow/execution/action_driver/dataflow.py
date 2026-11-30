@@ -655,6 +655,15 @@ class DataflowExecution:
             placements=placements, publication_reservation=publication_reservation,
             hosts=self._services.hosts, bounds=self._bounds, policy=live_policy,
             scope_id=runtime_scope_id(physical.plan_id, self._attempt()))
+        budget_projections = {node.occurrence_id: node.kernel.configuration['resource_budget']
+                              for node in graph.nodes if 'resource_budget' in node.kernel.configuration}
+        if budget_projections:
+            from demiflow.execution.journal.resource_budget import ResourceBudgetDeclaration
+
+            self._services.journal_service.bind_resource_budget_declarations(
+                {occurrence: ResourceBudgetDeclaration(**projection)
+                 for occurrence, projection in budget_projections.items()},
+                scope_id=self._scheduler.scope_id, plan_revision=physical.plan_revision)
         self._checkpoint = DataflowCheckpointCoordinator(self._action, physical, store=self._store)
         barriers = tuple(node for node in graph.nodes
                          if node.kernel.configuration.get('completion_barrier') == 'authenticated_finite_input')

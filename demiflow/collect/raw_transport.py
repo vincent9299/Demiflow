@@ -190,13 +190,14 @@ class Transfer:
                 if not address.is_global:
                     raise ValueError('Private HTTP origin requires allow_private')
 
-    async def attempt(self, request, writer, budget, attempt):
+    async def attempt(self, request, writer, budget, attempt, *, require_proven_drain=False):
         p = self.policy
         url, base_headers = self._url(request)
         initial_origin = origin(url)
         quantum = wire_quantum(writer.maximum,p.redirects)
         grant_no = granted = used = requests = 0
         partial = 0
+        drained = True
         async def grant(extra, request_count):
             nonlocal grant_no,granted,requests
             amount = granted
@@ -226,6 +227,7 @@ class Transfer:
                     req.headers['cookie'] = headers['cookie']
                 async with self._gate(url).enter():
                     await grant(0,requests+1)
+                    drained = False
                     response = await self.client.send(req,stream=True,follow_redirects=False)
                     self.client.cookies.clear()
                     try:
@@ -314,6 +316,7 @@ class Transfer:
                             pinned=bool(request.get('expected_sha256') or version.get('kind') in {'http_etag','cos_version_id'}))
                     finally:
                         await response.aclose()
+                        drained = True
         except httpx.ConnectError as exc:
             if peer_certificate_error(exc):
                 raise Outcome('tls_peer_rejected',partial=partial) from None
@@ -322,5 +325,10 @@ class Transfer:
             raise Outcome('transport_interrupted',retryable=True,partial=partial) from None
         finally:
             # Response close and blocking writer jobs have drained before refund.
-            try:await self.io.run(budget.finish_attempt,attempt,used)
-            finally:_RAW_HTTP_LOGS.reset(log_token)
+            try:
+                if require_proven_drain and not drained:
+                    from demiflow.execution.contracts.dataflow_errors import DataflowError
+                    raise DataflowError('UNKNOWN_EFFECT', 'Transfer has no confirmed transport drain')
+                await self.io.run(budget.finish_attempt,attempt,used)
+            finally:
+                _RAW_HTTP_LOGS.reset(log_token)
