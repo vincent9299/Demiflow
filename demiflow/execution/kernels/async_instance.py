@@ -5,7 +5,7 @@ import asyncio
 import concurrent.futures
 import inspect
 import threading
-from contextvars import ContextVar, copy_context
+from contextvars import Context, ContextVar, copy_context
 import time
 
 from ..contracts.dataflow_errors import DataflowError
@@ -64,6 +64,10 @@ class _AsyncWorkPool(concurrent.futures.ThreadPoolExecutor):
         with self._active_lock:
             return any(value is owner for value in self._active.values())
 
+    def pending(self):
+        with self._active_lock:
+            return bool(self._active)
+
     def drain(self, timeout):
         deadline = time.monotonic() + timeout
         while True:
@@ -77,12 +81,15 @@ class _AsyncWorkPool(concurrent.futures.ThreadPoolExecutor):
 
 
 class AsyncInstance:
-    def __init__(self, target, services, *, timeout=None, owner=None, await_calls=True, lifecycle=None):
+    def __init__(self, target, services, *, timeout=None, owner=None, await_calls=True, lifecycle=None,
+                 resident=False):
         self._shared = None
         self.target = target
         self.owner = target if owner is None else owner
         self.services = services
         self.await_calls = await_calls
+        self.resident = resident
+        self._work_open = True
         self.timeout = services.bounds.timeout_ms / 1000
         self.callback_timeout = timeout
         self.loop = None
@@ -131,7 +138,8 @@ class AsyncInstance:
                     self.loop.set_task_factory(_owned_task)
                     self._async_work = _AsyncWorkPool()
                     self.loop.set_default_executor(self._async_work)
-                    self.thread = threading.Thread(target=copy_context().run, args=(self.loop.run_forever,),
+                    context = Context() if self.resident else copy_context()
+                    self.thread = threading.Thread(target=context.run, args=(self.loop.run_forever,),
                                                    name="demiflow-operator-loop", daemon=True)
                     self.thread.start()
                     from ...resources.capacity import track_owned_thread
@@ -275,7 +283,10 @@ class AsyncInstance:
                 await started.wait()
                 self.check_lifecycle()
             try:
-                self.resolve(start_owner())
+                if self.resident:
+                    Context().run(self.resolve, start_owner())
+                else:
+                    self.resolve(start_owner())
             except BaseException:
                 if self._observe_lifecycle is not None:
                     self._observe_lifecycle('started', False)
@@ -291,8 +302,8 @@ class AsyncInstance:
 
     def __call__(self, value):
         self.check_lifecycle()
-        if self._stopping.is_set():
-            raise DataflowError("CANCELLED", "operator is stopping")
+        if not self._work_open or self._stopping.is_set():
+            raise DataflowError("CANCELLED", "operator is stopping or has no current work")
         if self.validation is not None:
             self.validation.inputs((value, *self.validation_args), self.validation_kwargs)
         result = self.target(value)
@@ -302,6 +313,71 @@ class AsyncInstance:
             raise TypeError('map synchronous callable returned an awaitable; use map_async')
         result = self.resolve(result, callback_timeout=self.callback_timeout)
         return self.validation.output(result) if self.validation is not None else result
+
+    def create_service_task(self, coroutine):
+        """Create an owned service task on this loop without a caller's row scope."""
+        if asyncio.get_running_loop() is not self.loop:
+            coroutine.close()
+            raise DataflowError('INVALID_CONTRACT', 'Model service task has the wrong owner loop')
+        from .concurrent_calls import INVOCATION_SCOPE
+        from ..worker.row_scope import set_row_scope
+        context = copy_context()
+        context.run(_CALLBACK_WORK.set, None)
+        context.run(INVOCATION_SCOPE.set, None)
+        context.run(set_row_scope, None)
+        return self.loop.create_task(coroutine, context=context)
+
+    def detach_work(self, detach, *, deadline):
+        """Close admission and retain the base only after actual work has drained."""
+        if not self.resident or not self._work_open or self._stopping.is_set():
+            raise DataflowError('FENCED', 'No healthy resident work to detach')
+        self._work_open = False
+
+        async def drain_and_detach():
+            current = asyncio.current_task()
+            while True:
+                pending = asyncio.all_tasks() - {current, self._owner_task}
+                if not pending and not self._async_work.pending():
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise DataflowError('DEADLINE_EXCEEDED', 'Previous operator work still has live tasks')
+                if pending:
+                    await asyncio.wait(pending, timeout=min(.01, remaining))
+                else:
+                    await asyncio.sleep(min(.01, remaining))
+            self.check_lifecycle()
+            await detach(self.target, deadline=deadline)
+
+        timeout = self._remaining(deadline)
+        self.resolve(drain_and_detach(), closing=True, timeout=timeout)
+        self.services = None
+        self.native_scope = None
+        self.native_call_ordinal = 0
+
+    def rebind_work(self, services, bind, *, deadline):
+        if not self.resident or self._work_open or self.services is not None or self._stopping.is_set():
+            raise DataflowError('FENCED', 'Previous operator work has not detached')
+        if services.work is None:
+            raise DataflowError('INVALID_CONTRACT', 'Resident work requires an authenticated work view')
+
+        async def install():
+            self.check_lifecycle()
+            bind(self.target)
+
+        timeout = self._remaining(deadline)
+        self.resolve(install(), closing=True, timeout=timeout)
+        self.services = services
+        self.timeout = services.bounds.timeout_ms / 1000
+        self._work_open = True
+
+    def _remaining(self, deadline):
+        if deadline is None:
+            return self.timeout
+        remaining = min(self.timeout, deadline - time.monotonic())
+        if remaining <= 0:
+            raise DataflowError('DEADLINE_EXCEEDED', 'Operator lifecycle exceeded the work deadline')
+        return remaining
 
     def request_stop(self, reason=None):
         """Stop admission; only fixed cooperative reasons drain paid calls."""
@@ -322,7 +398,7 @@ class AsyncInstance:
             if not task.cancelling():
                 task.cancel(reason)
 
-    def _drain(self, *, background=False):
+    def _drain(self, *, background=False, deadline=None):
         if self.loop is None:
             return
         async def cancel_pending():
@@ -336,9 +412,10 @@ class AsyncInstance:
                     task.cancel(self._cancellation_reason())
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
-        self.resolve(cancel_pending(), closing=True)
+        timeout = self._remaining(deadline)
+        self.resolve(cancel_pending(), closing=True, timeout=timeout)
 
-    def close(self):
+    def close(self, *, deadline=None):
         if self._shared is not None:
             if not self._closed:
                 self._closed = True
@@ -349,7 +426,7 @@ class AsyncInstance:
         self.request_stop()
         # A cancelled concurrent Future can be done before its coroutine's
         # finally block. Await that block before touching actor resources.
-        self._drain()
+        self._drain(deadline=deadline)
         first_error = None
         try:
             hook = getattr(self.owner, "astop", None)
@@ -358,7 +435,8 @@ class AsyncInstance:
                 completed = False
                 try:
                     if hook is not None:
-                        self.resolve(hook(), closing=True)
+                        timeout = self._remaining(deadline)
+                        self.resolve(hook(), closing=True, timeout=timeout)
                     completed = True
                 except BaseException as exc:
                     first_error = exc
@@ -367,16 +445,17 @@ class AsyncInstance:
                         self._observe_lifecycle('stopped', completed)
             # Background work created by astart must also finish before aclose.
             # If it cannot drain, do not pretend it is safe to close resources.
-            self._drain(background=True)
+            self._drain(background=True, deadline=deadline)
             if self._async_work is not None:
-                self._async_work.drain(self.timeout)
+                self._async_work.drain(self._remaining(deadline))
             hook = getattr(self.owner, "aclose", None) or getattr(self.owner, "close", None)
             if not self._close_called:
                 self._close_called = True
                 completed = False
                 try:
                     if hook is not None:
-                        self.resolve(hook(), closing=True)
+                        timeout = self._remaining(deadline)
+                        self.resolve(hook(), closing=True, timeout=timeout)
                     completed = True
                 except BaseException as exc:
                     first_error = first_error or exc
@@ -389,11 +468,12 @@ class AsyncInstance:
                     async def end_owner():
                         self._owner_release.set()
                         await self._owner_task
-                    self.resolve(end_owner(), closing=True)
-                self._drain(background=True)
-                self._async_work.drain(self.timeout)
+                    timeout = self._remaining(deadline)
+                    self.resolve(end_owner(), closing=True, timeout=timeout)
+                self._drain(background=True, deadline=deadline)
+                self._async_work.drain(self._remaining(deadline))
                 self.loop.call_soon_threadsafe(self.loop.stop)
-                self.thread.join(timeout=self.timeout)
+                self.thread.join(timeout=self._remaining(deadline))
                 if self.thread.is_alive():
                     raise DataflowError("DEADLINE_EXCEEDED", "operator loop did not stop")
                 self.loop.close()

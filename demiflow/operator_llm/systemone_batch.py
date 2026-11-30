@@ -64,8 +64,9 @@ class BatchTransport:
     caller objects waiting for admission; one detached response per row remains
     owned by its existing client. In-flight batches are bounded by parallel.
     """
-    def __init__(self, options, send):
+    def __init__(self, options, send, *, create_task=None):
         self.options, self.send = batch_options(options), send
+        self._create_task = create_task or asyncio.create_task
         self.queue = deque()
         self.bytes = 0
         self.condition = asyncio.Condition()
@@ -88,7 +89,7 @@ class BatchTransport:
             item.arrived = loop.time()
             self.queue.append(item); self.bytes += len(payload)
             if not self.workers:
-                self.workers = [asyncio.create_task(self._worker()) for _ in range(self.options['parallel'])]
+                self.workers = [self._create_task(self._worker()) for _ in range(self.options['parallel'])]
             self.condition.notify_all()
         try:
             return await asyncio.shield(item.result)

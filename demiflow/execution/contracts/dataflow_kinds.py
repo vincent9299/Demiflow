@@ -41,6 +41,8 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Mapping
 
+PROMPT_WORK_ADAPTER = 'detachable_http'
+
 SHUFFLE_ORDER_FIELD = "shuffle_order_version"
 SHUFFLE_ORDER_VERSION = "typed-multiset-v1"
 REQUEST_SHARE_EVENTS = frozenset(('request_share_request', 'request_share_return'))
@@ -90,15 +92,16 @@ class KindRecord:
     operator: tuple | None
     traits: tuple | None
     row_local_adapters: tuple[str, ...] = ()
+    resident_adapters: tuple[str, ...] = ()
 
 
-def _kind(name, entry, roles, operator, traits, *, row_local_adapters=()):
+def _kind(name, entry, roles, operator, traits, *, row_local_adapters=(), resident_adapters=()):
     unknown = set(roles) - set(ROLES)
     if unknown:
         raise ValueError("unknown kind role: " + ", ".join(sorted(unknown)))
     if (entry is None) != (operator is None) or (operator is None) != (traits is None):
         raise ValueError("a registered operator has an entry, symbols and traits together: " + name)
-    return KindRecord(name, entry, frozenset(roles), operator, traits, row_local_adapters)
+    return KindRecord(name, entry, frozenset(roles), operator, traits, row_local_adapters, resident_adapters)
 
 
 # Unary operations take a single ``main`` port; StreamPrependOp adds a finite
@@ -148,7 +151,9 @@ _RECORDS = (
           ("demiflow.planning.dataflow_compile:compile_write",
            "demiflow.execution.outputs.write_operator:submit_write", ("main",)),
           ("none", "journaled", "cpu", False)),
-    _kind("prompt", NATIVE, ("model", "instance"), (_MODEL_COMPILE, _MODEL_KERNEL, ("main",)), ("adapter", "journaled", "remote_api", False)),
+    _kind("prompt", NATIVE, ("model", "instance"), (_MODEL_COMPILE, _MODEL_KERNEL, ("main",)),
+          ("adapter", "journaled", "remote_api", False),
+          row_local_adapters=(PROMPT_WORK_ADAPTER,), resident_adapters=(PROMPT_WORK_ADAPTER,)),
     _kind("embedding", NATIVE, ("model", "instance", "batch_instance", "batch_membership"), (_MODEL_COMPILE, _MODEL_KERNEL, ("main",)), ("adapter", "journaled", "remote_api", False)),
     _kind("agent", NATIVE, ("model", "instance"), (_MODEL_COMPILE, _MODEL_KERNEL, ("main",)), ("adapter", "journaled", "remote_api", False)),
     _kind("raw_fetch", NATIVE, (), (_COMPILE, _UNARY, ("main",)), ("adapter", "journaled", "io", False)),
@@ -204,17 +209,26 @@ def kind_records() -> Mapping[str, KindRecord]:
 def binding_adapter_for(kind, variant=''):
     """Return the frozen common adapter identity of this registered kernel."""
     record = _KINDS.get(kind)
-    if record is None or variant and variant not in record.row_local_adapters:
+    if (record is None or variant and variant not in record.row_local_adapters
+            and variant not in record.resident_adapters):
         return None
     suffix = '.' + variant if variant else ''
     return {'adapter_id': 'demiflow.operator.' + kind + suffix, 'version': '1'}
+
+
+def permits_instance_residency(kind, adapter):
+    """Match the exact registered adapter variant and version for residency."""
+    record = _KINDS.get(kind)
+    return record is not None and any(adapter == binding_adapter_for(kind, name)
+                                      for name in record.resident_adapters)
 
 
 def permits_execution_adapter(kind, adapter, *, row_local):
     record = _KINDS.get(kind)
     if record is None:
         return False
-    names = record.row_local_adapters if row_local else ('', *record.row_local_adapters)
+    names = (record.row_local_adapters if row_local else
+             ('', *record.row_local_adapters, *record.resident_adapters))
     return any(adapter == binding_adapter_for(kind, name) for name in names)
 
 

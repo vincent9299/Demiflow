@@ -7,6 +7,30 @@ from dataclasses import replace
 from demiflow.data.plan import CallableSpec, OperatorLLMMapOp, EmbeddingMapOp
 
 
+def supports_prompt_residency(operation, settings):
+    """Original ordinary HTTP settings with work-local request and response state."""
+    from demiflow.operator_llm.model import PromptPack, PromptDefinition, PromptModel
+
+    if (type(operation) is not OperatorLLMMapOp or type(operation.config) is not PromptPack
+            or any(settings.get(name) is not None for name in ('when', 'environment', 'service', 'request_policy'))):
+        return False
+    prompt = operation.config.prompt_definitions[operation.prompt_name]
+    if type(prompt) is not PromptDefinition or type(prompt.model) is not PromptModel:
+        return False
+    options = operation.options or {}
+    return (prompt.model.transport == 'openai_compatible' and not prompt.model.provider
+            and prompt.model.deployment is None and prompt.response_format != 'image'
+            and not any(name in options for name in (
+                'offline_dir', 'offline_store', 'sqlite_journal', 'journal_dir', 'systemone_batch',
+                'codex_exec', 'codex_agent', 'cli')))
+
+
+def prompt_residency_declared(declaration):
+    """Inspect the exact passive platform factory without creating an actor."""
+    return (type(declaration) is CallableSpec and declaration.target is PromptFactory
+            and supports_prompt_residency(*declaration.constructor_args))
+
+
 class PromptFactory:
     def __new__(cls, operation, settings):
         from demiflow.operator_llm.runtime import PromptActor, InProcessOperatorLLMCoordinator

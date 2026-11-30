@@ -322,6 +322,7 @@ class AsyncOperatorLLMRuntime(OperatorLLMRuntime):
     def __init__(self, config, coordinator, options=None, *, service=None):
         super().__init__(config, coordinator)
         self._clients = {}
+        self._create_service_task = None
         self.options=options
         self._service = service
         self._service_owner = None
@@ -386,6 +387,9 @@ class AsyncOperatorLLMRuntime(OperatorLLMRuntime):
                           if self.options else create_async_operator_llm_client(prompt.model,**native_options))
                 if recovery is not None:
                     recovery.bind_client(client)
+                from .client import AsyncOperatorLLMClient
+                if type(client) is AsyncOperatorLLMClient:
+                    client._create_service_task = self._create_service_task
                 configure = getattr(client, 'configure_capacity', None)
                 if self.artifact_store is not None:client.artifact_store=self.artifact_store
                 if configure is not None:

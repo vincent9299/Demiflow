@@ -17,9 +17,49 @@ class OperatorStateBinding:
     restore_instance: Callable
 
 
+@dataclass(frozen=True, slots=True)
+class OperatorAdapter:
+    detach: Callable | None = None
+    rebind: Callable | None = None
+    admits: Callable | None = None
+
+
+_DEFAULT_ADAPTER = OperatorAdapter()
+
+
+def resolve_operator_adapter(spec: KernelSpec) -> OperatorAdapter:
+    """Resolve the trusted lifecycle implementation for this sealed adapter."""
+    from demiflow.execution.contracts.dataflow_kinds import PROMPT_WORK_ADAPTER, binding_adapter_for
+
+    adapter = spec.configuration.get('binding_adapter')
+    prompt = binding_adapter_for('prompt', PROMPT_WORK_ADAPTER)
+    if adapter == prompt:
+        from demiflow.execution.operator_bindings.dataflow_model_journal import (
+            detach_prompt_work, rebind_prompt_work,
+        )
+        from demiflow.execution.operator_bindings.dataflow_model_factory import prompt_residency_declared
+        return OperatorAdapter(detach_prompt_work, rebind_prompt_work, prompt_residency_declared)
+    return _DEFAULT_ADAPTER
+
+
+def bind_tasks(target, *, create_task):
+    """Wire existing platform owners that have a managed service task entry point."""
+    from demiflow.execution.operator_bindings.dataflow_models import bind_model_service_tasks
+    bind_model_service_tasks(target, create_task=create_task)
+
+
+async def detach_work(target, *, adapter: OperatorAdapter, deadline: float):
+    """Run the declared work cleanup on the original actor loop."""
+    await adapter.detach(target, deadline=deadline)
+
+
 def bind_work(instance, spec: KernelSpec, *, occurrence: str, services: RuntimeServices,
-              state_binding: Callable[[], OperatorStateBinding]):
-    """Use sealed capabilities and exact platform adapters before instance start."""
+              state_binding: Callable[[], OperatorStateBinding], adapter: OperatorAdapter,
+              rebind=False):
+    """Install the original narrow services, including on a drained resident instance."""
+    if rebind:
+        adapter.rebind(instance, services=services, node_id=occurrence)
+        return instance
     if spec.kind in {'prompt', 'embedding', 'agent', 'fetch', 'document'}:
         from demiflow.execution.operator_bindings.dataflow_models import bind_model_services
 

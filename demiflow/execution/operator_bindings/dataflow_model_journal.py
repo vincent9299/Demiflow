@@ -542,6 +542,37 @@ def bind_prompt_adapter(actor, *, services: RuntimeServices, node_id: str) -> No
     actor._runtime.request_gate = _rebuild_request_gate(actor, actor._runtime.concurrency)
 
 
+async def detach_prompt_work(actor, *, deadline):
+    from time import monotonic
+
+    runtime = actor._runtime
+    if monotonic() >= deadline:
+        raise DataflowError('DEADLINE_EXCEEDED', 'No time to detach Prompt work')
+    # The client closes its real transport and drains its blocking I/O pools
+    # before its recovery closures and borrowed journal may be dropped.
+    if runtime._service_owner is not None or runtime._service_owners:
+        raise DataflowError('FENCED', 'Resident Prompt has an unproved managed service owner')
+    for client in runtime._clients.values():
+        await client.aclose()
+    runtime._clients.clear()
+    runtime.coordinator.release_execution()
+    runtime.native_recovery = None
+    runtime.artifact_store = None
+
+
+def rebind_prompt_work(actor, *, services, node_id):
+    from demiflow.operator_llm.runtime import InProcessOperatorLLMCoordinator
+
+    runtime = actor._runtime
+    if runtime.native_recovery is not None or runtime._clients or runtime._service_owners:
+        raise DataflowError('FENCED', 'Resident Prompt still has a previous work binding')
+    # Runtime-local metrics start with each work. The original action/node
+    # budget and all request facts still belong to the same journal authority.
+    runtime.coordinator = InProcessOperatorLLMCoordinator(runtime.coordinator.max_requests)
+    actor.call_metrics.reset()
+    bind_prompt_adapter(actor, services=services, node_id=node_id)
+
+
 def bind_embedding_adapter(actor, *, services: RuntimeServices, node_id: str) -> None:
     action = make_native_action_view(services, node_id=node_id)
     recovery = RemoteEmbeddingRecovery(actor, action, node_id, services=services)

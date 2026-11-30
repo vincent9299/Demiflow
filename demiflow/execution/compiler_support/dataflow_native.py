@@ -327,7 +327,10 @@ def describe_operator(operation, *, bounds):
                                             call_kwargs=callable_spec.call_kwargs)
         elif model == 'cache' and cache_runtime_state(callable_spec) is not None:
             state = 'nonrecoverable'
-    return dict(declaration=declaration, model=model, variant=variant, state=state, ownership=ownership)
+    from demiflow.execution.operator_bindings.dataflow_model_factory import prompt_residency_declared
+
+    return dict(declaration=declaration, model=model, variant=variant, state=state, ownership=ownership,
+                prompt_residency=prompt_residency_declared(declaration))
 
 
 def _effect(spec, operation, ordinary_fetch):
@@ -397,7 +400,12 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
     kind = spec.kind
     variant = facts.get('variant')
     fetch = variant is not None and variant.name == 'resource_material_output'
-    adapter = binding_adapter_for(kind, 'material_output' if fetch else '')
+    from demiflow.execution.contracts.dataflow_kinds import PROMPT_WORK_ADAPTER
+
+    resident_prompt = (kind == 'prompt' and spec.state == 'none' and facts.get('prompt_residency')
+                       and not spec.configuration.get('catch'))
+    adapter = binding_adapter_for(kind, PROMPT_WORK_ADAPTER if resident_prompt else
+                                  'material_output' if fetch else '')
     if adapter is None:
         raise DataflowError('INVALID_CONTRACT', 'No trusted adapter for kernel ' + kind)
     roles = kind_records()[kind].roles
@@ -412,12 +420,13 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
         state_owner = 'key'
     snapshot = ('none' if state_owner == 'none' else
                 'unsupported' if spec.state == 'nonrecoverable' else 'quiescent')
-    contract = dict(row_local=(fetch or field_only) and state_owner == 'none' and not fixed,
+    contract = dict(row_local=(fetch or field_only or resident_prompt) and state_owner == 'none' and not fixed,
         batch_membership='fixed' if fixed else 'row',
         state_ownership=state_owner,
-        instance_scope='shared_owner' if state_owner == 'semantic_owner' else 'work',
+        instance_scope=('instance' if resident_prompt else
+                        'shared_owner' if state_owner == 'semantic_owner' else 'work'),
         input_distribution=_distribution(spec), field_lineage=_field_lineage(spec),
-        output_cardinality=_cardinality(spec, fetch), snapshot_mode=snapshot,
+        output_cardinality='one' if resident_prompt else _cardinality(spec, fetch), snapshot_mode=snapshot,
         replay_equivalence='exact' if field_only else 'unproven')
     ordered = kind in {'SortOp', 'WriteOp'}
     return dict(execution_contract=contract, ordered_output=ordered, binding_adapter=adapter), effect

@@ -17,6 +17,7 @@ from demiflow.execution.contracts.dataflow import stage_resident_bytes
 
 import asyncio
 import pickle
+import time
 from demiflow.execution.contracts import state_codec
 from demiflow.execution.kernels.async_instance import AsyncInstance
 from demiflow.execution.kernels.block_partition import preserve_block
@@ -480,14 +481,63 @@ def _exceeds_record_batch(records, services):
     return False
 
 
+class OperatorInstancePool:
+    """Retain detachable operators under one original physical Worker owner."""
+
+    def __init__(self):
+        self._owned = {}
+        self._idle = set()
+
+    def borrow(self, key):
+        if key not in self._idle:
+            if key in self._owned:
+                raise _err('FENCED', 'Resident operator slot still owns an earlier work')
+            return None
+        self._idle.remove(key)
+        return self._owned[key]
+
+    def own(self, key, instance):
+        if key in self._owned:
+            raise _err('FENCED', 'Resident operator slot already has an owner')
+        self._owned[key] = instance
+
+    def park(self, key, instance):
+        if self._owned.get(key) is not instance or key in self._idle:
+            raise _err('FENCED', 'Resident operator slot has no current owner')
+        self._idle.add(key)
+
+    def close_instance(self, key, instance, *, deadline=None):
+        if self._owned.get(key) is not instance:
+            raise _err('FENCED', 'Resident operator close has the wrong owner')
+        self._idle.discard(key)
+        instance.close(deadline=deadline)
+        del self._owned[key]
+
+    def close(self, *, deadline=None):
+        """Physically close all retained owners after the Worker stops admitting work."""
+        errors = []
+        for key, instance in tuple(self._owned.items()):
+            try:
+                self.close_instance(key, instance, deadline=deadline)
+            except BaseException as exc:
+                errors.append(exc)
+        if errors:
+            raise BaseExceptionGroup('resident operator cleanup failed', errors)
+
+
 class OperatorKernel:
     """K016: the only concrete Kernel; construction performs no execution."""
 
     def __init__(self, spec: KernelSpec, *, services: RuntimeServices, partition_id: str,
-                 finite_services: RuntimeServices | None = None) -> None:
+                 finite_services: RuntimeServices | None = None,
+                 instance_pool: OperatorInstancePool | None = None) -> None:
         if spec.kind not in KERNEL_KINDS:
             raise _err("INVALID_CONTRACT", "unknown kernel kind", kind=spec.kind)
         self._spec = spec
+        from demiflow.execution.operator_bindings.work import resolve_operator_adapter
+        self._adapter = resolve_operator_adapter(spec)
+        self._instance_pool = instance_pool
+        self._resident_slots = {}
         from demiflow.execution.journal.dataflow_operator_observations import CallbackObservations
         self.observations = CallbackObservations()
         self._services = services
@@ -691,6 +741,44 @@ class OperatorKernel:
             snapshot_instance=snapshot_auto_state, restore_instance=restore_auto_state,
         )
 
+    def _resident_key(self, slot, declaration):
+        capabilities = self._spec.configuration.get('execution_contract', {})
+        if capabilities.get('instance_scope') != 'instance':
+            return None
+        if self._shared_actor is not None or self._task_rows or self._adapter.admits is None:
+            raise _err('INVALID_CONTRACT', 'Resident operator has no independently detachable owner')
+        if not self._adapter.admits(declaration):
+            raise _err('FENCED', 'Resident operator differs from the trusted passive factory')
+        work = self._services.work
+        if self._instance_pool is None or work is None:
+            return None
+        assignment = self._services.assignment
+        lease = assignment.lease
+        if work.partition_id != self._partition_id:
+            raise _err('FENCED', 'Resident operator partition differs from its work view')
+        binding = self._spec.configuration['binding_adapter']
+        # plan_id encloses the spec/profile. The physical lease and program
+        # digest distinguish grant, boot and verified owner of the stage slot.
+        return (assignment.run_id, assignment.action_id, assignment.attempt, assignment.fence,
+                assignment.plan_id, assignment.plan_revision, lease.allocation_id, lease.boot_id,
+                lease.grant_ref, lease.stage_id, self._occurrence, self._program.digest,
+                binding['adapter_id'], binding['version'], slot)
+
+    def _install_instance(self, slot, instance):
+        instance.native_scope = (self._occurrence, self._partition_id) + ((slot,) if self._worker_scope else ())
+        self._instances[slot] = instance
+        if slot == 0:
+            self._instance = instance
+
+    def _close_slot(self, slot, instance, *, deadline=None):
+        key = self._resident_slots.get(slot)
+        if key is not None:
+            self._instance_pool.close_instance(key, instance, deadline=deadline)
+        elif isinstance(instance, AsyncInstance):
+            instance.close(deadline=deadline)
+        else:
+            _close_instance(instance)
+
     def _create_instance(self, slot):
         from dataclasses import replace
         from demiflow.data.plan import CallableSpec
@@ -718,11 +806,24 @@ class OperatorKernel:
                 max_bytes=self._services.bounds.max_state_bytes,
                 call_args=declaration.call_args, call_kwargs=declaration.call_kwargs, occurrence=self._occurrence)
             declaration = replace(declaration, target=target, call_args=args, call_kwargs=kwargs)
-        instance = _resolve_instance(self._spec, self._services, declaration=declaration)
-        from demiflow.execution.operator_bindings.work import bind_work
+        from demiflow.execution.operator_bindings.work import bind_tasks, bind_work
 
-        instance = bind_work(instance, self._spec, occurrence=self._occurrence, services=self._services,
-                             state_binding=lambda: self._operator_state_binding(slot))
+        key = self._resident_key(slot, declaration)
+
+        def bind(target, *, rebind=False):
+            return bind_work(target, self._spec, occurrence=self._occurrence, services=self._services,
+                             state_binding=lambda: self._operator_state_binding(slot),
+                             adapter=self._adapter, rebind=rebind)
+
+        borrowed = None if key is None else self._instance_pool.borrow(key)
+        if borrowed is not None:
+            self._resident_slots[slot] = key
+            self._install_instance(slot, borrowed)
+            deadline = time.monotonic() + self._services.bounds.timeout_ms / 1000
+            borrowed.rebind_work(self._services, lambda target: bind(target, rebind=True), deadline=deadline)
+            return
+
+        instance = bind(_resolve_instance(self._spec, self._services, declaration=declaration))
         import inspect
         owner = self._state_owner(instance)
         lifecycle = (None if inspect.isroutine(owner) or inspect.isclass(owner)
@@ -740,11 +841,13 @@ class OperatorKernel:
             instance = AsyncInstance(instance, self._services,
                                      owner=owner, lifecycle=lifecycle,
                                      timeout=self._spec.configuration.get('hard_timeout'),
-                                     await_calls=await_calls)
-        instance.native_scope = (self._occurrence, self._partition_id) + ((slot,) if self._worker_scope else ())
-        self._instances[slot] = instance
-        if slot == 0:
-            self._instance = instance
+                                     await_calls=await_calls, resident=key is not None)
+        self._install_instance(slot, instance)
+        if key is not None:
+            self._instance_pool.own(key, instance)
+            self._resident_slots[slot] = key
+        task_owner = instance if self._shared_actor is None else self._shared_actor.base
+        bind_tasks(instance.target, create_task=task_owner.create_service_task)
         # Field-bound calls already validate at their original keyword boundary.
         # Other checked contracts belong to this call, not the actor state owner.
         if self._spec.kind != 'BoundMapOp':
@@ -885,11 +988,11 @@ class OperatorKernel:
                 self._calls.close(timeout=min(30, self._services.bounds.timeout_ms / 1000))
             except BaseException:
                 return  # Provider cleanup owns a worker that failed to drain.
-        for instance in self._instances:
+        for slot, instance in enumerate(self._instances):
             if instance is None:
                 continue
             try:
-                _close_instance(instance)
+                self._close_slot(slot, instance)
             except BaseException:
                 pass
         self._instances.clear()
@@ -1740,24 +1843,37 @@ class OperatorKernel:
                 instance.request_stop(reason)
 
     # -- K022 close ---------------------------------------------------------
-    def close(self) -> None:
+    def close(self, *, cancel=True, deadline=None) -> None:
         self._reducer_retained_bytes = 0
         self._order_retained_bytes = 0
         if self._closed:
             return
-        for instance in self._instances:
-            if instance is not None:
+        timeout = min(30, self._services.bounds.timeout_ms / 1000)
+        close_deadline = deadline
+        if deadline is None:
+            deadline = time.monotonic() + self._services.bounds.timeout_ms / 1000
+        can_detach = not cancel and self._started and not self.pending_calls
+        for slot, instance in enumerate(self._instances):
+            if instance is not None and (not can_detach or slot not in self._resident_slots):
                 instance.request_stop()
         if self._calls is not None:
-            self._calls.close(timeout=min(30, self._services.bounds.timeout_ms / 1000))
+            self._calls.close(timeout=max(0, min(timeout, deadline - time.monotonic())))
         self._closed = True
         errors = []
-        for instance in self._instances:
+        detached = []
+        for slot, instance in enumerate(self._instances):
             if instance is None:
                 continue
             try:
-                _close_instance(instance)
+                if can_detach and slot in self._resident_slots:
+                    from functools import partial
+                    from demiflow.execution.operator_bindings.work import detach_work
+                    instance.detach_work(partial(detach_work, adapter=self._adapter), deadline=deadline)
+                    detached.append((self._resident_slots[slot], instance))
+                else:
+                    self._close_slot(slot, instance, deadline=close_deadline)
             except BaseException as exc:
+                instance.request_stop()
                 errors.append(exc)
         from demiflow.execution.operator_bindings.dataflow_models import worker_prompt_usage
         try:
@@ -1791,6 +1907,9 @@ class OperatorKernel:
             except BaseException as exc:
                 errors.append(exc)
         self._spool_owner_refs = []
+        if not errors:
+            for key, instance in detached:
+                self._instance_pool.park(key, instance)
         if len(errors) == 1:
             raise errors[0]
         if errors:

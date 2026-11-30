@@ -126,13 +126,20 @@ def _is_multi_input(node) -> bool:
     return len(node.kernel.inputs) > 1
 
 
+def _independent_row_work(node):
+    kernel = node.kernel
+    facts = kernel.configuration.get('execution_contract')
+    return (facts is not None and facts['row_local'] and facts['batch_membership'] == 'row'
+            and facts['state_ownership'] == 'none' and facts['instance_scope'] in ('work', 'instance')
+            and all(port['kind'] == 'unknown' for port in facts['input_distribution'].values())
+            and not kernel.configuration['ordered_output']
+            and kernel.effect in ('pure', 'replayable_external'))
+
+
 def _replica_bounds(node, partitions: int, policy: RuntimePolicy) -> tuple[int, int, int]:
     kernel = node.kernel
     if node.kind != 'source':
-        contract = kernel.configuration.get('execution_contract')
-        if (contract is None or not contract['row_local'] or contract['batch_membership'] != 'row'
-                or contract['state_ownership'] != 'none' or contract['instance_scope'] != 'work'
-                or kernel.effect not in ('pure', 'replayable_external')):
+        if not _independent_row_work(node):
             return 1, 1, 1
     elif kernel.state != 'none' or kernel.effect != 'pure' or _is_multi_input(node):
         return 1, 1, 1
@@ -220,7 +227,7 @@ def partition_stages(
         stages.append(StageSpec(
             stage_id=stage_id,
             occurrences=(occ,),
-            partitions=_partition_ids(stage_id, replica_target),
+            partitions=_partition_ids(stage_id, count if _independent_row_work(node) else replica_target),
             profile=profile,
             replica_min=replica_min,
             replica_target=replica_target,
@@ -806,11 +813,12 @@ def _refine_source_partitions(
     graph: DataflowGraph,
     stages: tuple[StageSpec, ...],
     splits: tuple[SourceSplit, ...],
+    snapshots: tuple[SourceSnapshot, ...],
     policy: RuntimePolicy,
     bounds: Bounds,
     width: int | None = None,
 ) -> tuple[StageSpec, ...]:
-    sources = set(graph.sources)
+    sources = {snapshot.source_id: snapshot for snapshot in snapshots}
     by_source: dict[str, int] = {}
     for split in splits:
         by_source[split.source_id] = by_source.get(split.source_id, 0) + 1
@@ -824,10 +832,17 @@ def _refine_source_partitions(
         if count > bounds.max_partitions:
             raise _error("BUDGET_EXCEEDED", "source splits exceed max_partitions", source_id=source_occ)
         node = next(n for n in graph.nodes if n.occurrence_id == source_occ)
-        replica_min, replica_target, replica_max = _replica_bounds(node, min(count, width or count), policy)
+        logical = min(count, width or count)
+        replica_min, replica_target, replica_max = _replica_bounds(node, logical, policy)
+        snapshot = sources[source_occ]
+        # Fixed finite split cursors permit temporal work on this stage.
+        # External leases and attempt-only readers retain their existing layout.
+        may_cycle_splits = (snapshot.finite and snapshot.replay in {'seek', 'durable_spool'}
+                            and node.kernel.state == 'none' and node.kernel.effect == 'pure'
+                            and not _is_multi_input(node))
         refined.append(replace(
             stage,
-            partitions=_partition_ids(stage.stage_id, replica_target),
+            partitions=_partition_ids(stage.stage_id, logical if may_cycle_splits else replica_target),
             replica_min=replica_min,
             replica_target=replica_target,
             replica_max=replica_max,
@@ -1092,7 +1107,7 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
     refs = reference_only_sources(graph)
     splits = tuple(split for split in splits if split.source_id not in refs)
     stages = partition_stages(graph, policy=policy, bounds=bounds)
-    stages = _refine_source_partitions(graph, stages, splits, policy, bounds, _source_width)
+    stages = _refine_source_partitions(graph, stages, splits, snapshots, policy, bounds, _source_width)
     # Optional co-location must fit the same caller ceiling as the original
     # allocation scope. Project capacity only for planning; real providers keep
     # their original descriptors and admission authority.

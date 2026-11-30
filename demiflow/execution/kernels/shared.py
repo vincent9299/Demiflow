@@ -45,13 +45,16 @@ class SharedActor:
         return occurrence == self.binding['state_owner']
 
 
-def shared_actors(specs, programs, assignment, *, graph=None):
+def shared_actors(specs, programs, assignment, *, graph=None, work=None):
     groups = {}
+    allowed = assignment.lease.partition_ids
+    current_partition = work.partition_id if work is not None else allowed[0] if len(allowed) == 1 else None
     for occ, spec in specs.items():
         binding = shared_binding(spec.configuration, occ)
         if binding is None:
             continue
-        if not set(binding['members']) <= set(specs) or len(assignment.lease.partition_ids) != 1:
+        if (not set(binding['members']) <= set(specs) or current_partition not in allowed
+                or work is not None and work.stage_id != assignment.lease.stage_id):
             raise DataflowError('INVALID_CONTRACT', 'Shared actor group is split between worker owners')
         owner = actor_owner(programs[occ].value.target)
         group = groups.setdefault(binding['owner'], SharedActor(binding, owner))

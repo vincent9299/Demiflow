@@ -113,6 +113,22 @@ def bind_model_services(instance: CallableInstance, spec: KernelSpec, *, service
     return instance
 
 
+def bind_model_service_tasks(target, *, create_task):
+    from demiflow.data.result_cache import CacheCall
+    from demiflow.operator_llm.native_actor import is_native_prompt_actor
+    from demiflow.operator_llm.routed import RoutedPromptActor
+
+    if type(target) is CacheCall:
+        target = target.fn
+    actors = target.actors.values() if type(target) is RoutedPromptActor else (target,)
+    for actor in actors:
+        if is_native_prompt_actor(actor):
+            runtime = actor._runtime
+            if runtime._create_service_task not in (None, create_task):
+                raise DataflowError('FENCED', 'Model service already has an original task owner')
+            runtime._create_service_task = create_task
+
+
 def worker_prompt_usage(kernel, *, final=False):
     from demiflow.operator_llm.runtime import PromptActor
     from demiflow.operator_llm.routed import RoutedPromptActor

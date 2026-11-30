@@ -46,7 +46,10 @@ def _submit_write(spec, manifest, *, services, ordinal, scope):
 
     assignment = services.assignment
     lease = assignment.lease
-    partition, = lease.partition_ids
+    if services.work is None:
+        partition, = lease.partition_ids
+    else:
+        partition = services.work.partition_id
     work = whole_work_id(assignment.plan_id, lease.stage_id, partition)
     if scope == 'batch':
         work = getattr(services.journal, 'active_work_id', None) or work

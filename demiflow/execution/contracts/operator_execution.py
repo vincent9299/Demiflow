@@ -2,7 +2,7 @@
 from collections.abc import Mapping
 
 from .dataflow_errors import DataflowError
-from .dataflow_kinds import permits_execution_adapter
+from .dataflow_kinds import permits_execution_adapter, permits_instance_residency
 
 
 EXECUTION_EFFECTS = frozenset({'pure', 'replayable_external', 'committing', 'unknown_replay_forbidden'})
@@ -60,10 +60,12 @@ def validate_execution_contract(spec):
             or spec.state == 'nonrecoverable' and snapshot != 'unsupported'
             or lifetime == 'shared_owner' and owner != 'semantic_owner'):
         raise _invalid('state, ownership, lifetime and snapshot facts disagree')
-    if lifetime == 'instance' or snapshot == 'versioned':
-        # No currently sealed adapter has demonstrated this lifetime or a
-        # versioned snapshot. A future adapter must add its frozen protocol.
-        raise _invalid('no versioned binding proves instance reuse or stable snapshots')
+    resident = permits_instance_residency(spec.kind, adapter)
+    if lifetime == 'instance' and (not resident or owner != 'none'
+                                   or spec.effect not in {'pure', 'replayable_external'}):
+        raise _invalid('binding does not prove a detachable instance lifetime')
+    if snapshot == 'versioned':
+        raise _invalid('no registered binding proves versioned snapshots')
     if replay == 'exact' and (spec.effect != 'pure' or owner != 'none'):
         raise _invalid('effect or semantic state does not establish exact replay')
 

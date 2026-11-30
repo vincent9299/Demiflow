@@ -267,6 +267,11 @@ class _DataflowArtifactSink(Datasink):
 def _partition_id(spec: KernelSpec, services: RuntimeServices) -> str:
     lease = services.assignment.lease
     configured = spec.configuration.get("partition_id")
+    if services.work is not None:
+        current = services.work.partition_id
+        if configured is not None and configured != current:
+            raise DataflowError("FENCED", "Sink partition is not the active work")
+        return current
     if configured is not None:
         if configured not in lease.partition_ids:
             raise DataflowError("FENCED", "Sink partition is not in the worker lease")

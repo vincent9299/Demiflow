@@ -1,0 +1,142 @@
+"""Real native Prompt lifecycle and the previous-work drain barrier."""
+import asyncio
+from dataclasses import replace
+from threading import Barrier, Event
+from time import monotonic
+from types import SimpleNamespace
+
+import pytest
+
+from demiflow import data
+from demiflow.execution.contracts.dataflow import thaw_json
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.kernels.async_instance import AsyncInstance
+from demiflow.execution.pipeline.execution_config import ExecutionConfig
+from demiflow.execution.pipeline.run_context import RunContext
+from demiflow.operator_llm.parser import parse_prompt_pack
+from test_runtime_v3_native_execution import PACK, native_server
+from test_unified_operator_execution import _kernel
+
+
+def _prompt(**kwargs):
+    return data.from_items([{'item': str(i)} for i in range(16)]).map_prompt_async(
+        'enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'item'}, output='answer',
+        concurrency=1, max_requests=16, options={'trust_env': False}, **kwargs)
+
+
+def test_native_prompt_residency_is_a_passive_bound_ability(native_server, monkeypatch):
+    from demiflow.execution.operator_bindings.dataflow_model_factory import PromptFactory
+
+    monkeypatch.setattr(PromptFactory, '__new__', lambda *args: pytest.fail('compiler created a Prompt actor'))
+    spec = _kernel(_prompt())
+    assert spec.configuration['execution_contract']['instance_scope'] == 'instance'
+    assert spec.configuration['execution_contract']['row_local'] is True
+    assert spec.configuration['execution_contract']['replay_equivalence'] == 'unproven'
+    conservative = thaw_json(spec.configuration)
+    conservative['execution_contract']['instance_scope'] = 'work'
+    assert replace(spec, configuration=conservative).state == 'none'
+    with_predicate = _kernel(_prompt(when=lambda row: True))
+    assert with_predicate.configuration['execution_contract']['instance_scope'] == 'work'
+    assert not with_predicate.configuration['execution_contract']['row_local']
+
+
+def test_resident_holder_refuses_rebind_while_cancelled_to_thread_is_live():
+    started, release = Event(), Event()
+    old = SimpleNamespace(bounds=SimpleNamespace(timeout_ms=3000), check_stop=lambda: None)
+    new = SimpleNamespace(work=object(), **vars(old))
+    detached = []
+
+    def blocking():
+        started.set()
+        assert release.wait(2)
+
+    async def cancel_wrapper():
+        task = asyncio.create_task(asyncio.to_thread(blocking))
+        while not started.is_set():
+            await asyncio.sleep(.001)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    async def detach(_target, *, deadline):
+        detached.append(deadline)
+
+    instance = AsyncInstance(cancel_wrapper, old, resident=True)
+    try:
+        instance.resolve(cancel_wrapper())
+        with pytest.raises(DataflowError) as expired:
+            instance.detach_work(detach, deadline=monotonic() + .06)
+        assert expired.value.code == 'DEADLINE_EXCEEDED'
+        assert not detached
+        with pytest.raises(DataflowError) as fenced:
+            instance.rebind_work(new, lambda target: pytest.fail('rebound a live actor'),
+                                 deadline=monotonic() + 1)
+        assert fenced.value.code == 'FENCED'
+    finally:
+        release.set()
+        instance.close()
+
+
+def test_native_prompt_reuses_two_actual_owners_across_eight_logical_partitions(
+        tmp_path, native_server, monkeypatch):
+    from demiflow.execution.operator_bindings import dataflow_model_journal
+    from demiflow.execution.operator_bindings.dataflow_model_factory import PromptFactory
+    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    from demiflow.operator_llm.runtime import PromptActor
+
+    factories, starts, closes, bindings, detaches = [], [], [], [], []
+    construct = PromptFactory.__new__
+    start, close = PromptActor.astart, PromptActor.aclose
+    bind = dataflow_model_journal.bind_prompt_adapter
+    detach = dataflow_model_journal.detach_prompt_work
+
+    def constructed(cls, *args):
+        actor = construct(cls, *args)
+        factories.append(actor)
+        return actor
+
+    async def started(actor):
+        await start(actor)
+        starts.append(actor)
+
+    async def closed(actor):
+        await close(actor)
+        closes.append(actor)
+
+    def bound(actor, *, services, node_id):
+        bind(actor, services=services, node_id=node_id)
+        bindings.append((actor, services.assignment.lease.boot_id, services.work.work_id))
+
+    async def detached(actor, *, deadline):
+        await detach(actor, deadline=deadline)
+        assert actor._runtime.native_recovery is None and not actor._runtime._clients
+        detaches.append(actor)
+
+    monkeypatch.setattr(PromptFactory, '__new__', staticmethod(constructed))
+    monkeypatch.setattr(PromptActor, 'astart', started)
+    monkeypatch.setattr(PromptActor, 'aclose', closed)
+    monkeypatch.setattr(dataflow_model_journal, 'bind_prompt_adapter', bound)
+    monkeypatch.setattr(dataflow_model_journal, 'detach_prompt_work', detached)
+    # Each pair of actual provider sends must overlap across physical owners.
+    native_server.barrier = Barrier(2)
+    config = ExecutionConfig(workers=2, partitions=8, worker_mode='thread', memory_bytes=512 * 1024**2)
+    with RunContext.start(tmp_path / 'run', execution=config, limits={'memory_bytes': config.memory_bytes}) as run:
+        rows = _prompt().take_all(max_rows=16, max_bytes=65536)
+        assert sorted(rows, key=lambda row: int(row['item'])) == [
+            {'item': str(i), 'answer': 'ok'} for i in range(16)
+        ]
+        sealed = load_sealed_plan(run.directory, 'action-1')
+        prompt = next(node for node in sealed['graph'].nodes if node.kernel.kind == 'prompt')
+        physical = sealed['physical']
+        stage = next(stage for stage in physical.stages if prompt.occurrence_id in stage.occurrences)
+        assert len(stage.partitions) == 8 and stage.replica_target == stage.replica_max == 2
+        assert all(len(group) == 1 for group in physical.residency.simultaneous_groups)
+        with run.journal._connection() as db:
+            assert db.execute("SELECT consumed FROM runtime_budgets WHERE name='requests'").fetchone() == (16,)
+            assert db.execute('SELECT count(*) FROM calls WHERE response_json IS NOT NULL').fetchone() == (16,)
+    assert len(native_server) == 16
+    assert len(factories) == len(starts) == len(closes) == 2
+    assert set(factories) == set(starts) == set(closes)
+    assert len(bindings) == len(detaches) == 8
+    assert len({work for _, _, work in bindings}) == 8 and len({boot for _, boot, _ in bindings}) == 2
+    assert set(detaches) == set(factories)

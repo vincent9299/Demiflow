@@ -246,6 +246,7 @@ class AsyncOperatorLLMClient:
         self.options=validate_http_options(options);self.model=model;self.checked=False
         self.transport_context = None
         self._batch_transport = None
+        self._create_service_task = None
         self._batch_capability = None
         self._batch_capability_lock = asyncio.Lock()
         if self.options.get('systemone_batch') and model.transport != 'systemone':
@@ -670,7 +671,8 @@ class AsyncOperatorLLMClient:
     async def _exchange_batch(self, source):
         from .systemone_batch import BatchTransport, encode_payload
         if self._batch_transport is None:
-            self._batch_transport = BatchTransport(self.options['systemone_batch'], self._send_batch)
+            self._batch_transport = BatchTransport(self.options['systemone_batch'], self._send_batch,
+                                                   create_task=self._create_service_task)
         encoded = await self._prepare_pool.run(encode_payload, source['payload'],
             self.options['systemone_batch']['max_batch_bytes']-1024)
         return await self._batch_transport.submit(encoded)
