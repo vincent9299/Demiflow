@@ -78,7 +78,17 @@ class RemoteRunRoots:
         binding = _read_record(self.bindings_root / (run_id + ".json"))
         if binding is None:
             raise DataflowError("FENCED", "Native host deployment has no admitted run binding")
-        _fields(binding, ("run", "relative_run", "store_id"))
+        fields = ("run", "relative_run", "store_id")
+        unstarted = None
+        if "unstarted_hosts" in binding:
+            fields += ("unstarted_hosts",)
+            unstarted = binding["unstarted_hosts"]
+            if (type(unstarted) is not list or len(unstarted) > 64
+                    or any(not _valid(_DIGEST, item) for item in unstarted)
+                    or sorted(set(unstarted)) != unstarted):
+                raise DataflowError("INVALID_CONTRACT", "Invalid unstarted native host proof")
+            unstarted = frozenset(unstarted)
+        _fields(binding, fields)
         declaration = binding["run"]
         _fields(declaration, HostRunIdentity.__dataclass_fields__)
         run = asdict(HostRunIdentity(**declaration))
@@ -96,7 +106,7 @@ class RemoteRunRoots:
         _no_symlink(root)
         if not root.is_dir():
             raise DataflowError("RESOURCE_INFEASIBLE", "Native host deployment shared artifact directory is unavailable")
-        return run, (directory, root, store_id)
+        return run, (directory, root, store_id), unstarted
 
 
 class _InterfaceAddress(ctypes.Structure):
@@ -157,7 +167,7 @@ class RemoteResources:
         self.roots = roots
         self.run = run
         self.observed = observed
-        published, _ = roots.resolve(run["run_id"])
+        published, _, _ = roots.resolve(run["run_id"])
         domain, self.capacity = local_capacity()
         self.pool_root = domain / "capacity"
         unit_root = domain / "remote-units" / run["run_id"]
@@ -180,7 +190,7 @@ class RemoteResources:
     @contextmanager
     def opened(self, deadline):
         with _session_lock(self.unit.root, deadline):
-            published, location = self.roots.resolve(self.run["run_id"])
+            published, location, self._unstarted_hosts = self.roots.resolve(self.run["run_id"])
             self.directory, self.artifact_root, self.store_id = location
             self._storage = identity(["native-run-storage-v1", str(self.directory), self.store_id])
             marker = _read_record(self.unit.root / "controller.json")
@@ -214,7 +224,9 @@ class RemoteResources:
         if marker is None:
             if self.run != published:
                 raise DataflowError("FENCED", "Native host deployment run fence differs")
-            if self.run["attempt"] != 1:
+            may_initialize = (self.run["attempt"] == 1 if self._unstarted_hosts is None
+                              else self.observed.host_id in self._unstarted_hosts)
+            if not may_initialize:
                 raise DataflowError("UNKNOWN_EFFECT", "Prior native host controller evidence is missing")
             # Only a virgin root establishes an empty first controller.
             with os.scandir(self.unit.root) as entries:
@@ -282,7 +294,7 @@ class RemoteResources:
         return original
 
     def check_binding(self):
-        published, location = self.roots.resolve(self.run["run_id"])
+        published, location, self._unstarted_hosts = self.roots.resolve(self.run["run_id"])
         if location != (self.directory, self.artifact_root, self.store_id):
             raise DataflowError("FENCED", "Native host run storage binding changed")
         if published != self.run:
@@ -656,6 +668,8 @@ class RemoteResources:
         self.check_binding()
         if self.recovery_only:
             raise DataflowError("FENCED", "Recovered native host session can only reconcile original allocations")
+        if self._unstarted_hosts is not None and self.observed.host_id in self._unstarted_hosts:
+            raise DataflowError("FENCED", "Native Worker launch has no persisted Driver origin")
         self.unit.prepare(scope, allocation, body["spec_hash"])
         self.unit.persist_provider_binding({**key, "state": "armed"}, scope_id=scope, allocation_id=allocation)
         # Index is durable before the Local provider can reserve or spawn.
