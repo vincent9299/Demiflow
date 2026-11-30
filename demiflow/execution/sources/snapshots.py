@@ -10,8 +10,11 @@ from __future__ import annotations
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError
 
 import hashlib
+import io
 import json
+import os
 import pickle
+import tempfile
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -135,19 +138,170 @@ def _source_ordinal(source: SourcePlan, action: Any) -> int:
     return 0
 
 
+def _hash_file(stream, *, chunk_bytes, check_stop):
+    digest = hashlib.sha256()
+    size = 0
+    while True:
+        if check_stop is not None:
+            check_stop()
+        chunk = stream.read(chunk_bytes)
+        if not chunk:
+            return size, digest.hexdigest()
+        size += len(chunk)
+        digest.update(chunk)
+        del chunk
+
+
 def _file_entry(path: str) -> dict[str, Any]:
     resolved = Path(path)
     if not resolved.is_file():
         raise DataflowError("INVALID_CONTRACT", f"source file is missing: {path}")
-    digest = hashlib.sha256()
-    size = 0
     with resolved.open("rb") as stream:
-        while chunk := stream.read(1024 * 1024):
-            size += len(chunk)
-            digest.update(chunk)
+        size, digest = _hash_file(stream, chunk_bytes=1024 * 1024, check_stop=None)
     stat = resolved.stat()
-    return {"path": str(resolved), "size": size, "sha256": digest.hexdigest(),
+    return {"path": str(resolved), "size": size, "sha256": digest,
             "mtime_ns": stat.st_mtime_ns, "inode": stat.st_ino}
+
+
+def _version_stamp(stat):
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+class _FixedCsvFile(io.FileIO):
+    """Keep parser reads on the descriptor whose contents were verified."""
+
+    def __init__(self, path):
+        super().__init__(path, 'rb')
+        self._sealed_stat = os.fstat(self.fileno())
+
+    def check_version(self):
+        if _version_stamp(os.fstat(self.fileno())) != _version_stamp(self._sealed_stat):
+            raise DataflowError('SOURCE_CHANGED', f'CSV source file changed: {self.name}')
+
+    def readinto(self, buffer):
+        self.check_version()
+        count = super().readinto(buffer)
+        self.check_version()
+        return count
+
+
+class _AuthenticatedCsvInput(io.RawIOBase):
+    """Offer only blocks present in the previously verified whole-file digest."""
+
+    _DIGEST_BYTES = hashlib.sha256().digest_size
+
+    def __init__(self, stream, *, bounds, resident, check_stop):
+        self._stream = stream
+        self._block = b''
+        self._position = 0
+        self._consumed_digest = hashlib.sha256()
+        available = resident - bounds.max_row_bytes
+        self._block_bytes = min(1024 * 1024, bounds.max_batch_bytes, available // 16)
+        index_memory = min(64 * 1024, bounds.max_control_bytes, available // 16)
+        if self._block_bytes < 1 or index_memory < self._DIGEST_BYTES:
+            raise DataflowError('BUDGET_EXCEEDED', 'CSV verification leaves no input workspace')
+        file_size = stream.raw._sealed_stat.st_size
+        count = (file_size + self._block_bytes - 1) // self._block_bytes
+        index_bytes = count * self._DIGEST_BYTES
+        self.workspace_bytes = min(file_size, self._block_bytes) + min(index_bytes, index_memory)
+        if index_bytes > max(index_memory, bounds.max_spill_bytes):
+            raise DataflowError('BUDGET_EXCEEDED', 'CSV fingerprint index exceeds input workspace')
+        self._fingerprints = tempfile.SpooledTemporaryFile(max_size=index_memory, mode='w+b')
+        try:
+            if index_bytes > index_memory:
+                self._fingerprints.rollover()
+            digest = hashlib.sha256()
+            size = 0
+            while True:
+                if check_stop is not None:
+                    check_stop()
+                chunk = stream.read(self._block_bytes)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > file_size:
+                    raise DataflowError('SOURCE_CHANGED', f'CSV source file changed: {stream.name}')
+                digest.update(chunk)
+                # Save cumulative boundary proofs while hashing the file once.
+                self._fingerprints.write(digest.digest())
+                del chunk
+            if size != file_size:
+                raise DataflowError('SOURCE_CHANGED', f'CSV source file changed: {stream.name}')
+            stream.seek(0)
+            self._fingerprints.seek(0)
+            self.size, self.digest = size, digest.hexdigest()
+        except BaseException:
+            self.close()
+            raise
+
+    def readable(self):
+        return True
+
+    def check_version(self):
+        self._stream.raw.check_version()
+
+    def readinto(self, buffer):
+        target = memoryview(buffer).cast('B')
+        if not target:
+            return 0
+        if self._position == len(self._block):
+            self._block = b''
+            self._position = 0
+            token = self._fingerprints.read(self._DIGEST_BYTES)
+            chunk = self._stream.read(self._block_bytes if token else 1)
+            if not token and not chunk:
+                return 0
+            self._consumed_digest.update(chunk)
+            if not token or self._consumed_digest.digest() != token:
+                raise DataflowError('SOURCE_CHANGED', f'CSV source file changed: {self._stream.name}')
+            self._block = chunk
+        count = min(len(target), len(self._block) - self._position)
+        end = self._position + count
+        target[:count] = memoryview(self._block)[self._position:end]
+        self._position = end
+        return count
+
+    def close(self):
+        if not self.closed:
+            try:
+                fingerprints = getattr(self, '_fingerprints', None)
+                if fingerprints is not None:
+                    fingerprints.close()
+            finally:
+                try:
+                    self._stream.close()
+                finally:
+                    super().close()
+
+
+def _csv_file_entry(path, *, source, bounds, check_stop):
+    resolved = Path(path)
+    if not resolved.is_file():
+        raise DataflowError("INVALID_CONTRACT", f"source file is missing: {path}")
+    from demiflow.execution.sources.csv_source import fixed_csv_columns, fixed_csv_options
+    options = fixed_csv_options(source)
+    columns = None
+    with _FixedCsvFile(resolved) as raw, io.BufferedReader(raw) as stream:
+        stat = raw._sealed_stat
+        if options is None:
+            size, digest = _hash_file(
+                stream, chunk_bytes=min(1024 * 1024, bounds.max_batch_bytes, bounds.max_resident_bytes),
+                check_stop=check_stop)
+        else:
+            verified = _AuthenticatedCsvInput(stream, bounds=bounds, resident=bounds.max_resident_bytes,
+                                              check_stop=check_stop)
+            size, digest = verified.size, verified.digest
+            with io.BufferedReader(verified) as original:
+                columns = fixed_csv_columns(path, options=options, stream=original,
+                    record_bytes=bounds.max_control_bytes,
+                    workspace_bytes=min(bounds.max_batch_bytes, bounds.max_resident_bytes - verified.workspace_bytes),
+                    check_stop=check_stop)
+    entry = {"path": str(resolved), "size": size, "sha256": digest,
+             "mtime_ns": stat.st_mtime_ns, "inode": stat.st_ino}
+    if not resolved.is_absolute():
+        # Keep the original spelling in include_paths and pin the worker's read location.
+        entry['read_path'] = str(resolved.absolute())
+    return entry, columns
 
 
 def _put_manifest(store: Any, payload: Any, bounds: Bounds) -> ArtifactRef:
@@ -206,19 +360,23 @@ def snapshot_source(
         immutable = facts
     elif isinstance(source, FileSource):
         kind, replay, finite = "FileSource", "seek", True
-        entries = [_file_entry(path) for path in source.paths]
+        declared = None
+        if source.format == 'csv':
+            check_stop = getattr(getattr(action, 'context', None), 'check_stop', None)
+            entries = []
+            for path in source.paths:
+                entry, declared = _csv_file_entry(path, source=source, bounds=bounds, check_stop=check_stop)
+                entries.append(entry)
+        else:
+            entries = [_file_entry(path) for path in source.paths]
         manifest_ref = _put_manifest(store, {"files": entries}, bounds)
         immutable = {"kind": "FileSource", "format": source.format,
                      "file_count": len(entries), "manifest_digest": manifest_ref.digest,
                      "options_digest": _options_digest(source.options)}
-        if source.format == 'csv':
-            from demiflow.execution.sources.csv_source import csv_spec
-            declared = csv_spec(source)
-            if declared is not None:
-                import pyarrow as pa
-                from demiflow.execution.contracts.record_schema import encode, KEY
-                immutable[KEY] = encode(pa.schema([(name, pa.string())
-                    for name in declared['columns']]), bounds=bounds)
+        if declared is not None:
+            import pyarrow as pa
+            from demiflow.execution.contracts.record_schema import encode, KEY
+            immutable[KEY] = encode(pa.schema([(name, pa.string()) for name in declared]), bounds=bounds)
     elif isinstance(source, SqlSource):
         kind, finite = "SqlSource", True
         snapshot_id = source.options.get("snapshot_id")
@@ -390,6 +548,59 @@ def plan_source_splits(
     raise DataflowError("INVALID_CONTRACT", f"unknown source kind: {kind}")
 
 
+def _read_source_manifest(snapshot, *, store, bounds):
+    ref = snapshot.manifest_ref
+    if ref is None or not store.inspect(ref):
+        raise DataflowError("SOURCE_CHANGED", "source manifest artifact is unavailable")
+    raw = b"".join(store.read(ref, max_bytes=bounds.max_control_bytes))
+    if hashlib.sha256(raw).hexdigest() != ref.digest:
+        raise DataflowError("CORRUPT_ARTIFACT", "source manifest digest mismatch")
+    return json.loads(raw.decode("utf-8"))
+
+
+def open_csv_split(snapshot, plan, *, index, empty, services):
+    """Verify the sealed CSV declaration and this worker's one file."""
+    facts = snapshot.immutable_identity
+    ref = snapshot.manifest_ref
+    if (facts.get('format') != 'csv' or plan.format != 'csv'
+            or _options_digest(plan.options) != facts.get('options_digest')
+            or ref is None or facts.get('manifest_digest') != ref.digest):
+        raise DataflowError("SOURCE_CHANGED", "CSV declaration differs from its snapshot")
+    files = _read_source_manifest(snapshot, store=services.store, bounds=services.bounds)['files']
+    if not len(files) == facts.get('file_count') == len(plan.paths):
+        raise DataflowError("SOURCE_CHANGED", "CSV file count differs from its snapshot")
+    if type(empty) is not bool:
+        raise DataflowError("INVALID_CONTRACT", "CSV split empty marker must be a boolean")
+    if empty and not files and index == 0:
+        return None, None
+    if empty or not 0 <= index < len(files):
+        raise DataflowError("INVALID_CONTRACT", "CSV split outside the sealed file range")
+    entry = files[index]
+    if str(Path(plan.paths[index])) != entry['path']:
+        raise DataflowError("SOURCE_CHANGED", "CSV file path differs from its snapshot")
+    path = entry.get('read_path', entry['path'])
+    try:
+        if not Path(path).is_file():
+            raise FileNotFoundError(path)
+        stream = io.BufferedReader(_FixedCsvFile(path))
+    except FileNotFoundError as exc:
+        raise DataflowError("SOURCE_CHANGED", f"CSV source file is missing: {path}") from exc
+    try:
+        from demiflow.execution.contracts.dataflow import stage_resident_bytes
+        from demiflow.execution.contracts.record_codec import resident_limit
+        bounds = services.bounds
+        resident = resident_limit(bounds, stage_resident_bytes(getattr(services, 'assignment', None)))
+        verified = _AuthenticatedCsvInput(stream, bounds=bounds, resident=resident,
+                                          check_stop=services.check_stop)
+        if verified.digest != entry['sha256'] or verified.size != entry['size']:
+            verified.close()
+            raise DataflowError("SOURCE_CHANGED", f"CSV source file changed: {path}")
+        return path, io.BufferedReader(verified)
+    except BaseException:
+        stream.close()
+        raise
+
+
 def verify_source_snapshot(snapshot: SourceSnapshot, *, store: Any, bounds: Bounds) -> None:
     """Validate fixed version/membership/config digest and readable domain before recovery."""
     if not isinstance(snapshot.source_id, str) or len(snapshot.source_id) != 64:
@@ -417,18 +628,13 @@ def verify_source_snapshot(snapshot: SourceSnapshot, *, store: Any, bounds: Boun
             raise DataflowError('CORRUPT_ARTIFACT', 'literal source manifest media differs')
         return
     if snapshot.manifest_ref is not None:
-        if not store.inspect(snapshot.manifest_ref):
-            raise DataflowError("SOURCE_CHANGED", "source manifest artifact is unavailable")
-        raw = b"".join(store.read(snapshot.manifest_ref, max_bytes=bounds.max_control_bytes))
-        if hashlib.sha256(raw).hexdigest() != snapshot.manifest_ref.digest:
-            raise DataflowError("CORRUPT_ARTIFACT", "source manifest digest mismatch")
-        manifest = json.loads(raw.decode("utf-8"))
+        manifest = _read_source_manifest(snapshot, store=store, bounds=bounds)
         if kind == "file":
             expected = snapshot.immutable_identity.get("manifest_digest")
             if expected != snapshot.manifest_ref.digest:
                 raise DataflowError("SOURCE_CHANGED", "source manifest binding changed")
             for entry in manifest.get("files", []):
-                current = _file_entry(entry["path"])
+                current = _file_entry(entry.get("read_path", entry["path"]))
                 if current["sha256"] != entry["sha256"] or current["size"] != entry["size"]:
                     raise DataflowError("SOURCE_CHANGED", f"source file changed: {entry['path']}")
     if kind == "lance":
@@ -478,7 +684,11 @@ def open_source_reader(
     """Assemble the frozen reader from the single source registry, verified by domain."""
     from demiflow.planning.dataflow_registry import source_registry
 
-    verify_source_snapshot(snapshot, store=services.store, bounds=services.bounds)
+    # CSV's FileReader verifies the manifest and its assigned file once. A
+    # worker opening a single split need not hash every file in the source.
+    reader_kind = _canonical_kind(snapshot.kind)
+    if reader_kind != 'file' or snapshot.immutable_identity.get('format') != 'csv':
+        verify_source_snapshot(snapshot, store=services.store, bounds=services.bounds)
     if split.source_id != snapshot.source_id:
         raise DataflowError("INVALID_CONTRACT", "split belongs to another source")
     if split.split_id != identity([snapshot.source_id, thaw_record_value(split.locator)]):
@@ -486,7 +696,6 @@ def open_source_reader(
     registry = source_registry()
     # Snapshot versions preserve their original class-name kind. The registry
     # names reader capabilities; translate only this closed vocabulary.
-    reader_kind = _canonical_kind(snapshot.kind)
     definition = registry.get(reader_kind)
     if definition is None:
         raise DataflowError("INVALID_CONTRACT", f"no registered reader for kind: {snapshot.kind}")
