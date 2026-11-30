@@ -614,3 +614,20 @@ def test_source_activation_does_not_pull_before_driver_credit(tmp_path):
         item.worker.step(max_records=1, deadline_ms=100)
         assert any(event.kind == 'data' for event in _events(item))
         assert reader.snapshot().next_sequence == before.next_sequence + 1
+
+
+
+def test_worker_binds_peer_listener_to_host_supplied_ipv4_address(tmp_path):
+    with worker_env(tmp_path) as env:
+        item = env.make(load=False)
+        runtime = WorkerRuntime(_launch(item, tmp_path), peer_bind_host="127.0.0.2")
+        try:
+            worker = runtime._v3_ensure_executor()
+            assert worker._services.peer_bind_host == "127.0.0.2"
+            worker.start()
+            assert worker._runner._peer._address[0] == "127.0.0.2"
+            for invalid in ("0.0.0.0", "224.0.0.1", "localhost"):
+                with pytest.raises(DataflowError, match="RuntimeServices.peer_bind_host"):
+                    replace(worker._services, peer_bind_host=invalid)
+        finally:
+            runtime.close()

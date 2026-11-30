@@ -237,7 +237,8 @@ class RunContext:
     """Platform control scope. Pipeline/operator arguments never carry this."""
 
     def __init__(self, directory, *, entry_identity=None, limits=None, resume=False,
-                 journal=None, check_stop=None, training=None, explicit_limits=None):
+                 journal=None, check_stop=None, training=None, explicit_limits=None,
+                 worker_host_ref=None):
         from demiflow.execution.executors.plan_capture import current_capture
         if current_capture() is not None:
             from demiflow.execution.contracts.dataflow_errors import DataflowError
@@ -254,6 +255,10 @@ class RunContext:
         self.resuming = resume
         self.training_project_root = None
         self.training = training
+        if worker_host_ref is not None:
+            from demiflow.execution.contracts.recovery_contract import identifier
+            identifier(worker_host_ref)
+        self.worker_host_ref = worker_host_ref
         self.external_control = journal is not None
         self.journal = journal or RunJournal(raw)
         self.check_stop_callback = check_stop
@@ -282,12 +287,13 @@ class RunContext:
         _validate_runtime_protocol(configuration)
 
     @classmethod
-    def start(cls, directory=None, *, entry_identity=None, limits=None, training=None):
+    def start(cls, directory=None, *, entry_identity=None, limits=None, training=None, worker_host_ref=None):
         directory = directory or Path(tempfile.gettempdir()) / "demiflow-runs" / uuid.uuid4().hex
-        return cls(directory, entry_identity=entry_identity, limits=limits, training=training)
+        return cls(directory, entry_identity=entry_identity, limits=limits, training=training,
+                   worker_host_ref=worker_host_ref)
 
     @classmethod
-    def resume(cls, reference, *, entry_identity=None, limits=None, training=None):
+    def resume(cls, reference, *, entry_identity=None, limits=None, training=None, worker_host_ref=None):
         if not isinstance(reference, RunRef):
             raise TypeError("Resume requires the original platform RunRef")
         # Unified history admission before any business start: the run must carry a
@@ -303,7 +309,8 @@ class RunContext:
         _validate_runtime_protocol(binding)
         if binding.get("run_id") != reference.run_id:
             raise RecoveryContractError("RunRef identity does not match its directory")
-        context = cls(reference.directory, entry_identity=entry_identity, limits=limits, resume=True, training=training)
+        context = cls(reference.directory, entry_identity=entry_identity, limits=limits, resume=True, training=training,
+                      worker_host_ref=worker_host_ref)
         context.expected_run_id = reference.run_id
         return context
 
@@ -351,6 +358,9 @@ class RunContext:
                     raise RecoveryContractError("Run limits changed on resume")
                 if self.requested_limits is not None and sorted(self.explicit_limits) != old.get('limits_explicit', []):
                     raise RecoveryContractError('Run limits semantics changed on resume')
+                if self.worker_host_ref is not None and self.worker_host_ref != old.get('worker_host_ref'):
+                    raise RecoveryContractError("Worker deployment changed on resume")
+                self.worker_host_ref = old.get('worker_host_ref')
                 configuration = old
             else:
                 from demiflow.execution.seal.program_identity import platform_identity
@@ -363,6 +373,11 @@ class RunContext:
                     # driver's source shares); a run recorded without this
                     # keeps the hard window it was created with.
                     unconfirmed_window='target')
+                if self.worker_host_ref is not None:
+                    configuration['worker_host_ref'] = self.worker_host_ref
+            if self.worker_host_ref is not None:
+                from demiflow.execution.hosts.native_deployment import resolve_native_deployment
+                self._native_worker_deployment = resolve_native_deployment(self.worker_host_ref)
             self.ref = RunRef(str(self.directory), configuration["run_id"])
             if self.resuming and self.ref.run_id != self.expected_run_id:
                 raise RecoveryContractError("RunRef identity does not match its directory")

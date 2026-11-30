@@ -9,6 +9,7 @@ import fcntl
 import ctypes
 import os
 import platform
+import re
 from pathlib import Path
 import signal
 import time
@@ -75,6 +76,14 @@ def held_unit():
         return ()
     held = any(line.startswith(b"lock:") and b"FLOCK" in line and b"WRITE" in line for line in proof.splitlines())
     return (int(value),) if held else ()
+
+
+def machine_identity():
+    """Read the configured Linux machine identity without exposing control files."""
+    machine = _read("/etc/machine-id", maximum=64).decode("ascii").strip()
+    if not re.fullmatch(r"[0-9a-f]{32}", machine) or machine == "0" * 32:
+        raise ValueError("Invalid Linux machine identity")
+    return machine
 
 
 def visibility():

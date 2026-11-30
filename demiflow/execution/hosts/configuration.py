@@ -32,12 +32,32 @@ def resource_scope_binding(resources, policy):
                        capacity_root=str(pool.root))
     return binding
 
-def driver_resources(action: "RunAction", policy: RuntimePolicy):
+def driver_resources(action: "RunAction", policy: RuntimePolicy, *, store=None, bounds=None):
     from demiflow.resources.manager import ManagerBounds, ResourceManager
     from demiflow.execution.hosts.run_state import RunResourceState
     run = action.context
     root = run.directory.with_name(run.directory.name + "-driver-resources")
     state = RunResourceState(run.journal)
+    if policy.provider == "native_remote":
+        from demiflow.execution.hosts.native_provider import NativeWorkerProvider
+        deployment = getattr(run, '_native_worker_deployment', None)
+        if deployment is None or store is None or bounds is None:
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Native Worker services require a trusted bound deployment')
+        topology = getattr(run, '_native_worker_topology', None)
+        if topology is None:
+            topology = deployment.open_run(run, store=store, policy=policy, bounds=bounds)
+            run._native_worker_topology = topology
+            sessions = topology[0]
+            # The next action shares the original per-host controller.
+            # Reconnected cleanup sessions replace entries in this map.
+            def close_topology():
+                for session in sessions.values():
+                    session.close()
+            run._journal_connections.callback(close_topology)
+        sessions, hosts, argv = topology
+        provider = NativeWorkerProvider(sessions, argv, hosts=hosts,
+                                        control_timeout_ms=policy.control_timeout_ms)
+        return ResourceManager(provider, state, bounds=ManagerBounds()), None, 0
     from demiflow.execution.hosts.devices import device_configuration
     devices, device_topology = device_configuration(policy.provider)
     job_resources, job_gpu = None, 0
@@ -105,6 +125,10 @@ def driver_hosts(action: "RunAction", policy: RuntimePolicy, store: RunArtifactS
             isolation_capabilities=("cpu-map", "stream")),)
     elif policy.provider == "ray_core":
         hosts = _ray_hosts(policy, revision, provider=provider)
+    elif policy.provider == "native_remote":
+        if provider is None:
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Native hosts require prior deployment authentication')
+        return provider.hosts
     else:
         raise DataflowError("INVALID_CONTRACT", "unsupported provider: " + str(policy.provider))
     challenge_bytes = identity({"run_id": run.ref.run_id, "store_id": policy.store_id}).encode()

@@ -170,20 +170,23 @@ class ResourceManager:
         entry["observation_revision"] = self._revision(entry)
         return entry
 
-    def _reconcile_operation(self, operation):
+    def _reconcile_operation(self, operation, *, deadline):
         if getattr(self.state, 'cleanup_only', False) and (
                 operation['kind'] != 'ensure_absent' or operation['scope_id'] != self.state.cleanup_scope):
             raise ResourceError('PERMISSION_DENIED', 'cleanup cannot dispatch another scope or ensure_present')
         allocation_id = operation["allocation_id"]
         spec = operation["document"]
+        reconcile = getattr(self.provider, "reconcile_claim", None)
         try:
             if operation["kind"] == "ensure_present":
-                entry = dict(self.provider.ensure_present(allocation_id, spec))
+                entry = dict(reconcile(operation, deadline=deadline) if reconcile is not None
+                             else self.provider.ensure_present(allocation_id, spec))
                 entry["observation_revision"] = self._revision(entry)
                 return entry
             identity = {"scope_id": operation["scope_id"], "allocation_id": allocation_id,
                         "provider_uid": spec.get("provider_uid"), "boot_id": spec.get("boot_id")}
-            result = self.provider.ensure_absent(identity, spec["terminate_deadline_ms"])
+            result = (reconcile(operation, deadline=deadline) if reconcile is not None
+                      else self.provider.ensure_absent(identity, spec["terminate_deadline_ms"]))
             entry = {"allocation_id": allocation_id, "cleanup": result["cleanup"],
                      "observed_at_ms": result["observed_at_ms"],
                      "evidence_ref": result.get("evidence_ref")}
@@ -230,7 +233,7 @@ class ResourceManager:
                 operation = {**operation, 'document': {**operation['document'],
                     'terminate_deadline_ms': min(operation['document']['terminate_deadline_ms'],
                         max(1, int((deadline - time.monotonic()) * 1000)))}}
-            observations.append(self._reconcile_operation(operation))
+            observations.append(self._reconcile_operation(operation, deadline=deadline))
         cursor = None
         if observations:
             cursor = self.state.record_observations(authority, observations)
