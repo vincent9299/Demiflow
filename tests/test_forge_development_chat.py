@@ -623,6 +623,29 @@ def test_private_directory_bytes_respects_caller_deadline_past_two_seconds(tmp_p
     assert size >= 6
 
 
+def test_private_state_links_that_stay_inside_are_counted_and_escapes_rejected(tmp_path):
+    """pytest under TMPDIR (= the provider HOME) leaves `*current` links; one such link blocked every turn."""
+    from demiflow.workbench.conversations.common import directory_bytes, private_directory_bytes
+
+    state = tmp_path / 'state'
+    session = state / 'session-a'
+    runs = session / 'provider' / 'pytest-of-agent'
+    (runs / 'pytest-0' / 'test_case0').mkdir(parents=True)
+    (runs / 'pytest-current').symlink_to(runs / 'pytest-0', target_is_directory=True)
+    (runs / 'pytest-0' / 'test_casecurrent').symlink_to('test_case0', target_is_directory=True)
+    (state / 'session-b').mkdir()
+    sizes = private_directory_bytes(state, entries=8)
+    assert set(sizes) == {'session-a', 'session-b'} and sizes['session-a'] > 0
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    for target in (outside, state / 'session-b', '../../../../outside'):
+        link = runs / 'escape'
+        link.symlink_to(target, target_is_directory=True)
+        with pytest.raises(ForgeError, match='Unexpected link in private provider state: provider/pytest-of-agent/escape'):
+            directory_bytes(session)
+        link.unlink()
+
+
 def test_automatic_grant_observes_and_reviews_edits_to_existing_root_files(tmp_path):
     """The automatic grant writes anywhere in the project root, so existing top-level files are observed."""
     from demiflow.workbench.conversations.global_settings import GlobalSettings
