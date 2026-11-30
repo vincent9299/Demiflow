@@ -345,8 +345,10 @@ def test_async_owned_to_thread_keeps_permit_after_root_return_or_waiter_cancel(c
             stop.set()
             wait_until(lambda: queue.jobs[0][1].qsize() > 0)
         assert owner.try_begin(OCCURRENCE) is None
+        assert not owner.callbacks_idle(OCCURRENCE)
         release.set()
         wait_until(lambda: owner._active[OCCURRENCE] == 0)
+        assert owner.callbacks_idle(OCCURRENCE)
         if cancel:
             with pytest.raises(DataflowError):
                 list(queue.finish())

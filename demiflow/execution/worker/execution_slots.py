@@ -144,6 +144,13 @@ class _ExecutionSlots:
             self._generation += 1
         self._wake()
 
+    def callbacks_idle(self, occurrence_id):
+        """No callback or actual child still owns this occurrence's permit."""
+        with self._lock:
+            if occurrence_id not in self._limits:
+                raise DataflowError('FENCED', 'Callback is outside the sealed execution membership')
+            return self._active[occurrence_id] == 0
+
     def _next_id(self):
         self._control_sequence += 1
         return str(self._control_sequence)

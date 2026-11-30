@@ -56,9 +56,8 @@ def _pure_image_spec(spec):
         and facts.get('state_ownership') == 'none' and facts.get('snapshot_mode') == 'none'
         and facts.get('batch_membership') == 'row' and facts.get('instance_scope') == 'work'
         and len(spec.inputs) == 1 and spec.inputs[0].requirement == 'incremental'
-        and (config.get('concurrency') is None or type(config.get('concurrency')) is int and config['concurrency'] == 1) and config.get('node_concurrency') is None
-        and config.get('concurrency_group') is None and config.get('callable_scope') != 'worker'
-        and config.get('execution') != 'thread')
+        and (config.get('concurrency') is None or type(config.get('concurrency')) is int and config['concurrency'] == 1)
+        and config.get('callable_scope') != 'worker')
 
 
 def kernel_image_bound(spec: KernelSpec, *, bounds) -> int:
@@ -1550,7 +1549,11 @@ class OperatorKernel:
         if not self.checkpoint_ready:
             raise _err('INVALID_CONTRACT', 'Checkpoint requires drained non-native invocations')
         if _pure_image_spec(self._spec):
-            if (self._ports or self._batch or self._groups or self._group_base or self._calls is not None
+            calls = self._calls
+            if (calls is not None and (calls.pending or list(calls.slots) != [0]
+                    or not calls.execution_slots.callbacks_idle(self._occurrence))):
+                raise _err('CAPACITY_PENDING', 'Pure image awaits actual controlled callback and child exit')
+            if (self._ports or self._batch or self._groups or self._group_base
                     or self._worker_scope or self._shared_actor is not None or self._finish_cursor is not None
                     or self.aggregate_state is not None or self._recovery_rows is not None
                     or self._batch_deadline is not None or self._timer_deadline is not None):
@@ -1723,7 +1726,8 @@ class OperatorKernel:
             image = {**image, 'schema_version': IMAGE_VERSION, 'state': None, 'ports': {},
                      'batch': [], 'batch_remaining_ms': None, 'groups': {}, 'group_base': {},
                      'timer_deadline': None, 'worker_states': None, 'worker_calls': None,
-                     'call_slots': None, 'inflight_calls': [], 'aggregate_state': None}
+                     'call_slots': [0] if self._spec.configuration.get('control_declaration_id') is not None else None,
+                     'inflight_calls': [], 'aggregate_state': None}
         if image.get("schema_version") != IMAGE_VERSION:
             raise _err("INCOMPATIBLE_HISTORY", "kernel image schema mismatch")
         if image.get("kind") != self._spec.kind or image.get("occurrence_id") != self._occurrence:

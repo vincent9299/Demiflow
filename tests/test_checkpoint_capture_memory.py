@@ -10,13 +10,14 @@ from demiflow.planning.dataflow_place import validate_physical_dataflow
 from test_checkpoint_plan_storage import prepared, pure
 
 
-def test_controlled_serial_general_image_has_a_real_additional_worker_grant(tmp_path):
+def test_controlled_serial_drained_image_has_a_proved_bound_and_additional_worker_grant(tmp_path):
     from demiflow.execution.kernels.operator import kernel_image_bound
     with prepared(tmp_path, data.range(8).map(pure, concurrency=1, node_concurrency=1)) as (execution, _):
         graph, physical = execution._graph, execution._physical
         stage = physical.stages[0]
         kernel = next(n.kernel for n in graph.nodes if n.kind == 'transform')
-        assert kernel_image_bound(kernel, bounds=physical.bounds) == physical.bounds.max_state_bytes
+        assert kernel_image_bound(kernel, bounds=physical.bounds) == 8192
+        assert kernel_image_bound(kernel, bounds=physical.bounds) < physical.bounds.max_state_bytes
         extra = capture_memory_bound(graph, stage, bounds=physical.bounds, splits=physical.splits)
         original = sum((stage.kernel_memory_bytes or {}).get(n.occurrence_id,
             n.kernel.profile.requests['memory_bytes']) for n in graph.nodes)

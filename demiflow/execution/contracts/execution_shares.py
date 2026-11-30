@@ -235,6 +235,14 @@ class ExecutionSlots(Protocol):
         """Retire a known permit after actual callback and owned work have ended."""
         ...
 
+    def callbacks_idle(self, occurrence_id: str) -> bool:
+        """Observe actual callback/child exit for a sealed local occurrence.
+
+        This local safe-point fact neither returns a grant nor authorizes a
+        new invocation. The caller must separately stop input admission.
+        """
+        ...
+
 
 def freeze_control_bindings(value):
     """Copy build-token to canonical-declaration bindings, without assigning IDs."""
