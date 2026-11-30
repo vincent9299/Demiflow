@@ -1,0 +1,912 @@
+"""D14 local capture descriptions and immutable registration identities.
+
+This module validates bounded values, never a processing frontier, permission,
+physical holder or recoverability claim. The original 03/11 delivery ledger and
+13 material checks must prove each compressed prefix. Live peer locators belong
+only to attempt-bound completion registration, never a durable LocalBoundary.
+"""
+from __future__ import annotations
+
+from collections.abc import Mapping
+import hashlib
+import json
+import re
+from types import MappingProxyType
+
+from .dataflow_errors import DataflowError
+from .recovery_contract import MAX_DOCUMENT_BYTES, RecoveryContractError, document, identifier, identity
+
+LOCAL_BOUNDARY_SCHEMA = 'demiflow.local_boundary.v1'
+LOCAL_BOUNDARY_MEDIA = 'application/x-demiflow-local-boundary-v1'
+_MAX_INT = 2**63 - 1
+_REF_KEYS = {'store_id', 'key', 'digest', 'size_bytes', 'media_type'}
+_CURSOR_KEYS = {'split_id', 'offset', 'next_sequence', 'end_of_input', 'lease_ref', 'pending_refs'}
+_BLOCK_KEYS = {'delivery_id', 'block_id', 'first_route_sequence', 'last_route_sequence', 'row_count', 'rows'}
+_BOUNDARY_KEYS = {'schema', 'cut_id', 'work_id', 'plan_revision', 'inputs', 'outputs', 'pending_inputs', 'gaps', 'state_ids'}
+
+
+def _fail(message, code='INVALID_CONTRACT'):
+    raise DataflowError(code, 'Local boundary: ' + message)
+
+
+def _uint(value, *, positive=False):
+    if type(value) is not int or not int(positive) <= value <= _MAX_INT:
+        _fail('integer is outside its finite range')
+    return value
+
+
+def _id(value):
+    try:
+        return identifier(value)
+    except RecoveryContractError:
+        _fail('invalid original identifier')
+
+
+def _digest(value):
+    if type(value) is not str or re.fullmatch('[0-9a-f]{64}', value) is None:
+        _fail('invalid digest')
+    return value
+
+
+def _fields(value, names):
+    if type(value) is not dict or set(value) != set(names):
+        _fail('unexpected or missing fields')
+    return value
+
+
+def _freeze(value):
+    if type(value) is dict:
+        return MappingProxyType({key: _freeze(item) for key, item in value.items()})
+    if type(value) is list:
+        return tuple(_freeze(item) for item in value)
+    return value
+
+
+class _Budget:
+    def __init__(self, bounds, *, durable=True):
+        from .dataflow import Bounds
+        if type(bounds) is not Bounds:
+            _fail('explicit Bounds are required')
+        self.bounds, self.durable = bounds, durable
+        self.limit = min(bounds.max_control_bytes, bounds.max_state_bytes, MAX_DOCUMENT_BYTES)
+        self.entries = 0
+
+    def copy(self, value):
+        """Bound the original graph before copying or parsing its containers."""
+        from .dataflow_codec import _scan_depth, _no_duplicate_keys, _reject_constant
+        if type(value) is bytes:
+            if len(value) > self.limit:
+                _fail('document exceeds byte budget', 'BUDGET_EXCEEDED')
+            try:
+                _scan_depth(value, min(self.bounds.max_depth, 32))
+                value = json.loads(value.decode('utf-8'), object_pairs_hook=_no_duplicate_keys,
+                                   parse_constant=_reject_constant)
+            except (ValueError, UnicodeError, RecursionError) as error:
+                _fail('invalid JSON: ' + str(error))
+        nodes, active = 0, set()
+
+        def visit(item, depth):
+            nonlocal nodes
+            nodes += 1
+            if depth > min(self.bounds.max_depth, 32) or nodes > 65536:
+                _fail('document exceeds structural budget', 'BUDGET_EXCEEDED')
+            if type(item) in (dict, MappingProxyType, list, tuple):
+                if id(item) in active:
+                    _fail('cyclic document')
+                if len(item) > 16384:
+                    _fail('collection exceeds structural budget', 'BUDGET_EXCEEDED')
+                active.add(id(item))
+                try:
+                    if type(item) in (dict, MappingProxyType):
+                        if any(type(key) is not str for key in item):
+                            _fail('document keys must be strings')
+                        if self.durable and item.get('schema') in ('demiflow.peer.v1', 'demiflow.peer.v2'):
+                            _fail('durable boundary cannot contain a live peer')
+                        return {key: visit(child, depth + 1) for key, child in item.items()}
+                    return [visit(child, depth + 1) for child in item]
+                finally:
+                    active.remove(id(item))
+            if type(item) is int and item.bit_length() > self.limit * 4:
+                _fail('integer encoding exceeds byte budget', 'BUDGET_EXCEEDED')
+            if type(item) is str and len(item) > self.limit:
+                _fail('text exceeds byte budget', 'BUDGET_EXCEEDED')
+            if type(item) not in (str, int, bool, float, type(None)):
+                _fail('only immutable JSON descriptions are accepted')
+            return item
+
+        result = visit(value, 0)
+        self.raw(result)
+        return result
+
+    def raw(self, value):
+        try:
+            return document(value, self.limit)
+        except (RecoveryContractError, ValueError) as error:
+            code = 'BUDGET_EXCEEDED' if 'budget' in str(error) else 'INVALID_CONTRACT'
+            _fail(str(error), code)
+
+    def items(self, value, *, states=False):
+        if type(value) is not list:
+            _fail('collection must be an array')
+        if states:
+            if len(value) > self.bounds.max_nodes:
+                _fail('state members exceed node budget', 'BUDGET_EXCEEDED')
+        else:
+            self.entries += len(value)
+            if self.entries > self.bounds.max_pending_events:
+                _fail('combined range metadata exceeds pending budget', 'BUDGET_EXCEEDED')
+        return value
+
+
+def _sorted_unique(values, key=lambda value: value):
+    result = sorted(values, key=key)
+    keys = [key(value) for value in result]
+    if any(left == right for left, right in zip(keys, keys[1:])):
+        _fail('duplicate member identity')
+    return result
+
+
+def _ids(value, budget):
+    return _sorted_unique([_id(item) for item in budget.items(value, states=True)])
+
+
+def _ref(value):
+    from .dataflow_codec import artifact_reference_from_fields, artifact_reference_fields
+    _fields(value, _REF_KEYS)
+    return artifact_reference_fields(artifact_reference_from_fields(value))
+
+
+def _ref_key(value):
+    return tuple(value[name] for name in ('store_id', 'key', 'digest', 'size_bytes', 'media_type'))
+
+
+def _cursor(value, budget):
+    from .dataflow import SourceCursor
+    from .dataflow_codec import artifact_reference_from_fields
+    _fields(value, _CURSOR_KEYS)
+    _digest(value['split_id'])
+    _uint(value['next_sequence'])
+    lease = None if value['lease_ref'] is None else _ref(value['lease_ref'])
+    refs = [_ref(item) for item in budget.items(value['pending_refs'])]
+    # Preserve original cursor order and offset semantics, including opaque ints.
+    SourceCursor(value['split_id'], value['offset'], value['next_sequence'], value['end_of_input'],
+                 artifact_reference_from_fields(lease) if lease is not None else None,
+                 tuple(artifact_reference_from_fields(item) for item in refs))
+    return {**value, 'lease_ref': lease, 'pending_refs': refs}
+
+
+def _port(value):
+    _fields(value, ('occurrence_id', 'input_port'))
+    _id(value['occurrence_id'])
+    if value['input_port'] is not None:
+        _id(value['input_port'])
+    return value
+
+
+def _stream(value):
+    if type(value) is not dict:
+        _fail('stream must be a closed object')
+    if value.get('kind') == 'source':
+        _fields(value, ('kind', 'source_id', 'split_id', 'source_version'))
+        for name in ('source_id', 'split_id', 'source_version'):
+            _digest(value[name])
+    elif value.get('kind') == 'edge':
+        _fields(value, ('kind', 'edge_id', 'producer_partition', 'target_partition', 'route_epoch'))
+        for name in ('edge_id', 'producer_partition', 'target_partition'):
+            _id(value[name])
+        _uint(value['route_epoch'])
+    else:
+        _fail('unsupported stream kind')
+    return value
+
+
+def checkpoint_stream_id(stream):
+    """Derive a stream description key, without changing source or route IDs."""
+    value = dict(stream) if isinstance(stream, Mapping) else stream
+    return identity(['checkpoint-stream-v1', _stream(value)])
+
+
+def checkpoint_input_id(work_id, port, stream):
+    """Identify an actual work input port and original source/directed edge."""
+    return identity(['checkpoint-input-v1', _digest(work_id), _port(dict(port)), checkpoint_stream_id(stream)])
+
+
+def checkpoint_source_version(snapshot):
+    """Hash the original sealed source facts; this does not read the source."""
+    from .dataflow import SourceSnapshot, thaw_json
+    from .dataflow_codec import artifact_reference_fields
+    if type(snapshot) is not SourceSnapshot:
+        _fail('source version requires the original SourceSnapshot')
+    return identity(['checkpoint-source-version-v1', snapshot.source_id, snapshot.kind,
+                     thaw_json(snapshot.immutable_identity),
+                     artifact_reference_fields(snapshot.manifest_ref) if snapshot.manifest_ref is not None else None])
+
+
+def _intervals(values, budget, *, maximum=_MAX_INT, floor=0):
+    pairs = []
+    for pair in budget.items(values):
+        if type(pair) is not list or len(pair) != 2:
+            _fail('range must have exactly two endpoints')
+        start, end = map(_uint, pair)
+        if not floor <= start < end <= maximum:
+            _fail('range is empty, reversed or outside its original bound')
+        pairs.append([start, end])
+    merged = []
+    for start, end in sorted(pairs):
+        if merged and start < merged[-1][1]:
+            _fail('ranges overlap')
+        if merged and start == merged[-1][1]:
+            merged[-1][1] = end
+        else:
+            merged.append([start, end])
+    return merged
+
+
+def _block_key(value):
+    return (value['first_route_sequence'], value['last_route_sequence'], value['delivery_id'], value['block_id'])
+
+
+def _block(value, budget, *, end_only=False):
+    _fields(value, _BLOCK_KEYS - ({'rows'} if end_only else set()))
+    _digest(value['delivery_id'])
+    _digest(value['block_id'])
+    first, last, count = (_uint(value['first_route_sequence']), _uint(value['last_route_sequence']),
+                          _uint(value['row_count'], positive=True))
+    if first > last or count > last - first + 1:
+        _fail('block count differs from its permitted original route span')
+    if not end_only:
+        rows = _intervals(value['rows'], budget, maximum=count)
+        if not rows:
+            _fail('block coverage must be nonempty')
+        return {**value, 'rows': rows}
+    return value
+
+
+def _coverage(value, budget):
+    if type(value) is not dict:
+        _fail('coverage must be a closed object')
+    if value.get('kind') == 'source':
+        _fields(value, ('kind', 'through', 'complete'))
+        through = _uint(value['through'])
+        complete = _intervals(value['complete'], budget, floor=through)
+        while complete and complete[0][0] == through:
+            through = complete.pop(0)[1]
+        return dict(kind='source', through=through, complete=complete)
+    if value.get('kind') != 'edge':
+        _fail('unsupported coverage kind')
+    _fields(value, ('kind', 'through_route', 'blocks'))
+    through = _uint(value['through_route'])
+    blocks = _sorted_unique([_block(item, budget) for item in budget.items(value['blocks'])], _block_key)
+    _block_chain(blocks, through)
+    # Deliberately do not promote this prefix from first/last or block counts.
+    return dict(kind='edge', through_route=through, blocks=blocks)
+
+
+def _block_chain(blocks, through=0):
+    seen = set()
+    last = through - 1
+    for block in blocks:
+        if block['delivery_id'] in seen or block['first_route_sequence'] <= last:
+            _fail('block chain repeats, overlaps or crosses its claimed prefix')
+        seen.add(block['delivery_id'])
+        last = block['last_route_sequence']
+
+
+def _source_ranges(value):
+    return ([[0, value['through']]] if value['through'] else []) + value['complete']
+
+
+def _contains_ranges(container, selected):
+    return all(any(a <= start and end <= b for a, b in container) for start, end in selected)
+
+
+def _intersect_ranges(left, right):
+    return any(a < d and c < b for a, b in left for c, d in right)
+
+
+def _same_block(left, right):
+    return all(left[key] == right[key] for key in _BLOCK_KEYS - {'rows'})
+
+
+def _contains(container, selected):
+    if container['kind'] != selected['kind']:
+        return False
+    if container['kind'] == 'source':
+        return _contains_ranges(_source_ranges(container), _source_ranges(selected))
+    if selected['through_route'] > container['through_route']:
+        return False
+    by_id = {item['delivery_id']: item for item in container['blocks']}
+    for block in selected['blocks']:
+        if block['last_route_sequence'] < container['through_route']:
+            continue  # Domain owner must first prove this declared prefix.
+        original = by_id.get(block['delivery_id'])
+        if original is None or not _same_block(original, block) or not _contains_ranges(original['rows'], block['rows']):
+            return False
+    return True
+
+
+def _intersects(left, right):
+    if left['kind'] != right['kind']:
+        _fail('coverage kinds differ for the same input')
+    if left['kind'] == 'source':
+        return _intersect_ranges(_source_ranges(left), _source_ranges(right))
+    if left['through_route'] and right['through_route']:
+        return True
+    by_id = {item['delivery_id']: item for item in left['blocks']}
+    for block in right['blocks']:
+        if block['first_route_sequence'] < left['through_route']:
+            return True
+        old = by_id.get(block['delivery_id'])
+        if old is not None:
+            if not _same_block(old, block):
+                _fail('the same delivery changes its original block')
+            if _intersect_ranges(old['rows'], block['rows']):
+                return True
+    return any(item['first_route_sequence'] < right['through_route'] for item in left['blocks'])
+
+
+def _union_ranges(ranges):
+    merged = []
+    for start, end in sorted(ranges):
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(end, merged[-1][1])
+        else:
+            merged.append([start, end])
+    return merged
+
+
+def _union_coverages(values, kind):
+    if kind == 'source':
+        ranges = _union_ranges([pair for value in values for pair in _source_ranges(value)])
+        through = ranges.pop(0)[1] if ranges and ranges[0][0] == 0 else 0
+        return dict(kind=kind, through=through, complete=ranges)
+    through = max((value['through_route'] for value in values), default=0)
+    blocks = {}
+    for value in values:
+        for block in value['blocks']:
+            if block['last_route_sequence'] < through:
+                continue
+            if block['first_route_sequence'] < through:
+                _fail('a compressed prefix splits an original block')
+            key = block['delivery_id']
+            previous = blocks.get(key)
+            if previous is not None and not _same_block(previous, block):
+                _fail('input slices change the same original delivery')
+            blocks[key] = {**block, 'rows': _union_ranges(block['rows'] + (previous['rows'] if previous else []))}
+    return dict(kind=kind, through_route=through, blocks=sorted(blocks.values(), key=_block_key))
+
+
+def _material_key(value):
+    return (_ref_key(value['data_ref']), value['frame_start'], value['frame_end'], value['kind'],
+            value.get('sequence_start', -1), value.get('delivery_id', ''),
+            value.get('block_id', ''), value.get('block_row_start', -1))
+
+
+def _material(value):
+    if type(value) is not dict:
+        _fail('material must be a closed object')
+    common = {'kind', 'data_ref', 'frame_start', 'frame_end'}
+    if value.get('kind') == 'source':
+        _fields(value, common | {'sequence_start'})
+        _uint(value['sequence_start'])
+    elif value.get('kind') == 'block':
+        _fields(value, common | {'delivery_id', 'block_id', 'block_row_start'})
+        _digest(value['delivery_id'])
+        _digest(value['block_id'])
+        _uint(value['block_row_start'])
+    else:
+        _fail('unsupported material kind')
+    start, end = _uint(value['frame_start']), _uint(value['frame_end'])
+    offset = value.get('sequence_start', value.get('block_row_start'))
+    if start >= end or offset + end - start > _MAX_INT:
+        _fail('material range is empty, reversed or overflows')
+    return {**value, 'data_ref': _ref(value['data_ref'])}
+
+
+def _materials(value, budget):
+    result = _sorted_unique([_material(item) for item in budget.items(value)], _material_key)
+    # A physical root can be read once for each original stream. Within one
+    # material set it cannot masquerade as multiple overlapping frame slices.
+    last = {}
+    for item in result:
+        key = _ref_key(item['data_ref'])
+        if item['frame_start'] < last.get(key, 0):
+            _fail('material frame ranges overlap')
+        last[key] = item['frame_end']
+    return result
+
+
+def _material_coverage(coverage, materials):
+    """Check exact declared coordinates, not contents or real store readability."""
+    if coverage['kind'] == 'source':
+        if any(item['kind'] != 'source' for item in materials):
+            _fail('source pending material has another kind')
+        actual = sorted([item['sequence_start'], item['sequence_start'] + item['frame_end'] - item['frame_start']]
+                        for item in materials)
+        expected = _source_ranges(coverage)
+        return _equal_ranges(expected, actual)
+    if coverage['through_route']:
+        _fail('pending and gap material must name explicit original blocks')
+    expected = {item['delivery_id']: item for item in coverage['blocks']}
+    actual = {}
+    for item in materials:
+        block = expected.get(item.get('delivery_id'))
+        if item['kind'] != 'block' or block is None or item['block_id'] != block['block_id']:
+            _fail('material does not name its original covered block')
+        start = item['block_row_start']
+        end = start + item['frame_end'] - item['frame_start']
+        if end > block['row_count']:
+            _fail('material exceeds its original block row bound')
+        actual.setdefault(item['delivery_id'], []).append([start, end])
+    if set(actual) != set(expected):
+        _fail('material does not cover every original block')
+    for key, block in expected.items():
+        _equal_ranges(block['rows'], sorted(actual[key]))
+
+
+def _equal_ranges(expected, actual):
+    merged = []
+    for start, end in actual:
+        if merged and start < merged[-1][1]:
+            _fail('material maps two frames to the same logical input')
+        if merged and start == merged[-1][1]:
+            merged[-1][1] = end
+        else:
+            merged.append([start, end])
+    if expected != merged:
+        _fail('material coverage is incomplete or contains extra input')
+
+
+def _input(value, budget, work_id, *, pending=False):
+    names = {'input_id', 'port', 'stream', 'coverage'} | ({'materials'} if pending else {'cursor', 'state_ids'})
+    _fields(value, names)
+    port, stream = _port(value['port']), _stream(value['stream'])
+    if port['input_port'] is None and stream['kind'] != 'source':
+        _fail('an edge requires its actual input port')
+    if value['input_id'] != checkpoint_input_id(work_id, port, stream):
+        _fail('input identity differs from its original work/port/stream')
+    coverage = _coverage(value['coverage'], budget)
+    if coverage['kind'] != stream['kind']:
+        _fail('coverage kind differs from its stream')
+    result = {**value, 'coverage': coverage}
+    if pending:
+        result['materials'] = _materials(value['materials'], budget)
+        _material_coverage(coverage, result['materials'])
+    else:
+        result['state_ids'] = _ids(value['state_ids'], budget)
+        cursor = value['cursor']
+        if stream['kind'] == 'source':
+            cursor = _cursor(cursor, budget)
+            if (cursor['split_id'] != stream['split_id'] or any(end > cursor['next_sequence']
+                    for _, end in _source_ranges(coverage))):
+                _fail('processed source input exceeds its original cursor')
+        elif cursor is not None:
+            _fail('edge input cannot carry a source cursor')
+        result['cursor'] = cursor
+    return result
+
+
+def _output_identity(value, work_id):
+    blocks = [dict(stream=item['stream'], block=item['block']) for item in value['blocks']]
+    return identity(['checkpoint-output-v1', work_id, value['occurrence_id'], value['partition_id'],
+                     value['output_port'], value['start_output'], value['end_output'], value['input_slices'], blocks])
+
+
+def checkpoint_output_id(value, *, work_id, bounds):
+    """Compute an output descriptor key from its validated logical fields."""
+    budget = _Budget(bounds)
+    candidate = budget.copy(value)
+    candidate['output_id'] = '0' * 64
+    parsed = _output(candidate, budget, _digest(work_id), check_id=False, logical='data_ref' not in candidate)
+    return _output_identity(parsed, work_id)
+
+
+def _output(value, budget, work_id, *, check_id=True, logical=False):
+    names = {'output_id', 'occurrence_id', 'partition_id', 'output_port', 'start_output',
+             'end_output', 'rows', 'input_slices', 'blocks'}
+    _fields(value, names if logical else names | {'data_ref'})
+    for key in ('occurrence_id', 'partition_id', 'output_port'):
+        _id(value[key])
+    start, end, rows = (_uint(value[key]) for key in ('start_output', 'end_output', 'rows'))
+    if end < start or end - start != rows:
+        _fail('output rows differ from their original logical range')
+    ref = value.get('data_ref')
+    if not logical and (rows == 0) != (ref is None):
+        _fail('zero output has no data file; nonzero output requires reliable data')
+    if ref is not None:
+        ref = _ref(ref)
+    slices = []
+    for item in budget.items(value['input_slices']):
+        _fields(item, ('input_id', 'coverage'))
+        slices.append(dict(input_id=_digest(item['input_id']), coverage=_coverage(item['coverage'], budget)))
+    slices = _sorted_unique(slices, lambda item: item['input_id'])
+    blocks = []
+    for item in budget.items(value['blocks']):
+        _fields(item, ('stream', 'block') if logical else ('stream', 'block', 'material'))
+        stream, block = _stream(item['stream']), _block(item['block'], budget)
+        if stream['kind'] != 'edge' or stream['producer_partition'] != value['partition_id']:
+            _fail('output block names another producer or a non-edge stream')
+        entry = dict(stream=stream, block=block)
+        if not logical:
+            material = _material(item['material'])
+            _material_coverage(dict(kind='edge', through_route=0, blocks=[block]), [material])
+            entry['material'] = material
+        blocks.append(entry)
+    blocks = _sorted_unique(blocks, lambda item: (checkpoint_stream_id(item['stream']), _block_key(item['block'])))
+    by_stream = {}
+    for entry in blocks:
+        by_stream.setdefault(checkpoint_stream_id(entry['stream']), []).append(entry['block'])
+    for chain in by_stream.values():
+        _block_chain(chain)
+    if not rows and blocks:
+        _fail('zero output cannot contain delivery blocks')
+    result = {**value, 'input_slices': slices, 'blocks': blocks}
+    if not logical:
+        result['data_ref'] = ref
+    if check_id and value['output_id'] != _output_identity(result, work_id):
+        _fail('output identity differs from its original logical contents')
+    return result
+
+
+def _replay(value, budget):
+    _fields(value, ('kind', 'sealed_ref', 'occurrences', 'sources', 'initial_states'))
+    if value['kind'] != 'replay':
+        _fail('unsupported recovery kind')
+    occurrences = _ids(value['occurrences'], budget)
+    if not occurrences:
+        _fail('exact replay must name its sealed occurrences')
+    sources = []
+    for item in budget.items(value['sources']):
+        _fields(item, ('source_id', 'split_id', 'source_version', 'start_cursor', 'end_cursor'))
+        for key in ('source_id', 'split_id', 'source_version'):
+            _digest(item[key])
+        start, end = (_cursor(item[key], budget) for key in ('start_cursor', 'end_cursor'))
+        if start['split_id'] != item['split_id'] or end['split_id'] != item['split_id'] or start['next_sequence'] > end['next_sequence']:
+            _fail('replay cursors differ from their original split or order')
+        sources.append({**item, 'start_cursor': start, 'end_cursor': end})
+    if not sources:
+        _fail('exact replay requires its original source positions')
+    states = value['initial_states']
+    if type(states) is not dict or len(states) > budget.bounds.max_nodes:
+        _fail('initial replay states exceed their bounded mapping')
+    states = {_id(key): _ref(item) for key, item in sorted(states.items())}
+    return dict(kind='replay', sealed_ref=_ref(value['sealed_ref']), occurrences=occurrences,
+                sources=_sorted_unique(sources, lambda item: (item['source_id'], item['split_id'])), initial_states=states)
+
+
+def _gap(value, budget):
+    _fields(value, ('stream', 'downstream_boundary', 'coverage', 'recovery'))
+    stream = _stream(value['stream'])
+    _digest(value['downstream_boundary'])
+    coverage = _coverage(value['coverage'], budget)
+    if stream['kind'] != 'edge' or coverage['kind'] != 'edge' or coverage['through_route'] or not coverage['blocks']:
+        _fail('a gap requires explicit nonempty original block ranges')
+    recovery = value['recovery']
+    if type(recovery) is dict and recovery.get('kind') == 'material':
+        _fields(recovery, ('kind', 'materials'))
+        materials = _materials(recovery['materials'], budget)
+        _material_coverage(coverage, materials)
+        recovery = dict(kind='material', materials=materials)
+    else:
+        recovery = _replay(recovery, budget)
+    return {**value, 'coverage': coverage, 'recovery': recovery}
+
+
+def _boundary(value, budget):
+    _fields(value, _BOUNDARY_KEYS)
+    if value['schema'] != LOCAL_BOUNDARY_SCHEMA:
+        _fail('unsupported boundary schema')
+    _digest(value['cut_id'])
+    work_id = _digest(value['work_id'])
+    _uint(value['plan_revision'])
+    states = _ids(value['state_ids'], budget)
+    inputs = _sorted_unique([_input(item, budget, work_id) for item in budget.items(value['inputs'])], lambda item: item['input_id'])
+    pending = _sorted_unique([_input(item, budget, work_id, pending=True) for item in budget.items(value['pending_inputs'])], lambda item: item['input_id'])
+    outputs = _sorted_unique([_output(item, budget, work_id) for item in budget.items(value['outputs'])], lambda item: item['output_id'])
+    gaps = _sorted_unique([_gap(item, budget) for item in budget.items(value['gaps'])],
+                          lambda item: (checkpoint_stream_id(item['stream']), item['downstream_boundary'], document(item['coverage'])))
+    by_input = {item['input_id']: item for item in inputs}
+    for item in inputs:
+        if not set(item['state_ids']) <= set(states):
+            _fail('input names a state outside its fixed boundary')
+    for item in pending:
+        old = by_input.get(item['input_id'])
+        if old is not None and _intersects(old['coverage'], item['coverage']):
+            _fail('pending input overlaps processed input')
+    spans, zero, effects = {}, set(), {}
+    for item in outputs:
+        for selection in item['input_slices']:
+            original = by_input.get(selection['input_id'])
+            if original is None or not _contains(original['coverage'], selection['coverage']):
+                _fail('output refers to input outside the fixed processed set')
+            effects.setdefault(selection['input_id'], []).append(selection['coverage'])
+        key = tuple(item[name] for name in ('occurrence_id', 'partition_id', 'output_port'))
+        if item['rows']:
+            spans.setdefault(key, []).append([item['start_output'], item['end_output']])
+        else:
+            key = (*key, item['start_output'])
+            if key in zero:
+                _fail('zero-output ranges must be coalesced inside the cut')
+            zero.add(key)
+    for item in inputs:
+        covered = _union_coverages(effects.get(item['input_id'], []), item['coverage']['kind'])
+        if not item['state_ids'] and not _contains(covered, item['coverage']):
+            _fail('processed input has neither corresponding output nor fixed state')
+    for ranges in spans.values():
+        previous = None
+        for start, end in sorted(ranges):
+            if previous is not None and start < previous:
+                _fail('output ranges overlap')
+            previous = end
+    for index, item in enumerate(gaps):
+        stream_id = checkpoint_stream_id(item['stream'])
+        for old in inputs + pending:
+            if checkpoint_stream_id(old['stream']) == stream_id and _intersects(old['coverage'], item['coverage']):
+                _fail('gap overlaps processed or pending input')
+        for old in gaps[:index]:
+            if (checkpoint_stream_id(old['stream']) == stream_id
+                    and old['downstream_boundary'] == item['downstream_boundary']
+                    and _intersects(old['coverage'], item['coverage'])):
+                _fail('gap ranges overlap; coalesce identical material before encoding')
+    return {**value, 'inputs': inputs, 'outputs': outputs, 'pending_inputs': pending, 'gaps': gaps, 'state_ids': states}
+
+
+def decode_local_boundary(value, *, bounds):
+    """Read a canonical durable boundary as detached, deeply immutable values.
+
+    Closed fields and declared ranges are checked here; original delivery-chain,
+    source, program, state-owner and artifact-content proofs remain with 11/13.
+    """
+    budget = _Budget(bounds)
+    original = budget.copy(value)
+    result = _boundary(original, budget)
+    if result != original:
+        _fail('boundary is not in its unique canonical order/range form')
+    return _freeze(result)
+
+
+def encode_local_boundary(value, *, bounds) -> bytes:
+    """Encode a bounded constructed boundary, sorting and merging adjacent ranges.
+
+    Callers must coalesce output/processing descriptions before this function;
+    no codec can join separate data roots or prove that an unknown hole closed.
+    """
+    budget = _Budget(bounds)
+    return budget.raw(_boundary(budget.copy(value), budget))
+
+
+def local_boundary_roots(value, *, bounds):
+    """Return only declared durable material edges; never inspect a store or JSON-looking business value."""
+    from .dataflow_codec import artifact_reference_from_fields
+    boundary = decode_local_boundary(value, bounds=bounds)
+    found, physical = {}, {}
+
+    def add(ref):
+        if ref is None:
+            return
+        ref = dict(ref)
+        key = (ref['store_id'], ref['key'])
+        content = (ref['digest'], ref['size_bytes'])
+        if key in physical and physical[key] != content:
+            _fail('the same physical reference has conflicting content')
+        physical[key] = content
+        found[_ref_key(ref)] = artifact_reference_from_fields(ref)
+
+    def cursor(item):
+        if item is not None:
+            add(item['lease_ref'])
+            for ref in item['pending_refs']:
+                add(ref)
+
+    for item in boundary['inputs']:
+        cursor(item['cursor'])
+    for item in boundary['outputs']:
+        add(item['data_ref'])
+        for block in item['blocks']:
+            add(block['material']['data_ref'])
+    for item in boundary['pending_inputs']:
+        for material in item['materials']:
+            add(material['data_ref'])
+    for item in boundary['gaps']:
+        recovery = item['recovery']
+        if recovery['kind'] == 'material':
+            for material in recovery['materials']:
+                add(material['data_ref'])
+        else:
+            add(recovery['sealed_ref'])
+            for ref in recovery['initial_states'].values():
+                add(ref)
+            for source in recovery['sources']:
+                cursor(source['start_cursor'])
+                cursor(source['end_cursor'])
+    return tuple(found[key] for key in sorted(found))
+
+
+def local_boundary_digest(*, cut_id, work_id, plan_revision, inputs, outputs, pending_inputs, state_digests, bounds):
+    """Correlate the fixed logical input/output/state triple, excluding saved locations and later gaps.
+
+    State digests name original member bytes, not a whole pack. The digest is
+    neither a content-readability proof nor permission to process the ranges.
+    """
+    budget = _Budget(bounds)
+    _digest(cut_id)
+    _digest(work_id)
+    _uint(plan_revision)
+    state_digests = budget.copy(state_digests)
+    if type(state_digests) is not dict or len(state_digests) > bounds.max_nodes:
+        _fail('state digests require a bounded mapping')
+    states = [[_id(key), _digest(value)] for key, value in sorted(state_digests.items())]
+    fixed_inputs, fixed_outputs, fixed_pending = [], [], []
+    for item in budget.items(budget.copy(inputs)):
+        item = _input(item, budget, work_id)
+        if not set(item['state_ids']) <= set(state_digests):
+            _fail('input state has no frozen state digest')
+        cursor = item['cursor']
+        if cursor is not None:
+            item['cursor'] = {key: cursor[key] for key in ('split_id', 'offset', 'next_sequence', 'end_of_input')}
+        fixed_inputs.append(item)
+    for item in budget.items(budget.copy(outputs)):
+        item = _output(item, budget, work_id, logical='data_ref' not in item)
+        item.pop('data_ref', None)
+        item['blocks'] = [dict(stream=block['stream'], block=block['block']) for block in item['blocks']]
+        fixed_outputs.append(item)
+    for item in budget.items(budget.copy(pending_inputs)):
+        # A capture can omit not-yet-written material via this logical input.
+        if type(item) is dict and set(item) == {'input_id', 'port', 'stream', 'coverage'}:
+            _port(item['port'])
+            _stream(item['stream'])
+            if item['input_id'] != checkpoint_input_id(work_id, item['port'], item['stream']):
+                _fail('pending identity differs from its original input')
+            item['coverage'] = _coverage(item['coverage'], budget)
+            if item['coverage']['kind'] != item['stream']['kind']:
+                _fail('pending coverage differs from its stream')
+        else:
+            item = _input(item, budget, work_id, pending=True)
+            item.pop('materials')
+        fixed_pending.append(item)
+    value = ['checkpoint-local-boundary-v1', cut_id, work_id, plan_revision,
+             _sorted_unique(fixed_inputs, lambda item: item['input_id']),
+             _sorted_unique(fixed_outputs, lambda item: item['output_id']),
+             _sorted_unique(fixed_pending, lambda item: item['input_id']), states]
+    budget.raw(value)
+    return identity(value)
+
+
+def checkpoint_storage_key(action_id, cut_id):
+    """Locate the original cut-purpose root in runtime_sources, not a new authority."""
+    return identity(['checkpoint-storage-v1', _id(action_id), _digest(cut_id)])
+
+
+def checkpoint_logical_unit_id(*, plan_revision, stage_id, partition_id):
+    """Identify one sealed stage/partition at its original plan revision."""
+    return identity(['checkpoint-logical-unit-v1', _uint(plan_revision), _id(stage_id), _id(partition_id)])
+
+
+def checkpoint_capture_key(cut_key, *, plan_revision, stage_id, partition_id):
+    """Derive the immutable business capture key for a cut and logical unit."""
+    unit = checkpoint_logical_unit_id(plan_revision=plan_revision, stage_id=stage_id, partition_id=partition_id)
+    return identity(['checkpoint-capture-v1', _digest(cut_key), unit])
+
+
+def checkpoint_gap_capture_key(cut_key, *, plan_revision, stage_id, partition_id, edge_id,
+        producer_partition, target_partition, route_epoch, downstream_boundary,
+        work_id, allocation_id, boot_id, assignment_epoch):
+    """Derive a material-only capture key, bound to the original edge and receiver work."""
+    unit = checkpoint_logical_unit_id(plan_revision=plan_revision, stage_id=stage_id, partition_id=partition_id)
+    return identity(['checkpoint-gap-capture-v1', _digest(cut_key), unit, _id(edge_id),
+                     _id(producer_partition), _id(target_partition), _uint(route_epoch),
+                     _digest(downstream_boundary), _digest(work_id), _id(allocation_id), _id(boot_id),
+                     _uint(assignment_epoch, positive=True)])
+
+
+def checkpoint_closed_key(action_id, cut_id):
+    """Locate the existing immutable cut-closed marker; absence is not permission."""
+    return identity(['checkpoint-storage-closed-v1', _id(action_id), _digest(cut_id)])
+
+
+def decode_checkpoint_storage_binding(value, *, bounds):
+    """Freeze a cut-purpose declaration; callers must authenticate its fence and original budget."""
+    budget = _Budget(bounds)
+    original = budget.copy(value)
+    _fields(original, ('schema', 'run_id', 'action_id', 'attempt', 'fence', 'cut_id', 'plan_id',
+                       'plan_revision', 'physical_digest', 'reserved_bytes', 'logical_units'))
+    if original['schema'] != 'demiflow.checkpoint_storage.v1':
+        _fail('unsupported cut storage binding schema')
+    for key in ('run_id', 'action_id', 'fence'):
+        _id(original[key])
+    for key in ('cut_id', 'plan_id', 'physical_digest'):
+        _digest(original[key])
+    _uint(original['attempt'], positive=True)
+    _uint(original['plan_revision'])
+    _uint(original['reserved_bytes'])
+    units = []
+    for item in budget.items(original['logical_units']):
+        _fields(item, ('unit_id', 'stage_id', 'partition_id'))
+        if item['unit_id'] != checkpoint_logical_unit_id(plan_revision=original['plan_revision'],
+                stage_id=item['stage_id'], partition_id=item['partition_id']):
+            _fail('logical unit differs from the original plan coordinates')
+        units.append(item)
+    units = _sorted_unique(units, lambda item: item['unit_id'])
+    if not units or units != original['logical_units']:
+        _fail('logical units must be nonempty, unique and canonical')
+    return _freeze(original)
+
+
+def checkpoint_completion_digest(completion, *, bounds):
+    """Fingerprint an original WorkCompletion using its existing strict wire codec, without I/O."""
+    from .dataflow_codec import wire_digest
+    return wire_digest(completion, 'WorkCompletion', bounds)
+
+
+def decode_checkpoint_capture_binding(value, *, bounds):
+    """Freeze exact capture facts, including authenticated inline completion descriptions.
+
+    Inline values are attempt-purpose facts, not durable recovery evidence. This
+    decoder cannot authenticate a root, grant storage, or revive old business work.
+    """
+    from .dataflow_codec import decode_wire_document
+    budget = _Budget(bounds, durable=False)
+    original = budget.copy(value)
+    _fields(original, ('schema', 'cut_key', 'cut_id', 'unit_id', 'plan_revision', 'role',
+                       'request_digest', 'works', 'completed', 'gap'))
+    if original['schema'] != 'demiflow.checkpoint_capture.v1':
+        _fail('unsupported capture binding schema')
+    for key in ('cut_key', 'cut_id', 'unit_id', 'request_digest'):
+        _digest(original[key])
+    _uint(original['plan_revision'])
+    if original['role'] not in ('business', 'material_only'):
+        _fail('unsupported capture role')
+    works = []
+    for item in budget.items(original['works']):
+        _fields(item, ('work_id', 'work_digest', 'allocation_id', 'boot_id', 'assignment_epoch', 'allocation_scope_id'))
+        _digest(item['work_id'])
+        _digest(item['work_digest'])
+        _id(item['allocation_id'])
+        _id(item['boot_id'])
+        _uint(item['assignment_epoch'], positive=True)
+        if item['allocation_scope_id'] is not None:
+            _id(item['allocation_scope_id'])
+        works.append(item)
+    completed = []
+    for item in budget.items(original['completed']):
+        _fields(item, ('work_id', 'completion'))
+        _digest(item['work_id'])
+        proof = item['completion']
+        if type(proof) is dict and proof.get('kind') == 'artifact':
+            _fields(proof, ('kind', 'ref'))
+            from .dataflow import WORK_COMPLETION_MEDIA
+            if _ref(proof['ref'])['media_type'] != WORK_COMPLETION_MEDIA:
+                _fail('completed material must use the original WorkCompletion media')
+        else:
+            _fields(proof, ('kind', 'digest', 'value'))
+            if proof['kind'] != 'inline':
+                _fail('unsupported completed member kind')
+            completion = decode_wire_document(proof['value'], type_name='WorkCompletion', bounds=bounds)
+            if (completion.work_id != item['work_id'] or completion.plan_revision != original['plan_revision']
+                    or proof['digest'] != checkpoint_completion_digest(completion, bounds=bounds)):
+                _fail('inline completion changes its original work or wire digest')
+            expected_unit = checkpoint_logical_unit_id(plan_revision=completion.plan_revision,
+                stage_id=completion.stage_id, partition_id=completion.partition_id)
+            if original['unit_id'] != expected_unit:
+                _fail('inline completion belongs to another logical unit')
+        completed.append(item)
+    if _sorted_unique(works, lambda item: item['work_id']) != works or _sorted_unique(completed, lambda item: item['work_id']) != completed:
+        _fail('capture members must be canonical')
+    if set(item['work_id'] for item in works) & set(item['work_id'] for item in completed):
+        _fail('capture repeats a work as active and completed')
+    gap = original['gap']
+    if original['role'] == 'business':
+        if gap is not None:
+            _fail('business capture cannot carry material-only authority')
+    else:
+        if len(works) != 1 or completed:
+            _fail('material-only capture requires exactly one original receiver work')
+        _fields(gap, ('edge_id', 'producer_partition', 'target_partition', 'route_epoch', 'downstream_boundary', 'start_range'))
+        for key in ('edge_id', 'producer_partition', 'target_partition'):
+            _id(gap[key])
+        _uint(gap['route_epoch'])
+        _digest(gap['downstream_boundary'])
+        coverage = _coverage(gap['start_range'], budget)
+        if coverage['kind'] != 'edge' or coverage != gap['start_range']:
+            _fail('gap registration requires canonical original block coverage')
+    return _freeze(original)
