@@ -20,6 +20,23 @@ class StoreIOGate:
         self.pause_id = None
         self.last_resumed = None
         self.scratches = weakref.WeakValueDictionary()
+        self._wakeup = None
+
+    def set_wakeup(self, callback):
+        if callback is not None:
+            try:
+                callback = weakref.WeakMethod(callback)
+            except TypeError as exc:
+                raise DataflowError('INVALID_CONTRACT', 'Storage wakeup requires a weak bound notification method') from exc
+        with self.lock:
+            self._wakeup = callback
+            ready = self._ready_wakeup()
+        if ready is not None:
+            ready()
+
+    def _ready_wakeup(self):
+        return (self._wakeup() if self.pause_id is not None and self.active == 0
+                and self._wakeup is not None else None)
 
     def acquire(self, *, nestable=True):
         with self.lock:
@@ -39,6 +56,9 @@ class StoreIOGate:
                 self.depths[owner] -= 1
                 if not self.depths[owner]:
                     del self.depths[owner]
+            notify = self._ready_wakeup()
+        if notify is not None:
+            notify()
 
     @contextmanager
     def operation(self, *, nestable=True):
@@ -57,6 +77,9 @@ class StoreIOGate:
     def release_native_lease(self):
         with self.lock:
             self.active -= 1
+            notify = self._ready_wakeup()
+        if notify is not None:
+            notify()
 
     def begin_pause(self, pause_id):
         identifier(pause_id)

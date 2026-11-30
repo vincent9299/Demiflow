@@ -242,6 +242,16 @@ class RunArtifactStore:
                     _release_files(self._file_state, 1, self._writer_limit)
             return facts
 
+    def set_checkpoint_storage_wakeup(self, callback):
+        """Notify the original control pump when real I/O drains a pending pause.
+
+        A borrowed view uses the same physical gate. Only a weak bound method
+        (or None to detach) is retained; this never creates a task or thread.
+        The trusted callback only wakes the original work condition.
+        """
+        self._check_writer_open()
+        self._io_gate.set_wakeup(callback)
+
     def resume_checkpoint_storage(self, pause_id):
         """Reacquire the exact original physical inode before reopening I/O."""
         parent = getattr(self, '_writer_parent', None)

@@ -121,3 +121,42 @@ def test_actual_put_must_exit_and_another_physical_writer_still_blocks_exclusive
         store.resume_checkpoint_storage(identity('writer-pause'))
         other.close()
         store.close()
+
+
+def test_actual_io_exit_wakes_original_weak_notification_without_holding_gate(tmp_path):
+    import weakref
+    class Pump:
+        def __init__(self, store):
+            self.store, self.calls = store, []
+        def wake(self):
+            self.calls.append((self.store._io_gate.active, self.store._io_gate.lock._is_owned()))
+    with store_fixture(tmp_path) as (_, store, port):
+        pump = Pump(store)
+        view = store.with_journal(port)
+        view.set_checkpoint_storage_wakeup(pump.wake)
+        ref = store.put(iter((b'read still active',)), max_bytes=32, media_type='application/octet-stream')
+        stream = store.read(ref, max_bytes=32, chunk_bytes=4)
+        next(stream)
+        with pytest.raises(DataflowError, match='actually exited'):
+            store.pause_checkpoint_storage(identity('wake-read'))
+        assert not pump.calls
+        stream.close()
+        assert pump.calls == [(0, False)]
+        store.pause_checkpoint_storage(identity('wake-read'))
+        store.resume_checkpoint_storage(identity('wake-read'))
+        native = store.native_owner_lease()
+        with pytest.raises(DataflowError, match='actually exited'):
+            store.pause_checkpoint_storage(identity('wake-native'))
+        with ThreadPoolExecutor(1) as executor:
+            executor.submit(native.close).result(2)
+        assert pump.calls == [(0, False), (0, False)]
+        store.pause_checkpoint_storage(identity('wake-native'))
+        store.resume_checkpoint_storage(identity('wake-native'))
+        held = weakref.ref(pump)
+        del pump
+        assert held() is None  # Gate does not keep the old runner/control pump.
+        view.set_checkpoint_storage_wakeup(None)
+        with pytest.raises(DataflowError, match='weak bound'):
+            store.set_checkpoint_storage_wakeup(lambda: None)
+        view.close()
+        store.close()
