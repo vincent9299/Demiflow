@@ -189,6 +189,7 @@
    "batch_size": [
     "execution/journal/dataflow_authority.py",
     "execution/kernels/operator.py",
+    "execution/outputs/write_batches.py",
     "planning/dataflow_compile.py",
     "planning/dataflow_configuration.py"
    ],
@@ -228,6 +229,9 @@
    ],
    "completion_barrier": [
     "execution/action_driver/dataflow.py",
+    "execution/journal/dataflow_authority.py",
+    "execution/kernels/dataflow.py",
+    "execution/kernels/operator.py",
     "planning/dataflow_compile.py"
    ],
    "concurrency": [
@@ -557,6 +561,9 @@
    "suffix": [
     "operators/relational_region.py"
    ],
+   "target": [
+    "execution/outputs/write_batches.py"
+   ],
    "target_num_rows_per_block": [
     "execution/kernels/block_partition.py",
     "operators/block_partition.py"
@@ -612,6 +619,9 @@
     "planning/dataflow_compile.py"
    ],
    "aggregate_names": [
+    "planning/dataflow_compile.py"
+   ],
+   "batch_size": [
     "planning/dataflow_compile.py"
    ],
    "bulk_key_hydration": [
