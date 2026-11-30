@@ -624,7 +624,7 @@ def _value_ports(owner, job_type, schema_name):
             raise _err(name + " has incorrect member type")
         object.__setattr__(owner, name, tuple(value))
     expected_schema = schema_name + (".v4" if owner.jobs else ".v3")
-    current_physical = schema_name == 'demiflow.physical_dataflow' and owner.schema == schema_name + '.v5'
+    current_physical = schema_name == 'demiflow.physical_dataflow' and owner.schema in (schema_name + '.v5', schema_name + '.v6')
     if (owner.schema != expected_schema and not current_physical) or bool(owner.jobs) != bool(owner.value_edges):
         raise _err("value ports require a training graph and its original format")
 
@@ -993,7 +993,7 @@ class FiniteScope:
 
 @dataclass(frozen=True)
 class PhysicalDataflow:
-    schema: Literal["demiflow.physical_dataflow.v3", "demiflow.physical_dataflow.v4", "demiflow.physical_dataflow.v5"]
+    schema: Literal["demiflow.physical_dataflow.v3", "demiflow.physical_dataflow.v4", "demiflow.physical_dataflow.v5", "demiflow.physical_dataflow.v6"]
     dag_id: str
     plan_id: str
     plan_revision: int
@@ -1012,6 +1012,7 @@ class PhysicalDataflow:
     jobs: tuple[FitJobStage, ...] = ()
     value_edges: tuple[ValueEdge, ...] = ()
     chunk_policies: Mapping[str, Json] = field(default_factory=dict)
+    checkpoint_storage_bytes: int | None = None
 
     def __post_init__(self):
         _value_ports(self, FitJobStage, "demiflow.physical_dataflow")
@@ -1028,7 +1029,7 @@ class PhysicalDataflow:
         if not isinstance(self.residency, ResidencyPlan):
             raise _err("PhysicalDataflow.residency must be a ResidencyPlan")
         if ((self.residency.execution_progress or self.residency.execution_group_progress)
-                and self.schema != 'demiflow.physical_dataflow.v5'):
+                and self.schema not in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6')):
             raise _err('Execution progress requires the current physical schema')
         object.__setattr__(self, "scopes", _tuple(self.scopes, "PhysicalDataflow.scopes", lambda v, l: _is_scope(v, l)))
         object.__setattr__(self, "sources", _tuple(self.sources, "PhysicalDataflow.sources", lambda v, l: _is_snapshot(v, l)))
@@ -1037,6 +1038,11 @@ class PhysicalDataflow:
             raise _err("PhysicalDataflow.policy must be a RuntimePolicy")
         if not isinstance(self.bounds, Bounds):
             raise _err("PhysicalDataflow.bounds must be a Bounds")
+        if self.schema == 'demiflow.physical_dataflow.v6':
+            _int(self.checkpoint_storage_bytes, 'PhysicalDataflow.checkpoint_storage_bytes',
+                 minimum=1, maximum=self.bounds.max_spill_bytes)
+        elif self.checkpoint_storage_bytes is not None:
+            raise _err('Checkpoint storage proof requires its explicit physical schema')
         _enum(self.recovery, "PhysicalDataflow.recovery", _RECOVERIES)
         object.__setattr__(self, "limitations", _tuple(self.limitations, "PhysicalDataflow.limitations", lambda v, l: _text(v, l, max_len=1024)))
         _ref(self.constants_ref, "PhysicalDataflow.constants_ref")

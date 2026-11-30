@@ -619,9 +619,10 @@ def _wire_fields(type_name, payload):
                 ('model_bindings', _OJM), ('exchange_shared_min_bytes', _i(1)), ('chunk_policies', _OJM))
     if type_name == 'ResidencyPlan' and (payload.get('execution_progress') or payload.get('execution_group_progress')):
         return (*original, ('execution_progress', _JMM), ('execution_group_progress', _JMM))
-    if type_name == 'PhysicalDataflow' and payload.get('schema') == 'demiflow.physical_dataflow.v5':
-        return (('schema', ('lit', 'demiflow.physical_dataflow.v5')), *original[1:],
-                ('jobs', _dtos('FitJobStage')), ('value_edges', _dtos('ValueEdge')), ('chunk_policies', _JM))
+    if type_name == 'PhysicalDataflow' and payload.get('schema') in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6'):
+        fields = (('schema', ('lit', payload['schema'])), *original[1:],
+                  ('jobs', _dtos('FitJobStage')), ('value_edges', _dtos('ValueEdge')), ('chunk_policies', _JM))
+        return fields + ((('checkpoint_storage_bytes', _i(1)),) if payload['schema'] == 'demiflow.physical_dataflow.v6' else ())
     if type_name == 'ReadyWork' and 'work' in payload:
         if payload['work'] is None:
             return (("work", ("lit", None)), *original)
@@ -661,7 +662,7 @@ def _frame_schema(type_name, payload):
             and payload.get('schema') == 'demiflow.dataflow_assignment.v5'):
         return 'demiflow.runtime_wire.v5'
     if (type_name == 'ResidencyPlan' and (payload.get('execution_progress') or payload.get('execution_group_progress'))
-            or type_name == 'PhysicalDataflow' and payload.get('schema') == 'demiflow.physical_dataflow.v5'):
+            or type_name == 'PhysicalDataflow' and payload.get('schema') in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6')):
         return 'demiflow.runtime_wire.v5'
     if (type_name == 'ReadyWork' and 'work' in payload
             or type_name == 'ScheduleChoice' and isinstance(payload.get('work'), dict)
@@ -1338,9 +1339,11 @@ def _identity_project(value):
             and not (isinstance(value, (WorkerAssignment, RecoveryImage)) and field.name == "model_bindings"
                      and value.model_bindings is None)
             and not (isinstance(value, (PhysicalDataflow, DataflowGraph)) and field.name in {"jobs", "value_edges"}
-                     and not value.jobs and value.schema != 'demiflow.physical_dataflow.v5')
+                     and not value.jobs and value.schema not in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6'))
             and not (isinstance(value, PhysicalDataflow) and field.name == 'chunk_policies'
-                     and value.schema != 'demiflow.physical_dataflow.v5')
+                     and value.schema not in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6'))
+            and not (isinstance(value, PhysicalDataflow) and field.name == 'checkpoint_storage_bytes'
+                     and value.checkpoint_storage_bytes is None)
             and not (isinstance(value, ResidencyPlan) and field.name in {'execution_progress', 'execution_group_progress'}
                      and not value.execution_progress and not value.execution_group_progress)
             and not (isinstance(value, Record) and field.name == "block_partition"
@@ -1392,6 +1395,7 @@ def compute_physical_digest(physical: PhysicalDataflow) -> str:
         field.name: _identity_project(getattr(physical, field.name))
         for field in dataclasses.fields(physical)
         if field.name != "plan_id" and (physical.jobs or field.name not in {"jobs", "value_edges"})
+        and not (field.name == 'checkpoint_storage_bytes' and physical.checkpoint_storage_bytes is None)
     }
     return _canonical_sha(["dataflow-physical-v4" if physical.jobs else "dataflow-physical-v3", projection])
 
