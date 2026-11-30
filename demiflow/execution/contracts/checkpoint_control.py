@@ -27,6 +27,12 @@ def validate_checkpoint_event_shape(kind, payload, *, work_id, assignment_epoch)
         return
     _digest(work_id)
     _uint(assignment_epoch, positive=True)
+    if kind == 'checkpoint_released':
+        if not isinstance(payload, Mapping) or set(payload) != {'cut_id', 'capture_id'}:
+            raise DataflowError('INVALID_CONTRACT', 'Capture release requires its original cut and capture')
+        _digest(payload['cut_id'])
+        _digest(payload['capture_id'])
+        return
     detail = {'checkpoint_captured': 'output_frontier', 'checkpoint_saved': 'contribution_wire',
               'checkpoint_gap_saved': 'gap'}[kind]
     if not isinstance(payload, Mapping) or set(payload) != {'cut_id', 'capture_id', 'boundary_digest', detail}:
@@ -95,6 +101,11 @@ def decode_checkpoint_gap_saved(event, *, bounds):
     value = _saved_payload(event, 'checkpoint_gap_saved', bounds)
     value['gap'] = _gap(value['gap'], _Budget(bounds))
     return _freeze(value)
+
+
+def decode_checkpoint_released(event, *, bounds):
+    """Decode actual handle retirement; sending a receipt is not retirement."""
+    return _freeze(_saved_payload(event, 'checkpoint_released', bounds))
 
 
 def decode_checkpoint_frontier_command(value, *, bounds):

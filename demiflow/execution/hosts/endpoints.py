@@ -123,6 +123,9 @@ class _EndpointBase:
         self._services = services
         self._pending: dict[str, "CutRequest"] = {}
         self._cuts: dict[str, "CutRequest"] = {}
+        self._checkpoint_captures = {}
+        self._checkpoint_capture_sizes = {}
+        self._last_checkpoint_release = None
         self._scope_id = None
         self._allocation_id = lease.allocation_id
         self._boot_id = lease.boot_id
@@ -329,6 +332,10 @@ class _EndpointBase:
                 or event.fence != assignment.fence or event.allocation_id != self._allocation_id
                 or event.boot_id != self._boot_id or event.plan_revision != assignment.plan_revision):
             raise DataflowError("FENCED", "Worker event differs from its allocation/attempt")
+        from demiflow.execution.contracts.checkpoint_kinds import CHECKPOINT_EVENTS
+        if event.kind in CHECKPOINT_EVENTS:
+            self._check_capture_event(event)
+            return
         binding = (event.work_id, event.assignment_epoch)
         if event.kind == 'work_started':
             if binding != self._work_binding or self._work_binding is None:
@@ -483,8 +490,12 @@ class _EndpointBase:
                     raise DataflowError('FENCED', 'Completion control differs from the current work')
             elif kind == 'receipt':
                 cut = self._cuts.get(command.get('cut_id'))
-                if cut is None or (cut.work_assignments or {}).get(work_id) != (
-                        self._allocation_id, self._boot_id, epoch):
+                legacy = cut is not None and (cut.work_assignments or {}).get(work_id) == (
+                    self._allocation_id, self._boot_id, epoch)
+                capture = self._checkpoint_captures.get(command.get('capture_id'))
+                original = (capture is not None and capture.cut.cut_id == command.get('cut_id')
+                            and (capture.work_id, capture.assignment_epoch) == (work_id, epoch))
+                if not legacy and not original:
                     raise DataflowError('FENCED', 'Receipt differs from the original worker cut')
             return command
         if kind not in ('data', 'finite_input', 'edge_eoi', 'input_drained',
@@ -529,7 +540,8 @@ class _EndpointBase:
     def _early_event(self, event):
         self._check_event_identity(event)
         from demiflow.execution.contracts.dataflow_kinds import EXECUTION_SHARE_EVENTS
-        if event.kind in EXECUTION_SHARE_EVENTS or event.kind in ("ready", "work_started", "work_finished", "work_released", "data", "ack", "idle", "terminal", "eoi", "cut", "failure", "closed", "progress", "checkpoint_wait"):
+        from demiflow.execution.contracts.checkpoint_kinds import CHECKPOINT_EVENTS
+        if event.kind in EXECUTION_SHARE_EVENTS | CHECKPOINT_EVENTS or event.kind in ("ready", "work_started", "work_finished", "work_released", "data", "ack", "idle", "terminal", "eoi", "cut", "failure", "closed", "progress", "checkpoint_wait"):
             if len(self._events) >= self._services.bounds.max_pending_events:
                 raise DataflowError("BUDGET_EXCEEDED", "activation event queue exceeds bound")
             self._events.append(event)
@@ -588,6 +600,80 @@ class _EndpointBase:
             raise DataflowError('FENCED', 'Cut does not own this worker\'s original active work')
         self._cuts[request.cut_id] = request
         self._connector.request_cut(self._allocation_id, request)
+
+    def request_capture(self, command) -> None:
+        """Send only a registered immutable capture on this original connection."""
+        from demiflow.execution.contracts.checkpoint_control import (
+            decode_checkpoint_capture_command, validate_checkpoint_capture_owner)
+        from demiflow.execution.contracts.recovery_contract import document
+        value = decode_checkpoint_capture_command(command, bounds=self._services.bounds)
+        if not self._activated or self._closed_flag or self._cleanup_completed:
+            raise DataflowError('FENCED', 'Capture requires its active original physical Worker')
+        validate_checkpoint_capture_owner(value, assignment=self._assignment,
+            work=value.cut.work_specs[value.work_id], assignment_epoch=value.assignment_epoch)
+        old = self._checkpoint_captures.get(value.capture_id)
+        if old is not None:
+            if old != value:
+                raise DataflowError('FENCED', 'Capture retry changed its original command or deadline')
+        else:
+            current = self._work_started and self._work_binding == (value.work_id, value.assignment_epoch)
+            previous = value.role == 'material_only' and any(
+                (item.cut.cut_id, item.work_id, item.assignment_epoch) ==
+                (value.cut.cut_id, value.work_id, value.assignment_epoch)
+                for item in self._checkpoint_captures.values())
+            if not current and not previous:
+                raise DataflowError('FENCED', 'Capture has neither current work nor its original retained handle')
+            if len(self._checkpoint_captures) >= self._services.bounds.max_pending_events:
+                raise DataflowError('CAPACITY_PENDING', 'Original capture routing window is full', retryable=True)
+            # CutRequest and endpoint facts are retained as original values;
+            # no second durable identity or authorization is created here.
+            size = len(document(command, self._services.bounds.max_control_bytes))
+            if sum(self._checkpoint_capture_sizes.values()) + size > self._services.bounds.max_control_bytes:
+                raise DataflowError('CAPACITY_PENDING', 'Capture routes exceed original control metadata allowance', retryable=True)
+            self._checkpoint_captures[value.capture_id] = value
+            self._checkpoint_capture_sizes[value.capture_id] = size
+        self.send_business(command)
+        self.flush_business()
+
+    def send_checkpoint_frontier(self, command) -> None:
+        from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_frontier_command
+        from demiflow.execution.contracts.dataflow import thaw_json
+        value = decode_checkpoint_frontier_command(command, bounds=self._services.bounds)
+        capture = self._checkpoint_captures.get(value['capture_id'])
+        if (capture is None or (capture.cut.cut_id, capture.work_id, capture.assignment_epoch) !=
+                (value['cut_id'], value['work_id'], value['assignment_epoch'])):
+            raise DataflowError('FENCED', 'Frontier has no original registered receiver capture')
+        self.send_business(thaw_json(value))
+        self.flush_business()
+
+    def _check_capture_event(self, event):
+        from demiflow.execution.contracts.checkpoint_control import (
+            decode_checkpoint_captured, decode_checkpoint_saved,
+            decode_checkpoint_gap_saved, decode_checkpoint_released)
+        decoders = {'checkpoint_captured': decode_checkpoint_captured, 'checkpoint_saved': decode_checkpoint_saved,
+                    'checkpoint_gap_saved': decode_checkpoint_gap_saved, 'checkpoint_released': decode_checkpoint_released}
+        decoders[event.kind](event, bounds=self._services.bounds)
+        payload = event.payload
+        identity = (payload['cut_id'], payload['capture_id'], event.work_id, event.assignment_epoch)
+        if event.kind == 'checkpoint_released' and identity == self._last_checkpoint_release:
+            return
+        capture = self._checkpoint_captures.get(payload['capture_id'])
+        if (capture is None or (capture.cut.cut_id, capture.capture_id, capture.work_id,
+                               capture.assignment_epoch) != identity):
+            raise DataflowError('FENCED', 'Checkpoint observation has no original capture route')
+        if (event.kind in {'checkpoint_captured', 'checkpoint_saved'} and capture.role != 'business'
+                or event.kind == 'checkpoint_gap_saved' and capture.role != 'material_only'):
+            raise DataflowError('FENCED', 'Checkpoint event exceeds its registered capture role')
+
+    def acknowledge_checkpoint_release(self, event) -> None:
+        """Retire routing only after the original Worker reports actual release."""
+        if event.kind != 'checkpoint_released':
+            raise DataflowError('INVALID_CONTRACT', 'Capture retirement needs its original released event')
+        self._check_event_identity(event)
+        payload = event.payload
+        self._last_checkpoint_release = (payload['cut_id'], payload['capture_id'], event.work_id, event.assignment_epoch)
+        self._checkpoint_captures.pop(payload['capture_id'], None)
+        self._checkpoint_capture_sizes.pop(payload['capture_id'], None)
 
     def _deliver_pending_journal_replies(self):
         # Normal pump may have submitted a paid response just before stopping.

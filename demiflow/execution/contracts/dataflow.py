@@ -1638,7 +1638,7 @@ class EffectReply:
 @dataclass(frozen=True)
 class WorkerEvent:
     schema: Literal["demiflow.dataflow_event.v3", "demiflow.dataflow_event.v4"]
-    kind: Literal["ready", "work_started", "work_finished", "work_released", "progress", "cut", "effect", "artifact", "reserve", "read_action", "read_configuration", "restrict_recovery", "check_grant", "queue", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_captured", "checkpoint_saved", "checkpoint_gap_saved"]
+    kind: Literal["ready", "work_started", "work_finished", "work_released", "progress", "cut", "effect", "artifact", "reserve", "read_action", "read_configuration", "restrict_recovery", "check_grant", "queue", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_captured", "checkpoint_saved", "checkpoint_gap_saved", "checkpoint_released"]
     operation_id: str
     run_id: str
     attempt: int

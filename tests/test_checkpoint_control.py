@@ -146,3 +146,13 @@ def test_gap_frontier_command_keeps_producer_and_receiver_identity_separate():
     for changes in ({'assignment_epoch': 0}, {'kind': 'resume'}, {'deadline_ms': 5000}, {'cut_id': 'bad'}):
         with pytest.raises(DataflowError):
             decode_checkpoint_frontier_command({**value, **changes}, bounds=make_bounds())
+
+
+def test_release_event_requires_exact_capture_and_no_business_result():
+    from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_released
+    original = captured_event()
+    payload = {key: original.payload[key] for key in ('cut_id', 'capture_id')}
+    released = replace(original, kind='checkpoint_released', payload=payload)
+    assert dict(decode_checkpoint_released(released, bounds=make_bounds())) == payload
+    with pytest.raises(DataflowError):
+        replace(released, payload={**payload, 'result': 'success'})
