@@ -81,7 +81,10 @@ class WorkerGraphRunner:
         self._emitted_eoi = set()
         self._credits = {}
         self._credit_payloads = {}
-        self._consumed_deliveries = set()
+        self._consumed_deliveries = {}
+        self._drained_reason = None
+        self._completion_owner = None
+        self._pending_completion_ref = None
         self._memory_frontiers = {}
         physical = executor._physical
         from demiflow.planning.dataflow_place import batch_carrier
@@ -454,7 +457,7 @@ class WorkerGraphRunner:
                     raise DataflowError('FENCED', 'restored metric ownership differs')
                 self._metrics = metrics
             self.e._event_sequence = max(self.e._event_sequence, frontier.get('event_sequence', 0))
-            self._consumed_deliveries = set(frontier.get('consumed_deliveries', ()))
+            self._consumed_deliveries = self._restore_consumed_deliveries(frontier.get('consumed_deliveries', {}))
             memory = frontier.get('memory_frontiers', {})
             if type(memory) is not dict:
                 raise DataflowError('FENCED', 'invalid memory input frontier')
@@ -484,6 +487,15 @@ class WorkerGraphRunner:
                     or not self._closed_outputs <= {edge.edge_id for edge in self.e._graph.edges
                                                     if edge.producer in self.e._node_specs}):
                 raise DataflowError('FENCED', 'recovery frontier contains unassigned work')
+            for spec in self.e._input_specs:
+                if self.partition not in spec.consumer_partitions:
+                    continue
+                for producer in spec.producer_partitions:
+                    if (spec.edge_id, producer) in self._finished_inputs:
+                        self.e._channels.mark_eoi(spec.channel_id, producer)
+                if spec.edge_id in frontier.get('finite_reads', {}):
+                    seal = frontier['finite_reads'][spec.edge_id]['seal_ref']
+                    self.e._channels.set_seal(spec.channel_id, ArtifactRef(**seal))
         for spec in self.e._output_specs:
             ref = self.e._restored_states.get(identity(['finite-spool', spec.channel_id]))
             if ref is not None:
@@ -513,6 +525,19 @@ class WorkerGraphRunner:
 
     def _send(self, kind, payload=None, ref=None):
         self.e._mailbox.send(self.e._event(kind, payload=payload, payload_ref=ref))
+
+    def _restore_consumed_deliveries(self, value):
+        if type(value) is list:
+            if value:
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'Saved consumption lacks its original channels')
+            return {}
+        channels = {spec.channel_id for spec in self.e._input_specs
+                    if spec.mode == 'durable_incremental' and self.partition in spec.consumer_partitions}
+        if (type(value) is not dict or len(value) > self.bounds.max_pending_events
+                or any(type(key) is not str or len(key) != 64 or any(c not in '0123456789abcdef' for c in key)
+                       or type(ch) is not str or ch not in channels for key, ch in value.items())):
+            raise DataflowError('FENCED', 'Saved consumption differs from the original input channels')
+        return value
 
     def _send_cut(self, request):
         from demiflow.execution.contracts.dataflow_codec import encode_wire
@@ -676,7 +701,9 @@ class WorkerGraphRunner:
                 self._park_wait_authorized = True
                 self._park_mode = True
                 self._source_quantum = self._source_park_quantum
-                self._consumed_deliveries.intersection_update(command.get('retain_consumed', ()))
+                retained = command.get('retain_consumed', ())
+                self._consumed_deliveries = {key: self._consumed_deliveries[key] for key in retained
+                                             if key in self._consumed_deliveries}
                 self._idle_sent = False
             elif kind in ('pause', 'park'):
                 self._park_requested = kind == 'park'
@@ -1130,7 +1157,27 @@ class WorkerGraphRunner:
         if snapshot_request is not None and self._cut is snapshot_request:
             self._send_cut(snapshot_request)
             self._cut = None
+        if done and getattr(self.e, '_work_binding', None) is not None:
+            with self._condition:
+                if self._whole_drained():
+                    self._drained_reason = self._completion_reason()
         return WorkerStep(processed=processed, blocked=not bool(processed), end_of_input=done, events=())
+
+    def _whole_drained(self):
+        return (not self.e._cancel_event.is_set()
+                and set(self.e._node_specs) == self._finished
+                and set(self.e._readers) == self._finished_splits
+                and not self._queue and not self._cut_controls and self._cut is None
+                and not self._active_finishes and self._read_batch is None
+                and set(self._credits) == set(self._credit_payloads)
+                and all(lease is not None and peer_key is None for lease, peer_key in self._credits.values())
+                and all(kernel.checkpoint_ready and not kernel.pending_calls for kernel in self.e._kernels.values()))
+
+    def _completion_reason(self):
+        if (self._closed_inputs or self._closed_outputs
+                or any(not reader._eoi for reader in self.e._readers.values())):
+            return 'terminal_satisfied'
+        return 'source_exhausted'
 
     def _finish_source_split(self, split_id, source):
         self._finished_splits.add(split_id)
@@ -1407,14 +1454,17 @@ class WorkerGraphRunner:
         record = self._frame_call(decode_document, raw, record_id=command['record_id'], sequence=command['sequence'],
                                  bounds=self.bounds)
         del raw  # Downstream encoding owns the decoded Record, not another raw copy.
-        if memory or command['delivery_id'] not in self._consumed_deliveries:
+        consumed = self._consumed_deliveries.get(command['delivery_id'])
+        if consumed is not None and (memory or consumed != spec.channel_id):
+            raise DataflowError('FENCED', 'Delivery consumption belongs to another channel')
+        if memory or consumed is None:
             self._push(edge.consumer, edge.input_port, record)
             if memory:
                 self._memory_frontiers.setdefault(edge_id, {})[command['producer_partition']] = sequence
             else:
                 if len(self._consumed_deliveries) >= self.bounds.max_pending_events:
                     raise DataflowError('BUDGET_EXCEEDED', 'consumer delivery frontier exceeds bounded window')
-                self._consumed_deliveries.add(command['delivery_id'])
+                self._consumed_deliveries[command['delivery_id']] = spec.channel_id
         self._send('ack', {'delivery_id': command['delivery_id'],
                            'producer_partition': command['producer_partition']})
 
@@ -1557,6 +1607,11 @@ class WorkerGraphRunner:
         producers = spec.producer_partitions if spec is not None else (self.partition,)
         if producer_partition not in producers:
             raise DataflowError('FENCED', 'EOI from an undeclared edge producer')
+        if edge.producer not in self.e._node_specs and spec is not None:
+            if (edge.consumer not in self.e._node_specs or self.partition not in spec.consumer_partitions
+                    or spec not in self.e._input_specs):
+                raise DataflowError('FENCED', 'EOI is outside the assigned input channel')
+            self.e._channels.mark_eoi(spec.channel_id, producer_partition)
         self._finished_inputs.add((edge_id, producer_partition))
         # EOI is an input fact, not permission to block this runner while a
         # callback waits for another co-resident node's timer or output.
@@ -1747,10 +1802,11 @@ class WorkerGraphRunner:
                 self._send('eoi', {'scope': 'finite', 'edge_id': edge.edge_id,
                     'producer_partition': self.partition, 'manifest_ref': _artifact_json(ref),
                     'last_sequence': count - 1})
-            else:
                 self._emitted_eoi.add(edge.edge_id)
+            else:
                 self._send('eoi', {'scope': 'edge', 'edge_id': edge.edge_id,
                                    'producer_partition': self.partition})
+                self._emitted_eoi.add(edge.edge_id)
 
     def _finite_buffer(self, spec):
         from demiflow.execution.exchange.segments import finite_buffer
@@ -1780,6 +1836,7 @@ class WorkerGraphRunner:
             entries = validate_finite_members(self.e._finite_services, ref, spec, target=self.partition,
                                              frame_call=self._finite_frame_call)
             self.e._finite_services.check_stop()
+            self.e._channels.set_seal(spec.channel_id, ref)
             for entry in entries:
                 self.e._finite_services.check_stop()
                 if (spec.edge_id, entry['producer']) in self._finished_inputs:
@@ -1796,6 +1853,7 @@ class WorkerGraphRunner:
         # proceeds in bounded steps; its cursor shares the original worker cut.
         self._finite_input.adopt(spec.edge_id, ref)
         self.e._finite_services.check_stop()
+        self.e._channels.set_seal(spec.channel_id, ref)
         self._send('ack', {'delivery_id': command['delivery_id'], 'producer_partition': None})
 
     def _parkable_credits(self):
@@ -1822,7 +1880,129 @@ class WorkerGraphRunner:
             batch_eligible=self._terminal_spec.configuration.get("integer_aggregate_blocks") is True)
         return aggregate_scalar(values, max_bytes=self.bounds.max_state_bytes)
 
+    def _terminal_manifests(self, *, final, retained):
+        sinks = {}
+        if self._terminal_spec is None:
+            return sinks
+        blocks = self._terminal_blocks
+        with blocks.hold_metadata((retained, sinks)):
+            partitions = blocks.manifest_partitions()
+            with blocks.hold_metadata(partitions):
+                blocks._check_workspace(2048)
+                sink_id = self._terminal_spec.configuration.get('sink_id', self._terminal_spec.kind)
+                manifest = {'schema': 'demiflow.dataflow_sink_manifest.v3', 'sink_id': sink_id,
+                            'partition_id': self.partition, 'rows': self._terminal_rows,
+                            'bytes': self._terminal_bytes, 'columns': self._terminal_columns,
+                            'partitions': partitions}
+                if self._terminal_schema_ref is not None:
+                    manifest['schema_ref'] = _artifact_json(self._terminal_schema_ref)
+                if self._terminal_non_mapping_values:
+                    manifest['non_mapping_values'] = True
+                with blocks.hold_metadata(manifest):
+                    if final:
+                        manifest['scalar'] = self._final_scalar(blocks, partitions)
+                    size, chunks = blocks.manifest_chunks(manifest)
+                    try:
+                        sinks[sink_id] = self.services.store.put(chunks, max_bytes=size, media_type=MANIFEST_MEDIA)
+                    finally:
+                        close = getattr(chunks, 'close', None)
+                        if close is not None:
+                            close()
+        return sinks
+
+    def _capture_channel_frontier(self):
+        """Called under the same condition as ACKs and incoming work admission."""
+        from demiflow.execution.exchange.dataflow_state import ChannelSetState, RoutingCounters
+
+        original = self.e._channels
+        captured = ChannelSetState(original.specs, bounds=original.bounds)
+        captured.bind_routing(RoutingCounters(values=original.routing.values(), route_epoch=original.route_epoch))
+        for spec in original.specs:
+            channel = spec.channel_id
+            captured.restore_channel(channel, original.snapshot_document(channel))
+            for sequence, encoded in original.buffer_items(channel):
+                captured.enqueue(channel, sequence, encoded)
+            seal = original.seal_ref(channel)
+            if seal is not None:
+                captured.set_seal(channel, seal)
+        input_edges = {spec.edge_id for spec in self.e._input_specs if self.partition in spec.consumer_partitions}
+        output_edges = {spec.edge_id for spec in self.e._output_specs if self.partition in spec.producer_partitions}
+        return captured, {'closed_inputs': sorted(self._closed_inputs & input_edges),
+                          'emitted_eoi': sorted(self._emitted_eoi & output_edges),
+                          'durable_deliveries': dict(self._credit_payloads),
+                          'consumed_deliveries': dict(self._consumed_deliveries)}
+
+    def capture_work_completion(self, *, reason):
+        """Hold immutable evidence from this runner's naturally finished work."""
+        from demiflow.execution.contracts.dataflow import WORK_COMPLETION_MEDIA, WorkCompletion
+        from demiflow.execution.contracts.dataflow_codec import compute_participant_id, encode_wire
+        from demiflow.execution.contracts.recovery_contract import identity
+
+        binding = self.e._work_binding
+        if binding is None or binding[0].chunk is not None or self._thread is not threading.current_thread():
+            raise DataflowError('FENCED', 'Completion needs the assigned whole business work')
+        if reason not in ('source_exhausted', 'terminal_satisfied') or reason != self._drained_reason:
+            raise DataflowError('INVALID_CONTRACT', 'Completion reason differs from the drained runner')
+        assignment = self.e.assignment
+        lease = assignment.lease
+        work, epoch = binding
+        with self._condition:
+            if self._pending_completion_ref is not None:
+                return self._pending_completion_ref
+            if not self._whole_drained():
+                raise DataflowError('CAPACITY_PENDING', 'Whole work still owns active input, output or callbacks')
+            for spec in self.e._input_specs:
+                if (self.partition in spec.consumer_partitions and spec.edge_id not in self._closed_inputs
+                        and self.e._channels.eoi_partitions(spec.channel_id) != tuple(sorted(spec.producer_partitions))):
+                    raise DataflowError('CAPACITY_PENDING', 'Whole work is missing original input EOI')
+            for spec in self.e._output_specs:
+                if (self.partition in spec.producer_partitions and spec.edge_id not in self._closed_outputs
+                        and spec.edge_id not in self._emitted_eoi):
+                    raise DataflowError('CAPACITY_PENDING', 'Whole work is missing original output EOI')
+            channels, frontier = self._capture_channel_frontier()
+        for reader in self.e._readers.values():
+            reader.acknowledge_output()
+        sources = tuple(reader.snapshot() for reader in self.e._readers.values())
+        if reason == 'source_exhausted' and any(not cursor.end_of_input for cursor in sources):
+            raise DataflowError('CAPACITY_PENDING', 'Whole work has an unproven source EOF')
+        store = self.services.store
+        refs = snapshot_channels(channels, cut=None, store=store, work_id=work.work_id, frontier=frontier)
+        buffers = tuple(self._seal_finite_producer(spec)[0] for spec in self.e._output_specs
+                        if self.partition in spec.producer_partitions and spec.mode == 'finite_sealed'
+                        and spec.edge_id in self._emitted_eoi)
+        sinks = self._terminal_manifests(final=True, retained=(refs, buffers, sources))
+        completion = WorkCompletion(schema='demiflow.work_completion.v1', run_id=assignment.run_id,
+            action_id=assignment.action_id, attempt=assignment.attempt, fence=assignment.fence, plan_id=assignment.plan_id,
+            plan_revision=assignment.plan_revision, stage_id=work.stage_id, partition_id=work.partition_id,
+            work_id=work.work_id, participant_id=compute_participant_id(work.stage_id, work.partition_id),
+            allocation_id=lease.allocation_id, boot_id=lease.boot_id, assignment_epoch=epoch,
+            sources=sources, operator_states={}, channels={channel: {'kind': 'whole_frontier',
+                'state_ref': _artifact_json(ref)} for channel, ref in refs.items()}, buffers=buffers,
+            effects=tuple(self.e._effect_refs), sinks=sinks, completion_reason=reason)
+        raw = encode_wire(completion, type_name='WorkCompletion', bounds=self.bounds)
+        if len(raw) > self.bounds.max_state_bytes:
+            raise DataflowError('BUDGET_EXCEEDED', 'Whole work completion exceeds the original state budget')
+        owner = identity(['work-completion-owner-v1', assignment.run_id, assignment.action_id,
+                          lease.allocation_id, lease.boot_id, work.work_id, epoch])
+        ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=WORK_COMPLETION_MEDIA)
+        if store.retain_closure(ref, owner=owner).present is not True:
+            raise DataflowError('UNKNOWN_EFFECT', 'Whole work completion closure was not confirmed')
+        self._completion_owner, self._pending_completion_ref = owner, ref
+        return ref
+
     def snapshot(self, request):
+        binding_fields = {}
+        if request.schema == 'demiflow.dataflow_cut_request.v4':
+            binding = self.e._work_binding
+            if binding is None:
+                raise DataflowError('FENCED', 'A work cut requires the original runner binding')
+            work, epoch = binding
+            lease = self.e.assignment.lease
+            if (request.work_specs.get(work.work_id) != work or request.work_assignments.get(work.work_id)
+                    != (lease.allocation_id, lease.boot_id, epoch) or request.plan_revision != self.e.assignment.plan_revision):
+                raise DataflowError('FENCED', 'Snapshot belongs to another original work owner')
+            binding_fields = {'schema': 'demiflow.dataflow_cut_contribution.v4', 'work_id': work.work_id,
+                              'allocation_id': lease.allocation_id, 'assignment_epoch': epoch}
         if ((self._queue and self._sealed_cut != request.cut_id)
                 or (self._credits and not self._parkable_credits())):
             raise DataflowError('INVALID_CONTRACT', 'cut requires drained inputs and acknowledged deliveries')
@@ -1846,56 +2026,38 @@ class WorkerGraphRunner:
             'closed_inputs': sorted(self._closed_inputs), 'closed_outputs': sorted(self._closed_outputs),
             'durable_deliveries': self._credit_payloads, 'emitted_eoi': sorted(self._emitted_eoi),
             'metrics': self._metrics, 'event_sequence': self.e._event_sequence,
-            'consumed_deliveries': sorted(self._consumed_deliveries),
+            'consumed_deliveries': self._consumed_deliveries,
             'memory_frontiers': self._memory_frontiers,
             'finite_reads': self._finite_input.snapshot()}, self.bounds.max_state_bytes)
         states[identity(['worker-frontier', self.partition])] = self.services.store.put(
             iter([frontier]), max_bytes=len(frontier), media_type='application/json')
         del frontier
         refs = snapshot_channels(self.e._channels, cut=request, store=self.services.store)
-        sinks = {}
-        if self._terminal_spec is not None:
-            blocks = self._terminal_blocks
-            with blocks.hold_metadata((states, refs, sinks)):
-                partitions = blocks.manifest_partitions()
-                with blocks.hold_metadata(partitions):
-                    blocks._check_workspace(2048)
-                    sink_id = self._terminal_spec.configuration.get('sink_id', self._terminal_spec.kind)
-                    manifest = {'schema': 'demiflow.dataflow_sink_manifest.v3', 'sink_id': sink_id,
-                                'partition_id': self.partition, 'rows': self._terminal_rows,
-                                'bytes': self._terminal_bytes, 'columns': self._terminal_columns,
-                                'partitions': partitions}
-                    if self._terminal_schema_ref is not None:
-                        manifest['schema_ref'] = _artifact_json(self._terminal_schema_ref)
-                    if self._terminal_non_mapping_values:
-                        manifest['non_mapping_values'] = True
-                    with blocks.hold_metadata(manifest):
-                        if request.final:
-                            manifest['scalar'] = self._final_scalar(blocks, partitions)
-                        size, chunks = blocks.manifest_chunks(manifest)
-                        try:
-                            sinks[sink_id] = self.services.store.put(chunks, max_bytes=size, media_type=MANIFEST_MEDIA)
-                        finally:
-                            chunks.close() if hasattr(chunks, 'close') else None
+        sinks = self._terminal_manifests(final=request.final, retained=(states, refs))
         result = CutContribution(cut_id=request.cut_id, participant_id=self.e._participant_ids()[0],
             boot_id=self.e.assignment.lease.boot_id,
             sources=tuple(r.snapshot() for r in self.e._readers.values()),
             operator_states=states, channels={k: _artifact_json(v) for k, v in refs.items()},
-            buffers=tuple(refs.values()), effects=tuple(self.e._effect_refs), sinks=sinks, final=request.final)
+            buffers=tuple(refs.values()), effects=tuple(self.e._effect_refs), sinks=sinks, final=request.final,
+            **binding_fields)
         self.e._snapshot_contributions[request.cut_id] = result
         self._cut_credit[request.cut_id] = (self._unconfirmed_rows, self._unconfirmed_bytes)
         return result
 
-    def close(self):
-        self.e._cancel_event.set()
-        from demiflow.services.request_limits import cooperative_stop_error
-        if cooperative_stop_error(self.e._cancel_reason) is None:
-            self.e._mailbox.cancel_pending()
-        self.wake()
-        if self._thread is not None and self._thread is not threading.current_thread():
-            self._thread.join(timeout=self.bounds.timeout_ms / 1000)
-            if self._thread.is_alive():
-                raise DataflowError('DEADLINE_EXCEEDED', 'Business thread still owns its scratch buffers')
+    def close(self, *, cancel=True):
+        if cancel:
+            self.e._cancel_event.set()
+            from demiflow.services.request_limits import cooperative_stop_error
+            if cooperative_stop_error(self.e._cancel_reason) is None:
+                self.e._mailbox.cancel_pending()
+            self.wake()
+            if self._thread is not None and self._thread is not threading.current_thread():
+                self._thread.join(timeout=self.bounds.timeout_ms / 1000)
+                if self._thread.is_alive():
+                    raise DataflowError('DEADLINE_EXCEEDED', 'Business thread still owns its scratch buffers')
+        elif (self._pending_completion_ref is None or self._thread is None or self._thread.is_alive()
+              or self._credits or self._credit_payloads):
+            raise DataflowError('CAPACITY_PENDING', 'Finished work still has an original runner or delivery owner')
         for iterator in self._active_finishes.values():
             iterator.close()
         self._active_finishes.clear()
