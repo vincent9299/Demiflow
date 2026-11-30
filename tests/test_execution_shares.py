@@ -137,6 +137,10 @@ def test_work_release_retains_grant_and_sequence_but_rejects_old_business():
     assert extra.grant_id != grant.grant_id
     with pytest.raises(DataflowError):
         request(authority, old, 3)
+    with pytest.raises(DataflowError, match='original work binding'):
+        returned(authority, new, 3, grant)
+    with pytest.raises(DataflowError, match='original work binding'):
+        returned(authority, old, 3, extra)
     returned(authority, old, 3, grant)
     authority.release_work(old)  # Late old release cannot remove the new work.
     assert authority._holders[('a', 'boot-a')].binding == new

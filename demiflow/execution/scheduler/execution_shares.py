@@ -301,7 +301,7 @@ class ExecutionShareState:
             if type(command) is ExecutionShareRequest:
                 reply = self._lease(key, holder, binding, occurrence_id, command)
             else:
-                self._return(key, command)
+                self._return(key, binding, command)
                 reply = None
             holder.sequence, holder.digest, holder.reply = sequence, digest, reply
             return reply
@@ -541,10 +541,12 @@ class ExecutionShareState:
                     return False
         return True
 
-    def _return(self, key, command):
+    def _return(self, key, binding, command):
         held = self._grants.get(command.grant_id)
         if held is None or held.grant.holder != key:
             raise _fenced('return does not own the original execution grant')
+        if (binding.work_id, binding.assignment_epoch) != (held.binding.work_id, held.binding.assignment_epoch):
+            raise _fenced('return differs from the grant original work binding')
         if command.idle_slots > held.remaining:
             raise _invalid('idle return exceeds the original remaining grant')
         held.remaining -= command.idle_slots
