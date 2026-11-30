@@ -184,6 +184,8 @@ def test_original_source_schema_migration_keeps_legacy_bindings(tmp_path):
         db.execute('ALTER TABLE runtime_sources DROP COLUMN checkpoint_cut_key')
         db.execute('DROP INDEX checkpoint_plan_purpose')
         db.execute('ALTER TABLE runtime_sources DROP COLUMN checkpoint_plan_key')
+        db.execute('DROP INDEX checkpoint_pause_active')
+        db.execute('ALTER TABLE runtime_sources DROP COLUMN checkpoint_pause_action')
         db.execute('INSERT INTO runtime_sources VALUES (?,?)', ('old-source', '{"stable":true}'))
         db.commit()
     reopened = RunJournal(path)
@@ -386,6 +388,34 @@ def _coordinator(parent, service, work):
     physical = replace(physical, plan_id=compute_physical_digest(physical))
     seal_dataflow(service._action, graph, physical, store=parent)
     return DataflowCheckpointCoordinator(service._action, physical, store=parent)
+
+
+def test_registered_already_completed_work_retires_without_a_synthetic_saver(tmp_path):
+    from demiflow.execution.contracts.dataflow import WORK_COMPLETION_MEDIA
+    from demiflow.execution.contracts.dataflow_codec import compute_participant_id
+    from test_work_completion_contract import completion
+    with _bound_worker(tmp_path) as (parent, service, lease, work, _, _):
+        coordinator = _coordinator(parent, service, work)
+        context, bounds = service._action.context, coordinator._physical.bounds
+        cut = coordinator.begin(final=False, checkpoint_storage_bytes=65536)
+        done = completion(run_id=context.ref.run_id, action_id=service._action.action_id,
+            attempt=context.attempt, fence=context.fence, plan_id=coordinator._physical.plan_id,
+            stage_id=work.stage_id, partition_id=work.partition_id, work_id=work.work_id,
+            participant_id=compute_participant_id(work.stage_id, work.partition_id),
+            allocation_id=lease.allocation_id, boot_id=lease.boot_id, assignment_epoch=3)
+        raw = encode_wire(done, type_name='WorkCompletion', bounds=bounds)
+        ref = parent.put(iter((raw,)), max_bytes=len(raw), media_type=WORK_COMPLETION_MEDIA)
+        registration = coordinator.register_capture(cut.cut_id,
+            logical_unit=(work.stage_id, work.partition_id), works={work.work_id: work},
+            assignments={work.work_id: (lease.allocation_id, lease.boot_id, 3)}, completed={work.work_id: ref})
+        binding = service._journal.source_binding(registration.capture_id)
+        assert binding['works'] == [] and len(binding['completed']) == 1
+        contribution, = coordinator._pending[cut.cut_id].saved_captures[registration.capture_id]
+        assert contribution.completion_ref == ref and contribution.local_boundary_ref is None
+        assert not coordinator._pending[cut.cut_id].captured_events
+        coordinator.abort(cut.cut_id, reason='finish real completed registration test')
+        assert service._journal.source_binding(registration.capture_id) is None
+        coordinator.close()
 
 
 def test_coordinator_registers_before_returning_request_and_old_contribution_is_not_saver_ack(tmp_path):

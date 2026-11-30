@@ -517,6 +517,13 @@ class DataflowCheckpointCoordinator:
                     participants=tuple(member for part in requests for member in part.participants),
                     work_specs={key: value for part in requests for key, value in part.work_specs.items()},
                     work_assignments={key: value for part in requests for key, value in part.work_assignments.items()})
+                if not active and all(type(value) is ArtifactRef for value in completed.values()):
+                    # These immutable completions predate registration: this
+                    # purpose never launches a capture or saver. Retire it with
+                    # its real completion contributions, never synthetic saved
+                    # events from an idle or already reused physical Worker.
+                    pending.saved_captures[capture_id] = tuple(
+                        self.contribute_completion(cut_id, completed[work_id]) for work_id in sorted(completed))
             return registration
 
     def _close_storage(self, pending):
