@@ -1805,7 +1805,8 @@ class DataflowExecution:
         self._idle.update(finished_workers)
         # EOI is earlier than durable completion capture. A finished business
         # thread must not be kept alive solely to answer another final snapshot.
-        if self._cut is None and all_workers and all_workers <= self._done and not all_workers <= finished_workers:
+        if (self._cut is None and not self._checkpoint_requested and all_workers
+                and all_workers <= self._done and not all_workers <= finished_workers):
             return
         durable = self._durable_residency
         if (self._cut is None
