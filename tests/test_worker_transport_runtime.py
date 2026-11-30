@@ -211,7 +211,16 @@ def test_late_terminal_satisfaction_does_not_reopen_a_sealed_finished_work():
     # driver now receives the last terminal delivery and asks it to stop again.
     runner.receive({'kind': 'satisfy'})
     assert not runner._queue, 'Duplicate satisfaction stranded work after its business owner exited'
+    # The original driver broadcasts satisfaction to source/transform workers
+    # too; this command has no terminal operation there, before or after seal.
+    runner.e._node_specs = {'source': SimpleNamespace(kind='source')}
+    for sealed in (True, False):
+        runner._inputs_sealed = sealed
+        runner.receive({'kind': 'satisfy'})
+        assert not runner._queue
     # A sealed flag alone cannot claim a terminal really completed.
+    runner.e._node_specs = {'terminal': SimpleNamespace(kind='terminal')}
+    runner._inputs_sealed = True
     runner._finished.clear()
     runner.receive({'kind': 'satisfy'})
     assert list(runner._queue) == [{'kind': 'satisfy'}]
