@@ -10,11 +10,14 @@ from demiflow.execution.storage.objects import RunArtifactStore
 from demiflow.execution.hosts.configuration import driver_resources, driver_hosts
 
 
-def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: Bounds) -> DriverServices:
+def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: Bounds,
+                         exchange_shared_min_bytes: int = 1 << 20) -> DriverServices:
     if not isinstance(policy, RuntimePolicy):
         raise DataflowError("INVALID_CONTRACT", "policy must be a RuntimePolicy")
     if not isinstance(bounds, Bounds):
         raise DataflowError("INVALID_CONTRACT", "bounds must be a Bounds")
+    if type(exchange_shared_min_bytes) is not int or not 0 < exchange_shared_min_bytes < 2**63:
+        raise DataflowError('INVALID_CONTRACT', 'exchange_shared_min_bytes must be a positive int63')
     run = action.context
     port = DriverArtifactPort(action, bounds=bounds)
     store = RunArtifactStore(root=run.directory / ".dataflow-store", store_id=policy.store_id,
@@ -32,7 +35,8 @@ def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: 
                                                request_shares=getattr(run, 'request_shares', None))
         return DriverServices(action=action, journal_service=journal_service, store=store,
                               resources=resources, policy=policy, bounds=bounds, hosts=hosts,
-                              clock_ms=lambda: int(time.time() * 1000), job_resources=job_resources, job_gpu=job_gpu)
+                              clock_ms=lambda: int(time.time() * 1000), job_resources=job_resources, job_gpu=job_gpu,
+                              exchange_shared_min_bytes=exchange_shared_min_bytes)
     except BaseException as failure:
         try:
             if journal_service is not None:

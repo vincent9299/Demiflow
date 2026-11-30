@@ -510,7 +510,7 @@ class _EndpointBase:
             self.flush_business()
         command = self._activity_command(command)
         from demiflow.execution.contracts.transport import validate_transport_business_command
-        validate_transport_business_command(command)
+        validate_transport_business_command(command, bounds=self._services.bounds)
         raw = document({"type": "dataflow_command", "command": command})
         if getattr(self, '_business_batch', None) is None:
             self._activity_generation = command.get('activity_generation', getattr(self, '_activity_generation', 0))

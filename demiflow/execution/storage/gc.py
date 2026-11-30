@@ -481,7 +481,8 @@ class _Trace:
             if media == WORK_COMPLETION_MEDIA:
                 self.work_completion(self.read_control_material(store, ref))
             elif media in (CHANNEL_COMPLETION_MEDIA, 'application/vnd.demiflow.channel_completion.v1',
-                           'application/vnd.demiflow.channel_completion.v2', STATE_MEDIA_TYPE):
+                           'application/vnd.demiflow.channel_completion.v2', STATE_MEDIA_TYPE,
+                           'application/vnd.demiflow.channel_state.v4'):
                 self.channel_evidence(self.read_control_material(store, ref), media_type=media)
             elif media == PACK_MEDIA:
                 self.check(ref.size_bytes)

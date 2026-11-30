@@ -498,7 +498,7 @@ def observe_graph_progress(observations, graph, bounds, payload):
     if len(observations) < bounds.max_control_bytes // 512:
         observations.setdefault((occurrence, partition), time.monotonic())
 
-def committed_graph_metrics(graph, physical, image, store, *, max_state_bytes, live_rows=None):
+def committed_graph_metrics(graph, physical, image, store, *, bounds, live_rows=None):
     """Project available output counts for the final image's authenticated Work."""
     import json
     from demiflow.execution.contracts.dataflow import RECOVERY_IMAGE_SCHEMA
@@ -529,9 +529,12 @@ def committed_graph_metrics(graph, physical, image, store, *, max_state_bytes, l
         ref = contribution.operator_states.get(identity(['worker-frontier', partition]))
         if ref is None:
             continue
-        frontier = json.loads(b''.join(store.read(ref, max_bytes=max_state_bytes)))
-        if frontier.get('schema') != 'demiflow.worker-frontier.v3':
+        frontier = json.loads(b''.join(store.read(ref, max_bytes=bounds.max_state_bytes)))
+        if frontier.get('schema') not in ('demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5'):
             raise DataflowError('CORRUPT_ARTIFACT', 'graph contribution has an unknown frontier')
+        if frontier['schema'] == 'demiflow.worker-frontier.v5':
+            from ..contracts.worker_frontier import worker_frontier_roots
+            worker_frontier_roots(frontier, bounds=bounds)
         for occurrence in occurrences:
             values = frontier.get('metrics', {}).get(occurrence)
             if values is None:

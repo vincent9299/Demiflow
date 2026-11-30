@@ -113,14 +113,20 @@ def frontier(contribution, partition, store, bounds, *, image=None, physical=Non
                 or (value.allocation_id, value.boot_id, value.assignment_epoch)
                 != (contribution.allocation_id, contribution.boot_id, contribution.assignment_epoch)):
             raise DataflowError('CORRUPT_ARTIFACT', 'Whole channel frontier belongs to another work owner')
-        closed, emitted, deliveries, consumed = set(), set(), {}, {}
+        closed, emitted, deliveries, consumed, tails = set(), set(), {}, {}, {}
+        complete_tails = True
         for doc in read_completion_frontiers(value, physical=physical, store=store, bounds=bounds).values():
             closed.update(doc['closed_inputs'])
             emitted.update(doc['emitted_eoi'])
             deliveries.update(doc['durable_deliveries'])
             consumed.update(doc['consumed_deliveries'])
+            if 'transport_tails' not in doc:
+                complete_tails = False
+            else:
+                tails.update(doc['transport_tails'])
         return {'closed_inputs': sorted(closed), 'emitted_eoi': sorted(emitted),
-                'durable_deliveries': deliveries, 'consumed_deliveries': consumed}
+                'durable_deliveries': deliveries, 'consumed_deliveries': consumed,
+                **({'transport_tails': tails} if complete_tails else {})}
     ref = contribution.operator_states.get(identity(['worker-frontier', partition]))
     if ref is None or (image is not None and ref not in image.material_roots):
         raise DataflowError('CORRUPT_ARTIFACT', 'parked worker lacks its actual frontier')

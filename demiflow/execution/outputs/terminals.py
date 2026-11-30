@@ -131,7 +131,15 @@ def collect_rows(handle: "ActionHandle", *, limit: "int | None", bounds: "Bounds
                 if not verify_complete and len(rows) == maximum_rows:
                     if hasattr(handle._execution, "satisfy_terminal"):
                         handle._execution.satisfy_terminal()
-                        handle.result()
+                        if isinstance(handle, RuntimeActionHandle):
+                            # End the original reader first: its suspended yield
+                            # and partial block still own native input views.
+                            # Closing it confirms the bounded prefix through the
+                            # handle's existing early-consumer lifecycle.
+                            records.close()
+                            records = None
+                        else:
+                            handle.result()
                     break
             if verify_complete:
                 handle.result()
@@ -368,23 +376,51 @@ class TerminalSubscription:
         self._batch_commands = batch_commands
         self._store = store
         self._live_arrow = None
+        self._live_block = None
+        self._transport = self._receiver = None
+        self._transport_closed = False
         self._queue = deque()
         self._replay = None
         self.closed = False
+
+    def bind_transport(self, receiver, transport):
+        if self._receiver is not None and (self._receiver != receiver or self._transport is not transport):
+            raise DataflowError('FENCED', 'Terminal transport cannot change its original controller')
+        if transport.endpoint != receiver or receiver.allocation_id is not None:
+            raise DataflowError('FENCED', 'Terminal transport requires its actual controller identity')
+        self._receiver, self._transport = receiver, transport
+
+    def drain_releases(self):
+        if self._transport is not None:
+            return self._transport.drain_releases(limit=self._bounds.max_pending_events)
+        return 0
 
     def restore(self, publication, *, store):
         from demiflow.execution.outputs.replay import PublishedRecordReader
         self._replay = PublishedRecordReader(publication, store=store, bounds=self._bounds)
 
-    def receive(self, payload, producer):
+    def receive(self, payload, producer, *, work_id, assignment_epoch):
         if not self.closed and len(self._queue) >= self._bounds.max_pending_events:
             raise DataflowError("BUDGET_EXCEEDED", "terminal subscription credit exceeded")
         key = payload['delivery_id']
-        self._exchange.terminal(key, producer)
+        if self._receiver is None:
+            raise DataflowError('FENCED', 'Terminal delivery precedes its controller transport binding')
+        self._exchange.terminal(key, producer, payload=payload, work_id=work_id,
+            assignment_epoch=assignment_epoch, receiver=self._receiver.identity)
         if self.closed:
-            self._exchange.acknowledge(key, None)
+            self._acknowledge_discard(payload)
         else:
             self._queue.append(payload)
+
+    def _acknowledge_discard(self, payload):
+        self._exchange.acknowledge(payload['delivery_id'], self._receiver.identity,
+            work_id=None, assignment_epoch=None, consumed_rows=0, admitted=True, released=True,
+            producer_partition=payload['producer_partition'])
+
+    def _acknowledge_arrow(self, payload):
+        self._exchange.acknowledge(payload['delivery_id'], self._receiver.identity,
+            work_id=None, assignment_epoch=None, consumed_rows=payload['rows'], admitted=True, released=True,
+            producer_partition=payload['producer_partition'])
 
     def read(self, *, max_records, deadline_ms):
         return self.read_admitted(max_records=max_records, deadline_ms=deadline_ms)
@@ -395,10 +431,16 @@ class TerminalSubscription:
         retained = replay.buffered_bytes if replay is not None else 0
         if self._live_arrow is not None:
             retained += self._live_arrow.bytes
+        if self._transport is not None:
+            retained += self._transport.retained_bytes
         return max(retained, getattr(self, '_working_bytes', 0))
 
     def read_admitted(self, *, max_records, deadline_ms, admit=None, admit_workspace=None, batch_values=False):
-        from demiflow.execution.exchange.dataflow_transport import read_peer_many, MAX_PEER_BATCH, peer_batch_limit
+        import time
+        if type(max_records) is not int or max_records < 1 or type(deadline_ms) is not int or deadline_ms < 0:
+            raise DataflowError('INVALID_CONTRACT', 'Terminal read needs positive row count and nonnegative deadline')
+        deadline = time.monotonic() + (deadline_ms or self._bounds.timeout_ms) / 1000
+        self.drain_releases()
         from demiflow.execution.contracts.record_codec import decode_document, document_limit
         from demiflow.execution.contracts.record_codec import record_encoded_bytes
         records = []
@@ -450,7 +492,6 @@ class TerminalSubscription:
                 payload_bytes += size
                 self._replay.pop()
                 del raw
-            from itertools import islice
             # A historical prefix stays before all newly produced records.
             while not self.closed and self._replay is None and self._queue and len(records) < max_records:
                 if 'result_batch' in self._queue[0]:
@@ -489,69 +530,68 @@ class TerminalSubscription:
                     if batch_values or arrow.index == arrow.batch.num_rows:
                         self._live_arrow = None
                         self._queue.popleft()
-                        self._exchange.acknowledge(header['delivery_id'], None)
+                        self._acknowledge_arrow(header)
                     break
-                batch, size, endpoint, limit = [], 0, None, MAX_PEER_BATCH
-                for payload in islice(self._queue, min(MAX_PEER_BATCH, max_records - len(records))):
-                    if 'result_batch' in payload:
+                if 'block' in self._queue[0]:
+                    from .terminal_transport import TerminalLiveBlock
+                    if self._live_block is None:
+                        self._live_block = TerminalLiveBlock(self._queue[0], bounds=self._bounds,
+                            exchange=self._exchange, receiver=self._receiver,
+                            transport=self._transport, store=self._store)
+                    block = self._live_block
+                    record = block.peek(deadline=deadline, workspace=workspace)
+                    if record is None:
+                        self._live_block = None
+                        self._queue.popleft()
+                        continue
+                    size = record.encoded_bytes
+                    if records and admitted + size > byte_window:
                         break
-                    peer = payload['peer']
-                    limit = min(limit, peer_batch_limit(peer))
-                    if len(batch) >= limit:
-                        break
-                    owner = (payload.get('producer_partition'), payload.get('edge_id'),
-                             payload.get('route_epoch'), peer['host'], peer['port'], peer['token'])
-                    if endpoint is not None and owner != endpoint:
-                        break
-                    if (records or batch) and admitted + size + peer['bytes'] > byte_window:
-                        break
-                    if peer['bytes'] > byte_window:
-                        raise DataflowError('BUDGET_EXCEEDED', 'terminal row exceeds admitted read window')
-                    endpoint = owner
-                    batch.append(payload)
-                    size += peer['bytes']
-                if not batch:
-                    break
-                largest = max(item['peer']['bytes'] for item in batch)
-                # read_peer_many retains its prior frame while _read builds a
-                # bytearray, recv fragment and returned bytes for the next one.
-                receive_bytes = 3 * largest + min(65536, largest) + 256
-                workspace(receive_bytes)  # before opening/receiving payload data
-                frames = read_peer_many(tuple(item['peer'] for item in batch), bounds=self._bounds)
-                try:
-                    with self._batch_commands():
-                        for payload in batch:
-                            if admit is not None:
-                                admit(0, len(records), payload_bytes)
-                            workspace(receive_bytes)
-                            raw = next(frames)
-                            size = record_encoded_bytes(raw, maximum=self._bounds.max_row_bytes,
-                                frame_maximum=document_limit(self._bounds))
-                            records.append(decode_document(raw, record_id=payload['record_id'],
-                                sequence=payload['sequence'], bounds=self._bounds, retained=payload_bytes,
-                                check_workspace=lambda required: decode_admission(required, record_bytes=size)))
-                            self._queue.popleft()
-                            self._exchange.acknowledge(payload['delivery_id'], None)
-                            admitted += payload['peer']['bytes']
-                            payload_bytes += size
-                            del raw
-                finally:
-                    frames.close()
+                    if size > byte_window:
+                        raise DataflowError('BUDGET_EXCEEDED', 'Terminal row exceeds its admitted window')
+                    workspace(block.buffered_bytes + size)
+                    if admit is not None:
+                        admit(size, len(records), payload_bytes)
+                    records.append(record)
+                    payload_bytes += size
+                    admitted += size
+                    block.pop()
+                    del record
+                    if block.admitted:
+                        self._queue.popleft()
+                        self._live_block = None
+                    continue
+                raise DataflowError('INVALID_CONTRACT', 'Live terminal input requires its declared block format')
             return tuple(records)
         finally:
+            if self._live_block is not None:
+                self._live_block.report()
+            self.drain_releases()
             self._working_bytes = 0
 
     def close(self):
         if self.closed:
+            if self._transport is not None and not self._transport_closed:
+                self.drain_releases()
+                self._transport.close()
+                self._transport_closed = True
             return
         self.closed = True
         self._live_arrow = None
+        if self._live_block is not None:
+            self._live_block.close()
+            self._live_block = None
+            self._queue.popleft()
         replay, self._replay = self._replay, None
         if replay is not None:
             replay.close()
         while self._queue:
             payload = self._queue.popleft()
-            self._exchange.acknowledge(payload["delivery_id"], None)
+            self._acknowledge_discard(payload)
+        self.drain_releases()
+        if self._transport is not None:
+            self._transport.close()
+            self._transport_closed = True
 
 
 def deliver_action_result(request, handle, *, bounds):

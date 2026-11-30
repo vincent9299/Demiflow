@@ -68,7 +68,9 @@ def execute_action(request: ActionRequest, *, policy: RuntimePolicy, bounds: Bou
     capture = current_capture()
     if capture is not None:
         capture.intercept(request, policy=policy, bounds=bounds)
-    services = make_driver_services(request.action, policy=policy, bounds=bounds)
+    configuration = request.action.context.execution
+    services = make_driver_services(request.action, policy=policy, bounds=bounds,
+        exchange_shared_min_bytes=configuration.exchange_shared_min_bytes if configuration is not None else 1 << 20)
     execution = DataflowExecution(request, services=services)
     try:
         if not execution.read_materialized_count():
@@ -200,7 +202,7 @@ class DataflowExecution:
         self._closed = False
         self._scope_open = False
         self._by_partition = {}
-        self._exchange = DeliveryExchange()
+        self._exchange = DeliveryExchange(bounds=self._bounds)
         self._phases = ()
         self._phase_index = 0
         self._completed_stages = set()
@@ -208,6 +210,7 @@ class DataflowExecution:
         self._durable_peers_live = False
         self._terminal_stop_sources = {}
         self._terminal = None
+        self._controller_transport = None
         self._terminal_seen = 0
         self._idle = set()
         self._done = set()
@@ -390,14 +393,15 @@ class DataflowExecution:
                                                      if s.source_id == source_id)
                        if stage.partitions[index % len(stage.partitions)] in lease.partition_ids)
         return WorkerAssignment(
-            schema="demiflow.dataflow_assignment.v4" if self._fit else "demiflow.dataflow_assignment.v3",
+            schema="demiflow.dataflow_assignment.v5",
             model_bindings=({o: self._fit.bindings[o] for o in stage.occurrences if o in self._fit.bindings}
                             if self._fit else None), run_id=self._run_id(),
             action_id=self._action.action_id, attempt=self._attempt(), fence=self._fence(),
             plan_id=self._physical.plan_id, plan_revision=self._physical.plan_revision,
             lease=lease, sealed=self._sealed, stages=(stage,), inputs=inputs, outputs=outputs,
             source_splits=splits, restore_refs=restore_refs, bounds=self._bounds,
-            native_limits=self._native_limits)
+            native_limits=self._native_limits,
+            exchange_shared_min_bytes=self.services.exchange_shared_min_bytes)
 
     def _recovery_contribution(self, stage, partition):
         """Choose one work's snapshot using the ACK and its selected phase."""
@@ -472,6 +476,55 @@ class DataflowExecution:
         self._active_worker_allocations.add(lease.allocation_id)
         self._peak_active_workers = max(self._peak_active_workers,
                                         len(self._active_worker_allocations))
+        endpoint.transport_endpoint(deadline_ms=self._bounds.timeout_ms)
+
+    def _bind_live_transport(self, *, deadline):
+        """Install only the sealed routes of the currently assigned work."""
+        def remaining():
+            value = int((deadline - time.monotonic()) * 1000)
+            if value <= 0:
+                raise DataflowError('DEADLINE_EXCEEDED', 'Transport installation exceeded original startup deadline')
+            return value
+        for spec in self._physical.exchanges:
+            if spec.mode == 'finite_sealed':
+                continue
+            for partition in spec.producer_partitions:
+                producer = self._by_partition.get(partition)
+                if producer is None:
+                    continue
+                # Fused-stage edges are executed inside the original runner;
+                # only the boundary ports in its sealed assignment are hosted.
+                if spec not in producer._assignment.outputs:
+                    continue
+                for target in spec.consumer_partitions:
+                    receiver = self._by_partition.get(target)
+                    if receiver is None:
+                        continue
+                    source = producer.transport_endpoint(deadline_ms=remaining())
+                    destination = receiver.transport_endpoint(deadline_ms=remaining())
+                    shared = producer.bind_transport_reader(destination,
+                        reader_endpoint=receiver, deadline_ms=remaining())
+                    producer_work, producer_epoch = producer._work_binding
+                    receiver_work, receiver_epoch = receiver._work_binding
+                    route = {'edge_id': spec.edge_id, 'route_epoch': spec.route_epoch,
+                        'target_partition': target, 'producer_work_id': producer_work,
+                        'producer_assignment_epoch': producer_epoch, 'receiver_work_id': receiver_work,
+                        'receiver_assignment_epoch': receiver_epoch}
+                    receiver.bind_transport(source, destination, shared_allowed=shared,
+                                            routes=(route,), deadline_ms=remaining())
+                    producer.bind_transport(source, destination, shared_allowed=shared,
+                                            routes=(route,), deadline_ms=remaining())
+        terminal_stages = {stage.stage_id for stage in self._physical.stages
+                           if set(stage.occurrences).intersection(self._graph.terminals)}
+        for producer in self._by_partition.values():
+            if producer._lease.stage_id not in terminal_stages:
+                continue
+            source = producer.transport_endpoint(deadline_ms=remaining())
+            destination = self._controller_transport.endpoint
+            shared = producer.bind_transport_reader(destination,
+                reader_peer=self._controller_transport, deadline_ms=remaining())
+            self._controller_transport.bind_peer(source, shared_allowed=shared)
+            producer.bind_transport(source, destination, shared_allowed=shared, deadline_ms=remaining())
 
     def _dispatch_work(self, lease, stage, work):
         """Freeze the original recovery input, then authorize one logical work."""
@@ -887,6 +940,13 @@ class DataflowExecution:
         from demiflow.execution.hosts.endpoints import batch_business_commands
         self._terminal = TerminalSubscription(self._bounds, self._exchange,
             batch_commands=partial(batch_business_commands, self._endpoints.values()), store=self._store)
+        from ..exchange.dataflow_transport import PeerBuffers
+        from ..hosts.transport_identity import control_transport_endpoint
+        controller = control_transport_endpoint(self._action.context, action_id=self._action.action_id,
+            bounds=self._bounds, deadline_ms=self._bounds.timeout_ms)
+        self._controller_transport = PeerBuffers(bounds=self._bounds, store=self._store, endpoint=controller,
+            serve=False, shared_min_bytes=self._services.exchange_shared_min_bytes)
+        self._terminal.bind_transport(controller, self._controller_transport)
         budget = {"cpu_millis": max(1, int(sum(h.logical_resources.get('cpu_millis', 0)
                                              for h in self._services.hosts))),
                   "memory_bytes": self._bounds.max_resident_bytes,
@@ -1162,6 +1222,7 @@ class DataflowExecution:
             self._dispatch_work(lease, stage, demand.work)
             self._lease_by_operation[demand.operation_id] = lease
         self._await_work_starts((demand.work.work_id for _, _, demand in ready), deadline=deadline)
+        self._bind_live_transport(deadline=deadline)
         self._resume_workers()
         if self._durable_residency is not None:
             for target in self._durable_residency.launched(self._endpoints, self._by_partition):
@@ -1169,13 +1230,8 @@ class DataflowExecution:
         else:
             # These are original ACKed producer tails, not a restarted producer.
             # The consumer's restored channel ledger makes repeat EOI idempotent.
-            for edge_id, producer in sorted(self._exchange.edge_eoi):
-                spec = next(item for item in self._physical.exchanges if item.edge_id == edge_id)
-                for partition in spec.consumer_partitions:
-                    target = self._by_partition.get(partition)
-                    if target is not None:
-                        target.send_business({'kind': 'edge_eoi', 'edge_id': edge_id,
-                                              'producer_partition': producer})
+            for target, command in self._exchange.replay_edge_eoi(self._by_partition, self._physical.exchanges):
+                target.send_business(command)
             for target, command in self._exchange.replay_stopped_outputs(self._by_partition, self._physical.exchanges):
                 target.send_business(command)
         for spec in self._physical.exchanges:
@@ -1215,6 +1271,12 @@ class DataflowExecution:
                     and image.completed_work.get(last[0]) == last[2]):
                 keep.add(allocation_id)
                 needed[stage_id] -= 1
+        for allocation_id, endpoint in self._endpoints.items():
+            retiring = {key for key, state in endpoint._transport_readers.items()
+                if allocation_id not in keep or state['reader'].allocation_id not in keep}
+            if not endpoint.retire_transport_readers(readers=retiring,
+                    deadline_ms=self._policy.control_timeout_ms):
+                raise DataflowError('CAPACITY_PENDING', 'Retiring phase still has actual transport readers')
         for allocation_id, endpoint in tuple(self._endpoints.items()):
             if allocation_id in keep:
                 continue
@@ -1298,6 +1360,8 @@ class DataflowExecution:
         if self._cancelled:
             return ExecutionStatus(state='cancelled', pending_events=0, confirmed_rows=self._confirmed_rows)
         self._check_stop()
+        if self._terminal is not None:
+            self._terminal.drain_releases()
         if self._state == "succeeded" and self._physical is None:
             return ExecutionStatus(state=self._state, pending_events=0, confirmed_rows=self._confirmed_rows)
         if self._waiting_for_fit:
@@ -1484,6 +1548,7 @@ class DataflowExecution:
                     reply = self._services.journal_service.dispatch_reply(event)
                     self._endpoints[event.allocation_id].deliver_reply(reply)
                 elif (event.kind in {'progress', 'work_finished', 'work_released'}
+                      or event.kind == 'ack' and event.payload.get('phase') in ('consumer', 'producer_released')
                       or (event.kind == 'eoi' and event.payload.get('scope') == 'worker')):
                     self._handle_event(event)
             except Exception as error:
@@ -1618,6 +1683,20 @@ class DataflowExecution:
             raise self._failure
         if event.kind == 'closed':
             return  # Closure is a physical observation, never logical completion.
+        if event.kind == 'ack' and payload.get('phase') in ('consumer', 'producer_released'):
+            from ..contracts.transport import validate_transport_ack
+            validate_transport_ack(payload)
+            owner = {'work_id': event.work_id, 'assignment_epoch': event.assignment_epoch,
+                     'producer_partition': payload['producer_partition']}
+            if payload['phase'] == 'producer_released':
+                self._exchange.confirm_release(payload['delivery_id'], endpoint, **owner)
+            else:
+                ready = self._exchange.acknowledge(payload['delivery_id'], endpoint, **owner,
+                    consumed_rows=payload['consumed_rows'], admitted=payload['admitted'], released=payload['released'])
+                for target, command in ready:
+                    target.send_business(command)
+                    self._idle.discard(target._allocation_id)
+            return
         work = self._works.get(event.work_id)
         if work is None or self._phase_work_assignments.get(event.work_id) != (
                 event.allocation_id, event.boot_id, event.assignment_epoch):
@@ -1665,22 +1744,38 @@ class DataflowExecution:
                             or type(count) is not int or not 0 < count <= self._bounds.max_output_rows - self._terminal_seen
                             or type(payload.get('sequence')) is not int or payload['sequence'] != self._terminal_seen):
                         raise DataflowError('FENCED', 'terminal Arrow batch differs from its declared delivery range')
-                self._terminal.receive(payload, endpoint)
+                if 'block' in payload:
+                    from ..contracts.transport import validate_transfer_payload
+                    count = validate_transfer_payload(payload, terminal=True).row_count
+                self._terminal.receive(payload, endpoint, work_id=event.work_id,
+                                       assignment_epoch=event.assignment_epoch)
                 self._terminal_seen += count
                 if self._limit is not None and self._terminal_seen >= self._limit:
                     self.satisfy_terminal()
             else:
                 spec = next((x for x in self._physical.exchanges if x.edge_id == payload["edge_id"]), None)
+                receiver = self._by_partition.get(payload['target_partition'])
+                peer = payload.get('block', {}).get('peer')
+                direct = (peer is not None and receiver is not None and 'local_ref' in peer['offers']
+                    and endpoint._transport_endpoint.process_key == receiver._transport_endpoint.process_key
+                    and endpoint._transport_endpoint.host_id == receiver._transport_endpoint.host_id
+                    and endpoint._transport_readers[receiver._transport_endpoint.identity]['shared_allowed'] is True)
                 target = self._exchange.route(payload, spec, endpoint, self._by_partition,
-                    parking=self._durable_residency is not None, bounds=self._bounds)
+                    parking=self._durable_residency is not None, bounds=self._bounds, dispatch=not direct)
+                if direct:
+                    from ..contracts.transport import endpoint_document
+                    receiver_work, receiver_epoch = target._work_binding
+                    endpoint.send_business({'kind': 'deliver_local', 'delivery_id': payload['delivery_id'],
+                        'producer_work_id': event.work_id, 'producer_assignment_epoch': event.assignment_epoch,
+                        'receiver': endpoint_document(target._transport_endpoint), 'receiver_work_id': receiver_work,
+                        'receiver_assignment_epoch': receiver_epoch, 'payload': payload})
                 if target is not None:
                     self._idle.discard(target._allocation_id)
             self._idle.discard(event.allocation_id)
         elif event.kind == "ack":
             if 'phase' not in payload:
-                self._exchange.acknowledge(payload['delivery_id'], endpoint)
-            elif set(payload) == {'delivery_id', 'phase'} and payload['phase'] == 'producer_released':
-                self._exchange.confirm_release(payload['delivery_id'], endpoint)
+                self._exchange.acknowledge(payload['delivery_id'], endpoint,
+                    work_id=event.work_id, assignment_epoch=event.assignment_epoch)
             else:
                 raise DataflowError('INVALID_CONTRACT', 'unknown Worker acknowledgement phase')
         elif event.kind == "eoi":
@@ -1889,6 +1984,16 @@ class DataflowExecution:
         remaining = self._bounds.max_state_bytes
         specs = {item.channel_id: item for item in self._physical.exchanges}
         edges = {item.edge_id: item for item in specs.values()}
+        def restore_tail(spec, producer, frontier):
+            if 'transport_tails' not in frontier:
+                raise DataflowError('INCOMPATIBLE_HISTORY',
+                    'Original output lacks per-target tail evidence; start a new run')
+            tails = frontier['transport_tails'].get(spec.edge_id, {})
+            self._exchange.restore_target_eoi({'scope': 'edge', 'edge_id': spec.edge_id,
+                'producer_partition': producer, 'target_partition': target,
+                'route_epoch': spec.route_epoch, 'last_route_sequence': tails.get(target)}
+                for target in spec.consumer_partitions)
+            self._exchange.edge_eoi.add((spec.edge_id, producer))
         stopped = set()
         for ref in image.completed_work.values():
             remaining -= ref.size_bytes
@@ -1903,7 +2008,7 @@ class DataflowExecution:
                 if frontier['closed_inputs']:
                     self._exchange.record_input_satisfied(spec.edge_id, completed.partition_id)
                 if frontier['emitted_eoi'] and spec.mode != 'finite_sealed':
-                    self._exchange.edge_eoi.add((spec.edge_id, completed.partition_id))
+                    restore_tail(spec, completed.partition_id, frontier)
                     if self._graph_write is not None:
                         self._graph_write.observe_eoi(spec, completed.partition_id)
                 seal = frontier['channel_state']['seal_ref']
@@ -1926,6 +2031,10 @@ class DataflowExecution:
             partition = owners[contribution.participant_id]
             frontier = read_worker_frontier(contribution, partition, self._store,
                 self._bounds, image=image, physical=self._physical)
+            for edge_id in frontier.get('emitted_eoi', ()):
+                spec = edges.get(edge_id)
+                if spec is not None and spec.mode != 'finite_sealed' and partition in spec.producer_partitions:
+                    restore_tail(spec, partition, frontier)
             for edge_id in frontier.get('closed_inputs', ()):
                 spec = edges.get(edge_id)
                 if spec is not None and partition in spec.consumer_partitions:
@@ -2509,7 +2618,7 @@ class DataflowExecution:
             key: self._node_metrics[key]['rows_output'] for key in self._graph_finished
         }
         committed = committed_graph_metrics(self._graph, self._physical, self._restore_image,
-            self._store, max_state_bytes=self._bounds.max_state_bytes, live_rows=live_rows)
+            self._store, bounds=self._bounds, live_rows=live_rows)
         return graph_result(self._graph, self._physical, committed, self._graph_finished,
             action.context.journal.execution_commits(action.action_id), result.result_ref,
             workers=self._observed_worker_count)
@@ -2578,6 +2687,11 @@ class DataflowExecution:
         self._closed = True
         deadline_ms = self._cleanup_grace_ms()
         physical_closed = not self._scope_open
+        if self._terminal is not None:
+            try:
+                self._terminal.close()
+            except Exception as exc:
+                cleanup_error = cleanup_error or exc
         # Finish actor aclose and reader teardown while the driver journal is
         # still reachable. Physical termination remains the final fallback.
         for endpoint in self._endpoints.values():
@@ -2591,6 +2705,12 @@ class DataflowExecution:
                     self._drain_worker_observations(endpoint)
                 except Exception as exc:
                     cleanup_error = cleanup_error or exc
+        for endpoint in self._endpoints.values():
+            try:
+                if not endpoint.retire_transport_readers(deadline_ms=deadline_ms):
+                    raise DataflowError('UNKNOWN_EFFECT', 'Original transport pair has not actually drained')
+            except Exception as exc:
+                cleanup_error = cleanup_error or exc
         if self._scope_open and self._scheduler is not None:
             try:
                 self._scheduler.close(deadline_ms=deadline_ms)
@@ -2634,6 +2754,18 @@ class DataflowExecution:
             try:
                 while not self._scheduler.physical_exit_confirmed:
                     try:
+                        if self._terminal is not None:
+                            self._terminal.close()
+                        for endpoint in self._endpoints.values():
+                            try:
+                                if not endpoint.closed():
+                                    endpoint.drain(deadline_ms=250)
+                                self._drain_worker_observations(endpoint)
+                                endpoint.retire_transport_readers(deadline_ms=250)
+                            except Exception:
+                                # Real borrower exit may occur after the first
+                                # deadline. Keep the same shell and pair proof.
+                                pass
                         # Repeat reconciliation of the original ABANDON intent;
                         # no replacement allocation or execution is admitted.
                         self._scheduler.close(deadline_ms=250)
