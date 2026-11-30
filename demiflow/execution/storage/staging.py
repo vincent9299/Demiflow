@@ -247,17 +247,43 @@ def grow_staging(journal, operation, *, reserved, required, maximum, spill_budge
         return admit(required)
 
 
+class CheckpointArtifactPort:
+    """Attach one immutable cut purpose to existing staging commands only."""
+
+    def __init__(self, original, *, allocation_scope_id, checkpoint_id, checkpoint_capture_id):
+        self._original = original
+        self._scope = allocation_scope_id
+        self._cut = checkpoint_id
+        self._capture = checkpoint_capture_id
+
+    def artifact(self, command):
+        """Forward through the original work port; 15 authenticates every write."""
+        from dataclasses import replace
+        if command.kind not in {'begin_staging', 'grow_staging', 'prepare_staging', 'settle_staging', 'release_staging'}:
+            raise DataflowError('FENCED', 'Checkpoint storage view only admits original staging operations')
+        return self._original.artifact(replace(command, allocation_scope_id=self._scope,
+            checkpoint_id=self._cut, checkpoint_capture_id=self._capture))
+
+
 def apply_artifact_command(action: "RunAction", command: ArtifactCommand, *, bounds: "Bounds",
-                           binding=None) -> ArtifactReply:
+                           binding=None, checkpoint_cut_key=None) -> ArtifactReply:
     """Apply driver and worker artifact operations to the original run journal."""
     from demiflow.execution.storage.objects import ARTIFACT_STAGING_BUDGET
-    if (command.allocation_scope_id is not None or command.scope_proposal is not None
-            or command.transfer_operation_id is not None or command.checkpoint_id is not None):
+    if (command.scope_proposal is not None or command.transfer_operation_id is not None
+            or command.allocation_scope_id is not None and command.checkpoint_id is None):
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Scoped chunk or cut artifact authority is not admitted here')
     identifier(command.operation_id)
     identifier(command.owner)
     journal = action.context.journal
     fence = action.context.fence
+    checkpoint = (dict(action_id=action.action_id, checkpoint_id=command.checkpoint_id,
+                       checkpoint_capture_id=command.checkpoint_capture_id,
+                       allocation_scope_id=command.allocation_scope_id, bounds=bounds)
+                  if command.checkpoint_id is not None else None)
+    if checkpoint_cut_key is not None:
+        if binding is not None or checkpoint is not None:
+            raise DataflowError('FENCED', 'Driver checkpoint purpose cannot replace worker capture authority')
+        checkpoint = dict(driver_cut_key=checkpoint_cut_key, action_id=action.action_id, bounds=bounds)
     if command.kind == 'retain_closure':
         from demiflow.execution.storage.gc import material_closure_members
 
@@ -280,19 +306,19 @@ def apply_artifact_command(action: "RunAction", command: ArtifactCommand, *, bou
                     if binding is not None and binding[2] is None else None)
         inode = inspect_held_owner(owner, original_program_owner=original)
         charged = journal.begin_dataflow_staging(fence, command.operation_id, command.owner,
-            inode, command.size_bytes, ceiling=bounds.max_spill_bytes, binding=binding)
+            inode, command.size_bytes, ceiling=bounds.max_spill_bytes, binding=binding, checkpoint=checkpoint)
         return ArtifactReply(command.operation_id, None, charged)
     if command.kind == 'prepare_staging':
         # owner is the original reservation; ref is the exact upcoming object.
         if command.ref is None or command.size_bytes != command.ref.size_bytes:
             raise DataflowError('INVALID_CONTRACT', 'Prepare requires its exact publication ref')
-        journal.prepare_dataflow_staging(fence, command.owner, command.ref, binding=binding)
+        journal.prepare_dataflow_staging(fence, command.owner, command.ref, binding=binding, checkpoint=checkpoint)
         return ArtifactReply(command.operation_id, None, command.size_bytes)
     if command.kind == 'grow_staging':
         if command.ref is not None or command.size_bytes <= 0:
             raise DataflowError('INVALID_CONTRACT', 'Growth requires a positive staging size without a ref')
         charged = journal.grow_dataflow_staging(fence, command.owner, command.size_bytes,
-                                                ceiling=bounds.max_spill_bytes, binding=binding)
+                                                ceiling=bounds.max_spill_bytes, binding=binding, checkpoint=checkpoint)
         return ArtifactReply(operation_id=command.operation_id, present=None, charged_bytes=charged)
     if command.kind in {'settle_staging', 'release_staging'}:
         ref = command.ref
@@ -334,7 +360,7 @@ def apply_artifact_command(action: "RunAction", command: ArtifactCommand, *, bou
                     raise DataflowError('CORRUPT_ARTIFACT', 'Settlement object is not durable')
             finally:
                 store.close()
-        charged = journal.settle_dataflow_staging(fence, command.owner, ref, binding=binding)
+        charged = journal.settle_dataflow_staging(fence, command.owner, ref, binding=binding, checkpoint=checkpoint)
         return ArtifactReply(operation_id=command.operation_id, present=ref is not None, charged_bytes=charged)
     if command.kind == "reserve_staging":
         if binding is not None:
@@ -404,7 +430,21 @@ class DriverArtifactPort:
             {ARTIFACT_STAGING_BUDGET: (amount, self._bounds.max_spill_bytes)})
 
     def artifact(self, command: ArtifactCommand) -> ArtifactReply:
-        return apply_artifact_command(self._action, command, bounds=self._bounds)
+        return apply_artifact_command(self._action, command, bounds=self._bounds,
+                                      checkpoint_cut_key=getattr(self, '_checkpoint_cut_key', None))
+
+    def for_checkpoint(self, cut_key):
+        """Fix a trusted driver publication to its original action's existing P."""
+        from copy import copy
+        identifier(cut_key)
+        with self._action.context.journal.execution_guard(self._action.context.fence) as db:
+            root, _ = self._action.context.journal._checkpoint_root(db, self._action.context.fence,
+                                                                  cut_key, self._bounds, open_only=True)
+            if root['action_id'] != self._action.action_id:
+                raise DataflowError('FENCED', 'Driver publication belongs to another action')
+        view = copy(self)
+        view._checkpoint_cut_key = cut_key
+        return view
 
     def release_materialized(self, ref, *, owner):
         # This method is deliberately absent from the worker RPC vocabulary.

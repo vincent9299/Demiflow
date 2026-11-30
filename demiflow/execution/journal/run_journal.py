@@ -305,6 +305,12 @@ class RunJournal:
         staging_columns = {r[1] for r in db.execute('PRAGMA table_info(runtime_dataflow_staging)')}
         if 'worker_origin' not in staging_columns:
             db.execute('ALTER TABLE runtime_dataflow_staging ADD COLUMN worker_origin TEXT')
+        for name in ('checkpoint_cut_key', 'checkpoint_capture_id'):
+            if name not in staging_columns:
+                db.execute('ALTER TABLE runtime_dataflow_staging ADD COLUMN ' + name + ' TEXT')
+        source_columns = {r[1] for r in db.execute('PRAGMA table_info(runtime_sources)')}
+        if 'checkpoint_cut_key' not in source_columns:
+            db.execute('ALTER TABLE runtime_sources ADD COLUMN checkpoint_cut_key TEXT')
         owner_columns = {r[1] for r in db.execute('PRAGMA table_info(artifact_owner)')}
         if 'direct' not in owner_columns:
             db.execute('ALTER TABLE artifact_owner ADD COLUMN direct INTEGER NOT NULL DEFAULT 1')
@@ -325,6 +331,9 @@ class RunJournal:
           CREATE INDEX IF NOT EXISTS artifact_owner_owner ON artifact_owner(owner);
           CREATE INDEX IF NOT EXISTS artifact_owner_worker_origin ON artifact_owner(worker_origin) WHERE worker_origin IS NOT NULL;
           CREATE INDEX IF NOT EXISTS artifact_staging_worker_origin ON runtime_dataflow_staging(worker_origin, reservation_id) WHERE worker_origin IS NOT NULL;
+          CREATE INDEX IF NOT EXISTS checkpoint_purpose_cut ON runtime_sources(checkpoint_cut_key,action_id) WHERE checkpoint_cut_key IS NOT NULL;
+          CREATE INDEX IF NOT EXISTS checkpoint_purpose_action ON runtime_sources(json_extract(document,'$.action_id')) WHERE action_id=checkpoint_cut_key;
+          CREATE INDEX IF NOT EXISTS artifact_staging_capture ON runtime_dataflow_staging(checkpoint_cut_key,checkpoint_capture_id) WHERE checkpoint_cut_key IS NOT NULL;
           CREATE INDEX IF NOT EXISTS artifact_closure_worker_origin ON runtime_artifact_closures(worker_origin, status) WHERE worker_origin IS NOT NULL;
           CREATE TRIGGER IF NOT EXISTS runtime_artifact_added AFTER INSERT ON runtime_artifacts BEGIN
             UPDATE runtime_storage SET items=items+1,bytes=bytes+NEW.bytes,object_bytes=object_bytes+CASE WHEN NEW.path LIKE 'materializations/@objects-%' THEN NEW.bytes ELSE 0 END WHERE singleton=1;
@@ -1456,7 +1465,200 @@ class RunJournal:
             old = db.execute('SELECT document FROM runtime_sources WHERE action_id=?', (action_id,)).fetchone()
             if old is not None and old[0] != raw:
                 raise RecoveryContractError('Fixed source binding differs')
-            db.execute('INSERT OR IGNORE INTO runtime_sources VALUES (?,?)', (action_id, raw))
+            db.execute('INSERT OR IGNORE INTO runtime_sources(action_id,document) VALUES (?,?)', (action_id, raw))
+
+    @staticmethod
+    def _checkpoint_root(db, fence, cut_key, bounds, *, open_only=False):
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        from demiflow.execution.contracts.local_boundary import (
+            checkpoint_closed_key, checkpoint_storage_key, decode_checkpoint_storage_binding)
+        row = db.execute('SELECT document FROM runtime_sources WHERE action_id=? AND checkpoint_cut_key=?',
+                         (cut_key, cut_key)).fetchone()
+        if row is None:
+            raise DataflowError('FENCED', 'Checkpoint storage has no original cut registration')
+        root = decode_checkpoint_storage_binding(row[0].encode(), bounds=bounds)
+        configuration = json.loads(db.execute('SELECT document FROM runtime_identity').fetchone()[0])
+        attempt, actual_fence = db.execute('SELECT attempt,fence FROM runtime_owner').fetchone()
+        if ((root['run_id'], root['attempt'], root['fence']) != (configuration['run_id'], attempt, fence)
+                or actual_fence != fence or cut_key != checkpoint_storage_key(root['action_id'], root['cut_id'])):
+            raise DataflowError('FENCED', 'Checkpoint storage belongs to another original run owner')
+        closed = db.execute('SELECT 1 FROM runtime_sources WHERE action_id=? AND checkpoint_cut_key=?',
+                            (checkpoint_closed_key(root['action_id'], root['cut_id']), cut_key)).fetchone()
+        if open_only and closed:
+            raise DataflowError('FENCED', 'Checkpoint storage is closed to new captures and writes')
+        return root, bool(closed)
+
+    def register_checkpoint_storage(self, fence, *, binding, bounds):
+        """Fix one cut's logical scope and reserve P in the original artifact budget."""
+        from demiflow.execution.contracts.dataflow import thaw_json
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        from demiflow.execution.contracts.local_boundary import checkpoint_storage_key, decode_checkpoint_storage_binding
+        from demiflow.execution.contracts.recovery_contract import document
+        value = decode_checkpoint_storage_binding(binding, bounds=bounds)
+        cut_key = checkpoint_storage_key(value['action_id'], value['cut_id'])
+        raw = document(thaw_json(value)).decode()
+        if len(raw.encode()) + 128 > min(bounds.max_control_bytes, bounds.max_state_bytes):
+            raise DataflowError('BUDGET_EXCEEDED', 'Checkpoint root leaves no space for its closed marker')
+        with self.execution_guard(fence) as db:
+            configuration = json.loads(db.execute('SELECT document FROM runtime_identity').fetchone()[0])
+            attempt, actual_fence = db.execute('SELECT attempt,fence FROM runtime_owner').fetchone()
+            if ((value['run_id'], value['attempt'], value['fence']) != (configuration['run_id'], attempt, fence)
+                    or actual_fence != fence):
+                raise DataflowError('FENCED', 'Checkpoint root has a different original run owner')
+            if not db.execute('SELECT 1 FROM runtime_actions WHERE action_id=? AND result IS NULL',
+                              (value['action_id'],)).fetchone():
+                raise DataflowError('FENCED', 'Checkpoint root requires its original unfinished action')
+            old = db.execute('SELECT document,checkpoint_cut_key FROM runtime_sources WHERE action_id=?',
+                             (cut_key,)).fetchone()
+            if old is not None:
+                if old != (raw, cut_key):
+                    raise DataflowError('FENCED', 'Immutable checkpoint root changed')
+                self._checkpoint_root(db, fence, cut_key, bounds, open_only=True)
+                return cut_key
+            if db.execute("SELECT 1 FROM runtime_sources WHERE action_id=checkpoint_cut_key "
+                          "AND json_extract(document,'$.action_id')=? LIMIT 1", (value['action_id'],)).fetchone():
+                raise DataflowError('CAPACITY_PENDING', 'Original action still owns an unsettled checkpoint candidate')
+            if value['reserved_bytes'] > bounds.max_spill_bytes:
+                raise DataflowError('BUDGET_EXCEEDED', 'Checkpoint P exceeds its original storage bound')
+            # This is the same original reservation subsequently split into writer
+            # reservations, never an extra grant alongside their charged bytes.
+            self.reserve_budgets_in_transaction(db, cut_key,
+                {'artifact_staging_bytes': (value['reserved_bytes'], bounds.max_spill_bytes)})
+            db.execute('INSERT INTO runtime_sources(action_id,document,checkpoint_cut_key) VALUES (?,?,?)',
+                       (cut_key, raw, cut_key))
+        return cut_key
+
+    def register_checkpoint_capture(self, fence, *, cut_key, capture_key, binding, bounds):
+        """Register immutable original work ownership before sending a capture request."""
+        from demiflow.execution.contracts.dataflow import thaw_json
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        from demiflow.execution.contracts.local_boundary import (
+            checkpoint_capture_key, checkpoint_gap_capture_key, decode_checkpoint_capture_binding)
+        from demiflow.execution.contracts.recovery_contract import document
+        value = decode_checkpoint_capture_binding(binding, bounds=bounds)
+        raw = document(thaw_json(value)).decode()
+        with self.execution_guard(fence) as db:
+            root, _ = self._checkpoint_root(db, fence, cut_key, bounds, open_only=True)
+            unit = next((unit for unit in root['logical_units'] if unit['unit_id'] == value['unit_id']), None)
+            if (unit is None or (value['cut_key'], value['cut_id'], value['plan_revision']) !=
+                    (cut_key, root['cut_id'], root['plan_revision'])):
+                raise DataflowError('FENCED', 'Capture differs from the original cut logical scope')
+            coordinates = dict(plan_revision=root['plan_revision'], stage_id=unit['stage_id'],
+                               partition_id=unit['partition_id'])
+            if value['role'] == 'business':
+                expected = checkpoint_capture_key(cut_key, **coordinates)
+            else:
+                work, = value['works']
+                gap = value['gap']
+                expected = checkpoint_gap_capture_key(cut_key, **coordinates,
+                    **{key: gap[key] for key in ('edge_id', 'producer_partition', 'target_partition',
+                                                  'route_epoch', 'downstream_boundary')},
+                    **{key: work[key] for key in ('work_id', 'allocation_id', 'boot_id', 'assignment_epoch')})
+            if expected != capture_key:
+                raise DataflowError('FENCED', 'Capture key differs from its immutable original scope')
+            old = db.execute('SELECT document,checkpoint_cut_key FROM runtime_sources WHERE action_id=?',
+                             (capture_key,)).fetchone()
+            if old is not None:
+                if old != (raw, cut_key):
+                    raise DataflowError('FENCED', 'Immutable checkpoint capture changed')
+                return
+            rows = db.execute('SELECT document FROM runtime_sources WHERE checkpoint_cut_key=?',
+                              (cut_key,)).fetchall()
+            limit = min(bounds.max_control_bytes, bounds.max_state_bytes)
+            # Reserve space for the closed marker before admitting a writer.
+            if len(rows) >= bounds.max_pending_events or sum(len(row[0].encode()) for row in rows) + len(raw.encode()) + 128 > limit:
+                raise DataflowError('BUDGET_EXCEEDED', 'Combined checkpoint registration exceeds its original metadata bound')
+            if value['works'] and not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_worker_bindings'").fetchone():
+                raise DataflowError('FENCED', 'Capture has no original worker registration')
+            for work in value['works']:
+                row = db.execute('SELECT document FROM runtime_worker_bindings WHERE allocation_id=?',
+                                 (work['allocation_id'],)).fetchone()
+                actual = json.loads(row[0]) if row else {}
+                if ((actual.get('action_id'), actual.get('fence'), actual.get('boot_id'), actual.get('work_id'),
+                     actual.get('assignment_epoch'), actual.get('partition_id')) !=
+                        (root['action_id'], fence, work['boot_id'], work['work_id'], work['assignment_epoch'], unit['partition_id'])
+                        or not actual.get('business_enabled')):
+                    raise DataflowError('FENCED', 'Capture does not name the original active work and birth')
+            db.execute('INSERT INTO runtime_sources(action_id,document,checkpoint_cut_key) VALUES (?,?,?)',
+                       (capture_key, raw, cut_key))
+
+    def checkpoint_capture_in_transaction(self, db, fence, *, action_id, checkpoint_id,
+            checkpoint_capture_id, binding, allocation_scope_id, bounds, cleanup=False):
+        """Read one original purpose within the caller's transaction; never authorize business RPCs."""
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        from demiflow.execution.contracts.local_boundary import checkpoint_storage_key, decode_checkpoint_capture_binding
+        cut_key = checkpoint_storage_key(action_id, checkpoint_id)
+        root, closed = self._checkpoint_root(db, fence, cut_key, bounds, open_only=not cleanup)
+        row = db.execute('SELECT document FROM runtime_sources WHERE action_id=? AND checkpoint_cut_key=?',
+                         (checkpoint_capture_id, cut_key)).fetchone()
+        if row is None:
+            raise DataflowError('FENCED', 'Checkpoint write has no immutable capture registration')
+        capture = decode_checkpoint_capture_binding(row[0].encode(), bounds=bounds)
+        if binding is None or type(binding) is not tuple or len(binding) != 5:
+            raise DataflowError('FENCED', 'Checkpoint capture requires its original worker birth and work')
+        allocation, boot, work, epoch, revision = binding
+        actual = db.execute('SELECT revision,document FROM runtime_worker_bindings WHERE allocation_id=?',
+                            (allocation,)).fetchone()
+        value = json.loads(actual[1]) if actual else {}
+        if (actual is None or actual[0] != revision
+                or (value.get('action_id'), value.get('boot_id'), value.get('fence')) != (action_id, boot, fence)):
+            raise DataflowError('FENCED', 'Checkpoint capture differs from its current physical birth')
+        if not any((member['allocation_id'], member['boot_id'], member['work_id'], member['assignment_epoch'],
+                    member['allocation_scope_id']) == (allocation, boot, work, epoch, allocation_scope_id)
+                   for member in capture['works']):
+            raise DataflowError('FENCED', 'Checkpoint capture cannot authorize a different work or scope')
+        return cut_key, json.dumps(binding[:4], separators=(',', ':')), closed
+
+    def close_checkpoint_storage(self, fence, *, cut_key, bounds):
+        """Stop new capture/begin/grow first; refund only the unborrowed part of P."""
+        from demiflow.execution.contracts.local_boundary import checkpoint_closed_key
+        from demiflow.execution.contracts.recovery_contract import document
+        with self.execution_guard(fence) as db:
+            root, closed = self._checkpoint_root(db, fence, cut_key, bounds)
+            if closed:
+                return
+            key = checkpoint_closed_key(root['action_id'], root['cut_id'])
+            raw = document({'cut_id': root['cut_id']}).decode()
+            db.execute('INSERT INTO runtime_sources(action_id,document,checkpoint_cut_key) VALUES (?,?,?)',
+                       (key, raw, cut_key))
+            remaining = db.execute("SELECT amount FROM runtime_reservations WHERE name='artifact_staging_bytes' AND reservation_id=?", (cut_key,)).fetchone()[0]
+            db.execute("UPDATE runtime_budgets SET consumed=consumed-? WHERE name='artifact_staging_bytes'", (remaining,))
+            db.execute("UPDATE runtime_reservations SET amount=0 WHERE name='artifact_staging_bytes' AND reservation_id=?", (cut_key,))
+
+    def retire_checkpoint_storage(self, fence, *, cut_key, bounds):
+        """Retire closed roots only when no registered saver can still start or hold I/O.
+
+        Nonempty capture sets need original save-ended ACKs and storage settlement
+        evidence. Until that caller contract is present they remain conservatively
+        registered; an absent staging row or worker cancellation is not proof.
+        """
+        from demiflow.execution.contracts.local_boundary import checkpoint_closed_key
+        with self.execution_guard(fence) as db:
+            root, closed = self._checkpoint_root(db, fence, cut_key, bounds)
+            if not closed:
+                return False
+            closed_key = checkpoint_closed_key(root['action_id'], root['cut_id'])
+            if db.execute('SELECT 1 FROM runtime_sources WHERE checkpoint_cut_key=? AND action_id NOT IN (?,?) LIMIT 1',
+                          (cut_key, cut_key, closed_key)).fetchone():
+                return False
+            if db.execute('SELECT 1 FROM runtime_dataflow_staging WHERE checkpoint_cut_key=? LIMIT 1', (cut_key,)).fetchone():
+                return False
+            if db.execute("SELECT 1 FROM runtime_commits WHERE action_id=? AND status!='acked' LIMIT 1", (root['action_id'],)).fetchone():
+                return False
+            if db.execute('SELECT 1 FROM artifact_owner WHERE owner=? LIMIT 1', (root['cut_id'],)).fetchone():
+                return False
+            db.execute('DELETE FROM runtime_sources WHERE checkpoint_cut_key=?', (cut_key,))
+            db.execute("DELETE FROM runtime_reservations WHERE name='artifact_staging_bytes' AND reservation_id=? AND amount=0", (cut_key,))
+            return True
+
+    @staticmethod
+    def _borrow_checkpoint_storage(db, cut_key, reservation_id, delta):
+        remaining = db.execute("SELECT amount FROM runtime_reservations WHERE name='artifact_staging_bytes' AND reservation_id=?", (cut_key,)).fetchone()
+        if remaining is None or remaining[0] < delta:
+            raise ExecutionBudgetExceeded('artifact_staging_bytes', 'Checkpoint P has no remaining original storage reservation')
+        db.execute("UPDATE runtime_reservations SET amount=amount-? WHERE name='artifact_staging_bytes' AND reservation_id=?", (delta, cut_key))
+        db.execute("INSERT INTO runtime_reservations(name,reservation_id,amount) VALUES ('artifact_staging_bytes',?,?) "
+                   'ON CONFLICT(name,reservation_id) DO UPDATE SET amount=amount+excluded.amount', (reservation_id, delta))
 
     def complete_execution_action(self, fence, action_id, result):
         from demiflow.execution.contracts.recovery_contract import document, RecoveryContractError
@@ -1636,6 +1838,30 @@ class RunJournal:
             raise RecoveryContractError('Durable receipt changed')
         db.execute('INSERT OR IGNORE INTO runtime_receipts VALUES (?,?,?)', (commit_id, sink_id, raw))
 
+    def _staging_authority(self, db, fence, binding, checkpoint, *, cleanup=False, program_scratch=False):
+        if checkpoint is None:
+            return self._artifact_worker_origin(db, binding, cleanup=cleanup, program_scratch=program_scratch), None
+        if 'driver_cut_key' in checkpoint:
+            from demiflow.execution.contracts.dataflow_errors import DataflowError
+            cut_key = checkpoint['driver_cut_key']
+            root, _ = self._checkpoint_root(db, fence, cut_key, checkpoint['bounds'], open_only=not cleanup)
+            if binding is not None or root['action_id'] != checkpoint['action_id']:
+                raise DataflowError('FENCED', 'Driver publication differs from its original cut owner')
+            return None, cut_key
+        cut_key, origin, _ = self.checkpoint_capture_in_transaction(db, fence,
+            binding=binding, cleanup=cleanup, **checkpoint)
+        return origin, cut_key
+
+    @staticmethod
+    def _check_staging_checkpoint(db, reservation_id, cut_key, checkpoint, binding):
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        row = db.execute('SELECT checkpoint_cut_key,checkpoint_capture_id FROM runtime_dataflow_staging WHERE reservation_id=?',
+                         (reservation_id,)).fetchone()
+        expected = (cut_key, checkpoint.get('checkpoint_capture_id') if checkpoint else None)
+        # Only the original physical reconciler may settle without a live purpose.
+        if row is not None and row != expected and (binding is not None or checkpoint is not None):
+            raise DataflowError('FENCED', 'Staging reservation belongs to a different checkpoint capture')
+
     def inspect_dataflow_staging(self, fence, reservation_id, *, binding):
         with self.execution_guard(fence) as db:
             origin = self._artifact_worker_origin(db, binding, cleanup=True, program_scratch=True)
@@ -1645,7 +1871,7 @@ class RunJournal:
                 '(SELECT 1 FROM runtime_dataflow_settlements WHERE reservation_id=?)',
                 (reservation_id, reservation_id)).fetchone() is not None
 
-    def begin_dataflow_staging(self, fence, reservation_id, store_id, inode, size, *, ceiling, binding=None):
+    def begin_dataflow_staging(self, fence, reservation_id, store_id, inode, size, *, ceiling, binding=None, checkpoint=None):
         """Atomically bind byte admission to an already locked physical owner."""
         from demiflow.execution.contracts.recovery_contract import identifier, RecoveryContractError
         identifier(reservation_id)
@@ -1655,7 +1881,8 @@ class RunJournal:
                 or type(size) is not int or size <= 0):
             raise RecoveryContractError('Invalid staging owner or size')
         with self.execution_guard(fence) as db:
-            origin = self._artifact_worker_origin(db, binding, program_scratch=True)
+            origin, cut_key = self._staging_authority(db, fence, binding, checkpoint, program_scratch=True)
+            self._check_staging_checkpoint(db, reservation_id, cut_key, checkpoint, binding)
             old = db.execute('SELECT store_id,device,inode,initial_bytes FROM runtime_dataflow_staging WHERE reservation_id=?', (reservation_id,)).fetchone()
             expected = (store_id, *inode, size)
             if old is not None:
@@ -1668,18 +1895,25 @@ class RunJournal:
                 return size
             if db.execute("SELECT 1 FROM runtime_reservations WHERE name='artifact_staging_bytes' AND reservation_id=?", (reservation_id,)).fetchone():
                 raise RecoveryContractError('Cannot attach new ownership to a legacy reservation')
-            self.reserve_budgets_in_transaction(db, reservation_id, {'artifact_staging_bytes': (size, ceiling)})
-            db.execute('INSERT INTO runtime_dataflow_staging(reservation_id,store_id,device,inode,initial_bytes,publication,worker_origin) '
-                       'VALUES (?,?,?,?,?,NULL,?)', (reservation_id, *expected, origin))
+            if cut_key is None:
+                self.reserve_budgets_in_transaction(db, reservation_id, {'artifact_staging_bytes': (size, ceiling)})
+            else:
+                if db.execute("SELECT 1 FROM runtime_reservations WHERE name='artifact_staging_bytes' AND reservation_id=?", (reservation_id,)).fetchone():
+                    raise RecoveryContractError('Checkpoint staging cannot reuse another original reservation')
+                self._borrow_checkpoint_storage(db, cut_key, reservation_id, size)
+            db.execute('INSERT INTO runtime_dataflow_staging(reservation_id,store_id,device,inode,initial_bytes,publication,worker_origin,checkpoint_cut_key,checkpoint_capture_id) VALUES (?,?,?,?,?,NULL,?,?,?)',
+                       (reservation_id, store_id, inode[0], inode[1], size, origin, cut_key,
+                        checkpoint.get('checkpoint_capture_id') if checkpoint else None))
             return size
 
-    def prepare_dataflow_staging(self, fence, reservation_id, ref, *, binding=None):
+    def prepare_dataflow_staging(self, fence, reservation_id, ref, *, binding=None, checkpoint=None):
         """Record the exact future object before the worker may publish it."""
         from dataclasses import asdict
         from demiflow.execution.contracts.recovery_contract import document, RecoveryContractError
         raw = document(asdict(ref)).decode()
         with self.execution_guard(fence) as db:
-            origin = self._artifact_worker_origin(db, binding)
+            origin, cut_key = self._staging_authority(db, fence, binding, checkpoint, cleanup=checkpoint is not None)
+            self._check_staging_checkpoint(db, reservation_id, cut_key, checkpoint, binding)
             self._check_staging_worker(db, reservation_id, origin)
             self._require_artifact_not_reclaiming(db, ref.store_id, ref.digest)
             row = db.execute('SELECT store_id,publication FROM runtime_dataflow_staging WHERE reservation_id=?', (reservation_id,)).fetchone()
@@ -1739,7 +1973,7 @@ class RunJournal:
                 ' ORDER BY s.reservation_id LIMIT ?', params).fetchall()
         return [(r, s, d, i, json.loads(p) if p else None) for r, s, d, i, p in rows]
 
-    def grow_dataflow_staging(self, fence, reservation_id, size, *, ceiling, binding=None):
+    def grow_dataflow_staging(self, fence, reservation_id, size, *, ceiling, binding=None, checkpoint=None):
         """Admit an increase before writing, in the same fenced byte ledger.
 
         Retransmission and stale smaller requests do not charge twice. A settled
@@ -1750,7 +1984,8 @@ class RunJournal:
         if any(type(v) is not int or not 0 < v < 2**63 for v in (size, ceiling)):
             raise RecoveryContractError('Invalid staging growth')
         with self.execution_guard(fence) as db:
-            origin = self._artifact_worker_origin(db, binding, program_scratch=True)
+            origin, cut_key = self._staging_authority(db, fence, binding, checkpoint, program_scratch=True)
+            self._check_staging_checkpoint(db, reservation_id, cut_key, checkpoint, binding)
             self._check_staging_worker(db, reservation_id, origin)
             if db.execute('SELECT 1 FROM runtime_dataflow_settlements WHERE reservation_id=?',
                           (reservation_id,)).fetchone():
@@ -1761,15 +1996,18 @@ class RunJournal:
             if old is None or budget is None or budget[1] != ceiling:
                 raise RecoveryContractError('Unknown staging reservation or changed ceiling')
             delta = max(0, size - old[0])
-            if budget[0] + delta > ceiling:
-                raise ExecutionBudgetExceeded('artifact_staging_bytes')
-            db.execute("UPDATE runtime_budgets SET consumed=consumed+? WHERE name='artifact_staging_bytes'", (delta,))
-            db.execute("UPDATE runtime_reservations SET amount=amount+? WHERE name='artifact_staging_bytes' AND reservation_id=?",
-                       (delta, reservation_id))
+            if cut_key is not None:
+                self._borrow_checkpoint_storage(db, cut_key, reservation_id, delta)
+            else:
+                if budget[0] + delta > ceiling:
+                    raise ExecutionBudgetExceeded('artifact_staging_bytes')
+                db.execute("UPDATE runtime_budgets SET consumed=consumed+? WHERE name='artifact_staging_bytes'", (delta,))
+                db.execute("UPDATE runtime_reservations SET amount=amount+? WHERE name='artifact_staging_bytes' AND reservation_id=?",
+                           (delta, reservation_id))
             self._storage_usage(db)
             return old[0] + delta
 
-    def settle_dataflow_staging(self, fence, reservation_id, ref, *, binding=None):
+    def settle_dataflow_staging(self, fence, reservation_id, ref, *, binding=None, checkpoint=None):
         """Replace the staging maximum with unique durable bytes, atomically.
 
         No refund for an unknown publication: callers release only after deleting
@@ -1780,7 +2018,8 @@ class RunJournal:
         identifier(reservation_id)
         store_id, digest, size = (ref.store_id, ref.digest, ref.size_bytes) if ref is not None else (None, None, 0)
         with self.execution_guard(fence) as db:
-            origin = self._artifact_worker_origin(db, binding, cleanup=True, program_scratch=ref is None)
+            origin, cut_key = self._staging_authority(db, fence, binding, checkpoint, cleanup=True, program_scratch=ref is None)
+            self._check_staging_checkpoint(db, reservation_id, cut_key, checkpoint, binding)
             self._check_staging_worker(db, reservation_id, origin)
             old = db.execute('SELECT store_id,digest,bytes,charged FROM runtime_dataflow_settlements WHERE reservation_id=?',
                              (reservation_id,)).fetchone()
@@ -1804,8 +2043,21 @@ class RunJournal:
             charged = 0 if prior else size
             if digest:
                 db.execute('INSERT OR IGNORE INTO runtime_dataflow_objects(store_id,digest,bytes,charge_id) VALUES (?,?,?,?)', (store_id, digest, size, reservation_id))
-            db.execute("UPDATE runtime_budgets SET consumed=consumed-? WHERE name='artifact_staging_bytes'",
-                       (reservation[0] - charged,))
+            returned = reservation[0] - charged
+            original = db.execute('SELECT checkpoint_cut_key FROM runtime_dataflow_staging WHERE reservation_id=?', (reservation_id,)).fetchone()
+            if original is not None and original[0] is not None:
+                # The physical reconciler can settle an old attempt after exact
+                # inode/lease proof. A stale root never regains spendable P.
+                from demiflow.execution.contracts.local_boundary import checkpoint_closed_key
+                root_row = db.execute('SELECT document FROM runtime_sources WHERE action_id=? AND checkpoint_cut_key=?', (original[0], original[0])).fetchone()
+                root = json.loads(root_row[0]) if root_row else None
+                current = db.execute('SELECT attempt,fence FROM runtime_owner').fetchone()
+                closed = (root is None or (root['attempt'], root['fence']) != current or db.execute(
+                    'SELECT 1 FROM runtime_sources WHERE action_id=?', (checkpoint_closed_key(root['action_id'], root['cut_id']),)).fetchone())
+                if not closed:
+                    db.execute("UPDATE runtime_reservations SET amount=amount+? WHERE name='artifact_staging_bytes' AND reservation_id=?", (returned, original[0]))
+                    returned = 0
+            db.execute("UPDATE runtime_budgets SET consumed=consumed-? WHERE name='artifact_staging_bytes'", (returned,))
             db.execute("UPDATE runtime_reservations SET amount=? WHERE name='artifact_staging_bytes' AND reservation_id=?",
                        (charged, reservation_id))
             db.execute('INSERT INTO runtime_dataflow_settlements VALUES (?,?,?,?,?)', (reservation_id, store_id, digest, size, charged))

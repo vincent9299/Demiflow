@@ -1,0 +1,289 @@
+"""D14 purposes and P use real original SQLite transactions and physical staging."""
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, replace
+from threading import Barrier, Event
+import json
+import sqlite3
+
+import pytest
+
+from demiflow.execution.contracts.dataflow import ArtifactCommand
+from demiflow.execution.contracts.dataflow_codec import encode_wire, wire_digest
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.local_boundary import (
+    checkpoint_capture_key, checkpoint_logical_unit_id, checkpoint_storage_key)
+from demiflow.execution.contracts.recovery_contract import identity
+from demiflow.execution.journal.run_journal import RunJournal
+from demiflow.execution.storage.staging import StagingLease, staging_paths
+from test_release_work_authority import _bound_worker, _completion_ref, _close_business, _release
+
+
+def _root(service, work, *, size=1024, suffix='first', extra_units=()):
+    run = service._action.context
+    units = [dict(stage_id=work.stage_id, partition_id=work.partition_id), *extra_units]
+    for unit in units:
+        unit['unit_id'] = checkpoint_logical_unit_id(plan_revision=0, **unit)
+    return dict(schema='demiflow.checkpoint_storage.v1', run_id=run.ref.run_id,
+        action_id=service._action.action_id, attempt=run.attempt, fence=run.fence,
+        cut_id=identity(['cut', run.attempt, run.fence, suffix]), plan_id=identity('plan'), plan_revision=0,
+        physical_digest=identity('physical'), reserved_bytes=size,
+        logical_units=sorted(units, key=lambda v: v['unit_id']))
+
+
+def _capture(root, service, lease, work):
+    key = checkpoint_storage_key(root['action_id'], root['cut_id'])
+    unit = checkpoint_logical_unit_id(plan_revision=0, stage_id=work.stage_id, partition_id=work.partition_id)
+    return dict(schema='demiflow.checkpoint_capture.v1', cut_key=key, cut_id=root['cut_id'], unit_id=unit,
+        plan_revision=0, role='business', request_digest=identity(['request', work.work_id]),
+        works=[dict(work_id=work.work_id, work_digest=wire_digest(work, 'PartitionWork', service._bounds),
+                    allocation_id=lease.allocation_id, boot_id=lease.boot_id, assignment_epoch=3,
+                    allocation_scope_id=None)], completed=[], gap=None)
+
+
+def _register(service, lease, work, *, size=1024):
+    journal, fence, bounds = service._journal, service._fence, service._bounds
+    root = _root(service, work, size=size)
+    cut_key = journal.register_checkpoint_storage(fence, binding=root, bounds=bounds)
+    capture = _capture(root, service, lease, work)
+    capture_id = checkpoint_capture_key(cut_key, plan_revision=0, stage_id=work.stage_id, partition_id=work.partition_id)
+    journal.register_checkpoint_capture(fence, cut_key=cut_key, capture_key=capture_id, binding=capture, bounds=bounds)
+    return root, cut_key, capture_id, capture
+
+
+def _amounts(journal):
+    with journal._connection() as db:
+        budget = db.execute("SELECT consumed FROM runtime_budgets WHERE name='artifact_staging_bytes'").fetchone()
+        reservations = dict(db.execute("SELECT reservation_id,amount FROM runtime_reservations WHERE name='artifact_staging_bytes'"))
+    return budget[0] if budget else 0, reservations
+
+
+def _scoped(store, root, capture_id):
+    return store.scoped(None, bounds=store._bounds, checkpoint_id=root['cut_id'], checkpoint_capture_id=capture_id)
+
+
+def test_immutable_registration_and_actual_single_p_transfer(tmp_path):
+    with _bound_worker(tmp_path) as (parent, service, lease, work, _, store):
+        journal, fence, bounds = service._journal, service._fence, service._bounds
+        root, cut_key, capture_id, capture = _register(service, lease, work)
+        assert _amounts(journal) == (1024, {cut_key: 1024})
+        assert journal.register_checkpoint_storage(fence, binding=root, bounds=bounds) == cut_key
+        journal.register_checkpoint_capture(fence, cut_key=cut_key, capture_key=capture_id, binding=capture, bounds=bounds)
+        with pytest.raises(DataflowError, match='Immutable checkpoint capture'):
+            journal.register_checkpoint_capture(fence, cut_key=cut_key, capture_key=capture_id,
+                binding={**capture, 'request_digest': identity('changed')}, bounds=bounds)
+        with pytest.raises(DataflowError, match='Immutable checkpoint root'):
+            journal.register_checkpoint_storage(fence, binding={**root, 'reserved_bytes': 2048}, bounds=bounds)
+        view = _scoped(store, root, capture_id)
+        first = view.put(iter((b'saved boundary',)), max_bytes=128, media_type='application/octet-stream')
+        total, reservations = _amounts(journal)
+        assert total == 1024 and reservations[cut_key] == 1024 - first.size_bytes
+        assert first == view.put(iter((b'saved boundary',)), max_bytes=128, media_type='application/octet-stream')
+        assert _amounts(journal)[0] == 1024 and _amounts(journal)[1][cut_key] == 1024 - first.size_bytes
+        journal.close_checkpoint_storage(fence, cut_key=cut_key, bounds=bounds)
+        assert _amounts(journal)[0] == first.size_bytes
+        assert not journal.retire_checkpoint_storage(fence, cut_key=cut_key, bounds=bounds)
+        assert journal.source_binding(capture_id) == capture  # Saved bytes alone are not a save-ended ACK.
+        with pytest.raises(DataflowError, match='closed'):
+            view.put(iter((b'late',)), max_bytes=128, media_type='application/octet-stream')
+        assert parent.inspect(first)
+        view.close()
+
+
+def test_close_keeps_accepted_unknown_staging_and_allows_its_real_settlement(tmp_path):
+    with _bound_worker(tmp_path) as (_, service, lease, work, client, store):
+        root, cut_key, capture_id, _ = _register(service, lease, work)
+        command_id = identity('original writer')
+        owner_path, pending_path = staging_paths(store.root, store.store_id, command_id)
+        held = StagingLease.create(owner_path)
+        command = ArtifactCommand(command_id, 'begin_staging', None, store.store_id, 256,
+                                  checkpoint_id=root['cut_id'], checkpoint_capture_id=capture_id)
+        try:
+            assert client.artifact(command).charged_bytes == 256
+            assert client.artifact(command).charged_bytes == 256
+            assert _amounts(service._journal) == (1024, {cut_key: 768, command_id: 256})
+            service._journal.close_checkpoint_storage(service._fence, cut_key=cut_key, bounds=service._bounds)
+            assert _amounts(service._journal)[0] == 256
+            assert not service._journal.retire_checkpoint_storage(service._fence, cut_key=cut_key, bounds=service._bounds)
+            with pytest.raises(DataflowError, match='closed'):
+                client.artifact(replace(command, operation_id=identity('grow'), kind='grow_staging', owner=command_id, size_bytes=512))
+            assert _amounts(service._journal)[0] == 256
+            reply = client.artifact(replace(command, operation_id=identity('release'), kind='release_staging', owner=command_id, size_bytes=0))
+            assert reply.charged_bytes == 0
+            assert _amounts(service._journal)[0] == 0
+            assert not service._journal.retire_checkpoint_storage(service._fence, cut_key=cut_key, bounds=service._bounds)
+        finally:
+            pending_path.unlink(missing_ok=True)
+            held.remove()
+            held.close()
+
+
+def test_capture_registration_and_close_race_share_the_original_transaction(tmp_path):
+    with _bound_worker(tmp_path) as (_, service, lease, work, _, _):
+        journal, fence, bounds = service._journal, service._fence, service._bounds
+        root = _root(service, work)
+        cut_key = journal.register_checkpoint_storage(fence, binding=root, bounds=bounds)
+        capture = _capture(root, service, lease, work)
+        capture_id = checkpoint_capture_key(cut_key, plan_revision=0, stage_id=work.stage_id, partition_id=work.partition_id)
+        barrier = Barrier(2)
+        def register():
+            barrier.wait(3)
+            try:
+                journal.register_checkpoint_capture(fence, cut_key=cut_key, capture_key=capture_id, binding=capture, bounds=bounds)
+                return 'registered'
+            except DataflowError as error:
+                assert error.code == 'FENCED'
+                return 'closed'
+        def close():
+            barrier.wait(3)
+            journal.close_checkpoint_storage(fence, cut_key=cut_key, bounds=bounds)
+        with ThreadPoolExecutor(2) as pool:
+            registered, closed = pool.submit(register), pool.submit(close)
+            outcome = registered.result(5)
+            closed.result(5)
+        assert (journal.source_binding(capture_id) is not None) == (outcome == 'registered')
+        with pytest.raises(DataflowError, match='closed'):
+            journal.register_checkpoint_capture(fence, cut_key=cut_key, capture_key=capture_id, binding=capture, bounds=bounds)
+        assert _amounts(journal)[0] == 0
+        assert journal.retire_checkpoint_storage(fence, cut_key=cut_key, bounds=bounds) == (outcome == 'closed')
+
+
+def test_capture_view_survives_actual_work_release_but_no_general_old_work_authority(tmp_path):
+    with _bound_worker(tmp_path) as (parent, service, lease, work, client, store):
+        root, cut_key, capture_id, _ = _register(service, lease, work, size=2048)
+        capture_view = _scoped(store, root, capture_id)
+        ref, owner = _completion_ref(store, service, lease, work, 3)
+        _close_business(service, lease, work, 3)
+        parent.retain_closure(ref, owner='driver-handoff')
+        store.release_closure(ref, owner=owner)
+        _release(service, lease, work, ref)
+        client.close_work()
+        store.close()
+        saved = capture_view.put(iter((b'after real work release',)), max_bytes=256, media_type='application/octet-stream')
+        assert parent.inspect(saved)
+        with pytest.raises(DataflowError, match='closed'):
+            client.artifact(ArtifactCommand(identity('ordinary'), 'begin_staging', None, parent.store_id, 1))
+        for kind in ('native_request', 'effect'):
+            with pytest.raises(DataflowError, match='closed'):
+                client._request(kind, identity(kind), {})
+        wrong = parent.with_journal(client).scoped(None, bounds=parent._bounds,
+            checkpoint_id=root['cut_id'], checkpoint_capture_id=identity('wrong capture'))
+        with pytest.raises(DataflowError, match='capture registration'):
+            wrong.put(iter((b'bad',)), max_bytes=32, media_type='application/octet-stream')
+        service._journal.close_checkpoint_storage(service._fence, cut_key=cut_key, bounds=service._bounds)
+        capture_view.close()
+        wrong.close()
+
+
+def test_original_source_schema_migration_keeps_legacy_bindings(tmp_path):
+    path = tmp_path / 'legacy'
+    path.mkdir()
+    journal = RunJournal(path)
+    with journal._connection(write=True) as db:
+        db.execute('DROP INDEX checkpoint_purpose_cut')
+        db.execute('DROP INDEX checkpoint_purpose_action')
+        db.execute('ALTER TABLE runtime_sources DROP COLUMN checkpoint_cut_key')
+        db.execute('INSERT INTO runtime_sources VALUES (?,?)', ('old-source', '{"stable":true}'))
+        db.commit()
+    reopened = RunJournal(path)
+    with reopened._connection(write=True) as db:
+        assert 'checkpoint_cut_key' in {row[1] for row in db.execute('PRAGMA table_info(runtime_sources)')}
+    assert reopened.source_binding('old-source') == {'stable': True}
+
+
+def test_driver_and_worker_publication_borrow_the_same_p(tmp_path):
+    with _bound_worker(tmp_path) as (parent, service, lease, work, client, store):
+        from demiflow.execution.storage.staging import DriverArtifactPort
+        from demiflow.errors import ExecutionConflict
+        root, cut_key, capture_id, _ = _register(service, lease, work)
+        port = DriverArtifactPort(service._action, bounds=service._bounds).for_checkpoint(cut_key)
+        driver = parent.with_journal(port)
+        reservation = identity('worker still writing')
+        owner, _ = staging_paths(store.root, store.store_id, reservation)
+        held = StagingLease.create(owner)
+        command = ArtifactCommand(reservation, 'begin_staging', None, store.store_id, 768,
+            checkpoint_id=root['cut_id'], checkpoint_capture_id=capture_id)
+        try:
+            client.artifact(command)
+            value = driver.put(iter((b'driver carrier',)), max_bytes=128, media_type='application/octet-stream')
+            assert _amounts(service._journal)[0] == 1024
+            assert _amounts(service._journal)[1][cut_key] == 256 - value.size_bytes
+            with pytest.raises(ExecutionConflict):
+                service._journal.close_checkpoint_storage('old-fence', cut_key=cut_key, bounds=service._bounds)
+            service._journal.close_checkpoint_storage(service._fence, cut_key=cut_key, bounds=service._bounds)
+            assert _amounts(service._journal)[0] == 768 + value.size_bytes
+            with pytest.raises(DataflowError, match='closed'):
+                driver.put(iter((b'late driver',)), max_bytes=32, media_type='application/octet-stream')
+            client.artifact(replace(command, operation_id=identity('release'), kind='release_staging', owner=reservation, size_bytes=0))
+            assert _amounts(service._journal)[0] == value.size_bytes
+        finally:
+            held.remove()
+            held.close()
+            driver.close()
+
+
+def test_two_captures_cannot_borrow_the_same_remaining_p(tmp_path):
+    with _bound_worker(tmp_path) as (parent, service, lease, work, client, _):
+        from demiflow.execution.contracts.dataflow import PartitionWork
+        from demiflow.execution.worker.runtime import WorkerJournalClient
+        from test_release_work_authority import _Loopback
+        journal, fence, bounds = service._journal, service._fence, service._bounds
+        other_work = PartitionWork('demiflow.partition_work.v1', identity('other work'), work.stage_id, 'p2', (), ())
+        other_lease = replace(lease, allocation_id='allocation-2', boot_id='boot-2', partition_ids=('p2',))
+        service.register_worker(other_lease, ('occurrence',), work=other_work, assignment_epoch=3)
+        second = WorkerJournalClient(transport=_Loopback(parent, service), lease=other_lease, bounds=bounds, action_id=service._action.action_id)
+        second._grant_doc = dict(client._root._grant_doc)
+        second = second.bind_work(other_work, assignment_epoch=3)
+        root = _root(service, work, extra_units=({'stage_id': work.stage_id, 'partition_id': 'p2'},))
+        cut_key = journal.register_checkpoint_storage(fence, binding=root, bounds=bounds)
+        captures = []
+        for current_lease, current_work in ((lease, work), (other_lease, other_work)):
+            capture_id = checkpoint_capture_key(cut_key, plan_revision=0, stage_id=current_work.stage_id, partition_id=current_work.partition_id)
+            journal.register_checkpoint_capture(fence, cut_key=cut_key, capture_key=capture_id,
+                binding=_capture(root, service, current_lease, current_work), bounds=bounds)
+            captures.append(capture_id)
+        barrier, held, commands = Barrier(2), [], []
+        for index, capture_id in enumerate(captures):
+            reservation = identity(['competing writer', index])
+            owner, _ = staging_paths(parent.root, parent.store_id, reservation)
+            held.append(StagingLease.create(owner))
+            commands.append(ArtifactCommand(reservation, 'begin_staging', None, parent.store_id, 768,
+                checkpoint_id=root['cut_id'], checkpoint_capture_id=capture_id))
+        def begin(args):
+            worker, command = args
+            barrier.wait(3)
+            try:
+                worker.artifact(command)
+                return True
+            except Exception as error:
+                assert 'Checkpoint P' in str(error)
+                return False
+        try:
+            with ThreadPoolExecutor(2) as pool:
+                won = list(pool.map(begin, zip((client, second), commands)))
+            assert sorted(won) == [False, True]
+            assert _amounts(journal)[0] == 1024 and _amounts(journal)[1][cut_key] == 256
+            journal.close_checkpoint_storage(fence, cut_key=cut_key, bounds=bounds)
+            for winner, worker, command in zip(won, (client, second), commands):
+                if winner:
+                    worker.artifact(replace(command, operation_id=identity(['release', command.operation_id]),
+                        kind='release_staging', owner=command.operation_id, size_bytes=0))
+            assert _amounts(journal)[0] == 0
+        finally:
+            for handle in held:
+                handle.remove()
+                handle.close()
+
+
+def test_work_epoch_birth_and_scope_are_rechecked_by_original_transaction(tmp_path):
+    with _bound_worker(tmp_path) as (_, service, lease, work, _, _):
+        root, cut_key, capture_id, _ = _register(service, lease, work)
+        original = (lease.allocation_id, lease.boot_id, work.work_id, 3, 1)
+        for binding, scope in ((original[:3] + (4, 1), None),
+                ((lease.allocation_id, 'wrong-boot', work.work_id, 3, 1), None),
+                ((lease.allocation_id, lease.boot_id, identity('wrong-work'), 3, 1), None),
+                (original, identity('wrong-scope'))):
+            with pytest.raises(DataflowError, match='FENCED'), service._journal.execution_guard(service._fence) as db:
+                service._journal.checkpoint_capture_in_transaction(db, service._fence,
+                    action_id=service._action.action_id, checkpoint_id=root['cut_id'], checkpoint_capture_id=capture_id,
+                    binding=binding, allocation_scope_id=scope, bounds=service._bounds)
+        assert _amounts(service._journal)[0] == 1024

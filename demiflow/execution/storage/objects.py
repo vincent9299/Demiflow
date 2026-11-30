@@ -200,6 +200,37 @@ class RunArtifactStore:
         if self._writer_closed or (parent is not None and parent._writer_closed):
             raise DataflowError('FENCED', 'Artifact writer scope is closed')
 
+    def scoped(self, allocation_scope_id, *, bounds, scope_proposal=None,
+               checkpoint_id=None, checkpoint_capture_id=None):
+        """Borrow the original physical writer for one registered cut capture.
+
+        This view survives release of its earlier logical-work view, while the
+        physical parent still fences all writes. Its fixed purpose is validated
+        by 15 in each original staging transaction, not granted by this wrapper.
+        """
+        from copy import copy
+        from dataclasses import fields
+        from demiflow.execution.contracts.dataflow import Bounds
+        from demiflow.execution.storage.staging import CheckpointArtifactPort
+        self._check_writer_open()
+        if (type(bounds) is not Bounds or any(getattr(bounds, field.name) > getattr(self._bounds, field.name)
+                                              for field in fields(Bounds))):
+            raise DataflowError('BUDGET_EXCEEDED', 'Artifact view cannot widen its original bounds')
+        if scope_proposal is not None or checkpoint_id is None:
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Chunk scope admission requires its original source domain')
+        # Central command validation also enforces paired cut/capture identities.
+        ArtifactCommand(identity(['checkpoint-scope', checkpoint_id, checkpoint_capture_id]),
+            'begin_staging', None, self.store_id, 1, allocation_scope_id=allocation_scope_id,
+            checkpoint_id=checkpoint_id, checkpoint_capture_id=checkpoint_capture_id)
+        view = copy(self)
+        view._bounds = bounds
+        view._journal = CheckpointArtifactPort(self._journal, allocation_scope_id=allocation_scope_id,
+            checkpoint_id=checkpoint_id, checkpoint_capture_id=checkpoint_capture_id)
+        view._writer_parent = getattr(self, '_writer_parent', self)
+        view._writer_lease, view._writer_slot = None, False
+        view.__dict__.pop('_arrow_payload_cache', None)
+        return view
+
     def bind_driver_bounds(self, bounds: "Bounds") -> None:
         """Use the admitted action limits for both local files and journal reservations."""
         self._journal.bind_bounds(bounds)

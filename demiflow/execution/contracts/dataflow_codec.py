@@ -364,6 +364,7 @@ _WIRE_TYPES = {
     "ArtifactCommand": (ArtifactCommand, (
         ("operation_id", _S), ("kind", _e(_ARTIFACT_KINDS)), ("ref", _OR), ("owner", _I), ("size_bytes", _i()),
         ("allocation_scope_id", _OS), ("scope_proposal", _OJM), ("transfer_operation_id", _OS), ("checkpoint_id", _OI),
+        ("checkpoint_capture_id", _OS),
     )),
     "ArtifactReply": (ArtifactReply, (
         ("operation_id", _S), ("present", _OB), ("charged_bytes", _i()),
@@ -1464,7 +1465,7 @@ def decode_effect_command(payload) -> EffectCommand:
                          payload_ref=decode_artifact_reference(payload.get("payload_ref")),
                          budget=payload.get("budget", {}))
 
-_ARTIFACT_SCOPE_FIELDS = frozenset(("allocation_scope_id", "scope_proposal", "transfer_operation_id", "checkpoint_id"))
+_ARTIFACT_SCOPE_FIELDS = frozenset(("allocation_scope_id", "scope_proposal", "transfer_operation_id", "checkpoint_id", "checkpoint_capture_id"))
 
 
 def decode_artifact_command(payload, *, work_wire=False) -> ArtifactCommand:

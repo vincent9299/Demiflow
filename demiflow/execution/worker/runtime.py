@@ -664,12 +664,16 @@ class WorkerJournalClient:
 
     def _request(self, kind: str, operation_id: str, payload):
         identifier(operation_id)
+        capture = kind == 'artifact' and payload.get('checkpoint_id') is not None
+        if capture:
+            from demiflow.execution.contracts.dataflow_codec import decode_artifact_command
+            decode_artifact_command(payload, work_wire=True)
         root = self._root
         event = self._event(kind, operation_id, payload)
         wire_id = event.operation_id
         deadline_ms = self._bounds.timeout_ms
         with root._lock:
-            if self._work_closed and kind not in {'request_share_return', 'execution_share_return'}:
+            if self._work_closed and not capture and kind not in {'request_share_return', 'execution_share_return'}:
                 raise DataflowError('FENCED', 'Worker journal work view has closed')
             if root._action_id is not None:
                 from demiflow.execution.contracts.dataflow_kinds import (
@@ -681,7 +685,7 @@ class WorkerJournalClient:
                 if (self._work_binding is None and not program_scratch
                         and kind not in {'check_grant', 'read_configuration'}):
                     raise DataflowError('FENCED', 'Worker journal business needs an original work view')
-                if (self._work_binding is not None and self._work_binding != root._active_work
+                if (self._work_binding is not None and self._work_binding != root._active_work and not capture
                         and kind not in {'request_share_return', 'execution_share_return'}):
                     raise DataflowError('FENCED', 'Worker journal work view is no longer active')
             if wire_id in root._pending:
@@ -731,7 +735,8 @@ class WorkerJournalClient:
 
             payload.update(allocation_scope_id=command.allocation_scope_id,
                            scope_proposal=thaw_record_value(command.scope_proposal),
-                           transfer_operation_id=command.transfer_operation_id, checkpoint_id=command.checkpoint_id)
+                           transfer_operation_id=command.transfer_operation_id, checkpoint_id=command.checkpoint_id,
+                           checkpoint_capture_id=command.checkpoint_capture_id)
         value = self._request("artifact", command.operation_id, payload)
         if command.kind == 'release_closure' and (
                 value.keys() != {'operation_id', 'present', 'charged_bytes'}

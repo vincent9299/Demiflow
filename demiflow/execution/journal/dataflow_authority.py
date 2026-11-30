@@ -757,8 +757,21 @@ class DriverJournalService:
             return lease, binding
         current = (binding['work_id'], binding['assignment_epoch'])
         source = (event.work_id, event.assignment_epoch)
+        capture = event.kind == 'artifact' and payload.get('checkpoint_id') is not None
+        if capture:
+            command = _artifact_command(payload, work_wire=True)
+            with self._journal.execution_guard(self._fence) as db:
+                self._journal.checkpoint_capture_in_transaction(db, self._fence,
+                    action_id=self._action.action_id, checkpoint_id=command.checkpoint_id,
+                    checkpoint_capture_id=command.checkpoint_capture_id,
+                    binding=(event.allocation_id, event.boot_id, event.work_id,
+                             event.assignment_epoch, binding['revision']),
+                    allocation_scope_id=command.allocation_scope_id, bounds=self._bounds,
+                    cleanup=command.kind not in {'begin_staging', 'grow_staging'})
         if not binding['business_enabled'] or source != current:
-            if event.kind == 'request_share_return':
+            if capture:
+                pass  # Only this original capture's five staging operations.
+            elif event.kind == 'request_share_return':
                 self._worker_request_scope(event)
             elif execution_cleanup and event.kind == 'execution_share_return':
                 # 03's synchronous callback asks 07 to match the ORIGINAL held

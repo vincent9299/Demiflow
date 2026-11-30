@@ -2152,6 +2152,7 @@ class ArtifactCommand:
     scope_proposal: Mapping[str, Json] | None = None
     transfer_operation_id: str | None = None
     checkpoint_id: str | None = None
+    checkpoint_capture_id: str | None = None
 
     def __post_init__(self):
         _sha256(self.operation_id, "ArtifactCommand.operation_id")
@@ -2165,8 +2166,11 @@ class ArtifactCommand:
             _sha256(self.transfer_operation_id, "ArtifactCommand.transfer_operation_id")
             if self.kind != "retire_scope":
                 raise _err("Artifact transfer is limited to producer retirement")
+        if (self.checkpoint_id is None) != (self.checkpoint_capture_id is None):
+            raise _err("Artifact checkpoint and capture identities must be paired")
         if self.checkpoint_id is not None:
             _ident(self.checkpoint_id, "ArtifactCommand.checkpoint_id")
+            _sha256(self.checkpoint_capture_id, "ArtifactCommand.checkpoint_capture_id")
             if self.kind not in {"begin_staging", "prepare_staging", "grow_staging", "settle_staging", "release_staging"}:
                 raise _err("Artifact checkpoints are limited to registered staging commands")
         if self.scope_proposal is not None:
