@@ -721,7 +721,7 @@ class DriverJournalService:
             elif event.kind == "restrict_recovery":
                 value = self._restrict_recovery(payload.get("occurrence_id"))
             elif event.kind == "read_configuration":
-                value = self._read_configuration()
+                value = self._read_configuration(event)
             else:
                 self._check_grant()
                 value = {"operation_id": inner_id}
@@ -972,11 +972,21 @@ class DriverJournalService:
             self._action.action_id + '-state-recovery-restriction', fact)
         return {'occurrence_id': occurrence_id, 'recovery': 'attempt_only'}
 
-    def _read_configuration(self):
+    def _read_configuration(self, event=None):
         identity_doc = self._journal.recovery_identity()
         if identity_doc is None:
             raise DataflowError("UNKNOWN_EFFECT", "sealed configuration is unavailable")
         result = {"limits": identity_doc["limits"], "run_id": identity_doc["run_id"]}
+        if self._request_shares is not None and event is not None:
+            with self._lock:
+                if (event.allocation_id, event.boot_id) in self._worker_request_scopes:
+                    scope = self._worker_request_scope(event)
+                    from demiflow.execution.contracts.request_shares import project_request_bindings, request_control_value
+
+                    result['request_bindings'] = request_control_value(project_request_bindings(
+                        self._request_shares.bindings, scope.binding.policy_refs))
+            if 'request_bindings' in result:
+                document(result, self._bounds.max_control_bytes)
         if self._native is not None and hasattr(self._native, 'binding'):
             from dataclasses import asdict
             result['queue_binding'] = asdict(self._native.binding)

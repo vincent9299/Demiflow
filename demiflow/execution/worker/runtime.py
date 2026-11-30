@@ -579,6 +579,8 @@ class WorkerJournalClient:
         self._latest_share_request = 0
         self._latest_share_work = None
         self._seen_share_wakeup = 0
+        self._sender_control_setup = threading.Lock()
+        self._sender_control = None
         self._active_work = None
 
     @property
@@ -888,6 +890,24 @@ class WorkerJournalClient:
 
     def read_configuration(self) -> Mapping[str, object]:
         return self._request("read_configuration", identity(["read-configuration-v3", self._lease.boot_id]), {})
+
+    def sender_request_control(self):
+        """Create the single trusted sender adapter after the work is authenticated."""
+        from demiflow.execution.contracts.request_shares import decode_request_bindings
+        from demiflow.services.sender_requests import SenderRequestControl
+
+        root = self._root
+        with root._lock:
+            if self._work_binding is None or self._work_binding != root._active_work:
+                raise DataflowError('FENCED', 'Request sender requires the current work view')
+        with root._sender_control_setup:
+            if root._sender_control is None:
+                sender_facts = self.read_configuration()
+                if 'request_bindings' not in sender_facts:
+                    raise DataflowError('FENCED', 'Worker has no authenticated sender configuration')
+                bindings = decode_request_bindings(sender_facts['request_bindings'], bounds=self._bounds)
+                root._sender_control = SenderRequestControl(self, sender_facts['run_id'], bindings, self._bounds)
+            return root._sender_control
 
     def check_grant(self) -> None:
         self.check_lease()

@@ -1,46 +1,17 @@
-"""Unstarted download declarations and the ordinary bound worker adapter."""
+"""The ordinary bound worker adapter for destination-free downloads."""
 import asyncio
-from dataclasses import dataclass
+from functools import partial
 import hashlib
 import time
 
-from demiflow.collect.raw_contract import FetchPolicy, fetch_policy, integer, request, wire_quantum
+from demiflow.collect.fetch_declaration import FetchDeclaration
+from demiflow.collect.raw_contract import request
 from demiflow.execution.contracts.dataflow import (
     MaterialOutput, NativeJournalCommand, resource_budget_operation_id, resource_budget_scope,
 )
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-from demiflow.execution.contracts.recovery_contract import document, identifier, identity
+from demiflow.execution.contracts.recovery_contract import document
 from demiflow.objects import ObjectRef
-
-
-@dataclass(frozen=True)
-class FetchDeclaration:
-    request_field: str
-    output: str
-    policy: FetchPolicy
-    concurrency: int
-
-    def __post_init__(self):
-        identifier(self.request_field)
-        identifier(self.output)
-        if self.request_field == self.output:
-            raise ValueError('Download input and output fields must differ')
-        integer(self.concurrency, 'concurrency', 1, 64)
-        object.__setattr__(self, 'policy', fetch_policy(self.policy))
-
-    def budget_projection(self, bounds):
-        policy = self.policy
-        maximum = min(policy.max_object_bytes, bounds.max_spill_bytes)
-        return {'declaration_digest': identity(['ordinary-fetch-v1', self.request_field,
-                    self.output, policy.declaration(), self.concurrency]),
-                'max_object_bytes': maximum, 'max_attempts': policy.max_attempts,
-                'redirects': policy.redirects, 'total_timeout_s': policy.total_timeout_s,
-                'max_transfer_bytes': maximum + 65537 + wire_quantum(maximum, policy.redirects)}
-
-
-class FetchFactory:
-    def __new__(cls, declaration):
-        return FetchCall(declaration)
 
 
 class _TransferBudget:
@@ -99,33 +70,68 @@ class FetchCall:
         if type(declaration) is not FetchDeclaration:
             raise DataflowError('INVALID_CONTRACT', 'Invalid passive download declaration')
         self.declaration = declaration
-        self.transfer = self.io = None
+        self.transfer = self.io = self.route = None
 
-    def bind(self, services, occurrence, projection):
-        if self.io is not None or dict(projection) != self.declaration.budget_projection(services.bounds):
+    def bind(self, services, occurrence, projection, *, request_policy_ref):
+        if (self.io is not None or dict(projection) != self.declaration.budget_projection(services.bounds)
+                or request_policy_ref != self.declaration.request_policy_ref):
             raise DataflowError('FENCED', 'Download adapter differs from its sealed work')
         self.store = services.store
+        self.journal = services.journal
         self.send = services.journal.native_request
         self.check_stop = services.check_stop
         self.action, self.occurrence = services.assignment.action_id, occurrence
         self.projection = dict(projection)
 
     async def astart(self):
-        from demiflow.collect.raw_transport import Transfer
         from demiflow.services.blocking_io import BlockingIOPool
         concurrency = self.declaration.concurrency
         self.io = BlockingIOPool(concurrency, name='demiflow-download')
-        self.transfer = Transfer(self.declaration.policy, concurrency, self.io)
-        self.transfer.open()
+        self._setup = asyncio.Lock()
+        if self.declaration.request_policy_ref is None:
+            await self._open_transfer()
+
+    async def _open_transfer(self):
+        from demiflow.collect.raw_transport import Transfer
+
+        async with self._setup:
+            if self.transfer is not None:
+                return
+            ref = self.declaration.request_policy_ref
+            route = None
+            if ref is not None:
+                from demiflow.collect.fetch_request_route import RequestRoute
+                from demiflow.services.sender_requests import SenderRequestAccess
+
+                journal, occurrence, check_stop = self.journal, self.occurrence, self.check_stop
+
+                def check_active():
+                    check_stop()
+                    journal.check_request_share_work(occurrence, ref)
+
+                check_active()
+                control = await self.io.run(journal.sender_request_control)
+                access = SenderRequestAccess(check_active, partial(journal.request_quota_shares, occurrence),
+                                             journal.return_quota_shares)
+                route = RequestRoute(control, access, ref, self.declaration.policy)
+            transfer = Transfer(self.declaration.policy, self.declaration.concurrency, self.io)
+            transfer.open(request_route=route)
+            if route is not None:
+                route.control.attach()
+            self.transfer, self.route = transfer, route
 
     async def aclose(self):
         try:
             if self.transfer is not None:
                 await self.transfer.aclose()
         finally:
-            if self.io is not None:
-                await self.io.aclose()
-            self.transfer = self.io = None
+            try:
+                if self.route is not None:
+                    await self.route.control.detach()
+            finally:
+                if self.io is not None:
+                    await self.io.aclose()
+                self.transfer = self.io = self.route = None
 
     async def _open(self, budget, timeout):
         deadline = time.monotonic() + timeout
@@ -156,6 +162,7 @@ class FetchCall:
         bound = self.projection['max_object_bytes']
         if incoming.get('expected_size', 0) > bound:
             return self._result(row, status='error', reason='object_too_large')
+        await self._open_transfer()
         budget = _TransferBudget(self.send, action=self.action, occurrence=self.occurrence,
                                  record=scope.occurrence, digest=self.projection['declaration_digest'])
         await self._open(budget, min(30, policy.total_timeout_s))
@@ -175,7 +182,7 @@ class FetchCall:
                 try:
                     async with asyncio.timeout_at(deadline):
                         source = await self.transfer.attempt(incoming, writer, budget, number,
-                                                             require_proven_drain=True)
+                            require_proven_drain=True, deadline=deadline)
                 except Outcome as exc:
                     error = exc
                 else:

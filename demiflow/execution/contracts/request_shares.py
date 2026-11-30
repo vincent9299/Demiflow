@@ -306,6 +306,59 @@ class RequestBindings:
         object.__setattr__(self, 'member_pools', index)
 
 
+def project_request_bindings(bindings, policy_refs):
+    """Project selectable resources and quota facts needed by this Worker."""
+    from dataclasses import replace
+    from .recovery_contract import identity
+
+    declarations = bindings.resources
+    targets = {name for name, item in declarations.items() if item.kind == 'target'}
+    all_rules = {}
+    for policy in bindings.policies.values():
+        for rule in policy.quotas.values():
+            canonical = tuple(sorted((role, declarations[name].quota_identity) for role, name in rule.selector.items()))
+            all_rules[canonical] = rule.limit
+    policies = {}
+    selected = set()
+    required = set(targets)
+    assigned_rules = set()
+    for ref in policy_refs:
+        policy = bindings.policies[ref]
+        declared = (*policy.accounts, *policy.egresses, *policy.services)
+        senders = set()
+        for name in declared:
+            resource = declarations[name]
+            senders.update(resource.members if resource.kind == 'pool' else (name,))
+        selected.update(senders)
+        actual = senders | targets
+        actual.update(pool for name in tuple(actual) for pool in bindings.member_pools.get(name, ()))
+        names = {(declarations[name].kind, declarations[name].quota_identity): name for name in sorted(actual)}
+        rules = {}
+        for canonical, limit in all_rules.items():
+            if canonical not in assigned_rules and all(item in names for item in canonical):
+                selector = {role: names[role, value] for role, value in canonical}
+                rules[identity(['worker-request-rule', selector])] = QuotaRule(selector, limit)
+                assigned_rules.add(canonical)
+        policies[ref] = replace(policy, quotas=rules)
+        required.update((*declared, *actual))
+        required.update(name for pair in policy.allowed_pairs or () for name in pair)
+    pending = list(required)
+    while pending:
+        name = pending.pop()
+        resource = bindings.resources[name]
+        linked = set((*resource.members, *bindings.member_pools.get(name, ())))
+        linked.update(ref for pair in resource.allowed_pairs or () for ref in pair)
+        pending.extend(linked - required)
+        required.update(linked)
+    resources = {}
+    for name in sorted(required):
+        resource = bindings.resources[name]
+        if name not in selected and resource.kind in ('account', 'egress'):
+            resource = replace(resource, credential_ref=None, proxy=None)
+        resources[name] = resource
+    return RequestBindings(policies, resources, request_pool_membership(resources))
+
+
 @dataclass(frozen=True)
 class RequestIdentity:
     policy_ref: str

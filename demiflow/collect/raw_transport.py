@@ -3,6 +3,7 @@ from email.utils import parsedate_to_datetime
 import ipaddress
 import logging
 from contextvars import ContextVar
+from contextlib import asynccontextmanager
 import ssl
 import time
 from urllib.parse import quote,unquote, urljoin, urlsplit
@@ -91,8 +92,9 @@ class Transfer:
         self.gates = {}
         self.url_policy = URLPolicy()
 
-    def open(self):
+    def open(self, *, request_route=None):
         p = self.policy
+        self.request_route = request_route
         # Invalid local CA paths/configuration fail before any request/receipt.
         _protect_transport_logs()
         if p.http.ca_file is None:self.tls=ssl.create_default_context()
@@ -111,7 +113,7 @@ class Transfer:
         for value in self.headers.values():
             if type(value) is not str or len(value.encode('utf8')) > 4096 or any(ord(c)<32 or ord(c)>126 for c in value):
                 raise ValueError('Invalid resolved header')
-        self.proxy = resolve(p.http.proxy)
+        self.proxy = resolve(p.http.proxy) if request_route is None else request_route.proxy
         if self.proxy is not None:
             try:
                 proxy = urlsplit(self.proxy)
@@ -190,7 +192,27 @@ class Transfer:
                 if not address.is_global:
                     raise ValueError('Private HTTP origin requires allow_private')
 
-    async def attempt(self, request, writer, budget, attempt, *, require_proven_drain=False):
+    @asynccontextmanager
+    async def _admission(self, url, route, deadline, authorize_cost):
+        gate = self._gate(url)
+        if route is None:
+            async with gate.enter():
+                await authorize_cost()
+                yield None
+            return
+        routing = self.request_route
+        control = routing.control
+        await control.wait_ready(routing.access, route, deadline)
+        await authorize_cost()
+        while True:
+            async with gate.enter():
+                permit = control.try_start(routing.access, route, deadline)
+                if permit is not None:
+                    yield permit
+                    return
+            await control.wait_ready(routing.access, route, deadline)
+
+    async def attempt(self, request, writer, budget, attempt, *, require_proven_drain=False, deadline=None):
         p = self.policy
         url, base_headers = self._url(request)
         initial_origin = origin(url)
@@ -225,8 +247,11 @@ class Transfer:
                 req.headers.pop('cookie',None)
                 if hop_origin == initial_origin and 'cookie' in headers:
                     req.headers['cookie'] = headers['cookie']
-                async with self._gate(url).enter():
-                    await grant(0,requests+1)
+                route = self.request_route.for_request(req) if self.request_route is not None else None
+                def authorize_cost():
+                    return grant(0,requests+1)
+
+                async with self._admission(url, route, deadline, authorize_cost) as permit:
                     drained = False
                     response = await self.client.send(req,stream=True,follow_redirects=False)
                     self.client.cookies.clear()
@@ -317,6 +342,8 @@ class Transfer:
                     finally:
                         await response.aclose()
                         drained = True
+                        if permit is not None:
+                            self.request_route.control.local_closed(permit)
         except httpx.ConnectError as exc:
             if peer_certificate_error(exc):
                 raise Outcome('tls_peer_rejected',partial=partial) from None
