@@ -90,6 +90,7 @@ class DataflowScheduler:
         self.leases: dict[str, WorkerLease] = {}
         self._lease_stage: dict[str, str] = {}
         self._work_assignments = {}
+        self._released_works = {}
         self._assignment_epoch = 0
         self._inflight: dict[str, ReadyWork] = {}
         self._resident_used = 0
@@ -516,7 +517,27 @@ class DataflowScheduler:
             time.sleep(min(.01, max(0, deadline - time.monotonic())))
 
     # -- E013 complete ----------------------------------------------------
-    def complete(self, operation_id: str, *, receipt_ref: ArtifactRef) -> None:
+    def complete(self, operation_id: str, *, receipt_ref: ArtifactRef | None = None,
+                 assignment_epoch: int | None = None, completion_ref: ArtifactRef | None = None) -> None:
+        """Release a logical work slot only for its exact cleanup confirmation.
+
+        The original receipt-only form closes the physical scheduling request's
+        accounting after publication. Neither form proves physical process exit.
+        """
+        if assignment_epoch is not None or completion_ref is not None:
+            if (type(assignment_epoch) is not int or not 0 < assignment_epoch < 2**63
+                    or not isinstance(completion_ref, ArtifactRef) or receipt_ref is not None):
+                raise DataflowError('INVALID_CONTRACT', 'Logical completion requires epoch and original work evidence')
+            released = (operation_id, assignment_epoch, completion_ref)
+            if released in self._released_works.values():
+                return
+            allocation = next((key for key, (work, epoch) in self._work_assignments.items()
+                               if (work.work_id, epoch) == released[:2]), None)
+            if allocation is None:
+                raise DataflowError('FENCED', 'Work release does not own an occupied logical slot')
+            self._released_works[allocation] = released
+            del self._work_assignments[allocation]
+            return
         if operation_id in self._completed:
             return
         work = self._inflight.get(operation_id)

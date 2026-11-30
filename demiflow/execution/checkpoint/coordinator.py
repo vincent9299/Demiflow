@@ -54,6 +54,12 @@ _OWNERS: "weakref.WeakValueDictionary[str, DataflowCheckpointCoordinator]" = (
 _OWNERS_LOCK = threading.Lock()
 
 
+def _whole_cut_id(run_id, action_id, attempt, fence, revision, route_epoch, sequence):
+    """A candidate is owned by one driver attempt, independent of commit numbering."""
+    return identity(['dataflow-cut-v4', run_id, action_id, attempt, fence,
+                     revision, route_epoch, sequence])
+
+
 def _validate_ref(ref, *, what: str) -> None:
     if not isinstance(ref, ArtifactRef):
         raise DataflowError("INVALID_CONTRACT", what + " must be a durable ArtifactRef")
@@ -261,6 +267,9 @@ class DataflowCheckpointCoordinator:
                 work_fields = dict(schema='demiflow.dataflow_cut_request.v4',
                     work_specs=work_specs, work_assignments=work_assignments,
                     chunk_frontiers=chunk_frontiers, handoff_completions=handoff_completions)
+                cut_id = _whole_cut_id(self._action.context.ref.run_id,
+                    self._action.action_id, self._action.context.attempt, self._fence,
+                    self._physical.plan_revision, self._route_epoch, sequence)
             request = CutRequest(cut_id=cut_id, sequence=sequence,
                                  plan_revision=self._physical.plan_revision,
                                  route_epoch=self._route_epoch,
@@ -699,11 +708,11 @@ class DataflowCheckpointCoordinator:
                 # A stale cut from another attempt is not owned here; it must not
                 # disturb the current attempt's work.
                 raise DataflowError("INVALID_CONTRACT", "abort of a cut not owned by this attempt")
-            if pending.aborted:
+            if pending.aborted and not pending.owned_refs:
                 return
             if pending.request.work_specs is not None:
-                self._release_pending_material(pending)
                 pending.aborted = True
+                self._release_pending_material(pending)
                 del self._pending[cut_id]
                 return
             pending.aborted = True

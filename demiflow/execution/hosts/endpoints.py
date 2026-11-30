@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 
 from demiflow.execution.contracts.dataflow_codec import encode_wire, decode_wire, event_from_dict as _event_from_dict, reply_frame as _reply_frame
 from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.dataflow import ArtifactRef
 from demiflow.execution.hosts.worker_bootstrap import LocalControlConnector
 
 if TYPE_CHECKING:
@@ -117,6 +118,7 @@ class _EndpointBase:
         self._business_bytes = 0
         self._activity_generation = 0
         self._work_binding = None
+        self._last_released_work = None
         self._work_started = False
 
     @property
@@ -192,6 +194,12 @@ class _EndpointBase:
             raise DataflowError("FENCED", "Worker event differs from its allocation/attempt")
         if (self._work_binding is not None or event.work_id is not None) and (
                 event.work_id, event.assignment_epoch) != self._work_binding:
+            previous = self._last_released_work
+            if (event.kind == 'work_released' and previous is not None
+                    and (event.work_id, event.assignment_epoch) == previous[:2]
+                    and event.payload is not None and set(event.payload) == {'completion_ref'}
+                    and ArtifactRef(**dict(event.payload['completion_ref'])) == previous[2]):
+                return
             if event.work_id is None and event.kind in {'read_configuration', 'check_grant'}:
                 return
             if event.work_id is None and event.kind == 'artifact' and event.payload is not None:
@@ -225,6 +233,17 @@ class _EndpointBase:
             'allocation_id': self._allocation_id, 'boot_id': self._boot_id, 'scope_id': self._scope_id,
             'plan_revision': assignment.plan_revision, 'controller_epoch': assignment.attempt})
         self._await_work_start()
+
+    def release_work(self, work_id, *, assignment_epoch, completion_ref):
+        """Forget only the exact logical binding already released by the worker."""
+        released = (work_id, assignment_epoch, completion_ref)
+        if self._last_released_work == released:
+            return
+        if self._work_binding != released[:2] or not isinstance(completion_ref, ArtifactRef):
+            raise DataflowError('FENCED', 'Logical release differs from this endpoint work')
+        self._last_released_work = released
+        self._work_binding = None
+        self._work_started = False
 
     def _await_work_start(self):
         from demiflow.execution.contracts.dataflow import JOURNAL_EVENT_KINDS, thaw_json
@@ -336,7 +355,7 @@ class _EndpointBase:
 
     def _early_event(self, event):
         self._check_event_identity(event)
-        if event.kind in ("ready", "work_started", "data", "ack", "idle", "terminal", "eoi", "cut", "failure", "closed", "progress", "checkpoint_wait"):
+        if event.kind in ("ready", "work_started", "work_finished", "work_released", "data", "ack", "idle", "terminal", "eoi", "cut", "failure", "closed", "progress", "checkpoint_wait"):
             if len(self._events) >= self._services.bounds.max_pending_events:
                 raise DataflowError("BUDGET_EXCEEDED", "activation event queue exceeds bound")
             self._events.append(event)
