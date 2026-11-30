@@ -38,6 +38,7 @@
     "Datasource",
     "ReadTask",
     "Datasink",
+    "FileWriteTarget",
     "WriteResult",
     "AbsMax",
     "AggregateFnV2",
@@ -184,6 +185,10 @@
     "Datasink": [
       "demiflow.data.datasink",
       "Datasink"
+    ],
+    "FileWriteTarget": [
+      "demiflow.data.datasink",
+      "FileWriteTarget"
     ],
     "WriteResult": [
       "demiflow.data.datasink",

@@ -123,6 +123,7 @@ class FileWriteTarget:
 
     @classmethod
     def from_arguments(cls, arguments):
+        """Normalize the declared file format, destination and writer options."""
         from demiflow.execution.contracts.dataflow_errors import DataflowError
 
         if arguments.get('native_options'):
@@ -132,4 +133,12 @@ class FileWriteTarget:
 
 
     def declaration(self):
+        """Return the plain serializable file target configuration."""
         return {'format': self.format, 'path': self.path, 'options': dict(self.options)}
+
+
+def _require_file_write_target(target):
+    if type(target) is not FileWriteTarget:
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Graph write requires a supported passive target declaration')
