@@ -467,6 +467,41 @@ def test_existing_worker_service_pump_is_the_only_execution_rpc_owner():
         assert not service.is_alive()
 
 
+def test_original_service_resumes_granted_job_without_business_poll():
+    from demiflow.execution.worker.dataflow_execution import DataflowWorkerExecutor
+    from test_runtime_v3_k import services
+    worker = DataflowWorkerExecutor(services=services(), mailbox=SimpleNamespace())
+    owner, work = slots(shared=True)
+    owner._wake = worker._wake_execution_control
+    worker._execution_slots = owner
+    queue, ran = calls(owner), threading.Event()
+    worker._kernels[(OCCURRENCE, 'p0')] = SimpleNamespace(_calls=queue)
+    def execute(kind, command, *, occurrence_id):
+        if kind == 'execution_share_request':
+            return ExecutionGrant('1', 3, HOLDER, command.declaration_id, command.desired)
+        return None
+    worker._execution_ports[(work.work_id, 11)] = SimpleNamespace(execution_control=execute)
+    def compute(slot):
+        def callback(_):
+            ran.set()
+            return row(1)
+        yield invoke_callback(callback, None)
+    assert list(queue.submit(compute, scope=lambda _: 'e' * 64, input=row(0))) == []
+    wait_until(lambda: bool(owner._needs))
+    service = threading.Thread(target=worker._serve_work)
+    service.start()
+    try:
+        # The real business thread can be blocked in upstream A.submit. C must
+        # start when its grant arrives, without that thread calling C.poll.
+        assert ran.wait(2)
+        assert list(queue.finish()) == [row(1)]
+    finally:
+        worker.cancel('test cancellation', deadline_ms=1000)
+        service.join(2)
+        queue.close(timeout=2)
+        assert not service.is_alive()
+
+
 def test_controlled_serial_task_preserves_instance_rotation_and_original_state():
     from test_runtime_v3_k import services, spec, program, InputPort, rec, rows_of
     from test_runtime_v3_task_scope import Number

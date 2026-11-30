@@ -296,15 +296,24 @@ class DataflowWorkerExecutor:
         if slots is None:
             return
         pending = slots.next_control()
-        if pending is None:
-            return
-        kind, occurrence, command, binding = pending
-        port = self._execution_ports.get((binding[0].work_id, binding[1]))
-        if port is None:
-            raise _dataflow_error('FENCED', 'Execution control lost its original work view')
-        result = port.execution_control(kind, command, occurrence_id=occurrence)
-        slots.accept_reply(pending, result)
-        self._prune_execution_ports()
+        if pending is not None:
+            kind, occurrence, command, binding = pending
+            port = self._execution_ports.get((binding[0].work_id, binding[1]))
+            if port is None:
+                raise _dataflow_error('FENCED', 'Execution control lost its original work view')
+            result = port.execution_control(kind, command, occurrence_id=occurrence)
+            slots.accept_reply(pending, result)
+            self._prune_execution_ports()
+        # A fused producer can be waiting inside submit while a downstream
+        # callback already owns newly available capacity. Its existing job
+        # must resume here; waiting for the business thread to poll it again
+        # would deadlock the bounded chain. No new input or executor is made.
+        with self._control_lock:
+            kernels = tuple(self._kernels.values())
+        for kernel in kernels:
+            calls = getattr(kernel, '_calls', None)
+            if calls is not None:
+                calls._activate_controlled()
 
     def _prune_execution_ports(self):
         live = self._execution_slots.retained_work_keys()
