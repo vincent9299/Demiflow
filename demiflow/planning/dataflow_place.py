@@ -1147,9 +1147,14 @@ def _bind_execution_progress(graph, physical, *, node_groups):
     from collections import Counter, deque
     from demiflow.execution.contracts.execution_shares import ExecutionLimits, execution_cohort_id
     from demiflow.execution.contracts.recovery_contract import document
+    from .dataflow_policy import PREFLIGHT_BOUNDS
 
     if not isinstance(node_groups, Mapping):
         raise _error('INVALID_CONTRACT', 'execution groups require the frozen run mapping')
+    if len(node_groups) > PREFLIGHT_BOUNDS.max_nodes:
+        raise _error('BUDGET_EXCEEDED', 'execution group table exceeds the fixed run graph bound')
+    for group, maximum in node_groups.items():
+        ExecutionLimits(maximum, group=group)
     controls, declarations = {}, {}
     for node in graph.nodes:
         config = node.kernel.configuration
@@ -1166,11 +1171,11 @@ def _bind_execution_progress(graph, physical, *, node_groups):
         controls[node.occurrence_id], declarations[declaration] = (declaration, limits), limits
     if not controls:
         return physical
-    if len(node_groups) > physical.bounds.max_nodes:
+    referenced_groups = {limits.group: node_groups[limits.group]
+                         for limits in declarations.values() if limits.group is not None}
+    if len(referenced_groups) > physical.bounds.max_nodes:
         raise _error('BUDGET_EXCEEDED', 'execution groups exceed the original graph bound')
-    for group, maximum in node_groups.items():
-        ExecutionLimits(maximum, group=group)
-    document(dict(node_groups), physical.bounds.max_control_bytes)
+    document(referenced_groups, physical.bounds.max_control_bytes)
 
     stages = _stage_of_occurrence(physical.stages)
     cohorts = {stage: execution_cohort_id(group)

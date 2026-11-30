@@ -996,12 +996,8 @@ def _bind_execution_controls(capture, nodes, *, schema_only):
     from demiflow.execution.contracts.recovery_contract import identity, document
 
     bounds = capture.bounds
-    if (len(capture.control_declarations) > bounds.max_nodes
-            or len(capture.node_groups) > bounds.max_nodes
-            or len(capture.control_tokens) > bounds.max_nodes):
+    if len(capture.control_tokens) > bounds.max_nodes:
         raise _error('BUDGET_EXCEEDED', 'execution declarations exceed the original graph bound')
-    document(dict(capture.control_declarations), bounds.max_control_bytes)
-    document(dict(capture.node_groups), bounds.max_control_bytes)
     if any(index >= len(nodes) for index in capture.control_tokens):
         raise _error('INVALID_CONTRACT', 'graph adaptation removed a controlled declaration')
     limits_by_index = {}
@@ -1012,6 +1008,9 @@ def _bind_execution_controls(capture, nodes, *, schema_only):
         if limits.group is not None and limits.group not in capture.node_groups:
             raise _error('INVALID_CONTRACT', 'execution group is absent from the frozen run table')
         limits_by_index[index] = limits
+    referenced_groups = {limits.group: capture.node_groups[limits.group]
+                         for limits in limits_by_index.values() if limits.group is not None}
+    document(referenced_groups, bounds.max_control_bytes)
     if schema_only:
         return nodes, {}
 
@@ -1046,11 +1045,13 @@ def _bind_execution_controls(capture, nodes, *, schema_only):
         node = nodes[index]
         result[index] = replace(node, kernel=replace(node.kernel, configuration={
             **_plain(node.kernel.configuration), 'control_declaration_id': declaration}))
-    if len(bindings) > bounds.max_nodes:
-        raise _error('BUDGET_EXCEEDED', 'run execution declarations exceed the original graph bound')
-    document(bindings, bounds.max_control_bytes)
-    return tuple(result), {token: declaration for token, declaration in bindings.items()
-                           if token not in capture.control_declarations}
+    delta = {token: declaration for token, declaration in bindings.items()
+             if token not in capture.control_declarations}
+    # CompileInputs already freezes the run tables under their structural
+    # protocol ceiling; 01 checks the merged total against the original run.
+    # This action only owns its increment and referenced groups.
+    document(delta, bounds.max_control_bytes)
+    return tuple(result), delta
 
 
 def capture_graph(request: ActionRequest, *, bounds: Bounds, inputs=None, on_compiled=None,
