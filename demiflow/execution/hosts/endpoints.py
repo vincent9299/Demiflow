@@ -144,10 +144,49 @@ class _EndpointBase:
         self._last_released_work = None
         self._work_started = False
         self._pending_work_send = None
+        self._transport_endpoint = None
+        self._transport_readers = {}
 
     @property
     def worker_identity(self) -> tuple[str, str]:
         return self._allocation_id, self._boot_id
+
+    def _transport_rpc(self, command, *, deadline):
+        raise NotImplementedError('the actual host control transport must acknowledge installation')
+
+    def _transport_command(self, command, *, deadline_ms):
+        """Use the original authenticated connection and a single absolute deadline."""
+        from demiflow.execution.contracts.transport import (
+            decode_transport_binding, decode_transport_instance_command)
+        from demiflow.execution.contracts.recovery_contract import document
+        if not self._activated or self._closed_flag or self._cleanup_completed:
+            raise DataflowError('FENCED', 'transport control requires an active original physical shell')
+        if type(deadline_ms) is not int or deadline_ms <= 0:
+            raise DataflowError('DEADLINE_EXCEEDED', 'transport control has no remaining deadline')
+        deadline = time.monotonic() + deadline_ms / 1000
+        if command.get('kind') == 'bind_transport':
+            decode_transport_binding(command)
+        else:
+            decode_transport_instance_command(command)
+        document(command, self._services.bounds.max_control_bytes)
+        self.flush_business()
+        return self._transport_rpc(command, deadline=deadline)
+
+    def bind_transport(self, producer, receiver, *, shared_allowed, routes=(), deadline_ms):
+        """Install one observed endpoint/pair and return only after actual acceptance."""
+        from demiflow.execution.contracts.transport import endpoint_document
+        from demiflow.execution.contracts.recovery_contract import identity
+        from demiflow.execution.contracts.dataflow import thaw_json
+        if self.worker_identity not in ((producer.allocation_id, producer.boot_id),
+                (receiver.allocation_id, receiver.boot_id) if receiver is not None else (None, None)):
+            raise DataflowError('FENCED', 'transport installation names another physical worker')
+        body = {'producer': endpoint_document(producer),
+                'receiver': endpoint_document(receiver) if receiver is not None else None,
+                'shared_allowed': shared_allowed, 'routes': [thaw_json(route) for route in routes]}
+        operation = identity(['transport-bind-v1', self._assignment.attempt,
+                              self._allocation_id, self._boot_id, body])
+        self._transport_command({'kind': 'bind_transport', 'operation_id': operation, **body},
+                                deadline_ms=deadline_ms)
 
     @property
     def logical_worker_identity(self):
@@ -421,7 +460,8 @@ class _EndpointBase:
 
     def _early_event(self, event):
         self._check_event_identity(event)
-        if event.kind in ("ready", "work_started", "work_finished", "work_released", "data", "ack", "idle", "terminal", "eoi", "cut", "failure", "closed", "progress", "checkpoint_wait"):
+        from demiflow.execution.contracts.dataflow_kinds import EXECUTION_SHARE_EVENTS
+        if event.kind in EXECUTION_SHARE_EVENTS or event.kind in ("ready", "work_started", "work_finished", "work_released", "data", "ack", "idle", "terminal", "eoi", "cut", "failure", "closed", "progress", "checkpoint_wait"):
             if len(self._events) >= self._services.bounds.max_pending_events:
                 raise DataflowError("BUDGET_EXCEEDED", "activation event queue exceeds bound")
             self._events.append(event)
@@ -525,6 +565,42 @@ class LocalHostEndpoint(_EndpointBase):
 
         _send_encoded_messages(self._sock, (raw for _, raw in frames))
 
+    def _transport_rpc(self, command, *, deadline):
+        self._write_process_control({'type': 'dataflow_command', 'command': command}, deadline=deadline)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise DataflowError('UNKNOWN_EFFECT', 'transport installation reply was not confirmed')
+            self._deliver_pending_journal_replies()
+            messages = self._read_control(max_messages=self._services.bounds.max_pending_events,
+                                           deadline=deadline)
+            if messages is None:
+                raise DataflowError('UNKNOWN_EFFECT', 'worker closed before transport acknowledgement')
+            response = None
+            for message in messages:
+                if message.get('response_to') == command['operation_id']:
+                    if response is not None:
+                        raise DataflowError('INVALID_CONTRACT', 'duplicate transport response in one frame batch')
+                    response = message
+                elif message.get('type') == 'worker_event':
+                    self._early_event(_event_from_dict(message['event'], bounds=self._services.bounds))
+                elif message.get('kind') in ('Register', 'Ready', 'Heartbeat'):
+                    self._model.handle(message, now_ms=int(time.time() * 1000))
+                elif message.get('response_to') is not None:
+                    raise DataflowError('FENCED', 'transport reply belongs to another original command')
+            if response is not None:
+                if 'error' in response:
+                    from demiflow.execution.contracts.dataflow_failures import restore_failure
+                    raise restore_failure(response['error'])
+                field = 'transport_bound' if command['kind'] == 'bind_transport' else 'transport_probe'
+                if set(response) != {'response_to', field}:
+                    raise DataflowError('INVALID_CONTRACT', 'transport acknowledgement has unexpected fields')
+                if field == 'transport_bound' and response[field] is not True:
+                    raise DataflowError('UNKNOWN_EFFECT', 'transport binding was not installed')
+                return response[field]
+            if not messages:
+                self._wait_for_process_control(remaining)
+
     def activate(self, assignment: "WorkerAssignment") -> None:
         if self._assignment != assignment:
             raise DataflowError("FENCED", "worker assignment was not staged before allocation")
@@ -582,8 +658,15 @@ class LocalHostEndpoint(_EndpointBase):
 
     def _write_process_control(self, message, *, deadline):
         from demiflow.execution.hosts.worker_bootstrap import send_message
-
-        send_message(self._sock, message)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise DataflowError('DEADLINE_EXCEEDED', 'worker control send deadline expired')
+        original = self._sock.gettimeout()
+        self._sock.settimeout(remaining if original is None else min(remaining, original))
+        try:
+            send_message(self._sock, message)
+        finally:
+            self._sock.settimeout(original)
 
     def _wait_for_process_control(self, remaining):
         import select
@@ -836,6 +919,13 @@ class RayHostEndpoint(_EndpointBase):
         self._pending_pull = None
         self._pull_limit = 0
         self._pull_started = 0.0
+
+    def _transport_rpc(self, command, *, deadline):
+        pending = self._connector._actor(self._allocation_id).receive.remote(command)
+        try:
+            return ray.get(pending, timeout=max(.001, deadline - time.monotonic()))
+        except (RayActorError, GetTimeoutError) as error:
+            raise DataflowError('UNKNOWN_EFFECT', 'Ray transport installation is not confirmed') from error
 
     def _pull_ready(self, *, limit, wait_s=0.0, start=True):
         """One bounded, non-retried mailbox read shared by pump and K3.

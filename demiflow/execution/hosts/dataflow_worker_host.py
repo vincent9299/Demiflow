@@ -181,9 +181,9 @@ class HostedDataflowWorker:
     def receive(self, command):
         if command.get('kind') == 'assign_work':
             with self._allocation_context():
-                self._runtime.receive(command)
+                return self._runtime.receive(command)
         else:
-            self._runtime.receive(command)
+            return self._runtime.receive(command)
 
     def receive_many(self, commands):
         """One transport RPC; every original command retains its own receive."""

@@ -176,6 +176,14 @@ class ThreadHostEndpoint(_EndpointBase):
         super().__init__(lease, services=services)
         self._argv = (sys.executable, '-B', '-m', 'demiflow.execution.hosts.dataflow_worker_host')
 
+    def _transport_rpc(self, command, *, deadline):
+        host = self._connector._host(self._allocation_id)
+        if host is None or not host.assigned():
+            raise DataflowError('FENCED', 'transport installation requires the original assigned thread host')
+        if time.monotonic() >= deadline:
+            raise DataflowError('DEADLINE_EXCEEDED', 'thread transport installation deadline expired')
+        return host.receive(command)
+
     def activate(self, assignment):
         from demiflow.execution.contracts.worker import make_worker_control_assignment
         if self._assignment != assignment:
