@@ -66,12 +66,19 @@ def _lease_matches(action: "RunAction", event: WorkerEvent) -> None:
 class DriverJournalService:
     """Bounded driver-side journal authority (H001-H004, H036, H056, H066-H069, H075)."""
 
-    def __init__(self, action: "RunAction", *, store: "ArtifactStore", bounds: "Bounds"):
+    def __init__(self, action: "RunAction", *, store: "ArtifactStore", bounds: "Bounds", request_shares=None):
         self._action = action
         self._store = store
         self._bounds = bounds
         self._journal = action.context.journal
         self._fence = action.context.fence
+        if request_shares is not None:
+            from demiflow.execution.journal.request_shares import RequestShareState
+            if (type(request_shares) is not RequestShareState
+                    or (request_shares.run_id, request_shares.quota_epoch, request_shares.fence)
+                    != (action.context.ref.run_id, action.context.attempt, self._fence)):
+                raise DataflowError('FENCED', 'Request share authority does not belong to this run owner')
+        self._request_shares = request_shares
         self._queue: queue.Queue = queue.Queue(maxsize=max(1, bounds.max_pending_events))
         self._inflight: dict[str, WorkerEvent] = {}
         self._completed: list[CompletedControl] = []
@@ -192,7 +199,43 @@ class DriverJournalService:
                              (lease.allocation_id,)).fetchone()
         if row is None or row[0] != 'CONFIRMED':
             raise DataflowError('INVALID_CONTRACT', 'Worker cleanup is not confirmed')
-        self._forget_worker(lease)
+        if self._forget_worker(lease) and self._request_shares is not None:
+            self._request_shares.confirm_holder_exit((lease.allocation_id, lease.boot_id))
+
+    def _request_share_worker(self, binding, *, admit):
+        from demiflow.execution.contracts.request_shares import RequestSenderBinding
+
+        if self._request_shares is None:
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'This run has no request share authority')
+        if (self._closed or type(binding) is not RequestSenderBinding or binding.action_id != self._action.action_id
+                or binding.work_id is None):
+            raise DataflowError('FENCED', 'Request sender has no current action or work binding')
+        lease = self._leases.get(binding.holder[0])
+        if lease is None or lease.boot_id != binding.holder[1] or (admit and lease.expires_at_ms <= _now_ms()):
+            raise DataflowError('FENCED', 'Request sender has no current worker birth')
+        self._check_grant()
+        return self._request_shares
+
+    def bind_request_sender(self, binding):
+        """Register an in-process sender binding from the already authenticated work authority."""
+        self._request_share_worker(binding, admit=True).register_sender(binding)
+
+    def request_share(self, binding, command):
+        from demiflow.execution.contracts.request_shares import RequestShareReturn
+
+        return self._request_share_worker(binding, admit=type(command) is not RequestShareReturn
+                                          ).dispatch_authenticated(binding, command)
+
+    def poll_request_share_reclaims(self, *, max_replies):
+        if self._request_shares is None or self._closed:
+            return ()
+        self._check_grant()
+        return self._request_shares.poll_reclaims(max_replies=max_replies, action_id=self._action.action_id)
+
+    def next_request_share_wakeup(self):
+        if self._request_shares is None or self._closed:
+            return None
+        return self._request_shares.next_wakeup(action_id=self._action.action_id)
 
     def discard_prepared_worker(self, lease):
         """Drop a staged grant only before submission or after confirmed exit."""
@@ -223,6 +266,7 @@ class DriverJournalService:
                 if bound == owner:
                     self._native_reserve_owners.pop(operation, None)
                     self._native_reserve_replies.pop(operation, None)
+            return True
 
     def renew_worker(self, lease):
         self._check_grant()
