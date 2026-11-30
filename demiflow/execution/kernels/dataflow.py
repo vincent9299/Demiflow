@@ -135,6 +135,43 @@ def _output_record(
     )
 
 
+def invocation_output_bound(spec: KernelSpec, *, bounds, input_rows=1):
+    """Whole invocation (rows, encoded payload bytes), without calling user code.
+
+    This describes the actual branches below, not a resident output slot or a
+    sampled cardinality. Zero in the cumulative output limits means unlimited.
+    Finite algorithms have a different, per-row streaming budget and therefore
+    do not acquire a whole invocation proof from this function.
+    """
+    if type(input_rows) is not int or input_rows <= 0:
+        raise _err('INVALID_CONTRACT', 'An invocation bound needs its complete positive input membership')
+    if any(port.requirement != 'incremental' for port in spec.inputs):
+        return None
+    kind, cfg = spec.kind, spec.configuration
+    if cfg.get('completion_barrier') == 'ordered_fixed_write':
+        return input_rows, input_rows * bounds.max_row_bytes
+    scalar = kind in ('FilterOp', 'LimitOp', 'RandomSampleOp', 'SelectColumnsOp',
+                      'DropColumnsOp', 'RenameColumnsOp', 'AddColumnOp')
+    scalar = scalar or kind in ('MapOp', 'BoundMapOp') and (
+        not cfg.get('streaming_map') or cfg.get('row_result') == 'mapping')
+    if scalar:
+        # These paths preserve or construct one bounded Record. They do not
+        # all call _OutputBudget, so a smaller spec.output_bound_bytes is not a
+        # substitute for the max_row_bytes actually enforced on that Record.
+        return (1, bounds.max_row_bytes) if input_rows == 1 else None
+    unary = kind in ('FlatMapOp', 'MapOp', 'BoundMapOp', 'AsyncMapOp', 'DeduplicateOp',
+        'AgentMapOp', 'OperatorLLMMapOp', 'prompt', 'agent', 'fetch', 'document',
+        'VectorSearchOp', 'SearchWebOp', 'RegisterDocumentsOp', 'ReadDocumentsOp')
+    batch = kind in ('MapBatchesOp', 'BatchMapOp', 'embedding', 'EmbeddingMapOp',
+                     'RegisterDocumentsBatchOp', 'SaveLanceOp')
+    if not (batch or unary and input_rows == 1):
+        return None
+    rows, size = bounds.max_output_rows, spec.output_bound_bytes
+    if rows <= 0 or size <= 0:
+        return None
+    return rows, min(size, rows * bounds.max_row_bytes)
+
+
 class _OutputBudget:
     """Pre-yield output row/byte admission; never truncates (C06)."""
 
