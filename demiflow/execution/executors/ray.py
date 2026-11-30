@@ -48,7 +48,7 @@ class RayDatasetExecutor(DatasetExecutor):
         self._closed = False
 
     def operator_llm_usage(self) -> dict[str, int]:
-        from demiflow.execution.journal.dataflow_usage import executor_prompt_usage
+        from demiflow.execution.executors.observations import executor_prompt_usage
         return executor_prompt_usage(self)
 
     def plan(

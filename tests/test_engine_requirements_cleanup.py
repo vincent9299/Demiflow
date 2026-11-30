@@ -1,4 +1,4 @@
-"""Counter-examples for the engine clean-up: per-request executor, verified source
+"""Counter-examples for the engine clean-up: per-request execution inputs, verified source
 snapshots for key exclusion, the retired Lance checkpoint entry, and the removed
 queue forwarding."""
 import inspect
@@ -9,6 +9,7 @@ import pyarrow as pa
 import pytest
 
 from demiflow import data
+from demiflow.execution.executors.dataflow_api import action_execution_inputs
 from demiflow.execution.compiler_support.dataflow_compile_inputs import compile_inputs
 from demiflow.execution.contracts.dataflow import ActionRequest, RuntimeServices, SourceSnapshot
 from demiflow.execution.contracts.dataflow_errors import DataflowError
@@ -19,14 +20,14 @@ from demiflow.execution.pipeline.run_context import RunContext
 def _request(action, executor):
     dataset = data.from_items([{'x': 1}])
     return ActionRequest(kind='take', source=dataset._source, plan=dataset._plan, arguments={'limit': 1},
-                         sink=None, programs=(), provider='local', action=action, executor=executor)
+                         sink=None, programs=(), provider='local', action=action, execution=action_execution_inputs(executor))
 
 
 def _executor(batch_rows):
     return SimpleNamespace(_local_kernel=SimpleNamespace(batch_rows=batch_rows, partitions=None), _block_size=None)
 
 
-def test_two_requests_under_one_action_keep_their_own_executor():
+def test_two_requests_under_one_action_keep_their_own_execution_inputs():
     action = type('Action', (), {'action_id': 'shared'})()
     first = _request(action, _executor(128))
     second = _request(action, _executor(1024))
