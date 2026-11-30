@@ -194,6 +194,7 @@ class _AuthenticatedCsvInput(io.RawIOBase):
         self._stream = stream
         self._block = b''
         self._position = 0
+        self._consumed_digest = hashlib.sha256()
         available = resident - bounds.max_row_bytes
         self._block_bytes = min(1024 * 1024, bounds.max_batch_bytes, available // 16)
         index_memory = min(64 * 1024, bounds.max_control_bytes, available // 16)
@@ -221,7 +222,8 @@ class _AuthenticatedCsvInput(io.RawIOBase):
                 if size > file_size:
                     raise DataflowError('SOURCE_CHANGED', f'CSV source file changed: {stream.name}')
                 digest.update(chunk)
-                self._fingerprints.write(hashlib.sha256(chunk).digest())
+                # Save cumulative boundary proofs while hashing the file once.
+                self._fingerprints.write(digest.digest())
                 del chunk
             if size != file_size:
                 raise DataflowError('SOURCE_CHANGED', f'CSV source file changed: {stream.name}')
@@ -249,7 +251,8 @@ class _AuthenticatedCsvInput(io.RawIOBase):
             chunk = self._stream.read(self._block_bytes if token else 1)
             if not token and not chunk:
                 return 0
-            if not token or hashlib.sha256(chunk).digest() != token:
+            self._consumed_digest.update(chunk)
+            if not token or self._consumed_digest.digest() != token:
                 raise DataflowError('SOURCE_CHANGED', f'CSV source file changed: {self._stream.name}')
             self._block = chunk
         count = min(len(target), len(self._block) - self._position)
