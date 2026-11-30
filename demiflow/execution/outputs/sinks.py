@@ -58,7 +58,7 @@ def describe_target(target, *, mode: str, commit_scope: str) -> Mapping:
         # Such a sink may prove a particular receipt under the formal
         # protocol. Its Python declarations do not prove backend guarantees.
         modes = ('write',)
-    scopes = ('whole',)
+    scopes = ('whole', 'batch') if type(target) is LanceWriteSpec and mode != 'merge' else ('whole',)
     if mode not in modes or commit_scope not in scopes:
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Write mode or commit scope is not supported by this target',
                             context={'mode': mode, 'commit_scope': commit_scope})

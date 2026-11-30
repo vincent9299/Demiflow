@@ -1045,7 +1045,8 @@ def bind_batch_contracts(service, graph, physical):
         'max_batch':int(node.kernel.configuration.get('batch_size') or node.kernel.configuration.get('max_batch')
                         or node.kernel.configuration.get('default_batch_size') or 256),
         'partitions':tuple(stage.partitions)}
-        for node in graph.nodes if node.kernel.kind in KINDS
+        for node in graph.nodes if (node.kernel.kind in KINDS
+            or node.kernel.configuration.get('completion_barrier') == 'ordered_fixed_write')
         for stage in physical.stages if node.occurrence_id in stage.occurrences}
 
 def batch_membership_request(service,command,record):

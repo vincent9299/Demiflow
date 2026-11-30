@@ -1,0 +1,244 @@
+"""Ordered graph write batches using the original journal and target CAS."""
+from dataclasses import asdict, replace
+
+from demiflow.execution.contracts.dataflow import ArtifactRef, NativeJournalReply
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.recovery_contract import SourcePosition, UnresolvedCommit, document, identity
+from demiflow.execution.storage.segments import MATERIAL_RECORDS_MEDIA, RECORDS_MEDIA
+
+BATCH_SCHEMA = 'demiflow.write-batch.v1'
+_FIELDS = {'schema', 'finish', 'rows', 'data_ref'}
+
+
+def spool_batch(records, *, services, finish):
+    """Persist original record frames, with no row conversion at the worker."""
+    from demiflow.execution.contracts.dataflow import stage_resident_bytes
+    from demiflow.execution.contracts.record_codec import frame_parts, retained_record_bytes
+
+    bounds = services.bounds
+    resident = stage_resident_bytes(services.assignment)
+    retained = sum(retained_record_bytes(record, bounds) for record in records)
+
+    def chunks():
+        for record in records:
+            services.check_stop()
+            _, parts = frame_parts(record, bounds, retained=retained, resident_bytes=resident)
+            try:
+                yield from parts
+            finally:
+                parts.close()
+
+    ref = None
+    if records:
+        media = MATERIAL_RECORDS_MEDIA if any(record.material_refs for record in records) else RECORDS_MEDIA
+        ref = services.store.put(chunks(), max_bytes=bounds.max_batch_bytes, media_type=media)
+    raw = document(dict(schema=BATCH_SCHEMA, finish=finish, rows=len(records),
+                        data_ref=asdict(ref) if ref is not None else None), bounds.max_control_bytes)
+    return services.store.put(iter((raw,)), max_bytes=len(raw), media_type='application/json')
+
+
+class GraphWriteBatches:
+    """Only original sealed membership and receipts choose the next CAS."""
+    def __init__(self, service, node, stage, edge):
+        from .lance_sink import spec_from_identity
+        from demiflow.execution.contracts.dataflow import thaw_json
+
+        self.service, self.node, self.stage, self.edge = service, node, stage, edge
+        self.target = spec_from_identity(thaw_json(node.kernel.configuration['target']))
+        self.run, self.action = service.run, service.action
+        self.store, self.bounds = service.store, service.bounds
+        self.producer_eoi = set()
+
+    def observe_eoi(self, edge, producer):
+        if edge == self.edge:
+            self.producer_eoi.add(producer)
+
+    def _input(self, body, ref):
+        import json
+
+        if ref.media_type != 'application/json' or ref.size_bytes > 2048:
+            raise DataflowError('INVALID_CONTRACT', 'Invalid original write batch manifest reference')
+        batch = json.loads(b''.join(self.store.read(ref, max_bytes=2048)))
+        if (type(batch) is not dict or set(batch) != _FIELDS or batch['schema'] != BATCH_SCHEMA
+                or type(batch['finish']) is not bool or type(batch['rows']) is not int
+                or not 0 <= batch['rows'] <= self.node.kernel.configuration['batch_size']
+                or batch['finish'] != (batch['rows'] == 0)
+                or batch['finish'] != (batch['data_ref'] is None)):
+            raise DataflowError('INVALID_CONTRACT', 'Write batch manifest differs from its closed scope')
+        if batch['finish']:
+            if not set(self.edge.producer_partitions) <= self.producer_eoi:
+                raise DataflowError('FENCED', 'Batch finish requires the original input EOI')
+        else:
+            self._verify_members(body, batch)
+        return batch
+
+    def _verify_members(self, body, batch):
+        from demiflow.execution.contracts.dataflow_kinds import NATIVE_BATCH_SCHEMA
+        from demiflow.execution.contracts.record_codec import decode_document, decode_frame, line_limit, read_chunk_bytes
+        from demiflow.execution.kernels.batch_membership import member
+        from demiflow.execution.storage.gc import validate_material_closure
+        from demiflow.execution.storage.streams import frame_stream
+
+        key = identity([NATIVE_BATCH_SCHEMA, self.action.action_id, self.node.occurrence_id,
+                        body['partition'], body['ordinal']])
+        binding = self.run.journal.source_binding(key)
+        if binding is None or binding['schema'] != NATIVE_BATCH_SCHEMA or len(binding['members']) != batch['rows']:
+            raise DataflowError('FENCED', 'Write batch has no original fixed membership')
+        ref = ArtifactRef(**batch['data_ref'])
+        if ref.media_type not in (RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA) or ref.size_bytes > self.bounds.max_batch_bytes:
+            raise DataflowError('INVALID_CONTRACT', 'Write batch data escaped its sealed batch byte limit')
+        chunks = self.store.read(ref, max_bytes=self.bounds.max_batch_bytes, chunk_bytes=read_chunk_bytes(self.bounds))
+        stream = frame_stream(chunks, self.bounds)
+        try:
+            for expected in binding['members']:
+                self.run.check_stop()
+                line = stream.readline(line_limit(self.bounds))
+                raw, item = decode_frame(line, self.bounds, retained=stream.buffered_bytes)
+                del line
+                row = decode_document(raw, record_id=item['record_id'], sequence=item['sequence'],
+                                      bounds=self.bounds, retained=stream.buffered_bytes)
+                if member(row, self.bounds) != expected:
+                    raise DataflowError('INCOMPATIBLE_HISTORY', 'Write batch changed original members or bytes')
+            if stream.readline(line_limit(self.bounds)):
+                raise DataflowError('INVALID_CONTRACT', 'Write batch contains unbound members')
+        finally:
+            stream.close()
+        validate_material_closure(self.run, self.bounds, (ref,))
+
+    def _effect(self, body, batch):
+        from .write_operator import write_scope_id
+        from demiflow.lance.storage import open_lance_dataset, require_compatible_schema
+
+        ordinal = body['ordinal']
+        if ordinal:
+            previous = write_scope_id(self.action.action_id, self.node.occurrence_id,
+                                      body['work_id'], ordinal - 1)
+            fact = self.run.journal.latest_execution_commit(previous)
+            if fact is None or fact['status'] != 'acked':
+                raise DataflowError('FENCED', 'Previous fixed write batch is unconfirmed')
+            native = fact['receipts'][self.node.occurrence_id]['data']['native']
+            if native is None:
+                raise DataflowError('FENCED', 'A completed batch writer cannot admit another batch')
+            data = native['data']
+            base = data.get('committed_version')
+            if type(base) is not int or data.get('uri') != self.target.uri:
+                raise DataflowError('FENCED', 'Previous batch has no original target version')
+            if batch['finish']:
+                return None, dict(uri=self.target.uri, version=base), (previous, fact['commit_id'])
+            return replace(self.target, mode='append', expected_version=base), None, (previous, fact['commit_id'])
+        if self.target.expected_version is not None:
+            baseline = open_lance_dataset(self.target.uri, None)
+            if baseline.version != self.target.expected_version:
+                raise DataflowError('UNKNOWN_EFFECT', 'Original fixed Lance batch target version changed')
+            require_compatible_schema(self.target.schema, baseline.schema)
+            if batch['finish'] and self.target.mode == 'append':
+                return None, dict(uri=self.target.uri, version=baseline.version), None
+        return self.target, None, None
+
+    def _adapter(self, declaration, scope_id):
+        from .lance_sink import _BatchSink
+        from demiflow.execution.pipeline.run_context import RunAction
+
+        scope = RunAction(self.run, scope_id, declaration)
+        return scope, _BatchSink(scope, declaration)
+
+    def request(self, command, body, ref):
+        from .sinks import publication_blocks
+        from demiflow.execution.checkpoint.commit import CommitCoordinator
+        from demiflow.execution.journal.dataflow_stage_facts import stream_scope
+        from demiflow.execution.pipeline.run_context import payload_scope
+        from demiflow.execution.seal.program_identity import describe
+
+        operation = command.operation_id
+        sink_id = self.node.occurrence_id
+        existing = stream_scope(self.run.journal, self.action.action_id, operation)
+        if existing is None:
+            batch = self._input(body, ref)
+            spec, reference, previous = self._effect(body, batch)
+            no_effect = None
+            if spec is None:
+                parent_scope, parent_commit = previous if previous is not None else (None, None)
+                no_effect = dict(reason='finish', previous_scope_key=parent_scope,
+                    previous_commit_id=parent_commit, previous_sink_id=sink_id if parent_scope is not None else None)
+            effective = spec or self.target
+            declaration = dict(schema=body['schema'], node_id=sink_id, sink_id=sink_id, request=body,
+                request_key=command.request_key, target=describe(effective),
+                write_options=dict(mode=effective.mode, commit_scope='batch', request_policy=None),
+                reference=reference, previous_scope=previous, no_effect=no_effect, batch=batch)
+            self.run.journal.bind_commit_scope(self.run.fence, operation, self.action.action_id, declaration)
+        else:
+            if existing['request_key'] != command.request_key or existing['request'] != body:
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'Write batch does not match its original scope')
+            declaration = existing
+            batch = declaration['batch']
+        scope, sink = self._adapter(declaration, operation)
+        coordinator = CommitCoordinator(scope)
+        bounds = self.bounds
+        limits = dict(memory_bytes=bounds.max_resident_bytes,
+                      max_row_bytes=bounds.max_row_bytes, max_batch_bytes=bounds.max_batch_bytes)
+        with payload_scope(self.run, None, owner_limits=limits):
+            fact = self.run.journal.latest_execution_commit(operation)
+            if fact is not None and fact['status'] != 'pending':
+                fact, = coordinator.recover({sink_id: sink})
+            else:
+                target = batch['data_ref']
+                manifest = dict(partitions=[] if target is None else [
+                    dict(partition_id=body['partition'], data_ref=target,
+                         rows=batch['rows'], bytes=target['size_bytes'])], total_rows=batch['rows'],
+                    total_bytes=0 if target is None else target['size_bytes'], columns=None)
+                blocks = publication_blocks(manifest, store=self.store, bounds=bounds,
+                    batch_rows=self.run.limits['batch_rows'], publication_workspace=bounds.max_resident_bytes,
+                    publication_metadata=True)
+                try:
+                    fact = coordinator.commit(1, outputs={sink_id: (sink, blocks)},
+                                             position=SourcePosition(body['work_id'], body['ordinal'] + 1))
+                finally:
+                    blocks.close()
+        if fact['status'] != 'acked':
+            raise UnresolvedCommit('Original batch write has no ACKed scope')
+        return NativeJournalReply(operation, {'status': 'acked', 'receipt': fact['receipts'][sink_id]}, None)
+
+    def verify_recovery(self, image):
+        """Admit only the parent cut which proves the original emitted batch prefix."""
+        from .write_operator import WRITE_SCHEMA
+        from demiflow.execution.checkpoint.commit import CommitCoordinator
+        from demiflow.execution.contracts import state_codec
+        from demiflow.execution.contracts.dataflow_codec import compute_participant_id
+        from demiflow.execution.journal.dataflow_stage_facts import stream_scopes
+        from demiflow.execution.storage.streams import read_kernel_image
+
+        if not self.action.replaying or image is not None and image.cut.final:
+            return
+        occurrence = self.node.occurrence_id
+        highest = -1
+        for scope, declaration in stream_scopes(self.run.journal, self.run.fence, self.action.action_id,
+                occurrence, max_commits=self.run.limits['max_commits'], max_control_bytes=self.bounds.max_control_bytes,
+                schema=WRITE_SCHEMA, write_scope='batch'):
+            self.run.check_stop()
+            fact = self.run.journal.latest_execution_commit(scope)
+            ordinal = declaration['request']['ordinal']
+            if fact is not None and fact['status'] != 'acked' and fact['prepared'] is not None:
+                own, sink = self._adapter(declaration, scope)
+                try:
+                    sink.inspect(fact['prepared']['sinks'][sink.sink_id],
+                                 CommitCoordinator(own)._context(fact['commit_id']))
+                except UnresolvedCommit as exc:
+                    raise DataflowError('UNKNOWN_EFFECT', 'Cannot establish original prepared batch write') from exc
+            if (fact is None or fact['status'] != 'acked' or declaration['batch']['finish']
+                    or ordinal != highest + 1):
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'Original batch effect lacks a recoverable output frontier')
+            highest = ordinal
+        if highest == -1:
+            return
+        partition, = self.stage.partitions
+        participant = compute_participant_id(self.stage.stage_id, partition)
+        ref = next((cut.operator_states.get(occurrence) for cut in image.contributions
+                    if cut.participant_id == participant), None) if image else None
+        if ref is not None:
+            raw = read_kernel_image(self.store, ref, self.bounds, occurrence=occurrence, partition=partition)
+            state = state_codec.loads(raw, max_bytes=self.bounds.max_state_bytes)
+            if (type(state) is dict and state.get('schema_version') == 'demiflow-kernel-image-v3'
+                    and state.get('occurrence_id') == occurrence and state.get('partition_id') == partition
+                    and state.get('batch_ordinal') == highest + 1):
+                return
+        raise DataflowError('INCOMPATIBLE_HISTORY', 'No original recovery cut covers the confirmed write batches')

@@ -105,7 +105,8 @@ def iter_native_stage_commits(journal, directory, *, parents, report_digest):
                     yield fact
 
 
-def stream_scopes(journal, fence, action_id, node, *, max_commits, max_control_bytes):
+def stream_scopes(journal, fence, action_id, node, *, max_commits, max_control_bytes,
+                  schema=_NATIVE, write_scope=None):
     # The original table remains the authority. Its expression index orders
     # bounded pages without materializing every saved request in Python.
     with journal._connection() as db:
@@ -115,14 +116,16 @@ def stream_scopes(journal, fence, action_id, node, *, max_commits, max_control_b
     with journal.execution_guard(fence) as db:
         db.execute('CREATE INDEX IF NOT EXISTS runtime_stream_lance_order ON runtime_commit_scopes '
                    '(parent_action_id,'+owner+','+ordinal+',scope_id)')
+    predicate = '' if write_scope is None else "AND json_extract(declaration,'$.request.scope')=? "
+    values = () if write_scope is None else (write_scope,)
     previous=(-1,'');count=0
     while True:
         with journal._connection() as db:
             row=db.execute('SELECT scope_id,declaration,'+ordinal+' FROM runtime_commit_scopes '
-                'WHERE parent_action_id=? AND '+owner+"=? AND json_extract(declaration,'$.schema')=? "
+                'WHERE parent_action_id=? AND '+owner+"=? AND json_extract(declaration,'$.schema')=? " + predicate +
                 'AND ('+ordinal+'>? OR ('+ordinal+'=? AND scope_id>?)) '
                 'ORDER BY '+ordinal+',scope_id LIMIT 1',
-                (action_id,node,_NATIVE,previous[0],previous[0],previous[1])).fetchone()
+                (action_id,node,schema,*values,previous[0],previous[0],previous[1])).fetchone()
         if row is None:return
         key,raw,current=row;count+=1
         if (type(current) is not int or current<0 or count>max_commits
