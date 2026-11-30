@@ -174,6 +174,85 @@ def verify_finite_manifest(*, spec, producer_partition, manifest_ref, total_fram
     return FiniteManifestProof(manifest_ref,total_frames,MappingProxyType(counts),MappingProxyType(selected))
 
 
+def _verify_complete_members(members, *, spec, store, bounds, frame_call=None):
+    """Validate original success facts and authenticate their complete bodies."""
+    for member in members.values():
+        if (member.partition_id not in spec.producer_partitions
+                or member.generation != spec.route_epoch or member.status != 'succeeded'):
+            _fail('finite producer completion differs from its sealed member/generation', 'FENCED')
+        total = member.last_sequence + 1
+        verify_finite_manifest(spec=spec, producer_partition=member.partition_id,
+            manifest_ref=member.manifest_ref, total_frames=total,
+            selections={target: ([[0, total]] if total else [])
+                for target in exchange_stream_targets(spec, member.partition_id)},
+            store=store, bounds=bounds, frame_call=frame_call)
+
+
+def project_finite_completion_coverage(*, spec, partition, channel_state,
+        consumed_positions=None, store, bounds, frame_call=None):
+    """Project actual full finite processing before WorkCompletion exists.
+
+    The channel owner supplies its original successful producer completion or
+    received scope seal. For a consumer, 09 additionally supplies its original
+    consumed global-frame cursors after business/borrow exit. Adoption, routing
+    counters, input_satisfied and a closed edge alone prove no processing.
+    A partial cursor returns CAPACITY_PENDING; it is never advanced here.
+
+    This function reads/authenticates the original manifests but publishes no
+    material, completion, receipt or EOI. The returned value uses the existing
+    completion_coverage format and still needs the caller's work/epoch proof.
+    """
+    from .dataflow_state import ChannelSetState
+    from .dataflow_channels import read_finite_seal_members
+    from .completion_coverage import validate_completion_coverage
+    from .streams import exchange_stream_producers
+    if (spec.mode != 'finite_sealed' or type(channel_state) is not ChannelSetState
+            or channel_state.spec(spec.channel_id) != spec
+            or partition not in (*spec.producer_partitions, *spec.consumer_partitions)):
+        _fail('completion projection differs from its original finite owner', 'FENCED')
+    members, directions = {}, {}
+    if partition in spec.producer_partitions:
+        own = channel_state.completions(spec.channel_id).get(partition)
+        if own is None:
+            _fail('finite output lacks its original successful producer', 'CAPACITY_PENDING')
+        members[partition] = own
+        directions['outputs'] = [(partition, target) for target in exchange_stream_targets(spec, partition)]
+    if partition in spec.consumer_partitions:
+        seal = channel_state.seal_ref(spec.channel_id)
+        if seal is None:
+            _fail('finite input lacks its original complete seal', 'CAPACITY_PENDING')
+        sealed = read_finite_seal_members(seal, spec=spec, store=store, bounds=bounds, frame_call=frame_call)
+        by_producer = {member.partition_id: member for member in sealed}
+        reachable = exchange_stream_producers(spec, partition)
+        if consumed_positions is None:
+            _fail('finite input has no original consumed frame cursors', 'CAPACITY_PENDING')
+        if not isinstance(consumed_positions, Mapping) or set(consumed_positions) != set(reachable):
+            _fail('finite consumed cursors differ from sealed reachable producers', 'FENCED')
+        for producer in reachable:
+            total = by_producer[producer].last_sequence + 1
+            position = consumed_positions[producer]
+            if type(position) is not int or not 0 <= position <= total:
+                _fail('finite consumed cursor exceeds its original manifest', 'FENCED')
+            if position != total:
+                _fail('finite input is adopted but not completely processed', 'CAPACITY_PENDING')
+        for producer, member in by_producer.items():
+            if producer in members and members[producer] != member:
+                _fail('one channel changes its original producer manifest', 'FENCED')
+            members[producer] = member
+        directions['inputs'] = [(producer, partition) for producer in reachable]
+    _verify_complete_members(members, spec=spec, store=store, bounds=bounds, frame_call=frame_call)
+    result = dict(inputs=[], outputs=[], prefix=dict(inputs=[], outputs=[], output_positions=[]))
+    for direction, pairs in directions.items():
+        for producer, target in pairs:
+            member = members[producer]
+            total = member.last_sequence + 1
+            result[direction].append(dict(stream=dict(kind='edge', edge_id=spec.edge_id,
+                producer_partition=producer, target_partition=target, route_epoch=spec.route_epoch),
+                coverage=dict(kind='finite', manifest_ref=asdict(member.manifest_ref),
+                              ranges=[[0, total]] if total else [])))
+    return validate_completion_coverage(result, spec=spec, partition=partition, bounds=bounds)
+
+
 def project_completed_streams(completion, *, physical, store, bounds, frame_call=None):
     """Read exact completed channel ranges for gap consumers; never fake capture.
 
@@ -216,11 +295,7 @@ def project_completed_streams(completion, *, physical, store, bounds, frame_call
                 members[member.partition_id] = member
             directions['inputs'] = [(producer,completion.partition_id)
                 for producer in exchange_stream_producers(spec,completion.partition_id)]
-        for member in members.values():
-            total = member.last_sequence + 1
-            verify_finite_manifest(spec=spec,producer_partition=member.partition_id,manifest_ref=member.manifest_ref,
-                total_frames=total,selections={target:([[0,total]] if total else [])
-                    for target in exchange_stream_targets(spec,member.partition_id)},store=store,bounds=bounds,frame_call=actual_call)
+        _verify_complete_members(members, spec=spec, store=store, bounds=bounds, frame_call=actual_call)
         for direction,pairs in directions.items():
             for producer,target in pairs:
                 member = members[producer]; total = member.last_sequence + 1

@@ -155,6 +155,63 @@ def test_completed_projection_reads_finite_manifest_not_zero_route_counter(tmp_p
         with pytest.raises(TypeError): coverage['ranges']=()
 
 
+@pytest.mark.parametrize('total', [0, 4])
+def test_live_finite_full_projection_uses_original_owner_without_fake_completion(tmp_path, total):
+    from demiflow.execution.exchange.finite_boundary import project_finite_completion_coverage
+    with store_fixture(tmp_path) as (_, store, _):
+        items, completed = finite_fixture(store, total=total, position=total)
+        bounds, spec = items[0], items[3].exchanges[0]
+        member = ProducerCompletion('p', spec.route_epoch, 'succeeded', total - 1, completed.buffers[0])
+        state = channels.open_channels((spec,), services=SimpleNamespace(
+            store=store, bounds=bounds, check_stop=lambda: None))
+        state.register_completion(spec.channel_id, member)
+        producer = project_finite_completion_coverage(spec=spec, partition='p', channel_state=state,
+            store=store, bounds=bounds)
+        assert producer['inputs'] == []
+        assert producer['outputs'][0]['coverage']['ranges'] == ([[0, total]] if total else [])
+        seal = channels.seal_scope(spec.scope_id, (member,), store=store)
+        state.set_seal(spec.channel_id, seal)
+        state.mark_eoi(spec.channel_id, 'p')
+        with pytest.raises(DataflowError, match='consumed frame cursors'):
+            project_finite_completion_coverage(spec=spec, partition='c', channel_state=state,
+                store=store, bounds=bounds)
+        positions = {'p': total}
+        consumer = project_finite_completion_coverage(spec=spec, partition='c', channel_state=state,
+            consumed_positions=positions, store=store, bounds=bounds)
+        assert consumer['outputs'] == []
+        assert consumer['inputs'] == producer['outputs']
+        assert positions == {'p': total}
+
+
+def test_live_finite_full_projection_never_promotes_partial_or_foreign_cursors(tmp_path):
+    from demiflow.execution.exchange.finite_boundary import project_finite_completion_coverage
+    with store_fixture(tmp_path) as (_, store, _):
+        items, completed = finite_fixture(store)
+        bounds, spec = items[0], items[3].exchanges[0]
+        member = ProducerCompletion('p', spec.route_epoch, 'succeeded', 3, completed.buffers[0])
+        state = channels.open_channels((spec,), services=SimpleNamespace(
+            store=store, bounds=bounds, check_stop=lambda: None))
+        state.set_seal(spec.channel_id, channels.seal_scope(spec.scope_id, (member,), store=store))
+        state.mark_eoi(spec.channel_id, 'p')
+        for positions, code in [({'p': 0}, 'CAPACITY_PENDING'), ({'p': 2}, 'CAPACITY_PENDING'),
+                                ({'p': 5}, 'FENCED'), ({'p': True}, 'FENCED'), ({'other': 4}, 'FENCED')]:
+            original = dict(positions)
+            with pytest.raises(DataflowError) as error:
+                project_finite_completion_coverage(spec=spec, partition='c', channel_state=state,
+                    consumed_positions=positions, store=store, bounds=bounds)
+            assert error.value.code == code
+            assert positions == original
+        class CorruptRead:
+            def __getattr__(self, key):
+                return getattr(store, key)
+            def read(self, ref, *, max_bytes, **kwargs):
+                for raw in store.read(ref, max_bytes=max_bytes, **kwargs):
+                    yield raw.replace(b'"sequence":0', b'"sequence":9') if ref.media_type == FINITE_RECORDS_MEDIA else raw
+        with pytest.raises(DataflowError, match='content identity'):
+            project_finite_completion_coverage(spec=spec, partition='c', channel_state=state,
+                consumed_positions={'p': 4}, store=CorruptRead(), bounds=bounds)
+
+
 def test_finite_material_replay_selects_target_and_preserves_global_position(tmp_path):
     from demiflow.execution.exchange.material_replay import iter_material_records
     with store_fixture(tmp_path) as (_,store,_):
