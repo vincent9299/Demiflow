@@ -293,7 +293,7 @@ class RunJournal:
         # Additive ownership metadata; historical execution identity is unchanged.
         columns = {r[1] for r in db.execute('PRAGMA table_info(runtime_artifacts)')}
         for name, definition in (('protected', 'INTEGER NOT NULL DEFAULT 0'), ('bytes', 'INTEGER NOT NULL DEFAULT 0'),
-                                 ('reference_commit_id', 'TEXT')):
+                                 ('reference_commit_id', 'TEXT'), ('checkpoint_cut_key', 'TEXT')):
             if name not in columns:
                 db.execute('ALTER TABLE runtime_artifacts ADD COLUMN ' + name + ' ' + definition)
         object_columns = {r[1] for r in db.execute('PRAGMA table_info(runtime_dataflow_objects)')}
@@ -327,6 +327,7 @@ class RunJournal:
           END;
           CREATE INDEX IF NOT EXISTS runtime_artifacts_protected ON runtime_artifacts(protected,path);
           CREATE INDEX IF NOT EXISTS runtime_artifacts_reference_commit ON runtime_artifacts(reference_commit_id);
+          CREATE INDEX IF NOT EXISTS runtime_artifacts_checkpoint ON runtime_artifacts(checkpoint_cut_key) WHERE checkpoint_cut_key IS NOT NULL;
           CREATE INDEX IF NOT EXISTS artifact_owner_operation ON artifact_owner(operation_id);
           CREATE INDEX IF NOT EXISTS artifact_owner_owner ON artifact_owner(owner);
           CREATE INDEX IF NOT EXISTS artifact_owner_worker_origin ON artifact_owner(worker_origin) WHERE worker_origin IS NOT NULL;
@@ -1625,27 +1626,82 @@ class RunJournal:
             db.execute("UPDATE runtime_budgets SET consumed=consumed-? WHERE name='artifact_staging_bytes'", (remaining,))
             db.execute("UPDATE runtime_reservations SET amount=0 WHERE name='artifact_staging_bytes' AND reservation_id=?", (cut_key,))
 
-    def retire_checkpoint_storage(self, fence, *, cut_key, bounds):
-        """Retire closed roots only when no registered saver can still start or hold I/O.
+    def retire_checkpoint_storage(self, fence, *, cut_key, bounds, contributions=None):
+        """Retire a closed candidate after authenticated saver-end contributions.
 
-        Nonempty capture sets need original save-ended ACKs and storage settlement
-        evidence. Until that caller contract is present they remain conservatively
-        registered; an absent staging row or worker cancellation is not proof.
+        13 supplies only the original new-path contributions delivered after 09
+        proves actual saver thread exit. This method rechecks registered owners
+        and original storage/commit facts; empty staging alone is never that ACK.
+        Missing or failed saves retain their immutable purposes and unknown holds.
         """
-        from demiflow.execution.contracts.local_boundary import checkpoint_closed_key
+        from dataclasses import asdict
+        from collections.abc import Mapping
+        from demiflow.execution.contracts.dataflow import CutContribution
+        from demiflow.execution.contracts.dataflow_codec import compute_participant_id, encode_wire, decode_wire_document
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        from demiflow.execution.contracts.local_boundary import checkpoint_closed_key, decode_checkpoint_capture_binding
         with self.execution_guard(fence) as db:
             root, closed = self._checkpoint_root(db, fence, cut_key, bounds)
             if not closed:
                 return False
             closed_key = checkpoint_closed_key(root['action_id'], root['cut_id'])
-            if db.execute('SELECT 1 FROM runtime_sources WHERE checkpoint_cut_key=? AND action_id NOT IN (?,?) LIMIT 1',
-                          (cut_key, cut_key, closed_key)).fetchone():
+            rows = db.execute('SELECT action_id,document FROM runtime_sources WHERE checkpoint_cut_key=? AND action_id NOT IN (?,?)',
+                              (cut_key, cut_key, closed_key)).fetchall()
+            if contributions is None:
+                contributions = {}
+            if not isinstance(contributions, Mapping) or len(contributions) > bounds.max_pending_events:
+                raise DataflowError('INVALID_CONTRACT', 'Saver completion requires a bounded capture mapping')
+            if set(contributions) != {key for key, _ in rows}:
                 return False
-            if db.execute('SELECT 1 FROM runtime_dataflow_staging WHERE checkpoint_cut_key=? LIMIT 1', (cut_key,)).fetchone():
+            units = {unit['unit_id']: unit for unit in root['logical_units']}
+            remaining = bounds.max_control_bytes
+            for key, raw in rows:
+                capture = decode_checkpoint_capture_binding(raw.encode(), bounds=bounds)
+                if capture['role'] != 'business':
+                    return False  # Material-only gap closure requires its original future saved-gap proof.
+                receipts = contributions[key]
+                if type(receipts) is not tuple:
+                    raise DataflowError('INVALID_CONTRACT', 'Saver contributions require an immutable tuple')
+                work_members = {member['work_id']: member for member in capture['works']}
+                completed = {member['work_id']: member['completion'] for member in capture['completed']}
+                expected = work_members.keys() | completed.keys()
+                if len(receipts) != len(expected) or any(type(item) is not CutContribution for item in receipts):
+                    return False
+                if {item.work_id for item in receipts} != expected:
+                    raise DataflowError('FENCED', 'Saver-ended contributions differ from registered work membership')
+                unit = units[capture['unit_id']]
+                for item in receipts:
+                    remaining -= len(encode_wire(item, type_name='CutContribution', bounds=bounds))
+                    if remaining < 0:
+                        raise DataflowError('BUDGET_EXCEEDED', 'Saver-ended contributions exceed the original control envelope')
+                    if (item.cut_id != root['cut_id'] or item.participant_id != compute_participant_id(unit['stage_id'], unit['partition_id'])):
+                        raise DataflowError('FENCED', 'Saver-ended contribution differs from the original cut and unit')
+                    member = work_members.get(item.work_id)
+                    if member is not None and (item.allocation_id, item.boot_id, item.assignment_epoch) != (
+                            member['allocation_id'], member['boot_id'], member['assignment_epoch']):
+                        raise DataflowError('FENCED', 'Saver-ended contribution differs from its original birth and epoch')
+                    proof = completed.get(item.work_id)
+                    if proof is not None:
+                        if proof['kind'] == 'artifact':
+                            if item.completion_ref is None or asdict(item.completion_ref) != dict(proof['ref']):
+                                raise DataflowError('FENCED', 'Saved completed work differs from its original material receipt')
+                        else:
+                            from demiflow.execution.contracts.dataflow import thaw_json
+                            original = decode_wire_document(thaw_json(proof['value']), type_name='WorkCompletion', bounds=bounds)
+                            if (item.allocation_id, item.boot_id, item.assignment_epoch) != (
+                                    original.allocation_id, original.boot_id, original.assignment_epoch):
+                                raise DataflowError('FENCED', 'Saved memory completion differs from its original birth and epoch')
+            if db.execute('SELECT 1 FROM runtime_dataflow_staging s WHERE s.checkpoint_cut_key=? AND NOT EXISTS '
+                          '(SELECT 1 FROM runtime_dataflow_settlements d WHERE d.reservation_id=s.reservation_id) LIMIT 1', (cut_key,)).fetchone():
+                return False
+            if db.execute("SELECT 1 FROM runtime_artifacts a WHERE checkpoint_cut_key=? AND (path LIKE '%.staging' OR "
+                          "protected=0 AND NOT EXISTS (SELECT 1 FROM runtime_commits c WHERE c.commit_id=a.commit_id AND c.status='acked')) LIMIT 1", (cut_key,)).fetchone():
                 return False
             if db.execute("SELECT 1 FROM runtime_commits WHERE action_id=? AND status!='acked' LIMIT 1", (root['action_id'],)).fetchone():
                 return False
             if db.execute('SELECT 1 FROM artifact_owner WHERE owner=? LIMIT 1', (root['cut_id'],)).fetchone():
+                return False
+            if db.execute("SELECT 1 FROM runtime_artifact_closures WHERE owner=? AND status!='released' LIMIT 1", (root['cut_id'],)).fetchone():
                 return False
             db.execute('DELETE FROM runtime_sources WHERE checkpoint_cut_key=?', (cut_key,))
             db.execute("DELETE FROM runtime_reservations WHERE name='artifact_staging_bytes' AND reservation_id=? AND amount=0", (cut_key,))
@@ -1659,6 +1715,19 @@ class RunJournal:
         db.execute("UPDATE runtime_reservations SET amount=amount-? WHERE name='artifact_staging_bytes' AND reservation_id=?", (delta, cut_key))
         db.execute("INSERT INTO runtime_reservations(name,reservation_id,amount) VALUES ('artifact_staging_bytes',?,?) "
                    'ON CONFLICT(name,reservation_id) DO UPDATE SET amount=amount+excluded.amount', (reservation_id, delta))
+
+    @staticmethod
+    def _checkpoint_refund_open(db, cut_key):
+        from demiflow.execution.contracts.local_boundary import checkpoint_closed_key
+        row = db.execute('SELECT document FROM runtime_sources WHERE action_id=? AND checkpoint_cut_key=?',
+                         (cut_key, cut_key)).fetchone()
+        if row is None:
+            return False
+        root = json.loads(row[0])
+        current = db.execute('SELECT attempt,fence FROM runtime_owner').fetchone()
+        return ((root['attempt'], root['fence']) == current and not db.execute(
+            'SELECT 1 FROM runtime_sources WHERE action_id=?',
+            (checkpoint_closed_key(root['action_id'], root['cut_id']),)).fetchone())
 
     def complete_execution_action(self, fence, action_id, result):
         from demiflow.execution.contracts.recovery_contract import document, RecoveryContractError
@@ -1853,13 +1922,13 @@ class RunJournal:
         return origin, cut_key
 
     @staticmethod
-    def _check_staging_checkpoint(db, reservation_id, cut_key, checkpoint, binding):
+    def _check_staging_checkpoint(db, reservation_id, cut_key, checkpoint, binding, *, reconcile=False):
         from demiflow.execution.contracts.dataflow_errors import DataflowError
         row = db.execute('SELECT checkpoint_cut_key,checkpoint_capture_id FROM runtime_dataflow_staging WHERE reservation_id=?',
                          (reservation_id,)).fetchone()
         expected = (cut_key, checkpoint.get('checkpoint_capture_id') if checkpoint else None)
         # Only the original physical reconciler may settle without a live purpose.
-        if row is not None and row != expected and (binding is not None or checkpoint is not None):
+        if row is not None and row != expected and not (reconcile and binding is None and checkpoint is None):
             raise DataflowError('FENCED', 'Staging reservation belongs to a different checkpoint capture')
 
     def inspect_dataflow_staging(self, fence, reservation_id, *, binding):
@@ -2019,7 +2088,7 @@ class RunJournal:
         store_id, digest, size = (ref.store_id, ref.digest, ref.size_bytes) if ref is not None else (None, None, 0)
         with self.execution_guard(fence) as db:
             origin, cut_key = self._staging_authority(db, fence, binding, checkpoint, cleanup=True, program_scratch=ref is None)
-            self._check_staging_checkpoint(db, reservation_id, cut_key, checkpoint, binding)
+            self._check_staging_checkpoint(db, reservation_id, cut_key, checkpoint, binding, reconcile=True)
             self._check_staging_worker(db, reservation_id, origin)
             old = db.execute('SELECT store_id,digest,bytes,charged FROM runtime_dataflow_settlements WHERE reservation_id=?',
                              (reservation_id,)).fetchone()
@@ -2265,7 +2334,7 @@ class RunJournal:
             RunJournal._storage_usage(db)
         return totals
 
-    def allocate_artifact(self, fence, path, *, commit_id=None, size=0, atomic=True):
+    def allocate_artifact(self, fence, path, *, commit_id=None, size=0, atomic=True, checkpoint=None):
         """Record ownership before allocation, including the atomic staging file."""
         from demiflow.execution.contracts.recovery_contract import RecoveryContractError
         relative = Path(path)
@@ -2273,23 +2342,38 @@ class RunJournal:
                 or relative.parts[0] not in {'state', 'materializations', 'scratch'}):
             raise RecoveryContractError('Artifact allocation escapes run storage')
         with self.execution_guard(fence) as db:
+            cut_key = None
+            if checkpoint is not None:
+                _, cut_key = self._staging_authority(db, fence, None, checkpoint)
             self._artifact_path(db, str(relative))
             limit = json.loads(db.execute('SELECT document FROM runtime_identity').fetchone()[0])['limits']['max_artifacts']
             allocations = [(str(relative), commit_id)]
             if atomic:
                 allocations.append((str(relative) + '.staging', None))
+            delta = 0
             for name, owner in allocations:
-                previous = db.execute('SELECT commit_id FROM runtime_artifacts WHERE path=?', (name,)).fetchone()
+                previous = db.execute('SELECT commit_id,bytes,checkpoint_cut_key FROM runtime_artifacts WHERE path=?', (name,)).fetchone()
                 if previous is not None:
                     if previous[0] != owner:
                         raise RecoveryContractError('Artifact owner differs')
+                    if (cut_key is not None or previous[2] is not None) and previous[1] != size:
+                        raise RecoveryContractError('Checkpoint immutable artifact size differs')
                     continue
                 if db.execute('SELECT items FROM runtime_storage WHERE singleton=1').fetchone()[0] >= limit:
                     raise RecoveryContractError('Artifact allocation count exceeds budget')
-                db.execute('INSERT INTO runtime_artifacts(path,commit_id) VALUES (?,?)', (name, owner))
+                db.execute('INSERT INTO runtime_artifacts(path,commit_id,checkpoint_cut_key) VALUES (?,?,?)', (name, owner, cut_key))
+                delta += size
             if size:
                 if type(size) is not int or size < 0:
                     raise RecoveryContractError('Invalid artifact byte reservation')
+                if cut_key is not None:
+                    remaining = db.execute("SELECT amount FROM runtime_reservations WHERE name='artifact_staging_bytes' AND reservation_id=?", (cut_key,)).fetchone()
+                    if remaining is None or remaining[0] < delta:
+                        raise ExecutionBudgetExceeded('artifact_staging_bytes', 'Checkpoint P cannot cover atomic state publication')
+                    # Atomic staging and final path both transfer their actual
+                    # reserved bytes into the existing native artifact ledger.
+                    db.execute("UPDATE runtime_reservations SET amount=amount-? WHERE name='artifact_staging_bytes' AND reservation_id=?", (delta, cut_key))
+                    db.execute("UPDATE runtime_budgets SET consumed=consumed-? WHERE name='artifact_staging_bytes'", (delta,))
                 db.executemany('UPDATE runtime_artifacts SET bytes=? WHERE path=?', [(size, name) for name, _ in allocations])
                 self._storage_usage(db)
 
@@ -2300,8 +2384,11 @@ class RunJournal:
             raise RecoveryContractError('Invalid artifact byte reservation')
         with self.execution_guard(fence) as db:
             for name in (path, path + '.staging') if atomic else (path,):
-                if db.execute('SELECT path FROM runtime_artifacts WHERE path=?', (name,)).fetchone() is None:
+                original = db.execute('SELECT bytes,checkpoint_cut_key FROM runtime_artifacts WHERE path=?', (name,)).fetchone()
+                if original is None:
                     raise RecoveryContractError('Artifact byte reservation has no registered owner')
+                if original[1] is not None and original[0] != size:
+                    raise RecoveryContractError('Checkpoint immutable artifact cannot change its original reservation')
                 db.execute('UPDATE runtime_artifacts SET bytes=? WHERE path=?', (size, name))
             self._storage_usage(db)
 
@@ -2355,6 +2442,11 @@ class RunJournal:
                 protected = db.execute('SELECT protected FROM runtime_artifacts WHERE path=?', (name,)).fetchone()
                 if protected is not None and protected[0]:
                     raise RecoveryContractError('Prepared commit still references temporary artifact')
+            for name in selected:
+                row = db.execute('SELECT checkpoint_cut_key,bytes FROM runtime_artifacts WHERE path=?', (name,)).fetchone()
+                if row is not None and row[0] is not None and self._checkpoint_refund_open(db, row[0]):
+                    db.execute("UPDATE runtime_reservations SET amount=amount+? WHERE name='artifact_staging_bytes' AND reservation_id=?", (row[1], row[0]))
+                    db.execute("UPDATE runtime_budgets SET consumed=consumed+? WHERE name='artifact_staging_bytes'", (row[1],))
             db.executemany('DELETE FROM runtime_artifacts WHERE path=?', [(n,) for n in selected])
 
     def object_roots(self):

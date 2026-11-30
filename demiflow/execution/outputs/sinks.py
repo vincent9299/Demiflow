@@ -163,6 +163,17 @@ class _DataflowArtifactSink(Datasink):
         return {"format": _PUBLICATION_SCHEMA, "sink_id": self._sink_id,
                 "configuration": self._configuration}
 
+    def with_checkpoint_store(self, store):
+        """Borrow the same sink identity and caches with this cut's driver storage view."""
+        from copy import copy
+        context = store.checkpoint_context()
+        if context['action_id'] != self._action.action_id:
+            raise DataflowError('FENCED', 'Sink publication store belongs to another action')
+        view = copy(self)
+        view._store = store
+        view._checkpoint = context
+        return view
+
     def _marker(self, context: WriteContext):
         return self._root / ".receipts" / (identifier(context.commit_id) + ".json")
 
@@ -209,10 +220,18 @@ class _DataflowArtifactSink(Datasink):
 
         validate_material_closure(self._action.context, self._bounds, material_roots())
         self._store.retain(pub_ref, owner=context.commit_id)
-        self._action.context.allocate_artifact(self._marker(context), commit_id=context.commit_id)
-        return {"ref": _artifact_json(pub_ref), "sink_id": self._sink_id,
+        prepared = {"ref": _artifact_json(pub_ref), "sink_id": self._sink_id,
                 "rows": blocks["total_rows"], "bytes": blocks["total_bytes"],
                 "manifest": blocks}
+        checkpoint = getattr(self, '_checkpoint', None)
+        if checkpoint is None:
+            self._action.context.allocate_artifact(self._marker(context), commit_id=context.commit_id)
+        else:
+            run = self._action.context
+            path = str(self._marker(context).relative_to(run.directory))
+            run.journal.allocate_artifact(run.fence, path, commit_id=context.commit_id,
+                size=len(document(self._expected_receipt(prepared, context))), checkpoint=checkpoint)
+        return prepared
 
     def _expected_receipt(self, prepared, context):
         # Native validate_receipt requires exactly {commit_id, sink_id, status, data}.
@@ -250,6 +269,9 @@ class _DataflowArtifactSink(Datasink):
             return existing
         receipt = self._expected_receipt(prepared, context)
         atomic_bytes(self._marker(context), document(receipt))
+        if getattr(self, '_checkpoint', None) is not None:
+            marker = self._marker(context)
+            self._action.context.release_temporaries([marker.with_name(marker.name + '.staging')])
         return receipt
 
     def abort(self, prepared, context: WriteContext):

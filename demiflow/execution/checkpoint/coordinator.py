@@ -28,6 +28,7 @@ from demiflow.execution.contracts.checkpoint import (
 
 import threading
 import weakref
+from dataclasses import dataclass
 
 from demiflow.execution.checkpoint.commit import CommitCoordinator
 from demiflow.execution.contracts.dataflow import (
@@ -76,7 +77,8 @@ def _validate_ref(ref, *, what: str) -> None:
 
 class _PendingCut:
     __slots__ = ("request", "contributions", "digests", "boots", "aborted", "residency", "inherited",
-                 "completion_contributions", "owned_refs")
+                 "completion_contributions", "owned_refs", "storage_key", "logical_units", "captures", "initial_request",
+                 "saved_captures", "publication_store")
 
     def __init__(self, request: CutRequest):
         self.request = request
@@ -88,6 +90,21 @@ class _PendingCut:
         self.inherited = ()
         self.completion_contributions = {}
         self.owned_refs = {}
+        self.storage_key = None
+        self.logical_units = {}
+        self.captures = {}
+        self.initial_request = request
+        self.saved_captures = {}
+        self.publication_store = None
+
+
+@dataclass(frozen=True)
+class CaptureRegistration:
+    """Original purpose key and immutable local request; no persistence authority."""
+
+    capture_id: str
+    role: str
+    request: CutRequest | None
 
 
 class DataflowCheckpointCoordinator:
@@ -195,7 +212,7 @@ class DataflowCheckpointCoordinator:
         with self._lock:
             self._check_open()
             pending = self._pending.get(cut.cut_id)
-            if (pending is None or pending.request is not cut or pending.aborted
+            if (pending is None or cut is not pending.request and cut is not pending.initial_request or pending.aborted
                     or pending.residency is None):
                 raise DataflowError("FENCED", "residency update does not own an active parked cut")
             document(residency, self._physical.bounds.max_state_bytes)
@@ -204,7 +221,7 @@ class DataflowCheckpointCoordinator:
     def abort_pending(self, cut: CutRequest, *, reason: str) -> None:
         with self._lock:
             pending = self._pending.get(cut.cut_id)
-            if pending is not None and pending.request is cut:
+            if pending is not None and (pending.request is cut or pending.initial_request is cut):
                 self.abort(cut.cut_id, reason=reason)
 
     def observe_source_eoi(self, cursors):
@@ -233,7 +250,8 @@ class DataflowCheckpointCoordinator:
     # -- D002 -------------------------------------------------------------
     def begin(self, *, final: bool, participants=None, residency=None,
               work_specs=None, work_assignments=None, completed_work=None,
-              chunk_frontiers=None, handoff_completions=None) -> CutRequest:
+              chunk_frontiers=None, handoff_completions=None, logical_units=None,
+              checkpoint_storage_bytes=None) -> CutRequest:
         """Freeze a candidate's actual work membership and original owner triples.
 
         Current callers supply every work map, including empty whole-work maps.
@@ -260,6 +278,14 @@ class DataflowCheckpointCoordinator:
                                self._physical.plan_revision, self._route_epoch, sequence])
             work_fields = {}
             maps = (work_specs, work_assignments, completed_work, chunk_frontiers, handoff_completions)
+            if logical_units is not None and checkpoint_storage_bytes is None:
+                raise DataflowError('INVALID_CONTRACT', 'Logical cut scope requires an explicit planned P')
+            if checkpoint_storage_bytes is not None:
+                if self._pending:
+                    raise DataflowError('CAPACITY_PENDING', 'A checkpoint candidate is still owned')
+                cut_id = _whole_cut_id(self._action.context.ref.run_id,
+                    self._action.action_id, self._action.context.attempt, self._fence,
+                    self._physical.plan_revision, self._route_epoch, sequence)
             if any(value is not None for value in maps):
                 if self._pending:
                     raise DataflowError('CAPACITY_PENDING', 'A logical-work cut is already being collected')
@@ -293,6 +319,8 @@ class DataflowCheckpointCoordinator:
                 if not work_fields and self._last_image is not None:
                     pending.inherited = tuple(c for c in self._last_image.contributions
                                               if c.participant_id not in selected)
+            if checkpoint_storage_bytes is not None:
+                self._register_storage(pending, logical_units, checkpoint_storage_bytes)
             self._pending[cut_id] = pending
             self._sequence = sequence
             for work_id, ref in (completed_work or {}).items():
@@ -301,6 +329,164 @@ class DataflowCheckpointCoordinator:
                     raise DataflowError('FENCED', 'Completed map key differs from its original evidence')
                 self.contribute_completion(cut_id, ref)
             return request
+
+    def _register_storage(self, pending, logical_units, reserved_bytes):
+        from demiflow.execution.contracts.dataflow_codec import compute_participant_id, compute_physical_digest
+        from demiflow.execution.contracts.local_boundary import checkpoint_logical_unit_id
+        coordinates = {(stage.stage_id, partition) for stage in self._physical.stages for partition in stage.partitions}
+        selected = (tuple((stage, partition) for stage, partition in sorted(coordinates)
+                    if compute_participant_id(stage, partition) in pending.request.participants)
+                    if logical_units is None else tuple(logical_units))
+        if (not selected or any(type(unit) is not tuple or len(unit) != 2 or unit not in coordinates for unit in selected)
+                or len(selected) != len(set(selected))):
+            raise DataflowError('FENCED', 'Checkpoint logical scope differs from the sealed stage partitions')
+        units = [dict(unit_id=checkpoint_logical_unit_id(plan_revision=self._physical.plan_revision,
+                    stage_id=stage, partition_id=partition), stage_id=stage, partition_id=partition)
+                 for stage, partition in selected]
+        context = self._action.context
+        root = dict(schema='demiflow.checkpoint_storage.v1', run_id=context.ref.run_id,
+            action_id=self._action.action_id, attempt=context.attempt, fence=self._fence,
+            cut_id=pending.request.cut_id, plan_id=self._physical.plan_id,
+            plan_revision=self._physical.plan_revision, physical_digest=compute_physical_digest(self._physical),
+            reserved_bytes=reserved_bytes, logical_units=sorted(units, key=lambda unit: unit['unit_id']))
+        pending.storage_key = context.journal.register_checkpoint_storage(self._fence, binding=root,
+                                                                         bounds=self._physical.bounds)
+        pending.logical_units = {unit['unit_id']: unit for unit in units}
+
+    def register_capture(self, cut_id, *, logical_unit, works, assignments, completed,
+                         material_only=False, gap_binding=None):
+        """Fix one actual work set before sending its immutable local capture request.
+
+        Logical units are original (stage_id, partition_id) pairs. Work specs and
+        original owner triples come from 03; completed members use authenticated
+        WorkCompletion values or their existing durable references. No idle worker
+        or later assignment is inferred from the candidate's logical scope.
+        """
+        from dataclasses import asdict, replace
+        import json
+        from demiflow.execution.contracts.dataflow import WorkCompletion
+        from demiflow.execution.contracts.dataflow_codec import compute_participant_id, encode_wire, wire_digest
+        from demiflow.execution.contracts.local_boundary import (
+            checkpoint_capture_key, checkpoint_gap_capture_key, checkpoint_logical_unit_id)
+        with self._lock:
+            self._check_open()
+            pending = self._pending.get(cut_id)
+            if pending is None or pending.aborted or pending.storage_key is None:
+                raise DataflowError('FENCED', 'Capture has no original registered candidate')
+            if type(logical_unit) is not tuple or len(logical_unit) != 2:
+                raise DataflowError('INVALID_CONTRACT', 'Capture requires its original stage and partition')
+            stage, partition = logical_unit
+            coordinates = dict(plan_revision=self._physical.plan_revision, stage_id=stage, partition_id=partition)
+            unit_id = checkpoint_logical_unit_id(**coordinates)
+            if unit_id not in pending.logical_units:
+                raise DataflowError('FENCED', 'Capture lies outside the fixed logical cut scope')
+            if (type(material_only) is not bool or not works or set(works) != set(assignments)
+                    or not set(completed) <= set(works)
+                    or any((work.stage_id, work.partition_id) != logical_unit for work in works.values())):
+                raise DataflowError('INVALID_CONTRACT', 'Capture requires actual works and exact original assignments')
+            request = CutRequest(cut_id=cut_id, sequence=pending.request.sequence,
+                plan_revision=self._physical.plan_revision, route_epoch=self._route_epoch,
+                participants=(compute_participant_id(stage, partition),), final=pending.initial_request.final,
+                schema='demiflow.dataflow_cut_request.v4', work_specs=works, work_assignments=assignments,
+                chunk_frontiers={}, handoff_completions={})
+            self._validate_work_membership(request)
+            active, finished = [], []
+            context, bounds = self._action.context, self._physical.bounds
+            for work_id, work in sorted(works.items()):
+                allocation, boot, epoch = request.work_assignments[work_id]
+                if work_id in completed:
+                    value = completed[work_id]
+                    if type(value) is ArtifactRef:
+                        self._read_completion(request, value)
+                        proof = {'kind': 'artifact', 'ref': asdict(value)}
+                    elif type(value) is WorkCompletion:
+                        if ((value.run_id, value.action_id, value.attempt, value.fence, value.plan_id,
+                             value.plan_revision, value.stage_id, value.partition_id, value.work_id,
+                             value.allocation_id, value.boot_id, value.assignment_epoch) !=
+                                (context.ref.run_id, self._action.action_id, context.attempt, self._fence,
+                                 self._physical.plan_id, self._physical.plan_revision, stage, partition, work_id,
+                                 allocation, boot, epoch)):
+                            raise DataflowError('FENCED', 'Inline completion differs from its original work and owner')
+                        proof = {'kind': 'inline', 'digest': wire_digest(value, 'WorkCompletion', bounds),
+                                 'value': json.loads(encode_wire(value, type_name='WorkCompletion', bounds=bounds))}
+                    else:
+                        raise DataflowError('INVALID_CONTRACT', 'Completed capture lacks original WorkCompletion evidence')
+                    finished.append(dict(work_id=work_id, completion=proof))
+                else:
+                    active.append(dict(work_id=work_id, work_digest=wire_digest(work, 'PartitionWork', bounds),
+                        allocation_id=allocation, boot_id=boot, assignment_epoch=epoch, allocation_scope_id=None))
+            if material_only:
+                if len(active) != 1 or finished or type(gap_binding) is not dict:
+                    raise DataflowError('INVALID_CONTRACT', 'Material-only capture requires one original receiver and gap')
+                if (gap_binding.get('target_partition') != partition or not any(
+                        (edge.edge_id, edge.route_epoch) == (gap_binding.get('edge_id'), gap_binding.get('route_epoch'))
+                        and gap_binding.get('producer_partition') in edge.producer_partitions
+                        and partition in edge.consumer_partitions for edge in self._physical.exchanges)):
+                    raise DataflowError('FENCED', 'Material-only capture differs from its original receiver and sealed edge')
+                work, = active
+                capture_id = checkpoint_gap_capture_key(pending.storage_key, **coordinates,
+                    **{key: gap_binding[key] for key in ('edge_id', 'producer_partition', 'target_partition',
+                                                       'route_epoch', 'downstream_boundary')},
+                    **{key: work[key] for key in ('work_id', 'allocation_id', 'boot_id', 'assignment_epoch')})
+                origin = dict(run_id=context.ref.run_id, attempt=context.attempt, fence=self._fence,
+                    action_id=self._action.action_id,
+                    **{key: work[key] for key in ('work_id', 'allocation_id', 'boot_id', 'assignment_epoch')})
+                digest = identity(['checkpoint-gap-bind-request-v1', origin, gap_binding])
+            else:
+                if gap_binding is not None:
+                    raise DataflowError('INVALID_CONTRACT', 'Business capture cannot acquire material-only gap authority')
+                capture_id = checkpoint_capture_key(pending.storage_key, **coordinates)
+                digest = wire_digest(request, 'CutRequest', bounds)
+            binding = dict(schema='demiflow.checkpoint_capture.v1', cut_key=pending.storage_key,
+                cut_id=cut_id, unit_id=unit_id, plan_revision=self._physical.plan_revision,
+                role='material_only' if material_only else 'business', request_digest=digest,
+                works=active, completed=finished, gap=gap_binding)
+            # Persist under the original fence before returning anything sendable.
+            context.journal.register_checkpoint_capture(self._fence, cut_key=pending.storage_key,
+                capture_key=capture_id, binding=binding, bounds=bounds)
+            registration = CaptureRegistration(capture_id, binding['role'], None if material_only else request)
+            if capture_id in pending.captures:
+                return pending.captures[capture_id]
+            pending.captures[capture_id] = registration
+            if not material_only:
+                requests = [capture.request for capture in pending.captures.values() if capture.role == 'business']
+                pending.request = replace(request,
+                    participants=tuple(member for part in requests for member in part.participants),
+                    work_specs={key: value for part in requests for key, value in part.work_specs.items()},
+                    work_assignments={key: value for part in requests for key, value in part.work_assignments.items()})
+            return registration
+
+    def _close_storage(self, pending):
+        if pending.storage_key is not None:
+            self._action.context.journal.close_checkpoint_storage(self._fence,
+                cut_key=pending.storage_key, bounds=self._physical.bounds)
+            if pending.publication_store is not None:
+                pending.publication_store.close()
+
+    def _retire_storage(self, pending):
+        return (pending.storage_key is None or self._action.context.journal.retire_checkpoint_storage(
+            self._fence, cut_key=pending.storage_key, bounds=self._physical.bounds,
+            contributions=pending.saved_captures))
+
+    def contribute_saved(self, capture_id, contribution):
+        """Accept only 03's authenticated post-saver-exit contribution path.
+
+        The caller must have observed the new 09 control-pump event emitted after
+        actual thread exit. A generic contribution, cancelled future or frozen
+        snapshot is not sufficient. Material and original owner checks remain
+        in the existing contribute implementation.
+        """
+        with self._lock:
+            self._check_open()
+            if type(contribution) is not CutContribution:
+                raise DataflowError('INVALID_CONTRACT', 'Saved capture requires its original contribution')
+            pending = self._pending.get(contribution.cut_id)
+            capture = pending.captures.get(capture_id) if pending is not None else None
+            if capture is None or capture.role != 'business':
+                raise DataflowError('FENCED', 'Saved contribution has no original business capture')
+            self._validate_contribution_owner(capture.request, contribution)
+            self.contribute(contribution)
+            pending.saved_captures[capture_id] = (contribution,)
 
     def _inherit_whole_participants(self, request, residency):
         from demiflow.execution.checkpoint.residency import FINITE_SCHEMA, SCHEMAS, member_partitions, participant_ids
@@ -545,6 +731,14 @@ class DataflowCheckpointCoordinator:
             pending = self._pending.get(cut_id)
             if pending is None or pending.aborted:
                 raise DataflowError("INVALID_CONTRACT", "commit of an unknown or aborted cut")
+            if pending.storage_key is not None:
+                registered = {capture.request.participants[0] for capture in pending.captures.values()
+                              if capture.role == 'business'}
+                from demiflow.execution.contracts.dataflow_codec import compute_participant_id
+                required = {compute_participant_id(unit['stage_id'], unit['partition_id'])
+                            for unit in pending.logical_units.values()}
+                if registered != required:
+                    raise DataflowError('INVALID_CONTRACT', 'Cut logical scope lacks registered captures')
             request = pending.request
             missing = [p for p in request.participants if p not in pending.contributions]
             if missing:
@@ -593,6 +787,13 @@ class DataflowCheckpointCoordinator:
                     carrier["native_queue"] = native_queue_state
                 states = {_CUT_STATE_KEY: carrier}
             outputs = {}
+            publication_store, checkpoint = self._store, None
+            if pending.storage_key is not None:
+                if pending.publication_store is None:
+                    pending.publication_store = self._store.for_checkpoint(pending.storage_key)
+                publication_store = pending.publication_store
+                checkpoint = publication_store.checkpoint_context()
+                sinks = {key: sink.with_checkpoint_store(publication_store) for key, sink in sinks.items()}
             use_cumulative = (current_work or self._physical.jobs or pending.residency is not None and
                 pending.residency.get('schema') in ('demiflow.durable_residency.v1', 'demiflow.durable_residency.v2'))
             # The existing whole-partition combiner operates on cumulative
@@ -600,7 +801,7 @@ class DataflowCheckpointCoordinator:
             sink_contributions = contributions if use_cumulative else fresh
             for sink_id, sink in sinks.items():
                 refs = tuple(c.sinks[sink_id] for c in sink_contributions if sink_id in c.sinks)
-                manifest = combine_prepared_sinks(refs, sink_id=sink_id, store=self._store, bounds=self._physical.bounds)
+                manifest = combine_prepared_sinks(refs, sink_id=sink_id, store=publication_store, bounds=self._physical.bounds)
                 outputs[sink_id] = (sink, {**manifest, "final": request.final})
             if not outputs:
                 raise DataflowError("INVALID_CONTRACT", "A commit requires at least one sink")
@@ -627,7 +828,7 @@ class DataflowCheckpointCoordinator:
             try:
                 fact = self._commit.commit(request.sequence, outputs=outputs,
                                            position=position, states=states, finalize_states=finalize_states,
-                                           acknowledge=None)
+                                           acknowledge=None, checkpoint=checkpoint)
             except UnresolvedCommit as exc:
                 from demiflow.execution.contracts.dataflow_errors import DataflowUnresolvedCommit
                 if isinstance(exc, DataflowUnresolvedCommit):
@@ -649,8 +850,10 @@ class DataflowCheckpointCoordinator:
             # Queue settlement is the native finalize fact; only verify it, never re-ACK.
             ack_source_claims(image, action=self._action)
             self._record_eoi(contributions)
+            self._close_storage(pending)
             self._release_pending_material(pending)
-            del self._pending[cut_id]
+            if self._retire_storage(pending):
+                del self._pending[cut_id]
             self._last_acked_sequence = request.sequence
             self.residency = pending.residency
             self.native_queue_state = native_queue_state
@@ -963,14 +1166,17 @@ class DataflowCheckpointCoordinator:
                 # A stale cut from another attempt is not owned here; it must not
                 # disturb the current attempt's work.
                 raise DataflowError("INVALID_CONTRACT", "abort of a cut not owned by this attempt")
-            if pending.aborted and not pending.owned_refs:
+            self._close_storage(pending)
+            if pending.aborted and not pending.owned_refs and self._retire_storage(pending):
+                del self._pending[cut_id]
                 return
             if not self._can_abandon_candidate(pending):
                 raise DataflowError('UNKNOWN_EFFECT', 'Prepared cut material still belongs to the original commit')
             if pending.request.work_specs is not None:
                 pending.aborted = True
                 self._release_pending_material(pending)
-                del self._pending[cut_id]
+                if self._retire_storage(pending):
+                    del self._pending[cut_id]
                 return
             pending.aborted = True
             # Release only this cut's unpublished staging. Published effects and
@@ -981,7 +1187,8 @@ class DataflowCheckpointCoordinator:
                         self._store.release(ref, owner=cut_id)
                     except Exception:
                         pass
-            del self._pending[cut_id]
+            if self._retire_storage(pending):
+                del self._pending[cut_id]
 
     def _can_abandon_candidate(self, pending):
         action = self._action
@@ -1008,9 +1215,11 @@ class DataflowCheckpointCoordinator:
             errors = []
             for cut_id, pending in tuple(self._pending.items()):
                 try:
+                    self._close_storage(pending)
                     if self._can_abandon_candidate(pending):
                         self._release_pending_material(pending)
-                        del self._pending[cut_id]
+                        if self._retire_storage(pending):
+                            del self._pending[cut_id]
                 except Exception as error:
                     errors.append(error)
             self._closed = True

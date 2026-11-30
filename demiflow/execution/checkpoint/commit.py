@@ -27,7 +27,8 @@ class CommitCoordinator:
         return WriteContext(**asdict(CommitContext(self.run.ref.run_id, self.action.action_id,
             commit_id, self.run.attempt, self.run.fence)))
 
-    def commit(self, sequence, *, outputs, position, states=None, finalize_states=None, acknowledge=None):
+    def commit(self, sequence, *, outputs, position, states=None, finalize_states=None, acknowledge=None,
+               checkpoint=None):
         """outputs maps stable sink IDs to (native Datasink adapter, blocks).
 
         All staging and semantic state becomes durable before any sink publishes.
@@ -49,6 +50,7 @@ class CommitCoordinator:
                     raise RecoveryContractError("Sink lacks native durable " + method)
         state_limit = self.run.limits['max_state_bytes']
         self._check_state_budget(states, state_limit)
+        artifacts = self.artifacts if checkpoint is None else StateArtifacts(self.run, checkpoint=checkpoint)
         intent = dict(position=position.to_dict(), sinks=sorted(outputs), states=sorted(states),
                       requires_ack=acknowledge is not None)
         fact = self.journal.begin_commit(self.run.fence, self.action.action_id, sequence, intent)
@@ -56,7 +58,7 @@ class CommitCoordinator:
         fault_point("after_intent", context.commit_id)
         if fact["status"] == "pending":
             if finalize_states is None:
-                state_refs = {key: self.artifacts.put(key, value) for key, value in states.items()}
+                state_refs = {key: artifacts.put(key, value) for key, value in states.items()}
             prepared = {}
             for sink_id, (sink, blocks) in outputs.items():
                 # Preparation may execute ordinary operators and reserve budgets.
@@ -70,7 +72,7 @@ class CommitCoordinator:
                 if type(final_states) is not dict or set(final_states) != set(states):
                     raise RecoveryContractError('Final state participants differ from the original intent')
                 self._check_state_budget(final_states, state_limit)
-                state_refs = {key: self.artifacts.put(key, value) for key, value in final_states.items()}
+                state_refs = {key: artifacts.put(key, value) for key, value in final_states.items()}
             fault_point("after_prepare_before_record", context.commit_id)
             descriptor = dict(sinks=prepared, state=state_refs)
             acquisitions = sorted(getattr(self.action, 'raw_acquisitions', ()))

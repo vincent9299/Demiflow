@@ -1351,7 +1351,7 @@ def batch_membership_request(service,command,record,*,partition_id=None):
             'native_batch_count':(1,limits['max_commits']),
             'native_batch_records':(len(members),limits['max_output_rows']*service._bounds.max_nodes),
             'native_batch_metadata':(len(raw.encode()),limits['max_control_bytes'])})
-        db.execute('INSERT OR IGNORE INTO runtime_sources VALUES (?,?)',(key,raw))
+        db.execute('INSERT OR IGNORE INTO runtime_sources(action_id,document) VALUES (?,?)',(key,raw))
     return NativeJournalReply(command.operation_id,members,None)
 
 

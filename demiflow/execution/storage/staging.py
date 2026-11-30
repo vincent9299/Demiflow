@@ -446,6 +446,14 @@ class DriverArtifactPort:
         view._checkpoint_cut_key = cut_key
         return view
 
+    def checkpoint_context(self):
+        """Return the fixed original driver purpose for native artifact accounting."""
+        from types import MappingProxyType
+        key = getattr(self, '_checkpoint_cut_key', None)
+        if key is None:
+            raise DataflowError('FENCED', 'Driver artifact port has no checkpoint publication purpose')
+        return MappingProxyType(dict(driver_cut_key=key, action_id=self._action.action_id, bounds=self._bounds))
+
     def release_materialized(self, ref, *, owner):
         # This method is deliberately absent from the worker RPC vocabulary.
         # Only a driver-created handle retains this port and its random owner.

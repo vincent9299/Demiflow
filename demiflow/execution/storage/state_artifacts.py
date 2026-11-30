@@ -40,16 +40,21 @@ def _atomic_write(path, chunks, staging_name):
 
 
 class StateArtifacts:
-    def __init__(self, context):
+    def __init__(self, context, *, checkpoint=None):
         self.context = context
         self.root = context.directory / "state"
+        self._checkpoint = checkpoint
 
     def put(self, state_id, value):
         identifier(state_id)
         raw = document(value, self.context.limits["max_state_bytes"])
         sha = hashlib.sha256(raw).hexdigest()
         name = sha + ".json"
-        self.context.allocate_artifact(self.root / name, size=len(raw))
+        if self._checkpoint is None:
+            self.context.allocate_artifact(self.root / name, size=len(raw))
+        else:
+            self.context.journal.allocate_artifact(self.context.fence, 'state/' + name,
+                                                  size=len(raw), checkpoint=self._checkpoint)
         with self.context.journal.publication_guard(self.context.fence):
 
             total = self.context.journal.storage_usage()

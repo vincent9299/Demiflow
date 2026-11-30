@@ -312,6 +312,13 @@ class ObjectRowsSink(Datasink):
     def write(self, blocks, context):
         raise RecoveryContractError('Object rows require the native commit protocol')
 
+    def with_checkpoint_store(self, store):
+        """Keep external object publication unchanged while borrowing row candidate storage."""
+        from copy import copy
+        view = copy(self)
+        view.rows = self.rows.with_checkpoint_store(store)
+        return view
+
     def prepare(self, blocks, context):
         # Row production may stage real objects; both descriptors become durable
         # in one existing prepared record before either publication receipt.

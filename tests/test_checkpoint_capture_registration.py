@@ -287,3 +287,248 @@ def test_work_epoch_birth_and_scope_are_rechecked_by_original_transaction(tmp_pa
                     action_id=service._action.action_id, checkpoint_id=root['cut_id'], checkpoint_capture_id=capture_id,
                     binding=binding, allocation_scope_id=scope, bounds=service._bounds)
         assert _amounts(service._journal)[0] == 1024
+
+
+def _contribution(root, lease, work, *, buffers=()):
+    from demiflow.execution.contracts.dataflow import CutContribution
+    from demiflow.execution.contracts.dataflow_codec import compute_participant_id
+    return CutContribution(root['cut_id'], compute_participant_id(work.stage_id, work.partition_id),
+        lease.boot_id, (), {}, {}, buffers, (), {}, False,
+        schema='demiflow.dataflow_cut_contribution.v4', work_id=work.work_id,
+        allocation_id=lease.allocation_id, assignment_epoch=3)
+
+
+def test_retirement_requires_saver_ended_original_contribution_and_cleared_holds(tmp_path):
+    with _bound_worker(tmp_path) as (parent, service, lease, work, _, store):
+        root, cut_key, capture_id, _ = _register(service, lease, work)
+        view = _scoped(store, root, capture_id)
+        ref = view.put(iter((b'state bytes',)), max_bytes=128, media_type='application/octet-stream')
+        parent.retain_closure(ref, owner=root['cut_id'])
+        journal, fence, bounds = service._journal, service._fence, service._bounds
+        saved = _contribution(root, lease, work, buffers=(ref,))
+        journal.close_checkpoint_storage(fence, cut_key=cut_key, bounds=bounds)
+        with pytest.raises(DataflowError, match='birth and epoch'):
+            journal.retire_checkpoint_storage(fence, cut_key=cut_key, bounds=bounds,
+                contributions={capture_id: (replace(saved, assignment_epoch=4),)})
+        assert not journal.retire_checkpoint_storage(fence, cut_key=cut_key, bounds=bounds,
+                                                     contributions={capture_id: (saved,)})
+        parent.release_closure(ref, owner=root['cut_id'])
+        assert not journal.retire_checkpoint_storage(fence, cut_key=cut_key, bounds=bounds)
+        assert journal.retire_checkpoint_storage(fence, cut_key=cut_key, bounds=bounds,
+                                                contributions={capture_id: (saved,)})
+        assert journal.source_binding(capture_id) is None and journal.source_binding(cut_key) is None
+        assert parent.inspect(ref) and _amounts(journal)[0] == ref.size_bytes
+        view.close()
+
+
+def test_native_state_atomic_double_hold_transfers_p_without_double_charge(tmp_path):
+    from demiflow.execution.storage.state_artifacts import StateArtifacts
+    from demiflow.execution.storage.staging import DriverArtifactPort
+    from demiflow.execution.contracts.recovery_contract import document
+    with _bound_worker(tmp_path) as (_, service, lease, work, _, _):
+        root, cut_key, _, _ = _register(service, lease, work, size=4096)
+        run, journal = service._action.context, service._journal
+        purpose = DriverArtifactPort(service._action, bounds=service._bounds).for_checkpoint(cut_key).checkpoint_context()
+        value = {'original': 'x' * 500}
+        raw = document(value)
+        assert journal.storage_usage() == 4096
+        saved = StateArtifacts(run, checkpoint=purpose).put('state', value)
+        assert journal.storage_usage() == 4096
+        assert _amounts(journal)[1][cut_key] == 4096 - len(raw)
+        with journal._connection() as db:
+            assert db.execute('SELECT bytes,checkpoint_cut_key FROM runtime_artifacts WHERE path=?', (saved['path'],)).fetchone() == (len(raw), cut_key)
+            assert db.execute("SELECT 1 FROM runtime_artifacts WHERE path LIKE '%.staging'").fetchone() is None
+        assert StateArtifacts(run, checkpoint=purpose).put('state', value) == saved
+        assert journal.storage_usage() == 4096
+        journal.close_checkpoint_storage(service._fence, cut_key=cut_key, bounds=service._bounds)
+        assert journal.storage_usage() == len(raw)
+        assert StateArtifacts(run).read(saved) == value
+        from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+        with pytest.raises(RecoveryContractError, match='immutable artifact'):
+            journal.resize_artifact(run.fence, saved['path'], len(raw) + 1)
+        with pytest.raises(RecoveryContractError, match='immutable artifact'):
+            journal.allocate_artifact(run.fence, saved['path'], size=len(raw) + 1)
+        assert journal.storage_usage() == len(raw)
+
+
+def test_native_state_never_writes_when_p_cannot_cover_atomic_double_hold(tmp_path):
+    from demiflow.execution.storage.state_artifacts import StateArtifacts
+    from demiflow.execution.storage.staging import DriverArtifactPort
+    from demiflow.execution.contracts.errors import ExecutionBudgetExceeded
+    with _bound_worker(tmp_path) as (_, service, lease, work, _, _):
+        _, cut_key, _, _ = _register(service, lease, work, size=600)
+        run, journal = service._action.context, service._journal
+        purpose = DriverArtifactPort(service._action, bounds=service._bounds).for_checkpoint(cut_key).checkpoint_context()
+        with pytest.raises(ExecutionBudgetExceeded, match='atomic state'):
+            StateArtifacts(run, checkpoint=purpose).put('state', {'value': 'x' * 400})
+        assert journal.storage_usage() == 600 and _amounts(journal)[1][cut_key] == 600
+        assert not list((run.directory / 'state').glob('*.json'))
+        with journal._connection() as db:
+            assert db.execute('SELECT count(*) FROM runtime_artifacts').fetchone() == (0,)
+
+
+def _coordinator(parent, service, work):
+    from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
+    from demiflow.execution.contracts.dataflow_codec import compute_physical_digest
+    from test_runtime_v3_d import make_physical, make_graph
+    physical = make_physical(service._action.action_id, make_graph(), parent,
+                             partitions=(work.partition_id,), plan_revision=0)
+    physical = replace(physical, stages=(replace(physical.stages[0], stage_id=work.stage_id),), bounds=service._bounds)
+    physical = replace(physical, plan_id=compute_physical_digest(physical))
+    return DataflowCheckpointCoordinator(service._action, physical, store=parent)
+
+
+def test_coordinator_registers_before_returning_request_and_old_contribution_is_not_saver_ack(tmp_path):
+    with _bound_worker(tmp_path) as (parent, service, lease, work, _, _):
+        coordinator = _coordinator(parent, service, work)
+        cut = coordinator.begin(final=False, checkpoint_storage_bytes=1024)
+        with pytest.raises(DataflowError, match='sealed edge'):
+            coordinator.register_capture(cut.cut_id, logical_unit=(work.stage_id, work.partition_id),
+                works={work.work_id: work}, assignments={work.work_id: (lease.allocation_id, lease.boot_id, 3)},
+                completed={}, material_only=True,
+                gap_binding={'target_partition': work.partition_id, 'edge_id': 'undeclared', 'route_epoch': 0})
+        registration = coordinator.register_capture(cut.cut_id, logical_unit=(work.stage_id, work.partition_id),
+            works={work.work_id: work}, assignments={work.work_id: (lease.allocation_id, lease.boot_id, 3)}, completed={})
+        binding = service._journal.source_binding(registration.capture_id)
+        assert binding['request_digest'] == wire_digest(registration.request, 'CutRequest', service._bounds)
+        assert registration == coordinator.register_capture(cut.cut_id, logical_unit=(work.stage_id, work.partition_id),
+            works={work.work_id: work}, assignments={work.work_id: (lease.allocation_id, lease.boot_id, 3)}, completed={})
+        value = _contribution({'cut_id': cut.cut_id}, lease, work)
+        coordinator.contribute(value)
+        coordinator.abort_pending(cut, reason='caller stop')
+        assert service._journal.source_binding(registration.capture_id) is not None
+        assert not coordinator.close()
+
+
+def test_coordinator_new_saved_path_retires_after_original_candidate_cleanup(tmp_path):
+    with _bound_worker(tmp_path) as (parent, service, lease, work, _, _):
+        coordinator = _coordinator(parent, service, work)
+        cut = coordinator.begin(final=False, checkpoint_storage_bytes=1024)
+        registration = coordinator.register_capture(cut.cut_id, logical_unit=(work.stage_id, work.partition_id),
+            works={work.work_id: work}, assignments={work.work_id: (lease.allocation_id, lease.boot_id, 3)}, completed={})
+        value = _contribution({'cut_id': cut.cut_id}, lease, work)
+        coordinator.contribute_saved(registration.capture_id, value)
+        coordinator.abort_pending(cut, reason='saved candidate intentionally discarded')
+        assert service._journal.source_binding(registration.capture_id) is None
+        assert coordinator.close()
+
+
+def test_actual_coordinator_sink_state_and_ack_share_p_without_polluting_original_sink(tmp_path):
+    from demiflow.execution.storage.state_artifacts import StateArtifacts
+    from test_runtime_v3_d import make_adapter, make_kernel, runtime_services, SINK_ID
+    from demiflow.execution.outputs.sinks import prepare_sink_partition
+    with _bound_worker(tmp_path) as (parent, service, lease, work, _, _):
+        coordinator = _coordinator(parent, service, work)
+        physical = coordinator._physical
+        sink = make_adapter(service._action, physical, parent)
+        services = runtime_services(service._action, physical, parent)
+        services = replace(services, assignment=replace(services.assignment,
+            lease=replace(services.assignment.lease, partition_ids=(work.partition_id,))))
+        partition = prepare_sink_partition(iter(()),
+            spec=make_kernel(configuration={'sink_id': SINK_ID, 'partition_id': work.partition_id}), services=services)
+        original_store = sink._store
+        original_cache = sink._verified_leaves
+        cut = coordinator.begin(final=False, checkpoint_storage_bytes=1 << 20)
+        registration = coordinator.register_capture(cut.cut_id, logical_unit=(work.stage_id, work.partition_id),
+            works={work.work_id: work}, assignments={work.work_id: (lease.allocation_id, lease.boot_id, 3)}, completed={})
+        value = replace(_contribution({'cut_id': cut.cut_id}, lease, work), sinks={SINK_ID: partition})
+        coordinator.contribute_saved(registration.capture_id, value)
+        image = coordinator.commit(cut.cut_id, sinks={SINK_ID: sink})
+        fact = service._journal.execution_commit(image.commit_id)
+        assert fact['status'] == 'acked'
+        carrier = StateArtifacts(service._action.context).read(fact['prepared']['state']['dataflow-cut-v3'])
+        assert carrier['image']['payload']['cut']['cut_id'] == cut.cut_id
+        assert sink._store is original_store and sink._verified_leaves is original_cache
+        assert not hasattr(sink, '_checkpoint')
+        assert service._journal.source_binding(registration.capture_id) is None
+        assert coordinator.close()
+        with service._journal._connection() as db:
+            assert db.execute("SELECT 1 FROM runtime_artifacts WHERE path LIKE '%.staging'").fetchone() is None
+            assert db.execute('SELECT 1 FROM runtime_sources WHERE checkpoint_cut_key IS NOT NULL').fetchone() is None
+        # The parent is still a normal live action writer, not a closed cut port.
+        independent = parent.put(iter((b'next independent operation',)), max_bytes=64, media_type='application/octet-stream')
+        assert parent.inspect(independent)
+
+
+def test_capture_identity_is_closed_and_paired_on_the_real_command_wire():
+    from demiflow.execution.contracts.dataflow_codec import decode_wire, decode_artifact_command
+    from test_runtime_v3_x import make_bounds
+    command = ArtifactCommand(identity('wire'), 'begin_staging', None, 'store', 16,
+        checkpoint_id=identity('cut'), checkpoint_capture_id=identity('capture'))
+    assert decode_wire(encode_wire(command, type_name='ArtifactCommand', bounds=make_bounds()),
+                       type_name='ArtifactCommand', bounds=make_bounds()) == command
+    for changes in ({'checkpoint_capture_id': None}, {'checkpoint_id': None},
+                    {'checkpoint_capture_id': 'not-a-digest'}, {'kind': 'pin'}):
+        with pytest.raises(DataflowError):
+            replace(command, **changes)
+    payload = asdict(command)
+    payload.pop('checkpoint_capture_id')
+    with pytest.raises(DataflowError, match='closed'):
+        decode_artifact_command(payload, work_wire=True)
+
+
+def test_memory_completed_capture_uses_inline_original_proof_without_creating_completion_artifact(tmp_path):
+    from test_work_completion_contract import completion
+    with _bound_worker(tmp_path) as (parent, service, lease, work, _, _):
+        coordinator = _coordinator(parent, service, work)
+        run, journal = service._action.context, service._journal
+        value = completion(run_id=run.ref.run_id, action_id=service._action.action_id,
+            attempt=run.attempt, fence=run.fence, plan_id=coordinator._physical.plan_id,
+            stage_id=work.stage_id, partition_id=work.partition_id, work_id=work.work_id,
+            allocation_id=lease.allocation_id, boot_id=lease.boot_id)
+        with journal._connection() as db:
+            before = db.execute('SELECT count(*) FROM runtime_dataflow_objects').fetchone()
+        cut = coordinator.begin(final=False, checkpoint_storage_bytes=1024)
+        registered = coordinator.register_capture(cut.cut_id, logical_unit=(work.stage_id, work.partition_id),
+            works={work.work_id: work}, assignments={work.work_id: (lease.allocation_id, lease.boot_id, 3)},
+            completed={work.work_id: value})
+        original = journal.source_binding(registered.capture_id)
+        assert original['works'] == [] and original['completed'][0]['completion']['kind'] == 'inline'
+        with journal._connection() as db:
+            assert db.execute('SELECT count(*) FROM runtime_dataflow_objects').fetchone() == before
+        coordinator.contribute_saved(registered.capture_id, _contribution({'cut_id': cut.cut_id}, lease, work))
+        coordinator.abort_pending(cut, reason='original memory result captured and discarded')
+        assert journal.source_binding(registered.capture_id) is None
+        assert coordinator.close()
+
+
+def test_plain_driver_growth_cannot_top_up_or_reopen_a_cut_owned_reservation(tmp_path):
+    with _bound_worker(tmp_path) as (_, service, lease, work, client, store):
+        from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+        root, cut_key, capture_id, _ = _register(service, lease, work)
+        reservation = identity('cannot change purpose')
+        owner, _ = staging_paths(store.root, store.store_id, reservation)
+        held = StagingLease.create(owner)
+        command = ArtifactCommand(reservation, 'begin_staging', None, store.store_id, 64,
+            checkpoint_id=root['cut_id'], checkpoint_capture_id=capture_id)
+        try:
+            client.artifact(command)
+            with pytest.raises(DataflowError, match='different checkpoint'):
+                service._journal.grow_dataflow_staging(service._fence, reservation, 512,
+                                                       ceiling=service._bounds.max_spill_bytes)
+            assert _amounts(service._journal)[0] == 1024
+            service._journal.close_checkpoint_storage(service._fence, cut_key=cut_key, bounds=service._bounds)
+            with pytest.raises(DataflowError, match='different checkpoint'):
+                service._journal.grow_dataflow_staging(service._fence, reservation, 512,
+                                                       ceiling=service._bounds.max_spill_bytes)
+            assert _amounts(service._journal)[0] == 64
+            client.artifact(replace(command, operation_id=identity('release'), kind='release_staging', owner=reservation, size_bytes=0))
+        finally:
+            held.remove()
+            held.close()
+
+
+def test_additive_cut_index_preserves_native_batch_membership_writer(tmp_path):
+    import hashlib
+    from types import SimpleNamespace
+    from demiflow.execution.contracts.record_codec import encode_document
+    from demiflow.execution.kernels.batch_membership import NativeBatchMembership
+    from test_runtime_v3_d import make_record
+    def configure(service):
+        service._batch_nodes = {'occurrence': {'max_batch': 2, 'partitions': ('partition-1',)}}
+    with _bound_worker(tmp_path, configure=configure) as (parent, service, _, work, client, store):
+        membership = NativeBatchMembership(SimpleNamespace(journal=client, store=store, bounds=parent._bounds,
+            assignment=SimpleNamespace(action_id=service._action.action_id)), 'occurrence', work.partition_id)
+        record = make_record(0, {'original': 1}, parent._bounds)
+        membership.bind(0, (record,))
+        assert membership.expected(0) == [[record.record_id, hashlib.sha256(encode_document(record, parent._bounds)).hexdigest()]]

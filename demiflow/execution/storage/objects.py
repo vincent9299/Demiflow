@@ -231,6 +231,20 @@ class RunArtifactStore:
         view.__dict__.pop('_arrow_payload_cache', None)
         return view
 
+    def for_checkpoint(self, cut_key):
+        """Borrow a trusted driver view of the same candidate reservation."""
+        from demiflow.execution.storage.staging import DriverArtifactPort
+        if type(self._journal) is not DriverArtifactPort:
+            raise DataflowError('FENCED', 'Only the original driver can borrow cut publication storage')
+        return self.with_journal(self._journal.for_checkpoint(cut_key))
+
+    def checkpoint_context(self):
+        """Expose this fixed driver's internal cut purpose for original native state writes."""
+        from demiflow.execution.storage.staging import DriverArtifactPort
+        if type(self._journal) is not DriverArtifactPort:
+            raise DataflowError('FENCED', 'A worker view cannot supply driver publication authority')
+        return self._journal.checkpoint_context()
+
     def bind_driver_bounds(self, bounds: "Bounds") -> None:
         """Use the admitted action limits for both local files and journal reservations."""
         self._journal.bind_bounds(bounds)

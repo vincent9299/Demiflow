@@ -110,7 +110,7 @@ def test_sqlite_full_rolls_back_partial_budget_and_reopens_connection(tmp_path):
                 pages = db.execute('PRAGMA page_count').fetchone()[0]
                 db.execute('PRAGMA max_page_count=' + str(pages))
                 db.execute("INSERT INTO runtime_budgets VALUES ('partial',1,2)")
-                db.execute('INSERT INTO runtime_sources VALUES (?,?)', ('huge', 'x' * 1024**2))
+                db.execute('INSERT INTO runtime_sources(action_id,document) VALUES (?,?)', ('huge', 'x' * 1024**2))
         assert journal.budget_consumed('partial') == 0
         assert journal.source_binding('huge') is None
         assert journal.transition({None}, 'prepared')
