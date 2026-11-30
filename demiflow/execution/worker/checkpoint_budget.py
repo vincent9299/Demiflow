@@ -95,8 +95,9 @@ def _closed_row_sizes(*, bounds, policy):
     Schema refs are original RecordSchemas objects in the declared run store.
     """
     from demiflow.execution.contracts.record_codec import (
-        frame_storage_bound, frozen_payload_memory_bound, json_metadata_memory_bound,
+        frame_storage_bound, frozen_payload_memory_bound,
     )
+    from demiflow.execution.contracts.buffer_layout import frozen_row_layout_bound
     from demiflow.execution.contracts.record_schema import SCHEMA_MEDIA_TYPE
     maximum = 2**63 - 1
     ref = dict(store_id=policy.store_id, key='f' * 64, digest='f' * 64,
@@ -109,15 +110,15 @@ def _closed_row_sizes(*, bounds, policy):
     frame = frame_storage_bound(1, bounds.max_row_bytes, bounds=bounds,
         metadata_bytes=metadata, outer_metadata_bytes=outer)
     native, tree = frozen_payload_memory_bound(bounds.max_row_bytes)
-    # The current native layout has <=one descriptor per typed value and a
-    # bounded shape/stride pair (32 int63 dimensions) for a primitive array.
-    # Use its actual control ceiling until the native layout owner proves a
-    # tighter serialization; do not treat the visible array slice as backing.
-    layout = bounds.max_control_bytes
-    layout_tree = json_metadata_memory_bound(layout)
+    layout_bound = frozen_row_layout_bound(bounds.max_row_bytes,
+        record_metadata=dict(record_id='f' * 64, source_position=meta['sp'],
+            sequence=maximum, encoded_bytes=maximum, schema_ref=ref,
+            block_partition=None, material_refs=[]),
+        backing_bytes=bounds.max_row_bytes, bounds=bounds)
+    layout, layout_tree = layout_bound.encoded_bytes, layout_bound.metadata_bytes
     body = max(native + metadata_bytes(meta) + 256,
                frame + 256,
-               bounds.max_row_bytes + 3 * layout + layout_tree + 256)
+               layout_bound.backing_bytes + 3 * layout + layout_tree + 256)
     codec = max(native + tree + metadata_bytes(meta) + 2 * (bounds.max_row_bytes + metadata) + 512,
                 3 * frame + native + 4096,
                 3 * layout_tree + 1024 + bounds.max_row_bytes)
@@ -150,6 +151,7 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds)
                 return None
         elif (spec.kind not in _SCALAR_KINDS or spec.state != 'none' or spec.effect != 'pure'
               or spec.configuration.get('streaming_map')
+              or spec.configuration.get('material_output')
               or spec.configuration.get('fixed_worker_min_bytes') is not None
               or spec.configuration.get('batch_size') not in (None, 1)
               or any(port.requirement != 'incremental' for port in spec.inputs)):

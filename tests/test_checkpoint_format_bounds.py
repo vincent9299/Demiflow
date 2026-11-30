@@ -57,3 +57,35 @@ def test_frame_bound_rejects_unproved_or_invalid_size_inputs():
                        'metadata_bytes': b.max_control_bytes + 1}):
         with pytest.raises(DataflowError):
             codec.frame_storage_bound(bounds=b, **arguments)
+
+
+def test_native_owner_bound_covers_descriptors_and_complete_frozen_backing():
+    import numpy as np
+    from datetime import datetime, timezone
+    from demiflow.execution.contracts.buffer_layout import (
+        describe_buffer_block, frozen_row_layout_bound, layout_bytes,
+    )
+    b = bounds()
+    samples = [
+        {'data': np.arange(4096, dtype=np.int16)[::16]},
+        {'data': np.ones((1,) * 32, dtype=np.uint8)},
+        {'data': b'x', 'nested': {str(i): [None, '\U0010ffff'] for i in range(200)}},
+        {'data': b'x', 'date': datetime(2026, 12, 1, tzinfo=timezone.utc)},
+    ]
+    for value in samples:
+        payload = len(codec._encode_payload(value, max_bytes=b.max_row_bytes))
+        record = Record('a' * 64, {'index': 2**63 - 1}, None, value, payload, 0)
+        block = describe_buffer_block((record,), bounds=b)
+        assert block is not None
+        metadata = thaw_json(block.layout['records'][0])
+        metadata.pop('value_index')
+        limit = frozen_row_layout_bound(payload, record_metadata=metadata,
+                                        backing_bytes=payload, bounds=b)
+        assert len(layout_bytes(block.layout)) <= limit.encoded_bytes
+        assert codec.metadata_bytes(block.layout) <= limit.metadata_bytes
+        assert block.resident_bytes <= limit.backing_bytes
+    # An arbitrary inherited owner is deliberately not inferred from a tiny
+    # projected payload. The query keeps the caller's whole-parent proof.
+    limit = frozen_row_layout_bound(64, record_metadata=metadata,
+                                    backing_bytes=1024**2, bounds=b)
+    assert limit.backing_bytes == 1024**2

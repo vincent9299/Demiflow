@@ -57,6 +57,57 @@ def layout_bytes(layout):
                       ensure_ascii=False, allow_nan=False).encode('utf8')
 
 
+@dataclass(frozen=True)
+class FrozenRowLayoutBound:
+    encoded_bytes: int
+    metadata_bytes: int
+    backing_bytes: int
+
+
+def frozen_row_layout_bound(payload_bytes, *, record_metadata, backing_bytes, bounds):
+    """Bound the native format of one independently frozen ordinary row.
+
+    ``record_metadata`` is the caller's maximal closed record descriptor (all
+    fields except value_index). ``backing_bytes`` must bound the complete
+    original owner, including a projected-away parent, not the visible slice.
+    Arrow source layouts and arbitrary BufferRowRef parents need a different
+    proof. No buffer, array, Record or runtime owner is constructed here.
+
+    Each typed value costs at least the original codec's 12-byte null node.
+    The widest native descriptor is a 32-dimensional primitive ndarray. One
+    child edge and one buffer span per value also cover all mapping/list edges
+    and distinct frozen backing owners. Payload text is counted separately:
+    scalar encodings and mapping keys are retained from the original payload.
+    """
+    from .record_codec import metadata_bytes, _MAX_NODES
+    for value in (payload_bytes, backing_bytes):
+        if type(value) is not int or value < 0:
+            _fail('frozen row layout bound requires nonnegative byte limits')
+    if set(record_metadata) != _RECORD_FIELDS - {'value_index'}:
+        _fail('frozen row layout bound requires complete record metadata')
+    maximum = 2**63 - 1
+    nodes = min(_MAX_NODES, payload_bytes // 12 + 1)
+    array = dict(kind='ndarray', dtype='|c256', shape=[maximum] * 32,
+        strides=[maximum] * 32, buffer_index=65535, offset=maximum)
+    # Exact built-in temporal scalar is the widest supported scalar shell;
+    # variable strings and integers are already in payload_bytes.
+    scalar = dict(kind='scalar', value=dict(t='datetime', v=[maximum] * 7,
+        fold=1, tz=dict(kind='fixed', microseconds=maximum, name=''), offset_us=maximum))
+    span = dict(length=maximum, alignment=1)
+    edge = ['', 65535]
+    root = dict(schema=_SCHEMA, records=[{**record_metadata, 'value_index': 65535}],
+                values=[], buffers=[])
+    shell_wire = max(len(layout_bytes(array)), len(layout_bytes(scalar)))
+    shell_memory = max(metadata_bytes(array), metadata_bytes(scalar))
+    encoded = (len(layout_bytes(root)) + payload_bytes
+               + nodes * (shell_wire + len(layout_bytes(span)) + len(layout_bytes(edge)) + 3))
+    resident = (metadata_bytes(root) + 4 * payload_bytes
+                + nodes * (shell_memory + metadata_bytes(span) + metadata_bytes(edge) + 32))
+    # The actual layout owner independently enforces this wire ceiling. The
+    # structural resident proof is not obtained by multiplying that ceiling.
+    return FrozenRowLayoutBound(min(encoded, bounds.max_control_bytes), resident, backing_bytes)
+
+
 def _layout_budget(layout, bounds):
     from .dataflow import _freeze_json
     from .dataflow_codec import _walk_budget
