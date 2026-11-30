@@ -61,7 +61,7 @@ def test_physical_assignment_opens_no_business_and_work_is_exactly_bound(tmp_pat
                             assignment_epoch=event.assignment_epoch + 1)
             assert execution.services.journal_service.dispatch(stale).error_code == 'FENCED'
             unbound = replace(stale, schema='demiflow.dataflow_event.v3',
-                              work_id=None, assignment_epoch=None)
+                              work_id=None, assignment_epoch=None, payload={'amounts': {}})
             assert execution.services.journal_service.dispatch(unbound).error_code == 'FENCED'
         return original_handle(execution, event)
 
