@@ -21,6 +21,54 @@ def _fail(code, message):
     raise DataflowError(code, message)
 
 
+def checkpoint_transfer_metadata_bound(*, spec, store_id, layout_bytes=0, layout_memory=0):
+    """Closed one-row transfer envelope, separate from its original body.
+
+    Peer endpoint/address limits come from the existing transport decoder.
+    The caller supplies its native layout owner's proof; the live locator is
+    never read and a visible row does not define its backing size.
+    """
+    from ..contracts.recovery_contract import document
+    maximum = 2**63 - 1
+    ref = dict(store_id=store_id, key='f' * 64, digest='f' * 64,
+        size_bytes=maximum, media_type=RECORD_FRAMES_MEDIA_TYPE)
+    endpoint = dict(allocation_id='\U0010ffff' * 256, controller_id=None,
+        boot_id='\U0010ffff' * 256, host_id='\U0010ffff' * 256,
+        process_key='\U0010ffff' * 256, sharing_domain='\U0010ffff' * 256,
+        carriers=['local_ref', 'local_channel', 'shm', 'tcp'],
+        formats=['records', 'record_frames', 'buffer_views'])
+    peer = dict(schema='demiflow.peer.v2', producer=endpoint, key='f' * 32,
+        format='record_frames', bytes=maximum, body_bytes=maximum, sha256='f' * 64,
+        layout=None, offers=endpoint['carriers'], max_batch_records=32,
+        tcp=dict(host='\U0010ffff' * 256, port=65535, token='\U0010ffff' * 256),
+        local=dict(path='\U0010ffff' * 107, token='\U0010ffff' * 256))
+    base = dict(delivery_id='f' * 64, producer_partition=max(spec.producer_partitions, key=len),
+        target_partition=max(spec.consumer_partitions, key=len), edge_id=spec.edge_id,
+        route_epoch=maximum, first_route_sequence=maximum, last_route_sequence=maximum)
+    def payload(artifact, locator):
+        return dict(base, block=dict(schema='demiflow.transfer_block.v1', block_id='f' * 64,
+            row_count=1, encoded_bytes=maximum, artifact=artifact, peer=locator))
+    durable, memory = payload(ref, None), payload(None, peer)
+    return (max(len(document(durable)), len(document(memory)) + layout_bytes),
+            max(metadata_bytes(durable), metadata_bytes(memory) + layout_memory) + 256)
+
+
+def checkpoint_gap_template(stream, *, blocks, reference):
+    """Largest original scalar Gap document for an enforced descriptor cap."""
+    maximum = 2**63 - 1
+    descriptors, materials = [], []
+    for index in range(blocks):
+        delivery = f'{index:064x}'
+        descriptors.append(dict(delivery_id=delivery, block_id='f' * 64,
+            first_route_sequence=maximum, last_route_sequence=maximum,
+            row_count=1, rows=[[0, 1]]))
+        materials.append(dict(kind='block', data_ref=reference, frame_start=maximum - 1,
+            frame_end=maximum, delivery_id=delivery, block_id='f' * 64, block_row_start=0))
+    return dict(stream=stream, downstream_boundary='f' * 64,
+        coverage=dict(kind='edge', through_route=0, blocks=descriptors),
+        recovery=dict(kind='material', materials=materials))
+
+
 def _subtract(ranges, removed):
     result = []
     for start, end in ranges:

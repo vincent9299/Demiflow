@@ -122,7 +122,7 @@ def _closed_row_sizes(*, bounds, policy):
     codec = max(native + tree + metadata_bytes(meta) + 2 * (bounds.max_row_bytes + metadata) + 512,
                 3 * frame + native + 4096,
                 3 * layout_tree + 1024 + bounds.max_row_bytes)
-    return frame, body, codec
+    return frame, body, codec, layout_bound
 
 
 def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds):
@@ -215,7 +215,7 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds)
         entries[stage.stage_id] = MappingProxyType(values)
         units[stage.stage_id], descriptors[stage.stage_id] = size, size * per_entry
     try:
-        frame, body, _ = _closed_row_sizes(bounds=bounds, policy=policy)
+        frame, body, _, layout = _closed_row_sizes(bounds=bounds, policy=policy)
     except (ValueError, OverflowError):
         return None
     result = {}
@@ -232,9 +232,13 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds)
             # an allowance refreshed on each ACK. Runtime must keep old use.
             count *= 2
             descriptor = _block_description(output=False, spec=ex[key], partition=stage.partitions[0])
+            from demiflow.execution.exchange.gap_capture import checkpoint_transfer_metadata_bound
+            _, payload_metadata = checkpoint_transfer_metadata_bound(spec=ex[key], store_id=policy.store_id,
+                layout_bytes=layout.encoded_bytes, layout_memory=layout.metadata_bytes)
             incoming[key] = CheckpointIngressBound(count, count * bounds.max_row_bytes,
-                count * frame if ex[key].mode == 'memory_incremental' else 0,
-                count * body, count, count * metadata_bytes(descriptor))
+                count * max(frame, layout.encoded_bytes + layout.backing_bytes)
+                    if ex[key].mode == 'memory_incremental' else count * frame,
+                count * body, count, count * (metadata_bytes(descriptor) + payload_metadata))
         metadata = 0
         for key, edge in cross.items():
             if owners[edge.producer].stage_id == stage.stage_id:

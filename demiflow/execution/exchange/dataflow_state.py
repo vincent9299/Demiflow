@@ -20,6 +20,26 @@ _MODES = frozenset({"memory_incremental", "durable_incremental", "finite_sealed"
 _ROUTINGS = frozenset({"forward", "hash", "rebalance", "broadcast", "target"})
 
 
+def checkpoint_channel_template(spec, *, leases):
+    """Passive original scalar channel snapshot; no ChannelSetState is opened.
+
+    The caller proves the modern one-record transfer path (no legacy enqueue,
+    finite buffer, or seal), and provides its enforced outstanding lease cap.
+    Includes the fields appended by snapshot_channels at actual persistence.
+    """
+    maximum = 2**63 - 1
+    return dict(schema='demiflow.channel_state.v3', channel_id=spec.channel_id,
+        edge_id=spec.edge_id, mode=spec.mode, routing=spec.routing, route_epoch=maximum,
+        sequence_next=maximum, routing_ordinal=maximum,
+        readers={reader: dict(cursor=maximum, rows_left=maximum, bytes_left=maximum,
+                             tombstone=False) for reader in spec.consumer_partitions},
+        eoi=list(spec.producer_partitions), stopped=list(spec.consumer_partitions),
+        tombstone=False, buffer_bytes=0, resident_bytes=maximum, lease_bytes=maximum,
+        leases=[dict(operation_id=f'{index:064x}', reader_id=max(spec.consumer_partitions, key=len),
+                     rows=maximum, size_bytes=maximum) for index in range(leases)],
+        buffer_segment=None, seal_ref=None, cut_id='f' * 64, plan_revision=maximum)
+
+
 def _ident(value, label):
     try:
         return identifier(value)
