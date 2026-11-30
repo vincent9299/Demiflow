@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Iterator
 from ..contracts.dataflow import ArtifactRef, ArtifactCommand
 from ..contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import identifier, identity, RecoveryContractError
+from .io_pause import StoreIOGate, store_operation, store_iterator
 
 if TYPE_CHECKING:
     from ..contracts.dataflow import ArtifactAuthorityPort, Bounds
@@ -75,6 +76,8 @@ def _sync_directory(path):
 class RunArtifactStore:
     def __init__(self, *, root: Path, store_id: str, journal: "ArtifactAuthorityPort", bounds: "Bounds", readonly: bool = False):
         self._bounds = bounds
+        self._io_gate = StoreIOGate()
+        self._resumed_storage_facts = None
         self._file_state = _open_files(root)
         self._writer_slot = False
         self._writer_lease = None
@@ -200,6 +203,73 @@ class RunArtifactStore:
         if self._writer_closed or (parent is not None and parent._writer_closed):
             raise DataflowError('FENCED', 'Artifact writer scope is closed')
 
+    def pause_checkpoint_storage(self, pause_id):
+        """Yield this writer's original lease only after its real I/O exits.
+
+        A pending attempt freezes new operations and must be retried or resumed
+        with the same pause id. Nothing is closed/refunded on its behalf.
+        The original journal separately authenticates the returned facts.
+        """
+        parent = getattr(self, '_writer_parent', None)
+        if parent is not None:
+            return parent.pause_checkpoint_storage(pause_id)
+        self._check_writer_open()
+        if self._readonly or self._lease_identity is None:
+            raise DataflowError('FENCED', 'Checkpoint pause requires the original live writer')
+        from ..contracts.checkpoint_storage_control import decode_checkpoint_storage_facts
+        decode_checkpoint_storage_facts(dict(pause_id=pause_id, store_id=self.store_id,
+            lease_identity=list(self._lease_identity), staging=[]), bounds=self._bounds)
+        gate = self._io_gate
+        gate.begin_pause(pause_id)
+        with gate.lock:
+            staging = [scratch.checkpoint_pause_identity() for scratch in list(gate.scratches.values())]
+            staging.sort(key=lambda item: item['reservation_id'])
+            facts = dict(pause_id=pause_id, store_id=self.store_id,
+                         lease_identity=list(self._lease_identity), staging=staging)
+            decode_checkpoint_storage_facts(facts, bounds=self._bounds)
+            lease = self._writer_lease
+            if lease is not None:
+                lease.check()
+                lease.close()
+                self._writer_lease = None
+                if self._writer_slot:
+                    self._writer_slot = False
+                    _release_files(self._file_state, 1, self._writer_limit)
+            return facts
+
+    def resume_checkpoint_storage(self, pause_id):
+        """Reacquire the exact original physical inode before reopening I/O."""
+        parent = getattr(self, '_writer_parent', None)
+        if parent is not None:
+            return parent.resume_checkpoint_storage(pause_id)
+        self._check_writer_open()
+        gate = self._io_gate
+        with gate.lock:
+            if gate.pause_id is None and gate.last_resumed == pause_id and self._resumed_storage_facts is not None:
+                self._writer_lease.check()
+                return self._resumed_storage_facts
+            if gate.pause_id != pause_id:
+                raise DataflowError('FENCED', 'Checkpoint resume differs from the original pause')
+            if self._writer_lease is None:
+                from .lease import ObjectLease
+                limit = self._acquire_files(1)
+                try:
+                    lease = ObjectLease(self.root, expected=self._lease_identity)
+                except BaseException:
+                    _release_files(self._file_state, 1, limit)
+                    raise
+                self._writer_lease, self._writer_slot, self._writer_limit = lease, True, limit
+            self._writer_lease.check()
+            staging = sorted((scratch.checkpoint_pause_identity() for scratch in list(gate.scratches.values())),
+                             key=lambda item: item['reservation_id'])
+            facts = dict(pause_id=pause_id, store_id=self.store_id,
+                         lease_identity=list(self._lease_identity), staging=staging)
+            from ..contracts.checkpoint_storage_control import decode_checkpoint_storage_facts
+            decode_checkpoint_storage_facts(facts, bounds=self._bounds)
+            self._resumed_storage_facts = facts
+            gate.resume(pause_id)
+            return facts
+
     def scoped(self, allocation_scope_id, *, bounds, scope_proposal=None,
                checkpoint_id=None, checkpoint_capture_id=None):
         """Borrow the original physical writer for one registered cut capture.
@@ -303,15 +373,20 @@ class RunArtifactStore:
         finally:
             _release_files(self._file_state,count,limit)
 
+    @store_operation
     def native_owner_lease(self):
         from .lease import ObjectLease
         limit = self._acquire_files(1)
         state = self._file_state
+        self._io_gate.retain_native_lease()
+        def release():
+            _release_files(state, 1, limit)
+            self._io_gate.release_native_lease()
         try:
             return ObjectLease(self.root,expected=self._lease_identity,
-                               on_close=lambda: _release_files(state,1,limit))
+                               on_close=release)
         except BaseException:
-            _release_files(state,1,limit)
+            release()
             raise
 
     @property
@@ -343,6 +418,7 @@ class RunArtifactStore:
         """Local business locator for an already authenticated run artifact."""
         return self._object_path(ref).as_uri()
 
+    @store_operation
     def closed_staging_bytes(self, stage_id, settlement):
         from .lease import shared_access
         from .staging import closed_staging_bytes
@@ -352,6 +428,7 @@ class RunArtifactStore:
         except (OSError, DataflowError):
             return None
 
+    @store_operation
     def put(self, chunks: Iterator[bytes], *, max_bytes: int, media_type: str) -> ArtifactRef:
         from .lease import shared_access
         self._check_writer_open()
@@ -469,12 +546,14 @@ class RunArtifactStore:
         self._journal.artifact(ArtifactCommand(identity([operation_id, 'settle']),
             'settle_staging', ref, operation_id, ref.size_bytes))
 
+    @store_iterator
     def read(self, ref: ArtifactRef, *, max_bytes: int, chunk_bytes: int | None = None) -> Iterator[bytes]:
         from .lease import shared_access
         # This lease covers the generator's actual FD lifetime, including yield.
         with self.file_slots(self.READ_FILES), shared_access(self._root, self._lease_identity, require_protocol=self._protocol_required):
             yield from self._read(ref, max_bytes=max_bytes, chunk_bytes=chunk_bytes)
 
+    @store_operation
     def read_into(self, ref: ArtifactRef, destination: bytearray) -> None:
         """Verify one artifact in its caller's admitted buffer, including on resume."""
         from .lease import shared_access
@@ -531,6 +610,7 @@ class RunArtifactStore:
         finally:
             stream.close()
 
+    @store_operation
     def inspect(self, ref: ArtifactRef) -> bool:
         from .lease import shared_access
         with self.file_slots(self.READ_FILES), shared_access(self._root, self._lease_identity, require_protocol=self._protocol_required):
@@ -550,6 +630,7 @@ class RunArtifactStore:
             raise DataflowError("INVALID_CONTRACT", "artifact bytes do not match its reference")
         return True
 
+    @store_operation
     def retain(self, ref: ArtifactRef, *, owner: str) -> None:
         from .lease import shared_access
         with self.file_slots(self.READ_FILES), shared_access(self._root, self._lease_identity, require_protocol=self._protocol_required):
@@ -557,6 +638,7 @@ class RunArtifactStore:
                 raise DataflowError('UNKNOWN_EFFECT', 'Cannot pin an absent artifact')
             self._retain(ref, owner=owner)
 
+    @store_operation
     def object_signature(self, ref):
         """Identify the current readable local object without opening its payload."""
         from demiflow.execution.storage.artifact_proof import ArtifactProofs
@@ -584,6 +666,7 @@ class RunArtifactStore:
             return stamp
         return stamp if stamp[-1] < now - 2_000_000_000 else None
 
+    @store_operation
     def retain_observed(self, ref, *, owner, observe, chunk_bytes):
         """Share the existing pin's checksum pass with a bounded content observer."""
         from .lease import shared_access
@@ -616,11 +699,13 @@ class RunArtifactStore:
         self._journal.artifact(ArtifactCommand(operation_id=operation_id, kind="pin", ref=ref,
                                                owner=owner, size_bytes=ref.size_bytes))
 
+    @store_operation
     def retain_closure(self, ref: ArtifactRef, *, owner: str):
         """Acquire all typed material reachable from the original root."""
         self._check_writer_open()
         return self._closure_command('retain_closure', ref, owner)
 
+    @store_operation
     def release_closure(self, ref: ArtifactRef, *, owner: str):
         """Release this root's membership through its original owner port."""
         return self._closure_command('release_closure', ref, owner)
@@ -635,6 +720,7 @@ class RunArtifactStore:
         operation_id = identity([kind, asdict(ref), owner, None])
         return self._journal.artifact(ArtifactCommand(operation_id, kind, ref, owner, 0))
 
+    @store_operation
     def release(self, ref: ArtifactRef, *, owner: str) -> None:
         if self._readonly:
             raise DataflowError("FENCED", "historical artifact store is read-only")
@@ -645,6 +731,7 @@ class RunArtifactStore:
         self._journal.artifact(ArtifactCommand(operation_id=operation_id, kind="unpin", ref=ref,
                                                owner=owner, size_bytes=ref.size_bytes))
 
+    @store_operation
     def release_materialized(self, ref, *, owner):
         if self._readonly:
             raise DataflowError('FENCED', 'Historical artifact store is read-only')

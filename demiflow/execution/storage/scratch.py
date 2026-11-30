@@ -12,6 +12,7 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.storage.staging import StagingLease, staging_paths
 from demiflow.execution.storage.objects import _file_digest, _sync_directory
 from demiflow.execution.contracts.recovery_contract import identity, RecoveryContractError
+from .io_pause import scratch_operation
 
 
 class KernelScratch:
@@ -32,11 +33,14 @@ class KernelScratch:
         self.owner, self.path = staging_paths(store.root, store.store_id, self.operation)
         self._promoting = False
 
+    @scratch_operation
     def __enter__(self):
         self._file_slots = self.store.file_slots(self.store.SCRATCH_FILES)
         self._file_slots.__enter__()
         try:
-            return self._open()
+            result = self._open()
+            self.store._io_gate.register_scratch(self)
+            return result
         except BaseException:
             self._release_file_slots()
             raise
@@ -75,6 +79,7 @@ class KernelScratch:
         if count > self.max_io_bytes:
             raise DataflowError('BUDGET_EXCEEDED', 'Scratch I/O exceeds the admitted resident window')
 
+    @scratch_operation
     def read_at(self, offset, count):
         self._check(offset, count)
         if offset + count > self.size:
@@ -84,6 +89,7 @@ class KernelScratch:
             raise DataflowError('CORRUPT_ARTIFACT', 'Scratch reference is truncated')
         return raw
 
+    @scratch_operation
     def write_at(self, offset, raw):
         if type(raw) is not bytes:
             raise TypeError('Scratch writes require bytes')
@@ -112,6 +118,7 @@ class KernelScratch:
         self.write_at(start, raw)
         return start
 
+    @scratch_operation
     def promote(self, *, digest, media_type):
         """Hand the exact staged inode to the existing immutable publication path."""
         self._check(0, 0)
@@ -126,12 +133,14 @@ class KernelScratch:
         try:
             self.store._publish_staged(self.operation, self.path, ref)
             self.lease.remove()
+            self.store._io_gate.remove_scratch(self)
             return ref
         finally:
             self.lease.close()
             self.lease = None
             self._release_file_slots()
 
+    @scratch_operation
     def close_local(self):
         """Close physical ownership after control shutdown; driver reconciles.
 
@@ -151,7 +160,9 @@ class KernelScratch:
                 self.lease.close()
                 self.lease = None
             self._release_file_slots()
+            self.store._io_gate.remove_scratch(self)
 
+    @scratch_operation
     def __exit__(self, kind, value, traceback):
         if self._promoting:
             return
@@ -170,6 +181,22 @@ class KernelScratch:
                 self.lease.close()
                 self.lease = None
             self._release_file_slots()
+            self.store._io_gate.remove_scratch(self)
+
+    def checkpoint_pause_identity(self):
+        """Physical facts only, called with this store's I/O admission frozen."""
+        import stat
+        from .staging import _same_inode
+        if self._promoting or not self.begun or self.fd is None or self.lease is None:
+            raise DataflowError('CAPACITY_PENDING', 'Scratch publication/close has no settled physical boundary')
+        held, visible = os.fstat(self.fd), self.path.lstat()
+        if (not stat.S_ISREG(held.st_mode) or held.st_nlink != 1 or held.st_size != self.size
+                or (held.st_dev, held.st_ino) != (visible.st_dev, visible.st_ino)):
+            raise DataflowError('FENCED', 'Paused scratch differs from its original owned inode')
+        device, inode = _same_inode(self.lease.path, self.lease.fd)
+        if (device, inode) != self.lease.inode:
+            raise DataflowError('FENCED', 'Paused staging lease changed')
+        return dict(reservation_id=self.operation, device=device, inode=inode)
 
 
 class _ScratchRetention:
@@ -201,6 +228,12 @@ class _ScratchRetention:
                 raise DataflowError('FENCED', 'Scratch write would change an immutable captured prefix')
 
     def read(self, size, offset, count):
+        # Keep the original operation admitted through the final reader drain,
+        # which may close this same FD after a concurrent prefix release.
+        with self.file.store._io_gate.operation():
+            return self._read_owned(size, offset, count)
+
+    def _read_owned(self, size, offset, count):
         with self._lock:
             if self._closed or size not in self._prefixes or offset + count > size:
                 raise DataflowError('FENCED', 'Scratch read exceeds its original retained prefix')
