@@ -387,7 +387,8 @@ SURFACE = {'constructor_keywords': {'RunJournal': ['directory', 'attempt'],
                                                   'uri': 'value',
                                                   'version': 'value'}},
  'reexport_origins': {'demiflow.workbench.runs.manager.RunJournal': 'demiflow.execution.host.control.RunJournal'},
- 'reflection_sites': {'demiflow/workbench/runs/native_submission.py:inspect_submission': 'Registered business entry imported in disposable read-only compiler worker; never an engine module loader.',
+ 'reflection_sites': {'demiflow/workbench/runs/plan.py:capture_plan': 'Registered business entry imported under the read-only guard in the disposable plan-check worker; never an engine module loader.',
+  'demiflow/workbench/runs/native_submission.py:inspect_submission': 'Registered business entry imported in disposable read-only compiler worker; never an engine module loader.',
                       'demiflow/workbench/analysis/trusted_entry.py:main': 'Fixed local worker '
                                                                            'dispatcher selects one '
                                                                            'of four existing '

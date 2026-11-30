@@ -580,18 +580,33 @@ def register(main: click.Group) -> None:
                   help='Explicit project Python interpreter for A-class & import availability checks.')
     @json_option
     def check(root, paths, entry, params, python, as_json):
-        """Check native flow wiring, project layout, and dependencies without executing user code."""
+        """Check native flow wiring, project layout and dependencies, then resolve each execution plan.
+
+        The static checks never execute user code. When they pass, every selected registered entry (all of them
+        without --entry or --path) is bound and its run() executed once under the read-only guard, as a run and
+        the Workbench resolve the plan (development guide DF-08).
+        """
         from .development.check import check_project
         def perform():
             if paths and entry or params and not entry:
                 raise ForgeError('Use --path or --entry [--params].', code='invalid_request')
             cfg = read_runtime_config(root)
             eff_py = str(python) if python is not None else cfg.get('python')
-            return check_project(
+            report = check_project(
                 root, paths=paths, entry=entry, params=params, python=eff_py,
                 allowed_roots=cfg.get('allowed_read_roots'),
                 denied_paths=cfg.get('denied_paths') or (),
             )
+            if report.get('status') != 'passed' or paths:
+                return report
+            from .runs.plan import check_plans, registered_pairs
+            pairs = ([(entry, params)] if entry and params else
+                     registered_pairs(root, entries={entry}) if entry else registered_pairs(root))
+            plan = check_plans(root, pairs, python=eff_py, read_roots=cfg.get('allowed_read_roots'))
+            report['execution_plan'] = plan
+            if plan['status'] in {'failed', 'incomplete'}:
+                report['status'] = plan['status']
+            return report
         _output(root, as_json, perform)
 
     from .runs.cli import register as register_runs
