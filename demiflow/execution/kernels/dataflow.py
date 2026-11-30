@@ -107,7 +107,7 @@ def _output_record(
     row: object,
     sequence: int,
     services: RuntimeServices,
-    *, schema_ref=None, retained=None,
+    *, schema_ref=None, retained=None, material_refs=(),
 ) -> Record:
     if retained is not None:
         from demiflow.execution.contracts.record_codec import admit_row_copies
@@ -125,6 +125,7 @@ def _output_record(
         encoded_bytes=len(data),
         sequence=sequence,
         schema_ref=schema_ref,
+        material_refs=material_refs,
     )
 
 
@@ -240,16 +241,19 @@ def invoke_unary(
                     yield projected
                     return
     low_memory = getattr(services, 'measured_workspace', False)
-    output_record = _output_record
+    input_bytes = 0
     if low_memory or state_bytes is not None:
         initial_state = state_bytes() if state_bytes else 0
         row, retained = _measured_input(record, services, initial_state)
         input_bytes = retained - initial_state
-        def output_record(*args, **kwargs):
-            current = state_bytes() if state_bytes else 0
-            return _output_record(*args, **kwargs, retained=input_bytes + current)
     else:
         row = _materialize_row(record, store=services.store, bounds=services.bounds, assignment=getattr(services, 'assignment', None))
+
+    def output_record(*args, **kwargs):
+        current = state_bytes() if state_bytes else 0
+        retained = input_bytes + current if low_memory or state_bytes is not None else None
+        return _output_record(*args, **kwargs, retained=retained, material_refs=record.material_refs)
+
     position = record.source_position
     sequence = record.sequence
     if schemas is None:
@@ -489,6 +493,14 @@ def invoke_batch(
     _check_stop(services)
     kind = spec.kind
     cfg = spec.configuration
+    from demiflow.execution.contracts.dataflow import MAX_RECORD_MATERIAL_REFS, validate_record_material_refs
+    material_refs = {}
+    for record in records:
+        for ref in record.material_refs:
+            material_refs[ref] = None
+            if len(material_refs) > MAX_RECORD_MATERIAL_REFS:
+                raise _err("BUDGET_EXCEEDED", "business batch exceeds the material reference budget")
+    inherited_materials = validate_record_material_refs(tuple(material_refs))
     input_bytes = sum(_input_row_bytes(record) for record in records)
     budget = _OutputBudget(spec, services)
     if schemas is None:
@@ -509,7 +521,7 @@ def invoke_batch(
         return _hash_id([RECORD_DOMAIN, source.record_id, occurrence, index]), source
 
     if (kind == 'MapBatchesOp' and cfg.get('batch_format') == 'pyarrow' and records
-            and expected is None):
+            and expected is None and not inherited_materials):
         from demiflow.execution.contracts.record_codec import is_arrow_record
         if all(is_arrow_record(record) for record in records):
             table = _callback_table(records, services, zero_copy=cfg.get('zero_copy_batch', False))
@@ -615,7 +627,7 @@ def invoke_batch(
             if expected is not None and output_ref[0] is None:
                 validate_prediction_row_schema(out_row, expected)
             out = _output_record(record_id, source.source_position, out_row, source.sequence, services,
-                                 schema_ref=output_ref[0], retained=retained)
+                                 schema_ref=output_ref[0], retained=retained, material_refs=inherited_materials)
             budget.charge(out)
             yield out
         if expected is not None:

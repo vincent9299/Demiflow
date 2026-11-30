@@ -722,6 +722,27 @@ class BlockPartition:
             raise _err("BlockPartition.index must be below count")
 
 
+MAX_RECORD_MATERIAL_REFS = 64
+
+
+def validate_record_material_refs(refs):
+    """The native artifact subset of the material sidecar."""
+    if type(refs) is not tuple:
+        raise _err("Record.material_refs must be a tuple of ArtifactRef")
+    if len(refs) > MAX_RECORD_MATERIAL_REFS:
+        raise _budget_err("Record.material_refs exceeds its reference budget")
+    seen = {}
+    for ref in refs:
+        if type(ref) is not ArtifactRef or ref.key != ref.digest:
+            raise _err("Record.material_refs requires content-addressed ArtifactRef")
+        previous = seen.setdefault((ref.store_id, ref.digest), ref.size_bytes)
+        if previous != ref.size_bytes:
+            raise _err("Record.material_refs has conflicting artifact sizes")
+    if len(set(refs)) != len(refs):
+        raise _err("Record.material_refs contains duplicate references")
+    return refs
+
+
 @dataclass(frozen=True)
 class Record:
     """One typed business value or payload ref; None still means no inline value.
@@ -737,6 +758,7 @@ class Record:
     sequence: int
     schema_ref: ArtifactRef | None = None
     block_partition: BlockPartition | None = None
+    material_refs: tuple[ArtifactRef, ...] = ()
 
     def __post_init__(self):
         _sha256(self.record_id, "Record.record_id")
@@ -750,6 +772,7 @@ class Record:
         _opt_ref(self.schema_ref, "Record.schema_ref")
         if self.block_partition is not None and type(self.block_partition) is not BlockPartition:
             raise _err("Record.block_partition must be a BlockPartition")
+        validate_record_material_refs(self.material_refs)
 
 
 @dataclass(frozen=True)

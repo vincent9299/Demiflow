@@ -17,6 +17,7 @@ from demiflow.execution.contracts.dataflow import ArtifactRef
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 RECORDS_MEDIA = 'application/x-demiflow-records-v3'
+MATERIAL_RECORDS_MEDIA = 'application/x-demiflow-material-records.v1'
 ARROW_STREAM_MEDIA = 'application/vnd.apache.arrow.stream'
 FINITE_RECORDS_MEDIA = 'application/x-demiflow-finite-records-v3'
 SEGMENTS_MEDIA = 'application/x-demiflow-terminal-segments.v1'
@@ -82,7 +83,8 @@ def tree_refs(store, root, bounds, *, leaves_only=False, frame_call=None, on_ret
         if visited > ceiling or len(ancestors) > bounds.max_depth or key in ancestors:
             _fail('terminal tree exceeds node/depth budget or contains a cycle')
         if ref.media_type != SEGMENTS_MEDIA:
-            if expected is not None and ref.media_type not in (RECORDS_MEDIA, FINITE_RECORDS_MEDIA, ARROW_STREAM_MEDIA):
+            if expected is not None and ref.media_type not in (RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA,
+                                                                 FINITE_RECORDS_MEDIA, ARROW_STREAM_MEDIA):
                 _fail('terminal tree leaf must be a record segment')
             if expected is not None and (expected['height'] != 0 or expected['bytes'] != ref.size_bytes):
                 _fail('terminal segment size/height disagrees with its parent')
@@ -292,6 +294,7 @@ class RecordBlocks:
         self._tail = None
         self._tail_key = None
         self._tail_rows = self._tail_bytes = 0
+        self._tail_materials = False
 
     @property
     def retained_bytes(self):
@@ -404,11 +407,11 @@ class RecordBlocks:
 
     def append_parts(self, record, chunks, *, size):
         if self._workspace_limit is not None:
-            from demiflow.execution.contracts.record_codec import _typed_shape
+            from demiflow.execution.contracts.record_codec import _typed_shape, record_material_resident_bytes
             # frame_parts retains the original encoded document and its
             # bounded escaping/suffix buffers while a block switch flushes.
             native = _typed_shape(record.inline, self.bounds.max_row_bytes)[1] if record.inline is not None else 0
-            self._pending_resident = native + size + 4096
+            self._pending_resident = native + record_material_resident_bytes(record) + size + 4096
         try:
             self._append_parts(record, chunks, size=size)
         finally:
@@ -464,6 +467,7 @@ class RecordBlocks:
                 written += len(raw)
         if written != size:
             raise DataflowError('CORRUPT_ARTIFACT', 'record frame differs from measured size')
+        self._tail_materials |= bool(record.material_refs)
         self._tail_rows += 1
         self._tail_bytes += size
         self.rows += 1
@@ -526,11 +530,13 @@ class RecordBlocks:
                     break
                 yield chunk
         self._check_workspace(metadata=self.retained_bytes + 2048)
-        ref = self.store.put(chunks(), max_bytes=max(1, self._tail_bytes), media_type=RECORDS_MEDIA)
+        media = MATERIAL_RECORDS_MEDIA if self._tail_materials else RECORDS_MEDIA
+        ref = self.store.put(chunks(), max_bytes=max(1, self._tail_bytes), media_type=media)
         self.blocks[self._tail_key][1].append(ref, rows=self._tail_rows)
         stream.close()
         self._tail = None
         self._tail_rows = self._tail_bytes = 0
+        self._tail_materials = False
 
 
 

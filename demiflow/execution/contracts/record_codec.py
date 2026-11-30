@@ -19,7 +19,7 @@ import math
 import sys
 import re
 from collections.abc import Mapping
-from demiflow.execution.contracts.dataflow import ArtifactRef, BlockPartition, Record, _FrozenRowList, _FrozenRowSet, thaw_record_value
+from demiflow.execution.contracts.dataflow import ArtifactRef, BlockPartition, MAX_RECORD_MATERIAL_REFS, Record, _FrozenRowList, _FrozenRowSet, thaw_record_value, validate_record_material_refs
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, document, identifier
 
@@ -44,6 +44,8 @@ STATE_MEDIA_TYPE = "application/vnd.demiflow.channel_state.v3"
 PAYLOAD_SCHEMA = "demiflow.record_payload.v3"
 
 _CODEC_VERSION = 3
+_MATERIAL_CODEC_VERSION = 4
+_REF_FIELDS = {"digest", "size_bytes", "store_id", "key", "media_type"}
 
 _MAX_DEPTH = 32
 
@@ -282,7 +284,7 @@ _CODEC_ENCODER = json.JSONEncoder(sort_keys=True, ensure_ascii=False,
     separators=(",", ":"), allow_nan=True, default=_codec_json_default)
 
 _RECORD_PREFIXES = {key: ('"' + key + '":').encode('ascii')
-                    for key in ('bp', 'eb', 'p', 'r', 's', 'sp', 'v')}
+                    for key in ('bp', 'eb', 'mr', 'p', 'r', 's', 'sp', 'v')}
 
 def _codec_dumps(value):
     if value is None:
@@ -346,6 +348,7 @@ def _validate_record(record):
         _fail("INVALID_CONTRACT", "record must carry exactly one of inline/payload_ref")
     if not isinstance(record.source_position, Mapping):
         _fail("INVALID_CONTRACT", "source_position must be a Json mapping")
+    validate_record_material_refs(record.material_refs)
     _document(thaw_record_value(record.source_position), "source_position")
     parents = record.source_position.get('parent_record_ids', ())
     if type(parents) not in (list, tuple):
@@ -367,6 +370,8 @@ def _validate_record(record):
 
 def _encode_record_document(record, *, max_bytes, payload_max_bytes=None):
     """Self-contained transfer document: provenance sidecar + exactly one payload."""
+    doc = _record_metadata(record)
+    payload_raw = None
     if record.inline is not None:
         payload_limit = max_bytes if payload_max_bytes is None else min(max_bytes, payload_max_bytes)
         _validate_tree(record.inline, max_bytes=payload_limit)
@@ -376,17 +381,7 @@ def _encode_record_document(record, *, max_bytes, payload_max_bytes=None):
             _fail("BUDGET_EXCEEDED", "encoded record exceeds the row byte budget")
         if record.encoded_bytes != len(payload_raw):
             _fail("INVALID_CONTRACT", "record encoded_bytes misreports the inline payload size")
-        doc = {"v": _CODEC_VERSION, "sp": record.source_position, "eb": record.encoded_bytes,
-               "p": payload, "r": None}
-    else:
-        payload_raw = None
-        doc = {"v": _CODEC_VERSION, "sp": record.source_position, "eb": record.encoded_bytes,
-               "p": None, "r": _ref_document(record.payload_ref)}
-    if record.schema_ref is not None:
-        doc["s"] = _ref_document(record.schema_ref)
-    if record.block_partition is not None:
-        from dataclasses import asdict
-        doc["bp"] = asdict(record.block_partition)
+        doc["p"] = payload
     return _record_document_bytes(doc, payload_raw=payload_raw, max_bytes=max_bytes)
 
 def _record_document_bytes(doc, *, payload_raw, max_bytes):
@@ -420,15 +415,45 @@ def _same_codec_tree(left, right):
         return math.isnan(right)
     return left == right
 
+def _record_document_materials(doc):
+    if type(doc) is not dict or type(doc.get("v")) is not int or doc["v"] not in (_CODEC_VERSION, _MATERIAL_CODEC_VERSION):
+        _fail("CORRUPT_ARTIFACT", "record document version is unsupported")
+    required = {"v", "sp", "eb", "p", "r"}
+    if doc["v"] == _MATERIAL_CODEC_VERSION:
+        required.add("mr")
+    if set(doc) - {"s", "bp"} != required:
+        _fail("CORRUPT_ARTIFACT", "record document key set is unsupported")
+    if "mr" not in doc:
+        return ()
+    refs = doc["mr"]
+    if type(refs) is not list or not refs:
+        _fail("CORRUPT_ARTIFACT", "record material sidecar is malformed")
+    if len(refs) > MAX_RECORD_MATERIAL_REFS:
+        _fail("BUDGET_EXCEEDED", "record material sidecar exceeds its reference budget")
+    return validate_record_material_refs(tuple(_decode_ref(ref) for ref in refs))
+
+
+def _decode_ref(doc):
+    if type(doc) is not dict or set(doc) != _REF_FIELDS:
+        _fail("CORRUPT_ARTIFACT", "record document ref is malformed")
+    return ArtifactRef(**doc)
+
+
+def record_dependency_refs(doc):
+    """Read only the declared record envelope edges, never the business tree."""
+    material_refs = _record_document_materials(doc)
+    if (doc["p"] is None) == (doc["r"] is None):
+        _fail("CORRUPT_ARTIFACT", "record document must carry exactly one payload")
+    return (tuple(_decode_ref(doc[field]) for field in ("r", "s") if doc.get(field) is not None),
+            material_refs)
+
+
 def _decode_record_document(raw, *, record_id, sequence, max_bytes,
                             payload_max_bytes=None, metadata_max_bytes=None):
     if len(raw) > max_bytes:
         _fail("BUDGET_EXCEEDED", "encoded record document exceeds the row byte budget")
     doc = _codec_loads(raw)
-    if type(doc) is not dict or doc.get("v") != _CODEC_VERSION:
-        _fail("CORRUPT_ARTIFACT", "record document version is unsupported")
-    if set(doc) - {"s", "bp"} != {"v", "sp", "eb", "p", "r"}:
-        _fail("CORRUPT_ARTIFACT", "record document key set is unsupported")
+    material_refs = _record_document_materials(doc)
     block_partition = None
     if "bp" in doc:
         try:
@@ -478,21 +503,20 @@ def _decode_record_document(raw, *, record_id, sequence, max_bytes,
         if _record_document_bytes(doc, payload_raw=payload_raw, max_bytes=max_bytes) != raw:
             _fail("CORRUPT_ARTIFACT", "record document bytes are not canonical")
         return Record(record_id=record_id, source_position=doc["sp"], payload_ref=None,
-                      inline=row, encoded_bytes=doc["eb"], sequence=sequence, schema_ref=schema_ref, block_partition=block_partition)
+                      inline=row, encoded_bytes=doc["eb"], sequence=sequence, schema_ref=schema_ref,
+                      block_partition=block_partition, material_refs=material_refs)
     ref_doc = doc["r"]
     if _record_document_bytes(doc, payload_raw=None, max_bytes=max_bytes) != raw:
         _fail("CORRUPT_ARTIFACT", "record document bytes are not canonical")
-    if type(ref_doc) is not dict or set(ref_doc) != {"digest", "size_bytes", "store_id", "key", "media_type"}:
-        _fail("CORRUPT_ARTIFACT", "record document ref is malformed")
-    ref = ArtifactRef(digest=ref_doc["digest"], size_bytes=ref_doc["size_bytes"],
-                      store_id=ref_doc["store_id"], key=ref_doc["key"], media_type=ref_doc["media_type"])
+    ref = _decode_ref(ref_doc)
     _validate_artifact_ref(ref, "record document ref")
     if ref.media_type not in _DATA_MEDIA_TYPES:
         _fail("INVALID_CONTRACT", "record document ref media_type is not a data encoding")
     if ref.media_type not in ARROW_MEDIA_TYPES and doc["eb"] != ref.size_bytes:
         _fail("CORRUPT_ARTIFACT", "record document ref size mismatch")
     return Record(record_id=record_id, source_position=doc["sp"], payload_ref=ref,
-                  inline=None, encoded_bytes=doc["eb"], sequence=sequence, schema_ref=schema_ref, block_partition=block_partition)
+                  inline=None, encoded_bytes=doc["eb"], sequence=sequence, schema_ref=schema_ref,
+                  block_partition=block_partition, material_refs=material_refs)
 
 
 def record_encoded_bytes(raw, *, maximum, frame_maximum=None):
@@ -730,18 +754,25 @@ def decode_metadata(raw, bounds, *, resident_bytes=None, retained=0):
 
 def _record_metadata(record):
 
-    metadata = {'v':3, 'sp':record.source_position, 'eb':record.encoded_bytes, 'p':None,
+    metadata = {'v':_CODEC_VERSION, 'sp':record.source_position, 'eb':record.encoded_bytes, 'p':None,
                 'r':None if record.payload_ref is None else _ref_document(record.payload_ref)}
     if record.schema_ref is not None: metadata['s'] = _ref_document(record.schema_ref)
     if record.block_partition is not None: metadata['bp'] = asdict(record.block_partition)
+    if record.material_refs:
+        metadata['v'] = _MATERIAL_CODEC_VERSION
+        metadata['mr'] = [_ref_document(ref) for ref in record.material_refs]
     return metadata
+
+def record_material_resident_bytes(record):
+    return metadata_bytes(record.material_refs) if record.material_refs else 0
 
 def retained_record_bytes(record, bounds):
     native = _typed_shape(record.inline, bounds.max_row_bytes)[1] if record.inline is not None else 0
     return (native + sys.getsizeof(record) + sys.getsizeof(vars(record))
             + _json_shape(record.source_position, bounds.max_control_bytes)[1]
             + metadata_bytes((record.record_id, record.sequence, record.encoded_bytes,
-                              record.payload_ref, record.schema_ref)))
+                              record.payload_ref, record.schema_ref))
+            + record_material_resident_bytes(record))
 
 def admit_row_copies(value, bounds, *, resident_bytes, retained=0):
     """Check the actual input/frozen copy and the native typed row codec peak."""
@@ -754,6 +785,7 @@ def admit_encoded_record(record, raw, bounds, *, resident_bytes=None, retained=0
     if type(raw) is not bytes or len(raw) > document_limit(bounds):
         _frame_budget_error('record document exceeds its frame bound')
     native = _typed_shape(record.inline, bounds.max_row_bytes)[1] if record.inline is not None else 0
+    native += record_material_resident_bytes(record)
     _, metadata = _json_shape(_record_metadata(record), bounds.max_control_bytes)
     _admit(retained + native + metadata + len(raw) + 4096, resident_limit(bounds, resident_bytes))
 
@@ -764,6 +796,7 @@ def encode_document(record, bounds, *, resident_bytes=None, payload_limit=None, 
         size, native, tree = _typed_shape(record.inline, maximum)
     else:
         size, native, tree = record.encoded_bytes, 0, 0
+    native += record_material_resident_bytes(record)
     if type(size) is not int or size < 0 or size > maximum:
         _frame_budget_error('encoded record exceeds the row byte budget')
     meta_size, meta_memory = _json_shape(_record_metadata(record), bounds.max_control_bytes)
@@ -990,6 +1023,7 @@ def frame_parts(record, bounds, *, resident_bytes=None, target=None, raw=None, r
     size = len(b'{"document":"') + escaped + 2 + meta_size - 1 + int(newline)
     if size > line_limit(bounds): _frame_budget_error('record JSONL frame exceeds its frame bound')
     native = _typed_shape(record.inline, bounds.max_row_bytes)[1] if record.inline is not None else 0
+    native += record_material_resident_bytes(record)
     _admit(retained + native + len(raw) + meta_memory + 4096, resident_limit(bounds, resident_bytes))
     suffix = b'",' + document(metadata, bounds.max_control_bytes)[1:] + (b'\n' if newline else b'')
     return size, _RecordFrameParts(record, bounds, raw, suffix, size, native, meta_memory)
@@ -997,6 +1031,7 @@ def frame_parts(record, bounds, *, resident_bytes=None, target=None, raw=None, r
 def encode_frame(record, bounds, *, resident_bytes=None, target=None, retained=0):
     size, chunks = frame_parts(record, bounds, resident_bytes=resident_bytes, target=target, retained=retained)
     native = _typed_shape(record.inline, bounds.max_row_bytes)[1] if record.inline is not None else 0
+    native += record_material_resident_bytes(record)
     # The suspended generator retains its document while escaped pieces and
     # the joined return value coexist; the previous partition rows stay live.
     _admit(retained + 3 * size + native + 4096,

@@ -822,7 +822,8 @@ def _project_field(value, spec):
 
 
 def _project_payload(value, type_name):
-    entry = _WIRE_TYPES[type_name]
+    if type_name == "Record" and value.material_refs:
+        raise _err("material-bearing Record requires the versioned record document")
     fields = _wire_fields(type_name, vars(value))
     payload = {}
     for name, spec in fields:
