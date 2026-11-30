@@ -1459,9 +1459,9 @@ class CutContribution:
         if self.completion_ref is not None and self.operator_states:
             raise _err('Completion contribution cannot carry resumable operator state')
         if self.schema == 'demiflow.dataflow_cut_contribution.v5':
-            from .local_boundary import LOCAL_BOUNDARY_MEDIA
+            from .local_boundary import LOCAL_BOUNDARY_MEDIA, LOCAL_BOUNDARY_MEDIA_V2
             if (not isinstance(self.local_boundary_ref, ArtifactRef)
-                    or self.local_boundary_ref.media_type != LOCAL_BOUNDARY_MEDIA
+                    or self.local_boundary_ref.media_type not in (LOCAL_BOUNDARY_MEDIA, LOCAL_BOUNDARY_MEDIA_V2)
                     or self.completion_ref is not None):
                 raise _err('Local contribution requires its own boundary material and no completion substitute')
         elif self.local_boundary_ref is not None:

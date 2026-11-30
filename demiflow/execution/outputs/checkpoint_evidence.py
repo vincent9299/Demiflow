@@ -28,13 +28,14 @@ def terminal_boundary_evidence(boundary, contribution, *, work, graph, store, bo
             raise DataflowError('CORRUPT_ARTIFACT', 'Terminal boundary lacks its original saved manifest')
         manifest = read_sink_json(store, ref, max_bytes=bounds.max_control_bytes, media_type=MANIFEST_MEDIA)
         combined = combine_prepared_sinks((ref,), sink_id=sink_id, store=store, bounds=bounds)
-        if (manifest['partition_id'] != work.partition_id or output['start_output'] != 0
-                or combined['total_rows'] != output['rows'] or output['end_output'] != output['rows']):
+        if (manifest['partition_id'] != work.partition_id
+                or ('prefix' not in boundary and output['start_output'] != 0)
+                or combined['total_rows'] != output['end_output']):
             raise DataflowError('CORRUPT_ARTIFACT', 'Terminal range differs from its original cumulative manifest')
         if output['rows']:
             if thaw_json(output['data_ref']) != artifact_reference_fields(ref):
                 raise DataflowError('FENCED', 'Terminal output does not name its original verified material')
-            result[(work.work_id, output['output_id'])] = (ref, 0, output['end_output'])
+            result[(work.work_id, output['output_id'])] = (ref, output['start_output'], output['end_output'])
     if seen != set(contribution.sinks):
         raise DataflowError('FENCED', 'Saved sinks and captured terminal occurrences differ')
     return result

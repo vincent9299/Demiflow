@@ -22,6 +22,9 @@ def read_saved_boundary(contribution, *, work, graph, physical, store, bounds):
         raise DataflowError('BUDGET_EXCEEDED', 'Local boundary exceeds its original metadata bound')
     boundary = decode_local_boundary(b''.join(read_sealed_chunks(store, ref, media_type=ref.media_type,
         max_bytes=bounds.max_control_bytes)), bounds=bounds)
+    from demiflow.execution.contracts.local_boundary import LOCAL_BOUNDARY_SCHEMA_V2, LOCAL_BOUNDARY_MEDIA_V2
+    if (boundary['schema'] == LOCAL_BOUNDARY_SCHEMA_V2) != (ref.media_type == LOCAL_BOUNDARY_MEDIA_V2):
+        raise DataflowError('CORRUPT_ARTIFACT', 'Local boundary schema differs from its original material type')
     if (boundary['cut_id'] != contribution.cut_id or boundary['work_id'] != work.work_id
             or boundary['plan_revision'] != physical.plan_revision):
         raise DataflowError('FENCED', 'Saved boundary differs from its original logical work')
@@ -51,5 +54,6 @@ def read_saved_boundary(contribution, *, work, graph, physical, store, bounds):
         raise DataflowError('CORRUPT_ARTIFACT', 'Saved source cursors differ from the fixed local boundary')
     digest = local_boundary_digest(cut_id=contribution.cut_id, work_id=work.work_id,
         plan_revision=physical.plan_revision, inputs=boundary['inputs'], outputs=boundary['outputs'],
-        pending_inputs=boundary['pending_inputs'], state_digests=state_digests, bounds=bounds)
+        pending_inputs=boundary['pending_inputs'], state_digests=state_digests, bounds=bounds,
+        prefix=boundary.get('prefix'))
     return boundary, digest

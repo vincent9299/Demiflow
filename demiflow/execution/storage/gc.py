@@ -500,11 +500,11 @@ class _Trace:
                 store_id=ref.store_id, journal=None, bounds=self.bounds, readonly=True)
             media = ref.media_type
             from demiflow.execution.contracts.state_codec import PACK_MEDIA
-            from demiflow.execution.contracts.local_boundary import LOCAL_BOUNDARY_MEDIA, local_boundary_roots
+            from demiflow.execution.contracts.local_boundary import LOCAL_BOUNDARY_MEDIA, LOCAL_BOUNDARY_MEDIA_V2, local_boundary_roots
             from demiflow.execution.storage.streams import iter_kernel_images
             if media == WORK_COMPLETION_MEDIA:
                 self.work_completion(self.read_control_material(store, ref))
-            elif media == LOCAL_BOUNDARY_MEDIA:
+            elif media in (LOCAL_BOUNDARY_MEDIA, LOCAL_BOUNDARY_MEDIA_V2):
                 raw = self.read_control_material(store, ref)
                 for dependency in local_boundary_roots(raw, bounds=self.bounds):
                     self.add(dependency)
