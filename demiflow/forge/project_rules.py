@@ -39,6 +39,8 @@ _INTERACTIVE_UI_MODULES = frozenset({'IPython', 'ipywidgets'})
 _LOCAL_CODE_PACKAGES = frozenset({'flows', 'operators', 'tests'})
 _PIPELINE_ROLE_SEGMENTS = frozenset({'flows', 'operators'})
 _INTERNAL_DEMIFLOW_SUBPACKAGES = frozenset({'workbench', 'forge', 'services'})
+# Forge's test helpers (development guide DF-08): project tests may import them, Flows and operators may not.
+_TEST_HELPER_MODULES = frozenset({'demiflow.forge.testing'})
 _SITE_DIR_MARKERS = ('site-packages', 'dist-packages', 'lib-dynload')
 
 
@@ -388,6 +390,11 @@ def _boundary_import_issues(root: Path, path: Path, *, check_cross_project: bool
         return [], []
     prefixes = _project_import_prefixes(root)
     declared_set = frozenset(declared_packages or ())
+    try:
+        in_tests = Path(path).absolute().relative_to(Path(root).absolute()).parts[:1] == ('tests',)
+    except ValueError:
+        in_tests = False
+    helpers = _TEST_HELPER_MODULES if in_tests else frozenset()
     sdk_issues: list[tuple[int, str]] = []
     cross_issues: list[tuple[int, str]] = []
     seen_sdk: set[str] = set()
@@ -409,7 +416,7 @@ def _boundary_import_issues(root: Path, path: Path, *, check_cross_project: bool
                 mod = alias.name
                 parts = tuple(mod.split('.'))
                 if parts[0] == 'demiflow':
-                    bad = _check_demiflow_module_public(mod)
+                    bad = None if mod in helpers else _check_demiflow_module_public(mod)
                     if bad:
                         record_sdk(node.lineno, bad)
                 elif check_cross_project and parts[0] not in declared_set and not _is_local_to_project(root, parts, prefixes):
@@ -420,6 +427,8 @@ def _boundary_import_issues(root: Path, path: Path, *, check_cross_project: bool
             parts = tuple(mod.split('.'))
             names = tuple(a.name for a in node.names)
             if parts[0] == 'demiflow':
+                if mod in helpers or names and all(f'{mod}.{sym}' in helpers for sym in names):
+                    continue
                 bad = _check_demiflow_module_public(mod, names)
                 if bad:
                     record_sdk(node.lineno, bad)

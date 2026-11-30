@@ -92,18 +92,29 @@ def run_operation(name, root, *, _pass_fds=(), _authority=None, _source_modules=
         python = verify_interpreter(interpreter)
     argv = [python, '-I', '-B', str(Path(__file__).resolve())]
     launcher = None
+    # An author's Forge OS sandbox already confines this process: it admits no nested sandbox and hides the host
+    # partition, so the worker runs directly under it, as the dependency probe does (`forge check` and
+    # `demiflow.forge.testing.bind` run there).
+    in_sandbox = os.environ.get('DEMIFLOW_FORGE_SANDBOX_ACTIVE') == '1'
     if business:
         argv.append('--confined-project')
-        launcher = lambda command, *, stdin, cwd, env, **_: launch_confined_python(
-            root_path, command, interpreter=interpreter, dependencies=_dependencies,
-            source_modules=_source_modules, read_paths=inspection_reads,
-            seconds=settings['timeout_seconds'], rss_bytes=PREPARATION_RSS,
-            cwd=cwd, env=env, stdin=stdin,
-        )
+        if not in_sandbox:
+            launcher = lambda command, *, stdin, cwd, env, **_: launch_confined_python(
+                root_path, command, interpreter=interpreter, dependencies=_dependencies,
+                source_modules=_source_modules, read_paths=inspection_reads,
+                seconds=settings['timeout_seconds'], rss_bytes=PREPARATION_RSS,
+                cwd=cwd, env=env, stdin=stdin,
+            )
+    if in_sandbox:
+        tree_rss_limit = None
+    elif business or _pass_fds:
+        tree_rss_limit = PREPARATION_RSS
+    else:
+        tree_rss_limit = READONLY_RSS if (location() / 'host-budget.json').exists() else None
     value = capture(
         argv, request, settings, response_formats={FORMAT}, input_limit=1024**2,
         pass_fds=_pass_fds, inherit_authority=not business, launcher=launcher,
-        tree_rss_limit=PREPARATION_RSS if business or _pass_fds else (READONLY_RSS if (location() / 'host-budget.json').exists() else None),
+        tree_rss_limit=tree_rss_limit,
     )
     if not value['ok']:
         code = value.get('code', 'operation_failed')
@@ -254,6 +265,9 @@ def dispatch(request):
                 dependencies=request.get('dependencies'),
                 **args,
             )
+        elif op == 'bind_arguments':
+            from demiflow.forge.runs.plan import bind_arguments
+            value = bind_arguments(root, table_resolver=table_resolver, **args)
         elif op == 'run_prepare_reconcile':
             from demiflow.forge.runs.requests import reconcile_in_worker
             value = reconcile_in_worker(root, **args)

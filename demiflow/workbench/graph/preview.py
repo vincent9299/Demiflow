@@ -5,12 +5,8 @@ model, Dataset worker or sink is started. This does not grant run permission.
 """
 from pathlib import Path
 import hashlib
-import importlib
-import inspect
-import io
 import json
 
-from demiflow.forge.project_bindings import resolve_arguments
 from demiflow.forge.schema import ForgeError
 from demiflow.forge.platform import bounded_json, content_digest
 from demiflow.forge.platform_environment import read_bounded
@@ -26,39 +22,13 @@ def parameter_document(raw):
 
 
 def _parameters(root, control, entry, path, *, table_resolver):
+    """The selected configuration bound as a run binds it (forge.runs.plan.bind_document), with its digest."""
+    from demiflow.forge.runs.plan import bind_document
+
     if path is None:
         return {}, None
-    target = ws.validate_parameter_path(root, path)
-    raw = read_bounded(target, 65536)
-    document = parameter_document(raw)
-    if document.get('format') in {'demiflow_forge_flow_parameters_v1', 'demiflow_forge_flow_parameters_v2'}:
-        # Preserve the same declared resource binding as native run preparation.
-        arguments, _, _, _ = resolve_arguments(root, control, document, table_resolver=table_resolver)
-    elif 'format' in document:
-        raise ForgeError('Unsupported plan parameter document', code='invalid_request')
-    elif set(document) <= {'arguments', 'run_directory'} and type(document.get('arguments')) is dict:
-        arguments = document['arguments']
-    else:
-        arguments, _, _, _ = resolve_arguments(root, control, document, table_resolver=table_resolver)
-    count = 0
-    def visit(value, depth=0):
-        nonlocal count
-        count += 1
-        if count > 4096 or depth > 16:
-            raise ForgeError('Plan parameters exceed structural budget', code='resource_limit')
-        if type(value) is dict:
-            for child in value.values():
-                visit(child, depth + 1)
-        elif type(value) is list:
-            for child in value:
-                visit(child, depth + 1)
-    visit(arguments)
-    return arguments, hashlib.sha256(raw).hexdigest()
-
-
-class _Discard(io.TextIOBase):
-    def write(self, value):
-        return len(value)
+    raw = read_bounded(ws.validate_parameter_path(root, path), 65536)
+    return bind_document(root, control, parameter_document(raw), table_resolver), hashlib.sha256(raw).hexdigest()
 
 
 def _node_description(detail: dict) -> str | None:
@@ -94,66 +64,46 @@ def preview(root, *, entry, params=None, table_resolver=None, source_modules=Non
             from demiflow.workbench.runs.authority import LocalAuthority
             _authority = LocalAuthority(str(Path(root).absolute()), python=str(python)).bootstrap()
         return operation('plan_preview', root, entry=entry, params=params, _authority=_authority)
-    from contextlib import redirect_stdout
-    from demiflow.execution.host.inspection import capture_pipeline, build_logical_plan_view
+    from demiflow.execution.host.inspection import build_logical_plan_view
+    from demiflow.forge.runs.plan import guarded_plan
     from demiflow.workbench.projects.discovery import discover
-    from demiflow.forge.pipeline_policy import limits_with
-    from demiflow.forge.runtime.env import PythonSources, SharedSources
 
     root, control, _ = ws.load_workspace(root)
     project = discover(root, control)
     if not any(item['entry'] == entry and item['status'] == 'recognized' for item in project['entries']):
         raise ForgeError('Entry is not declared by this project', code='not_found')
-    target, symbol = ws.validate_entry(root, entry)
-    shared = SharedSources(root, {} if source_modules is None else source_modules, dependencies=dependencies)
-    sources = PythonSources(root, shared_imports=shared.importer)
-    entry_sha = hashlib.sha256(sources.read(target)).hexdigest()
-    # Resolve declared, fixed table metadata through the trusted platform
-    # before importing project code. Lance initializes its native runtime here
-    # (including local signal sockets), which cannot happen under the guard.
-    # No row scan or output creation occurs in this resolver. Project imports
-    # and all pipeline construction still run under the unchanged guard.
-    arguments, params_sha = _parameters(root, control, entry, params, table_resolver=table_resolver)
-    module = sources.entry_module(target)
-    sources.install_readonly()  # fail closed, before ANY project import/construction
-    try:
-        with redirect_stdout(_Discard()):
-            function = getattr(importlib.import_module(module), symbol)
-            if not inspect.isfunction(function) or Path(inspect.getfile(function)) != target:
-                raise ForgeError('Entry resolved outside its declared source', code='conflict')
-            def construct():
-                signature = inspect.signature(function)
-                try:
-                    signature.bind(**arguments)
-                except TypeError as exc:
-                    missing = [name for name, p in signature.parameters.items()
-                               if p.default is inspect.Parameter.empty and name not in arguments
-                               and p.kind not in {p.VAR_POSITIONAL, p.VAR_KEYWORD}]
-                    detail = ('请选择配置，入口需要参数：' if params is None else '所选配置缺少入口参数：') + '、'.join(missing[:16])
-                    if not missing:
-                        detail = '所选配置的 arguments 与入口参数不匹配：' + str(exc)[:256]
-                    raise ForgeError(detail, code='invalid_request') from exc
-                return function(**arguments)
-            from demiflow.workbench.graph.plan_callsite import PlanCallsites, pipeline_material
-            with PlanCallsites(root, sources.digests) as callsites:
-                budgets = control.get('budgets') or {}
-                result = capture_pipeline(construct, {}, on_compiled=callsites.bind_compilation,
-                                          limits=limits_with(policy=budgets), explicit_limits=budgets.keys())
-            from demiflow.workbench.graph.plan_details import build_plan_details
-            shared_binding = shared.binding()
-            details = build_plan_details(result.compiled, sources=sources.digests, root=root, callsites=callsites,
-                                         bounds=result.bounds, shared_sources=shared_binding)
-            pipeline = pipeline_material(root, target, sources.digests)
-        sources.verify()
-        current_params_sha = (hashlib.sha256(read_bounded(ws.validate_parameter_path(root, params), 65536)).hexdigest()
-                              if params is not None else None)
-        if current_params_sha != params_sha:
-            raise ForgeError('Parameters changed during plan construction', code='conflict')
-    except ModuleNotFoundError as exc:
-        raise sources.missing_import(exc) from exc
-    except PermissionError as exc:
-        raise ForgeError('解析阶段需要写文件、联网或启动进程，已停止。请把这些操作放到 Dataset 执行阶段。',
-                         code='operation_rejected') from exc
+    bound = {}
+
+    def bind():
+        # Declared, fixed table metadata resolves through the trusted platform before project code is imported:
+        # Lance initializes its native runtime there (including local signal sockets), which cannot happen under
+        # the guard. No row scan or output creation occurs in this resolver.
+        arguments, bound['params_sha'] = _parameters(root, control, entry, params, table_resolver=table_resolver)
+        return arguments
+
+    def describe_missing(missing, exc):
+        if not missing:
+            return '所选配置的 arguments 与入口参数不匹配：' + str(exc)[:256]
+        return ('请选择配置，入口需要参数：' if params is None else '所选配置缺少入口参数：') + '、'.join(missing[:16])
+
+    # The platform's single plan-resolution step: the same binding, read-only import and capture that
+    # `demiflow forge check` and the turn-end checks run. Only the views built inside it are the Workbench's own.
+    with guarded_plan(root, control, entry, bind=bind, source_modules=source_modules, dependencies=dependencies,
+                      describe_missing=describe_missing) as plan:
+        from demiflow.workbench.graph.plan_callsite import PlanCallsites, pipeline_material
+        from demiflow.workbench.graph.plan_details import build_plan_details
+        sources = plan.sources
+        with PlanCallsites(root, sources.digests) as callsites:
+            result = plan.capture(on_compiled=callsites.bind_compilation)
+        shared_binding = plan.shared.binding()
+        details = build_plan_details(result.compiled, sources=sources.digests, root=root, callsites=callsites,
+                                     bounds=result.bounds, shared_sources=shared_binding)
+        pipeline = pipeline_material(root, plan.target, sources.digests)
+    entry_sha, params_sha = plan.entry_sha256, bound['params_sha']
+    current_params_sha = (hashlib.sha256(read_bounded(ws.validate_parameter_path(root, params), 65536)).hexdigest()
+                          if params is not None else None)
+    if current_params_sha != params_sha:
+        raise ForgeError('Parameters changed during plan construction', code='conflict')
     basis = dict(entry=entry, params=params, entry_sha256=entry_sha,
                  params_sha256=params_sha, sources=sources.digests, dag_id=result.compiled.graph.dag_id,
                  details_sha256=content_digest(details), pipeline_sha256=content_digest(pipeline))

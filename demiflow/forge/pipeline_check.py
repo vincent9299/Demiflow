@@ -481,6 +481,9 @@ def _check(root, view, paths, entry, params, reference, table_resolver, table_de
             dep_code_paths.update(_iter_tree_files(root, code_dir, exclude=exclude))
     else:
         dep_code_paths.update(p for p in relevant if Path(p).suffix == '.py')
+    from .binding_lint import check_binding_usage
+    native.extend(check_binding_usage(root, sorted(dep_code_paths), parameter_files=[
+        path for params in (control.get('entries') or {}).values() for path in (params or ())]))
     third_party_candidates = collect_unguarded_third_party_imports(
         root, dep_code_paths, declared_packages=declared_packages,
     )

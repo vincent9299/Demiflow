@@ -1051,6 +1051,11 @@ class Service:
                     from demiflow.forge.runtime.context import sdk_identity
                     if sdk_identity(coding['catalog']) != coding['sdk_revision']:
                         reject('Native SDK changed before context delivery', 'conflict')
+                rules_update = None
+                if coding is not None and saved_provider_session:
+                    # The authoring rules reach the agent with its first turn; a resumed agent gets what changed.
+                    from demiflow.forge.runtime.context.rules_meta import rules_update as pending_rules_update
+                    rules_update = pending_rules_update(self.store.delivered_rules(session_id))
                 manifest, context_instructions = assemble(
                     project,
                     ctrl.turn_row['text'],
@@ -1062,6 +1067,7 @@ class Service:
                     denied_paths=source_denied,
                     delivery_review=delivery_review is not None,
                     previous_review=self.store.recent_review(session_id) if guided else None,
+                    rules_update=None if rules_update is None else rules_update['summary'],
                 )
                 self.store.update(tid, context=wire(manifest).decode(), delivery='prepared')
                 self.store.event(tid, 'context.bound', {
@@ -1074,7 +1080,8 @@ class Service:
                 self.notify()
                 if not saved_provider_session and context_instructions:
                     options.agent_config['_developer_instructions'] = context_instructions
-                context_prompt = ctrl.turn_row['text']
+                context_prompt = ctrl.turn_row['text'] if rules_update is None else (
+                    rules_update['text'] + '\n\n' + ctrl.turn_row['text'])
 
             if forge_opts.get('origin') == 'forge':
                 if not feedback_current(

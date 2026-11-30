@@ -574,6 +574,27 @@ class Store:
                 notes.append(item)
             return {'turn_id': row[0], 'status': row[1], 'details': notes}
 
+    def delivered_rules(self, session):
+        """What this session's agent last received of the authoring rules (input of rules_meta.rules_update).
+
+        Each acknowledged guided turn records the per-rule basis the agent holds once its message arrived. Turns
+        recorded before bases existed carry only the rules version; the session's first turn delivered that one.
+        Without any acknowledged guided turn the version is unknown (``None``).
+        """
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT json_extract(context,'$.coding_guidance.rules_basis'),
+                json_extract(context,'$.coding_guidance.rules_id') FROM turns
+                WHERE session=? AND dispatch='acknowledged'
+                AND json_extract(context,'$.coding_guidance') IS NOT NULL
+                ORDER BY created,id""",
+                (session,),
+            ).fetchall()
+        for basis, _ in reversed(rows):
+            if basis is not None:
+                return {'basis': json.loads(basis)}
+        return {'rules_id': rows[0][1] if rows else None}
+
     def submission(self, sid, key):
         with self.connect() as db:
             row = db.execute('SELECT * FROM turns WHERE session=? AND submission=?', (sid, identifier(key))).fetchone()
