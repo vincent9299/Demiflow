@@ -1,6 +1,5 @@
 """Key selection semantics on fixed typed batches; no source or worker ownership."""
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-from demiflow.execution.contracts.relational_region import KEY_SET_WINDOW
 
 # Conservative workspace for Arrow's membership hash, one probe's masks and
 # position arrays, and the Python/Arrow metadata held per projected batch.
@@ -38,19 +37,10 @@ def _buffers(*arrays):
 class BatchKeySelection:
     """Own only projected equality keys and their selection, never the right or left payloads."""
     @classmethod
-    def admits(cls, left, right, *, max_resident_bytes=KEY_SET_WINDOW, sql=False):
+    def admits(cls, left, right, *, max_resident_bytes):
         width = _key_width(left.dtype)
         if left.dtype != right.dtype or width is None or not _valid_window(max_resident_bytes):
             return False
-        # The existing worker may still serve a sealed SQL-stage plan until its
-        # planner and worker call sites move to the native selector.
-        if sql:
-            from demiflow.execution.contracts.relational_region import SQL_CHILD_RSS, selection_wire_bytes
-            window = selection_wire_bytes(SQL_CHILD_RSS)
-            return (max(left.count, right.count) <= window // 8
-                    and (left.count + right.count) * 26 + 4096
-                        + _CHUNK_OVERHEAD_BYTES * (left.chunk_bound + right.chunk_bound) <= window)
-
         for scan in (left, right):
             if (type(scan.count) is not int or scan.count < 0
                     or not _valid_window(scan.batch_rows)
@@ -66,11 +56,10 @@ class BatchKeySelection:
             chunk_count=left.chunk_bound + right.chunk_bound, width=width)
         return required <= max_resident_bytes
 
-    def __init__(self, *, dtype, max_resident_bytes=KEY_SET_WINDOW, sql=False):
+    def __init__(self, *, dtype, max_resident_bytes):
         width = _key_width(dtype)
         if width is None or not _valid_window(max_resident_bytes):
             raise DataflowError('INVALID_CONTRACT', 'fixed keys require an integer type and a positive byte window')
-        self.sql = sql
         self.dtype = dtype
         self.max_resident_bytes = max_resident_bytes
         self.columns = {'lkeys': [], 'rkeys': []}
@@ -103,35 +92,21 @@ class BatchKeySelection:
         key = batch.column(0)
         if not len(key):
             return
-        if not self.sql:
-            added = set(_buffers(key, row_ids) if left else _buffers(key)) - self._buffers
-            retained = self._retained_bytes + sum(size for _, size in added)
-            right_rows = self._right_rows + (0 if left else len(key))
-            largest_batch = max(self._largest_batch, len(key))
-            chunk_count = len(self.columns['lkeys']) + len(self.columns['rkeys']) + 1
-            if _workspace_bytes(retained, right_rows=right_rows, batch_rows=largest_batch,
-                                chunk_count=chunk_count, width=self._width) > self.max_resident_bytes:
-                raise DataflowError('BUDGET_EXCEEDED', 'fixed-key selection exceeds its resident workspace')
-            self._buffers.update(added)
-            self._retained_bytes, self._right_rows, self._largest_batch = retained, right_rows, largest_batch
+        added = set(_buffers(key, row_ids) if left else _buffers(key)) - self._buffers
+        retained = self._retained_bytes + sum(size for _, size in added)
+        right_rows = self._right_rows + (0 if left else len(key))
+        largest_batch = max(self._largest_batch, len(key))
+        chunk_count = len(self.columns['lkeys']) + len(self.columns['rkeys']) + 1
+        if _workspace_bytes(retained, right_rows=right_rows, batch_rows=largest_batch,
+                            chunk_count=chunk_count, width=self._width) > self.max_resident_bytes:
+            raise DataflowError('BUDGET_EXCEEDED', 'fixed-key selection exceeds its resident workspace')
+        self._buffers.update(added)
+        self._retained_bytes, self._right_rows, self._largest_batch = retained, right_rows, largest_batch
         self.columns[side].append(key)
         if left:
             self.left_positions.append((fragment, offset, row_ids))
 
-    def _sql_mask(self, query, check_stop):
-        import pyarrow as pa
-        from demiflow.execution.contracts.relational_region import SQL_CHILD_RSS
-        from .relational_sql import exclusion_query
-
-        tables = {side: pa.chunked_array(parts, type=self.dtype) for side, parts in self.columns.items()}
-        total = len(tables['lkeys'])
-        sql, key_functions = exclusion_query(self.dtype)
-        bits = query(sql, tables=tables, max_pairs=total,
-            rss_bytes=SQL_CHILD_RSS, check_stop=check_stop, selection=True,
-            key_functions=key_functions)
-        return pa.Array.from_buffers(pa.bool_(), total, [None, pa.py_buffer(bits)])
-
-    def survivors(self, *, check_stop, skip, batch_size, query=None):
+    def survivors(self, *, check_stop, skip, batch_size):
         import numpy as np
         import pyarrow as pa
         import pyarrow.compute as pc
@@ -141,27 +116,18 @@ class BatchKeySelection:
             raise DataflowError('INVALID_CONTRACT', 'invalid fixed-key selection range or state')
         self._selecting = True
         try:
+            self._buffers.clear()
             check_stop()
-            if self.sql:
-                keep = self._sql_mask(query, check_stop)
-                self.columns.clear()
-            else:
-                build = self.columns.pop('rkeys')
-                right = pa.concat_arrays(build) if build else None
-                del build
-                keys = self.columns['lkeys']
-            start = 0
+            build = self.columns.pop('rkeys')
+            right = pa.concat_arrays(build) if build else None
+            del build
+            keys = self.columns['lkeys']
             for i, (fragment, row_offset, row_ids) in enumerate(self.left_positions):
                 check_stop()
-                if self.sql:
-                    mask = keep.slice(start, len(row_ids))
-                elif right is not None:
-                    mask = pc.invert(key_membership(keys[i], right))
+                if right is None:
+                    index = pa.array(np.arange(len(row_ids), dtype=np.uint64))
                 else:
-                    mask = None
-                index = pc.indices_nonzero(mask) if mask is not None else pa.array(
-                    np.arange(len(row_ids), dtype=np.uint64))
-                start += len(row_ids)
+                    index = pc.indices_nonzero(pc.invert(key_membership(keys[i], right)))
                 if skip:
                     used = min(len(index), skip)
                     index = index.slice(used)
@@ -172,12 +138,12 @@ class BatchKeySelection:
                     yield pa.record_batch([pa.array(np.full(len(local), fragment, np.uint64)),
                         pc.add(local, pa.scalar(row_offset, type=pa.uint64())), pc.take(row_ids, local)],
                         names=['fragment_id', 'row_offset', 'row_id'])
+                    del local
                 self.left_positions[i] = None
-                if not self.sql:
-                    keys[i] = None
+                keys[i] = None
+                del row_ids, index
             if skip:
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'terminal exceeds replayed key selection')
         finally:
             self.columns.clear()
             self.left_positions.clear()
-            self._buffers.clear()

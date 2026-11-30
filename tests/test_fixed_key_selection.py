@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+import weakref
 
 import pyarrow as pa
 import pytest
@@ -90,6 +91,7 @@ def test_slices_share_the_parent_buffer_charge():
 @pytest.mark.parametrize(('side', 'fragment', 'offset', 'batch'), [
     ('wrong', 0, 0, _keys([2])),
     ([], 0, 0, _keys([2])),
+    ('lkeys', 0, 0, [2]),
     ('lkeys', 0, 0, _keys([2])),
     ('lkeys', 0, 0, _keys([2], [None])),
     ('lkeys', 0, (1 << 64) - 1, _keys([2, 3], [1, 2])),
@@ -99,6 +101,7 @@ def test_invalid_position_or_key_batch_fails_before_adoption(side, fragment, off
     selection = _selection()
     with pytest.raises(DataflowError, match='INVALID_CONTRACT'):
         selection.append(side, fragment, offset, batch)
+    assert not selection._buffers and selection._retained_bytes == 0
     assert _survivors(selection) == []
 
 
@@ -126,6 +129,29 @@ def test_selection_propagates_cancel_before_issuing_another_output_batch():
     assert next(stream).to_pylist() == [dict(fragment_id=1, row_offset=1, row_id=41)]
     with pytest.raises(Stopped):
         next(stream)
+
+
+def test_completed_projection_releases_its_buffers_and_position_before_next_fragment():
+    selection = _selection()
+    selection.append('lkeys', 0, 0, _keys([3], [41]))
+    selection.append('lkeys', 7, 4, _keys([4], [42]))
+    first_key = weakref.ref(selection.columns['lkeys'][0])
+    first_position = weakref.ref(selection.left_positions[0][2])
+    second_key = weakref.ref(selection.columns['lkeys'][1])
+
+    stream = selection.survivors(check_stop=lambda: None, skip=0, batch_size=1)
+    try:
+        first = next(stream)
+        assert first.column('row_id').to_pylist() == [41]
+        assert not selection._buffers
+        assert next(stream).column('row_id').to_pylist() == [42]
+        assert selection.left_positions[0] is None
+        assert first_key() is None and first_position() is None
+        assert first.column('row_id').to_pylist() == [41]
+    finally:
+        stream.close()
+    assert not selection.columns and not selection.left_positions
+    assert second_key() is None
 
 
 def test_public_fixed_lance_exclusion_needs_no_datafusion(tmp_path, monkeypatch):
