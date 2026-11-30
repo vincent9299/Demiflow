@@ -1652,7 +1652,7 @@ class DataflowExecution:
     def _restore_completed_channels(self):
         """Restore acknowledged output facts without constructing completed kernels."""
         from demiflow.execution.contracts.dataflow_codec import decode_wire
-        from demiflow.execution.exchange.dataflow_channels import read_completion_frontiers
+        from demiflow.execution.exchange.dataflow_channels import read_completion_frontiers, channel_producer_completions
         image = self._restore_image
         if image is None or not image.completed_work:
             return
@@ -1679,6 +1679,8 @@ class DataflowExecution:
                     if existing is not None and existing != restored:
                         raise DataflowError('CORRUPT_ARTIFACT', 'Completed finite seal differs from the recovery image')
                     self._exchange.finite_seals[channel_id] = restored
+                for producer in channel_producer_completions(frontier['channel_state']):
+                    self._exchange.record_finite_completion(spec, producer, store=self._store)
 
     def _pause_active_workers(self):
         self._idle = self._completed_allocations()
