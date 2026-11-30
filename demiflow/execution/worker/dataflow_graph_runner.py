@@ -795,6 +795,13 @@ class WorkerGraphRunner:
             if (getattr(self, '_inputs_sealed', False) and kind == 'close_output'
                     and command['edge_id'] in self._emitted_eoi | self._reported_output_stops):
                 return  # The prior ordered tail already closed this exact output.
+            if getattr(self, '_inputs_sealed', False) and kind == 'satisfy':
+                terminals = {occ for occ, node in self.e._node_specs.items() if node.kind == 'terminal'}
+                if terminals and terminals <= self._finished:
+                    # The last terminal delivery can reach the driver after
+                    # this work has sealed its real completion and exited.
+                    # Repeating its already completed stop has no new owner.
+                    return
             if kind == 'ack':
                 self._acknowledge_delivery(command)
             elif kind == 'parked_delivery_custody':

@@ -196,6 +196,27 @@ def test_final_ack_handoff_is_bounded_and_shares_ownership_with_original_io_drai
     assert mailbox.take_transport_acks(max_bytes=bounds.max_control_bytes) == ()
 
 
+def test_late_terminal_satisfaction_does_not_reopen_a_sealed_finished_work():
+    from collections import deque
+    from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
+
+    runner = WorkerGraphRunner.__new__(WorkerGraphRunner)
+    runner.e = SimpleNamespace(_node_specs={'terminal': SimpleNamespace(kind='terminal')})
+    runner._condition, runner._queue = threading.Condition(), deque()
+    runner.bounds = SimpleNamespace(max_pending_events=4)
+    runner._inputs_sealed, runner._finished = True, {'terminal'}
+    runner._wake_generation = 0
+    runner._checkpoint_wait_notification = lambda: None
+    # The real business loop has sealed completed output and returned; the
+    # driver now receives the last terminal delivery and asks it to stop again.
+    runner.receive({'kind': 'satisfy'})
+    assert not runner._queue, 'Duplicate satisfaction stranded work after its business owner exited'
+    # A sealed flag alone cannot claim a terminal really completed.
+    runner._finished.clear()
+    runner.receive({'kind': 'satisfy'})
+    assert list(runner._queue) == [{'kind': 'satisfy'}]
+
+
 def test_legacy_recovery_requires_each_target_tail_before_reopening_business():
     spec = SimpleNamespace(edge_id='edge', channel_id='channel', mode='memory_incremental',
                            producer_partitions=('p',), consumer_partitions=('left', 'right'))
