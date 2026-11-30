@@ -198,9 +198,9 @@ def test_failed_next_batch_retains_original_prefix_without_recalculation(tmp_pat
     assert [fact['status'] for fact in _commit_scopes(run)] == ['acked', 'prepared']
 
 
-@pytest.mark.parametrize('damage_receipt', [False, True])
+@pytest.mark.parametrize('damage', [None, 'receipt', 'prepared_batch', 'prepared_finish'])
 def test_cold_resume_keeps_an_acknowledged_finished_write_while_other_work_continues(
-        tmp_path, monkeypatch, damage_receipt):
+        tmp_path, monkeypatch, damage):
     from demiflow.execution.action_driver.dataflow import DataflowExecution
     from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
     from demiflow.execution.contracts.dataflow_errors import DataflowError
@@ -266,22 +266,40 @@ def test_cold_resume_keeps_an_acknowledged_finished_write_while_other_work_conti
     def no_write(*args, **kwargs):
         pytest.fail('An already confirmed Write must not prepare or publish a second time')
 
-    if damage_receipt:
-        import json
-        fact = original[0]
-        marker = tmp_path / 'run' / 'materializations' / fact['action_id'] / 'lance' / (
-                fact['commit_id'] + '.receipt.json')
-        saved = json.loads(marker.read_bytes())
-        saved['data']['input_rows'] += 1
-        marker.write_text(json.dumps(saved))
+    if damage is not None:
+        if damage == 'receipt':
+            import json
+            fact = original[0]
+            marker = tmp_path / 'run' / 'materializations' / fact['action_id'] / 'lance' / (
+                    fact['commit_id'] + '.receipt.json')
+            saved = json.loads(marker.read_bytes())
+            saved['data']['input_rows'] += 1
+            marker.write_text(json.dumps(saved))
+            expected_code, recorded = 'CORRUPT_ARTIFACT', original
+        else:
+            import sqlite3
+            index = 1 if damage == 'prepared_batch' else len(original) - 1
+            fact = original[index]
+            with sqlite3.connect(tmp_path / 'run' / 'run.sqlite') as db:
+                db.execute("UPDATE runtime_commits SET status='prepared' WHERE commit_id=?", (fact['commit_id'],))
+            recorded = [dict(item, status='prepared') if i == index else item for i, item in enumerate(original)]
+            expected_code = 'UNKNOWN_EFFECT'
+        original_inspect = _BatchSink.inspect
+
+        def inspect_confirmed_only(sink, prepared, context):
+            if damage != 'receipt':
+                assert context.commit_id != fact['commit_id'], 'An unacknowledged completed scope must not be inspected'
+            return original_inspect(sink, prepared, context)
+
         with pytest.raises(DataflowError) as corrupt, RunContext.resume(ref) as run, data.local_execution(**scope):
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, '_prepare_launch', no_write)
                 patch.setattr(_BatchSink, 'prepare', no_write)
                 patch.setattr(_BatchSink, 'commit', no_write)
+                patch.setattr(_BatchSink, 'inspect', inspect_confirmed_only)
                 pipeline().take_all(max_rows=128, max_bytes=256 * 1024)
-        assert corrupt.value.code == 'CORRUPT_ARTIFACT'
-        assert _commit_scopes(run) == original and lance.dataset(uri).version == 3
+        assert corrupt.value.code == expected_code
+        assert _commit_scopes(run) == recorded and lance.dataset(uri).version == 3
         return
 
     with RunContext.resume(ref) as run, data.local_execution(**scope):

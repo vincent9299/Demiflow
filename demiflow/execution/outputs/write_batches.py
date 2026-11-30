@@ -297,7 +297,11 @@ class GraphWriteBatches:
             self.run.check_stop()
             fact = self.run.journal.latest_execution_commit(scope)
             ordinal = declaration['request']['ordinal']
-            if fact is not None and fact['status'] != 'acked' and fact['prepared'] is not None:
+            if completion is not None and (fact is None or fact['status'] != 'acked' or finished):
+                if fact is not None and fact['status'] != 'acked' and fact['prepared'] is not None:
+                    raise DataflowError('UNKNOWN_EFFECT', 'Completed write has an original batch without an ACK')
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'Completed write has missing or trailing batch scopes')
+            if completion is None and fact is not None and fact['status'] != 'acked' and fact['prepared'] is not None:
                 own, sink = self._adapter(declaration, scope)
                 try:
                     sink.inspect(fact['prepared']['sinks'][sink.sink_id],
