@@ -291,7 +291,7 @@ def compile_write(operation, *, program_ref, bounds):
 
 
 def _with_operator_facts(kernel, *, operation=None, facts=None):
-    from demiflow.execution.compiler_support.operator_description import operator_execution_fields
+    from demiflow.execution.compiler_support.dataflow_native import operator_execution_fields
 
     fields, effect = operator_execution_fields(kernel, operation=operation, facts=facts)
     return replace(kernel, configuration={**_plain(kernel.configuration), **fields}, effect=effect)
@@ -323,8 +323,7 @@ def compile_kernel_spec(
     # Ray Data pool controls must not be silently discarded by this compiler.
     from ..data.native_options import validate_stream_native_options
     validate_stream_native_options(getattr(operation, 'native_options', None))
-    from demiflow.execution.compiler_support.dataflow_native import declaration_lowering
-    from demiflow.execution.compiler_support.operator_description import describe_operator
+    from demiflow.execution.compiler_support.dataflow_native import declaration_lowering, describe_operator
 
     facts = describe_operator(operation, bounds=bounds)
     # A recognised model declaration is lowered by the function registered for it,

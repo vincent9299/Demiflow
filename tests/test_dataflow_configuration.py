@@ -9,6 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.relational_region import REDUCER_MEMORY_FIELD
 
 from demiflow.planning import dataflow_configuration as schema
@@ -204,8 +205,14 @@ def test_the_opt_in_gate_collects_reports_and_counts_checked_graphs():
 def test_a_kind_the_schema_does_not_describe_is_reported_not_guessed(graphs):
     graph = graphs['case map']
     node = next(node for node in graph.nodes if node.kernel.kind == 'MapOp')
+    configuration = _plain(node.kernel.configuration)
+    with pytest.raises(DataflowError, match='no corresponding registered capability'):
+        replace(node.kernel, kind='raw_fetch', configuration=configuration)
+    historical = {key: value for key, value in configuration.items()
+                  if key not in {'execution_contract', 'ordered_output', 'binding_adapter'}}
     strange = replace(graph, nodes=tuple(
-        replace(item, kernel=replace(item.kernel, kind='raw_fetch')) if item is node else item for item in graph.nodes))
+        replace(item, kernel=replace(item.kernel, kind='raw_fetch', configuration=historical))
+        if item is node else item for item in graph.nodes))
     assert any('not described by the configuration schema' in finding for finding in configuration_findings(strange))
 
 
@@ -274,7 +281,15 @@ def test_full_scan_is_total_for_compiler_fields_and_nested_json(graphs):
         else:
             raise AssertionError('no admitted node for ' + key)
         for value in values:
-            changed = _mutate(graph, node.kernel.kind, _set(key, value))
+            try:
+                changed = _mutate(graph, node.kernel.kind, _set(key, value))
+            except DataflowError as error:
+                assert key in {'execution_contract', 'ordered_output', 'binding_adapter'}
+                assert error.code == 'INVALID_CONTRACT'
+                assert 'Invalid sealed operator execution contract' in str(error)
+                if key == 'ordered_output':
+                    assert type(value) is not bool
+                continue
             findings = tuple(schema._graph_findings(changed))
             assert all(f.code != 'check_error' for f in findings), (key, value, findings)
             assert tuple(f.text() for f in findings) == configuration_findings(changed)

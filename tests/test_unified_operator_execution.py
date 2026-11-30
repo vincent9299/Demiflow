@@ -41,7 +41,7 @@ class UnverifiedProperty:
 
 
 def test_passive_compiler_uses_known_facts_and_does_not_build_adapters(tmp_path, monkeypatch):
-    from demiflow.execution.compiler_support.operator_description import describe_operator
+    from demiflow.execution.compiler_support.dataflow_native import describe_operator
     from demiflow.execution.compiler_support.operator_policy import classify_operator_state
     from demiflow.collect.fetch_declaration import FetchFactory
 

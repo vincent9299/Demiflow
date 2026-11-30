@@ -227,7 +227,7 @@
     "planning/dataflow_relational_regions.py"
    ],
    "commit_scope": [
-    "execution/compiler_support/operator_description.py",
+    "execution/compiler_support/dataflow_native.py",
     "execution/outputs/write_operator.py"
    ],
    "completion_barrier": [
@@ -407,7 +407,6 @@
    "native_operation": [
     "execution/action_driver/dataflow.py",
     "execution/compiler_support/dataflow_native.py",
-    "execution/compiler_support/operator_description.py",
     "execution/native_queue/dataflow_fetch.py",
     "execution/native_queue/dataflow_queue.py",
     "execution/operator_bindings/dataflow_search.py",
@@ -441,9 +440,6 @@
     "operators/relational_region.py",
     "planning/dataflow_place.py",
     "planning/dataflow_relational_regions.py"
-   ],
-   "ordered": [
-    "execution/compiler_support/operator_description.py"
    ],
    "output": [
     "execution/kernels/operator.py"
@@ -575,7 +571,7 @@
     "execution/pipeline/run_context.py"
    ],
    "streaming_map": [
-    "execution/compiler_support/operator_description.py",
+    "execution/compiler_support/dataflow_native.py",
     "execution/kernels/operator.py",
     "execution/seal/plan.py",
     "planning/dataflow_compile.py",
