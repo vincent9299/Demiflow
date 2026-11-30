@@ -74,23 +74,40 @@ class DurableResidency:
         return self._exchange.parked_work_ready(partitions, self._physical.exchanges)
 
     def launched(self, endpoints, by_partition):
-        assignments = ((endpoint, {partition for partition, owner in by_partition.items() if owner is endpoint})
-                       for endpoint in endpoints.values())
+        assignments = []
+        for endpoint in endpoints.values():
+            partitions = {partition for partition, owner in by_partition.items() if owner is endpoint}
+            if partitions:
+                if endpoint._work_binding is None:
+                    raise DataflowError('FENCED', 'Parked inputs require their actual current work')
+                assignments.append((endpoint, partitions))
         yield from self._exchange.launch_parked(assignments, by_partition, self._physical.exchanges)
         active_sources = any(set(s.occurrences) & self._sources
                              for s in self._physical.stages if s.stage_id in self.groups[self.active_index])
         if not active_sources and not self.can_drain_in_place():
-            for endpoint in endpoints.values():
+            for endpoint, _ in assignments:
                 endpoint.send_business({'kind': 'park'})
 
     def can_drain_in_place(self):
-        """All other cohorts have finished and no parked channel requires handoff."""
+        """The current cohort can finish without running an absent peer."""
         active = set(self.partition_groups[self.active_index])
-        if self.all_partitions - active - self.completed:
+        remaining = self.all_partitions - active - self.completed
+        if any(self._value_inputs.get(stage, set()) - self.completed for stage in self.groups[self.active_index]):
             return False
-        return not any(edge.mode == 'durable_incremental' and (
-            active.intersection(edge.producer_partitions) or active.intersection(edge.consumer_partitions))
-            for edge in self._physical.exchanges)
+        for edge in self._physical.exchanges:
+            producers, consumers = set(edge.producer_partitions), set(edge.consumer_partitions)
+            if not active.intersection(producers | consumers):
+                continue
+            if remaining and edge.mode != 'finite_sealed':
+                return False
+            if edge.mode == 'durable_incremental':
+                return False
+            if edge.mode == 'memory_incremental' and not (producers | consumers) <= active:
+                return False
+            if (edge.mode == 'finite_sealed' and active.intersection(consumers)
+                    and producers - active and edge.channel_id not in self._exchange.finite_seals):
+                return False
+        return True
 
     def final(self, phase_done):
         return phase_done and self.all_partitions <= (
@@ -107,13 +124,17 @@ class DurableResidency:
             satisfied_inputs=self._exchange.satisfied_inputs, bounds=self._bounds)
 
 
-    def committed(self, image, phase_done, *, residency):
+    def committed(self, image, phase_done, *, residency, keep_current=False):
+        if keep_current and (phase_done or not self.can_drain_in_place()):
+            raise DataflowError('INVALID_CONTRACT', 'Only an unfinished drainable cohort may stay resident')
         self.visited.update(self.partition_groups[self.active_index])
         self.completed.update(self._confirmed_partitions(image))
         if phase_done:
             self.completed.update(self.partition_groups[self.active_index])
         self._exchange.committed_parked(deliveries=residency['deliveries'], completed_producers=self.completed)
         self.epoch = image.cut.sequence
+        if keep_current:
+            return
         self.active_index = choose_durable_phase(self._physical, self.groups, self.partition_groups,
             completed=self.completed, value_inputs=self._value_inputs, sources=self._sources,
             finite_seals=self._exchange.finite_seals, edge_eoi=self._exchange.edge_eoi,

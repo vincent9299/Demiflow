@@ -349,8 +349,18 @@ def test_last_sealed_sort_keeps_worker_until_a_real_exit(tmp_path, monkeypatch, 
         if finish != 'close':
             assert acked, 'exercise a non-final ACK under the live sort worker'
     if finish == 'restart':
-        with RunContext.resume(run_ref) as recovered, data.local_execution(**provider):
+        results = []
+        publish = DataflowExecution._set_result
+
+        def published(execution, image):
+            value = publish(execution, image)
+            results.append(image)
+            return value
+
+        with RunContext.resume(run_ref) as recovered, data.local_execution(**provider), monkeypatch.context() as patch:
+            patch.setattr(DataflowExecution, '_set_result', published)
             assert [r['i'] for r in rows()] == expected
             assert recovered.journal.execution_commit(acked[-1])['status'] == 'acked'
-            commits, states = facts(recovered)
-            assert states[-1]['cut']['final'] and all(f['status'] == 'acked' for f in commits)
+            commits = recovered.journal.execution_commits('action-1')
+            assert results[-1].cut.final and results[-1].commit_id == commits[-1]['commit_id']
+            assert all(f['status'] == 'acked' for f in commits)
