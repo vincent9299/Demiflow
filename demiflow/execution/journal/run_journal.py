@@ -313,6 +313,8 @@ class RunJournal:
         source_columns = {r[1] for r in db.execute('PRAGMA table_info(runtime_sources)')}
         if 'checkpoint_cut_key' not in source_columns:
             db.execute('ALTER TABLE runtime_sources ADD COLUMN checkpoint_cut_key TEXT')
+        from demiflow.execution.journal.checkpoint_plans import migrate as migrate_checkpoint_plans
+        migrate_checkpoint_plans(db)
         owner_columns = {r[1] for r in db.execute('PRAGMA table_info(artifact_owner)')}
         if 'direct' not in owner_columns:
             db.execute('ALTER TABLE artifact_owner ADD COLUMN direct INTEGER NOT NULL DEFAULT 1')
@@ -1491,6 +1493,21 @@ class RunJournal:
             raise DataflowError('FENCED', 'Checkpoint storage is closed to new captures and writes')
         return root, bool(closed)
 
+    def reserve_checkpoint_plan(self, fence, action_id, *, physical_digest):
+        """Reserve the original sealed next-cut P before dispatching business work."""
+        from demiflow.execution.journal.checkpoint_plans import reserve
+        return reserve(self, fence, action_id, physical_digest=physical_digest)
+
+    def checkpoint_plan_capacity(self, action_id, *, physical_digest):
+        """Read available plan bytes, excluding material still physically retained."""
+        from demiflow.execution.journal.checkpoint_plans import capacity
+        return capacity(self, action_id, physical_digest=physical_digest)
+
+    def ensure_checkpoint_plan_capacity(self, fence, action_id, *, physical_digest):
+        """Refill next-cut P from actual free space, returning False for backpressure."""
+        from demiflow.execution.journal.checkpoint_plans import ensure
+        return ensure(self, fence, action_id, physical_digest=physical_digest)
+
     def register_checkpoint_storage(self, fence, *, binding, bounds):
         """Fix one cut's logical scope and reserve P in the original artifact budget."""
         from demiflow.execution.contracts.dataflow import thaw_json
@@ -1500,6 +1517,8 @@ class RunJournal:
         value = decode_checkpoint_storage_binding(binding, bounds=bounds)
         cut_key = checkpoint_storage_key(value['action_id'], value['cut_id'])
         raw = document(thaw_json(value)).decode()
+        from demiflow.execution.journal.checkpoint_plans import cut_plan
+        plan_facts = cut_plan(self, value)
         if len(raw.encode()) + 128 > min(bounds.max_control_bytes, bounds.max_state_bytes):
             raise DataflowError('BUDGET_EXCEEDED', 'Checkpoint root leaves no space for its closed marker')
         with self.execution_guard(fence) as db:
@@ -1525,10 +1544,13 @@ class RunJournal:
                 raise DataflowError('BUDGET_EXCEEDED', 'Checkpoint P exceeds its original storage bound')
             # This is the same original reservation subsequently split into writer
             # reservations, never an extra grant alongside their charged bytes.
-            self.reserve_budgets_in_transaction(db, cut_key,
-                {'artifact_staging_bytes': (value['reserved_bytes'], bounds.max_spill_bytes)})
-            db.execute('INSERT INTO runtime_sources(action_id,document,checkpoint_cut_key) VALUES (?,?,?)',
-                       (cut_key, raw, cut_key))
+            from demiflow.execution.journal.checkpoint_plans import borrow_cut
+            plan_key = borrow_cut(self, db, value, cut_key, plan_facts)
+            if plan_key is None:
+                self.reserve_budgets_in_transaction(db, cut_key,
+                    {'artifact_staging_bytes': (value['reserved_bytes'], bounds.max_spill_bytes)})
+            db.execute('INSERT INTO runtime_sources(action_id,document,checkpoint_cut_key,checkpoint_plan_key) VALUES (?,?,?,?)',
+                       (cut_key, raw, cut_key, plan_key))
         return cut_key
 
     def register_checkpoint_capture(self, fence, *, cut_key, capture_key, binding, bounds):
@@ -1625,7 +1647,12 @@ class RunJournal:
             db.execute('INSERT INTO runtime_sources(action_id,document,checkpoint_cut_key) VALUES (?,?,?)',
                        (key, raw, cut_key))
             remaining = db.execute("SELECT amount FROM runtime_reservations WHERE name='artifact_staging_bytes' AND reservation_id=?", (cut_key,)).fetchone()[0]
-            db.execute("UPDATE runtime_budgets SET consumed=consumed-? WHERE name='artifact_staging_bytes'", (remaining,))
+            from demiflow.execution.journal.checkpoint_plans import refund_target
+            target = refund_target(db, cut_key)
+            if target is None:
+                db.execute("UPDATE runtime_budgets SET consumed=consumed-? WHERE name='artifact_staging_bytes'", (remaining,))
+            else:
+                db.execute("UPDATE runtime_reservations SET amount=amount+? WHERE name='artifact_staging_bytes' AND reservation_id=?", (remaining, target))
             db.execute("UPDATE runtime_reservations SET amount=0 WHERE name='artifact_staging_bytes' AND reservation_id=?", (cut_key,))
 
     def retire_checkpoint_storage(self, fence, *, cut_key, bounds, contributions=None):
@@ -1706,6 +1733,9 @@ class RunJournal:
             if db.execute("SELECT 1 FROM runtime_artifact_closures WHERE owner=? AND status!='released' LIMIT 1", (root['cut_id'],)).fetchone():
                 return False
             db.execute('DELETE FROM runtime_sources WHERE checkpoint_cut_key=?', (cut_key,))
+            if db.execute('SELECT 1 FROM runtime_actions WHERE action_id=? AND result IS NOT NULL', (root['action_id'],)).fetchone():
+                from demiflow.execution.journal.checkpoint_plans import release
+                release(self, db, root['action_id'])
             db.execute("DELETE FROM runtime_reservations WHERE name='artifact_staging_bytes' AND reservation_id=? AND amount=0", (cut_key,))
             return True
 
@@ -1718,19 +1748,6 @@ class RunJournal:
         db.execute("INSERT INTO runtime_reservations(name,reservation_id,amount) VALUES ('artifact_staging_bytes',?,?) "
                    'ON CONFLICT(name,reservation_id) DO UPDATE SET amount=amount+excluded.amount', (reservation_id, delta))
 
-    @staticmethod
-    def _checkpoint_refund_open(db, cut_key):
-        from demiflow.execution.contracts.local_boundary import checkpoint_closed_key
-        row = db.execute('SELECT document FROM runtime_sources WHERE action_id=? AND checkpoint_cut_key=?',
-                         (cut_key, cut_key)).fetchone()
-        if row is None:
-            return False
-        root = json.loads(row[0])
-        current = db.execute('SELECT attempt,fence FROM runtime_owner').fetchone()
-        return ((root['attempt'], root['fence']) == current and not db.execute(
-            'SELECT 1 FROM runtime_sources WHERE action_id=?',
-            (checkpoint_closed_key(root['action_id'], root['cut_id']),)).fetchone())
-
     def complete_execution_action(self, fence, action_id, result):
         from demiflow.execution.contracts.recovery_contract import document, RecoveryContractError
         raw = document(result).decode()
@@ -1741,6 +1758,8 @@ class RunJournal:
             if row is None or row[0] is not None and row[0] != raw:
                 raise RecoveryContractError('Action completion differs')
             db.execute('UPDATE runtime_actions SET result=? WHERE action_id=?', (raw, action_id))
+            from demiflow.execution.journal.checkpoint_plans import release
+            release(self, db, action_id)
 
     def bind_commit_scope(self, fence, scope_id, parent_action_id, declaration):
         """Bounded child commit identity; it is not a nested Dataset action."""
@@ -2149,16 +2168,12 @@ class RunJournal:
             returned = reservation[0] - charged
             original = db.execute('SELECT checkpoint_cut_key FROM runtime_dataflow_staging WHERE reservation_id=?', (reservation_id,)).fetchone()
             if original is not None and original[0] is not None:
-                # The physical reconciler can settle an old attempt after exact
-                # inode/lease proof. A stale root never regains spendable P.
-                from demiflow.execution.contracts.local_boundary import checkpoint_closed_key
-                root_row = db.execute('SELECT document FROM runtime_sources WHERE action_id=? AND checkpoint_cut_key=?', (original[0], original[0])).fetchone()
-                root = json.loads(root_row[0]) if root_row else None
-                current = db.execute('SELECT attempt,fence FROM runtime_owner').fetchone()
-                closed = (root is None or (root['attempt'], root['fence']) != current or db.execute(
-                    'SELECT 1 FROM runtime_sources WHERE action_id=?', (checkpoint_closed_key(root['action_id'], root['cut_id']),)).fetchone())
-                if not closed:
-                    db.execute("UPDATE runtime_reservations SET amount=amount+? WHERE name='artifact_staging_bytes' AND reservation_id=?", (returned, original[0]))
+                # A closed live cut returns unused bytes to its original plan;
+                # stale physical reconciliation cannot revive spendable capacity.
+                from demiflow.execution.journal.checkpoint_plans import refund_target
+                target = refund_target(db, original[0])
+                if target is not None:
+                    db.execute("UPDATE runtime_reservations SET amount=amount+? WHERE name='artifact_staging_bytes' AND reservation_id=?", (returned, target))
                     returned = 0
             db.execute("UPDATE runtime_budgets SET consumed=consumed-? WHERE name='artifact_staging_bytes'", (returned,))
             db.execute("UPDATE runtime_reservations SET amount=? WHERE name='artifact_staging_bytes' AND reservation_id=?",
@@ -2478,8 +2493,10 @@ class RunJournal:
                     raise RecoveryContractError('Prepared commit still references temporary artifact')
             for name in selected:
                 row = db.execute('SELECT checkpoint_cut_key,bytes FROM runtime_artifacts WHERE path=?', (name,)).fetchone()
-                if row is not None and row[0] is not None and self._checkpoint_refund_open(db, row[0]):
-                    db.execute("UPDATE runtime_reservations SET amount=amount+? WHERE name='artifact_staging_bytes' AND reservation_id=?", (row[1], row[0]))
+                from demiflow.execution.journal.checkpoint_plans import refund_target
+                target = refund_target(db, row[0]) if row is not None and row[0] is not None else None
+                if target is not None:
+                    db.execute("UPDATE runtime_reservations SET amount=amount+? WHERE name='artifact_staging_bytes' AND reservation_id=?", (row[1], target))
                     db.execute("UPDATE runtime_budgets SET consumed=consumed+? WHERE name='artifact_staging_bytes'", (row[1],))
             db.executemany('DELETE FROM runtime_artifacts WHERE path=?', [(n,) for n in selected])
 

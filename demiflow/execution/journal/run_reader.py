@@ -1518,9 +1518,48 @@ def gc_owner_publications(journal, *, maximum):
 
 
 def has_unowned_staging_reservation(journal):
-    """Whether an old staging reservation lacks both publication owners."""
+    """Exclude only zero balances and authenticated pure plan reservations.
+
+    Open cuts, unknown writer purposes and historical unowned charges still
+    prevent collection. A next-cut plan is free space, never an artifact root.
+    """
+    from demiflow.execution.contracts.recovery_contract import identity
     with journal._connection() as db:
-        return db.execute("SELECT 1 FROM runtime_reservations r LEFT JOIN runtime_dataflow_settlements s ON s.reservation_id=r.reservation_id LEFT JOIN runtime_dataflow_staging t ON t.reservation_id=r.reservation_id WHERE r.name='artifact_staging_bytes' AND s.reservation_id IS NULL AND t.reservation_id IS NULL LIMIT 1").fetchone()
+        run = json.loads(db.execute('SELECT document FROM runtime_identity').fetchone()[0])
+        maximum = run['limits']['max_artifacts']
+        columns = {r[1] for r in db.execute('PRAGMA table_info(runtime_sources)')}
+        if 'checkpoint_plan_key' not in columns:
+            return db.execute("SELECT 1 FROM runtime_reservations r "
+                "LEFT JOIN runtime_dataflow_settlements s ON s.reservation_id=r.reservation_id "
+                "LEFT JOIN runtime_dataflow_staging t ON t.reservation_id=r.reservation_id "
+                "WHERE r.name='artifact_staging_bytes' AND r.amount>0 "
+                "AND s.reservation_id IS NULL AND t.reservation_id IS NULL LIMIT 1").fetchone() is not None
+        count, size = db.execute('SELECT count(*),COALESCE(sum(length(CAST(document AS BLOB))),0) '
+                                'FROM runtime_sources WHERE action_id=checkpoint_plan_key').fetchone()
+        if count > maximum or size > run['limits']['max_control_bytes']:
+            return True
+        rows = db.execute("SELECT r.reservation_id,r.amount,p.document FROM runtime_reservations r "
+            "LEFT JOIN runtime_dataflow_settlements s ON s.reservation_id=r.reservation_id "
+            "LEFT JOIN runtime_dataflow_staging t ON t.reservation_id=r.reservation_id "
+            "LEFT JOIN runtime_sources p ON p.action_id=r.reservation_id AND p.action_id=p.checkpoint_plan_key "
+            "WHERE r.name='artifact_staging_bytes' AND r.amount>0 AND s.reservation_id IS NULL "
+            "AND t.reservation_id IS NULL LIMIT ?", (maximum + 1,)).fetchall()
+        if len(rows) > maximum:
+            return True
+        for key, amount, raw in rows:
+            if raw is None or len(raw.encode()) > run['limits']['max_control_bytes']:
+                return True
+            plan = json.loads(raw)
+            if (set(plan) != {'schema', 'action_id', 'physical_digest', 'reserved_bytes'}
+                    or plan['schema'] != 'demiflow.checkpoint_plan.v1'
+                    or type(plan['reserved_bytes']) is not int or not 0 < amount <= plan['reserved_bytes']
+                    or key != identity(['checkpoint-plan-reservation-v1', run['run_id'], plan['action_id'], plan['physical_digest']])):
+                return True
+            sealed = db.execute('SELECT document FROM runtime_sources WHERE action_id=?',
+                                (plan['action_id'] + '-dataflow-sealed',)).fetchone()
+            if sealed is None or json.loads(sealed[0]).get('physical_digest') != plan['physical_digest']:
+                return True
+        return False
 
 
 def gc_object_page(journal, *, after):

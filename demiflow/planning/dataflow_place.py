@@ -674,13 +674,22 @@ def _check_bounds(bounds: Bounds) -> None:
 
 
 def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow) -> None:
-    if physical.schema not in ("demiflow.physical_dataflow.v5",
+    if physical.schema not in ("demiflow.physical_dataflow.v6", "demiflow.physical_dataflow.v5",
                               "demiflow.physical_dataflow.v4" if graph.jobs else "demiflow.physical_dataflow.v3"):
         raise _error("INVALID_CONTRACT", "unexpected physical schema")
     if physical.dag_id != graph.dag_id:
         raise _error("INVALID_CONTRACT", "physical dag_id does not match the graph")
     _check_bounds(physical.bounds)
     nodes = _node_map(graph)
+    if physical.checkpoint_storage_bytes is not None:
+        from demiflow.execution.checkpoint.coordinator import checkpoint_storage_bound
+        expected = checkpoint_storage_bound(graph, physical.stages, bounds=physical.bounds,
+            exchanges=physical.exchanges, residency=physical.residency)
+        durable = sum(ex.storage_bytes for ex in physical.exchanges if ex.mode in _DURABLE_MODES)
+        if (expected != physical.checkpoint_storage_bytes
+                or physical.residency.required_spill_bytes != durable + expected
+                or physical.residency.required_spill_bytes > physical.bounds.max_spill_bytes):
+            raise _error('INVALID_CONTRACT', 'Sealed checkpoint P differs from original writer bounds or spill decomposition')
 
     seen_occ: dict[str, str] = {}
     stage_ids: set[str] = set()
@@ -1255,7 +1264,8 @@ def _bind_execution_progress(graph, physical, *, node_groups):
         raise _error('INVALID_CONTRACT', 'execution progress requires an acyclic original graph')
     document({'nodes': progress, 'groups': group_progress}, physical.bounds.max_control_bytes)
     residency = replace(physical.residency, execution_progress=progress, execution_group_progress=group_progress)
-    result = replace(physical, schema='demiflow.physical_dataflow.v5', residency=residency, plan_id='0' * 64)
+    result = replace(physical, schema=('demiflow.physical_dataflow.v6' if physical.checkpoint_storage_bytes is not None
+                                      else 'demiflow.physical_dataflow.v5'), residency=residency, plan_id='0' * 64)
     result = replace(result, plan_id=compute_physical_digest(result))
     validate_physical_dataflow(graph, result)
     return result
@@ -1427,8 +1437,17 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
         )
         for exchange in exchanges if exchange.mode == "finite_sealed"
     )
+    from demiflow.execution.checkpoint.coordinator import checkpoint_storage_bound
+    checkpoint_bytes = checkpoint_storage_bound(graph, stages, bounds=bounds, exchanges=exchanges, residency=residency)
+    if checkpoint_bytes is not None:
+        required = residency.required_spill_bytes + checkpoint_bytes
+        if required > bounds.max_spill_bytes:
+            raise _error('RESOURCE_INFEASIBLE', 'Original spill plus next checkpoint P exceeds the storage budget')
+        residency = replace(residency, required_spill_bytes=required)
     physical = PhysicalDataflow(
-        schema="demiflow.physical_dataflow.v4" if jobs else "demiflow.physical_dataflow.v3",
+        schema=("demiflow.physical_dataflow.v6" if checkpoint_bytes is not None else
+                "demiflow.physical_dataflow.v4" if jobs else "demiflow.physical_dataflow.v3"),
+        checkpoint_storage_bytes=checkpoint_bytes,
         jobs=jobs, value_edges=values,
         dag_id=graph.dag_id,
         plan_id="0" * 64,

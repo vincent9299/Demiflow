@@ -12,6 +12,10 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.record_codec import admit_workspace, metadata_bytes
 from .segments import RecordBlocks
 
+_CAPTURE_FOREST_BYTES = 1024
+_CAPTURE_ROOT_BYTES = 2048
+_CAPTURE_BASE_BYTES = 512
+
 
 @dataclass(frozen=True)
 class FrozenForest:
@@ -36,6 +40,26 @@ class FrozenRecordBlocks:
     retained_bytes: int
 
 
+def forest_seal_storage_bound(*, bounds):
+    """Maximum new SegmentForest index bytes from one accepted frozen capture.
+
+    Capture charges 1024 per forest and 2048 per original root, plus its
+    metadata. Sealing writes at most one index per forest and copies no leaf
+    body. Use the actual index JSON grammar and the closed ref field limits;
+    unknown Unicode key/media values use JSON's longest six-byte escape.
+    """
+    import json
+    from .segments import SCHEMA
+    forests = min(bounds.max_partitions, max(0, (bounds.max_state_bytes - _CAPTURE_BASE_BYTES) // _CAPTURE_FOREST_BYTES))
+    roots = min(forests * (bounds.max_depth + 1), max(0, (bounds.max_state_bytes - _CAPTURE_BASE_BYTES - _CAPTURE_FOREST_BYTES) // _CAPTURE_ROOT_BYTES))
+    largest = (1 << 63) - 1
+    entry = dict(ref=dict(digest='f' * 64, size_bytes=largest, store_id='s' * 128,
+        key='\uffff' * 1024, media_type='\uffff' * 256), rows=largest, bytes=largest, height=largest)
+    header = dict(schema=SCHEMA, height=largest, rows=largest, bytes=largest, children=[])
+    encoded = lambda value: len(json.dumps(value, sort_keys=True, separators=(',', ':')).encode())
+    return min(forests * bounds.max_control_bytes, forests * encoded(header) + roots * (encoded(entry) + 1))
+
+
 def capture_record_blocks(blocks, *, bounds):
     """Freeze sealed roots without flushing, reading or writing any material.
 
@@ -56,7 +80,7 @@ def capture_record_blocks(blocks, *, bounds):
     if any(len(forest.roots) > bounds.max_depth + 1 for _, forest in blocks.blocks.values()):
         raise DataflowError('BUDGET_EXCEEDED', 'Captured forest exceeds its original depth bound')
     retained = (metadata_bytes([blocks.columns, tuple(blocks._layouts)])
-                + 1024 * len(blocks.blocks) + 2048 * roots + 512)
+                + _CAPTURE_FOREST_BYTES * len(blocks.blocks) + _CAPTURE_ROOT_BYTES * roots + _CAPTURE_BASE_BYTES)
     if retained > bounds.max_state_bytes:
         raise DataflowError('BUDGET_EXCEEDED', 'Block capture exceeds its original state window')
     blocks._index_call(admit_workspace, retained, bounds)

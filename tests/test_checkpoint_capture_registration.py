@@ -182,6 +182,8 @@ def test_original_source_schema_migration_keeps_legacy_bindings(tmp_path):
         db.execute('DROP INDEX checkpoint_purpose_cut')
         db.execute('DROP INDEX checkpoint_purpose_action')
         db.execute('ALTER TABLE runtime_sources DROP COLUMN checkpoint_cut_key')
+        db.execute('DROP INDEX checkpoint_plan_purpose')
+        db.execute('ALTER TABLE runtime_sources DROP COLUMN checkpoint_plan_key')
         db.execute('INSERT INTO runtime_sources VALUES (?,?)', ('old-source', '{"stable":true}'))
         db.commit()
     reopened = RunJournal(path)

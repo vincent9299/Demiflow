@@ -48,6 +48,49 @@ _CUT_STATE_KEY = "dataflow-cut-v3"
 _CUT_STATE_SCHEMA = "demiflow.dataflow_cut.v3"
 _WHOLE_CUT_STATE_SCHEMA = "demiflow.dataflow_cut.v5"
 _MAX_PENDING_CUTS = 8
+
+
+def checkpoint_storage_bound(graph, stages, *, bounds, exchanges=(), residency=None,
+                             unconfirmed_window=None):
+    """Additional bytes for one genuinely capturable fully fused work.
+
+    Every term belongs to an existing writer and format. This first executable
+    proof uses sealed forest captures and no memory handoff. Multi-work state,
+    finite exchange and asynchronous memory gaps await their enforced aggregate
+    windows; their instantaneous credit or checkpoint trigger is not a bound.
+    """
+    from demiflow.execution.outputs.sinks import publication_storage_bound
+    from demiflow.execution.kernels.operator import kernel_image_bound
+    from demiflow.execution.contracts.state_codec import _HEADER_BYTES, _MAGIC
+    from demiflow.execution.contracts.record_codec import line_limit
+    from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES
+    from demiflow.execution.storage.staging import staging_growth_step
+    if (len(stages) != 1 or len(stages[0].partitions) != 1 or graph.jobs
+            or set(stages[0].occurrences) != {node.occurrence_id for node in graph.nodes}):
+        return None
+    # 03 _assignment excludes logical edges wholly inside the fused stage.
+    # Only real boundary ports create channel writers or cross-work gaps.
+    partitions = set(stages[0].partitions)
+    if any(set(ex.producer_partitions) - partitions or set(ex.consumer_partitions) - partitions for ex in exchanges):
+        return None
+    publication = publication_storage_bound(graph, stages, bounds=bounds)
+    if publication is None:
+        return None
+    kernels = [node for node in graph.nodes if node.kind not in ('source', 'terminal')]
+    # Packing may add one header/newline per member and a fixed carrier prefix.
+    # Count a prefix per member: the real pack has at least one, at most eight.
+    images = sum(kernel_image_bound(node.kernel, bounds=bounds) + _HEADER_BYTES + len(_MAGIC) + 3
+                 for node in kernels)
+    pending = sum(node.kind == 'source' for node in graph.nodes) * line_limit(bounds)
+    # One worker frontier, one durable LocalBoundary, and the original native
+    # RecoveryImage carrier with both temporary and final paths admitted.
+    metadata = bounds.max_state_bytes + min(bounds.max_state_bytes, bounds.max_control_bytes, MAX_DOCUMENT_BYTES)
+    # One saver writes sequentially; publication starts after it has exited.
+    # The active put may reserve its next extent before bytes are settled.
+    staging = staging_growth_step(bounds.max_spill_bytes)
+    return images + pending + metadata + 2 * bounds.max_state_bytes + publication + staging
+
+
 _MAX_CONTRIBUTION_REFS = 4096
 
 # One live coordinator per action in this process; the native run lease already
