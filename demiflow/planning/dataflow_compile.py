@@ -297,7 +297,7 @@ def _with_operator_facts(kernel, *, operation=None, facts=None):
     configuration = {**_plain(kernel.configuration), **fields}
     if operation is not None and hasattr(operation, '_execution_token'):
         options = getattr(operation, 'stream_options', None) or operation
-        from demiflow.execution.contracts.execution_shares import ExecutionLimits
+        from demiflow.execution.contracts.dataflow import ExecutionLimits
         limits = ExecutionLimits(getattr(options, 'concurrency', 1),
                                  getattr(options, 'node_concurrency', None),
                                  getattr(options, 'concurrency_group', None))
@@ -992,7 +992,7 @@ def _lower_request(request: ActionRequest) -> ActionRequest:
 
 def _bind_execution_controls(capture, nodes, *, schema_only):
     """Bind retained declarations once, after graph adaptation, without writing run state."""
-    from demiflow.execution.contracts.execution_shares import ExecutionLimits
+    from demiflow.execution.contracts.dataflow import ExecutionLimits
     from demiflow.execution.contracts.recovery_contract import identity, document
 
     bounds = capture.bounds

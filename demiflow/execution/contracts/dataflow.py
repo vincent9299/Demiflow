@@ -40,7 +40,9 @@ from demiflow.resources.contracts import ResourceProfile
 from .dataflow_errors import DATAFLOW_ERROR_CODES, DataflowError
 from .operator_execution import HISTORICAL_KERNEL_EFFECTS, validate_execution_contract
 from .dataflow_kinds import REQUEST_SHARE_EVENTS, EXECUTION_SHARE_EVENTS
-from .execution_shares import ExecutionSlots, freeze_control_bindings, freeze_execution_progress
+from .execution_shares import (
+    ExecutionLimits, ExecutionSlots, execution_cohort_id, freeze_control_bindings, freeze_execution_progress,
+)
 
 TERMINAL_WORKSPACE = 'demiflow.terminal_workspace.v1'
 

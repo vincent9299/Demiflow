@@ -245,16 +245,26 @@
     "planning/dataflow_compile.py"
    ],
    "concurrency": [
+    "execution/action_driver/dataflow.py",
     "execution/journal/dataflow_model_observations.py",
     "execution/kernels/operator.py",
     "execution/operator_bindings/dataflow_models.py",
     "planning/dataflow_budget.py",
+    "planning/dataflow_compile.py",
     "planning/dataflow_finite_fusion.py",
     "planning/dataflow_fusion.py",
     "planning/dataflow_graph_adapter.py",
     "planning/dataflow_models.py",
     "planning/dataflow_single_worker.py",
     "planning/dataflow_thread_fusion.py"
+   ],
+   "concurrency_group": [
+    "execution/action_driver/dataflow.py"
+   ],
+   "control_declaration_id": [
+    "execution/action_driver/dataflow.py",
+    "execution/kernels/operator.py",
+    "execution/worker/dataflow_execution.py"
    ],
    "default_batch_size": [
     "execution/journal/dataflow_authority.py",
@@ -422,6 +432,9 @@
     "execution/operator_bindings/dataflow_search.py",
     "planning/dataflow_configuration.py"
    ],
+   "node_concurrency": [
+    "execution/action_driver/dataflow.py"
+   ],
    "node_id": [
     "execution/operator_bindings/dataflow_models.py"
    ],
@@ -452,6 +465,7 @@
     "planning/dataflow_relational_regions.py"
    ],
    "ordered_output": [
+    "execution/kernels/operator.py",
     "planning/dataflow_place.py"
    ],
    "output": [
@@ -675,6 +689,12 @@
     "planning/dataflow_compile.py",
     "planning/dataflow_models.py"
    ],
+   "concurrency_group": [
+    "planning/dataflow_compile.py"
+   ],
+   "control_declaration_id": [
+    "planning/dataflow_compile.py"
+   ],
    "default_batch_size": [
     "planning/dataflow_compile.py"
    ],
@@ -708,6 +728,9 @@
    ],
    "native_operation": [
     "execution/compiler_support/dataflow_native.py"
+   ],
+   "node_concurrency": [
+    "planning/dataflow_compile.py"
    ],
    "node_id": [
     "planning/dataflow_models.py"

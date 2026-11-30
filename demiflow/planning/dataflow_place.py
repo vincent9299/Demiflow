@@ -1145,7 +1145,7 @@ def compile_physical_dataflow(
 def _bind_execution_progress(graph, physical, *, node_groups):
     """Prove actual simultaneous callback frontiers of supported streaming paths."""
     from collections import Counter, deque
-    from demiflow.execution.contracts.execution_shares import ExecutionLimits, execution_cohort_id
+    from demiflow.execution.contracts.dataflow import ExecutionLimits, execution_cohort_id
     from demiflow.execution.contracts.recovery_contract import document
     from .dataflow_policy import PREFLIGHT_BOUNDS
 
