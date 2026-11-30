@@ -123,3 +123,16 @@ def test_unbound_peer_cannot_read_even_with_valid_bearer_token(bounds):
     with pytest.raises(DataflowError,match='pair binding'):
         read_peer(locator,bounds=bounds,receiver=b.endpoint,transport=b,deadline_ms=500,on_released=lambda:None)
     a.release(locator['key']);a.close();b.close()
+
+
+def test_retired_pair_cannot_be_revived_by_old_bind_and_false_proof_forces_tcp(bounds):
+    a,b=pair(bounds)
+    chosen=select_transport(mode='memory_incremental',producer=a.endpoint,consumer=b.endpoint,
+        format='records',size_bytes=1,offers=('local_ref','local_channel'),direct_ready=True,
+        independent_progress=False,shared_allowed=False,shared_budget_fits=True,tcp_budget_fits=True,shm_min_bytes=1)
+    assert chosen=='pending'
+    assert a.retire_peer(b.endpoint.identity)
+    assert a.retire_peer(b.endpoint.identity)
+    with pytest.raises(DataflowError,match='retired peer'):
+        a.bind_peer(b.endpoint,shared_allowed=True)
+    a.close(deadline_ms=500);b.close(deadline_ms=500)

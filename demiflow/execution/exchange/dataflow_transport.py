@@ -35,6 +35,7 @@ from ..contracts.dataflow_errors import DataflowError
 MAX_PEER_BATCH = 32
 _REGISTRY = weakref.WeakValueDictionary()
 _REGISTRY_LOCK = threading.Lock()
+_CAPABILITY_CACHE = {}
 # Linux UAPI values also support Python builds that omit these names.
 _ADD_SEALS = getattr(fcntl, "F_ADD_SEALS", 1033)
 _GET_SEALS = getattr(fcntl, "F_GET_SEALS", 1034)
@@ -59,7 +60,7 @@ def _memfd(name):
     return fd
 
 
-def shared_memory_supported():
+def _probe_shared_memory():
     """Probe the real local Linux primitive, closing every temporary resource.
 
     This capability is not pair authorization; 08 still performs the two-ended
@@ -82,6 +83,17 @@ def shared_memory_supported():
     finally:
         if mapping is not None: mapping.close()
         if fd is not None: os.close(fd)
+
+
+def shared_memory_supported():
+    """Cache a fully cleaned local primitive probe for this actual process."""
+    pid = os.getpid()
+    with _REGISTRY_LOCK:
+        if pid not in _CAPABILITY_CACHE:
+            result = _probe_shared_memory()
+            _CAPABILITY_CACHE.clear()  # A fork must not reuse a parent's result.
+            _CAPABILITY_CACHE[pid] = result
+        return _CAPABILITY_CACHE[pid]
 
 
 def _fail(code, message):
@@ -243,6 +255,7 @@ class PeerBuffers:
         self.endpoint = None
         self._buffers, self._borrows, self._allocations = {}, {}, {}
         self._peers, self._retiring_peers = {}, set()
+        self._closed_peers = set()
         self._probes = {}
         self._lock = threading.Condition(threading.RLock())
         self._network_lock = threading.Lock()
@@ -338,7 +351,7 @@ class PeerBuffers:
         if type(peer) is not TransportEndpoint or type(shared_allowed) is not bool:
             _fail('INVALID_CONTRACT', 'peer binding requires observed proof')
         with self._lock:
-            if peer.identity in self._retiring_peers:
+            if peer.identity in self._retiring_peers or peer.identity in self._closed_peers:
                 _fail('FENCED', 'retired peer cannot reacquire body ownership')
             previous = self._peers.get(peer.identity)
             if previous is not None and previous[0] != peer:
@@ -357,6 +370,11 @@ class PeerBuffers:
     def retire_peer(self, identity):
         identity = tuple(identity)
         with self._lock:
+            if identity in self._closed_peers: return True
+            if identity not in self._peers and not any(e.probe_reader == identity for e in self._buffers.values()):
+                _fail('FENCED', 'retirement names an unknown peer')
+            if len(self._closed_peers) >= self._bounds.max_pending_events:
+                _fail('CAPACITY_PENDING', 'physical instance closed-pair window exhausted')
             self._retiring_peers.add(identity)
             occupied = any(identity in item.readers or item.probe_reader == identity
                            for item in self._buffers.values())
@@ -364,6 +382,7 @@ class PeerBuffers:
             if occupied:
                 return False
             self._peers.pop(identity, None)
+            self._closed_peers.add(identity)
             self._retiring_peers.discard(identity)
             return True
 
@@ -668,8 +687,8 @@ class PeerBuffers:
             completed += 1
         return completed
 
-    def release(self, key):
-        deadline = _deadline(self._bounds.timeout_ms)
+    def release(self, key, *, deadline_ms=None):
+        deadline = _deadline(self._bounds.timeout_ms if deadline_ms is None else deadline_ms)
         with self._lock:
             entry = self._buffers.get(key)
             if entry is None: return
@@ -694,7 +713,8 @@ class PeerBuffers:
         if self._directory is not None:
             self._directory.cleanup(); self._directory = None
 
-    def close(self, *, cancelled=False):
+    def close(self, *, deadline_ms=None, cancelled=False):
+        deadline = _deadline(self._bounds.timeout_ms if deadline_ms is None else deadline_ms)
         self.drain_releases(limit=self._bounds.max_pending_events)
         with self._lock:
             if self._borrows or self._allocations or any(e.sending for e in self._buffers.values()):
@@ -705,8 +725,8 @@ class PeerBuffers:
             if any(e.readers for e in self._buffers.values()):
                 _fail('UNKNOWN_EFFECT', 'producer readers have not confirmed release')
             self._stopping.set()
-        for key in tuple(self._buffers): self.release(key)
-        deadline = _deadline(self._bounds.timeout_ms)
+        for key in tuple(self._buffers):
+            self.release(key, deadline_ms=max(1, int(_remaining(deadline) * 1000)))
         for sock in tuple(self._active):
             try: sock.shutdown(socket.SHUT_RDWR)
             except OSError: pass
