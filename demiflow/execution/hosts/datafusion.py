@@ -6,7 +6,8 @@ from demiflow.execution.journal.native_diagnostics import write_document
 
 from demiflow.execution.hosts.bounded_process import (
     PipeLog, ProcessSlots, slot,
-    _cpu_capacity, _directory_bytes, _save, _stop, _worker_environment,
+    _cpu_capacity, _stop, _worker_environment,
+    sample_directory_bytes as _directory_bytes, write_json_atomic as _save,
 )
 
 from contextlib import contextmanager, nullcontext, ExitStack

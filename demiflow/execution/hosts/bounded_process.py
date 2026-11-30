@@ -20,13 +20,13 @@ from demiflow.execution.journal.native_diagnostics import FILE_BYTES, write_docu
 SLOTS = 16
 
 
-def _save(path, value):
+def write_json_atomic(path, value):
     temporary = path.with_suffix('.tmp')
     temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2))
     temporary.replace(path)
 
 
-def _directory_bytes(path, *, max_entries=1_000_000, max_depth=64, max_seconds=5):
+def sample_directory_bytes(path, *, max_entries=1_000_000, max_depth=64, max_seconds=5):
     """Sample owned regular files while spill directories may disappear.
 
     Stream entries, keeping at most max_depth scandir handles; never build a
@@ -135,7 +135,7 @@ class ProcessSlots:
             if path.exists() and json.loads(path.read_text()) != capacity:
                 raise ValueError(f'Existing {self._label} resource_directory has different slot capacity')
             if not path.exists():
-                _save(path, capacity)
+                write_json_atomic(path, capacity)
 
     def _reservation(self, slot):
         """Read only a bounded record. Legacy/corrupt busy slots reserve capacity.
@@ -206,7 +206,7 @@ class ProcessSlots:
                             lease = (self.resources / f'slot-{slot}.lease').open('a+b')
                             leases.append(lease)
                             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                            _save(self.resources / f'slot-{slot}.json', {
+                            write_json_atomic(self.resources / f'slot-{slot}.json', {
                                 'max_rss_bytes': self.options.max_rss_bytes,
                                 'cgroup_headroom_bytes': self.options.cgroup_headroom_bytes,
                                 'pid': os.getpid(), 'token': token})

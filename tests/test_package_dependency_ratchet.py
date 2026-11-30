@@ -27,13 +27,12 @@ LEAVES = {'resources', '_compat'}    # import no other demiflow package
 # 'root' is the top-level modules of ``demiflow/`` (errors, objects, cli, ...).
 PRIVATE_IMPORT_BUDGET = {
     # ('workbench', 'resources') counts the reader's pidfd stop (_pidfd/_signal_fd) again, as on main (budget 8).
-    ('execution', 'lance'): 10, ('workbench', 'resources'): 6,
+    ('execution', 'lance'): 4, ('workbench', 'resources'): 6,
     ('execution', 'planning'): 5, ('execution', 'root'): 4, ('root', 'operator_llm'): 3,
     ('data', 'root'): 3, ('execution', 'operator_llm'): 3, ('execution', 'resources'): 3,
     ('data', 'execution'): 2, ('execution', 'services'): 2,
     ('planning', 'execution'): 2, ('operator_llm', 'root'): 1,
     ('execution', 'collect'): 1, ('embeddings', 'operator_llm'): 1,
-    ('lance', 'execution'): 1,
 }
 
 # P1 moved the sole executor context into a pure SDK contract. These exact
