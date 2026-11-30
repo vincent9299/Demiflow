@@ -237,8 +237,6 @@ class WorkerRuntime:
         if kind == "Assign":
             self.plan_revision = apply_assignment(self.plan_revision, payload["assignment"])
             self.assignment = payload["assignment"]
-            if self._v3:
-                self._v3_ensure_executor().run()
             return {"kind": "Assigned", "plan_revision": self.plan_revision}
         if kind == "CheckpointRequest":
             if self._v3:
@@ -313,10 +311,7 @@ class WorkerRuntime:
         check_grant(self.grant, controller_epoch=self.controller_epoch,
                     allocation_id=self.allocation_id, boot_id=self.boot_id, now_ms=now_ms)
         if self._v3:
-            # v3 attaches no RunJournal authority; the executor starts against
-            # the granted fence through its worker journal port only.
-            executor = self._v3_ensure_executor()
-            executor.start()
+            # Physical activation never opens readers or starts user code.
             return
         # Attaching verifies journal runtime_owner==(attempt, granted fence); a
         # driver restart that replaced the fence fails here (ExecutionConflict).
@@ -430,6 +425,10 @@ class WorkerRuntime:
         executor.accept_receipt(commit_id, cut_id=cut_id)
 
     def receive(self, command):
+        if self.assignment is None or self.state != 'ACTIVATED':
+            raise DataflowError("FENCED", "business command before physical assignment")
+        if command.get('kind') == 'assign_work':
+            self.admit_business_input(now_ms=int(time.time() * 1000))
         self._v3_ensure_executor().receive(command)
 
     def request_cut(self, request):
@@ -455,7 +454,7 @@ class WorkerRuntime:
         executor = getattr(self, '_v3_executor', None)
         try:
             if message.get("type") == "dataflow_command":
-                self._v3_ensure_executor().receive(message["command"])
+                self.receive(message["command"])
                 return False
             if message.get("type") == "cut_request":
                 request = decode_wire(message["wire"].encode(), type_name="CutRequest", bounds=bounds)
@@ -558,6 +557,20 @@ class WorkerJournalClient:
         self._request_share_wakeup = None
         self._latest_share_request = 0
         self._seen_share_wakeup = 0
+        self._work_binding = None
+
+    def bind_work(self, work, *, assignment_epoch):
+        if (type(assignment_epoch) is not int or not 0 < assignment_epoch < 2**63
+                or work.stage_id != self._lease.stage_id
+                or (work.partition_id,) != self._lease.partition_ids):
+            raise DataflowError('FENCED', 'Journal work exceeds its physical lease')
+        binding = (work.work_id, assignment_epoch)
+        with self._lock:
+            if self._work_binding not in (None, binding):
+                raise DataflowError('FENCED', 'Journal work cannot change before original requests drain')
+            if self._pending:
+                raise DataflowError('FENCED', 'Program-loading journal requests have not drained')
+            self._work_binding = binding
 
     def _grant(self):
         if self._grant_doc is None:
@@ -570,12 +583,14 @@ class WorkerJournalClient:
 
     def _event(self, kind: str, operation_id: str, payload) -> WorkerEvent:
         grant = self._grant()
-        return WorkerEvent(schema="demiflow.dataflow_event.v3", kind=kind, operation_id=operation_id,
+        work_id, epoch = self._work_binding or (None, None)
+        return WorkerEvent(schema="demiflow.dataflow_event.v4" if work_id else "demiflow.dataflow_event.v3",
+                           kind=kind, operation_id=operation_id,
                            run_id=grant["run_id"], attempt=grant["attempt"], fence=grant["fence"],
                            allocation_id=self._lease.allocation_id, boot_id=self._lease.boot_id,
                            plan_revision=grant.get("plan_revision", 0), scope_id=grant["scope_id"],
                            controller_epoch=grant.get("controller_epoch", 0),
-                           payload_ref=None, payload=payload)
+                           payload_ref=None, payload=payload, work_id=work_id, assignment_epoch=epoch)
 
     def _request(self, kind: str, operation_id: str, payload):
         identifier(operation_id)

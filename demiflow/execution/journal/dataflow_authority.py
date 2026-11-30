@@ -213,10 +213,37 @@ class DriverJournalService:
                 raise DataflowError('FENCED', 'recovery policy must precede worker registration')
             self._recovery_policy = policy
 
-    def register_worker(self, lease, occurrences):
+    def register_worker(self, lease, occurrences, *, work=None, assignment_epoch=None,
+                        business_enabled=True, program_loading=False):
+        from demiflow.execution.contracts.dataflow import PartitionWork
+
+        if ((work is None) != (assignment_epoch is None) or type(business_enabled) is not bool
+                or type(program_loading) is not bool
+                or program_loading and (work is not None or business_enabled)):
+            raise DataflowError('INVALID_CONTRACT', 'Invalid worker authorization phase')
+        if work is not None:
+            if (type(work) is not PartitionWork or type(assignment_epoch) is not int
+                    or not 0 < assignment_epoch < 2**63 or work.stage_id != lease.stage_id
+                    or (work.partition_id,) != lease.partition_ids):
+                raise DataflowError('FENCED', 'Work differs from its original physical lease')
+        binding = {'work_id': work.work_id if work else None, 'assignment_epoch': assignment_epoch,
+                   'business_enabled': business_enabled, 'program_loading': program_loading,
+                   'action_id': self._action.action_id, 'boot_id': lease.boot_id, 'fence': self._fence}
         with self._lock:
             if len(self._leases) >= self._bounds.max_partitions and lease.allocation_id not in self._leases:
                 raise DataflowError('BUDGET_EXCEEDED', 'Worker authority table exceeds bound')
+            with self._journal.execution_guard(self._fence) as db:
+                db.execute("""CREATE TABLE IF NOT EXISTS runtime_worker_bindings (
+                    allocation_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, document TEXT NOT NULL)""")
+                previous = db.execute('SELECT revision, document FROM runtime_worker_bindings WHERE allocation_id=?',
+                                      (lease.allocation_id,)).fetchone()
+                raw = json.dumps(binding, sort_keys=True, separators=(',', ':'))
+                if previous is None or previous[1] != raw:
+                    if previous is not None and json.loads(previous[1])['work_id'] is not None:
+                        raise DataflowError('FENCED', 'Original work must be released before changing its authorization')
+                    revision = 1 if previous is None else previous[0] + 1
+                    db.execute('INSERT OR REPLACE INTO runtime_worker_bindings VALUES (?,?,?)',
+                               (lease.allocation_id, revision, raw))
             self._leases[lease.allocation_id] = lease
             self._worker_occurrences[(lease.allocation_id, lease.boot_id)] = frozenset(occurrences)
         if self._native is not None and hasattr(self._native, 'register_worker'):
@@ -407,6 +434,8 @@ class DriverJournalService:
             if self._native is not None and hasattr(self._native, 'retire_worker'):
                 self._native.retire_worker(lease)
             del self._leases[lease.allocation_id]
+            with self._journal.execution_guard(self._fence) as db:
+                db.execute('DELETE FROM runtime_worker_bindings WHERE allocation_id=?', (lease.allocation_id,))
             self._worker_occurrences.pop(owner, None)
             self._worker_request_scopes.pop(owner, None)
             for operation, bound in tuple(self._native_reserve_owners.items()):
@@ -588,6 +617,21 @@ class DriverJournalService:
                     or (event.kind != 'request_share_return' and lease.expires_at_ms <= _now_ms())):
                 raise DataflowError('FENCED', 'Command has no live worker authority')
             self._check_grant()
+            with self._journal._connection() as db:
+                bound = db.execute('SELECT document FROM runtime_worker_bindings WHERE allocation_id=?',
+                                   (event.allocation_id,)).fetchone()
+            binding = json.loads(bound[0]) if bound else None
+            if binding is None or binding['boot_id'] != event.boot_id or binding['fence'] != event.fence:
+                raise DataflowError('FENCED', 'Worker has no current original authorization')
+            if binding['work_id'] is not None:
+                if ((event.work_id, event.assignment_epoch) !=
+                        (binding['work_id'], binding['assignment_epoch'])):
+                    raise DataflowError('FENCED', 'Journal command differs from the authorized logical work')
+            elif event.work_id is not None or event.assignment_epoch is not None:
+                raise DataflowError('FENCED', 'Journal command has no authorized logical work')
+            elif not binding['business_enabled']:
+                if event.kind not in {'read_configuration', 'check_grant'}:
+                    raise DataflowError('FENCED', 'Physical program loading cannot admit business journal commands')
             if event.kind in REQUEST_SHARE_EVENTS:
                 value = self._dispatch_worker_request_share(event, payload)
             elif event.kind == "effect":

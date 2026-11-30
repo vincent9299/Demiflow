@@ -1,5 +1,6 @@
 """Checkpoint row policy counts a logical frontier, independently of graph depth."""
 from types import SimpleNamespace as NS
+from collections import deque
 import time
 
 import pytest
@@ -53,6 +54,7 @@ def execution(metrics, *, previous=None, source_rows=0, threshold=10):
     driver._state, driver._confirmed_rows = 'running', 0
     driver._check_stop = driver._renew_workers = lambda: None
     driver._services = NS(journal_service=NS(poll_replies=lambda **kwargs: []))
+    driver._polled_events = deque()
     driver.sent = []
     driver._endpoints = {'worker': NS(poll=lambda **kwargs: [],
         send_business=driver.sent.append, _assignment=NS(source_splits=()))}

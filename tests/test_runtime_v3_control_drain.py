@@ -96,6 +96,7 @@ def test_early_stopped_reserve_returns_original_error_reply_and_releases_waiter(
         endpoint=LocalHostEndpoint.__new__(LocalHostEndpoint)
         endpoint._allocation_id,endpoint._boot_id=lease.allocation_id,lease.boot_id
         endpoint._assignment=stopped
+        endpoint._work_binding=None
         endpoint._services=SimpleNamespace(journal_service=authority,bounds=authority._bounds)
         endpoint.deliver_reply=mailbox.deliver
         with ThreadPoolExecutor(1) as pool:

@@ -89,6 +89,8 @@ class DataflowScheduler:
         # recover physical resources on close; only confirmed exit frees a slot.
         self.leases: dict[str, WorkerLease] = {}
         self._lease_stage: dict[str, str] = {}
+        self._work_assignments = {}
+        self._assignment_epoch = 0
         self._inflight: dict[str, ReadyWork] = {}
         self._resident_used = 0
         self._resident_by_allocation = {}
@@ -417,6 +419,23 @@ class DataflowScheduler:
         self._inflight[work.operation_id] = work
         return lease
 
+    def assign_work(self, lease: WorkerLease, work) -> int:
+        """Reserve the logical slot on a lease that already passed physical admission."""
+        if (self._closed or self.leases.get(lease.allocation_id) != lease
+                or work.stage_id != lease.stage_id or (work.partition_id,) != lease.partition_ids):
+            raise DataflowError('FENCED', 'Work is outside its physically admitted lease')
+        previous = self._work_assignments.get(lease.allocation_id)
+        if previous is not None:
+            old_work, epoch = previous
+            if old_work == work:
+                return epoch
+            raise DataflowError('FENCED', 'Work assignment would replace an occupied logical slot')
+        self._assignment_epoch += 1
+        if self._assignment_epoch >= 2**63:
+            raise DataflowError('BUDGET_EXCEEDED', 'Work assignment epoch exhausted')
+        self._work_assignments[lease.allocation_id] = (work, self._assignment_epoch)
+        return self._assignment_epoch
+
     def close(self, *, deadline_ms: int) -> None:
         if self._closed:
             return
@@ -447,6 +466,7 @@ class DataflowScheduler:
             self._resources.reconcile_once(fence, deadline, 1)
             snapshot = self._resources.get(self.scope_id)
             if not snapshot.get("cleanup_obligations") and all(a.get("cleanup") == "CONFIRMED" for a in snapshot["allocations"]):
+                self._work_assignments.clear()
                 self._closed = True
                 self._physical_exit_confirmed = True
                 return
@@ -536,6 +556,7 @@ class DataflowScheduler:
             observation = self._observation(allocation_id)
             if observation is not None and observation.get("cleanup") == "CONFIRMED":
                 self._resident_used -= self._resident_by_allocation.pop(allocation_id, 0)
+                self._work_assignments.pop(allocation_id, None)
                 self._retirements.pop(allocation_id, None)
                 for operation, allocation in tuple(self._allocation_by_operation.items()):
                     if allocation == allocation_id:

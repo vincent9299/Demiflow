@@ -236,7 +236,12 @@ class ThreadHostEndpoint(_EndpointBase):
             raise DataflowError('FENCED', 'business command before thread activation')
         # receive enqueues the command; it never invokes user code here.
         command = self._activity_command(command)
-        host.receive(command)
+        if command.get('kind') == 'assign_work':
+            # The host control thread carries the original allocation context.
+            future = self._connector.units[self._allocation_id].submit('receive', command)
+            future.result(timeout=self._services.policy.control_timeout_ms / 1000)
+        else:
+            host.receive(command)
         self._activity_generation = command.get('activity_generation', getattr(self, '_activity_generation', 0))
 
     def poll(self, *, max_events, deadline_ms):

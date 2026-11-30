@@ -15,6 +15,7 @@ from __future__ import annotations
 from demiflow.execution.contracts.dataflow import stage_resident_bytes
 
 from contextlib import contextmanager
+from contextvars import copy_context
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -111,6 +112,8 @@ class DataflowWorkerExecutor:
         self._cache: Path | None = None
         self._owned_services_cache: Path | None = None
         self._event_sequence = 0
+        self._work_binding = None
+        self._work_start_thread = None
         bounds = services.bounds
         self._max_pending = max(1, int(bounds.max_pending_events))
         self._max_inflight = max(1, int(bounds.max_pending_events))
@@ -143,14 +146,16 @@ class DataflowWorkerExecutor:
     def _event(self, kind, *, payload=None, payload_ref=None, operation_id=None):
         from demiflow.execution.contracts import dataflow as df
         ident = self._identity()
+        work, epoch = self._work_binding or (None, None)
         return df.WorkerEvent(
-            schema=_EVENT_SCHEMA, kind=kind,
+            schema="demiflow.dataflow_event.v4" if work is not None else _EVENT_SCHEMA, kind=kind,
             operation_id=operation_id or self._next_operation_id(kind),
             run_id=ident["run_id"], attempt=ident["attempt"], fence=ident["fence"],
             allocation_id=ident["allocation_id"], boot_id=ident["boot_id"],
             plan_revision=ident["plan_revision"], scope_id=ident["scope_id"],
             controller_epoch=ident["controller_epoch"],
             payload_ref=payload_ref, payload=payload,
+            work_id=work.work_id if work is not None else None, assignment_epoch=epoch,
         )
 
     def _emit(self, event):
@@ -425,25 +430,74 @@ class DataflowWorkerExecutor:
                 self._runner = WorkerGraphRunner(self)
 
     def run(self):
-        """Begin business work only after the host accepts its K3 assignment."""
-        pass
+        """Begin the runner after its logical work has been authorized."""
         with source_run_scope(self._source_run):
             # The business thread and its async/thread calls copy this context.
             self._runner.start()
 
+    def _start_work(self, command):
+        from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id, decode_wire
+
+        identity = self._identity()
+        if (set(command) != {'kind', 'work', 'assignment_epoch', *identity}
+                or any(command[key] != value or type(command[key]) is not type(value)
+                       for key, value in identity.items())):
+            raise _dataflow_error('FENCED', 'Work dispatch differs from its physical worker identity')
+        epoch = command['assignment_epoch']
+        if type(epoch) is not int or not 0 < epoch < 2**63 or type(command['work']) is not str:
+            raise _dataflow_error('INVALID_CONTRACT', 'Work dispatch requires a bounded epoch and wire value')
+        work = decode_wire(command['work'].encode(), type_name='PartitionWork', bounds=self._services.bounds)
+        assignment = self.assignment
+        expected = compute_whole_work_id(assignment.action_id, assignment.plan_revision,
+                                         assignment.lease.stage_id, work.partition_id)
+        if (work.work_id != expected or work.stage_id != assignment.lease.stage_id
+                or (work.partition_id,) != assignment.lease.partition_ids
+                or work.source_split_ids != tuple(split.split_id for split in assignment.source_splits)
+                or work.input_refs):
+            raise _dataflow_error('FENCED', 'Work dispatch exceeds its sealed whole-partition assignment')
+        binding = (work, epoch)
+        with self._control_lock:
+            if self._work_binding == binding and not self._cancel_event.is_set():
+                return  # A retransmission never creates another business thread.
+            if self._work_binding is not None or self._state not in ('loaded', 'restored'):
+                raise _dataflow_error('FENCED', 'Worker has no vacant slot for this work')
+            self._services.journal.bind_work(work, assignment_epoch=epoch)
+            self._work_binding = binding
+            self._work_start_thread = threading.Thread(target=copy_context().run,
+                args=(self._run_assigned_work,), name='dataflow-work-start', daemon=True)
+            self._work_start_thread.start()
+            from demiflow.resources.capacity import track_owned_thread
+            track_owned_thread(self._work_start_thread)
+
+    def _run_assigned_work(self):
+        try:
+            self.start()
+            if not self._cancel_event.is_set():
+                self.run()
+        except BaseException as error:
+            if not self._cancel_event.is_set():
+                from demiflow.execution.contracts.dataflow_failures import failure_payload
+                self._mailbox.send(self._event('failure', payload=failure_payload(error, builtin_base=True)))
+
     def receive(self, command):
-        if command.get('kind') == 'share_reclaim':
+        kind = command.get('kind')
+        if kind == 'share_reclaim':
             self._services.journal.receive_request_share_reclaim(command)
             return
-        if command.get('kind') == 'request_share_wakeup':
+        if kind == 'request_share_wakeup':
             self._services.journal.receive_request_share_wakeup(command)
             return
-        if command.get('kind') == 'renew_lease':
+        if kind == 'assign_work':
+            self._start_work(command)
+            return
+        if kind == 'renew_lease':
             assignment = self.assignment
             if any(command.get(key) != getattr(assignment, key) for key in ('run_id', 'attempt', 'fence')):
                 raise _dataflow_error('FENCED', 'Lease renewal belongs to another run/attempt')
             self._services.journal.renew_lease(command)
             return
+        if not hasattr(self, '_runner'):
+            raise _dataflow_error('FENCED', 'Business input before work startup')
         self._runner.receive(command)
 
     def step(self, *, max_records, deadline_ms):
@@ -519,6 +573,12 @@ class DataflowWorkerExecutor:
 
     # ---- B010 close ----
     def close(self) -> None:
+        starter = self._work_start_thread
+        if starter is not None and starter is not threading.current_thread():
+            self._cancel_event.set()
+            starter.join(timeout=self._timeout_ms / 1000)
+            if starter.is_alive():
+                raise _dataflow_error('DEADLINE_EXCEEDED', 'Work startup still owns its original resources')
         if hasattr(self, "_runner"):
             self._runner.close()
         from demiflow.execution.exchange.dataflow_channels import close_channels

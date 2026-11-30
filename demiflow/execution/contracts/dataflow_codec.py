@@ -39,7 +39,7 @@ from demiflow.data.datasink import WriteResult
 from demiflow.resources.contracts import ResourceProfile
 
 from .dataflow import thaw_json as _thaw_json, AggregateState, ArtifactCommand, ArtifactRef, ArtifactReply, Bounds, CapabilityReport, CompletedControl, ControlReply, CreditLease, CutContribution, CutRequest, DataLocation, DataflowGraph, FitJobNode, FitJobStage, ValueEdge, DomainProof, EffectCommand, EffectReply, ExchangeSpec, ExecutionStatus, FiniteScope, GraphEdge, GraphNode, HistoricalBinding, HostDescriptor, InputPort, KernelSpec, NativeJournalCommand, NativeJournalReply, NodeObservation, OperatorDefinition, PhysicalDataflow, ProducerCompletion, QueueBinding, QueueCommand, QueueReply, ReadyWork, Record, BlockPartition, RecoveryImage, ResidencyPlan, RoutedRecord, RuntimePolicy, ScheduleChoice, SealedExecution, SourceCursor, SourceDefinition, SourcePoll, SourceSnapshot, SourceSplit, StageSpec, TerminalDefinition, TerminalResult, WorkerAssignment, WorkerEvent, WorkerLease, WorkerStep, _artifact_key
-from .dataflow import NATIVE_JOURNAL_OPERATIONS, WORKER_PROVIDERS
+from .dataflow import NATIVE_JOURNAL_OPERATIONS, WORKER_PROVIDERS, PartitionWork
 from .dataflow_errors import DATAFLOW_ERROR_CODES, DataflowError
 from .dataflow_kinds import REQUEST_SHARE_EVENTS
 
@@ -66,7 +66,7 @@ _EFFECT_KINDS = frozenset({"lookup", "reserve", "mark_sent", "confirm", "unknown
 _EFFECT_STATUSES = frozenset({"absent", "reserved", "sent", "confirmed", "unknown", "unsent"})
 _EVENT_KINDS = frozenset({
     "ready", "progress", "cut", "effect", "artifact", "reserve", "read_action",
-    "read_configuration", "restrict_recovery", "check_grant", "queue", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait",
+    "read_configuration", "restrict_recovery", "check_grant", "queue", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "work_started",
 }) | REQUEST_SHARE_EVENTS
 _COMPLETIONS = frozenset({"source_exhausted", "terminal_satisfied", "cancelled", "incomplete"})
 _PRODUCER_STATUSES = frozenset({"succeeded", "failed", "cancelled", "unknown"})
@@ -245,6 +245,11 @@ _WIRE_TYPES = {
     "WorkerLease": (WorkerLease, (
         ("allocation_id", _I), ("boot_id", _I), ("stage_id", _I), ("partition_ids", _STRS),
         ("host_id", _I), ("endpoint_ref", _t(1024)), ("grant_ref", _R), ("expires_at_ms", _i()),
+    )),
+    "PartitionWork": (PartitionWork, (
+        ("schema", ("lit", "demiflow.partition_work.v1")), ("work_id", _S),
+        ("stage_id", _I), ("partition_id", _I), ("source_split_ids", _STRS),
+        ("input_refs", _RS), ("chunk", ("lit", None)),
     )),
     "WorkerAssignment": (WorkerAssignment, (
         ("schema", ("lit", "demiflow.dataflow_assignment.v3")), ("run_id", _I), ("action_id", _I),
@@ -570,6 +575,7 @@ _V4_FIELDS = {
     "DataflowGraph": ("demiflow.dataflow_graph.v4", (("jobs", _dtos("FitJobNode")), ("value_edges", _dtos("ValueEdge")))),
     "PhysicalDataflow": ("demiflow.physical_dataflow.v4", (("jobs", _dtos("FitJobStage")), ("value_edges", _dtos("ValueEdge")))),
     "WorkerAssignment": ("demiflow.dataflow_assignment.v4", (("model_bindings", _JM),)),
+    "WorkerEvent": ("demiflow.dataflow_event.v4", (("work_id", _S), ("assignment_epoch", _i(1)))),
     "RecoveryImage": (None, (("model_bindings", _JM),)),
 }
 
@@ -590,6 +596,9 @@ def _wire_fields(type_name, payload):
 
 
 def _frame_schema(type_name, payload):
+    if type_name == "PartitionWork" or (type_name == "WorkerEvent" and type(payload) is dict
+                                      and payload.get("schema") == "demiflow.dataflow_event.v4"):
+        return "demiflow.runtime_wire.v5"
     if type_name in {"FitJobNode", "FitJobStage", "ValueEdge"}:
         return "demiflow.runtime_wire.v4"
     if type(payload) is dict and type_name in _V4_FIELDS and _wire_fields(type_name, payload) != _WIRE_TYPES[type_name][1]:
@@ -660,6 +669,13 @@ def _cross_workerevent(p):
     if p['kind'] in REQUEST_SHARE_EVENTS and (type(p['payload']) is not dict
             or p['payload'].keys() != {'occurrence_id', 'command'}):
         raise _err('Worker request share event requires a closed inline command')
+    if p["kind"] == "work_started":
+        payload = p["payload"]
+        if (p["schema"] != "demiflow.dataflow_event.v4" or type(payload) is not dict
+                or set(payload) != {"worker_process_id", "runner_thread_id"}):
+            raise _err("work_started requires a work identity and actual worker PID/TID")
+        for name, value in payload.items():
+            _validate_field(value, _i(1), "work_started." + name)
 
 
 def _cross_controlreply(p):
@@ -1205,6 +1221,11 @@ def compute_participant_id(stage_id: str, partition_id: str) -> str:
     return _canonical_sha(["dataflow-participant-v3", stage_id, partition_id])
 
 
+def compute_whole_work_id(action_id: str, plan_revision: int, stage_id: str, partition_id: str) -> str:
+    """Stable logical work identity independent of attempt, host, and boot."""
+    return identity(["partition-work-v1", action_id, plan_revision, stage_id, partition_id])
+
+
 def runtime_scope_id(plan_id: str, attempt: int) -> str:
     """Resource authority is attempt-scoped; semantic plan identity is unchanged."""
     if type(attempt) is not int or attempt < 1:
@@ -1368,7 +1389,7 @@ def wire_digest(value: object, type_name: str, bounds: "Bounds") -> str:
     return hashlib.sha256(encode_wire(value, type_name=type_name, bounds=bounds)).hexdigest()
 
 def event_from_dict(data: dict, *, bounds) -> "WorkerEvent":
-    frame = {"schema": "demiflow.runtime_wire.v3", "type": "WorkerEvent", "payload": data}
+    frame = {"schema": _frame_schema("WorkerEvent", data), "type": "WorkerEvent", "payload": data}
     return decode_wire_document(frame, type_name="WorkerEvent", bounds=bounds)
 
 def reply_frame(reply: "ControlReply", *, bounds) -> dict:
