@@ -53,6 +53,14 @@ def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
+def _check_request_transport(graph):
+    """Reject a declared request policy before any unavailable sender can run."""
+    for node in graph.nodes:
+        kernel = node.kernel
+        if (kernel.resource_role == 'remote_api' or kernel.kind == 'embedding'
+                or kernel.configuration.get('native_operation') in ('search', 'acquire')):
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'The operator has no bound request control sender')
+
 
 def execute_action(request: ActionRequest, *, policy: RuntimePolicy, bounds: Bounds, after_prepare=None) -> ActionHandle:
     from demiflow.execution.executors.plan_capture import current_capture
@@ -463,7 +471,11 @@ class DataflowExecution:
         from demiflow.execution.native_queue.queue_producer import producer_actor
         from demiflow.execution.native_queue.dataflow_queue import NativeProducerService
         producer = producer_actor(self._request.plan)
+        execution_config = getattr(self._action.context, 'execution', None)
+        request_controls = execution_config is not None and execution_config.has_request_configuration
         if producer is not None:
+            if request_controls:
+                raise DataflowError('UNSUPPORTED_CAPABILITY', 'The native queue has no bound request control sender')
             if self._request.kind != 'run_stream':
                 raise DataflowError('INVALID_CONTRACT', 'enqueue requires its source-unit run_stream terminal')
             if self._policy.default_partitions != 1:
@@ -484,6 +496,8 @@ class DataflowExecution:
             from ..seal.plan import load_dataflow, verify_action_programs
             graph, physical, sealed = load_dataflow(self._action.context.directory,
                 self._action.action_id, store=self._store, bounds=self._bounds)
+            if request_controls and self._action.record['result'] is None:
+                _check_request_transport(graph)
             from demiflow.execution.seal.program_identity import validate_shared_actor_binding
             validate_shared_actor_binding(self._request, graph, bounds=physical.bounds)
             from demiflow.execution.seal.plan import validate_literal_schema_replay
@@ -494,6 +508,8 @@ class DataflowExecution:
                 self._action, graph, physical, sealed, store=self._store, bounds=self._bounds)
         else:
             compiled = lower_action(self._request, bounds=self._bounds)
+            if request_controls:
+                _check_request_transport(compiled.graph)
             from demiflow.execution.pipeline.checked import current
             from demiflow.execution.pipeline.managed_native import NativeExecution
             checked = current()

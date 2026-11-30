@@ -90,18 +90,41 @@ def action_execution_inputs(executor, run=None) -> ActionExecutionInputs:
     inherited = native is None and getattr(local, "native_resources_inherited", False)
     if native is None:
         native = getattr(local, "native_resources", None)
+    config = getattr(run, 'execution', None)
+    workers = getattr(executor, '_workers', None)
+    memory_bytes = getattr(local, 'memory_bytes', None)
+    batch_rows = getattr(local, 'batch_rows', None)
+    block_size = getattr(executor, '_block_size', None)
+    partitions = getattr(local, 'partitions', None)
+    explicit_mode = mode is not None and getattr(local, 'worker_mode_explicit', True)
+    limits = run.limits if run is not None else None
+    explicit = frozenset(run.explicit_limits) if run is not None else frozenset()
+    if config is not None:
+        workers = config.workers if config.workers is not None else workers
+        memory_bytes = config.memory_bytes if config.memory_bytes is not None else memory_bytes
+        block_size = config.block_size
+        partitions = config.partitions if config.partitions is not None else partitions
+        if config.batch_rows is not None:
+            batch_rows = config.batch_rows
+            limits = {**limits, 'batch_rows': min(limits['batch_rows'], batch_rows)}
+            explicit = explicit | {'batch_rows'}
+        if config.worker_mode is not None:
+            mode, explicit_mode = config.worker_mode, True
+        if config.native_resources is not None:
+            native, inherited = config.native_resources, False
     return ActionExecutionInputs(
-        workers=getattr(executor, "_workers", None),
-        memory_bytes=getattr(local, "memory_bytes", None),
-        batch_rows=getattr(local, "batch_rows", None),
-        block_size=getattr(executor, "_block_size", None),
-        partitions=getattr(local, "partitions", None),
+        workers=workers,
+        memory_bytes=memory_bytes,
+        batch_rows=batch_rows,
+        block_size=block_size,
+        partitions=partitions,
+        default_partitions=config.partitions if config is not None else None,
         worker_mode=mode,
-        worker_mode_explicit=mode is not None and getattr(local, "worker_mode_explicit", True),
+        worker_mode_explicit=explicit_mode,
         native_resources=dict(native) if native is not None else None,
         native_resources_inherited=inherited,
-        limits=run.limits if run is not None else None,
-        explicit_limits=frozenset(run.explicit_limits) if run is not None else frozenset(),
+        limits=limits,
+        explicit_limits=explicit,
     )
 
 
@@ -185,7 +208,8 @@ def run_dataset_action(request: ActionRequest) -> object:
         sink.on_write_start()
 
     try:
-        if request.action.replaying:
+        config = getattr(request.action.context, 'execution', None)
+        if request.action.replaying or config is not None and config.has_request_configuration:
             # Authenticating the original sealed program may reject a resume.
             # Until it succeeds even the failure hook is a business side effect.
             result = _run_dataset_action(request, after_prepare=start_sink)
