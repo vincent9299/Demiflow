@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from demiflow.execution.contracts.dataflow import Bounds, CutContribution, CutRequest, ExchangeSpec, KernelSpec, LoadedProgram, Record, RecoveryImage, RuntimeServices, SourceCursor, SourcePoll, WorkerAssignment, WorkerControlMailbox, WorkerEvent, WorkerStep
 
-_STATES = ("constructed", "loaded", "restored", "started", "draining", "cancelled", "closed")
+_STATES = ("constructed", "loaded", "restored", "starting", "started", "draining", "cancelled", "closed")
 _EVENT_SCHEMA = "demiflow.dataflow_event.v3"
 _MAX_LOCAL_EVENTS = 4096
 
@@ -79,6 +79,7 @@ class DataflowWorkerExecutor:
         if services is None or mailbox is None:
             raise _dataflow_error("INVALID_CONTRACT", "services and mailbox are required")
         self._services = services
+        self._instance_store = services.store
         self._mailbox = mailbox
         self.assignment: "WorkerAssignment | None" = None
         self._state = "constructed"
@@ -351,83 +352,94 @@ class DataflowWorkerExecutor:
             if self._state not in ("loaded", "restored"):
                 raise _dataflow_error("FENCED", "business input requires activation",
                                       context={"state": self._state})
-            self._check_grant()
-            facts = self._services.journal.read_action(self.assignment.action_id)
-            # Pure finite scans observe executor cancellation. Callable/native
-            # persistence keeps its original service and admitted-effect drain.
-            # This view shares the same authenticated ports/grant/assignment.
-            self._finite_services = _KernelServices(self._services, self._check_finite_stop)
-            self._source_run = source_run_view(self._services, limits=facts['limits'])
-            with source_run_scope(self._source_run):
-                assignment = self.assignment
-                from demiflow.execution.kernels.shared import shared_actors
-                shared = shared_actors(self._kernel_specs, self._services.programs, assignment, graph=self._graph)
-                if self._restored_states:
-                    for group in set(shared.values()):
-                        if not set(group.binding['members']) <= set(self._restored_states):
-                            raise _dataflow_error('INCOMPATIBLE_HISTORY', 'Shared actor recovery is missing a member image')
-                for occ, spec in self._kernel_specs.items():
-                    if self._node_specs[occ].kind in ("source", "terminal"):
-                        continue
-                    services, finite = self._services, self._finite_services
-                    if spec.uses_measured_workspace(self._physical.bounds):
-                        services = self._measured_services(spec, services)
-                        finite = self._measured_services(spec, finite)
-                    for partition in assignment.lease.partition_ids:
-                        kernel = make_kernel(spec, services=services, partition_id=partition,
-                                             finite_services=finite)
-                        if occ in shared:
-                            kernel._shared_actor = shared[occ]
+            self._state = "starting"
+        self._check_finite_stop()
+        self._check_grant()
+        facts = self._services.journal.read_action(self.assignment.action_id)
+        # Pure finite scans observe executor cancellation. Callable/native
+        # persistence keeps its original service and admitted-effect drain.
+        # This view shares the same authenticated ports/grant/assignment.
+        self._finite_services = _KernelServices(self._services, self._check_finite_stop)
+        self._source_run = source_run_view(self._services, limits=facts['limits'])
+        with source_run_scope(self._source_run):
+            assignment = self.assignment
+            from demiflow.execution.kernels.shared import shared_actors
+            shared = shared_actors(self._kernel_specs, self._services.programs, assignment, graph=self._graph)
+            if self._restored_states:
+                for group in set(shared.values()):
+                    if not set(group.binding['members']) <= set(self._restored_states):
+                        raise _dataflow_error('INCOMPATIBLE_HISTORY', 'Shared actor recovery is missing a member image')
+            for occ, spec in self._kernel_specs.items():
+                if self._node_specs[occ].kind in ("source", "terminal"):
+                    continue
+                services, finite = self._services, self._finite_services
+                if spec.uses_measured_workspace(self._physical.bounds):
+                    services = self._measured_services(spec, services)
+                    finite = self._measured_services(spec, finite)
+                for partition in assignment.lease.partition_ids:
+                    self._check_finite_stop()
+                    kernel = make_kernel(spec, services=services, partition_id=partition,
+                                         finite_services=finite)
+                    if occ in shared:
+                        kernel._shared_actor = shared[occ]
+                    with self._control_lock:
                         self._kernels[(occ, partition)] = kernel
-                        kernel.start()
-                        state_ref = self._restored_states.get(occ)
-                        if state_ref is not None:
-                            kernel.restore(state_ref)
-                            instance = getattr(kernel, "instance", None)
-                            if instance is not None:
-                                restore_actor_state(instance, ref=state_ref, services=self._services)
-                        self._kernels[(occ, partition)] = kernel
-                # Only an explicitly versioned sealed stage may bind this finite
-                # compute optimization. Old stages never infer a new region.
-                from demiflow.execution.contracts.relational_region import interpret_region
-                from demiflow.execution.kernels.relational_region import RelationalRegionRuntime
-                self._relational_regions = {}
-                for stage in assignment.stages:
-                    region_plan = interpret_region(self._graph, stage)
-                    if region_plan is None:
-                        continue
-                    partition = assignment.lease.partition_ids[0]
-                    members = {occ: self._kernels[(occ, partition)] for occ in region_plan.occurrences}
-                    region = RelationalRegionRuntime(region_plan, kernels=members,
-                        services=self._finite_services, edges=self._graph.edges)
-                    for kernel in members.values():
-                        kernel.bind_relational_region(region)
-                    self._relational_regions[region_plan.region_id] = region
-                if self._restored_states:
-                    for group in set(shared.values()):
-                        if group.restored != set(group.binding['members']):
-                            raise _dataflow_error('INCOMPATIBLE_HISTORY', 'Shared actor state was not fully restored')
-                for source_id, splits in self._split_by_source.items():
-                    snapshot = self._snapshot_by_source.get(source_id)
-                    if snapshot is None:
-                        raise _dataflow_error("SOURCE_CHANGED", "no snapshot for assigned source",
-                                              context={"source_id": source_id})
-                    spec = self._kernel_specs[source_id]
-                    services = self._services
-                    if spec.uses_measured_workspace(self._physical.bounds):
-                        services = self._measured_services(spec, services)
-                    for split in splits:
-                        cursor = self._restored_cursors.get(split.split_id)
-                        with source_run_scope(self._source_run):
-                            reader = open_source_reader(snapshot, split, cursor=cursor, services=services)
-                        self._readers[split.split_id] = reader
-                if self._channels is None:
-                    self._channels = open_channels(self._input_specs + self._output_specs,
-                                                   services=self._services)
+                    self._check_finite_stop()
+                    kernel.start()
+                    self._check_finite_stop()
+                    state_ref = self._restored_states.get(occ)
+                    if state_ref is not None:
+                        kernel.restore(state_ref)
+                        instance = getattr(kernel, "instance", None)
+                        if instance is not None:
+                            restore_actor_state(instance, ref=state_ref, services=self._services)
+                    self._kernels[(occ, partition)] = kernel
+            # Only an explicitly versioned sealed stage may bind this finite
+            # compute optimization. Old stages never infer a new region.
+            from demiflow.execution.contracts.relational_region import interpret_region
+            from demiflow.execution.kernels.relational_region import RelationalRegionRuntime
+            self._relational_regions = {}
+            for stage in assignment.stages:
+                region_plan = interpret_region(self._graph, stage)
+                if region_plan is None:
+                    continue
+                partition = assignment.lease.partition_ids[0]
+                members = {occ: self._kernels[(occ, partition)] for occ in region_plan.occurrences}
+                region = RelationalRegionRuntime(region_plan, kernels=members,
+                    services=self._finite_services, edges=self._graph.edges)
+                for kernel in members.values():
+                    kernel.bind_relational_region(region)
+                self._relational_regions[region_plan.region_id] = region
+            if self._restored_states:
+                for group in set(shared.values()):
+                    if group.restored != set(group.binding['members']):
+                        raise _dataflow_error('INCOMPATIBLE_HISTORY', 'Shared actor state was not fully restored')
+            for source_id, splits in self._split_by_source.items():
+                snapshot = self._snapshot_by_source.get(source_id)
+                if snapshot is None:
+                    raise _dataflow_error("SOURCE_CHANGED", "no snapshot for assigned source",
+                                          context={"source_id": source_id})
+                spec = self._kernel_specs[source_id]
+                services = self._services
+                if spec.uses_measured_workspace(self._physical.bounds):
+                    services = self._measured_services(spec, services)
+                for split in splits:
+                    self._check_finite_stop()
+                    cursor = self._restored_cursors.get(split.split_id)
+                    with source_run_scope(self._source_run):
+                        reader = open_source_reader(snapshot, split, cursor=cursor, services=services)
+                    self._readers[split.split_id] = reader
+            if self._channels is None:
+                self._channels = open_channels(self._input_specs + self._output_specs,
+                                               services=self._services)
+            self._check_finite_stop()
+            from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
+            runner = WorkerGraphRunner(self)
+            with self._control_lock:
+                self._runner = runner
+                self._check_finite_stop()
                 self._admit_open = True
                 self._state = "started"
-                from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
-                self._runner = WorkerGraphRunner(self)
 
     def run(self):
         """Begin the runner after its logical work has been authorized."""
@@ -461,7 +473,9 @@ class DataflowWorkerExecutor:
                 return  # A retransmission never creates another business thread.
             if self._work_binding is not None or self._state not in ('loaded', 'restored'):
                 raise _dataflow_error('FENCED', 'Worker has no vacant slot for this work')
-            self._services.journal.bind_work(work, assignment_epoch=epoch)
+            journal = self._services.journal.bind_work(work, assignment_epoch=epoch)
+            store = self._instance_store.with_journal(journal)
+            self._services = self._services.with_journal(journal, store=store)
             self._work_binding = binding
             self._work_start_thread = threading.Thread(target=copy_context().run,
                 args=(self._run_assigned_work,), name='dataflow-work-start', daemon=True)
@@ -560,16 +574,17 @@ class DataflowWorkerExecutor:
             # admitted effect drain nor upgrade an earlier ordinary abort.
             if self._cancel_reason is None:
                 self._cancel_reason = reason
-            for kernel in self._kernels.values():
-                stop = getattr(kernel, 'request_stop', None)
-                if stop is not None:
-                    stop(self._cancel_reason)
+            kernels = tuple(self._kernels.values())
             self._admit_open = False
             self._cancel_event.set()
             if hasattr(self, "_runner"):
                 self._runner.wake()
-            if self._state in ("started", "restored", "loaded"):
+            if self._state in ("starting", "started", "restored", "loaded"):
                 self._state = "draining"
+        for kernel in kernels:
+            stop = getattr(kernel, 'request_stop', None)
+            if stop is not None:
+                stop(self._cancel_reason)
 
     # ---- B010 close ----
     def close(self) -> None:
@@ -650,6 +665,8 @@ class DataflowWorkerExecutor:
         close_store = getattr(self._services.store, 'close', None)
         if close_store is not None:
             close_store()
+        if self._instance_store is not self._services.store:
+            self._instance_store.close()
         if self._owned_services_cache is not None:
             shutil.rmtree(self._owned_services_cache, ignore_errors=True)
             self._owned_services_cache = None

@@ -1674,6 +1674,14 @@ class RuntimeServices:
         object.__setattr__(bound, "source_snapshots", _source_snapshots(snapshots))
         return bound
 
+    def with_journal(self, journal, *, store=None):
+        """Bind the current work's journal view over the same runtime services."""
+        bound = copy(self)
+        object.__setattr__(bound, "journal", journal)
+        if store is not None:
+            object.__setattr__(bound, "store", store)
+        return bound
+
 
 def _source_snapshots(value):
     if not isinstance(value, _RuntimeMapping):
