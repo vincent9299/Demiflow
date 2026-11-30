@@ -145,7 +145,7 @@ def validate_semantics(value, parameters, *, historical=False):
             if kind == "map"
             else (
                 {"action"}
-                if kind in {"write_table", "run_stream", "count", "collect_summary", 'require_columns'}
+                if kind in {"write_table", "run_stream", "collect_summary", 'require_columns'}
                 else {"bridge"} if kind in {"materialize", "from_items"} else {"stream"} if kind == "batch_map" else {"lazy"}
             )
         )
@@ -295,8 +295,9 @@ def analyze_fields(kind, execution, arguments, *, inputs, callables, resources):
         return {'fields': {}, 'driver': 'pull', 'input_driver': 'pull', 'value_type': scalar('none'),
                 'cardinality': 'none', 'order': 'preserved'}
     if kind == 'count':
-        return {'fields': {}, 'value_type': scalar('int'), 'driver': 'pull',
-                'input_driver': 'pull', 'cardinality': 'scalar', 'order': 'preserved'}
+        return {'fields': {'count': field(scalar('int'))}, 'driver': 'pull', 'kind': 'aggregate',
+                'stream_arguments': {'names': ['count'], 'row_count': True},
+                'cardinality': 'one', 'order': 'preserved'}
     if kind == 'collect_summary':
         def json_type(value):
             kind = value['kind']

@@ -17,7 +17,7 @@ def operation_traits(op):
     if isinstance(op, (ops.OperatorLLMMapOp, ops.EmbeddingMapOp)): return OperatorTraits("network_io","reusable","resident","network_io_worker")
     if isinstance(op,(ops.MapOp,ops.FlatMapOp,ops.MapBatchesOp,ops.BoundMapOp,ops.FilterOp,ops.AddColumnOp)):
         return _callable_traits(op.callable)
-    if isinstance(op,(ops.SortOp,ops.RepartitionOp,ops.RandomShuffleOp)): return OperatorTraits("global","ephemeral","barrier","ephemeral_worker")
+    if isinstance(op,(ops.SortOp,ops.RepartitionOp,ops.RandomShuffleOp,ops.AggregateOp)): return OperatorTraits("global","ephemeral","barrier","ephemeral_worker")
     if isinstance(op,ops.LogicalOp): return OperatorTraits("transform","ephemeral","transient","ephemeral_worker")
     raise TypeError(f"unknown logical operation: {type(op).__name__}")
 
@@ -56,6 +56,9 @@ def unified_operation_traits(op):
     updates = {}
     if isinstance(op, (ops.SortOp, ops.RepartitionOp, ops.RandomShuffleOp, ops.RandomizeBlockOrderOp)):
         updates["input_mode"] = "finite_scope"
+    if isinstance(op, ops.AggregateOp):
+        updates["input_mode"] = "finite_scope"
+        updates["ordering"] = "requires_global_order"
     if isinstance(op, ops.SortOp):
         updates["ordering"] = "requires_global_order"
     if isinstance(op, ops.FlatMapOp):
@@ -115,6 +118,7 @@ def check_call(fact, *, backend="local", driver="pull"):
         'sample': 'RandomSampleOp', 'model_map': 'OperatorLLMMapOp',
         'sort': 'SortOp', 'repartition': 'RepartitionOp',
         'shuffle': 'RandomShuffleOp', 'block_order': 'RandomizeBlockOrderOp',
+        'aggregate': 'AggregateOp',
     }
     kind = fact['kind']
     registry = operator_registry()

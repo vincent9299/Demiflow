@@ -169,6 +169,7 @@ COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     _key('call_output_min_bytes', 'budget', _count, 'output each admitted concurrent per-record call reserves in its byte window; bytes'),
     _key('publication_min_bytes', 'budget', _count, 'smallest supported native publication workspace; bytes'),
     _key('integer_aggregate_blocks', 'budget', _flag, 'allow the sealed builtin reducer to combine exact integer rows'),
+    _key('aggregate_batch_rows', 'capture', _count, 'largest integer fold block permitted by the captured input batch ceilings'),
     _key('terminal_memory', 'budget', _terminal_memory, 'terminal index and payload windows, or one bounded workspace; bytes'),
     _key('publication_workspace', 'budget', _publication, 'resident window of a native publication; bytes'),
     _key('input_carrier', 'budget', _text, 'the terminal consumes stored row references from its producer'),
@@ -301,7 +302,7 @@ def _admitted(node) -> frozenset | None:
     if kind == 'SortOp':
         keys |= {'wide_body_refs'}
     if kind == 'AggregateOp':
-        keys = (keys - {'aggregates'}) | {'aggregate_names', 'integer_aggregate_blocks'}
+        keys = (keys - {'aggregates'}) | {'aggregate_names', 'integer_aggregate_blocks', 'aggregate_batch_rows'}
     if kind == 'RandomShuffleOp':
         keys |= {'shuffle_order_version'}
     if kind in TASK_KINDS:

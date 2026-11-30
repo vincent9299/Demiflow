@@ -13,6 +13,7 @@ from ..operator_llm.parser import load_prompt_pack
 
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
+from .aggregate import AggregateFnV2
 from .flow_contract import flow_api as _flow_api
 from .training import analyze_fit as _analyze_fit
 from . import flow_grouping as _flow_grouping
@@ -26,6 +27,7 @@ from demiflow.execution.executors import queue_flow as _queue_flow
 from ..operator_llm import packing as _prompt_packing
 from .datasink import Datasink
 from .plan import (
+    AggregateOp,
     AddColumnOp,
     AsyncMapOp,
     BatchMapOp,
@@ -52,7 +54,7 @@ from .plan import (
     validate_bound_signature,
     is_stream_operation,
 )
-from .sources import MaterializedSource, SourcePlan
+from .sources import LanceSource, MaterializedSource, RangeSource, SourcePlan
 from .native_options import parse_native_options
 from . import execution_contract as _actions
 from .execution_contract import normalize_batch_format as _batch_format
@@ -81,7 +83,7 @@ class Dataset:
     """A lazy source and immutable transformation plan.
 
     Source and transform methods build a plan; terminal actions such as
-    ``take``, ``take_all``, ``count``, ``materialize``, and ``write_*`` execute
+    ``take``, ``take_all``, ``materialize``, and ``write_*`` execute
     it. Multiple actions on the same non-materialized Dataset may execute the
     full upstream plan repeatedly, including external reads, Python callables,
     and Operator LLM requests. Use ``materialize()`` when computed rows must be
@@ -1992,10 +1994,12 @@ class Dataset:
         arguments = normalize_arguments('require_columns', 'action', dict(columns=columns, exact=exact))
         return self._executor.execute(_actions.RequireColumns(self._source, self._plan, arguments['columns'], exact))
 
-    @_flow_api('count', datasets=('self',), role='query', execution='action')
-    def count(self) -> int:
-        """Execute the lazy plan and count rows without returning row payloads."""
-        return self._executor.execute(_actions.Count(self._source, self._plan))
+    @_flow_api('count', datasets=('self',), version=2)
+    def count(self) -> Dataset:
+        """Declare an aggregate with one row and a single integer ``count`` field."""
+        from .aggregate import Count
+
+        return self.aggregate(Count(alias_name="count"))
 
     @_flow_api('collect_summary', datasets=('self',), role='query', execution='action')
     def collect_summary(self, *, max_rows: int, max_bytes: int = 65536) -> list[dict]:
@@ -2008,73 +2012,91 @@ class Dataset:
         normalize_arguments('collect_summary', 'action', dict(max_rows=max_rows, max_bytes=max_bytes))
         return self._executor.execute(_actions.CollectSummary(self._source, self._plan, max_rows, max_bytes))
 
-    def aggregate(self, *aggs: Any) -> Any:
-        """Aggregate values using mergeable functions; this is a terminal action."""
-        from .aggregate import AggregateFnV2
-        if not aggs:
-            raise ValueError("Dataset.aggregate requires at least one aggregation")
-        if any(not isinstance(aggregate, AggregateFnV2) for aggregate in aggs):
-            raise TypeError("Dataset.aggregate accepts demiflow AggregateFnV2 instances")
-        names = [aggregate.name for aggregate in aggs]
-        if len(names) != len(set(names)):
-            raise ValueError("Dataset.aggregate names must be unique")
-        return self._executor.execute(_actions.Aggregate(self._source, self._plan, aggs))
+    def aggregate(self, *aggs: AggregateFnV2) -> Dataset:
+        """Declare one result row with a field for each aggregation."""
+        return Dataset(self._source, self._plan.append(AggregateOp(aggs)), self._executor, self._stages)
+
+    def _static_columns(self) -> tuple[str, ...] | None:
+        names = None
+        if type(self._source) is RangeSource:
+            names = ("id",)
+        elif type(self._source) is LanceSource:
+            query = self._source.query
+            if query.projection:
+                names = tuple(name for name, _ in query.projection)
+            elif query.columns:
+                names = tuple(query.columns)
+        for operation in self._plan.operations:
+            kind = type(operation)
+            if kind is AggregateOp:
+                names = operation.names
+            elif kind is SelectColumnsOp:
+                names = tuple(operation.columns)
+            elif kind is DropColumnsOp and names is not None:
+                names = tuple(name for name in names if name not in operation.columns)
+            elif kind is RenameColumnsOp and names is not None:
+                mapping = operation.names
+                names = tuple(mapping.get(name, name) for name in names) if isinstance(mapping, Mapping) else tuple(mapping)
+            elif kind is AddColumnOp and names is not None:
+                if operation.column not in names:
+                    names = (*names, operation.column)
+            elif kind not in (FilterOp, LimitOp, RandomSampleOp, SortOp,
+                              RepartitionOp, RandomShuffleOp, RandomizeBlockOrderOp):
+                names = None
+        return names
 
     def _aggregate_columns(
-        self, aggregate_type: Any, on: str | Sequence[str] | None,
+        self, aggregate_type: type[AggregateFnV2], on: str | Sequence[str] | None,
         **kwargs: Any,
-    ) -> Any:
-        scalar = isinstance(on, str)
-        columns = [on] if scalar else (
-            list(on) if on is not None else self.columns()
-        )
-        if not columns:
-            return None
-        result = self.aggregate(*(
-            aggregate_type(column, **kwargs) for column in columns
-        ))
-        if scalar and result is not None:
-            return result[next(iter(result))]
-        return result
+    ) -> Dataset:
+        if on is None:
+            on = self._static_columns()
+            if on is None:
+                raise ValueError("Aggregate input columns are unknown. Pass explicit column names in on.")
+        columns = _columns(on, "Dataset aggregation")
+        return self.aggregate(*(aggregate_type(column, **kwargs) for column in columns))
 
     def sum(
         self, on: str | Sequence[str] | None = None,
         ignore_nulls: bool = True,
-    ) -> Any:
-        """Execute a terminal mergeable sum over one or more columns."""
+    ) -> Dataset:
+        """Declare a sum over one or more columns."""
         from .aggregate import Sum
         return self._aggregate_columns(Sum, on, ignore_nulls=ignore_nulls)
 
     def min(
         self, on: str | Sequence[str] | None = None,
         ignore_nulls: bool = True,
-    ) -> Any:
-        """Execute a terminal mergeable minimum over one or more columns."""
+    ) -> Dataset:
+        """Declare a minimum over one or more columns."""
         from .aggregate import Min
         return self._aggregate_columns(Min, on, ignore_nulls=ignore_nulls)
 
     def max(
         self, on: str | Sequence[str] | None = None,
         ignore_nulls: bool = True,
-    ) -> Any:
-        """Execute a terminal mergeable maximum over one or more columns."""
+    ) -> Dataset:
+        """Declare a maximum over one or more columns."""
         from .aggregate import Max
         return self._aggregate_columns(Max, on, ignore_nulls=ignore_nulls)
 
     def mean(
         self, on: str | Sequence[str] | None = None,
         ignore_nulls: bool = True,
-    ) -> Any:
-        """Execute a terminal mergeable arithmetic mean over one or more columns."""
+    ) -> Dataset:
+        """Declare an arithmetic mean over one or more columns."""
         from .aggregate import Mean
         return self._aggregate_columns(Mean, on, ignore_nulls=ignore_nulls)
 
     def std(
         self, on: str | Sequence[str] | None = None, ddof: int = 1,
         ignore_nulls: bool = True,
-    ) -> Any:
-        """Execute a terminal mergeable standard deviation with the requested delta degrees of freedom."""
+    ) -> Dataset:
+        """Declare a standard deviation with the requested delta degrees of freedom."""
         from .aggregate import Std
+
+        if type(ddof) is not int or ddof < 0:
+            raise ValueError("ddof must be a non-negative integer")
         return self._aggregate_columns(
             Std, on, ddof=ddof, ignore_nulls=ignore_nulls,
         )

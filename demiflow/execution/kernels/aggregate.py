@@ -22,15 +22,17 @@ def merge_partials(partials, *, spec, services):
         store=services.store, check_stop=services.check_stop)
 
 
-def aggregate_records(program, read_records, *, services, workspace, batch_eligible, node_empty=False):
+def aggregate_records(program, read_records, *, services, workspace, batch_eligible, node_empty=False,
+                      batch_rows=None):
     from demiflow.operators.aggregate import aggregate_records as accumulate
     def call_codec(function, *args, **kwargs):
         return function(*args,
             resident_bytes=stage_resident_bytes(getattr(services, 'assignment', None)),
             **kwargs)
+    native_rows = (services.constants.get('native_limits') or {}).get('batch_rows', batch_rows or 1)
     return accumulate(program, read_records, bounds=services.bounds,
         resident_bytes=stage_resident_bytes(getattr(services, 'assignment', None)),
-        batch_rows=(services.constants.get('native_limits') or {}).get('batch_rows', 1),
+        batch_rows=min(native_rows, batch_rows or native_rows),
         workspace=workspace, batch_eligible=batch_eligible, call_codec=call_codec, node_empty=node_empty)
 
 
@@ -103,7 +105,7 @@ def finish_aggregate(port, *, spec, services):
 
     values = aggregate_records(program.value, read_records, services=services, workspace=workspace,
                                batch_eligible=spec.configuration.get('integer_aggregate_blocks') is True,
-                               node_empty=True)
+                               node_empty=True, batch_rows=spec.configuration.get('aggregate_batch_rows'))
     services.check_stop()
     return _output_record(record_identity([RECORD_DOMAIN, occurrence, 'aggregate', 0]),
                           {'aggregate_index': 0}, values, 0, services, retained=reader)

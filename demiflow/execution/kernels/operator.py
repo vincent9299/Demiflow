@@ -328,7 +328,7 @@ class _SpoolPort:
                 if window is not None:
                     if 2 * ref.size_bytes + 4096 > window:
                         raise _err('BUDGET_EXCEEDED', 'shuffle input segment exceeds its reader subwindow')
-                    options['chunk_bytes'] = min(4096, max(1, window // 32))
+                    options['chunk_bytes'] = min(4096, self._services.bounds.max_row_bytes, max(1, window // 32))
                 data = b"".join(self._services.store.read(ref, max_bytes=ref.size_bytes, **options))
                 if window is not None:
                     state_codec.admit_spool_image(data, window)

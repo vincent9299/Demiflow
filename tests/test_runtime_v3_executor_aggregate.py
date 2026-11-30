@@ -15,8 +15,8 @@ def test_real_executor_aggregate_preserves_names_and_original_commit(tmp_path, i
         with _entry(tmp_path) as api:
             dataset = api.from_items(items)
             aggregates = (Sum('id'), Count(), Sum('id', alias_name='total id (sum)'))
-            result = dataset.aggregate(*aggregates)
-            assert result == expected
+            result = dataset.aggregate(*aggregates).take_all()
+            assert result == [expected]
             assert run.position == 1
             assert run.journal.execution_action('action-2') is None
             commits = run.journal.execution_commits('action-1')

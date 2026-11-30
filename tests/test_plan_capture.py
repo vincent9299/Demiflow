@@ -256,7 +256,7 @@ def test_stops_at_first_result_dependent_action(no_execution):
 def test_prerequisite_failure_and_no_action_are_not_success(no_execution):
     def entry():
         data.require(False, 'real prerequisite')
-        return data.range(1).count()
+        return data.range(1).count().take_all()
 
     with pytest.raises(ValueError, match='real prerequisite'):
         capture_pipeline(entry, {})
@@ -300,14 +300,14 @@ def test_readonly_location_lookup_keeps_duplicate_and_whole_document_validation(
 def test_swallowed_boundary_and_nested_capture_fail_closed(no_execution):
     def swallowed():
         try:
-            data.range(1).count()
+            data.range(1).count().take_all()
         except BaseException:
             pass
 
     with pytest.raises(DataflowError, match='swallowed'):
         capture_pipeline(swallowed, {})
     with pytest.raises(DataflowError, match='cannot nest'):
-        capture_pipeline(lambda: capture_pipeline(lambda: data.range(1).count(), {}), {})
+        capture_pipeline(lambda: capture_pipeline(lambda: data.range(1).count().take_all(), {}), {})
     assert current_capture() is None
 
 
@@ -317,7 +317,7 @@ def test_explicit_run_start_is_rejected_before_creation(tmp_path):
 
     def entry():
         with RunContext.start(target):
-            data.range(1).count()
+            data.range(1).count().take_all()
 
     with pytest.raises(DataflowError, match='explicit run'):
         capture_pipeline(entry, {})
@@ -365,4 +365,5 @@ def test_compile_callback_failure_resets_only_its_capture_scope(no_execution):
         capture_pipeline(lambda: data.range(1).take_all(), {}, on_compiled=callback)
     assert caught.value is failure
     assert current_capture() is None
-    assert capture_pipeline(lambda: data.range(1).count(), {}).kind == 'count'
+    result = capture_pipeline(lambda: data.range(1).count().take_all(), {})
+    assert result.kind == 'take_all' and kinds(result) == ['range', 'AggregateOp', 'take_all']

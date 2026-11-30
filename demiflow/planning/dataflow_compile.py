@@ -249,6 +249,9 @@ def compile_aggregate(operation, *, program_ref, bounds):
     from ..data.aggregate import Count, Sum
 
     profile = default_profile(operation, bounds=bounds, state="auto_json")
+    control = max(1, min(bounds.max_control_bytes, bounds.max_resident_bytes // 8))
+    memory = min(profile.requests["memory_bytes"], bounds.max_resident_bytes - control)
+    profile = replace(profile, requests={**profile.requests, "memory_bytes": memory})
     return KernelSpec(
         kind="AggregateOp", implementation_ref=program_ref,
         configuration={"aggregate_names": list(operation.names),
@@ -771,6 +774,14 @@ class _Capture:
                 continue
             kernel = compile_kernel_spec(operation, program_ref=None, bounds=self.bounds)
             semantic = _operation_semantic_facts(operation)
+            if kernel.kind == 'AggregateOp':
+                execution = self.request.execution
+                limits = execution.limits if execution.limits is not None else self.request.action.context.limits
+                batch_rows = limits['batch_rows']
+                batch_rows = min(batch_rows, execution.block_size or batch_rows,
+                                 execution.batch_rows or batch_rows)
+                kernel = replace(kernel, configuration={**_plain(kernel.configuration),
+                                 'aggregate_batch_rows': batch_rows})
             if kernel.kind == 'MapBatchesOp' and not kernel.configuration.get('batch_size'):
                 default_batch = self.defaults.map_batch_size
                 if default_batch is not None:
