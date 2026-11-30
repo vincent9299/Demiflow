@@ -14,6 +14,7 @@ from ..runtime.session import (
     SessionOptions,
     all_session_private_paths,
     host_private_read_paths,
+    is_session_contained_link,
     is_session_helper_symlink,
     list_session_agents,
     model_channel_readiness,
@@ -181,10 +182,16 @@ def is_client_helper_link(relative: Path, target: Path, executables: dict[str, s
     return is_session_helper_symlink(relative, target, executables)
 
 
+def is_client_contained_link(root: Path, link: Path) -> bool:
+    """Whether a link in a client's private state resolves inside that state, aliasing nothing outside it."""
+    return is_session_contained_link(root, link)
+
+
 __all__ = [
     'agent_settings',
     'execution_facts',
     'host_private_paths',
+    'is_client_contained_link',
     'is_client_helper_link',
     'provider_capabilities',
     'read_scope',

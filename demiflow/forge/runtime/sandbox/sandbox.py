@@ -109,6 +109,77 @@ def _contains(parent, path):
     return path == parent or Path(path).is_relative_to(parent)
 
 
+def link_resolves_inside(root, link):
+    """Whether the symbolic link `link` under `root` resolves to `root` or to a path under it.
+
+    The target and every link met on the way are followed as the kernel would, but only entries under `root`
+    are ever examined: an absolute target must spell `root` or a path under it, `..` may not climb above
+    `root`, and a chain longer than the kernel allows is refused. A remainder that does not exist yet is judged
+    by its spelling. Such a link aliases nothing outside `root`; pytest leaves them under TMPDIR, for example.
+    """
+    base = os.path.abspath(root)
+    prefixes = {base, os.path.realpath(base)}
+    parent = os.path.relpath(os.path.dirname(os.path.abspath(link)), base)
+    if parent == os.pardir or parent.startswith(os.pardir + os.sep):
+        return False
+    current = [] if parent == os.curdir else parent.split(os.sep)
+    pending = []  # components still to resolve, the next one last
+    hops = 0
+
+    def follow(path):
+        nonlocal current, hops
+        hops += 1
+        if hops > 40:
+            return False
+        try:
+            target = os.readlink(path)
+        except OSError:
+            return False
+        if os.path.isabs(target):
+            for prefix in prefixes:
+                if target == prefix or target.startswith(prefix.rstrip(os.sep) + os.sep):
+                    target = target[len(prefix):]
+                    break
+            else:
+                return False
+            current = []
+        pending.extend(reversed(target.split(os.sep)))
+        return True
+
+    if not follow(link):
+        return False
+    while pending:
+        part = pending.pop()
+        if part in ('', os.curdir):
+            continue
+        if part == os.pardir:
+            if not current:
+                return False
+            current.pop()
+            continue
+        try:
+            info = os.lstat(os.path.join(base, *current, part))
+        except (FileNotFoundError, NotADirectoryError):
+            current.append(part)
+            while pending:
+                part = pending.pop()
+                if part == os.pardir:
+                    if not current:
+                        return False
+                    current.pop()
+                elif part not in ('', os.curdir):
+                    current.append(part)
+            return True
+        except OSError:
+            return False
+        if stat.S_ISLNK(info.st_mode):
+            if not follow(os.path.join(base, *current, part)):
+                return False
+        else:
+            current.append(part)
+    return True
+
+
 def specification(spec, command, env, cwd):
     if platform.system() != 'Linux' or platform.machine() != 'x86_64':
         raise ValueError('The qualified development sandbox requires Linux x86-64')
@@ -213,6 +284,8 @@ def specification(spec, command, env, cwd):
                             if value != home and entry.name in {'.git', '.forge', 'AGENTS.md'}:
                                 raise ValueError('Writable tree contains protected development metadata')
                             info = entry.stat(follow_symlinks=False)
+                            if stat.S_ISLNK(info.st_mode) and value == home and link_resolves_inside(home, entry.path):
+                                continue
                             if stat.S_ISLNK(info.st_mode) or stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
                                 raise ValueError('Writable tree contains a link alias')
                             if stat.S_ISDIR(info.st_mode):

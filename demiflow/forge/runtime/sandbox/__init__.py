@@ -23,6 +23,7 @@ from .sandbox import (
     execution_identity,
     implementation_digest,
     launch_sandbox,
+    link_resolves_inside,
     specification,
 )
 from .sandbox_shims import SandboxShims, read_runtime_config
@@ -53,6 +54,7 @@ __all__ = [
     'implementation_digest',
     'launch_command',
     'launch_sandbox',
+    'link_resolves_inside',
     'local_channel',
     'model_channel_capabilities',
     'proxy_environment',

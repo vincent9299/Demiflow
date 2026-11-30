@@ -11,7 +11,7 @@ import time
 
 # The engine surface admits demiflow.agent_transport into the Workbench through this module only.
 from demiflow.agent_transport import strict_json
-from demiflow.forge.development import is_client_helper_link
+from demiflow.forge.development import is_client_contained_link, is_client_helper_link
 from demiflow.forge.project_io import plain_path, safe_path
 from demiflow.forge.schema import reject
 
@@ -119,7 +119,7 @@ def directory_bytes(root, *, entries=65536, deadline=None, provider_executables=
                     except FileNotFoundError:
                         continue
                     rel = link.relative_to(root)
-                    if not is_client_helper_link(rel, target, exe_map):
+                    if not (is_client_contained_link(root, link) or is_client_helper_link(rel, target, exe_map)):
                         reject('Unexpected link in private provider state: ' + str(rel)[:256])
                 total += max(info.st_size, info.st_blocks * 512)
                 if stat.S_ISDIR(info.st_mode):
