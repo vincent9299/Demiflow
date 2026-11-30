@@ -95,14 +95,14 @@ def test_registry_and_runtime_disagree_only_in_these_known_ways():
 
 def test_each_admitted_kind_is_pushed_in_at_most_one_way():
     admitted = [kind for kind, row in PREDICATES.items() if row['admitted']]
-    assert len(admitted) == 41
+    assert len(admitted) == 42
     for kind in admitted:
         row = PREDICATES[kind]
         assert row['row_call'] + row['batch_call'] + row['stream_group'] <= 1, kind
     # Finite-only kernels never take an incremental row or batch call.
     assert sorted(kind for kind in admitted if not (
         PREDICATES[kind]['row_call'] or PREDICATES[kind]['batch_call'] or PREDICATES[kind]['stream_group'])) == [
-        'AggregateOp', 'RandomShuffleOp', 'RandomizeBlockOrderOp', 'RepartitionOp', 'SortOp', 'aggregate',
+        'AggregateOp', 'RandomShuffleOp', 'RandomizeBlockOrderOp', 'RepartitionOp', 'SortOp', 'WriteOp', 'aggregate',
         'exclude_keys', 'groups', 'join', 'reduce', 'union']
     # A batch call always has an instance; task scope only applies to row calls.
     assert all(PREDICATES[kind]['needs_instance'] for kind in admitted if PREDICATES[kind]['batch_call'])

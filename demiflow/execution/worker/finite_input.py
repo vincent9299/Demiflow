@@ -1,3 +1,4 @@
+from demiflow.execution.exchange.dataflow_channels import finite_scope_members
 """Cooperative readers of original, authenticated finite input artifacts.
 
 Only immutable references and consumed frame ordinals enter the existing worker
@@ -279,48 +280,6 @@ def _fail(message):
     raise DataflowError('CORRUPT_ARTIFACT', message)
 
 
-def _json(raw):
-    try:
-        return json.loads(raw)
-    except (ValueError, UnicodeError) as exc:
-        raise DataflowError('CORRUPT_ARTIFACT', 'invalid finite input JSON') from exc
-
-
-def _scope(services, ref, spec, target, *, frame_call=None):
-    if spec.mode != 'finite_sealed' or target not in spec.consumer_partitions:
-        raise DataflowError('FENCED', 'finite input differs from assigned consumer')
-    if frame_call is None:
-        raw = b''.join(services.store.read(ref, max_bytes=services.bounds.max_control_bytes))
-        seal = _json(raw)
-    else:
-        raw = frame_call(read_document, ref, services.store, services.bounds,
-                         _maximum=services.bounds.max_control_bytes)
-        try:
-            seal = frame_call(decode_metadata, raw, services.bounds)
-        except (ValueError, UnicodeError) as exc:
-            raise DataflowError('CORRUPT_ARTIFACT', 'invalid finite input JSON') from exc
-    del raw
-    if (type(seal) is not dict or set(seal) != {
-            'schema', 'scope_id', 'generation', 'membership', 'producers', 'status'}
-            or seal['schema'] != 'demiflow.seal.v3' or seal['scope_id'] != spec.scope_id
-            or type(seal['generation']) is not int or seal['generation'] != spec.route_epoch
-            or seal['status'] != 'success' or type(seal['membership']) is not list
-            or seal['membership'] != sorted(spec.producer_partitions)
-            or type(seal['producers']) is not list
-            or len(seal['producers']) != len(spec.producer_partitions)):
-        raise DataflowError('FENCED', 'finite scope seal differs from physical membership')
-    members = []
-    for expected, member in zip(seal['membership'], seal['producers']):
-        if (type(member) is not dict or set(member) != {'partition_id','generation','status',
-                'last_sequence','manifest_ref'} or member['partition_id'] != expected
-                or type(member['generation']) is not int or member['generation'] != spec.route_epoch
-                or member['status'] != 'succeeded' or type(member['last_sequence']) is not int
-                or member['last_sequence'] < -1):
-            _fail('finite producer membership or completion differs from seal')
-        members.append(member)
-    return members
-
-
 def _records(services, ref, spec, *, target, total_rows, total_bytes, project=None, frame_call=None):
     """Yield selected rows only; still validate every producer frame and route."""
     declared, size = block_totals(services.store, ref, services.bounds, frame_call=frame_call)
@@ -433,7 +392,8 @@ def _records(services, ref, spec, *, target, total_rows, total_bytes, project=No
 def validate_finite_members(services, seal_ref, spec, *, target, frame_call=None):
     """Return bounded descriptors after every declared member was fully read."""
     entries = []
-    members = _scope(services, seal_ref, spec, target, frame_call=frame_call)
+    members = finite_scope_members(seal_ref, spec, target=target, store=services.store,
+                                   bounds=services.bounds, frame_call=frame_call)
     held_metadata = metadata_bytes((members, entries)) if frame_call is not None else 0
     def call(function, *args, _frame_retained=0, **kwargs):
         return frame_call(function, *args, _frame_retained=(
@@ -520,7 +480,8 @@ def _borrowed_records(services, entry, *, project=None, frame_call=None):
     def call(function, *args, _frame_retained=0, **kwargs):
         return frame_call(function, *args, _frame_retained=held + _frame_retained, **kwargs)
     scoped_call = call if frame_call is not None else None
-    members = _scope(services, entry['seal_ref'], spec, entry['target'], frame_call=scoped_call)
+    members = finite_scope_members(entry['seal_ref'], spec, target=entry['target'],
+                                   store=services.store, bounds=services.bounds, frame_call=scoped_call)
     if frame_call is not None:
         held = metadata_bytes((entry, members))
     member = next(m for m in members if m['partition_id'] == entry['producer'])

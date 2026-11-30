@@ -2120,6 +2120,24 @@ class Dataset:
         return self._executor.execute(_actions.WriteDatasink(self._source, self._plan, datasink, native))
 
     @_flow_api("write_table", datasets=("self",), effects=("write_table",), execution="action", version=2)
+    def write(self, target, *, mode: str, commit_scope: str = "whole",
+              request_policy: str | None = None) -> Dataset:
+        """Declare a write barrier and continue with its original Dataset rows."""
+        from .datasink import FileWriteTarget
+        from .plan import WriteOp
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+
+        if type(target) is not FileWriteTarget:
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Graph write requires a supported passive target declaration')
+        if type(mode) is not str or mode not in {"create", "append", "overwrite", "merge"}:
+            raise ValueError("unsupported Dataset.write mode")
+        if type(commit_scope) is not str or commit_scope not in {"batch", "whole"}:
+            raise ValueError("Dataset.write commit_scope must be batch or whole")
+        if request_policy is not None and (type(request_policy) is not str or not request_policy):
+            raise ValueError("Dataset.write request_policy must be a nonempty reference")
+        operation = WriteOp(target, mode, commit_scope, request_policy)
+        return Dataset(self._source, self._plan.append(operation), self._executor, self._stages)
+
     def write_lance(
         self, uri: str, *, expected_version: int | None = None,
         storage_options: Mapping[str, str] | None = None,

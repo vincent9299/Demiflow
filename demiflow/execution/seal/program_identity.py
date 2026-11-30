@@ -64,7 +64,10 @@ def _recipe_actor_relation(request, *, bounds):
     from demiflow.planning.dataflow_compile import expand_relational_inputs, expand_operation_inputs, _hash
     from demiflow.execution.operator_bindings.dataflow_model_factory import native_model_declaration
     if request.kind == 'take' and request.arguments.get('limit') == 0:
-        return {}
+        from demiflow.planning.dataflow_compile import _lower_request
+        request = _lower_request(request)
+        if not request.plan.operations and type(request.source).__name__ == 'ItemsSource' and not request.source.items:
+            return {}
     sources, operations, visiting, owners, retained = {}, {}, set(), {}, []
     next_index = 0
     def add(spec=None):

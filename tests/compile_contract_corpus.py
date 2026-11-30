@@ -279,6 +279,12 @@ def _aggregates():
                  for index, value in enumerate(values))
 
 
+def _whole_file_write(context, *, scope='whole'):
+    from demiflow.data import FileWriteTarget
+    target = FileWriteTarget('json', context.path('graph-write.jsonl'))
+    return context.rows().write(target, mode='overwrite', commit_scope=scope)
+
+
 def _lance_write_case(context, dataset):
     from demiflow.execution.contracts.dataflow import ActionProgram
     from demiflow.lance.model import LanceWriteSpec
@@ -467,6 +473,9 @@ CASES = {
     'resources_memory_too_small': lambda c: case(c.rows().map(identity, backend_options=_resources(memory_bytes=1024))),
     'resources_compute_pool': lambda c: case(c.rows().map(identity, backend_options={'ray': {'compute': {'kind': 'task_pool', 'size': 2}}})),
     # -- terminals ----------------------------------------------------------
+    'whole_file_write': lambda c: case(_whole_file_write(c)),
+    'whole_file_write_take_zero': lambda c: case(_whole_file_write(c).map(identity), 'take', {'limit': 0}),
+    'whole_file_write_unsupported_batch': lambda c: case(_whole_file_write(c, scope='batch')),
     'terminal_take_all': lambda c: case(c.rows().map(identity), 'take_all', {'max_rows': 1000, 'max_bytes': 65536}),
     'terminal_take_zero': lambda c: case(c.rows().map(identity), 'take', {'limit': 0}),
     'terminal_take_formatted': lambda c: case(c.rows().map(identity), 'take', {'limit': 2, 'format': 'default'}),
@@ -599,6 +608,8 @@ for _name, _build in _BUDGET_PLANS.items():
 
 # The real terminal methods under the production capture entry.
 CAPTURED = {
+    'whole_file_write': lambda c: _whole_file_write(c).map(identity).take_all(max_rows=4, max_bytes=65536),
+    'whole_file_write_take_zero': lambda c: _whole_file_write(c).map(identity).take(0),
     'take': lambda c: c.rows().map(identity).take(2),
     'take_zero': lambda c: c.rows().map(identity).take(0),
     'take_all': lambda c: c.rows().map(identity).take_all(max_rows=1_000_000, max_bytes=1024**3),

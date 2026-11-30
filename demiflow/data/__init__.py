@@ -40,6 +40,7 @@ __all__ = [
     "Datasource",
     "ReadTask",
     "Datasink",
+    "FileWriteTarget",
     "WriteResult",
     "AbsMax",
     "AggregateFnV2",
@@ -56,7 +57,7 @@ _EXPORTS = {
     **{name: (".training", name) for name in ("TrainingRecipe", "PredictorSpec", "FitRef", "ModelSelection")},
     **{name: (".dataset", name) for name in ("Dataset", "MaterializedDataset")},
     **{name: (".datasource", name) for name in ("BlockMetadata", "Datasource", "ReadTask")},
-    **{name: (".datasink", name) for name in ("Datasink", "WriteResult")},
+    **{name: (".datasink", name) for name in ("Datasink", "FileWriteTarget", "WriteResult")},
     **{name: (".aggregate", name) for name in (
         "AbsMax", "AggregateFnV2", "Count", "Max", "Mean", "Min", "Std", "Sum",
     )},

@@ -640,6 +640,12 @@ class DataflowExecution:
             hosts=self._services.hosts, bounds=self._bounds, policy=live_policy,
             scope_id=runtime_scope_id(physical.plan_id, self._attempt()))
         self._checkpoint = DataflowCheckpointCoordinator(self._action, physical, store=self._store)
+        barriers = tuple(node for node in graph.nodes
+                         if node.kernel.configuration.get('completion_barrier') == 'authenticated_finite_input')
+        if barriers:
+            from demiflow.execution.outputs.write_operator import GraphWriteService
+            writer = GraphWriteService(self, barriers, publication_bytes=publication_reservation.bytes)
+            self._services.journal_service.bind_graph_write(writer)
         if graph.jobs:
             from .fit import FitDependencies
             self._fit = FitDependencies(action=self._action, services=self._services, graph=graph,
@@ -746,7 +752,8 @@ class DataflowExecution:
             self._terminal_seen = pub["manifest"]["total_rows"]
             self._terminal.restore(pub, store=self._store)
             if (self._restore_image.cut.final or
-                    self._limit is not None and pub["manifest"]["total_rows"] >= self._limit):
+                    self._limit is not None and self._limit > 0
+                    and pub["manifest"]["total_rows"] >= self._limit):
                 self._started = True
                 self._set_result(self._restore_image)
                 return
@@ -863,7 +870,9 @@ class DataflowExecution:
         else:
             # A prepend cannot consume its live input until its finite prefix
             # has reached EOI. Admit that prefix's existing finite phase first.
-            needs_prefix = any(n.kernel.kind == 'StreamPrependOp' for n in self._graph.nodes)
+            needs_prefix = any(n.kernel.kind == 'StreamPrependOp'
+                or n.kernel.configuration.get('completion_barrier') == 'authenticated_finite_input'
+                for n in self._graph.nodes)
             self._phases = ((tuple(s.stage_id for s in stages),) if fits and prior is None and not needs_prefix and self._fit is None
                             else pack_finite_phases(self._physical, fits=phase_fits, prior=prior))
         # Preflight EVERY phase before business side effects.

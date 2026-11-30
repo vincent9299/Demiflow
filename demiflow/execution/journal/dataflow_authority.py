@@ -39,7 +39,7 @@ _EFFECT_KINDS = frozenset({"lookup", "reserve", "mark_sent", "confirm", "unknown
 
 _QUEUE_OPS = frozenset({"poll", "acquire", "finalize", "status", "search"})
 _NATIVE_OPS = frozenset({"lookup", "reserve", "reserve_http_retry", "response", "failed",
-                         "references", "media_references", "bind_membership", "stage_image", "offline_lookup", "stream_lance", "batch_membership"})
+                         "references", "media_references", "bind_membership", "stage_image", "offline_lookup", "stream_lance", "batch_membership", "write"})
 
 
 _MAX_SERVICE_WORKERS = 4
@@ -88,6 +88,7 @@ class DriverJournalService:
         self._native = None
         self._recovery_policy = None
         self._stream_lance = None
+        self._graph_write = None
         self._leases = {}
         self._worker_occurrences = {}
         self._native_action_id = None
@@ -158,6 +159,11 @@ class DriverJournalService:
     def bind_image_declarations(self, declarations):
         """Bind the sealed node image options before any worker is admitted."""
         self._image_declarations = declarations
+
+    def bind_graph_write(self, writer):
+        if writer.action is not self._action or self._graph_write is not None:
+            raise DataflowError('FENCED', 'Graph writer differs from the original action binding')
+        self._graph_write = writer
 
     def bind_stream_writer(self, writer) -> None:
         if writer.action is not self._action:
@@ -612,6 +618,10 @@ class DriverJournalService:
             raise DataflowError("INVALID_CONTRACT", "native request_key does not match the request")
         if command.operation == 'batch_membership':
             return batch_membership_request(self, command, request)
+        if command.operation == 'write':
+            if self._graph_write is None:
+                raise DataflowError('FENCED', 'Action declares no graph writer')
+            return self._graph_write.request(command, request, lease=lease)
         if command.operation == 'stream_lance':
             service = self._stream_lance
             if service is None:

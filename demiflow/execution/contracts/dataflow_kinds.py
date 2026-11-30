@@ -57,7 +57,7 @@ NATIVE_DECLARATION_ALIASES = MappingProxyType({
 NATIVE_DECLARATION_ONLY = frozenset({"cache", "run_stream"})
 
 # Kernel families. The kernel factory admits a kind that is in at least one.
-FAMILIES = ("unary", "batch", "model", "relational", "ordering", "aggregate", "stream_group")
+FAMILIES = ("unary", "batch", "model", "relational", "ordering", "aggregate", "stream_group", "write")
 ROLES = FAMILIES + (
     "instance",          # the operator kernel constructs and owns a callable instance
     "batch_instance",    # the instance is called with a batch
@@ -134,6 +134,10 @@ _RECORDS = (
           ("demiflow.planning.dataflow_compile:compile_aggregate",
            "demiflow.execution.kernels.aggregate:finish_aggregate", ("main",)),
           ("none", "pure", "cpu", False)),
+    _kind("WriteOp", TYPED, ("write", "finite_complete", "global_ordering"),
+          ("demiflow.planning.dataflow_compile:compile_write",
+           "demiflow.execution.outputs.write_operator:submit_write", ("main",)),
+          ("none", "journaled", "cpu", False)),
     _kind("prompt", NATIVE, ("model", "instance"), (_MODEL_COMPILE, _MODEL_KERNEL, ("main",)), ("adapter", "journaled", "remote_api", False)),
     _kind("embedding", NATIVE, ("model", "instance", "batch_instance", "batch_membership"), (_MODEL_COMPILE, _MODEL_KERNEL, ("main",)), ("adapter", "journaled", "remote_api", False)),
     _kind("agent", NATIVE, ("model", "instance"), (_MODEL_COMPILE, _MODEL_KERNEL, ("main",)), ("adapter", "journaled", "remote_api", False)),

@@ -723,3 +723,44 @@ def repartition_records(
                 close()
 
     return broadcast()
+
+
+def finite_scope_members(ref, spec, *, target, store, bounds, frame_call=None):
+    from demiflow.execution.contracts.record_codec import decode_metadata
+    from demiflow.execution.storage.streams import read_document
+
+    if spec.mode != 'finite_sealed' or target not in spec.consumer_partitions:
+        raise DataflowError('FENCED', 'finite input differs from assigned consumer')
+    if frame_call is None:
+        raw = b''.join(store.read(ref, max_bytes=bounds.max_control_bytes))
+        try:
+            seal = json.loads(raw)
+        except (ValueError, UnicodeError) as exc:
+            raise DataflowError('CORRUPT_ARTIFACT', 'invalid finite input JSON') from exc
+    else:
+        raw = frame_call(read_document, ref, store, bounds,
+                         _maximum=bounds.max_control_bytes)
+        try:
+            seal = frame_call(decode_metadata, raw, bounds)
+        except (ValueError, UnicodeError) as exc:
+            raise DataflowError('CORRUPT_ARTIFACT', 'invalid finite input JSON') from exc
+    del raw
+    if (type(seal) is not dict or set(seal) != {
+            'schema', 'scope_id', 'generation', 'membership', 'producers', 'status'}
+            or seal['schema'] != 'demiflow.seal.v3' or seal['scope_id'] != spec.scope_id
+            or type(seal['generation']) is not int or seal['generation'] != spec.route_epoch
+            or seal['status'] != 'success' or type(seal['membership']) is not list
+            or seal['membership'] != sorted(spec.producer_partitions)
+            or type(seal['producers']) is not list
+            or len(seal['producers']) != len(spec.producer_partitions)):
+        raise DataflowError('FENCED', 'finite scope seal differs from physical membership')
+    members = []
+    for expected, member in zip(seal['membership'], seal['producers']):
+        if (type(member) is not dict or set(member) != {'partition_id','generation','status',
+                'last_sequence','manifest_ref'} or member['partition_id'] != expected
+                or type(member['generation']) is not int or member['generation'] != spec.route_epoch
+                or member['status'] != 'succeeded' or type(member['last_sequence']) is not int
+                or member['last_sequence'] < -1):
+            raise DataflowError('CORRUPT_ARTIFACT', 'finite producer membership or completion differs from seal')
+        members.append(member)
+    return members

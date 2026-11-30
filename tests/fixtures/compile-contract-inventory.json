@@ -59,7 +59,8 @@
    "SqlSource",
    "StreamPrependOp",
    "Sum",
-   "UnionSource"
+   "UnionSource",
+   "WriteOp"
   ],
   "planning.legacy_traits": [
    "AddColumnOp",
@@ -221,6 +222,13 @@
     "execution/contracts/relational_region.py",
     "operators/relational.py",
     "planning/dataflow_relational_regions.py"
+   ],
+   "commit_scope": [
+    "execution/outputs/write_operator.py"
+   ],
+   "completion_barrier": [
+    "execution/action_driver/dataflow.py",
+    "planning/dataflow_compile.py"
    ],
    "concurrency": [
     "execution/journal/dataflow_model_observations.py",
@@ -399,6 +407,7 @@
     "execution/kernels/lance_keys.py",
     "execution/kernels/relational_region.py",
     "execution/operator_bindings/dataflow_models.py",
+    "execution/outputs/write_operator.py",
     "planning/dataflow_configuration.py"
    ],
    "on": [
@@ -1393,6 +1402,22 @@
    "stream_group": false,
    "task_scoped": false
   },
+  "WriteOp": {
+   "admitted": true,
+   "aggregate_finish": false,
+   "batch_call": false,
+   "input_finite_complete": true,
+   "input_global_ordering": true,
+   "layout_preserving": false,
+   "native_batch_membership": false,
+   "needs_instance": false,
+   "ordering_finish": false,
+   "row_call": false,
+   "row_call_uses_slot_instance": false,
+   "sealable_without_program_as_transform": true,
+   "stream_group": false,
+   "task_scoped": false
+  },
   "agent": {
    "admitted": true,
    "aggregate_finish": false,
@@ -2267,7 +2292,8 @@
    "RandomShuffleOp",
    "RandomizeBlockOrderOp",
    "RepartitionOp",
-   "SortOp"
+   "SortOp",
+   "WriteOp"
   ],
   "compiler.native_traits": {
    "agent": [
@@ -2401,7 +2427,8 @@
    "AggregateOp",
    "RandomShuffleOp",
    "RandomizeBlockOrderOp",
-   "SortOp"
+   "SortOp",
+   "WriteOp"
   ],
   "compiler.traits": {
    "AddColumnOp": [
@@ -2588,6 +2615,12 @@
     "adapter",
     "journaled",
     "io",
+    false
+   ],
+   "WriteOp": [
+    "none",
+    "journaled",
+    "cpu",
     false
    ]
   },
@@ -2809,6 +2842,13 @@
      "main"
     ],
     "kernel_symbol": "demiflow.execution.kernels.dataflow:invoke_unary"
+   },
+   "WriteOp": {
+    "compiler_symbol": "demiflow.planning.dataflow_compile:compile_write",
+    "inputs": [
+     "main"
+    ],
+    "kernel_symbol": "demiflow.execution.outputs.write_operator:submit_write"
    },
    "agent": {
     "compiler_symbol": "demiflow.planning.dataflow_models:build_model_factory",
@@ -3196,6 +3236,7 @@
    "StreamGroupBatchesOp",
    "StreamPrependOp",
    "VectorSearchOp",
+   "WriteOp",
    "agent",
    "aggregate",
    "document",
