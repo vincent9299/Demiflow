@@ -78,21 +78,6 @@ class ContextLimits:
 
 Limits = ContextLimits
 
-_DEVELOPER_EXECUTION_GUIDE = (
-    '## 开发运行与工程命令约定\n'
-    '- 首轮已内联当前项目概览、已登记入口、固定输入表契约、依赖与 SDK 索引，可直接定位目标文件动手开发，省去开局盲探命令。\n'
-    '- 直接使用 `PATH` 上的 `python` / `pytest` 运行业务测试（已配置业务 Python 时自动接通只读 `demiflow` SDK 与沙箱参数；未配置时勿盲搜宿主机解释器），统一使用 `demiflow forge` 子命令执行工程操作。\n'
-    '- 查询公开 SDK 契约优先执行 `demiflow forge context --root . --api SYM1 --api SYM2`（支持一次查多个符号及省略模块前缀，对 `Dataset.fit`、`ModelSelection.predict`、`Dataset.reduce_by_key`、`Dataset.map_prompt_async` 自动附带回调公开契约）；查看受控输入表结构与样本使用 `demiflow forge input --table <表路径> --root .`（或 `demiflow forge input inspect --root . --path <表路径>`）。\n'
-    '- **严禁全盘盲搜平台源码**（禁止对平台仓库做无目标全量 `grep`/`rg`/`find` 扫描或引用 `demiflow.execution.*` 等内部私有实现）；遇到公开 SDK 缺口请直接记录并报告。\n'
-    f'- 详细编写规范载于 `{GUIDE_RESOURCE}`（按需通过 `demiflow forge context --root . --topic rules|flow|operator|prompt|workflow` 查阅）。'
-)
-
-_READONLY_EXECUTION_GUIDE = (
-    '## 只读评审角色约定\n'
-    '- 当前处于独立只读评审上下文，无文件写入权限；请基于本轮候选事实、工程规则与评审指南核查代码与配置证据。\n'
-    '- 如需核实当前版本公开 SDK 签名与回调契约，可执行 `demiflow forge context --root . --api SYM1 --api SYM2`（禁止引用内部私有实现猜测公开契约）。'
-)
-
 
 def authoritative_source_paths(project):
     """Resolve authoritative AGENTS.md and explicit project source paths for a coding session."""
@@ -241,7 +226,6 @@ def assemble_context(
         parts.append(render_context(facts))
 
     if role == 'developer':
-        parts.append(_DEVELOPER_EXECUTION_GUIDE)
         parts.append(read_skill_text())
         authoring_rules, _ = guidance(topics=())
         rules_block = '## 核心开发条款速览（' + GUIDE_RESOURCE + '）\n' + '\n'.join(
@@ -250,7 +234,6 @@ def assemble_context(
         parts.append(rules_block)
         selected_guide_digest = GUIDE_DIGEST
     else:
-        parts.append(_READONLY_EXECUTION_GUIDE)
         all_rules, _ = guidance(topics=TOPICS)
         parts.append(
             '## Forge 工程条款（' + GUIDE_RESOURCE + '）\n'

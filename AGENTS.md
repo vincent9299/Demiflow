@@ -15,7 +15,7 @@
 历史：2026-11-08 曾要求主仓直接开发；该工作位置要求已被 2026-11-18 最新真人指令覆盖。产品目录及修改范围继续如下。
 
 - 产品代码范围为 `demiflow/workbench/`、`demiflow/forge/`。工作台公共进程支持在 `workbench/process.py`，Pipeline 运行管理在 `workbench/runs/`；Notebook、数据读取和开发对话不依赖 Pipeline 运行管理。
-- 必要配套范围包括 `demiflow/cli.py` 的入口装配、`pyproject.toml`/`MANIFEST.in` 的对应打包配置、相关测试、工作台/Forge 文档与 README、相关示例、`tools/forge_analysis/` 和 `integrations/coding-agent/demiflow-workspace/`。只改与当前交付直接相关的部分。
+- 必要配套范围包括 `demiflow/cli.py` 的入口装配、`pyproject.toml`/`MANIFEST.in` 的对应打包配置、相关测试、工作台/Forge 文档与 README、相关示例和 `tools/forge_analysis/`。只改与当前交付直接相关的部分。
 - 本类任务不得修改计算底座、算子、SDK 或 `demiflow/execution/` 引擎实现，也不覆盖其他任务的修改及 Git 暂存区。原项目 `.forge` 数据、Notebook 输出与开发历史保持。其他独立且明确授权的引擎任务按其自身范围执行。
 - 核心是满足用户原始意图；无关完善和重复检查不作为交付前置。自动唤起已由用户关闭，不自行恢复。
 

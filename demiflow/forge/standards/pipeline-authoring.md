@@ -8,17 +8,21 @@
 
 ### DF-02
 
-项目标准角色目录为 `flows/`、`operators/`、`prompts/`、`configs/`、`workflows/`。`notebooks/` 与 `data_tools/` 属于工作台数据页（Notebook 文档与数据工具），Forge 对其豁免、不作目录检查，但严格禁止依赖：Flow 与算子代码不得以任何方式导入这两个目录中的代码，静态接线也不得读取其中文件；需要共用的逻辑放到 `operators/` 或已声明的 B 类源码包。每条 Flow 在 `flows/` 定义一个明确入口并在 `workspace.json` 登记；多管线 DAG 编排声明（`format: "demiflow_workflow_v1"`）放在 `workflows/*.json`（可选在 `workspace.json` 的 `workflows` 列表登记，引用其他项目时只能写已注册项目名或工作区 ID，禁止写绝对路径）；共享代码算子放在 `operators/`；版本化的 Prompt 或 Agent 定义放在 `prompts/`；Flow 运行参数与业务/部署配置统一放在 `configs/`；用户探索与分析 Notebook 保留在 `notebooks/`（保留原有输出）。业务数据表与默认运行产物统一放在 `data/`（如 `data/<name>.lance`）；可读运行日志放在 `logs/`；Forge 平台内部状态（`.forge/state.json`、SDK 快照、检查报告、运行账本与锁）统一由 `.forge/` 管理（不进 Git，缺失时按当前环境自动重建）。`workspace.json` 仅保留项目可读清单（`name`、`entries` 及可选 `budgets`、`workflows`）。项目根目录保持整洁，只允许标准业务目录、`notebooks/`、`data_tools/`、`data/`、`logs/`、`docs/`、`tests/`、`runs/`、可选的 `pyproject.toml` 和经 Forge 校验的 `packages/`，以及隐藏目录，不散落非规范顶层目录、业务配置（`*.json`/`*.yaml`）、Notebook（`*.ipynb`）、运行脚本（`*.py`）或压缩归档包；`flows/`、`operators/`、`configs/`、`prompts/` 仅保留活跃入口、已声明复用模块或有效引用文件；废弃非数据文件应直接删除清理，切勿转存或打包（`.tar.gz`/`.zip`）到 `docs/`（`docs/` 仅存放可读文档与验收证据），而业务数据（`data/`、`runs/`）与 Notebook（`notebooks/*.ipynb`）始终保留。项目源码必须**自包含且仅依赖 DemiFlow 公开 SDK**：`flows/`、`operators/` 仅允许依赖 Python 标准库、项目环境中的第三方包、Forge 核验过的已声明源码包、DemiFlow 公开 API（如 `demiflow.data`、`demiflow.objects`、`demiflow.operator_llm`、`demiflow.agent`、`demiflow.execution` 公开门面）及本项目自身模块，**严禁导入 `demiflow.execution.<内部子模块>` 等平台内部实现，严禁跨项目 `import` 其他业务项目的源码目录**。
+**目录角色**：项目标准角色目录为 `flows/`、`operators/`、`prompts/`、`configs/`、`workflows/`。每条 Flow 在 `flows/` 定义一个明确入口并在 `workspace.json` 登记；多管线 DAG 编排声明（`format: "demiflow_workflow_v1"`）放在 `workflows/*.json`（可选在 `workspace.json` 的 `workflows` 列表登记；引用其他项目写对方项目的名称，即对方 `workspace.json` 里的 `name`，重名时用工作区 ID，不写路径）；共享代码算子放在 `operators/`；版本化的 Prompt 或 Agent 定义放在 `prompts/`；Flow 运行参数与业务/部署配置统一放在 `configs/`。业务数据表与默认运行产物统一放在 `data/`（如 `data/<name>.lance`）；可读运行日志放在 `logs/`；Forge 平台内部状态（`.forge/state.json`、SDK 快照、检查报告、运行账本与锁）统一由 `.forge/` 管理（不进 Git，缺失时按当前环境自动重建）。`workspace.json` 仅保留项目可读清单（`name`、`entries` 及可选 `budgets`、`workflows`）。
+
+**工作台数据页目录**：`notebooks/` 与 `data_tools/` 属于工作台数据页（Notebook 文档与数据工具），Forge 对其豁免、不作目录检查，但严格禁止依赖：Flow 与算子代码不得以任何方式导入这两个目录中的代码，静态接线也不得读取其中文件；需要共用的逻辑放到 `operators/` 或已声明的 B 类源码包。用户探索与分析 Notebook 保留在 `notebooks/`（保留原有输出）。
+
+**根目录整洁**：项目根目录保持整洁，只允许标准业务目录、`notebooks/`、`data_tools/`、`data/`、`logs/`、`docs/`、`tests/`、`runs/`、可选的 `pyproject.toml` 和经 Forge 校验的 `packages/`，以及隐藏目录，不散落非规范顶层目录、业务配置（`*.json`/`*.yaml`）、Notebook（`*.ipynb`）、运行脚本（`*.py`）或压缩归档包；`flows/`、`operators/`、`configs/`、`prompts/` 仅保留活跃入口、已声明复用模块或有效引用文件；废弃非数据文件应直接删除清理，切勿转存或打包（`.tar.gz`/`.zip`）到 `docs/`（`docs/` 仅存放可读文档与验收证据），而业务数据（`data/`、`runs/`）与 Notebook（`notebooks/*.ipynb`）始终保留。
+
+**源码依赖边界**：项目源码必须**自包含且仅依赖 DemiFlow 公开 SDK**：`flows/`、`operators/` 仅允许依赖 Python 标准库、项目环境中的第三方包、Forge 核验过的已声明源码包、DemiFlow 公开 API（如 `demiflow.data`、`demiflow.objects`、`demiflow.operator_llm`、`demiflow.agent`、`demiflow.execution` 公开门面）及本项目自身模块，**严禁导入 `demiflow.execution.<内部子模块>` 等平台内部实现，严禁跨项目 `import` 其他业务项目的源码目录**。
 
 **项目依赖声明（`pyproject.toml` 与 `packages/`）**：项目以根目录 `pyproject.toml` 为唯一依赖声明——`[project].dependencies` 声明安装到项目显式 Python 的 A 类分发包，`[tool.demiflow.packages]` 声明 B 类只读外部源码包（`vendored` 置于 `packages/<包名>`，`local_ref` 指向当前沙箱可读的非敏感外部绝对包目录；A 类与 B 类各自按声明生效，不要求空 `[tool.demiflow.packages]` 表）。B 类包必须具备合法顶层包名和 `__init__.py`，仅接纳合规 `.py` 源码（忽略正常 `__pycache__`，拒绝软链、权重、数据、归档、二进制及反向导入项目角色目录或 `demiflow`），受单文件 512 KiB、单包 256 文件 / 8 MiB、单项目 16 包 / 512 文件 / 16 MiB 上限约束。使用 `demiflow forge dep vendor / remove / list / verify / install` 管理依赖，`packages/` 目录由 Forge 沙箱守护只读，业务代码按普通 `import <包名>` 导入已声明包。
 
-**参数文件写法（`configs/*.json`）**：直接采用扁平 JSON 键值——输入 Lance 表写 `{"uri": "data/in.lance", "version": 3}`（`version` 可选；项目内写相对路径，外部只读表写绝对路径）；输出 Lance 表写 `{"kind": "output", "uri": "data/out.lance"}`（落在项目 `data/` 下，`mode` 默认 `create`）；本地对象/图片目录直接传规范路径。
+**参数文件写法（`configs/*.json`）**：直接采用扁平 JSON 键值——输入 Lance 表写 `{"uri": "data/in.lance", "version": 3}`（`version` 可选；项目内写相对路径，外部只读表写绝对路径）；输出 Lance 表写 `{"kind": "output", "uri": "data/out.lance"}`（落在项目 `data/` 下，`mode` 默认 `create`）；本地对象/图片目录直接传规范路径。平台如何解析这些写法、Flow 实际收到什么，见 DF-08。
 
 **项目运行环境变量自闭环（`.env` / `.env.example`）**：业务运行所需的外部服务密钥与环境变量归属项目空间本身——Prompt 中只通过 `api_key_env` / `base_url_env` 声明变量名；项目根目录维护入库模板 `.env.example`（完整列出所有声明变量名、值为空，严禁填写真实密钥）与本地实际配置文件 `.env`（由 `.gitignore` 排除、不进源码快照与评审材料、不对开发 Agent 开放写权限）。独立运行时按标准加载项目 `.env` 启动；工作台启动作业时按本规范从项目 `.env` 读取并按声明白名单注入执行子进程。
 
-源码目录中的文件和项目声明中已登记的入口分别计数。准备交付的入口显式绑定实际使用的参数。
-
-在模块顶层用 `__demiflow_operators__ = ["normalize"]` 声明可复用的算子函数或可调用的 Actor。尚未接入 Flow 的算子也可声明。用 docstring 说明用途、输入和返回值。
+**入口与算子声明**：源码目录中的文件和项目声明中已登记的入口分别计数。准备交付的入口显式绑定实际使用的参数。在模块顶层用 `__demiflow_operators__ = ["normalize"]` 声明可复用的算子函数或可调用的 Actor。尚未接入 Flow 的算子也可声明。用 docstring 说明用途、输入和返回值。
 
 ### DF-03
 
@@ -42,11 +46,53 @@ Flow 显式选择本次使用的上游产物、Prompt 和业务要求的版本�
 
 模型、模板输入和输出约束归原生 Prompt 或 Agent 定义所有。调用 Flow 显式引用具名定义。业务参数、算子参数和部署配置按其实际作用域传递。
 
+### DF-08
+
+Flow 不读取参数文件，也不直接处理数据。平台先把参数文件解析成 `run()` 的入参，再在解析阶段执行一次 `run()` 生成执行计划，最后由引擎按计划运行。编写 Flow 时按这个机制使用参数。
+
+**参数绑定**：平台读取入口绑定的参数文件，逐项识别下列写法并校验，校验不通过直接拒绝，不会调用 `run()`。`run()` 收到的是解析结果，不是参数文件原文：
+
+| 参数文件里写 | 平台做什么 | `run()` 收到 |
+|---|---|---|
+| 输入表 `{"uri": "data/in.lance", "version": 3}` | 项目内写相对路径、按项目根目录解析，外部只读表写绝对路径；读取表元数据并固定版本（未写 `version` 时固定为解析当时的版本） | `{"uri": "<绝对路径>", "version": <整数>}` |
+| 已登记的表 `{"kind": "table", "alias": "<表名>"}` | 解析为登记的位置与固定版本，并核对表结构和行数未变 | `{"uri": "<绝对路径>", "version": <整数>}` |
+| 输出表 `{"kind": "output", "uri": "data/out.lance"}` | 必须写相对路径，解析后须位于项目 `data/` 下且为 `.lance` 表；同一目标只能声明一次；`mode` 取 `create`（默认）、`overwrite`（须给 `expected_version`）或 `checkpoint` | `{"uri": "<绝对路径>", "mode": "…", "expected_version": …}` |
+| 写到已登记的可写位置 `{"kind": "output", "location_id": "<位置>", "relative_uri": "out.lance"}` | 位置须允许写入且允许该写入方式，路径须为 `.lance` 表 | `{"uri": "<绝对路径>", …}` |
+| 已登记位置 `{"kind": "location", "location_id": "<位置>"}` | 解析为该位置的根目录 | 绝对路径字符串 |
+| 其他值（字符串、数字、布尔、普通对象、列表） | 原样传入；嵌套在对象和列表中的上述写法同样会被解析 | 原值 |
+
+编排节点用 `$from` 引用的上游产物，同样以解析后的表引用传入。
+
+**解析阶段**：解析执行计划时（工作台“解析执行计划”、准备运行），平台在项目根目录的只读沙箱中执行一次 `run()`：Dataset 上的读表、转换、模型节点和写表只被记录为计划步骤，不处理数据；`run()` 中的其他 Python 代码按解析后的入参执行。此阶段不能写文件、联网或启动进程；接线代码可以读取 `configs/` 等项目源码文件，不得读取 `data/`、`runs/`、`logs/` 等数据目录以及 `notebooks/`、`data_tools/`；运行时的值不能用来改变接线拓扑（`FL-07`）。接线层只支持公开 `demiflow` API 和对参数、配置的纯 Python 处理（`if`/`raise`、`and`/`or`、`in`/`not in`、算术、静态推导式、纯内置函数及 `dict`/`str` 只读方法）。只拒绝非法参数时直接 `if ...: raise`；需要在静态构图检查中保留、到运行时再判断的闸门用 `demiflow.data.require(condition, message)`。
+
+**写表与声明对应**：准备运行时，平台把计划中的写表步骤与参数文件声明的输出逐一核对，每个声明的输出必须恰好有一个写表步骤写到它的 `uri`；受管运行写 Lance 表须给出显式 `schema`。
+
+**运行阶段**：引擎按计划执行，算子运行时的当前目录不保证是项目根目录，普通字符串里的相对路径在解析阶段和运行阶段可能指向不同位置。需要平台负责位置、版本或权限的读写，一律用上表的写法声明。
+
+编写要求：
+- 直接把收到的 `uri`、`version` 交给 `data.read_lance` / `write_lance`，不要拼接、改写或转换为相对路径，也不要用 `__file__` 或当前目录拼接数据路径。
+- 不要重复平台已负责的检查（位置是否在 `data/` 下、是否为 `.lance`、版本是否存在）。例如 `output["uri"].startswith("data/")` 在解析和运行时永远不成立。
+- 参数检查只写业务约束：版本是否固定、取值范围、分母或行数、参数组合是否合法。
+- 测试 Flow 时按上表的解析后形状构造入参，不要直接拿参数文件原文调用 `run()`。
+
 ### 建议与示例
 
-最小接线示例：从 `demiflow.data` 导入 `from_items`，在 Flow 入口返回 `from_items([{'id': 1}]).count()`。需要筛选时把业务判断写成普通谓词，在 Flow 中用 Dataset.filter 接入。具体签名与关联回调公开契约取自 `demiflow forge context --root . --api SYM1 --api SYM2` 查询（查询 `Dataset.fit`、`ModelSelection.predict`、`Dataset.reduce_by_key`、`Dataset.map_prompt_async` 等符号会自动附带回调契约），禁止全盘盲搜平台源码。
+最小接线示例：从 `demiflow.data` 导入 `from_items`，在 Flow 入口返回 `from_items([{'id': 1}]).count()`。需要筛选时把业务判断写成普通谓词，在 Flow 中用 Dataset.filter 接入。具体签名与关联回调公开契约取自 `demiflow forge context --root . --api SYM1 --api SYM2` 查询（带回调的接口会自动附带相关契约），禁止全盘盲搜平台源码。
 
 现有项目先核对入口职责、参数、实际输入输出（可用 `demiflow forge input --table <表路径> --root .` 查看输入表 Schema 与有界样本）及相关测试。改动公开契约时同步维护已有说明。需求与平台约束冲突时说明冲突点。遇到当前 SDK 缺失的能力，记录所缺能力及证据，切勿导入 `demiflow.execution.*` 等内部模块绕过。平台工程契约的 FE-01 至 FE-07 给出编排、职责、资源与交付依据。
+
+**诊断编号对照**：检查结果里的编号分两类：本指南的条款与门禁，以及平台工程规则（`demiflow.forge.engineering`）。平台工程规则的具体要求以诊断说明文字为准，按说明修改即可。
+
+| 编号 | 出处 | 含义 |
+|---|---|---|
+| `DF-01`～`DF-08` | 本指南条款 | 开发规则；整项目卫生检查多数按 `DF-02` 报告 |
+| `OP-L1`、`OP-L2`、`OP-O1`、`OP-O2`、`OP-S1`、`OP-P1`、`OP-E1` | 本指南 DF-03 | 算子自包含与语义门禁，按 `DF-02` 报告，说明里标注具体编号 |
+| `WF-01`～`WF-07` | 本指南 workflow 节 | 编排声明检查 |
+| `FE-01`～`FE-07` | 平台工程规则 | 工程契约总则：平台事实、编排职责、模型边界、执行与交付 |
+| `FL-01`～`FL-10` | 平台工程规则 | Flow 接线静态检查：入口与来源、平台调用、参数绑定、字段与结构、完整接线、原生执行限制 |
+| `OP-01`～`OP-08` | 平台工程规则 | 算子静态检查：定义与依赖、调用协议、端口声明、外部效果、实现归属、生命周期与资源 |
+| `EX-01`～`EX-10` | 平台工程规则 | 受管运行的准入与执行：封存源码与参数、固定输入版本、声明的输出目标 |
+| `UC-01`～`UC-18` | 平台工程规则 | 平台通用算子的能力与契约 |
 
 ## flow
 
@@ -72,7 +118,7 @@ CLI、可选 Notebook 和后台使用同一入口、同一份实际参数。参�
 
 ### DF-06
 
-异步并发、资源、失败与清理由原生节点协议表达。有状态算子的初始化、消费和关闭要符合 Actor 生命周期；错误处理保留真实失败原因。普通算子不自建执行器、调度器或表级提交协议。
+异步并发、资源、失败与清理由原生节点协议表达。有状态算子的初始化、消费和关闭要符合 Actor 生命周期；错误处理保留真实失败原因。普通算子不自建执行器、调度器或表级提交协议。行算子只做纯计算，只依赖纯计算与数据处理库（如 `json`、`hashlib`、`math`、`re`、`html`、`io`、`pathlib`、`typing`、`pyarrow`、`PIL`、`torch`）；模型、网络、表写入、服务、进程和调度不藏在计算节点里，不导入 `os`、`time`、`subprocess`、`socket`、`urllib`、`requests`、`shutil` 等宿主副作用模块（违反时检查报 `OP-05`）。
 
 ### 建议与示例
 
@@ -114,7 +160,7 @@ CLI、可选 Notebook 和后台使用同一入口、同一份实际参数。参�
 }
 ```
 
-`projects` 将别名映射到宿主登记的逻辑项目名或工作区 ID。省略节点的 `project` 表示当前项目。跨项目前可运行 `demiflow forge projects --root .` 核对宿主登记的目标项目和入口。独立 Forge 检查本地声明时会列出待宿主核实的外部项目。输入声明支持 `type`、`required`、`default`、`description`，类型可选 string、integer、number、boolean、object、array、any。用 `{"$input":"scale"}` 引用已声明输入，这个对象只放一个键。
+`projects` 将别名映射到对方项目的名称（对方 `workspace.json` 里的 `name`，重名时用工作区 ID），不写路径；别名只是节点使用的简称，可以与项目名相同。省略节点的 `project` 表示当前项目。跨项目前可运行 `demiflow forge projects --root .` 核对宿主登记的目标项目和入口。独立 Forge 检查本地声明时会列出待宿主核实的外部项目。输入声明支持 `type`、`required`、`default`、`description`，类型可选 string、integer、number、boolean、object、array、any。用 `{"$input":"scale"}` 引用已声明输入，这个对象只放一个键。
 
 训练和预测优先按公开 Dataset 契约接线。`Dataset.fit(recipe=TrainingRecipe(...))` 把训练交给项目的 trainer，回调上报各步权重文件。图内用 `checkpoints.select(...).predict(on=holdout)` 选择模型并预测，业务推理由 `PredictorSpec` 描述。拆成多个 Flow 时，通过编排引用训练交付的模型及上游提交的表版本，保留模型身份和数据来源。
 

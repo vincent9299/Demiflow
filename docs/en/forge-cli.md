@@ -1,5 +1,7 @@
 # Forge and the Workbench
 
+When you use a separate Python environment or controlled source packages, see [Project dependencies](../forge-project-dependencies.md) (Chinese).
+
 - **Forge** is the command-line tool: inside a project directory it creates standard files, answers questions about the current SDK, runs static checks and registers runnable entries. People and coding agents use the same commands.
 - **The Workbench** is the browser interface: it opens the same project directory, shows the graph of a Flow, tables and run records, and runs Flows when authorized.
 
@@ -64,7 +66,7 @@ After a successful registration the entry appears in the pipeline list of the Wo
 | `operators/` | Operators: plain functions or classes |
 | `prompts/` | Prompt definitions |
 | `configs/` | Flow parameters and business configuration |
-| `data_tools/`, `notebooks/` | Data tools and notebooks |
+| `data_tools/`, `notebooks/` | Data tools and notebooks of the Workbench data page; Forge exempts them from the directory check, and Flow and operator code may not import their code |
 | `data/` | Tables and run outputs |
 | `logs/` | Run logs |
 
@@ -174,3 +176,15 @@ Managed runs put extra requirements on a Flow; when they are not met, `prepare` 
 - Forge's check and registration are not a sandbox: code executed directly with Python, bypassing Forge, is not constrained by them.
 - A check report is not permission to run; before a run the platform verifies again that source, configuration and data versions still match what was checked.
 - The Workbench is a single-machine service for local access or access through SSH forwarding, not a multi-tenant public service.
+
+## Restricted standalone development
+
+`demiflow forge develop --root PROJECT --state-dir STATE --python PYTHON --goal TASK` starts the native author in the Forge development sandbox by default. STATE is a private turn directory outside the project; resuming uses the same directory and configuration. Ordinary external reference directories are read with the host account's read permissions, and the sandbox protects private locations. To narrow the scope, repeat `--read-root DIR`: the author may then read the project, these directories and registered read-only locations. The same read scope applies to verifying and fetching declared external packages.
+
+When the work needs model inference, the host supplies a fixed model and credential source through `--model-config FILE` or `DEMIFLOW_FORGE_MODEL_CONFIG`. An example configuration for Codex:
+
+```json
+{"providers":{"codex":{"model":"MODEL","base_url":"https://provider.example/v1","credential_env":"PROJECT_MODEL_KEY"}}}
+```
+
+A DeepSeek configuration also needs the verified `executable`, `node` and `version`. The author and the independent review each use the turn's own model channel, and the host keeps the credentials. Offline tools can use `--executable PATH --no-review`. Choose `--mode trusted_local` only when local host permissions have been explicitly authorized.
