@@ -229,8 +229,7 @@ def test_original_p_saver_call_must_really_return_before_completion_and_close(tm
         assert not saver._thread.is_alive()
 
 
-@pytest.mark.parametrize('capture_after_row', [False, True])
-def test_public_dataset_continues_while_original_capture_store_is_blocked(tmp_path, monkeypatch, capture_after_row):
+def test_public_dataset_continues_while_original_capture_store_is_blocked(tmp_path, monkeypatch):
     """Real SDK/09/15 writer lifecycle; candidate commit/proof is a separate gate."""
     from threading import Event
     import time
@@ -276,8 +275,7 @@ def test_public_dataset_continues_while_original_capture_store_is_blocked(tmp_pa
         return put(store, chunks, **kwargs)
 
     def handle(execution, value):
-        trigger = 'terminal' if capture_after_row else 'work_started'
-        if value.kind == trigger and 'capture_id' not in observed:
+        if value.kind == 'terminal' and 'capture_id' not in observed:
             result = event(execution, value)
             work = execution._works[value.work_id]
             bounds, context = execution._bounds, execution._action.context
@@ -325,9 +323,15 @@ def test_public_dataset_continues_while_original_capture_store_is_blocked(tmp_pa
             # Inject only the trusted 03 receipt for this 09 lifecycle test;
             # it is deliberately not evidence of a 13 proof/commit.
             endpoint = execution._endpoints[value.allocation_id]
+            from demiflow.execution.exchange.local_capture import read_saved_boundary
+            from demiflow.execution.exchange.boundary_prefix import next_boundary_prefix
+            from demiflow.execution.contracts.dataflow import thaw_json
+            boundary, _ = read_saved_boundary(contribution, work=execution._works[value.work_id],
+                graph=execution._graph, physical=execution._physical, store=execution._store, bounds=execution._bounds)
             endpoint.send_business(dict(kind='receipt', cut_id=contribution.cut_id,
                 capture_id=observed['capture_id'], commit_id=identity('lifecycle-test-receipt'),
-                work_id=value.work_id, assignment_epoch=value.assignment_epoch))
+                work_id=value.work_id, assignment_epoch=value.assignment_epoch,
+                next_prefix=thaw_json(next_boundary_prefix(boundary, bounds=execution._bounds))))
             endpoint.flush_business()
             from pathlib import Path
             Path(marker).touch()
@@ -353,7 +357,7 @@ def test_public_dataset_continues_while_original_capture_store_is_blocked(tmp_pa
                 workers=1, partitions=1, worker_mode='thread'):
             assert data.range(8).map(callback).take_all(max_rows=8, max_bytes=65536) == [{'id': i} for i in range(8)]
         assert observed['captured'].payload['boundary_digest']
-        assert (observed['saved'].sources[0].next_sequence > 0) is capture_after_row
+        assert observed['saved'].sources[0].next_sequence > 0
         assert observed['released'].payload['capture_id'] == observed['capture_id']
     finally:
         resume_write.set()

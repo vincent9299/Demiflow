@@ -66,6 +66,8 @@ class WorkerGraphRunner:
         self._unconfirmed_bytes = 0
         self._cut_credit = {}
         self._publication_overlap = False
+        self._async_capture = False
+        self._source_checkpoint_paused = False
         self._park_requested = False
         self._park_finish_pending = False
         self._idle_sent = False
@@ -107,6 +109,21 @@ class WorkerGraphRunner:
         self._checkpoint_output_blocks = {}
         self._checkpoint_prefix = {'inputs': [], 'outputs': [], 'output_positions': []}
         self._checkpoint_metadata_bytes = 0
+        self._restored_checkpoint_gaps = ()
+        boundary = getattr(executor, '_restored_boundary', None)
+        if boundary is not None:
+            from demiflow.execution.exchange.boundary_prefix import next_boundary_prefix
+            for item in boundary['inputs']:
+                if item['stream']['kind'] == 'edge':
+                    key = item['stream']['edge_id'], item['stream']['producer_partition']
+                    self._checkpoint_input_blocks[key] = {block['delivery_id']: block
+                                                          for block in item['coverage']['blocks']}
+            for output in boundary['outputs']:
+                for item in output['blocks']:
+                    self._checkpoint_output_blocks.setdefault(item['stream']['edge_id'], {})[
+                        item['block']['delivery_id']] = item
+            self._restored_checkpoint_gaps = boundary['gaps']
+            self.install_checkpoint_prefix(next_boundary_prefix(boundary, bounds=self.bounds))
         self._terminal_delivery_sequence = 0
         physical = executor._physical
         from demiflow.planning.dataflow_place import batch_carrier
@@ -823,11 +840,13 @@ class WorkerGraphRunner:
                                              if key in self._consumed_deliveries}
                 self._idle_sent = False
             elif kind in ('pause', 'park'):
+                self._source_checkpoint_paused = False
                 self._park_requested = kind == 'park'
                 self._paused = True
                 self._checkpoint_wait_requested = True
                 self._idle_sent = False
             elif kind == 'resume':
+                self._source_checkpoint_paused = False
                 if 'durable_peers_live' in command:
                     live = command['durable_peers_live']
                     if type(live) is not bool or live and self._park_mode:
@@ -995,7 +1014,7 @@ class WorkerGraphRunner:
                 scan.close()
                 self._join_probe = None
                 return False
-        rows = self._source_quantum if self._publication_overlap else self._source_quantum - self._source_rows_since_cut
+        rows = self._source_quantum if self._source_overlap else self._source_quantum - self._source_rows_since_cut
         size = self.bounds.max_batch_bytes
         if credit is not None:
             available = credit['bytes'] - self._unconfirmed_bytes
@@ -1029,7 +1048,8 @@ class WorkerGraphRunner:
             self._source_rows_since_cut += count
             self._unconfirmed_rows += count
             self._unconfirmed_bytes += charged
-        if not self._publication_overlap and self._source_rows_since_cut >= self._source_quantum:
+        if not self._source_overlap and self._source_rows_since_cut >= self._source_quantum:
+            self._source_checkpoint_paused = True
             self._paused = True
             self._flush_metrics()
         return True
@@ -1040,7 +1060,7 @@ class WorkerGraphRunner:
         if credit is not None:
             rows = min(rows, credit['rows'] - self._unconfirmed_rows)
             size = min(size, credit['bytes'] - self._unconfirmed_bytes)
-        if not self._publication_overlap:
+        if not self._source_overlap:
             rows = min(rows, self._source_quantum - self._source_rows_since_cut)
         batch = self._batch_source.next_arrow_batch(rows, size)
         if batch is None:
@@ -1065,7 +1085,8 @@ class WorkerGraphRunner:
         self._source_rows_since_cut += count
         self._unconfirmed_rows += count
         self._unconfirmed_bytes += batch.nbytes
-        if not self._publication_overlap and self._source_rows_since_cut >= self._source_quantum:
+        if not self._source_overlap and self._source_rows_since_cut >= self._source_quantum:
+            self._source_checkpoint_paused = True
             self._paused = True
             self._flush_metrics()
 
@@ -1132,6 +1153,21 @@ class WorkerGraphRunner:
             self._frame_call(admit_workspace, 0, self.bounds)
             return result
 
+    @property
+    def _source_overlap(self):
+        return self._publication_overlap or self._async_capture
+
+    def captured_progress(self):
+        """A fixed candidate allows progress within the unchanged hard credit."""
+        with self._condition:
+            self._async_capture = True
+            if (self._source_checkpoint_paused and not self._park_requested
+                    and self._cut is None and self._sealed_cut is None):
+                self._source_checkpoint_paused = False
+                self._paused = False
+                self._idle_sent = False
+        self.wake()
+
     def _step_owned(self, *, max_records, deadline_ms):
         if max_records <= 0 or deadline_ms <= 0:
             raise DataflowError('INVALID_CONTRACT', 'step budgets must be positive')
@@ -1185,6 +1221,7 @@ class WorkerGraphRunner:
                         self._finish_node(occ)
                         self._close_inputs(occ)
             elif command['kind'] == 'cut':
+                self._source_checkpoint_paused = False
                 # An idle event may have raced with resume. The cut itself
                 # freezes admission before waiting for actual local obligations.
                 self._paused = True
@@ -1192,6 +1229,8 @@ class WorkerGraphRunner:
                 self._idle_sent = False
                 self._cut = command['request']
             elif command['kind'] == 'receipt':
+                if 'capture_id' in command:
+                    self.install_checkpoint_prefix(command['next_prefix'])
                 self.e.accept_receipt(command['commit_id'], cut_id=command['cut_id'])
                 confirmed = self._cut_credit.pop(command['cut_id'], None)
                 if confirmed is not None:
@@ -1247,7 +1286,8 @@ class WorkerGraphRunner:
                     self._source_rows_since_cut += 1
                     if reader._eoi and not reader._replay_pending:
                         self._finish_source_split(split_id, source)
-                    if not self._publication_overlap and self._source_rows_since_cut >= self._source_quantum:
+                    if not self._source_overlap and self._source_rows_since_cut >= self._source_quantum:
+                        self._source_checkpoint_paused = True
                         self._paused = True
                         self._flush_metrics()
                     processed += 1
@@ -1846,6 +1886,49 @@ class WorkerGraphRunner:
                     result[direction].append(dict(stream=stream, coverage=dict(kind='edge',
                         through_route=prefixes.get(checkpoint_stream_id(stream), 0), blocks=blocks)))
         return result
+
+    def install_checkpoint_prefix(self, prefix):
+        """Only a validated original ACK may retire whole descriptor members.
+
+        The caller owns the business step, or is constructing its restored
+        runner before startup. Bodies and unconsumed gap roots are untouched.
+        """
+        from demiflow.execution.contracts.local_boundary import decode_checkpoint_prefix, checkpoint_stream_id
+        from demiflow.execution.exchange.boundary_prefix import prefix_maps, covered_by_prefix
+        from demiflow.execution.contracts.record_codec import metadata_bytes
+        value = decode_checkpoint_prefix(prefix, bounds=self.bounds)
+        previous, current = prefix_maps(self._checkpoint_prefix), prefix_maps(value)
+        for direction in ('inputs', 'outputs'):
+            for key, old in previous[direction].items():
+                new = current[direction].get(key)
+                if new is None or new['rows'] < old['rows'] or new['through_route'] < old['through_route']:
+                    raise DataflowError('FENCED', 'Confirmed checkpoint prefix moved backwards')
+        positions = {tuple(item[name] for name in ('occurrence_id', 'partition_id', 'output_port')):
+                     item['end_output'] for item in value['output_positions']}
+        for item in self._checkpoint_prefix['output_positions']:
+            key = tuple(item[name] for name in ('occurrence_id', 'partition_id', 'output_port'))
+            if positions.get(key, -1) < item['end_output']:
+                raise DataflowError('FENCED', 'Confirmed checkpoint output position moved backwards')
+        for key, blocks in self._checkpoint_input_blocks.items():
+            edge_id, producer = key
+            spec = next(spec for spec in self.e._input_specs if spec.edge_id == edge_id)
+            stream = dict(kind='edge', edge_id=edge_id, producer_partition=producer,
+                          target_partition=self.partition, route_epoch=spec.route_epoch)
+            limit = current['inputs'].get(checkpoint_stream_id(stream))
+            for delivery, block in tuple(blocks.items()):
+                if (list(map(list, block['rows'])) == [[0, block['row_count']]]
+                        and covered_by_prefix(block, limit)):
+                    del blocks[delivery]
+        for blocks in self._checkpoint_output_blocks.values():
+            for delivery, item in tuple(blocks.items()):
+                block = item['block']
+                if (list(map(list, block['rows'])) == [[0, block['row_count']]]
+                        and covered_by_prefix(block, current['outputs'].get(checkpoint_stream_id(item['stream'])))):
+                    del blocks[delivery]
+        self._checkpoint_prefix = value
+        self._checkpoint_metadata_bytes = metadata_bytes(value) + sum(metadata_bytes(item)
+            for table in (self._checkpoint_input_blocks, self._checkpoint_output_blocks)
+            for blocks in table.values() for item in blocks.values())
 
     def _transfer_records(self, body, format):
         if format == 'records':

@@ -50,7 +50,7 @@ class FixedKeyExclusion:
             if credit is not None:
                 rows = min(rows, credit['rows'] - runner._unconfirmed_rows)
                 size = min(size, credit['bytes'] - runner._unconfirmed_bytes)
-            if not runner._publication_overlap:
+            if not runner._source_overlap:
                 rows = min(rows, runner._source_quantum - runner._source_rows_since_cut)
             if rows < 1 or size <= 0 or (runner._unconfirmed_bytes and size < runner.bounds.max_row_bytes):
                 runner._paused = True
@@ -76,7 +76,8 @@ class FixedKeyExclusion:
             runner._unconfirmed_rows += count
             runner._unconfirmed_bytes += charged
             runner._source_rows_since_cut += count
-            if not runner._publication_overlap and runner._source_rows_since_cut >= runner._source_quantum:
+            if not runner._source_overlap and runner._source_rows_since_cut >= runner._source_quantum:
+                runner._source_checkpoint_paused = True
                 runner._paused = True
                 runner._flush_metrics()
             return 1

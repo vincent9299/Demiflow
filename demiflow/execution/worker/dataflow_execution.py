@@ -101,6 +101,7 @@ class DataflowWorkerExecutor:
         self._checkpoint_submitted_memory = 0
         self._checkpoint_saved = False
         self._checkpoint_release_requested = None
+        self._checkpoint_receipt_prefix = None
         self._checkpoint_released = None
         self._checkpoint_saver = None
         self._checkpoint_retained_bytes = 0
@@ -125,6 +126,7 @@ class DataflowWorkerExecutor:
         self._physical = None
         self._sealed = None
         self._restore_contribution = None
+        self._restored_boundary = None
         self._restored_cursors: dict = {}
         self._restored_states: dict = {}
         self._pending_cuts: deque = deque()
@@ -486,15 +488,24 @@ class DataflowWorkerExecutor:
         from demiflow.execution.exchange.dataflow_channels import restore_channels
 
         services = self._services
-        raw = b''.join(services.store.read(ref, max_bytes=services.bounds.max_control_bytes))
+        from demiflow.execution.storage.reading import read_sealed_chunks
+        raw = b''.join(read_sealed_chunks(services.store, ref, media_type=ref.media_type,
+                                          max_bytes=services.bounds.max_control_bytes))
         contribution = decode_wire(raw, type_name='CutContribution', bounds=services.bounds)
-        if (contribution.schema != 'demiflow.dataflow_cut_contribution.v4'
+        if (contribution.schema not in ('demiflow.dataflow_cut_contribution.v4', 'demiflow.dataflow_cut_contribution.v5')
                 or contribution.work_id != work.work_id or contribution.completion_ref is not None
                 or contribution.chunk is not None
                 or contribution.participant_id != compute_participant_id(work.stage_id, work.partition_id)
                 or len(contribution.sources) != len(work.source_split_ids)
                 or {cursor.split_id for cursor in contribution.sources} != set(work.source_split_ids)):
             raise _dataflow_error('FENCED', 'Restore evidence differs from the original logical work')
+        if contribution.schema == 'demiflow.dataflow_cut_contribution.v5':
+            from demiflow.execution.exchange.local_capture import read_saved_boundary
+            self._restored_boundary, _ = read_saved_boundary(contribution, work=work,
+                graph=self._graph, physical=self._physical, store=services.store, bounds=services.bounds)
+            if self._restored_boundary['gaps'] or self._restored_boundary['pending_inputs']:
+                raise _dataflow_error('UNSUPPORTED_CAPABILITY',
+                    'Saved input materials require the original cooperative gap replay consumer')
         channel_refs = {key: ArtifactRef(**dict(value)) for key, value in contribution.channels.items()}
         self._channels = restore_channels(self._input_specs + self._output_specs, channel_refs, services=services)
         self._restored_cursors = {cursor.split_id: cursor for cursor in contribution.sources}
@@ -851,13 +862,13 @@ class DataflowWorkerExecutor:
             event = self._event('checkpoint_captured', work_binding=handle.work_binding,
                 payload=dict(cut_id=command.cut.cut_id, capture_id=command.capture_id,
                     boundary_digest=handle.boundary_digest,
-                    output_frontier=dict(work_id=handle.work.work_id,
-                        outputs=[thaw_json(value) for value in handle.outputs])))
+                    output_frontier=handle.output_frontier()))
             runner._cut_credit[command.cut.cut_id] = (runner._unconfirmed_rows, runner._unconfirmed_bytes)
         self._mailbox.send(event)
         self._checkpoint_submitted_generation = self._checkpoint_generation
         self._checkpoint_submitted_memory = self._checkpoint_memory_generation
         self._checkpoint_saver.submit(handle)
+        runner.captured_progress()
         return True
 
     def _receive_checkpoint_frontier(self, value):
@@ -928,9 +939,11 @@ class DataflowWorkerExecutor:
         handle.services.store.close()
         self._frame_workspace.release_capture(handle.command.capture_id)
         with self._work_condition:
-            self._checkpoint_released = (handle.command, handle.work, self._checkpoint_release_requested)
+            self._checkpoint_released = (handle.command, handle.work, self._checkpoint_release_requested,
+                                         self._checkpoint_receipt_prefix)
             self._checkpoint_handle = self._checkpoint_command = None
             self._checkpoint_release_requested = None
+            self._checkpoint_receipt_prefix = None
             self._checkpoint_retained_bytes = 0
             self._checkpoint_waiting = self._checkpoint_saved = False
             self._work_condition.notify_all()
@@ -1158,6 +1171,7 @@ class DataflowWorkerExecutor:
             self._restored_cursors.clear()
             self._restored_states.clear()
             self._restore_contribution = None
+            self._restored_boundary = None
             self._work_source_splits = ()
             self._work_restore_ref = None
             self._work_started_event = None
@@ -1202,17 +1216,26 @@ class DataflowWorkerExecutor:
         if kind == 'checkpoint_frontier':
             return self._receive_checkpoint_frontier(command)
         if kind == 'receipt' and 'capture_id' in command:
+            from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_receipt
+            command = decode_checkpoint_receipt(command, bounds=self._instance_services.bounds)
             with self._control_lock:
                 handle, released = self._checkpoint_handle, self._checkpoint_released
                 if handle is not None and command['capture_id'] == handle.command.capture_id:
                     if (command.get('cut_id'), command.get('work_id'), command.get('assignment_epoch')) != (
                             handle.command.cut.cut_id, handle.work.work_id, handle.command.assignment_epoch):
                         raise _dataflow_error('FENCED', 'Receipt differs from its fixed checkpoint capture')
+                    if (not self._checkpoint_saved or handle.saved.get('next_prefix') != command['next_prefix']):
+                        raise _dataflow_error('FENCED', 'Receipt prefix differs from the actual saved local boundary')
+                    if self._checkpoint_receipt_prefix not in (None, command['next_prefix']):
+                        raise _dataflow_error('FENCED', 'Repeated receipt changed its confirmed prefix')
+                    self._checkpoint_receipt_prefix = command['next_prefix']
                 elif released is not None and command['capture_id'] == released[0].capture_id:
-                    old, work, commit = released
+                    old, work, commit, prefix = released
                     if (command.get('cut_id'), command.get('work_id'), command.get('assignment_epoch'),
                             command.get('commit_id')) != (old.cut.cut_id, work.work_id, old.assignment_epoch, commit):
                         raise _dataflow_error('FENCED', 'Repeated receipt changed its retired capture')
+                    if command['next_prefix'] != prefix:
+                        raise _dataflow_error('FENCED', 'Repeated receipt changed its retired prefix')
                     self._emit_checkpoint_released(old, work)
                     return
                 else:

@@ -59,11 +59,18 @@ class SnapshotHandle:
     gaps: tuple = ()
     terminal_occurrences: tuple = ()
     workspace: object = None
+    prefix: object = None
     saved: dict = field(default_factory=dict, compare=False)  # Single saver-owned persistence progress.
 
     @property
     def work_binding(self):
         return self.work, self.command.assignment_epoch
+
+    def output_frontier(self):
+        value = dict(work_id=self.work.work_id, outputs=[thaw_json(item) for item in self.outputs])
+        if self.prefix is not None:
+            value.update(schema=boundary_contract.LOGICAL_FRONTIER_SCHEMA_V2, prefix=thaw_json(self.prefix))
+        return value
 
     def check_deadline(self):
         if time.monotonic() >= self.deadline:
@@ -103,6 +110,8 @@ def _capture_snapshot(runner, command, *, deadline, captures):
     from demiflow.execution.exchange.gap_capture import GapCapture
     from demiflow.execution.exchange.streams import exchange_stream_producers
     e, services, bounds = runner.e, runner.services, runner.bounds
+    from demiflow.execution.exchange.boundary_prefix import has_prefix
+    prefix = runner._checkpoint_prefix if has_prefix(runner._checkpoint_prefix) else None
     work, epoch = runner._work_binding
     if command.role != 'business':
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Material-only capture requires the original registered gap receiver')
@@ -166,8 +175,10 @@ def _capture_snapshot(runner, command, *, deadline, captures):
                           target_partition=work.partition_id, route_epoch=spec.route_epoch)
             port = dict(occurrence_id=edge.consumer, input_port=edge.input_port)
             blocks = list(runner._checkpoint_input_blocks.get((edge.edge_id, producer), {}).values())
+            through = next((item['through_route'] for item in runner._checkpoint_prefix['inputs']
+                            if item['stream'] == stream), 0)
             inputs.append(dict(input_id=boundary_contract.checkpoint_input_id(work.work_id, port, stream),
-                port=port, stream=stream, coverage=dict(kind='edge', through_route=0, blocks=blocks),
+                port=port, stream=stream, coverage=dict(kind='edge', through_route=through, blocks=blocks),
                 cursor=None, state_ids=states))
     selections = [dict(input_id=value['input_id'], coverage=value['coverage']) for value in inputs]
     ports = {}
@@ -180,14 +191,18 @@ def _capture_snapshot(runner, command, *, deadline, captures):
             ports.setdefault((occurrence, 'main'), [])
     for (occurrence, port), blocks in ports.items():
         count = runner._metrics[occurrence]['rows_output']
+        start = next((item['end_output'] for item in runner._checkpoint_prefix['output_positions']
+                      if (item['occurrence_id'], item['partition_id'], item['output_port'])
+                      == (occurrence, work.partition_id, port)), 0)
         output = dict(output_id='0' * 64, occurrence_id=occurrence, partition_id=work.partition_id,
-            output_port=port, start_output=0, end_output=count, rows=count,
+            output_port=port, start_output=start, end_output=count, rows=count-start,
             input_slices=selections, blocks=list(blocks))
         output['output_id'] = boundary_contract.checkpoint_output_id(output, work_id=work.work_id, bounds=bounds)
         outputs.append(output)
     digest = boundary_contract.local_boundary_digest(cut_id=command.cut.cut_id, work_id=work.work_id,
         plan_revision=command.cut.plan_revision, inputs=inputs, outputs=outputs, pending_inputs=[],
-        state_digests={key: hashlib.sha256(raw).hexdigest() for key, raw in images.items()}, bounds=bounds)
+        state_digests={key: hashlib.sha256(raw).hexdigest() for key, raw in images.items()}, bounds=bounds,
+        prefix=prefix)
     gaps = tuple(GapCapture(cut_id=command.cut.cut_id, capture_id=command.capture_id,
         work_id=work.work_id, assignment_epoch=epoch, stream=value['stream'], downstream_boundary=digest,
         processed=value['coverage'], pending=dict(kind='edge', through_route=0, blocks=[]), bounds=bounds)
@@ -196,7 +211,7 @@ def _capture_snapshot(runner, command, *, deadline, captures):
     retained = (sum(len(raw) for raw in images.values()) + len(frontier) + terminal.retained_bytes
                 + sum(value.retained_bytes for _, value in finite)
                 + sum(value.retained_bytes for value in sources)
-                + metadata_bytes(dict(inputs=inputs, outputs=outputs,
+                + metadata_bytes(dict(inputs=inputs, outputs=outputs, prefix=prefix,
                     channels=[channels.snapshot_document(spec.channel_id) for spec in channels.specs])))
     runner._frame_call(admit_workspace, retained, bounds)
     scoped = services.store.scoped(None, bounds=bounds, checkpoint_id=command.cut.cut_id,
@@ -209,7 +224,7 @@ def _capture_snapshot(runner, command, *, deadline, captures):
         channels, frontier, terminal, runner._terminal_spec, runner._terminal_schema_ref,
         runner._terminal_non_mapping_values, finite, tuple(e._effect_refs), retained, gaps,
         tuple(occurrence for occurrence, node in e._node_specs.items() if node.kind == 'terminal'),
-        e._frame_workspace)
+        e._frame_workspace, prefix=prefix)
     from functools import partial
     object.__setattr__(captured_services, 'check_stop', partial(_check_deadline, deadline))
     return handle
@@ -332,13 +347,19 @@ def persist_snapshot(handle):
             output['data_ref'] = artifact_reference_fields(sinks[sink_id])
         for block in output['blocks']:
             block['material'] = None
-    local = dict(schema=boundary_contract.LOCAL_BOUNDARY_SCHEMA, cut_id=command.cut.cut_id,
+    local = dict(schema=(boundary_contract.LOCAL_BOUNDARY_SCHEMA_V2 if handle.prefix is not None
+                         else boundary_contract.LOCAL_BOUNDARY_SCHEMA), cut_id=command.cut.cut_id,
         work_id=handle.work.work_id, plan_revision=command.cut.plan_revision,
         inputs=saved_inputs, outputs=outputs, pending_inputs=[], gaps=gaps,
         state_ids=sorted(handle.images))
+    if handle.prefix is not None:
+        local['prefix'] = thaw_json(handle.prefix)
     handle.frame_call(admit_workspace, 4 * metadata_bytes(local), bounds)
     raw = boundary_contract.encode_local_boundary(local, bounds=bounds)
-    local_ref = _put(store, raw, boundary_contract.LOCAL_BOUNDARY_MEDIA)
+    local_ref = _put(store, raw, boundary_contract.LOCAL_BOUNDARY_MEDIA_V2 if handle.prefix is not None
+                     else boundary_contract.LOCAL_BOUNDARY_MEDIA)
+    from demiflow.execution.exchange.boundary_prefix import next_boundary_prefix
+    handle.saved['next_prefix'] = next_boundary_prefix(local, bounds=bounds)
     handle.check_deadline()
     return CutContribution(schema='demiflow.dataflow_cut_contribution.v5',
         cut_id=command.cut.cut_id, participant_id=compute_participant_id(handle.work.stage_id, handle.work.partition_id),
