@@ -38,6 +38,7 @@ from demiflow.data.plan import LogicalOp
 from demiflow.resources.contracts import ResourceProfile
 
 from .dataflow_errors import DATAFLOW_ERROR_CODES, DataflowError
+from .operator_execution import HISTORICAL_KERNEL_EFFECTS, validate_execution_contract
 from .dataflow_kinds import REQUEST_SHARE_EVENTS
 
 TERMINAL_WORKSPACE = 'demiflow.terminal_workspace.v1'
@@ -74,7 +75,7 @@ _NODE_KINDS = frozenset({"source", "transform", "relational", "terminal"})
 _INPUT_REQUIREMENTS = frozenset({"incremental", "finite_complete"})
 _ORDERINGS = frozenset({"none", "source_partition", "key_sequence", "global"})
 _KERNEL_STATES = frozenset({"none", "auto_json", "adapter", "nonrecoverable"})
-_KERNEL_EFFECTS = frozenset({"pure", "journaled", "unknown_replay_forbidden"})
+_KERNEL_EFFECTS = HISTORICAL_KERNEL_EFFECTS
 _RESOURCE_ROLES = frozenset({"cpu", "gpu", "remote_api", "io"})
 _REPLAYS = frozenset({"seek", "durable_spool", "lease_queue", "attempt_only"})
 _ROUTINGS = frozenset({"forward", "hash", "rebalance", "broadcast", "target"})
@@ -462,7 +463,7 @@ class KernelSpec:
     configuration: Mapping[str, Json]
     inputs: tuple[InputPort, ...]
     state: Literal["none", "auto_json", "adapter", "nonrecoverable"]
-    effect: Literal["pure", "journaled", "unknown_replay_forbidden"]
+    effect: Literal["pure", "replayable_external", "committing", "unknown_replay_forbidden", "journaled"]
     resource_role: Literal["cpu", "gpu", "remote_api", "io"]
     profile: ResourceProfile
     output_bound_bytes: int
@@ -479,6 +480,7 @@ class KernelSpec:
         _profile(self.profile, "KernelSpec.profile")
         _int(self.output_bound_bytes, "KernelSpec.output_bound_bytes")
         _bool(self.mergeable, "KernelSpec.mergeable")
+        validate_execution_contract(self)
 
     def uses_measured_workspace(self, sealed_bounds):
         """Did this physical grant select actual occupancy for codec and task state?"""

@@ -95,7 +95,7 @@ def fuse_thread_suffix(graph, stages, *, policy, bounds, hosts):
                     continue
                 node, stage = nodes[candidate], owner[candidate]
                 kernel = node.kernel
-                native_journaled = (kernel.effect == 'journaled'
+                native_committing = (kernel.effect == 'committing'
                     and kernel.state in {'adapter', 'auto_json', 'nonrecoverable'}
                     and (kernel.kind == 'SaveLanceOp' and kernel.resource_role == 'io'
                          or kernel.kind == 'DeduplicateOp' and kernel.resource_role == 'cpu'))
@@ -103,7 +103,7 @@ def fuse_thread_suffix(graph, stages, *, policy, bounds, hosts):
                            and {port.name: port.requirement for port in kernel.inputs}
                            == {'main': 'incremental', 'prefix': 'finite_complete'})
                 if (not (node.kind == 'transform' or node.kind == 'relational' and kernel.kind == 'union')
-                        or not (kernel.effect == 'pure' and kernel.resource_role == 'cpu' or native_journaled)
+                        or not (kernel.effect == 'pure' and kernel.resource_role == 'cpu' or native_committing)
                         or not (prepend or kernel.inputs
                                 and all(port.requirement == 'incremental' for port in kernel.inputs))
                         or not bounded_suffix and len(outgoing.get(candidate, ())) != 1

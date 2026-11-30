@@ -659,6 +659,9 @@ class OperatorKernel:
             from demiflow.execution.contracts.dataflow_kinds import NATIVE_BATCH_KINDS as KINDS
             from demiflow.execution.kernels.batch_membership import NativeBatchMembership
             if self._spec.kind in KINDS or self._fixed_write_batch:
+                facts = self._spec.configuration.get('execution_contract')
+                if facts is not None and facts['batch_membership'] != 'fixed':
+                    raise _err('INVALID_CONTRACT', 'Original native batch requires its sealed fixed membership')
                 self._batch_membership = NativeBatchMembership(self._services,self._occurrence,self._partition_id)
             if self._image is not None:
                 self._apply_image(self._image)

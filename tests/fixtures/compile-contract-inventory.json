@@ -1,10 +1,12 @@
 {
  "class_dispatch": {
   "execution.native_model_declaration": [
+   "BuiltinMethodType",
    "CachedMap",
    "CachedSyncMap",
    "EmbeddingMapOp",
    "LanceLookup",
+   "MethodType",
    "OperatorLLMMapOp",
    "PromptActor",
    "QueueAcknowledge",
@@ -225,6 +227,7 @@
     "planning/dataflow_relational_regions.py"
    ],
    "commit_scope": [
+    "execution/compiler_support/dataflow_native.py",
     "execution/outputs/write_operator.py"
    ],
    "completion_barrier": [
@@ -259,6 +262,13 @@
     "execution/pipeline/run_context.py",
     "execution/seal/plan.py",
     "planning/dataflow_graph_adapter.py"
+   ],
+   "execution_contract": [
+    "execution/contracts/operator_execution.py",
+    "execution/kernels/operator.py",
+    "execution/seal/plan.py",
+    "planning/dataflow_compile.py",
+    "planning/dataflow_place.py"
    ],
    "fixed_worker_min_bytes": [
     "planning/dataflow_place.py"
@@ -561,6 +571,7 @@
     "execution/pipeline/run_context.py"
    ],
    "streaming_map": [
+    "execution/compiler_support/dataflow_native.py",
     "execution/kernels/operator.py",
     "execution/seal/plan.py",
     "planning/dataflow_compile.py",
@@ -743,9 +754,6 @@
    ],
    "terminal_memory": [
     "planning/dataflow_budget.py"
-   ],
-   "thread_attempt": [
-    "execution/seal/plan.py"
    ],
    "wide_body_refs": [
     "planning/dataflow_compile.py"
