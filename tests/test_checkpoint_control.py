@@ -1,0 +1,72 @@
+"""Capture wire facts never authorize another original work or physical birth."""
+from dataclasses import replace
+
+import pytest
+
+from demiflow.execution.contracts.checkpoint_control import (
+    checkpoint_capture_command, decode_checkpoint_capture_command,
+    validate_checkpoint_capture_owner,
+)
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.local_boundary import checkpoint_capture_key, checkpoint_storage_key
+from test_runtime_v3_c import make
+from test_runtime_v3_x import make_bounds
+from test_work_completion_contract import completion, cut_for
+
+
+def case():
+    value = completion()
+    cut, bounds = cut_for(value), make_bounds()
+    work = cut.work_specs[value.work_id]
+    assignment = make('WorkerAssignment')
+    lease = replace(assignment.lease, allocation_id=value.allocation_id, boot_id=value.boot_id,
+                    stage_id=work.stage_id, partition_ids=(work.partition_id,))
+    assignment = replace(assignment, lease=lease, action_id=value.action_id, plan_revision=0)
+    capture_id = checkpoint_capture_key(checkpoint_storage_key(value.action_id, cut.cut_id),
+        plan_revision=0, stage_id=work.stage_id, partition_id=work.partition_id)
+    command = checkpoint_capture_command(cut, capture_id=capture_id, role='business',
+        work_id=work.work_id, assignment_epoch=value.assignment_epoch,
+        deadline_ms=5000, gap_binding=None, bounds=bounds)
+    return command, assignment, work, bounds
+
+
+def test_capture_keeps_original_cut_and_detaches_outer_command():
+    command, assignment, work, bounds = case()
+    decoded = decode_checkpoint_capture_command(command, bounds=bounds)
+    command['deadline_ms'] = 10000
+    assert decoded.deadline_ms == 5000
+    assert decoded.cut == cut_for(completion())
+    validate_checkpoint_capture_owner(decoded, assignment=assignment, work=work, assignment_epoch=3)
+
+
+@pytest.mark.parametrize('change', [
+    {'deadline_ms': True}, {'deadline_ms': 0}, {'deadline_ms': 2**63},
+    {'work_id': 'f' * 64}, {'assignment_epoch': 4},
+    {'role': 'checkpoint'}, {'new_authority': True},
+    {'gap_binding': {}}, {'cut_wire': '{"duplicate":1,"duplicate":2}'},
+])
+def test_invalid_or_other_work_envelope_is_rejected(change):
+    command, _, _, bounds = case()
+    with pytest.raises((DataflowError, ValueError)):
+        decode_checkpoint_capture_command({**command, **change}, bounds=bounds)
+
+
+def test_capture_owner_and_original_purpose_are_not_transferable():
+    command, assignment, work, bounds = case()
+    decoded = decode_checkpoint_capture_command(command, bounds=bounds)
+    for bad in (
+        replace(assignment, action_id='another-action'),
+        replace(assignment, lease=replace(assignment.lease, boot_id='another-birth')),
+        replace(assignment, plan_revision=1),
+    ):
+        with pytest.raises(DataflowError, match='FENCED'):
+            validate_checkpoint_capture_owner(decoded, assignment=bad, work=work, assignment_epoch=3)
+    with pytest.raises(DataflowError, match='FENCED'):
+        validate_checkpoint_capture_owner(replace(decoded, capture_id='0' * 64),
+                                          assignment=assignment, work=work, assignment_epoch=3)
+
+
+def test_capture_total_envelope_is_bounded_before_decoding_nested_cut():
+    command, _, _, bounds = case()
+    with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
+        decode_checkpoint_capture_command(command, bounds=replace(bounds, max_control_bytes=128))

@@ -1,0 +1,119 @@
+"""Closed local-capture commands on the original authenticated Worker channel.
+
+These values identify a registered purpose; they neither grant storage nor
+prove that capture or saving has finished. The original journal checks the
+purpose again for every write.
+"""
+from dataclasses import dataclass
+from collections.abc import Mapping
+
+from .dataflow import CutRequest, Bounds
+from .dataflow_codec import decode_wire, encode_wire
+from .dataflow_errors import DataflowError
+from .local_boundary import (
+    _Budget, _coverage, _digest, _fields, _freeze, _id, _uint,
+    checkpoint_capture_key, checkpoint_gap_capture_key, checkpoint_storage_key,
+)
+
+
+@dataclass(frozen=True)
+class CheckpointCaptureCommand:
+    """One decoded request, with its immutable work, purpose and finite deadline.
+
+    ``cut`` is the original CutRequest. ``gap_binding`` only selects the
+    registered material-only stream; a business capture has no gap binding.
+    ``deadline_ms`` is remaining time, not permission to extend a repeated
+    request's first accepted deadline.
+    """
+
+    cut: CutRequest
+    capture_id: str
+    role: str
+    work_id: str
+    assignment_epoch: int
+    deadline_ms: int
+    gap_binding: Mapping | None
+
+
+def decode_checkpoint_capture_command(value, *, bounds: Bounds) -> CheckpointCaptureCommand:
+    """Validate the closed envelope and return detached immutable capture facts.
+
+    The receiver must separately check its physical assignment and the original
+    registered capture. No field permits arbitrary old work to execute again.
+    """
+    budget = _Budget(bounds, durable=False)
+    command = budget.copy(value)
+    _fields(command, {'kind', 'work_id', 'assignment_epoch', 'capture_id', 'role',
+                      'cut_wire', 'deadline_ms', 'gap_binding'})
+    if command['kind'] != 'checkpoint_capture' or command['role'] not in ('business', 'material_only'):
+        raise DataflowError('INVALID_CONTRACT', 'Unknown checkpoint capture kind or role')
+    work_id, capture_id = _digest(command['work_id']), _digest(command['capture_id'])
+    epoch, deadline = _uint(command['assignment_epoch'], positive=True), _uint(command['deadline_ms'], positive=True)
+    if type(command['cut_wire']) is not str:
+        raise DataflowError('INVALID_CONTRACT', 'Checkpoint capture requires the original CutRequest wire')
+    cut = decode_wire(command['cut_wire'].encode('utf-8'), type_name='CutRequest', bounds=bounds)
+    if (cut.work_specs is None or work_id not in cut.work_specs
+            or cut.work_assignments[work_id][2] != epoch):
+        raise DataflowError('FENCED', 'Checkpoint capture differs from its original work assignment')
+    gap = command['gap_binding']
+    if command['role'] == 'business':
+        if gap is not None:
+            raise DataflowError('INVALID_CONTRACT', 'Business capture cannot carry material-only authority')
+    else:
+        _fields(gap, {'edge_id', 'producer_partition', 'target_partition', 'route_epoch',
+                      'downstream_boundary', 'start_range'})
+        for name in ('edge_id', 'producer_partition', 'target_partition'):
+            _id(gap[name])
+        _uint(gap['route_epoch'])
+        _digest(gap['downstream_boundary'])
+        coverage = _coverage(gap['start_range'], budget)
+        if (coverage['kind'] != 'edge' or coverage != gap['start_range']
+                or gap['target_partition'] != cut.work_specs[work_id].partition_id):
+            raise DataflowError('FENCED', 'Gap capture differs from its original receiver and canonical range')
+    return CheckpointCaptureCommand(cut, capture_id, command['role'], work_id,
+                                    epoch, deadline, _freeze(gap))
+
+
+def checkpoint_capture_command(cut, *, capture_id, role, work_id, assignment_epoch,
+                               deadline_ms, gap_binding, bounds: Bounds) -> dict:
+    """Encode the registered capture through the same decoder used by 08/09."""
+    from .dataflow import thaw_json
+    value = dict(kind='checkpoint_capture', work_id=work_id, assignment_epoch=assignment_epoch,
+        capture_id=capture_id, role=role, cut_wire=encode_wire(cut, type_name='CutRequest', bounds=bounds).decode(),
+        deadline_ms=deadline_ms, gap_binding=None if gap_binding is None else thaw_json(gap_binding))
+    decode_checkpoint_capture_command(value, bounds=bounds)
+    return value
+
+
+def validate_checkpoint_capture_owner(command, *, assignment, work, assignment_epoch) -> None:
+    """Match a decoded request to the actual physical and logical Worker owner.
+
+    Capture identity is derived from the original action/cut and unit, including
+    the exact receiver birth for material-only work. Journal authorization and
+    the physical runtime's first deadline remain the responsibility of callers.
+    """
+    if type(command) is not CheckpointCaptureCommand:
+        raise DataflowError('INVALID_CONTRACT', 'Capture owner check requires a decoded command')
+    cut, lease = command.cut, assignment.lease
+    if (command.work_id != work.work_id or command.assignment_epoch != assignment_epoch
+            or cut.work_specs[work.work_id] != work or cut.plan_revision != assignment.plan_revision
+            or cut.work_assignments[work.work_id] != (lease.allocation_id, lease.boot_id, assignment_epoch)
+            or work.stage_id != lease.stage_id or work.partition_id not in lease.partition_ids):
+        raise DataflowError('FENCED', 'Capture differs from its original physical or logical Worker')
+    root = checkpoint_storage_key(assignment.action_id, cut.cut_id)
+    unit = dict(plan_revision=cut.plan_revision, stage_id=work.stage_id, partition_id=work.partition_id)
+    if command.role == 'business':
+        expected = checkpoint_capture_key(root, **unit)
+    else:
+        gap = command.gap_binding
+        if not any(spec.edge_id == gap['edge_id'] and spec.route_epoch == gap['route_epoch']
+                   and gap['producer_partition'] in spec.producer_partitions
+                   and gap['target_partition'] in spec.consumer_partitions for spec in assignment.inputs):
+            raise DataflowError('FENCED', 'Gap capture exceeds the assigned sealed edge')
+        expected = checkpoint_gap_capture_key(root, **unit,
+            **{name: gap[name] for name in ('edge_id', 'producer_partition', 'target_partition',
+                                           'route_epoch', 'downstream_boundary')},
+            work_id=work.work_id, allocation_id=lease.allocation_id, boot_id=lease.boot_id,
+            assignment_epoch=assignment_epoch)
+    if command.capture_id != expected:
+        raise DataflowError('FENCED', 'Capture identity differs from the registered original purpose')
