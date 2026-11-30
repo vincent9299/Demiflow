@@ -77,6 +77,7 @@ class FetchCall:
                 or request_policy_ref != self.declaration.request_policy_ref):
             raise DataflowError('FENCED', 'Download adapter differs from its sealed work')
         self.store = services.store
+        self.bounds = services.bounds
         self.journal = services.journal
         self.send = services.journal.native_request
         self.check_stop = services.check_stop
@@ -88,8 +89,6 @@ class FetchCall:
         concurrency = self.declaration.concurrency
         self.io = BlockingIOPool(concurrency, name='demiflow-download')
         self._setup = asyncio.Lock()
-        if self.declaration.request_policy_ref is None:
-            await self._open_transfer()
 
     async def _open_transfer(self):
         from demiflow.collect.raw_transport import Transfer
@@ -154,11 +153,15 @@ class FetchCall:
         if type(row) is not dict or declaration.output in row:
             raise ValueError('Download requires a record with an unused output field')
         value = row[declaration.request_field]
-        incoming = request({'uri': value} if type(value) is str else value)
-        document(incoming, policy.max_request_bytes)
         scope = current_row_scope()
         if scope is None:
             raise DataflowError('FENCED', 'Download lacks an authenticated invocation')
+        # A business locator is only a selector into the original authenticated
+        # Record dependencies. It cannot introduce another file or store domain.
+        if type(value) is ObjectRef or type(value) is dict and 'sha256' in value:
+            return await self._existing(row, value, scope.material_refs)
+        incoming = request({'uri': value} if type(value) is str else value)
+        document(incoming, policy.max_request_bytes)
         bound = self.projection['max_object_bytes']
         if incoming.get('expected_size', 0) > bound:
             return self._result(row, status='error', reason='object_too_large')
@@ -192,10 +195,8 @@ class FetchCall:
                 await self.io.run(scratch.__exit__, None, None, None)
                 await self.io.run(budget.phase, 'release_storage', attempt=number, stage_id=attempt['stage_id'])
             if promoted is not None:
-                ref = ObjectRef(self.store.object_uri(promoted), promoted.digest)
                 totals = await self.io.run(budget.phase, 'totals')
-                return self._result(row, status='ok', material=promoted, raw_ref=ref.to_dict(), source=source,
-                                    size_bytes=promoted.size_bytes, **totals)
+                return await self._success(row, promoted, source=source, **totals)
             if not error.retryable or number == policy.max_attempts:
                 break
             delay = max(error.retry_after, min(policy.backoff_cap_s, policy.backoff_initial_s * 2**(number-1)))
@@ -204,6 +205,66 @@ class FetchCall:
             await asyncio.sleep(delay)
         totals = await self.io.run(budget.phase, 'totals')
         return self._result(row, status='error', reason=error.reason, partial_bytes=error.partial, **totals)
+
+    async def _existing(self, row, value, materials):
+        if type(value) is dict:
+            if set(value) != {'uri', 'sha256'}:
+                raise DataflowError('INVALID_CONTRACT', 'Existing content requires the closed object reference')
+            value = ObjectRef(**value)
+        document(value.to_dict(), self.declaration.policy.max_request_bytes)
+        material = None
+        for ref in materials:
+            if ref.digest == value.sha256 and self.store.object_uri(ref) == value.uri:
+                material = ref
+                break
+        if material is None:
+            raise DataflowError('FENCED', 'Content reference is not an authenticated input material')
+        if material.size_bytes > self.projection['max_object_bytes']:
+            return self._result(row, status='error', reason='object_too_large')
+        if self.declaration.layout == 'reference':
+            await self.io.run(self._verify_material, material)
+        return await self._success(row, material, source={'uri': value.uri}, attempts=0, http_requests=0)
+
+    def _verify_material(self, ref):
+        chunks = self.store.read(ref, max_bytes=max(1, self.projection['max_object_bytes']),
+                                 chunk_bytes=min(self.declaration.policy.chunk_bytes, self.bounds.max_row_bytes))
+        try:
+            for chunk in chunks:
+                self.check_stop()
+                del chunk
+        finally:
+            chunks.close()
+
+    async def _success(self, row, ref, **facts):
+        if self.declaration.layout == 'reference':
+            return self._result(row, status='ok', material=ref,
+                                raw_ref=ObjectRef(self.store.object_uri(ref), ref.digest).to_dict(),
+                                size_bytes=ref.size_bytes, **facts)
+        result = self._result(row, status='ok', size_bytes=ref.size_bytes, **facts)
+        output = result.value[self.declaration.output]
+        output['body'] = b''
+        body = await self.io.run(self._read_body, ref, result.value)
+        output['body'] = body
+        return result
+
+    def _read_body(self, ref, result):
+        from demiflow.execution.contracts.record_codec import admit_workspace, metadata_bytes, row_bytes
+
+        self.check_stop()
+        # The ordinary codec represents bytes as base64. Size the complete row
+        # with an empty body first, before allocating or reading the full value.
+        base = row_bytes(result, max_bytes=self.bounds.max_row_bytes)
+        encoded = base + 4 * ((ref.size_bytes + 2) // 3)
+        if encoded > self.bounds.max_row_bytes:
+            raise DataflowError('BUDGET_EXCEEDED', 'Download bytes exceed the encoded output row bound')
+        # read_into fills this buffer through bounded memoryviews and closes its
+        # reader before bytes() copies it. Include both buffers and fixed reader
+        # metadata; no join of chunks or unbounded read is permitted.
+        admit_workspace(2 * ref.size_bytes + 4096, self.bounds, retained=metadata_bytes(result))
+        body = bytearray(ref.size_bytes)
+        self.store.read_into(ref, body)
+        self.check_stop()
+        return bytes(body)
 
     def _result(self, row, *, status, material=None, **facts):
         result = {'status': status, 'raw_ref': None, **facts}

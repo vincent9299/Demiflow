@@ -194,7 +194,7 @@ def declared_output_growth(operation, *, row_bytes):
     """
     fetch = _ordinary_fetch_declaration(operation)
     if fetch is not None:
-        return TYPED_ROW_EXPANSION * fetch.policy.max_receipt_bytes + OUTPUT_FIELD_BYTES
+        return fetch.appended_bytes_bound()
     import types
     from demiflow.data.plan import CallableSpec
     declaration = getattr(operation, 'callable', None)
@@ -232,7 +232,7 @@ def collect_fixed_residency(operation, *, concurrency):
     """
     fetch = _ordinary_fetch_declaration(operation)
     if fetch is not None:
-        return concurrency * (9 * 65536 + 2 * fetch.policy.chunk_bytes)
+        return fetch.reserved_bytes(concurrency)
     import types
     from demiflow.data.plan import CallableSpec
     declaration = getattr(operation, 'callable', None)

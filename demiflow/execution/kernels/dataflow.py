@@ -185,7 +185,8 @@ def _invoke_scoped(instance, value, records, spec):
         import json
         from demiflow.execution.contracts.dataflow import ArtifactRef
         delivery = ArtifactRef(**json.loads(records[0].source_position['queue_delivery_ref']))
-    set_row_scope(RowScope(occurrence, delivery))
+    materials = tuple(dict.fromkeys(ref for record in records for ref in record.material_refs))
+    set_row_scope(RowScope(occurrence, delivery, materials))
     try:
         return invoke_callback(instance, value)
     finally:
