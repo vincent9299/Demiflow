@@ -12,6 +12,25 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from test_runtime_v3_x import make_bounds
 
 
+def make_graph(action_id):
+    """A builtins-only structural fixture, sealed by the real module 06 writer."""
+    from test_runtime_v3_d import make_graph as original
+    from demiflow.execution.contracts.dataflow_codec import compute_graph_digest
+    graph = original(action_id)
+    kinds = (('relational', 'union'), ('transform', 'RepartitionOp'), ('terminal', 'take_all'))
+    graph = replace(graph, nodes=tuple(replace(node, kind=kind, kernel=replace(node.kernel, kind=kernel))
+                                     for node, (kind, kernel) in zip(graph.nodes, kinds)))
+    return replace(graph, dag_id=compute_graph_digest(graph))
+
+
+def _sealed_coordinator(env, physical):
+    from demiflow.execution.seal.plan import seal_dataflow
+    from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
+    if env.ctx.journal.source_binding(env.action.action_id + '-dataflow-sealed') is None:
+        seal_dataflow(env.action, make_graph(env.action.action_id), physical, store=env.store)
+    return DataflowCheckpointCoordinator(env.action, physical, store=env.store)
+
+
 def completion(**changes):
     values = dict(schema='demiflow.work_completion.v1', run_id='run', action_id='action-1',
                   attempt=1, fence='fence', plan_id='a' * 64, plan_revision=0,
@@ -134,7 +153,7 @@ def test_completion_contribution_binds_original_evidence_to_one_cut():
 
 def test_coordinator_fences_live_contributions_by_frozen_work_and_original_owner():
     from test_runtime_v3_h import driver_env
-    from test_runtime_v3_d import make_graph, make_physical
+    from test_runtime_v3_d import make_physical
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
 
     with driver_env('work-cut-ownership') as env:
@@ -145,7 +164,7 @@ def test_coordinator_fences_live_contributions_by_frozen_work_and_original_owner
         specs = {work.work_id: work for work in works.values()}
         owners = {work.work_id: ('alloc-' + partition, 'boot-' + partition, 3)
                   for partition, work in works.items()}
-        coord = DataflowCheckpointCoordinator(env.action, physical, store=env.store)
+        coord = _sealed_coordinator(env, physical)
         try:
             cut = coord.begin(final=False, work_specs=specs, work_assignments=owners,
                               completed_work={}, chunk_frontiers={}, handoff_completions={})
@@ -171,7 +190,7 @@ def test_coordinator_fences_live_contributions_by_frozen_work_and_original_owner
 
 def test_completed_work_enters_cut_by_verified_immutable_material_and_never_overwrites_snapshot():
     from test_runtime_v3_h import driver_env
-    from test_runtime_v3_d import make_graph, make_physical
+    from test_runtime_v3_d import make_physical
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     from demiflow.execution.contracts.dataflow import WORK_COMPLETION_MEDIA
 
@@ -188,7 +207,7 @@ def test_completed_work_enters_cut_by_verified_immutable_material_and_never_over
         raw = encode_wire(value, type_name='WorkCompletion', bounds=physical.bounds)
         ref = env.store.put(iter((raw,)), max_bytes=len(raw), media_type=WORK_COMPLETION_MEDIA)
         assert env.store.retain_closure(ref, owner='original-producer').present is True
-        coord = DataflowCheckpointCoordinator(env.action, physical, store=env.store)
+        coord = _sealed_coordinator(env, physical)
         try:
             fields = dict(work_specs={work_id: work}, work_assignments={work_id: ('allocation', 'boot', 3)},
                           completed_work={}, chunk_frontiers={}, handoff_completions={})
@@ -245,7 +264,7 @@ def test_whole_checkpoint_inherits_only_acked_completion_and_reads_only_current_
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     from demiflow.execution.checkpoint.residency import finite_metadata
     from demiflow.execution.contracts.dataflow_codec import compute_physical_digest, recovery_image_roots
-    from test_runtime_v3_d import SINK_ID, make_adapter, make_graph, make_physical, prepare_partition
+    from test_runtime_v3_d import SINK_ID, make_adapter, make_physical, prepare_partition
     from test_runtime_v3_h import driver_env
 
     with driver_env('whole-recovery-projection') as env:
@@ -263,7 +282,7 @@ def test_whole_checkpoint_inherits_only_acked_completion_and_reads_only_current_
         ref = _actual_completion(env, physical, finished, buffers=(leaf,), sinks={SINK_ID: original_output})
         sink = make_adapter(env.action, physical, env.store)
         sinks = {SINK_ID: sink}
-        coord = DataflowCheckpointCoordinator(env.action, physical, store=env.store)
+        coord = _sealed_coordinator(env, physical)
         try:
             first = finite_metadata(active_stages=('stage-0',), completed_stages=(), phase_done=True,
                                     satisfied_splits=(), finite_seals={})
@@ -311,7 +330,7 @@ def test_whole_checkpoint_inherits_only_acked_completion_and_reads_only_current_
         monkeypatch.setattr(type(sink), 'commit', no_recompute)
         older = env.ctx.journal.execution_commit(previous.commit_id)['prepared']['state']['dataflow-cut-v3']
         (env.ctx.directory / older['path']).unlink()
-        reopened = DataflowCheckpointCoordinator(env.action, physical, store=env.store)
+        reopened = _sealed_coordinator(env, physical)
         try:
             assert reopened.recover(sinks=sinks) == current
             # The current carrier still owns this descendant of WorkCompletion.
@@ -328,7 +347,7 @@ def test_whole_final_requires_authenticated_work_completion_and_prepared_fault_r
     from demiflow.execution.action_driver.dataflow import DataflowExecution
     from demiflow.execution.checkpoint import commit as native
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
-    from test_runtime_v3_d import SINK_ID, make_adapter, make_graph, make_physical, prepare_partition
+    from test_runtime_v3_d import SINK_ID, make_adapter, make_physical, prepare_partition
     from test_runtime_v3_h import driver_env
 
     with driver_env('whole-final-resumable') as env:
@@ -336,7 +355,7 @@ def test_whole_final_requires_authenticated_work_completion_and_prepared_fault_r
         work = _work_for(env.action, physical, physical.stages[0])
         sink = make_adapter(env.action, physical, env.store)
         sinks = {SINK_ID: sink}
-        coord = DataflowCheckpointCoordinator(env.action, physical, store=env.store)
+        coord = _sealed_coordinator(env, physical)
         try:
             cut = _whole_cut(coord, work, final=True)
             output = prepare_partition(env.action, physical, env.store, 'p0', [{'x': 1}])
@@ -349,7 +368,7 @@ def test_whole_final_requires_authenticated_work_completion_and_prepared_fault_r
         finally:
             coord.close()
 
-        coord = DataflowCheckpointCoordinator(env.action, physical, store=env.store)
+        coord = _sealed_coordinator(env, physical)
         prepared_output = prepare_partition(env.action, physical, env.store, 'p0', [{'x': 2}])
         ref = _actual_completion(env, physical, work, sinks={SINK_ID: prepared_output})
         cut = _whole_cut(coord, work, finished=ref, final=True)
@@ -392,7 +411,7 @@ def test_whole_final_requires_authenticated_work_completion_and_prepared_fault_r
 
         monkeypatch.setattr(native, 'fault_point', lambda *args: None)
         monkeypatch.setattr(type(sink), 'prepare', no_prepare)
-        reopened = DataflowCheckpointCoordinator(env.action, physical, store=env.store)
+        reopened = _sealed_coordinator(env, physical)
         try:
             image = reopened.recover(sinks=sinks)
             assert image.cut.final and image.resume_work_ids == ()
@@ -461,7 +480,7 @@ def test_live_resume_releases_prepared_candidate_holds_only_after_original_exit(
 def test_current_whole_cut_omits_only_work_completed_by_previous_ack(phase_kind):
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     from demiflow.execution.checkpoint.residency import DURABLE_SCHEMA, durable_metadata, finite_metadata
-    from test_runtime_v3_d import SINK_ID, make_adapter, make_graph, make_physical
+    from test_runtime_v3_d import SINK_ID, make_adapter, make_physical
     from test_runtime_v3_h import driver_env
 
     with driver_env('whole-current-membership') as env:
@@ -478,7 +497,7 @@ def test_current_whole_cut_omits_only_work_completed_by_previous_ack(phase_kind)
                 active_stages=(stage.stage_id,), active_partitions=stage.partitions,
                 visited=set(), completed=set(), phase_done=False, finite_seals={},
                 satisfied_splits=(), deliveries={}, edge_eoi=(), satisfied_inputs=(), bounds=physical.bounds)
-        coord = DataflowCheckpointCoordinator(env.action, physical, store=env.store)
+        coord = _sealed_coordinator(env, physical)
         sinks = {SINK_ID: make_adapter(env.action, physical, env.store)}
         finished, running = works
         ref = _actual_completion(env, physical, finished)
@@ -528,7 +547,7 @@ def test_zero_active_final_recut_uses_original_work_after_attempt_changes(tmp_pa
     from demiflow.execution.pipeline.run_context import RunAction, RunContext
     from demiflow.execution.storage.objects import RunArtifactStore
     from demiflow.execution.storage.staging import DriverArtifactPort
-    from test_runtime_v3_d import SINK_ID, make_adapter, make_graph, make_physical, prepare_partition
+    from test_runtime_v3_d import SINK_ID, make_adapter, make_physical, prepare_partition
 
     declaration = {'kind': 'test'}
 
@@ -547,7 +566,7 @@ def test_zero_active_final_recut_uses_original_work_after_attempt_changes(tmp_pa
         work = _work_for(env.action, physical, physical.stages[0])
         output = prepare_partition(env.action, physical, env.store, 'p0', [{'x': 7}])
         done = _actual_completion(env, physical, work, sinks={SINK_ID: output})
-        coordinator = DataflowCheckpointCoordinator(env.action, physical, store=env.store)
+        coordinator = _sealed_coordinator(env, physical)
         try:
             cut = _whole_cut(coordinator, work, finished=done)
             previous = coordinator.commit(cut.cut_id, sinks={SINK_ID: make_adapter(env.action, physical, env.store)})
@@ -560,7 +579,7 @@ def test_zero_active_final_recut_uses_original_work_after_attempt_changes(tmp_pa
         assert run.attempt > original_attempt
         env = active(run)
         sinks = {SINK_ID: make_adapter(env.action, physical, env.store)}
-        coordinator = DataflowCheckpointCoordinator(env.action, physical, store=env.store)
+        coordinator = _sealed_coordinator(env, physical)
         try:
             assert coordinator.recover(sinks=sinks) == previous
 

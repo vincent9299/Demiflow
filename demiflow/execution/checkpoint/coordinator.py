@@ -816,6 +816,14 @@ class DataflowCheckpointCoordinator:
                         source_vector, confirmed, model_bindings, pending.residency)
                     self._validate_whole_residency(image, pending.residency, recovering=False)
                     self._verify_whole_material(image)
+                    # Final sink descriptors and inherited roots join the same
+                    # original candidate hold before the prepared handoff.
+                    for ref in (*image.material_roots, *image.evidence_refs):
+                        if ref not in pending.owned_refs:
+                            pending.owned_refs[ref] = self._store.retain_closure(ref, owner=request.cut_id)
+                    self._commit.journal.associate_checkpoint_material(self._fence,
+                        action_id=self._action.action_id, cut_id=request.cut_id,
+                        commit_id=context.commit_id, bounds=self._physical.bounds)
                     frame = json.loads(encode_wire(image, type_name='RecoveryImage', bounds=self._physical.bounds))
                     return {_CUT_STATE_KEY: {
                         'schema': _WHOLE_CUT_STATE_SCHEMA, 'run_id': self._action.context.ref.run_id,
@@ -849,6 +857,11 @@ class DataflowCheckpointCoordinator:
                                       source_vector=source_vector, model_bindings=model_bindings)
             # Queue settlement is the native finalize fact; only verify it, never re-ACK.
             ack_source_claims(image, action=self._action)
+            if current_work:
+                expected = self._last_image.commit_id if self._last_image is not None else None
+                # A concurrent generation is a conflict, never a new expected
+                # value inferred from the latest journal pointer.
+                self._adopt_recovery_generation(image, expected)
             self._record_eoi(contributions)
             self._close_storage(pending)
             self._release_pending_material(pending)
@@ -859,6 +872,15 @@ class DataflowCheckpointCoordinator:
             self.native_queue_state = native_queue_state
             self._last_image = image
             return image
+
+    def _adopt_recovery_generation(self, image, expected_previous):
+        try:
+            return self._commit.journal.advance_recovery_generation(self._fence,
+                self._action.action_id, expected_previous, image.commit_id)
+        except (RecoveryContractError, DataflowError, OSError, ValueError) as exc:
+            from demiflow.execution.contracts.dataflow_errors import DataflowUnresolvedCommit
+            raise DataflowUnresolvedCommit(
+                'Checkpoint is ACKed; recovery generation awaits reconciliation with its original material held') from exc
 
     @staticmethod
     def _confirmed_sinks(prepared, sinks):
@@ -1054,6 +1076,9 @@ class DataflowCheckpointCoordinator:
                 if self._merge_source_vector(image.contributions) != image.source_vector:
                     raise DataflowError('SOURCE_CHANGED', 'Recovered source vector disagrees with contributions')
                 self._inspect_acked_sinks(fact, sinks)
+                ack_source_claims(image, action=self._action)
+                generation = journal.recovery_generation(self._action.action_id)
+                self._adopt_recovery_generation(image, generation['confirmed_commit_id'] if generation else None)
                 self._retire_recovered_candidate_holds(image, carrier)
                 return self._accept_recovered_image(image, residency, native_state)
             if carrier.get("schema") != _CUT_STATE_SCHEMA:
@@ -1112,6 +1137,8 @@ class DataflowCheckpointCoordinator:
                     allocation_id=allocation, fence=carrier['fence']))
                 for allocation, boot, _ in set(cut.work_assignments.values())):
             return
+        for ref in (*image.material_roots, *image.evidence_refs):
+            self._release_recovered_hold(ref, cut.cut_id)
         for contribution in image.contributions:
             if contribution.cut_id != cut.cut_id:
                 continue
@@ -1195,9 +1222,10 @@ class DataflowCheckpointCoordinator:
         sequence = pending.request.sequence
         commit_id = identity([action.context.ref.run_id, action.action_id, sequence])
         fact = self._commit.journal.execution_commit(commit_id)
-        return (fact is None or
+        associated = self._commit.journal.has_checkpoint_material_handoff(commit_id)
+        return (not associated and (fact is None or
                 ((fact['action_id'], fact['sequence'], fact['status']) == (action.action_id, sequence, 'pending')
-                 and fact['prepared'] is None and not fact['receipts']))
+                 and fact['prepared'] is None and not fact['receipts'])))
 
     def _release_pending_material(self, pending):
         # Called only after the native ACK owns the committed state carrier, or

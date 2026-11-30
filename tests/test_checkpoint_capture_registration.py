@@ -369,12 +369,20 @@ def test_native_state_never_writes_when_p_cannot_cover_atomic_double_hold(tmp_pa
 
 def _coordinator(parent, service, work):
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
-    from demiflow.execution.contracts.dataflow_codec import compute_physical_digest
+    from demiflow.execution.contracts.dataflow_codec import compute_physical_digest, compute_graph_digest
+    from demiflow.execution.seal.plan import seal_dataflow
     from test_runtime_v3_d import make_physical, make_graph
-    physical = make_physical(service._action.action_id, make_graph(), parent,
+    # This fixture drives an empty platform terminal. Generation adoption now
+    # requires its actual original seal instead of an unregistered plan object.
+    graph = make_graph(service._action.action_id, kinds=('terminal',))
+    graph = replace(graph, nodes=(replace(graph.nodes[0], kernel=replace(
+        graph.nodes[0].kernel, kind='take_all')),), sources=())
+    graph = replace(graph, dag_id=compute_graph_digest(graph))
+    physical = make_physical(service._action.action_id, graph, parent,
                              partitions=(work.partition_id,), plan_revision=0)
     physical = replace(physical, stages=(replace(physical.stages[0], stage_id=work.stage_id),), bounds=service._bounds)
     physical = replace(physical, plan_id=compute_physical_digest(physical))
+    seal_dataflow(service._action, graph, physical, store=parent)
     return DataflowCheckpointCoordinator(service._action, physical, store=parent)
 
 

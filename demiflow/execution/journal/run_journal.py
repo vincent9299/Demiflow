@@ -296,6 +296,8 @@ class RunJournal:
                                  ('reference_commit_id', 'TEXT'), ('checkpoint_cut_key', 'TEXT')):
             if name not in columns:
                 db.execute('ALTER TABLE runtime_artifacts ADD COLUMN ' + name + ' ' + definition)
+        from demiflow.execution.journal.recovery_generations import migrate
+        migrate(db)
         object_columns = {r[1] for r in db.execute('PRAGMA table_info(runtime_dataflow_objects)')}
         if 'charge_id' not in object_columns:
             db.execute('ALTER TABLE runtime_dataflow_objects ADD COLUMN charge_id TEXT')
@@ -1173,7 +1175,7 @@ class RunJournal:
                 active_members = db.execute('SELECT count(*) FROM runtime_artifact_closure_members').fetchone()[0]
                 if active_members + len(entries) > _MAX_ARTIFACT_OWNERS:
                     raise DataflowError('BUDGET_EXCEEDED', 'Run artifact closure membership exceeds the owner bound')
-                db.execute('INSERT INTO runtime_artifact_closures VALUES (?,?,?,?,?,?,?,?,?,\'registering\',NULL)',
+                db.execute('INSERT INTO runtime_artifact_closures(operation_id,store_id,digest,key,owner,root_document,worker_origin,members_digest,member_count,status,release_operation_id) VALUES (?,?,?,?,?,?,?,?,?,\'registering\',NULL)',
                            (operation_id, store_id, digest, key, owner, root, origin, member_digest, len(entries)))
 
         for offset in range(0, len(entries), 64):
@@ -1434,7 +1436,7 @@ class RunJournal:
             if old is None:
                 if db.execute('SELECT count(*) FROM runtime_actions').fetchone()[0] >= 1024:
                     raise RecoveryContractError('Execution action count exceeds budget')
-                db.execute('INSERT INTO runtime_actions VALUES (?,?,NULL,NULL)', (action_id, raw))
+                db.execute('INSERT INTO runtime_actions(action_id,declaration,snapshot,result) VALUES (?,?,NULL,NULL)', (action_id, raw))
         return self.execution_action(action_id)
 
     def execution_action(self, action_id):
@@ -1788,9 +1790,39 @@ class RunJournal:
                     if (intent['position']['source_id'] != position['source_id'] or
                             intent['position']['next_ordinal'] < position['next_ordinal']):
                         raise RecoveryContractError('Source position cannot regress or change lineage')
-                db.execute('INSERT INTO runtime_commits VALUES (?,?,?,?,?,NULL)',
+                db.execute('INSERT INTO runtime_commits(commit_id,action_id,sequence,status,intent,prepared) VALUES (?,?,?,?,?,NULL)',
                            (commit_id, action_id, sequence, 'pending', raw))
         return self.execution_commit(commit_id)
+
+    def associate_checkpoint_material(self, fence, *, action_id, cut_id, commit_id, bounds):
+        """Bind an already complete candidate hold to its original pending intent."""
+        from demiflow.execution.journal.recovery_generations import associate_pending
+        return associate_pending(self, fence, action_id, cut_id, commit_id, bounds)
+
+    def has_checkpoint_material_handoff(self, commit_id):
+        """Whether the original intent already adopted a candidate's material."""
+        with self._connection() as db:
+            return db.execute('SELECT 1 FROM runtime_artifact_closures '
+                'WHERE pending_commit_id=? LIMIT 1', (commit_id,)).fetchone() is not None
+
+    def advance_recovery_generation(self, fence, action_id, expected_previous, confirmed_commit_id):
+        """Adopt only the original ACKed v5 image, then atomically retire prior roles."""
+        from demiflow.execution.journal.recovery_generations import advance
+        return advance(self, fence, action_id, expected_previous, confirmed_commit_id)
+
+    def recovery_generation(self, action_id):
+        """Read the current original generation without interpreting artifact bytes."""
+        from demiflow.execution.journal.recovery_generations import current
+        with self._connection() as db:
+            db.execute('BEGIN')
+            return current(db, action_id)
+
+    def recovery_state_refs(self, action_id, commit_id):
+        """Return original native state refs still required by successful generations."""
+        from demiflow.execution.journal.recovery_generations import state_refs
+        with self._connection() as db:
+            db.execute('BEGIN')
+            return state_refs(db, action_id, commit_id)
 
     def execution_commit(self, commit_id):
         with self._connection() as db:
@@ -1847,6 +1879,8 @@ class RunJournal:
         from demiflow.execution.contracts.recovery_contract import document, RecoveryContractError
         from itertools import islice
         raw = document(prepared).decode()
+        from demiflow.execution.journal.recovery_generations import validate_prepared
+        validate_prepared(self, fence, commit_id, prepared)
         limits = self.recovery_identity()['limits']
         state_limit, artifact_limit = limits['max_state_bytes'], limits['max_artifacts']
         from demiflow.execution.storage.artifact_manifest import prepared_references

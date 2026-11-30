@@ -116,7 +116,8 @@ class CommitCoordinator:
         for commit_id in fact['prepared'].get('raw_acquisitions', ()):
             inspect_acquisition(self.run, commit_id)
         if inspect_state:
-            for reference in fact['prepared']['state'].values():
+            refs = self._generation_state_refs(fact)
+            for reference in (fact['prepared']['state'].values() if refs is None else refs):
                 self.artifacts.read(reference)
         for sink_id, sink in sinks.items():
             receipt = sink.inspect(fact['prepared']['sinks'][sink_id], context)
@@ -124,6 +125,12 @@ class CommitCoordinator:
             if receipt != fact['receipts'][sink_id]:
                 raise RecoveryContractError('Completed receipt differs from artifact evidence')
         return fact
+
+    def _generation_state_refs(self, fact):
+        # Queue-native commit stores are not RunJournal recovery generations.
+        # Their existing complete state verification remains mandatory.
+        reader = getattr(self.journal, 'recovery_state_refs', None)
+        return reader(self.action.action_id, fact['commit_id']) if reader is not None else None
 
     def _finish(self, fact, sinks, acknowledge):
         context = self._context(fact["commit_id"])
@@ -135,7 +142,8 @@ class CommitCoordinator:
         from demiflow.execution.native_queue.raw_objects import inspect_acquisition
         for commit_id in prepared.get('raw_acquisitions', ()):
             inspect_acquisition(self.run, commit_id)
-        for reference in prepared["state"].values():
+        refs = self._generation_state_refs(fact) if fact['status'] == 'acked' else None
+        for reference in (prepared['state'].values() if refs is None else refs):
             self.artifacts.read(reference)
         # Even confirmed receipts are inspected, so corruption cannot turn into
         # a silently skipped source prefix.

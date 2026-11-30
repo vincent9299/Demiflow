@@ -978,6 +978,13 @@ class _ReadonlyJournal:
             _checked_native_roots(dict(identity=binding, object_roots=records))
         return records
 
+    def recovery_state_refs(self, action_id, commit_id):
+        """Read exact original native state references after proved retirement."""
+        from demiflow.execution.journal.recovery_generations import state_refs
+        with self._connection() as db:
+            db.execute('BEGIN')
+            return state_refs(db, action_id, commit_id)
+
     def recovery_identity(self):
         return self._one('runtime_identity')
 
@@ -1460,6 +1467,14 @@ def gc_root_documents(journal, *, max_document_bytes):
                     raise UnprovenGC('Journal root exceeds collector decode bound')
                 rows = db.execute('SELECT rowid,' + ','.join(fields) + ' FROM ' + table +
                     ' WHERE rowid=?', (sizes[0],)).fetchall()
+                if table == 'runtime_commits' and 'recovery_generation_revision' in existing:
+                    proof = db.execute('SELECT action_id,commit_id,recovery_generation_revision '
+                        'FROM runtime_commits WHERE rowid=?', (sizes[0],)).fetchone()
+                    if proof[2] is not None:
+                        from demiflow.execution.journal.recovery_generations import state_refs
+                        state_refs(db, proof[0], proof[1])
+                        rows = [(r[0], r[1], json.dumps({k: v for k, v in json.loads(r[2]).items()
+                                                        if k != 'state'})) for r in rows]
             if not rows:
                 break
             for row in rows:
@@ -1473,7 +1488,15 @@ def gc_owner_publications(journal, *, maximum):
     """Read the original typed publication proofs of bounded live owners."""
     from demiflow.execution.contracts.errors import UnprovenGC
     with journal._connection() as db:
-        owners = db.execute('SELECT DISTINCT store_id,digest,key FROM artifact_owner LIMIT ?',
+        columns = {r[1] for r in db.execute('PRAGMA table_info(runtime_artifact_closures)')}
+        exclusion = ''
+        if 'recovery_role' in columns:
+            # A generation role is traced by its exact typed roots below. Its
+            # transitive members must not become independent typed audit roots.
+            exclusion = (' WHERE o.direct=1 OR NOT EXISTS (SELECT 1 FROM runtime_artifact_closures c '
+                'JOIN runtime_commits k ON k.commit_id=c.recovery_commit_id '
+                'WHERE c.owner=o.owner AND c.status=\'complete\' AND k.recovery_generation_revision IS NOT NULL)')
+        owners = db.execute('SELECT DISTINCT o.store_id,o.digest,o.key FROM artifact_owner o' + exclusion + ' LIMIT ?',
                             (maximum + 1,)).fetchall()
     if len(owners) > maximum:
         raise UnprovenGC('Owner roots exceed trace budget')
@@ -1505,3 +1528,41 @@ def gc_object_page(journal, *, after):
     with journal._connection() as db:
         return db.execute('SELECT store_id,digest,bytes,charge_id FROM runtime_dataflow_objects '
             'WHERE (store_id,digest)>(?,?) ORDER BY store_id,digest LIMIT 64', after).fetchall()
+
+
+def gc_recovery_roots(journal, *, max_document_bytes):
+    """Yield bounded original roles; evidence never implies transitive ownership."""
+    from demiflow.execution.journal.recovery_generations import current, state_refs, _roles
+    from demiflow.execution.contracts.errors import UnprovenGC
+    after = ''
+    with journal._connection() as db:
+        columns = {r[1] for r in db.execute('PRAGMA table_info(runtime_actions)')}
+    if 'recovery_commit_id' not in columns:
+        return
+    while True:
+        with journal._connection() as db:
+            db.execute('BEGIN')
+            row = db.execute('SELECT action_id FROM runtime_actions WHERE action_id>? '
+                             'AND recovery_commit_id IS NOT NULL ORDER BY action_id LIMIT 1', (after,)).fetchone()
+            if row is None:
+                return
+            after = row[0]
+            generation = current(db, after)
+            values = _roles(db, after, generation['confirmed_commit_id'], 16384)
+            # Read only current state and independently protected original
+            # files, using the existing protection index. Do not rescan every
+            # historical generation or its retired carrier.
+            commits = [(generation['confirmed_commit_id'],)]
+            maximum = db.execute("SELECT json_extract(document,'$.limits.max_artifacts') FROM runtime_identity").fetchone()[0]
+            protected = db.execute('SELECT DISTINCT c.commit_id FROM runtime_artifacts a '
+                'JOIN runtime_commits c ON c.commit_id=a.reference_commit_id '
+                'WHERE a.protected=1 AND c.action_id=? AND c.recovery_generation_revision IS NOT NULL '
+                'AND c.commit_id<>? LIMIT ?', (after, generation['confirmed_commit_id'], maximum + 1)).fetchall()
+            if len(protected) > maximum:
+                raise UnprovenGC('Independent state roots exceed the original artifact bound')
+            commits.extend(protected)
+            for (commit_id,) in commits:
+                values.extend(dict(role='state', reference=ref) for ref in state_refs(db, after, commit_id))
+            if len(json.dumps(values).encode()) > max_document_bytes:
+                raise UnprovenGC('Recovery root projection exceeds the original control bound')
+        yield from values
