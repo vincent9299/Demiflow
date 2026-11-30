@@ -123,6 +123,31 @@ class WorkerBinding:
 
 
 @dataclass(frozen=True)
+class WorkerExecutionNoticeBinding:
+    """Notice identity only, never an authenticated WorkerBinding for 07.
+
+    The wire carries one optional occurrence, not the sealed allowed-occurrence
+    set. The receiver must compare these coordinates with its current work or
+    the original grant before acting; this value establishes no ownership.
+    """
+    run_id: str
+    attempt: int
+    fence: str
+    action_id: str
+    allocation_id: str
+    boot_id: str
+    work_id: str
+    assignment_epoch: int
+
+    def __post_init__(self):
+        for name in ('run_id', 'fence', 'action_id', 'allocation_id', 'boot_id'):
+            _identifier(getattr(self, name))
+        _integer(self.attempt)
+        _integer(self.assignment_epoch)
+        _digest(self.work_id)
+
+
+@dataclass(frozen=True)
 class ExecutionShareRequest:
     """Ask for additional slots over the original authenticated control stream."""
     declaration_id: str
@@ -324,3 +349,56 @@ def decode_execution_share_reply(payload, *, bounds):
     value = kind(**_fields(payload, kind))
     encode_execution_share_reply(value, bounds=bounds)
     return value
+
+
+_WORKER_NOTICE_IDENTITIES = tuple(part.name for part in fields(WorkerExecutionNoticeBinding))
+_WORKER_NOTICE_FIELDS = frozenset(_WORKER_NOTICE_IDENTITIES) | {'kind', 'occurrence_id', 'command'}
+_WORKER_NOTICE_KINDS = {ExecutionShareReclaim: 'share_reclaim',
+                        ExecutionShareWakeup: 'execution_share_wakeup'}
+
+
+def _notice_occurrence(occurrence_id, notice):
+    if occurrence_id is not None:
+        return _digest(occurrence_id)
+    if type(notice) is not ExecutionShareReclaim:
+        raise _invalid('only execution reclaim cleanup may omit its occurrence')
+    return None
+
+
+def encode_worker_execution_share_notice(binding, occurrence_id, notice, *, bounds):
+    """Encode a notice using the original authenticated work projection.
+
+    A missing occurrence is only a reclaim cleanup notice, never permission to
+    start calls. This projection does not serialize the allowed-occurrence set.
+    """
+    if type(binding) is not WorkerBinding or type(notice) not in _WORKER_NOTICE_KINDS:
+        raise _invalid('Worker notice requires an original binding and execution notice')
+    occurrence_id = _notice_occurrence(occurrence_id, notice)
+    if occurrence_id is not None and occurrence_id not in binding.occurrences:
+        raise _invalid('Worker notice occurrence is outside its original work')
+    projection = WorkerExecutionNoticeBinding(**{
+        name: getattr(binding, name) for name in _WORKER_NOTICE_IDENTITIES})
+    payload = {**_plain(projection), 'kind': _WORKER_NOTICE_KINDS[type(notice)],
+               'occurrence_id': occurrence_id,
+               'command': encode_execution_share_payload(notice, bounds=bounds)}
+    _bounded(payload, bounds)
+    return payload
+
+
+def decode_worker_execution_share_notice(value, *, bounds):
+    """Return (notice identity, optional occurrence, reclaim or wakeup).
+
+    The identity is WorkerExecutionNoticeBinding, not WorkerBinding, and must
+    never be supplied to 07's authenticated dispatch. The worker owns the full
+    comparison against its current work or the original grant's work/boot.
+    """
+    if (not isinstance(value, Mapping) or value.keys() != _WORKER_NOTICE_FIELDS
+            or type(value['kind']) is not str or value['kind'] not in _WORKER_NOTICE_KINDS.values()):
+        raise _invalid('unknown or missing Worker execution notice field')
+    binding = WorkerExecutionNoticeBinding(**{name: value[name] for name in _WORKER_NOTICE_IDENTITIES})
+    notice = decode_execution_share_payload(value['kind'], value['command'], bounds=bounds)
+    occurrence_id = _notice_occurrence(value['occurrence_id'], notice)
+    payload = {**_plain(binding), 'kind': value['kind'], 'occurrence_id': occurrence_id,
+               'command': encode_execution_share_payload(notice, bounds=bounds)}
+    _bounded(payload, bounds)
+    return binding, occurrence_id, notice

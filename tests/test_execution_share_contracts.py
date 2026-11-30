@@ -9,9 +9,10 @@ from demiflow.execution.contracts.dataflow_codec import compute_physical_digest,
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.execution_shares import (
     ExecutionDemand, ExecutionGrant, ExecutionLimits, ExecutionShareReclaim,
-    ExecutionShareRequest, ExecutionShareReturn, ExecutionShareWakeup, WorkerBinding,
+    ExecutionShareRequest, ExecutionShareReturn, ExecutionShareWakeup, WorkerBinding, WorkerExecutionNoticeBinding,
     decode_execution_share_payload, decode_execution_share_reply,
     encode_execution_share_payload, encode_execution_share_reply, execution_cohort_id,
+    decode_worker_execution_share_notice, encode_worker_execution_share_notice,
 )
 from demiflow.execution.contracts.request_shares import ShareWait
 from test_runtime_v3_c import bounds, make, sha
@@ -147,3 +148,78 @@ def test_old_request_return_and_new_execution_events_keep_distinct_shapes():
     with pytest.raises(DataflowError):
         encode_wire(replace(event, payload={'occurrence_id': None, 'command': {}}),
                     type_name='WorkerEvent', bounds=bounds())
+
+
+def _notice_binding():
+    return WorkerBinding('run', 2, 'fence', 'action', 'allocation', 'boot', sha('work'), 3,
+                         (sha('node'), sha('second-node')))
+
+
+@pytest.mark.parametrize(('occurrence', 'notice'), [
+    (sha('node'), ExecutionShareReclaim(4, '2')),
+    (None, ExecutionShareReclaim(4, '2')),
+    (sha('node'), ExecutionShareWakeup(4, '3')),
+])
+def test_worker_execution_notice_json_roundtrip_preserves_original_identity_without_credentials(occurrence, notice):
+    original = _notice_binding()
+    payload = encode_worker_execution_share_notice(original, occurrence, notice, bounds=bounds())
+    assert set(payload) == {'kind', 'run_id', 'attempt', 'fence', 'action_id', 'allocation_id',
+                            'boot_id', 'work_id', 'assignment_epoch', 'occurrence_id', 'command'}
+    wire = json.dumps(payload).encode('utf-8')
+    binding, restored_occurrence, restored = decode_worker_execution_share_notice(json.loads(wire), bounds=bounds())
+    assert type(binding) is WorkerExecutionNoticeBinding
+    assert all(getattr(binding, name) == getattr(original, name) for name in (
+        'run_id', 'attempt', 'fence', 'action_id', 'allocation_id', 'boot_id', 'work_id', 'assignment_epoch'))
+    assert not hasattr(binding, 'occurrences')
+    assert restored_occurrence == occurrence and restored == notice
+    with pytest.raises(DataflowError):
+        encode_worker_execution_share_notice(binding, occurrence, notice, bounds=bounds())
+    with pytest.raises(DataflowError):
+        encode_wire(binding, type_name='WorkerExecutionNoticeBinding', bounds=bounds())
+
+
+def test_notice_cannot_expand_occurrence_membership_or_use_empty_authenticated_binding():
+    binding, notice = _notice_binding(), ExecutionShareWakeup(4, '1')
+    for occurrence in (None, sha('unowned-node'), True, 'bad-digest'):
+        with pytest.raises(DataflowError):
+            encode_worker_execution_share_notice(binding, occurrence, notice, bounds=bounds())
+    with pytest.raises(DataflowError, match='nonempty'):
+        replace(binding, occurrences=())
+    payload = encode_worker_execution_share_notice(binding, sha('node'), notice, bounds=bounds())
+    with pytest.raises(DataflowError, match='omit'):
+        decode_worker_execution_share_notice(dict(payload, occurrence_id=None), bounds=bounds())
+
+
+@pytest.mark.parametrize('change', [
+    {'occurrences': [sha('node')]}, {'kind': 'execution_share_request'}, {'attempt': True},
+    {'attempt': 0}, {'assignment_epoch': -1}, {'work_id': 'work'}, {'boot_id': 'boot/other'},
+    {'occurrence_id': '01'}, {'run_id': None}, {'kind': ['share_reclaim']},
+])
+def test_worker_execution_notice_rejects_unknown_fields_and_invalid_identity_on_wire(change):
+    payload = encode_worker_execution_share_notice(_notice_binding(), sha('node'),
+                                                  ExecutionShareReclaim(4, '1'), bounds=bounds())
+    payload.update(change)
+    with pytest.raises(DataflowError):
+        decode_worker_execution_share_notice(json.loads(json.dumps(payload)), bounds=bounds())
+
+
+def test_worker_execution_notice_rejects_cross_authority_nested_fields_and_bounds_whole_envelope():
+    payload = encode_worker_execution_share_notice(_notice_binding(), None,
+                                                  ExecutionShareReclaim(4, '1'), bounds=bounds())
+    missing = dict(payload)
+    del missing['fence']
+    with pytest.raises(DataflowError, match='missing'):
+        decode_worker_execution_share_notice(missing, bounds=bounds())
+    for changes in ({'control_kind': 'request'}, {'dimensions': ['rate']}, {'sender_id': 'request-sender'},
+                    {'quota_epoch': True}, {'grant_id': '01'}):
+        altered = dict(payload, command={**payload['command'], **changes})
+        with pytest.raises(DataflowError):
+            decode_worker_execution_share_notice(json.loads(json.dumps(altered)), bounds=bounds())
+    # The command itself fits; the original work identity must fit as well.
+    limit = len(json.dumps(payload['command']).encode()) + 20
+    encode_execution_share_payload(ExecutionShareReclaim(4, '1'), bounds=bounds(max_control_bytes=limit))
+    with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
+        decode_worker_execution_share_notice(payload, bounds=bounds(max_control_bytes=limit))
+    with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
+        encode_worker_execution_share_notice(_notice_binding(), None, ExecutionShareReclaim(4, '1'),
+                                            bounds=bounds(max_control_bytes=limit))
