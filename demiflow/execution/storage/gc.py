@@ -177,6 +177,7 @@ class _Trace:
             self.maximum = min(self.maximum, max(1, self._metadata_limit // 2048))
         self.refs, self.pending, self.states = {}, [], set()
         self.sizes = {}
+        self.recovery_evidence = []
         self._strings = {}
         self._entry_bytes = 0
         self.steps, self.bytes = 0, 0
@@ -414,7 +415,7 @@ class _Trace:
             self.value(nested, depth + 1, store_id=store_id)
 
     def roots(self):
-        from demiflow.execution.journal.run_reader import gc_root_documents, gc_owner_publications
+        from demiflow.execution.journal.run_reader import gc_root_documents, gc_owner_publications, gc_recovery_roots
         limit = min(self.bounds.max_control_bytes, self.bounds.max_resident_bytes // 32)
         for raw in gc_root_documents(self.journal, max_document_bytes=limit):
             if len(raw.encode()) > self.bounds.max_control_bytes:
@@ -424,6 +425,28 @@ class _Trace:
         # Owners require the original typed publication, not an assumed leaf.
         for raw in gc_owner_publications(self.journal, maximum=self.maximum):
             self.value(self.decode(raw.encode()))
+
+        for root in gc_recovery_roots(self.journal, max_document_bytes=limit):
+            role, reference = root['role'], root['reference']
+            if role == 'material':
+                self.add(reference)
+            elif role == 'evidence':
+                if len(self.recovery_evidence) >= self.maximum:
+                    raise _TraceBudget('Recovery evidence exceeds the original root budget')
+                self.recovery_evidence.append(ArtifactRef(**reference))
+            elif role == 'state':
+                if (set(reference) != {'state_id', 'path', 'bytes', 'sha256'}
+                        or reference['path'] != 'state/' + reference['sha256'] + '.json'):
+                    raise UnprovenGC('Invalid native recovery state reference')
+                from demiflow.execution.storage.artifact_manifest import _read
+                raw = _read(self.journal.directory / reference['path'],
+                    min(self.bounds.max_state_bytes, self.bounds.max_resident_bytes // 32),
+                    size=reference['bytes'], digest=reference['sha256'])
+                self.check(len(raw))
+                # The original positive generation already supplies typed
+                # material/evidence roles. Audit fields are not new roots.
+            else:
+                raise UnprovenGC('Unknown recovery root role')
 
     def read_control_material(self, store, ref):
         maximum = min(self.bounds.max_control_bytes, self.bounds.max_resident_bytes // 32)
@@ -559,22 +582,37 @@ class _Trace:
             else:
                 raise UnprovenGC('Unknown artifact carrier: ' + media)
         if not self._typed_roots:
+            # Process evidence after all transitive material roots, so a shared
+            # object required as material always gets its stronger traversal.
+            for ref in self.recovery_evidence:
+                store = RunArtifactStore(root=self.journal.directory / '.dataflow-store',
+                    store_id=ref.store_id, journal=None, bounds=self.bounds, readonly=True)
+                for chunk in store.read(ref, max_bytes=max(1, ref.size_bytes)):
+                    self.check(len(chunk))
+                key = (ref.store_id, ref.key, ref.media_type)
+                if key not in self.refs:
+                    self.add(ref)
+                    self.pending.pop()  # verified bytes, deliberately no typed children
             return {(ref.store_id, ref.digest) for ref in self.refs.values()}
 
 
 def material_closure_members(run, bounds, roots):
     """Resolve and verify every typed member using the original artifact reader."""
-    from itertools import chain
+    now = time.monotonic()
+    remaining = min(run.deadline - time.time(), run.limits['timeout_s'] - (now - run.started),
+                    bounds.timeout_ms / 1000)
+    return journal_material_closure_members(run.journal, bounds, roots, deadline=now + remaining)
 
+
+def journal_material_closure_members(journal, bounds, roots, *, deadline):
+    """Use the same bounded typed traversal from original journal identity."""
+    from itertools import chain
     roots = iter(roots)
     first = next(roots, None)
     if first is None:
         return ()
-    now = time.monotonic()
-    remaining = min(run.deadline - time.time(), run.limits['timeout_s'] - (now - run.started),
-                    bounds.timeout_ms / 1000)
     try:
-        trace = _Trace(run.journal, bounds, deadline=now + remaining, typed_roots=True)
+        trace = _Trace(journal, bounds, deadline=deadline, typed_roots=True)
         trace.walk(roots=chain((first,), roots))
         return tuple(trace.refs.values())
     except _TraceBudget as exc:
