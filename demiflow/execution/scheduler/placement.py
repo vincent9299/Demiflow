@@ -109,15 +109,10 @@ class DataflowScheduler:
 
     # -- resource binding -------------------------------------------------
     def _owner_binding(self) -> tuple[str, int, str]:
-        journal = self._resources.state.journal
-        identity = journal.recovery_identity()
-        if not identity or "run_id" not in identity:
-            raise DataflowError("FENCED", "resource scope has no run identity")
-        with journal._connection() as db:
-            row = db.execute("SELECT attempt,fence FROM runtime_owner").fetchone()
-        if row is None:
-            raise DataflowError("FENCED", "no current resource owner")
-        return identity["run_id"], int(row[0]), row[1]
+        try:
+            return self._resources.state.resource_owner()
+        except ResourceError as error:
+            raise DataflowError(error.code, error.reason) from error
 
     def _context(self, operation_id: str) -> MutationContext:
         _, attempt, fence = self._owner_binding()

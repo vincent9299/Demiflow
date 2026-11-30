@@ -16,7 +16,7 @@ from demiflow.planning.dataflow_policy import resolve_runtime_policy
 
 def request(dataset):
     return ActionRequest(kind='take_all', source=dataset._source, plan=dataset._plan,
-        arguments={}, sink=None, programs=(), provider='local',
+        arguments={'max_rows': 128, 'max_bytes': 1 << 20}, sink=None, programs=(), provider='local',
         action=RunAction(_CompileContext(), 'codec-components', {}))
 
 

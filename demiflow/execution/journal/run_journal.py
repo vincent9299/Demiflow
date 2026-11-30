@@ -759,6 +759,26 @@ class RunJournal:
             row = db.execute('SELECT document FROM runtime_identity').fetchone()
             return json.loads(row[0]) if row else None
 
+    def resource_owner(self) -> tuple[str, int, str]:
+        """Read the original run and its current resource mutation authority together."""
+        if not self.path.is_file():
+            raise ExecutionConflict('No current owner for the resource scope')
+        with self._connection() as db:
+            tables = db.execute("""SELECT COUNT(*) FROM sqlite_master
+                                   WHERE type='table' AND name IN ('runtime_identity', 'execution_state', 'runtime_owner')""")
+            if tables.fetchone()[0] != 3:
+                raise ExecutionConflict('No current owner for the resource scope')
+            row = db.execute("""SELECT runtime_identity.document, execution_state.document,
+                                       runtime_owner.attempt, runtime_owner.fence
+                                FROM runtime_identity CROSS JOIN execution_state CROSS JOIN runtime_owner""").fetchone()
+        if row is None:
+            raise ExecutionConflict('No current owner for the resource scope')
+        configuration, state, attempt, fence = row
+        run_id = json.loads(configuration).get('run_id')
+        if run_id is None or json.loads(state)['attempt'] != attempt:
+            raise ExecutionConflict('The resource owner differs from the original run attempt')
+        return run_id, attempt, fence
+
     def incomplete_execution(self):
         with self._connection() as db:
             return (db.execute('SELECT 1 FROM runtime_actions WHERE result IS NULL LIMIT 1').fetchone() is not None
