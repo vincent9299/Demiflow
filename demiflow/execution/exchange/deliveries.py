@@ -51,6 +51,8 @@ class DeliveryExchange:
         self._inflight = {}
         self._released_peers = {}
         self._peer_history_limit = bounds.max_pending_events if bounds is not None else 4096
+        self._admission_plan = None
+        self._admission_lanes = frozenset()
         self._target_eoi = {}
         self._target_last = {}
         self._pending_eoi = {}
@@ -69,6 +71,117 @@ class DeliveryExchange:
         self._finite_acks = {}
         self.finite_seals = {}
 
+    @staticmethod
+    def _lane(payload):
+        if payload is None:
+            return None
+        if payload.get('edge_id') is None:
+            return ('terminal', payload['producer_partition'])
+        return ('edge', payload['edge_id'], payload['producer_partition'], payload['target_partition'])
+
+    def _live_lanes(self):
+        return ({self._lane(entry.payload) for entry in self._inflight.values() if entry.payload is not None}
+                | {self._lane(entry['payload']) for entry in self._parked.values()})
+
+    def bind_admission(self, physical, graph, active_works):
+        """Reserve minimum downstream progress inside the original joint window.
+
+        03 calls this with its actually admitted works before starting business
+        execution. Only simultaneously active sealed streams are reserved; old
+        physical responsibilities remain represented by the original live table.
+        This is metadata admission, not a scheduler, body grant or second ledger.
+        """
+        from collections.abc import Mapping
+        from ..contracts.dataflow import PhysicalDataflow, DataflowGraph, PartitionWork
+        from ..contracts.dataflow_codec import compute_whole_work_id
+        if (type(physical) is not PhysicalDataflow or type(graph) is not DataflowGraph
+                or graph.dag_id != physical.dag_id or self._bounds is None
+                or self._bounds != physical.bounds):
+            raise DataflowError('FENCED', 'Delivery admission requires its original sealed plan and bounds')
+        if self._admission_plan is not None and self._admission_plan != (physical.plan_id, graph.action_id):
+            raise DataflowError('FENCED', 'Delivery admission cannot change the original action plan')
+        works = tuple(active_works.values()) if isinstance(active_works, Mapping) else tuple(active_works)
+        if len(works) > self._bounds.max_partitions:
+            raise DataflowError('RESOURCE_INFEASIBLE', 'Active delivery works exceed the sealed partition bound')
+        stages = {stage.stage_id: stage for stage in physical.stages}
+        by_partition, lanes = {}, set()
+        for work in works:
+            if type(work) is not PartitionWork:
+                raise DataflowError('INVALID_CONTRACT', 'Delivery admission needs original PartitionWork values')
+            stage = stages.get(work.stage_id)
+            if (stage is None or work.partition_id not in stage.partitions or work.partition_id in by_partition
+                    or work.work_id != compute_whole_work_id(graph.action_id, physical.plan_revision,
+                                                           work.stage_id, work.partition_id)):
+                raise DataflowError('FENCED', 'Delivery work differs from its original sealed stage')
+            by_partition[work.partition_id] = stage
+            if set(stage.occurrences) & set(graph.terminals):
+                lanes.add(('terminal', work.partition_id))
+        edges = {edge.edge_id: edge for edge in graph.edges}
+        for spec in physical.exchanges:
+            edge = edges.get(spec.edge_id)
+            if edge is None or spec.mode == 'finite_sealed':
+                continue
+            if spec.routing == 'forward' and len(spec.producer_partitions) != len(spec.consumer_partitions):
+                raise DataflowError('INVALID_CONTRACT', 'Forward delivery admission requires original ordinal pairs')
+            for index, producer in enumerate(spec.producer_partitions):
+                if producer not in by_partition or edge.producer not in by_partition[producer].occurrences:
+                    continue
+                targets = (spec.consumer_partitions[index],) if spec.routing == 'forward' else spec.consumer_partitions
+                for consumer in targets:
+                    if consumer in by_partition and edge.consumer in by_partition[consumer].occurrences:
+                        lanes.add(('edge', spec.edge_id, producer, consumer))
+        if len(lanes) > self._peer_history_limit:
+            raise DataflowError('RESOURCE_INFEASIBLE', 'Simultaneous delivery streams exceed the original progress window')
+        if 512 * len(lanes) > self._bounds.max_state_bytes:
+            raise DataflowError('RESOURCE_INFEASIBLE', 'Simultaneous delivery descriptors exceed the original metadata window')
+        if len(lanes | self._live_lanes()) > self._peer_history_limit:
+            raise DataflowError('CAPACITY_PENDING', 'Old physical deliveries still own the next cohort window', retryable=True)
+        self._admission_plan = physical.plan_id, graph.action_id
+        self._admission_lanes = frozenset(lanes)
+        self._trim_recent()
+
+    def _trim_recent(self):
+        # Completed summaries share the same distinct-delivery budget. Evicting
+        # an old summary never retires an active body or fabricates an ACK.
+        while len(self._inflight.keys() | self._parked.keys() | self._released_peers.keys()) > self._peer_history_limit:
+            if not self._released_peers:
+                break
+            self._released_peers.pop(next(iter(self._released_peers)))
+
+    @staticmethod
+    def _delivery_metadata(key, entry):
+        return len(document([key, dict(producer=entry.producer_identity, receiver=entry.receiver_identity,
+            edge=entry.edge, peer=entry.peer, payload=entry.payload, row_count=entry.row_count,
+            consumed_rows=entry.row_count, admitted=False, released=False, pending_release=False)]))
+
+    def _admit_delivery(self, payload, *, producer, receiver, edge, rows, peer):
+        lane = self._lane(payload)
+        live = self._inflight.keys() | self._parked.keys()
+        occupied = self._live_lanes()
+        reserved = self._admission_lanes | occupied
+        missing_others = len(reserved - occupied - {lane})
+        if len(live) + 1 + missing_others > self._peer_history_limit:
+            raise DataflowError('CAPACITY_PENDING', 'Original delivery window preserves downstream progress', retryable=True)
+        # The immutable payload is also bounded by the existing control state
+        # ceiling. No per-stream copy of the run budget is added.
+        if self._bounds is not None:
+            candidate = _Delivery(producer, receiver, edge, peer, payload=dict(payload), row_count=rows)
+            amount = self._delivery_metadata(payload['delivery_id'], candidate)
+            minimum = self._bounds.max_state_bytes // max(1, len(reserved))
+            if amount > minimum:
+                raise DataflowError('BUDGET_EXCEEDED', 'One delivery descriptor exceeds its guaranteed progress space')
+            resident = sum(self._delivery_metadata(key, entry) for key, entry in self._inflight.items())
+            resident += sum(len(document([key, entry])) for key, entry in self._parked.items())
+            if resident + amount + minimum * missing_others > self._bounds.max_state_bytes:
+                raise DataflowError('CAPACITY_PENDING', 'Original delivery metadata window is full', retryable=True)
+            while self._released_peers and resident + amount + sum(
+                    len(document([key, value])) for key, value in self._released_peers.items()) > self._bounds.max_state_bytes:
+                self._released_peers.pop(next(iter(self._released_peers)))
+        while len(live | self._released_peers.keys()) + 1 > self._peer_history_limit:
+            if not self._released_peers:
+                break
+            self._released_peers.pop(next(iter(self._released_peers)))
+
     def _require_new(self, key):
         if key in self._inflight or key in self._parked or key in self._released_peers:
             raise DataflowError("INVALID_CONTRACT", "duplicate in-flight delivery")
@@ -82,10 +195,19 @@ class DeliveryExchange:
             raise DataflowError('FENCED', 'terminal differs from original producer work')
         if type(receiver) is not tuple or len(receiver) != 4 or receiver[0] != 'controller':
             raise DataflowError('INVALID_CONTRACT', 'terminal requires observed controller reader')
-        if len(self._inflight) >= self._peer_history_limit:
-            raise DataflowError('CAPACITY_PENDING', 'terminal delivery window is full')
+        rows = block.row_count if block is not None else payload['rows']
+        first = payload['first_route_sequence'] if block is not None else payload['sequence']
+        last = payload['last_route_sequence'] if block is not None else first + rows - 1
+        tail_key = ('terminal', work_id, payload['producer_partition'])
+        previous = self._target_last.get(tail_key)
+        if rows and previous is not None and first <= previous:
+            raise DataflowError('FENCED', 'terminal repeats an already observed original output range')
+        self._admit_delivery(payload, producer=producer, receiver=receiver, edge='terminal',
+            rows=rows, peer=block is not None and block.peer is not None)
         self._inflight[key] = _Delivery(producer, receiver, 'terminal', block is not None and block.peer is not None,
-            payload=dict(payload), row_count=block.row_count if block is not None else payload['rows'])
+            payload=dict(payload), row_count=rows)
+        if rows:
+            self._target_last[tail_key] = last
 
     def route(self, payload, spec, producer, by_partition, *, parking, bounds, dispatch=True):
         key = payload['delivery_id']
@@ -97,9 +219,10 @@ class DeliveryExchange:
                 or payload['target_partition'] not in spec.consumer_partitions
                 or payload['edge_id'] != spec.edge_id or payload['route_epoch'] != spec.route_epoch):
             raise DataflowError('FENCED', 'delivery is outside physical channel membership')
-        if len(self._inflight) >= bounds.max_pending_events:
-            raise DataflowError('CAPACITY_PENDING', 'original delivery window is full')
+        self._peer_history_limit = bounds.max_pending_events
         target = by_partition.get(payload['target_partition'])
+        self._admit_delivery(payload, producer=producer if target is not None else None,
+                             receiver=target, edge=spec.edge_id, rows=block.row_count, peer=block.peer is not None)
         output = (spec.edge_id, payload['producer_partition'])
         tail_key = (*output, payload['target_partition'])
         if tail_key in self._target_eoi or output in self._output_stops:
@@ -205,8 +328,7 @@ class DeliveryExchange:
         if not entry.peer and entry.admitted and entry.released:
             del self._inflight[key]
             self._released_peers[key] = entry.producer_identity, entry.receiver_identity, (entry.payload['producer_partition'] if entry.payload is not None else None)
-            if len(self._released_peers) > max(1, self._peer_history_limit):
-                self._released_peers.pop(next(iter(self._released_peers)))
+            self._trim_recent()
             if entry.edge is None and receiver is not None:
                 self._finite_acks[key] = entry.receiver_identity
             parked = self._parked.get(key)
@@ -230,8 +352,7 @@ class DeliveryExchange:
             raise DataflowError('INVALID_CONTRACT', 'producer release precedes real reader release')
         self._released_peers[key] = entry.producer_identity, entry.receiver_identity, (entry.payload['producer_partition'] if entry.payload is not None else None)
         del self._inflight[key]
-        if len(self._released_peers) > self._peer_history_limit:
-            self._released_peers.pop(next(iter(self._released_peers)))
+        self._trim_recent()
 
     def can_cut(self):
         return self._inflight.keys() <= self._parked.keys()
