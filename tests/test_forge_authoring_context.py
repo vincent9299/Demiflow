@@ -522,10 +522,11 @@ def test_collect_project_facts_and_role_based_assemble_context(tmp_path, referen
     assert 'pipeline-authoring.md' in dev_ctx['text']
     for retired in ('notebook_guidance', 'dataskill', '__demiflow_data_tools__'):
         assert retired not in dev_ctx['text']
-    # Owner decision (2026-11-29): the guidance names data_tools/ only beside notebooks/, to exempt the Workbench
-    # data-page directories and forbid Flow and operator code from importing them; no data-tool authoring returns.
+    # Owner decision (2026-11-29): the guidance names data_tools/ only beside notebooks/ (the exempt Workbench
+    # data-page directories, the root allowlist and the import prohibition); no data-tool authoring returns.
     asset_lines = [line for line in dev_ctx['text'].splitlines() if 'data_tools' in line]
-    assert asset_lines and all('notebooks/' in line and ('严禁' in line or '不得' in line) for line in asset_lines)
+    assert asset_lines and all('notebooks/' in line for line in asset_lines)
+    assert any('不得' in line or '严禁' in line for line in asset_lines)
 
     dev_no_overview = assemble_context(proj, role='developer', include_overview=False, reference=reference, allowed_roots=())
     assert '### 已登记管道' not in dev_no_overview['text']

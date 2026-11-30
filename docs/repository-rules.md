@@ -91,7 +91,7 @@ main 前进之前的验收范围由本次改动实际触及的路径决定，不
 | 改动触及 | 默认运行 |
 |---|---|
 | 仅文档与记录：`docs/`、各级 `*.md`、不参与运行的说明文件 | 合入闸 |
-| 工作台与 Forge：`demiflow/workbench/`、`demiflow/forge/` 及其静态资源、`tools/forge_analysis/`、`integrations/coding-agent/`，以及对应测试 | 合入闸；standard 线中的工作台与 Forge 测试；本次改动的测试；第 6 条的浏览器验收 |
+| 工作台与 Forge：`demiflow/workbench/`、`demiflow/forge/` 及其静态资源、`tools/forge_analysis/`，以及对应测试 | 合入闸；standard 线中的工作台与 Forge 测试；本次改动的测试；第 6 条的浏览器验收 |
 | 引擎、算子与 SDK：`demiflow/` 下其余包与顶层模块，以及对应测试 | 合入闸；本次改动的测试；standard 线中受这次改动影响的引擎测试；按下两行追加的线 |
 | 引擎改动另外触及持久格式、封存、运行账本或恢复路径 | 追加 historical 线 |
 | 引擎改动另外触及 Ray 后端、调度或资源管理 | 追加 ray 线；与上一行同时成立时再追加 historical_ray 线 |
@@ -220,3 +220,5 @@ git -C "$FORMAL" ls-remote origin refs/heads/main "refs/tags/$MAIN_TAG" "refs/ta
 2026-11-24（续）：真人要求“只跑受影响的部分”，并决定“去掉工具，直接由合入的人判断”。5.1 的表由“必须运行”改为默认起点；范围由合入的人读过改动内容后判断并负责，可以缩小，也必须在从路径看不出影响时扩大，理由写入发版记录，判断失误由每日全量兜底。曾短暂加入的范围工具、导入记录器和“测试文件 → 模块”对应表在进入 main 之前撤销。
 
 2026-11-27：合入闸记录受测 Git 树。正式发布机在更新引用、推送和预览换版前核验同一份验收证据与未关闭的评审退回。
+
+2026-11-29：真人决定删除外部 Agent 工作区技能 `integrations/coding-agent/demiflow-workspace/`（`integrations/` 目录随之移除），第 5.1 节表中对应路径同步删除。
