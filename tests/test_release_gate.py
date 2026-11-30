@@ -95,6 +95,86 @@ def test_ordered_review_blocks_main_tag_and_push_until_changed_fix(checkout, tmp
     assert gate.commit(remote, 'main') == gate.commit(remote, pub['main_tag']) == fixed
 
 
+def test_prepared_refs_require_independently_signed_operator_evidence(checkout, tmp_path):
+    from tools import operator_gate
+
+    repo, records, directory, pub = checkout
+    save(directory / 'publication.json', pub)
+    policy = tmp_path / 'protected-policy'
+    policy.mkdir()
+    key = tmp_path / 'independent-private.pem'
+    openssl = '/bin/openssl'
+    subprocess.run([openssl, 'genpkey', '-algorithm', 'RSA', '-pkeyopt', 'rsa_keygen_bits:2048',
+                    '-out', str(key)], check=True, capture_output=True)
+    subprocess.run([openssl, 'pkey', '-in', str(key), '-pubout', '-out', str(policy / 'verifier.pem')],
+                   check=True, capture_output=True)
+    receipt_policy = save(policy / 'policy.json', {
+        'schema': 'demiflow.operator-policy.v1',
+        'required_checks': ['operator.dependency', 'operator.runtime'],
+    })
+    head = pub['release_commit']
+    base_tree = gate.git(repo, 'rev-parse', 'refs/heads/main^{tree}')
+    candidate_tree = gate.git(repo, 'rev-parse', head + '^{tree}')
+    receipt_dir = policy / 'receipts' / base_tree / candidate_tree
+    evidence_dir = receipt_dir / 'evidence'
+    evidence_dir.mkdir(parents=True)
+    evidence_file = tmp_path / 'original-event-log.json'
+    evidence = save(evidence_file, {'evidence': 'fixture output'})
+    original = evidence_dir / evidence['sha256']
+    original.write_bytes(evidence_file.read_bytes())
+    receipt = {
+        'schema': 'demiflow.operator-receipt.v1',
+        'policy_sha256': receipt_policy['sha256'],
+        'base_tree': base_tree,
+        'candidate_tree': candidate_tree,
+        'checks': {name: {'status': 'passed', 'evidence_sha256': evidence['sha256']}
+                   for name in ('operator.dependency', 'operator.runtime')},
+    }
+    gate.install(repo, records, operator_policy=policy)
+
+    def write_receipt(value, *, sign=True):
+        path = receipt_dir / 'receipt.json'
+        save(path, value)
+        if sign:
+            subprocess.run([openssl, 'dgst', '-sha256', '-sign', str(key),
+                            '-out', str(receipt_dir / 'receipt.sig'), str(path)], check=True, capture_output=True)
+
+    for target in ('integration', 'main'):
+        missing = git(repo, 'update-ref', 'refs/heads/' + target, head, success=False)
+        assert missing.returncode and 'missing evidence file receipt.json' in missing.stderr
+    write_receipt(receipt, sign=False)
+    with pytest.raises(ValueError, match=r'missing evidence file receipt.sig'):
+        gate.check_staged(repo, policy)
+    write_receipt({**receipt, 'checks': {'operator.dependency': receipt['checks']['operator.dependency']}})
+    with pytest.raises(ValueError, match='signed check set differs'):
+        gate.check_staged(repo, policy)
+    write_receipt({**receipt, 'checks': {**receipt['checks'], 'operator.runtime': {
+        'status': 'skipped', 'evidence_sha256': evidence['sha256']}}})
+    with pytest.raises(ValueError, match='operator.runtime did not pass'):
+        gate.check_staged(repo, policy)
+    write_receipt({**receipt, 'candidate_tree': base_tree})
+    with pytest.raises(ValueError, match='signed Git tree mismatch'):
+        gate.check_staged(repo, policy)
+    write_receipt(receipt, sign=False)
+    with pytest.raises(ValueError, match='invalid independent verifier signature'):
+        gate.check_staged(repo, policy)
+    write_receipt(receipt)
+    original.write_text('forged log')
+    with pytest.raises(ValueError, match='raw evidence changed'):
+        gate.check_staged(repo, policy)
+    original.write_bytes(evidence_file.read_bytes())
+    assert gate.check_staged(repo, policy) == operator_gate.verify_receipt(
+        policy_dir=policy, base_tree=base_tree, candidate_tree=candidate_tree)
+    git(repo, 'update-ref', 'refs/heads/integration', head)
+    git(repo, 'update-ref', 'refs/heads/main', head)
+    git(repo, 'tag', '-am', 'reviewed', pub['main_tag'], head)
+
+    (repo / 'README.md').write_text('changed after reaching an approved tree')
+    git(repo, 'commit', '-qam', 'wrong tree')
+    blocked = git(repo, 'update-ref', 'refs/heads/integration', 'HEAD', success=False)
+    assert blocked.returncode and 'missing evidence file receipt.json' in blocked.stderr
+
+
 def test_green_counts_cannot_promote_another_tree(checkout):
     repo, records, directory, pub = checkout
     receipt = gate.read(directory / 'gate.json')
