@@ -264,15 +264,21 @@ class LocalCapacityPool(AllocationRecords):
         self._deadline = deadline
         self._open_records(root)
 
-    def _lock(self):
+    def _lock(self, *, deadline=None):
+        if deadline is not None:
+            import math
+            if type(deadline) not in (int, float) or not math.isfinite(deadline) or deadline <= 0:
+                raise ResourceError('INVALID_SPEC', 'capacity deadline must be a finite monotonic time')
+        if self._deadline is not None:
+            deadline = self._deadline if deadline is None else min(deadline, self._deadline)
         path = self.root / "capacity.lock"
         fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
-            if self._deadline is None:
+            if deadline is None:
                 fcntl.flock(fd, fcntl.LOCK_EX)
             else:
                 while True:
-                    remaining = self._deadline - time.monotonic()
+                    remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise ResourceError('CLEANUP_UNCONFIRMED', 'capacity cleanup lock deadline expired')
                     try:
@@ -404,12 +410,123 @@ class LocalCapacityPool(AllocationRecords):
         finally:
             os.close(fd)
 
-    def release(self, allocation_id, cleanup_evidence):
+    @staticmethod
+    def _transport_reader(reader):
+        # Only 08 supplies this process-local projection. No execution service
+        # or DTO import belongs in the generic capacity authority.
+        try:
+            kind = 'worker' if reader.allocation_id is not None else 'controller'
+            selected = reader.allocation_id if kind == 'worker' else reader.controller_id
+            if (reader.allocation_id is None) == (reader.controller_id is None):
+                raise ValueError('ambiguous reader')
+            for value in (selected, reader.boot_id):
+                identifier(value)
+            result = {'identity': [kind, selected, reader.boot_id, reader.process_key],
+                      'sharing_domain': reader.sharing_domain, 'host_id': reader.host_id}
+            document(result, 2048)
+            from .process_observation import transport_process_identity
+            transport_process_identity(reader.process_key)
+            return spec_hash(result['identity']), result
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            raise ResourceError('INVALID_SPEC', 'invalid observed transport reader') from error
+
+    def _write_transport_record(self, record):
+        try:
+            document(record, 8192)
+        except ResourceError as error:
+            raise ResourceError('CAPACITY_PENDING', 'transport reader metadata exceeds original record budget',
+                                retriable=True) from error
+        _save_atomic(self._records / (record['allocation_id'] + '.json'), record)
+
+    def bind_transport_reader(self, producer_id, reader, *, deadline):
+        """Retain the original allocation before its shared body or probe can escape.
+
+        The caller authenticates the pair and closes it before submitting drain
+        evidence. This ledger independently checks visible births and preserves
+        the dependency across controller failure. It grants no business work.
+        """
+        from .process_observation import (transport_process_alive, transport_process_identity,
+                                          transport_sharing_domain, visibility)
+        from .process_unit import _live
+        identifier(producer_id)
+        key, entry = self._transport_reader(reader)
+        fd = self._lock(deadline=deadline)
+        try:
+            record = self._read(producer_id)
+            if record is None or record['state'] != 'BOUND' or record.get('identity') is None:
+                raise ResourceError('INVALID_SPEC', 'transport producer requires an original live allocation')
+            origin = record.get('origin') or {}
+            visible = visibility()
+            if ({name: origin.get(name) for name in visible} != visible
+                    or entry['sharing_domain'] != transport_sharing_domain()
+                    or not _live(record['identity']['pid'], record['identity']['start'])
+                    or not transport_process_alive(reader.process_key)):
+                raise ResourceError('CLEANUP_UNCONFIRMED', 'transport pair births or visibility are unconfirmed')
+            if entry['identity'][0] == 'worker':
+                receiver = self._read(reader.allocation_id)
+                birth, _ = transport_process_identity(reader.process_key)
+                if (receiver is None or receiver['state'] != 'BOUND'
+                        or receiver.get('identity') is None
+                        or any(receiver['identity'].get(name) != value for name, value in birth.items())):
+                    raise ResourceError('INVALID_SPEC', 'reader differs from its original physical allocation')
+            closed = record.get('transport_closed', {})
+            if key in closed:
+                raise ResourceError('INVALID_SPEC', 'closed transport pair cannot reopen within the same birth')
+            readers = record.get('transport_readers', {})
+            if key in readers:
+                if readers[key] != entry:
+                    raise ResourceError('INVALID_SPEC', 'transport pair changed its original description')
+                return
+            record['transport_readers'] = {**readers, key: entry}
+            self._write_transport_record(record)
+        finally:
+            os.close(fd)
+
+    def release_transport_reader(self, producer_id, reader, *, cleanup_evidence, deadline):
+        """Close a pair only after both sides reject new borrows and have drained.
+
+        The original cleanup evidence binds the producer's physical identity,
+        reader's endpoint identity and the two actual transport close receipts.
+        Unknown delivery or a live view retains the original allocation charge.
+        """
+        identifier(producer_id)
+        key, entry = self._transport_reader(reader)
+        if (type(cleanup_evidence) is not dict
+                or set(cleanup_evidence) != {'confirmed', 'evidence_ref', 'identity'}
+                or cleanup_evidence['confirmed'] is not True
+                or type(cleanup_evidence['evidence_ref']) is not str
+                or not cleanup_evidence['evidence_ref']):
+            raise ResourceError('CLEANUP_UNCONFIRMED', 'transport close lacks authenticated drain evidence')
+        document(cleanup_evidence, 4096)
+        fd = self._lock(deadline=deadline)
+        try:
+            record = self._read(producer_id)
+            if record is None:
+                raise ResourceError('INVALID_SPEC', 'transport producer allocation is unknown')
+            expected = {'producer': record['identity'], 'reader': entry['identity'], 'pair_closed': True}
+            if cleanup_evidence['identity'] != expected:
+                raise ResourceError('CLEANUP_UNCONFIRMED', 'transport close names another pair or live borrow')
+            proof = spec_hash(cleanup_evidence)
+            closed = record.get('transport_closed', {})
+            if key in closed:
+                if closed[key] != proof:
+                    raise ResourceError('CLEANUP_UNCONFIRMED', 'transport close differs from original receipt')
+                return
+            if record.get('transport_readers', {}).get(key) != entry:
+                raise ResourceError('CLEANUP_UNCONFIRMED', 'transport close has no original reader dependency')
+            record['transport_readers'] = dict(record['transport_readers'])
+            del record['transport_readers'][key]
+            record['transport_closed'] = {**closed, key: proof}
+            self._write_transport_record(record)
+        finally:
+            os.close(fd)
+
+    def release(self, allocation_id, cleanup_evidence, *, deadline=None):
         """Exit, kill request, or a vanished PID alone never releases capacity."""
         identifier(allocation_id)
         if type(cleanup_evidence) is not dict or set(cleanup_evidence) != {"confirmed", "evidence_ref", "identity"}:
             raise ResourceError("INVALID_SPEC", "cleanup evidence key set is unsupported")
-        fd = self._lock()
+        fd = self._lock(deadline=deadline)
         try:
             record = self._read(allocation_id)
             if record is None:
@@ -425,10 +542,21 @@ class LocalCapacityPool(AllocationRecords):
             if record["identity"] is not None and cleanup_evidence["identity"] != record["identity"]:
                 raise ResourceError("CLEANUP_UNCONFIRMED", "cleanup evidence belongs to another physical identity",
                                     allocation_id=allocation_id)
+            from .process_observation import transport_process_alive
+            for reader in record.get('transport_readers', {}).values():
+                try:
+                    alive = transport_process_alive(reader['identity'][3])
+                except (OSError, ValueError, KeyError):
+                    alive = True  # Unobservable is not proof of exit.
+                if alive:
+                    raise ResourceError('CLEANUP_UNCONFIRMED', 'shared transport still has a possible live reader',
+                                        allocation_id=allocation_id, retriable=True)
+            record.pop('transport_readers', None)
+            record.pop('transport_closed', None)
             record["state"] = "RELEASED"
             record["release_evidence"] = cleanup_evidence["evidence_ref"]
             record["released_ms"] = int(time.time() * 1000)
-            _save_atomic(self._records / (allocation_id + ".json"), record)
+            self._write_transport_record(record)
             return {"allocation_id": allocation_id, "state": "RELEASED", "idempotent": False}
         finally:
             os.close(fd)

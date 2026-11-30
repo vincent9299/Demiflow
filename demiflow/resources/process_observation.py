@@ -6,6 +6,7 @@ its parent-death signal. This is participant coordination, not a sandbox.
 """
 
 import fcntl
+import hashlib
 import ctypes
 import os
 import platform
@@ -90,6 +91,52 @@ def visibility():
     """The boot and PID namespace in which this process can observe process identities."""
     return {"boot_id": _read("/proc/sys/kernel/random/boot_id").decode().strip(),
             "pid_namespace": os.readlink("/proc/self/ns/pid")}
+
+
+def transport_process_key(identity, *, visible=None):
+    """Encode a real Linux process birth so cleanup can observe it after restart."""
+    visible = visibility() if visible is None else visible
+    pid, start = identity.get('pid'), identity.get('start')
+    namespace = re.fullmatch(r'pid:\[([0-9]+)\]', visible['pid_namespace'])
+    if (type(pid) is not int or not 0 < pid < 2**63 or type(start) is not str
+            or re.fullmatch(r'[0-9]{1,20}', start) is None or namespace is None
+            or re.fullmatch(r'[0-9a-f-]{36}', visible['boot_id']) is None):
+        raise ValueError('Transport process requires an observed Linux birth identity')
+    return '/'.join(('linux-v1', visible['boot_id'], namespace[1], str(pid), start))
+
+
+def transport_process_identity(key):
+    """Decode the original process birth and observation domain, without trusting it."""
+    if type(key) is not str or len(key) > 256:
+        raise ValueError('Invalid transport process key')
+    parts = key.split('/')
+    if len(parts) != 5 or parts[0] != 'linux-v1':
+        raise ValueError('Unsupported transport process key')
+    _, boot, namespace, pid, start = parts
+    if not re.fullmatch(r'[0-9]{1,20}', namespace) or not re.fullmatch(r'[1-9][0-9]{0,18}', pid):
+        raise ValueError('Invalid transport process observation domain')
+    identity = {'pid': int(pid), 'start': start}
+    visible = {'boot_id': boot, 'pid_namespace': 'pid:[' + namespace + ']'}
+    if transport_process_key(identity, visible=visible) != key:
+        raise ValueError('Noncanonical transport process key')
+    return identity, visible
+
+
+def transport_process_alive(key):
+    """Return true/false only for a visible exact birth; unknown remains an error."""
+    from .process_unit import _live
+    identity, visible = transport_process_identity(key)
+    if visible != visibility():
+        raise ValueError('Transport reader process is outside this observation domain')
+    return _live(identity['pid'], identity['start'])
+
+
+def transport_sharing_domain():
+    """Return a candidate domain; an actual FD/seal probe is still required."""
+    visible = visibility()
+    facts = (machine_identity(), visible['boot_id'], visible['pid_namespace'],
+             os.readlink('/proc/self/ns/mnt'))
+    return 'linux-shm-' + hashlib.sha256('\0'.join(facts).encode()).hexdigest()
 
 
 def unit_lock_status(path, identity=None):
