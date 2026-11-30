@@ -56,6 +56,18 @@ class LocalExecutionSession:
         return copy.deepcopy(self._executor._local_kernel_stats)
 
 
+def current_dataset_executor():
+    from demiflow.data.execution_contract import _current_executor
+
+    return _current_executor.get()
+
+
+def dataset_executor_scope(executor):
+    from demiflow.data.execution_contract import _use_executor
+
+    return _use_executor(executor)
+
+
 @contextmanager
 def local_execution(*, workers=4, worker_mode=None, partitions=None,
                     batch_rows=8192, memory_bytes=256 * 1024 * 1024,
@@ -85,13 +97,12 @@ def local_execution(*, workers=4, worker_mode=None, partitions=None,
     its working files in the run's own storage and never reads, creates or cleans
     anything in that directory.
     """
-    from demiflow.data.execution_contract import _current_executor, _use_executor
     from demiflow.execution.executors.local import LocalDatasetExecutor
     from demiflow.planning.policy import parse_platform_planning_policy
     planning_policy = parse_platform_planning_policy(planning)
     if type(block_size) is not int or block_size < 1:
         raise ValueError("local_execution block_size must be a positive integer")
-    if _current_executor.get() is not None:
+    if current_dataset_executor() is not None:
         raise ValueError("local_execution cannot replace a bound Pipeline or nested executor")
     if native_resources is not None and inherited_native_resources is not None:
         raise ValueError("Choose declared or inherited native resources for this executor")
@@ -111,7 +122,7 @@ def local_execution(*, workers=4, worker_mode=None, partitions=None,
                                     planning_policy=planning_policy)
     from demiflow.execution.pipeline.run_context import execution_scope
     try:
-        with execution_scope() as run, _use_executor(executor):
+        with execution_scope() as run, dataset_executor_scope(executor):
             executor._run_ref = run.ref
             yield LocalExecutionSession(executor)
     finally:

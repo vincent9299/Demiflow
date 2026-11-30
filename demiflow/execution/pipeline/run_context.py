@@ -263,6 +263,7 @@ class RunContext:
         self.execution_binding = None
         self.request_shares = None
         self.default_executor = None
+        self._sdk_executor_scope = None
         self.explicit_limits = declared_limit_keys(limits, explicit_limits)
         self.unconfirmed_window = 'hard'
         self.resuming = resume
@@ -380,13 +381,26 @@ class RunContext:
                 execution.resource_root, execution.diagnostics_root, execution.planning)):
             return
         from demiflow.execution.executors.local import LocalDatasetExecutor
+        from demiflow.execution.pipeline.local_kernel import current_dataset_executor, dataset_executor_scope
         from demiflow.planning.policy import parse_platform_planning_policy
+        if current_dataset_executor() is not None:
+            raise RecoveryContractError('Execution configuration cannot replace an already-bound Dataset executor')
         planning = parse_platform_planning_policy(execution.planning)
         self.default_executor = LocalDatasetExecutor(
             workers=execution.workers or min(4, planning.max_parallelism), block_size=execution.block_size,
             resource_root=execution.resource_root, diagnostics_root=execution.diagnostics_root,
             planning_policy=planning)
         self._journal_connections.callback(self.default_executor.close)
+        scope = dataset_executor_scope(self.default_executor)
+        scope.__enter__()
+        self._sdk_executor_scope = scope
+
+    def _unbind_execution_executor(self):
+        # ContextVar tokens belong to this Driver thread. The object itself
+        # can remain in the original asynchronous drain stack until safe close.
+        if self._sdk_executor_scope is not None:
+            scope, self._sdk_executor_scope = self._sdk_executor_scope, None
+            scope.__exit__(None, None, None)
 
     def _bind_request_share_authority(self, bounds):
         if self.execution is None:
@@ -483,14 +497,18 @@ class RunContext:
             return self
         except BaseException:
             try:
-                self._journal_connections.close()
+                self._unbind_execution_executor()
             finally:
-                os.close(self._lease)
-                self._lease = None
+                try:
+                    self._journal_connections.close()
+                finally:
+                    os.close(self._lease)
+                    self._lease = None
             raise
 
     def __exit__(self, exc_type, exc, tb):
         failure = exc
+        self._unbind_execution_executor()
         workers = [worker for worker in self._quarantined_workers if worker.is_alive()]
         if workers:
             # A blocked native writer cannot be killed safely. Keep its handles
