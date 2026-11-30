@@ -299,6 +299,10 @@ class ConcurrentCalls:
         def finished():
             with self._call_lock:
                 state['callback_finished'] = True
+            # The business pump may already be waiting in another kernel.
+            # Publish only the latest local fact; the original Worker service
+            # owns the coalesced RPC, including reclaim of now-idle grants.
+            self._report_demand()
         completion = _InvocationCompletion(self.execution_slots, permit, on_finished=finished)
         scope_token = INVOCATION_SCOPE.set(metadata['scope'])
         completion_token = _CALL_COMPLETION.set(completion)
@@ -392,13 +396,14 @@ class ConcurrentCalls:
                     continue
                 available = True
                 if value is _END:
-                    self.jobs.remove(job)
-                    self._call_states.pop(slot, None)
-                    if self.clock is not None and not self.jobs:
-                        self.clock.end()
-                    if self.byte_limit is not None:
-                        self.bytes_in_flight -= self._charges.pop(slot)
-                    self.slots.append(slot)
+                    with self._call_lock:
+                        self.jobs.remove(job)
+                        self._call_states.pop(slot, None)
+                        if self.clock is not None and not self.jobs:
+                            self.clock.end()
+                        if self.byte_limit is not None:
+                            self.bytes_in_flight -= self._charges.pop(slot)
+                        self.slots.append(slot)
                     self._report_demand()
                     # Refill released capacity before blocking on another call.
                     return
@@ -439,7 +444,8 @@ class ConcurrentCalls:
             raise DataflowError('DEADLINE_EXCEEDED', 'Kernel invocations did not drain before actor cleanup')
         if self.clock is not None and self.jobs:
             self.clock.end()
-        self.jobs.clear()
-        self._call_states.clear()
-        self._charges.clear()
+        with self._call_lock:
+            self.jobs.clear()
+            self._call_states.clear()
+            self._charges.clear()
         self.bytes_in_flight = 0

@@ -164,6 +164,37 @@ def test_scalar_returns_permit_before_the_original_output_queue_drains():
         queue.close(timeout=2)
 
 
+def test_finished_scalar_publishes_idle_demand_without_business_poll():
+    owner, _ = slots(shared=True)
+    owner.try_begin(OCCURRENCE)
+    grant(owner, request(owner))
+    queue = calls(owner)
+    entered, release, returned = threading.Event(), threading.Event(), threading.Event()
+    def callback(_):
+        entered.set()
+        assert release.wait(2)
+        return row(1)
+    def compute(slot):
+        value = invoke_callback(callback, None)
+        returned.set()
+        yield value
+    try:
+        assert list(queue.submit(compute, scope=lambda _: 'd' * 64, input=row(0))) == []
+        assert entered.wait(2)
+        assert owner._demand[OCCURRENCE].desired == 1
+        release.set()
+        assert returned.wait(2)
+        # No poll/finish: the same business thread could be blocked in C while
+        # B's unconsumed scalar result remains in its original bounded queue.
+        assert queue.pending and owner._demand[OCCURRENCE].desired == 0
+        pending = owner.next_control()
+        assert pending[0] == 'execution_demand' and pending[2].desired == 0
+        owner.accept_reply(pending, None)
+    finally:
+        release.set()
+        queue.close(timeout=2)
+
+
 @pytest.mark.parametrize('callback_error', [False, True])
 def test_callback_or_result_conversion_failure_returns_exactly_one_permit(callback_error):
     owner, _ = slots()
