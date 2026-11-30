@@ -13,15 +13,16 @@ class InterruptedAfterAcknowledgement(Exception):
 
 def test_partial_completed_work_is_inherited_without_dispatch_on_resume(tmp_path, monkeypatch):
     from test_runtime_v3_public_budgets import _require_separate_stages
-    from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
+    from demiflow.execution.contracts.dataflow_codec import decode_wire
     from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
     _require_separate_stages(monkeypatch)
     accept = DataflowExecution._accept_work_completion
     finish = DataflowExecution._finish_publication
-    prepare = DataflowExecution._prepare_launch
+    dispatch = DataflowExecution._dispatch_work
     drained = WorkerGraphRunner._whole_drained
     acknowledged = []
-    activated = []
+    dispatched = set()
+    restored = set()
 
     def cut_after_completion(execution, event):
         accept(execution, event)
@@ -54,21 +55,29 @@ def test_partial_completed_work_is_inherited_without_dispatch_on_resume(tmp_path
                 pipeline().take_all(max_rows=100, max_bytes=1024**2)
     assert acknowledged
 
-    def prepare_unfinished(execution, lease, stage):
-        for partition in lease.partition_ids:
-            key = compute_whole_work_id(execution._action.action_id,
-                execution._physical.plan_revision, stage.stage_id, partition)
-            assert key not in acknowledged[0].completed_work
-            activated.append(key)
-        return prepare(execution, lease, stage)
+    resume_work = {item.work_id: item for item in acknowledged[0].contributions
+                   if item.work_id in acknowledged[0].resume_work_ids}
+    assert resume_work
+
+    def dispatch_unfinished(execution, lease, stage, work):
+        assert work.work_id not in acknowledged[0].completed_work
+        dispatch(execution, lease, stage, work)
+        dispatched.add(work.work_id)
+        if work.work_id in resume_work:
+            ref = execution._work_restore_refs[work.work_id]
+            assert ref.media_type == 'application/x-demiflow-cut-contribution-v4'
+            raw = b''.join(execution._store.read(ref, max_bytes=execution._bounds.max_control_bytes))
+            restored_snapshot = decode_wire(raw, type_name='CutContribution', bounds=execution._bounds)
+            assert restored_snapshot == resume_work[work.work_id]
+            restored.add(work.work_id)
 
     with RunContext.resume(ref) as run, data.local_execution(partitions=2, workers=8, worker_mode='thread'):
         before = run.journal.execution_commits('action-1')
         with monkeypatch.context() as patch:
-            patch.setattr(DataflowExecution, '_prepare_launch', prepare_unfinished)
+            patch.setattr(DataflowExecution, '_dispatch_work', dispatch_unfinished)
             rows = pipeline().take_all(max_rows=100, max_bytes=1024**2)
         assert sorted(row['id'] for row in rows) == list(range(32))
-        assert activated
+        assert dispatched and restored == set(resume_work)
         assert run.journal.execution_commits('action-1')[:len(before)] == before
 
 
@@ -145,7 +154,7 @@ def test_one_worker_recovers_after_acknowledged_producer_stop_without_restarting
     from test_runtime_v3_public_budgets import _require_separate_stages
 
     _require_separate_stages(monkeypatch)
-    retire, prepare = DataflowExecution._retire_phase, DataflowExecution._prepare_launch
+    retire, dispatch = DataflowExecution._retire_phase, DataflowExecution._dispatch_work
     original = {}
     activated = []
 
@@ -163,13 +172,10 @@ def test_one_worker_recovers_after_acknowledged_producer_stop_without_restarting
                 raise InterruptedAfterAcknowledgement()
         return retire(execution, image)
 
-    def prepare_unfinished(execution, lease, stage):
-        for partition in lease.partition_ids:
-            work_id = compute_whole_work_id(execution._action.action_id, execution._physical.plan_revision,
-                                            stage.stage_id, partition)
-            assert work_id != original['work']
-            activated.append(work_id)
-        return prepare(execution, lease, stage)
+    def dispatch_unfinished(execution, lease, stage, work):
+        assert work.work_id != original['work']
+        activated.append(work.work_id)
+        return dispatch(execution, lease, stage, work)
 
     limits = {'timeout_s': 65, 'checkpoint_rows': 4, 'checkpoint_unconfirmed_rows': 4,
               'checkpoint_interval_ms': 60000}
@@ -184,7 +190,7 @@ def test_one_worker_recovers_after_acknowledged_producer_stop_without_restarting
     with RunContext.resume(ref) as run, data.local_execution(workers=1, worker_mode='thread'):
         before = run.journal.execution_commits('action-1')
         assert before[-1]['commit_id'] == original['commit_id']
-        monkeypatch.setattr(DataflowExecution, '_prepare_launch', prepare_unfinished)
+        monkeypatch.setattr(DataflowExecution, '_dispatch_work', dispatch_unfinished)
         assert pipeline() == [{'id': 0}, {'id': 1}]
         facts = run.journal.execution_commits('action-1')
         assert activated and facts[:len(before)] == before and facts[-1]['status'] == 'acked'
