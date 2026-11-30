@@ -2,7 +2,7 @@
 from dataclasses import replace
 
 from ..execution.contracts.relational_region import (
-    MAX_JOIN_DEPTH, SQL_CHILD_RSS, describe_region, region_key_fields, region_resident_bytes,
+    MAX_JOIN_DEPTH, describe_region, region_key_fields, region_resident_bytes,
 )
 from ..resources.contracts import ResourceProfile
 
@@ -56,13 +56,11 @@ def fuse_relational_regions(graph, stages, *, policy, bounds, hosts, snapshots=(
         resident = region_resident_bytes(plan, bounds)
         control = max(1, min(bounds.max_control_bytes, bounds.max_resident_bytes // 8))
         cpu = max(s.profile.requests['cpu_millis'] for s in selected)
-        # Choose the native variant only for provably fixed typed leaves with
-        # no callable between them and the region. A sealed legacy region or
-        # a smaller provider grant keeps its original bounded hash algorithm.
+        # The offset path has its own reservation and only fixed typed leaves.
+        # Other regions use the ordinary bounded hash traversal.
         edges = {e.edge_id:e for e in graph.edges}
-        if (fixed_lance and all(fixed_source(edges[i.edge_id].producer) for i in plan.inputs)
-                and (policy.native_limits or {}).get('max_rss_bytes', SQL_CHILD_RSS) >= SQL_CHILD_RSS):
-            native = describe_region(graph, members, sql_offsets=True)
+        if fixed_lance and all(fixed_source(edges[i.edge_id].producer) for i in plan.inputs):
+            native = describe_region(graph, members, native_offsets=True)
             if native is not None:
                 requested = region_resident_bytes(native, bounds)
                 cpu_needed = max(cpu, 1000)
@@ -216,78 +214,63 @@ def exclusion_read_bindings(graph, scan_columns):
 
 
 def place_key_exclusion(graph, snapshots, splits, stages, *, policy, bounds, hosts):
-    """Admit the SQL process inside the stage that already owns a pinned left scan's anti join."""
-    from ..execution.contracts.relational_region import KEY_SQL_SUFFIX, SQL_CHILD_RSS, SQL_PARENT_WINDOW
+    """Reserve key workspace for the proved co-located, fixed-source selection."""
+    import pyarrow as pa
+    from ..execution.contracts.record_schema import KEY, decode
+    from ..execution.contracts.relational_region import (
+        KEY_BATCH_ARROW_SUFFIX, KEY_SET_WINDOW, fixed_key_inputs,
+    )
 
-    fixed = {s.source_id for s in snapshots if s.kind == 'lance' and
-             type(s.immutable_identity.get('version')) is int}
-    exclusion = {n.occurrence_id for n in graph.nodes if n.kernel.kind == 'exclude_keys'
-                 and n.kernel.configuration.get('lance_key_source') in fixed}
-    if not exclusion:
-        return stages
-    from ..execution.contracts.relational_region import (KEY_BATCH_SQL_SUFFIX, KEY_BATCH_ARROW_SUFFIX,
-        KEY_SET_WINDOW, fixed_key_inputs)
-    sql_allowed = (policy.native_limits or {}).get('max_rss_bytes', SQL_CHILD_RSS) >= SQL_CHILD_RSS
     shape = fixed_key_inputs(graph)
-    if (policy.fusion and shape and set(shape[:2]) <= fixed and len(splits) == 2
-            and {s.source_id for s in splits} == set(shape[:2])
-            and all(not s.locator.get('global_query') for s in splits)
-            and all(s.replica_target == 1 and len(s.partitions) == 1 and not s.profile.limits
-                    and not s.profile.requirements and not set(s.profile.requests) - {'cpu_millis', 'memory_bytes'}
-                    for s in stages)):
-        base = sum(s.resident_bytes for s in stages)
-        cpu = max(1000, *(s.profile.requests['cpu_millis'] for s in stages))
-        control = min(bounds.max_control_bytes, bounds.max_resident_bytes // 8)
-        choices = [(KEY_BATCH_SQL_SUFFIX, SQL_CHILD_RSS + SQL_PARENT_WINDOW)] if sql_allowed else []
-        choices.append((KEY_BATCH_ARROW_SUFFIX, KEY_SET_WINDOW))
-        for suffix, reserved in choices:
-            total = base + reserved
-            if total + control > bounds.max_resident_bytes or not any(
-                    h.logical_resources.get('memory_bytes', 0) >= total and
-                    h.logical_resources.get('cpu_millis', h.logical_resources.get('cpu', 0)*1000) >= cpu
-                    for h in hosts):
-                continue
-            marker = stages[0].stage_id + suffix
-            return (replace(stages[0], stage_id=marker, partitions=(marker+'-p0',),
-                occurrences=tuple(n.occurrence_id for n in graph.nodes),
-                profile=ResourceProfile(requests={'cpu_millis': cpu, 'memory_bytes': total}),
-                replica_min=1, replica_target=1, replica_max=1, resident_bytes=total,
-                output_bytes=sum(s.output_bytes for s in stages), state_bytes=sum(s.state_bytes for s in stages),
-                kernel_refs=tuple(dict.fromkeys(k for s in stages for k in s.kernel_refs))),)
-    if not sql_allowed:
+    if not policy.fusion or not shape or len(splits) != 2:
         return stages
-    result = []
-    for stage in stages:
-        if exclusion.isdisjoint(stage.occurrences):
-            result.append(stage)
-            continue
-        resident = stage.resident_bytes + SQL_CHILD_RSS + SQL_PARENT_WINDOW
-        cpu = max(1000, stage.profile.requests['cpu_millis'])
-        limits = stage.profile.limits or {}
-        if (resident > min(bounds.max_resident_bytes, limits.get('memory_bytes', resident))
-                or cpu > limits.get('cpu_millis', cpu)
-                or not any(resident <= h.logical_resources.get('memory_bytes', 0) and
-                           cpu <= h.logical_resources.get('cpu_millis', h.logical_resources.get('cpu', 0)*1000)
-                           for h in hosts)):
-            result.append(stage)
-            continue
-        profile = replace(stage.profile, requests={**stage.profile.requests,
-            'cpu_millis': cpu, 'memory_bytes': resident})
-        result.append(replace(stage, stage_id=stage.stage_id + KEY_SQL_SUFFIX,
-                              profile=profile, resident_bytes=resident))
-    return tuple(result)
+    sources = set(shape[:2])
+    fixed = {snapshot.source_id: snapshot for snapshot in snapshots if snapshot.kind == 'lance'
+             and type(snapshot.immutable_identity.get('version')) is int and KEY in snapshot.immutable_identity}
+    if (not sources <= fixed.keys() or {split.source_id for split in splits} != sources
+            or any(split.locator.get('global_query') for split in splits)
+            or not stages or not all(
+                stage.replica_target == 1 and len(stage.partitions) == 1 and not stage.profile.limits
+                and not stage.profile.requirements and not set(stage.profile.requests) - {'cpu_millis', 'memory_bytes'}
+                for stage in stages)):
+        return stages
+    exclusion = next(node.kernel for node in graph.nodes if node.occurrence_id == shape[3])
+    field = exclusion.configuration['on'][0]
+    schemas = [decode(fixed[source].immutable_identity[KEY], bounds=bounds) for source in shape[:2]]
+    if any(schema.get_field_index(field) == -1 for schema in schemas):
+        return stages
+    left_type, right_type = (schema.field(field).type for schema in schemas)
+    if left_type != right_type or not pa.types.is_integer(left_type):
+        return stages
+
+    total = sum(stage.resident_bytes for stage in stages) + KEY_SET_WINDOW
+    cpu = max(1000, *(stage.profile.requests['cpu_millis'] for stage in stages))
+    control = min(bounds.max_control_bytes, bounds.max_resident_bytes // 8)
+    if total + control > bounds.max_resident_bytes or not any(
+            host.logical_resources.get('memory_bytes', 0) >= total
+            and host.logical_resources.get('cpu_millis', host.logical_resources.get('cpu', 0) * 1000) >= cpu
+            for host in hosts):
+        return stages
+    marker = stages[0].stage_id + KEY_BATCH_ARROW_SUFFIX
+    return (replace(stages[0], stage_id=marker, partitions=(marker + '-p0',),
+                    occurrences=tuple(node.occurrence_id for node in graph.nodes),
+                    profile=ResourceProfile(requests={'cpu_millis': cpu, 'memory_bytes': total}),
+                    replica_min=1, replica_target=1, replica_max=1, resident_bytes=total,
+                    output_bytes=sum(stage.output_bytes for stage in stages),
+                    state_bytes=sum(stage.state_bytes for stage in stages),
+                    kernel_refs=tuple(dict.fromkeys(
+                        ref for stage in stages for ref in stage.kernel_refs))),)
 
 
 def place_typed_join(graph, snapshots, splits, stages, *, policy, bounds, hosts):
-    """Choose original typed SQL from fixed source declarations, never source I/O."""
-    import base64
-    import pyarrow as pa
-    from ..execution.contracts.relational_region import TYPED_JOIN_SUFFIX, SQL_CHILD_RSS, SQL_PARENT_WINDOW
+    """Choose the bounded typed join from fixed source declarations."""
+    from ..execution.contracts.record_schema import KEY, decode
+    from ..execution.contracts.relational_region import TYPED_JOIN_SUFFIX, TYPED_JOIN_WINDOW
+    from ..operators.typed_join import supports_typed_join_key
 
     if (not policy.fusion or graph.jobs or len(graph.sources) != 2 or len(graph.terminals) != 1
             or len(splits) != 2 or {s.source_id for s in splits} != set(graph.sources)
-            or any(s.locator.get('global_query') for s in splits)
-            or (policy.native_limits or {}).get('max_rss_bytes', SQL_CHILD_RSS) < SQL_CHILD_RSS):
+            or any(s.locator.get('global_query') for s in splits)):
         return stages
     nodes = {n.occurrence_id: n for n in graph.nodes}
     joins = [n for n in graph.nodes if n.kernel.kind == 'join']
@@ -303,11 +286,11 @@ def place_typed_join(graph, snapshots, splits, stages, *, policy, bounds, hosts)
         return stages
     schemas = {}
     for source in snapshots:
-        value = source.immutable_identity.get('declared_arrow_schema')
-        if (source.kind not in ('file', 'lance') or value is None or len(value) > bounds.max_control_bytes * 2
+        value = source.immutable_identity.get(KEY)
+        if (source.kind not in ('file', 'lance') or value is None
                 or source.kind == 'file' and source.immutable_identity.get('format') != 'csv'):
             return stages
-        schema = pa.ipc.read_schema(pa.BufferReader(base64.b64decode(value, validate=True)))
+        schema = decode(value, bounds=bounds)
         if len(schema.names) != len(set(schema.names)):
             return stages
         schemas[source.source_id] = {field.name: field.type for field in schema}
@@ -328,19 +311,13 @@ def place_typed_join(graph, snapshots, splits, stages, *, policy, bounds, hosts)
     left, right = columns(parents['left']), columns(parents['right'])
     cfg = join.kernel.configuration
     lk, rk = tuple(cfg['on']), tuple(cfg.get('right_on') or cfg['on'])
-    def supported(dtype):
-        if (pa.types.is_null(dtype) or pa.types.is_string(dtype) or pa.types.is_large_string(dtype)
-                or pa.types.is_integer(dtype) or pa.types.is_floating(dtype) or pa.types.is_boolean(dtype)):
-            return True
-        if pa.types.is_list(dtype) or pa.types.is_large_list(dtype) or pa.types.is_fixed_size_list(dtype):
-            return supported(dtype.value_type)
-        return pa.types.is_struct(dtype) and all(supported(field.type) for field in dtype)
     if (left is None or right is None or len(lk) != len(rk) or not lk
-            or any(k not in left or r not in right or left[k] != right[r] or not supported(left[k]) for k, r in zip(lk, rk))
+            or any(k not in left or r not in right or left[k] != right[r] or not supports_typed_join_key(left[k])
+                   for k, r in zip(lk, rk))
             or any(len(s.partitions) != 1 or s.replica_target != 1 or s.profile.limits or s.profile.requirements
                    or set(s.profile.requests) - {'cpu_millis', 'memory_bytes'} for s in stages)):
         return stages
-    resident = sum(s.resident_bytes for s in stages) + SQL_CHILD_RSS + SQL_PARENT_WINDOW
+    resident = sum(s.resident_bytes for s in stages) + TYPED_JOIN_WINDOW
     cpu = max(1000, *(s.profile.requests['cpu_millis'] for s in stages))
     control = min(bounds.max_control_bytes, bounds.max_resident_bytes // 8)
     if resident + control > bounds.max_resident_bytes or not any(

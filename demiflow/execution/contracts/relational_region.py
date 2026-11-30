@@ -6,16 +6,19 @@ from demiflow.execution.contracts.recovery_contract import identity
 
 PREFIX = 'relational-v1-'
 SQL_PREFIX = PREFIX + 'sql1-'
+OFFSET_PREFIX = PREFIX + 'offset1-'
 KEY_SQL_SUFFIX = '-key-sql1'
 KEY_BATCH_SQL_SUFFIX = '-batches' + KEY_SQL_SUFFIX
 KEY_BATCH_ARROW_SUFFIX = '-batches-key-set1'
-KEY_BATCH_SUFFIXES = (KEY_BATCH_SQL_SUFFIX, KEY_BATCH_ARROW_SUFFIX)
 # Separate from the v3 Python row/codec window. The child imports Arrow and
 # DataFusion, processes only bounded keys/offsets, and never owns business rows.
 SQL_CHILD_RSS = 256 << 20
 SQL_PARENT_WINDOW = 64 << 20
+OFFSET_WINDOW = 64 << 20
 KEY_SET_WINDOW = 32 << 20
-TYPED_JOIN_SUFFIX = '-typed-join1'
+TYPED_JOIN_SQL_SUFFIX = '-typed-join1'
+TYPED_JOIN_SUFFIX = '-typed-join-arrow1'
+TYPED_JOIN_WINDOW = 64 << 20
 MAX_JOIN_DEPTH = 2
 REDUCER_MEMORY_FIELD = 'reducer_memory_v1'
 
@@ -85,10 +88,6 @@ def fixed_key_inputs(graph):
             or not all(nodes[src].kernel.kind == 'lance' for src in (left,right))):
         return None
     return left, right, project, exclude, terminal
-
-
-def needs_native_offsets(stage):
-    return stage.stage_id.startswith(SQL_PREFIX) or stage.stage_id.endswith((KEY_SQL_SUFFIX, TYPED_JOIN_SUFFIX))
 
 
 def reducer_contract(spec):
@@ -165,7 +164,7 @@ def measured_reducer_shares(value, grant):
 def owns_member_windows(stage):
     """A sealed relational region or native relational placement sizes its members itself."""
     return stage.stage_id.startswith(PREFIX) or stage.stage_id.endswith(
-        (KEY_SQL_SUFFIX, TYPED_JOIN_SUFFIX, KEY_BATCH_ARROW_SUFFIX, JOIN_PROBE_SUFFIX))
+        (KEY_SQL_SUFFIX, TYPED_JOIN_SQL_SUFFIX, TYPED_JOIN_SUFFIX, KEY_BATCH_ARROW_SUFFIX, JOIN_PROBE_SUFFIX))
 
 
 def measured_relational_windows(graph, physical):
@@ -202,6 +201,7 @@ class RelationalRegionPlan:
     reducer_memory: tuple[tuple[str,int], ...] = ()
     group_batch_rows: int = 0
     sql_offsets: bool = False
+    native_offsets: bool = False
 
     def group_batch_bytes(self, bounds):
         # Like an output Record, the whole batch is subject to one row ceiling.
@@ -214,7 +214,7 @@ def region_key_fields(node, port):
     return tuple(config.get('right_on') or config['on']) if port == 'right' else tuple(config['on'])
 
 
-def describe_region(graph, members, *, sql_offsets=False):
+def describe_region(graph, members, *, sql_offsets=False, native_offsets=False):
     nodes = {n.occurrence_id: n for n in graph.nodes}
     selected = set(members)
     incoming = {occ: [] for occ in members}
@@ -259,7 +259,7 @@ def describe_region(graph, members, *, sql_offsets=False):
     maximum = max(depth.values())
     if not 1 <= maximum <= MAX_JOIN_DEPTH:
         return None
-    if sql_offsets:
+    if sql_offsets or native_offsets:
         if (len(members) != 2 or maximum != 2 or len(inner) != 1
                 or not any(e.consumer == terminal and e.input_port == 'left' and e.edge_id in inner
                            for e in incoming[terminal])
@@ -281,10 +281,14 @@ def describe_region(graph, members, *, sql_offsets=False):
         payload.append(['reducer-memory-v1',dict(memory)])
     if sql_offsets:
         payload.append(['offset-sql-v1', SQL_CHILD_RSS, SQL_PARENT_WINDOW])
-    return RelationalRegionPlan((SQL_PREFIX if sql_offsets else PREFIX) + identity(payload), tuple(members), terminal,
+    if native_offsets:
+        payload.append(['offset-native-v1', OFFSET_WINDOW])
+    prefix = SQL_PREFIX if sql_offsets else OFFSET_PREFIX if native_offsets else PREFIX
+    return RelationalRegionPlan(prefix + identity(payload), tuple(members), terminal,
                                 tuple(external), tuple(inner), maximum,
                                 nodes[terminal].kernel.kind in ('reduce', 'groups'),
-                                tuple(sorted(memory.items())) if memory is not None else (), group_rows, sql_offsets)
+                                tuple(sorted(memory.items())) if memory is not None else (), group_rows,
+                                sql_offsets, native_offsets)
 
 
 def interpret_region(graph, stage):
@@ -294,7 +298,8 @@ def interpret_region(graph, stage):
            and reducer_contract(n.kernel) is None for n in graph.nodes):
         raise DataflowError('INCOMPATIBLE_HISTORY',
             'sealed relational region predates its reducer resident declaration; cannot infer a new grant')
-    plan = describe_region(graph, stage.occurrences, sql_offsets=stage.stage_id.startswith(SQL_PREFIX))
+    plan = describe_region(graph, stage.occurrences, sql_offsets=stage.stage_id.startswith(SQL_PREFIX),
+                           native_offsets=stage.stage_id.startswith(OFFSET_PREFIX))
     if plan is None or plan.region_id != stage.stage_id or len(stage.partitions) != 1:
         raise DataflowError('INCOMPATIBLE_HISTORY', 'sealed relational region differs from original graph')
     return plan
@@ -318,4 +323,6 @@ def region_resident_bytes(plan, bounds):
     if plan.ordered_groups:
         return reducer_resident_bytes(dict(plan.reducer_memory),bounds,join_depth=plan.join_depth)
     rows = bounds.max_batch_bytes + (plan.join_depth + 4) * bounds.max_row_bytes + metadata
-    return rows + (SQL_CHILD_RSS + SQL_PARENT_WINDOW if plan.sql_offsets else 0)
+    if plan.sql_offsets:
+        return rows + SQL_CHILD_RSS + SQL_PARENT_WINDOW
+    return rows + (OFFSET_WINDOW if plan.native_offsets else 0)
