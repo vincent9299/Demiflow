@@ -66,7 +66,7 @@ _EFFECT_KINDS = frozenset({"lookup", "reserve", "mark_sent", "confirm", "unknown
 _EFFECT_STATUSES = frozenset({"absent", "reserved", "sent", "confirmed", "unknown", "unsent"})
 _EVENT_KINDS = frozenset({
     "ready", "progress", "cut", "effect", "artifact", "reserve", "read_action",
-    "read_configuration", "restrict_recovery", "check_grant", "queue", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "work_started",
+    "read_configuration", "restrict_recovery", "check_grant", "queue", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "work_started", "work_finished", "work_released",
 }) | REQUEST_SHARE_EVENTS
 _COMPLETIONS = frozenset({"source_exhausted", "terminal_satisfied", "cancelled", "incomplete"})
 _PRODUCER_STATUSES = frozenset({"succeeded", "failed", "cancelled", "unknown"})
@@ -696,6 +696,20 @@ def _cross_sourcepoll(p):
 def _cross_workerevent(p):
     if (p["payload"] is not None) == (p["payload_ref"] is not None):
         raise _err("WorkerEvent payload must have exactly one of payload/payload_ref")
+    if p['kind'] in {'work_finished', 'work_released'}:
+        from .dataflow import WORK_COMPLETION_MEDIA
+        if p['schema'] != 'demiflow.dataflow_event.v4':
+            raise _err('Work completion lifecycle requires its original work identity')
+        if p['kind'] == 'work_finished':
+            if p['payload'] is not None or p['payload_ref']['media_type'] != WORK_COMPLETION_MEDIA:
+                raise _err('Whole work_finished requires its original completion artifact')
+        else:
+            if type(p['payload']) is not dict or set(p['payload']) != {'completion_ref'}:
+                raise _err('Whole work_released requires the original closed completion identity')
+            ref = p['payload']['completion_ref']
+            _validate_payload(ref, 'ArtifactRef')
+            if ref['media_type'] != WORK_COMPLETION_MEDIA:
+                raise _err('Whole work_released has an unexpected completion media')
     if p['kind'] in REQUEST_SHARE_EVENTS:
         if (p['schema'] != 'demiflow.dataflow_event.v4' or type(p['payload']) is not dict
                 or p['payload'].keys() != {'occurrence_id', 'command'}):

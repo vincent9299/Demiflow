@@ -86,7 +86,7 @@ JOURNAL_EVENT_KINDS = frozenset({
     "restrict_recovery", "queue", "native_request",
 }) | REQUEST_SHARE_EVENTS
 _EVENT_KINDS = JOURNAL_EVENT_KINDS | frozenset({
-    "ready", "work_started", "progress", "cut", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait",
+    "ready", "work_started", "work_finished", "work_released", "progress", "cut", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait",
 })
 _COMPLETIONS = frozenset({"source_exhausted", "terminal_satisfied", "cancelled", "incomplete"})
 _PRODUCER_STATUSES = frozenset({"succeeded", "failed", "cancelled", "unknown"})
@@ -1427,7 +1427,7 @@ class EffectReply:
 @dataclass(frozen=True)
 class WorkerEvent:
     schema: Literal["demiflow.dataflow_event.v3", "demiflow.dataflow_event.v4"]
-    kind: Literal["ready", "work_started", "progress", "cut", "effect", "artifact", "reserve", "read_action", "read_configuration", "restrict_recovery", "check_grant", "queue", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait"]
+    kind: Literal["ready", "work_started", "work_finished", "work_released", "progress", "cut", "effect", "artifact", "reserve", "read_action", "read_configuration", "restrict_recovery", "check_grant", "queue", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait"]
     operation_id: str
     run_id: str
     attempt: int
@@ -1447,7 +1447,7 @@ class WorkerEvent:
             _sha256(self.work_id, "WorkerEvent.work_id")
             _int(self.assignment_epoch, "WorkerEvent.assignment_epoch", minimum=1)
         elif (self.schema != "demiflow.dataflow_event.v3" or self.work_id is not None
-                or self.assignment_epoch is not None or self.kind == "work_started"):
+                or self.assignment_epoch is not None or self.kind in {"work_started", "work_finished", "work_released"}):
             raise _err("WorkerEvent work identity differs from its schema")
         _enum(self.kind, "WorkerEvent.kind", _EVENT_KINDS)
         _sha256(self.operation_id, "WorkerEvent.operation_id")
@@ -1463,6 +1463,17 @@ class WorkerEvent:
         _exactly_one(self.payload_ref, self.payload, "WorkerEvent payload")
         if self.payload is not None:
             object.__setattr__(self, "payload", _json_map(self.payload, "WorkerEvent.payload"))
+        if self.kind == 'work_finished':
+            if self.payload is not None or self.payload_ref.media_type != WORK_COMPLETION_MEDIA:
+                raise _err('Whole work_finished requires its original completion ArtifactRef')
+        elif self.kind == 'work_released':
+            if self.payload_ref is not None or set(self.payload) != {'completion_ref'}:
+                raise _err('Whole work_released requires its original completion identity')
+            ref = self.payload['completion_ref']
+            if not isinstance(ref, _RuntimeMapping) or set(ref) != {'digest', 'key', 'size_bytes', 'store_id', 'media_type'}:
+                raise _err('Whole work_released completion_ref must be a closed ArtifactRef')
+            if ArtifactRef(**dict(ref)).media_type != WORK_COMPLETION_MEDIA:
+                raise _err('Whole work_released has an unexpected completion media')
 
 
 @dataclass(frozen=True)

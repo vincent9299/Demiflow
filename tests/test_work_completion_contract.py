@@ -70,6 +70,28 @@ def test_whole_channel_descriptor_is_closed_and_detached_from_mutable_input():
         completion(channels=channels)
 
 
+def test_finished_and_released_events_require_the_same_closed_work_evidence():
+    from dataclasses import asdict
+    from demiflow.execution.contracts.dataflow import WorkerEvent, WORK_COMPLETION_MEDIA
+    value = completion()
+    ref = ArtifactRef('b' * 64, 1, 'store', 'b' * 64, WORK_COMPLETION_MEDIA)
+    event = WorkerEvent('demiflow.dataflow_event.v4', 'work_finished', 'd' * 64,
+        value.run_id, value.attempt, value.fence, value.allocation_id, value.boot_id,
+        value.plan_revision, 'scope', 1, ref, None, value.work_id, value.assignment_epoch)
+    released = replace(event, kind='work_released', payload_ref=None,
+                       payload={'completion_ref': asdict(ref)})
+    for item in (event, released):
+        raw = encode_wire(item, type_name='WorkerEvent', bounds=make_bounds())
+        assert json.loads(raw)['schema'] == 'demiflow.runtime_wire.v5'
+        assert decode_wire(raw, type_name='WorkerEvent', bounds=make_bounds()) == item
+        with pytest.raises(DataflowError):
+            replace(item, schema='demiflow.dataflow_event.v3', work_id=None, assignment_epoch=None)
+    with pytest.raises(DataflowError):
+        replace(released, payload={'completion_ref': asdict(ref), 'success': True})
+    with pytest.raises(DataflowError):
+        replace(event, payload_ref=replace(ref, media_type='application/json'))
+
+
 def cut_for(value):
     work = PartitionWork('demiflow.partition_work.v1', value.work_id, value.stage_id,
                          value.partition_id, (), ())
