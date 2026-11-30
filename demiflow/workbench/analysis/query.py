@@ -391,8 +391,14 @@ def sql_child(request):
 
 def _execute(request, work):
     """The read-only SQL over its private Lance sources, written to `work/output.lance`; returns its rows."""
-    from datafusion import RuntimeEnvBuilder, SessionConfig, SessionContext
-    from datafusion.context import SQLOptions
+    try:
+        from datafusion import RuntimeEnvBuilder, SessionConfig, SessionContext
+        from datafusion.context import SQLOptions
+    except ModuleNotFoundError as exc:
+        if exc.name != "datafusion":
+            raise
+        c.reject("Interactive SQL requires demiflow[workbench-sql] in the analysis runtime.",
+                 code="operation_rejected")
     import lance
     import pyarrow as pa
 
