@@ -13,6 +13,7 @@ import time
 
 from ..contracts.dataflow import ArtifactRef, WORK_COMPLETION_MEDIA
 from ..contracts.dataflow_errors import DataflowError
+from ..contracts.record_codec import STATE_MEDIA_TYPE
 from demiflow.execution.contracts.errors import UnprovenGC
 from .lease import exclusive_access, exclusive_here, journal_identity
 from .objects import RunArtifactStore, _no_symlink, _sync_directory
@@ -151,8 +152,7 @@ _STRUCTURED = {'application/json',
     'application/x-demiflow-kernel-image-v3', 'application/x-demiflow-aggregate-state-v3',
     'application/x-demiflow-aggregate-result-v3', 'application/x-demiflow-sink-manifest-v3',
     'application/x-demiflow-sink-publication-v3', 'application/x-demiflow-terminal-segments.v1',
-    'application/vnd.demiflow.segment.v3', 'application/vnd.demiflow.seal.v3',
-    'application/vnd.demiflow.channel_state.v3'}
+    'application/vnd.demiflow.segment.v3', 'application/vnd.demiflow.seal.v3'}
 _LINES = {'application/x-demiflow-records-v3', 'application/x-demiflow-finite-records-v3', MATERIAL_RECORDS_MEDIA}
 _RECORD_FIELDS = {'v', 'sp', 'eb', 'p', 'r'}
 _FRAME_FIELDS = {'record_id', 'sequence', 'document'}
@@ -352,7 +352,23 @@ class _Trace:
         for ref in (*work.operator_states.values(), *work.buffers, *work.effects, *work.sinks.values()):
             self.add(ref)
 
+    def channel_evidence(self, raw, *, media_type):
+        from ..contracts.recovery_contract import RecoveryContractError, document
+        from ..exchange.dataflow_channels import channel_material_refs
+
+        carrier = self.decode(raw)
+        try:
+            canonical = type(carrier) is dict and document(carrier, self.bounds.max_control_bytes) == raw
+        except RecoveryContractError:
+            canonical = False
+        if not canonical:
+            raise UnprovenGC('Channel evidence is not an original canonical document')
+        for ref in channel_material_refs(carrier, media_type=media_type):
+            self.add(ref)
+
     def walk(self, *, roots=None):
+        from ..exchange.dataflow_channels import CHANNEL_COMPLETION_MEDIA
+
         if roots is None:
             self.roots()
         else:
@@ -368,6 +384,8 @@ class _Trace:
             from demiflow.execution.storage.streams import iter_kernel_images
             if media == WORK_COMPLETION_MEDIA:
                 self.work_completion(self.read_control_material(store, ref))
+            elif media in (CHANNEL_COMPLETION_MEDIA, STATE_MEDIA_TYPE):
+                self.channel_evidence(self.read_control_material(store, ref), media_type=media)
             elif media == PACK_MEDIA:
                 self.check(ref.size_bytes)
                 for _, raw in iter_kernel_images(store, ref, self.bounds):

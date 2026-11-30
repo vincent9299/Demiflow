@@ -76,6 +76,34 @@ def test_material_hold_rejects_missing_leaf_or_unknown_typed_carrier(tmp_path):
             assert db.execute('SELECT count(*) FROM runtime_artifact_closures').fetchone() == (0,)
 
 
+def test_handoff_and_cut_channel_wrappers_hold_the_same_actual_buffer(tmp_path):
+    from demiflow.execution.exchange import dataflow_channels as exchange
+    from test_runtime_v3_x import make_record
+    from test_whole_channel_completion import _channel, _cut, _frontier, _physical, _services, _snapshot
+
+    with store_fixture(tmp_path) as (run, store, port):
+        spec = _channel('outgoing', 'p1', 'p2')
+        physical = _physical(store, (), spec)
+        state = exchange.open_channels((spec,), services=_services(store))
+        seq = state.issue_sequence(spec.channel_id)
+        record = make_record({'body': 7}, sequence=seq)
+        state.enqueue(spec.channel_id, seq, exchange.encode_record(record, bounds=physical.bounds))
+        completed, original = _snapshot(state, physical, store, _frontier(emitted=(spec.edge_id,)))
+        wrapped = exchange.bind_completion_channels(completed, cut=_cut(completed), physical=physical,
+                                                   store=store, bounds=physical.bounds)
+        for owner, ref in (('producer', original[spec.channel_id]), ('checkpoint', wrapped[spec.channel_id])):
+            assert store.retain_closure(ref, owner=owner).present
+        with run.journal._connection() as db:
+            producer = {row[0] for row in db.execute(
+                "SELECT digest FROM runtime_artifact_closure_members WHERE owner='producer'")}
+            checkpoint = {row[0] for row in db.execute(
+                "SELECT digest FROM runtime_artifact_closure_members WHERE owner='checkpoint'")}
+        assert len(producer & checkpoint) == 1
+        assert producer - checkpoint == {original[spec.channel_id].digest}
+        assert checkpoint - producer == {wrapped[spec.channel_id].digest}
+        store.close()
+
+
 def test_authentic_worker_loading_admits_only_original_kernel_scratch(tmp_path, monkeypatch):
     original = runtime.load_worker_programs
     seen = []
