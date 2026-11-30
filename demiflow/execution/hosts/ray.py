@@ -112,8 +112,8 @@ class RayPipelineBackend:
         )
         try:
             from ray.job_submission import JobStatus, JobSubmissionClient
-        except ModuleNotFoundError as exc:
-            raise RuntimeError("Ray execution requires ray[default,data]") from exc
+        except ImportError as exc:
+            raise RuntimeError("Ray Jobs submission requires demiflow[ray-jobs]") from exc
 
         bundle_dir = Path(tempfile.mkdtemp(prefix="demiflow-ray-job-"))
         submission_id = f"demiflow-{request.run_id}"
