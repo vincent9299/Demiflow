@@ -97,6 +97,7 @@ def engine(run, policy):
                 reply = decode_wire(encode_wire(completion.reply, type_name='ControlReply', bounds=bounds),
                                     type_name='ControlReply', bounds=bounds)
                 mailbox.deliver(reply)
+                authority.acknowledge_reply(completion)
             stopped.wait(.001)
 
     serving = threading.Thread(target=pump, daemon=True)

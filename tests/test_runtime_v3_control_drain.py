@@ -75,6 +75,7 @@ def test_late_reply_drain_preserves_other_worker_boot_and_original_notify(tmp_pa
             assert select.select([authority.reply_waitable()],[],[],0)[0]
             remaining=authority.poll_replies(max_replies=4)
             assert remaining==original and remaining[0].allocation_id=='worker-2'
+            authority.acknowledge_reply(remaining[0])
             assert not select.select([authority.reply_waitable()],[],[],0)[0]
             endpoint._deliver_pending_journal_replies()
             assert len(delivered)==1 and charged(run)==(2,2)
@@ -123,26 +124,36 @@ def test_early_stopped_reserve_returns_original_error_reply_and_releases_waiter(
 def test_rpc_after_failed_event_in_same_poll_still_receives_its_reply():
     from collections import deque
     from demiflow.execution.action_driver.dataflow import DataflowExecution
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
 
     driver = DataflowExecution.__new__(DataflowExecution)
     failed = SimpleNamespace(kind='failure', allocation_id='worker')
     rpc = SimpleNamespace(kind='artifact', allocation_id='worker')
+    released = SimpleNamespace(kind='work_released', allocation_id='worker')
     returned = []
+    release_attempts = []
     driver._polled_events = deque()
     driver._bounds = SimpleNamespace(max_pending_events=4)
     driver._services = SimpleNamespace(journal_service=SimpleNamespace(
         poll_replies=lambda **kwargs: (), dispatch_reply=lambda event: ('reply', event)))
     driver._endpoints = {'worker': SimpleNamespace(
-        poll=lambda **kwargs: [failed, rpc], deliver_reply=returned.append)}
+        poll=lambda **kwargs: [failed, released, rpc], deliver_reply=returned.append)}
     driver._validate_event = lambda event: None
     driver._update_checkpoint_wait_clock = lambda: None
 
     def fail(event):
-        assert event is failed
-        raise ValueError('stage failed')
+        if event is failed:
+            raise ValueError('stage failed')
+        assert event is released
+        release_attempts.append(event)
+        if not returned:
+            raise DataflowError('CAPACITY_PENDING', 'Original RPC remains owned', retryable=True)
 
     driver._handle_event = fail
     with pytest.raises(ValueError, match='stage failed'):
         driver._poll_control(time.monotonic() + 1)
     assert driver._settle_polled_controls() is None
+    assert list(driver._polled_events) == [released] and release_attempts == [released]
+    assert driver._settle_polled_controls() is None
+    assert release_attempts == [released, released]
     assert returned == [('reply', rpc)] and not driver._polled_events

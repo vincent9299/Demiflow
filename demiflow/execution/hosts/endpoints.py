@@ -403,10 +403,12 @@ class _EndpointBase:
         # Its async reply still belongs to the same original service queue.
         # K3 cleanup consumes only this endpoint's boot; other workers keep
         # their original replies and readiness notification in place.
-        for completed in self._services.journal_service.poll_worker_replies(
+        control = self._services.journal_service
+        for completed in control.poll_worker_replies(
                 max_replies=self._services.bounds.max_pending_events,
                 allocation_id=self._allocation_id, boot_id=self._boot_id):
             self.deliver_reply(completed.reply)
+            control.acknowledge_reply(completed)
 
     def drain(self, *, deadline_ms: int) -> None:
         if self._cleanup_completed or not self._activated:

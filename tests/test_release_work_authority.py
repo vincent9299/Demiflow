@@ -156,6 +156,9 @@ def test_pending_rpc_and_unread_reply_prevent_release_and_late_rpc_cannot_reopen
                 _release(service, lease, work, ref)
         reply, = service.poll_replies(max_replies=1)
         assert reply.reply.operation_id == event.operation_id and reply.reply.status == 'ok'
+        with pytest.raises(DataflowError, match='owns an original journal RPC'):
+            _release(service, lease, work, ref)
+        service.acknowledge_reply(reply)
         _release(service, lease, work, ref)
         _release(service, lease, work, ref)
         with pytest.raises(DataflowError, match='cannot|differs|logical work'):

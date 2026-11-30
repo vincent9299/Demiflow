@@ -324,6 +324,8 @@ def test_whole_checkpoint_inherits_only_acked_completion_and_reads_only_current_
 
 
 def test_whole_final_requires_authenticated_work_completion_and_prepared_fault_reconciles(monkeypatch):
+    from types import SimpleNamespace
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
     from demiflow.execution.checkpoint import commit as native
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     from test_runtime_v3_d import SINK_ID, make_adapter, make_graph, make_physical, prepare_partition
@@ -351,6 +353,7 @@ def test_whole_final_requires_authenticated_work_completion_and_prepared_fault_r
         prepared_output = prepare_partition(env.action, physical, env.store, 'p0', [{'x': 2}])
         ref = _actual_completion(env, physical, work, sinks={SINK_ID: prepared_output})
         cut = _whole_cut(coord, work, finished=ref, final=True)
+        assert env.store.retain_closure(ref, owner='driver-completion-owner').present is True
 
         def after_prepare(name, commit_id):
             if name == 'after_prepared':
@@ -360,6 +363,26 @@ def test_whole_final_requires_authenticated_work_completion_and_prepared_fault_r
         try:
             with pytest.raises(RuntimeError, match='after original prepare'):
                 coord.commit(cut.cut_id, sinks=sinks)
+            with pytest.raises(DataflowError, match='Prepared cut material'):
+                coord.abort(cut.cut_id, reason='unsafe retry after prepare')
+            driver = DataflowExecution.__new__(DataflowExecution)
+            driver._action = env.action
+            driver._request = SimpleNamespace(action=env.action)
+            driver._services = SimpleNamespace(journal_service=env.svc)
+            driver._bounds, driver._physical, driver._state = physical.bounds, physical, 'failed'
+            driver._store, driver._checkpoint = env.store, coord
+            driver._channels = driver._acquisition = driver._publication_future = None
+            driver._endpoints, driver._current_worker_observations = {}, {}
+            driver._active_worker_allocations = set()
+            held = dict(ref=ref, owner='driver-completion-owner', released=True, committed=False,
+                        hold_released=False)
+            driver._pending_completions = {work.work_id: held}
+            driver._close_owned_handles(physical_closed=True, deadline_ms=1000)
+            assert not held['hold_released'] and not coord.close()
+            with env.ctx.journal._connection() as db:
+                rows = dict(db.execute('SELECT owner,status FROM runtime_artifact_closures WHERE digest=?',
+                                       (ref.digest,)).fetchall())
+            assert rows[cut.cut_id] == rows['driver-completion-owner'] == 'complete'
         finally:
             coord.close()
         assert [fact['status'] for fact in env.ctx.journal.execution_commits(env.action.action_id)] == ['prepared']
@@ -377,6 +400,7 @@ def test_whole_final_requires_authenticated_work_completion_and_prepared_fault_r
             assert [fact['status'] for fact in env.ctx.journal.execution_commits(env.action.action_id)] == ['acked']
         finally:
             reopened.close()
+            env.store.release_closure(ref, owner='driver-completion-owner')
 
 
 @pytest.mark.parametrize('phase_kind', [None, 'finite', 'durable'])

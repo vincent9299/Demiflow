@@ -1,4 +1,5 @@
 """Real service threads/journal; readiness is never a control reply authority."""
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import replace
 import hashlib
@@ -66,6 +67,8 @@ def test_real_journal_completion_wakes_after_an_empty_poll(tmp_path):
         assert len(replies) == 1 and replies[0].reply.operation_id == request.operation_id
         assert replies[0].reply.status == 'ok'
         assert env.run.journal.budget_consumed('requests') == 1
+        assert select.select([descriptor], [], [], 0)[0] == [descriptor]
+        service.acknowledge_reply(replies[0])
         assert not select.select([descriptor], [], [], 0)[0]
 
 
@@ -83,10 +86,65 @@ def test_partial_drain_retains_readiness_without_duplicate_results(tmp_path):
             replies = service.poll_replies(max_replies=1)
             assert len(replies) == 1 and replies[0].reply.status == 'ok'
             seen.append(replies[0].reply.operation_id)
+            service.acknowledge_reply(replies[0])
             assert bool(select.select([descriptor], [], [], 0)[0]) == bool(remaining)
         assert set(seen) == {request.operation_id for request in requests} and len(set(seen)) == 3
         assert service.poll_replies(max_replies=8) == ()
         assert env.run.journal.budget_consumed('requests') == 3
+
+
+def test_failed_socket_send_keeps_the_sibling_reply_until_its_original_delivery(tmp_path):
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
+    from demiflow.execution.contracts.dataflow_codec import decode_wire
+    from demiflow.execution.hosts.endpoints import DataflowLocalConnector, LocalHostEndpoint
+    from demiflow.execution.hosts.worker_bootstrap import recv_message
+
+    with service_env(tmp_path) as env:
+        service = env.service
+        lease = service._leases['allocation']
+        other = replace(lease, allocation_id='other-allocation', boot_id='other-boot')
+        service.register_worker(other, ())
+        first = event(env, 1)
+        second = replace(event(env, 2), allocation_id=other.allocation_id, boot_id=other.boot_id,
+                         payload={'amounts': {'requests': 1}})
+        for request in (first, second):
+            assert service.submit(request)
+            wait_dispatched(service)
+
+        driver = DataflowExecution.__new__(DataflowExecution)
+        driver._services = SimpleNamespace(journal_service=service)
+        driver._bounds = env.bounds
+        driver._polled_events = deque()
+        driver._update_checkpoint_wait_clock = lambda: None
+        driver._endpoints = {}
+        connector = DataflowLocalConnector()
+        bad_send, bad_recv = socket.socketpair()
+        good_send, good_recv = socket.socketpair()
+        with bad_send, bad_recv, good_send, good_recv:
+            bad_recv.close()
+            good_recv.settimeout(1)
+            for owner, channel in ((lease, bad_send), (other, good_send)):
+                endpoint = LocalHostEndpoint.__new__(LocalHostEndpoint)
+                endpoint._connector = connector
+                endpoint._allocation_id, endpoint._boot_id = owner.allocation_id, owner.boot_id
+                endpoint.poll = lambda **_: ()
+                driver._endpoints[owner.allocation_id] = endpoint
+                connector.driver_socks[owner.allocation_id] = channel
+                connector._bounds_by_allocation[owner.allocation_id] = env.bounds
+
+            with pytest.raises(OSError):
+                driver._poll_control(time.monotonic() + 1)
+            assert set(service._pending_payloads) == {first.operation_id, second.operation_id}
+            assert [item.reply.operation_id for item in service.poll_replies(max_replies=8)] == [
+                first.operation_id, second.operation_id]
+
+            _, delivered = driver._poll_control(time.monotonic() + 1, draining=True)
+            assert [item.reply.operation_id for item in delivered] == [second.operation_id]
+            frame = recv_message(good_recv)
+            assert decode_wire(frame['wire'].encode(), type_name='ControlReply',
+                               bounds=env.bounds).operation_id == second.operation_id
+            assert set(service._pending_payloads) == {first.operation_id}
+            assert service.poll_replies(max_replies=8)[0].reply.operation_id == first.operation_id
 
 
 def test_append_racing_last_drain_rearms_the_same_waitable(tmp_path, monkeypatch):
@@ -118,7 +176,10 @@ def test_append_racing_last_drain_rearms_the_same_waitable(tmp_path, monkeypatch
         monkeypatch.setattr(service, 'dispatch', gated_dispatch)
         assert service.submit(event(env, 2))
         consumed = []
-        reader = threading.Thread(target=lambda: consumed.extend(service.poll_replies(max_replies=1)))
+        def consume():
+            consumed.extend(service.poll_replies(max_replies=1))
+            service.acknowledge_reply(consumed[0])
+        reader = threading.Thread(target=consume)
         reader.start()
         try:
             assert draining.wait(2)
@@ -132,6 +193,7 @@ def test_append_racing_last_drain_rearms_the_same_waitable(tmp_path, monkeypatch
             monkeypatch.setattr(service, '_drain_reply_waitable_locked', actual_drain)
             second = service.poll_replies(max_replies=1)
             assert second[0].reply.operation_id == event(env, 2).operation_id
+            service.acknowledge_reply(second[0])
             assert not select.select([descriptor], [], [], 0)[0]
         finally:
             allow_dispatch.set()
@@ -164,6 +226,7 @@ def test_closed_service_discards_late_result_and_closes_only_its_pair(tmp_path, 
             replies = service.poll_replies(max_replies=8)
             assert len(replies) == 1 and replies[0].reply.error_code == 'UNKNOWN_EFFECT'
             assert replies[0].reply.operation_id == request.operation_id
+            service.acknowledge_reply(replies[0])
             release.set()
             for worker in service._workers:
                 worker.join(2)
@@ -248,6 +311,8 @@ def test_original_pump_waits_for_reply_readiness_only_on_local(tmp_path, monkeyp
             driver._bounds = env.bounds
             driver._services = SimpleNamespace(journal_service=env.service)
             driver._endpoints = {'allocation': endpoint}
+            driver._polled_events = deque()
+            driver._update_checkpoint_wait_clock = lambda: None
             driver._policy = SimpleNamespace(provider=provider)
             driver._state, driver._confirmed_rows = 'running', 0
             observed = []

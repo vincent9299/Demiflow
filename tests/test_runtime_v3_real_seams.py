@@ -381,6 +381,7 @@ def test_driver_control_repeated_reads_and_unread_reply_backpressure(tmp_path):
                     assert time.monotonic() < deadline
                     time.sleep(0.005)
                 assert len(replies) == 1 and replies[0].reply.status == "ok"
+                service.acknowledge_reply(replies[0])
                 if _ == 0:
                     assert service.submit(event)  # repeat after a consumed reply must answer again
             assert service.submit(other)

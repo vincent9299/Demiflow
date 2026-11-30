@@ -1196,15 +1196,20 @@ class DataflowExecution:
 
     def _poll_control(self, deadline, *, draining=False):
         max_events = self._bounds.max_pending_events
-        replies = self._services.journal_service.poll_replies(max_replies=max_events)
+        control = self._services.journal_service
+        replies = control.poll_replies(max_replies=max_events)
+        delivered = []
         for completed in replies:
             endpoint = self._endpoints.get(completed.allocation_id)
-            if endpoint is not None:
+            if endpoint is not None and endpoint._boot_id == completed.boot_id:
                 try:
                     endpoint.deliver_reply(completed.reply)
+                    control.acknowledge_reply(completed)
                 except Exception:
                     if not draining:
                         raise
+                else:
+                    delivered.append(completed)
         if not draining:
             self._deliver_request_share_notices(max_events)
         # A destructive endpoint poll transfers ownership to the driver. Keep
@@ -1235,7 +1240,7 @@ class DataflowExecution:
         commands = nullcontext() if draining else batch_business_commands(self._endpoints.values())
         self._update_checkpoint_wait_clock()
         with commands:
-            while events:
+            for _ in range(len(events)):
                 event = events.popleft()
                 try:
                     self._validate_event(event)
@@ -1245,11 +1250,18 @@ class DataflowExecution:
                             break
                     else:
                         self._handle_event(event)
+                except DataflowError as exc:
+                    if event.kind == 'work_released' and exc.code == 'CAPACITY_PENDING' and exc.retryable:
+                        events.append(event)
+                    elif not draining:
+                        raise
                 except BaseException:
                     if not draining:
                         raise
         self._update_checkpoint_wait_clock()
-        return self._pending_events - len(events), replies
+        processed = self._pending_events - len(events)
+        self._pending_events = len(events)
+        return processed, tuple(delivered)
 
     def _deliver_request_share_notices(self, max_events):
         control = self._services.journal_service
@@ -1285,17 +1297,20 @@ class DataflowExecution:
         # Model admission has closed. Return each outstanding journal RPC to
         # its original waiter and retain final counters, without delivering rows.
         first_error = None
-        while self._polled_events:
+        for _ in range(len(self._polled_events)):
             event = self._polled_events.popleft()
             try:
                 self._validate_event(event)
                 if event.kind in JOURNAL_EVENT_KINDS:
                     reply = self._services.journal_service.dispatch_reply(event)
                     self._endpoints[event.allocation_id].deliver_reply(reply)
-                elif event.kind == 'progress':
+                elif event.kind in {'progress', 'work_finished', 'work_released'}:
                     self._handle_event(event)
             except Exception as error:
-                if first_error is None:
+                if (event.kind == 'work_released' and isinstance(error, DataflowError)
+                        and error.code == 'CAPACITY_PENDING' and error.retryable):
+                    self._polled_events.append(event)
+                elif first_error is None:
                     first_error = error
         return first_error
 
@@ -2232,8 +2247,8 @@ class DataflowExecution:
         self._services.journal_service.stop_model_admission(reason)
         pending_error = self._settle_polled_controls()
         self._drain_publication()
-        if self._cut is not None:
-            self._checkpoint.abort_pending(self._cut, reason=reason)
+        # Close reconciles the unpublished cut after its actual saves have
+        # stopped. Cancellation alone gives no permission to drop a hold.
         for endpoint in self._endpoints.values():
             endpoint.cancel(reason, deadline_ms=self._cleanup_grace_ms())
         if pending_error is not None:
@@ -2255,12 +2270,13 @@ class DataflowExecution:
         cleanup_error = None
         try:
             self._drain_publication()
+            cleanup_error = self._settle_polled_controls()
             if self._fit:
                 if self._cancelled:
                     self._fit.drain_cancel(time.monotonic() + self._cleanup_grace_ms() / 1000)
                 self._fit.release()
         except Exception as exc:
-            cleanup_error = exc
+            cleanup_error = cleanup_error or exc
         self._closed = True
         deadline_ms = self._cleanup_grace_ms()
         physical_closed = not self._scope_open
@@ -2368,11 +2384,6 @@ class DataflowExecution:
             cleanup_error = cleanup_error or exc
         if self._acquisition is not None:
             self._acquisition.close()
-        if self._checkpoint is not None:
-            try:
-                self._checkpoint.close()
-            except Exception as exc:
-                cleanup_error = cleanup_error or exc
         try:
             self._services.journal_service.close(deadline_ms=deadline_ms)
         except DataflowError:
@@ -2387,15 +2398,28 @@ class DataflowExecution:
                 time.sleep(.01)
         stopped = physically_stopped()
         if physical_closed and stopped:
+            controls = self._services.journal_service
+            for endpoint in self._endpoints.values():
+                try:
+                    controls.discard_exited_worker_replies(endpoint._assignment.lease)
+                except Exception as exc:
+                    cleanup_error = cleanup_error or exc
+            unconfirmed_cuts_cleared = False
+            if self._checkpoint is not None and self._publication_future is None:
+                try:
+                    unconfirmed_cuts_cleared = self._checkpoint.close()
+                except Exception as exc:
+                    cleanup_error = cleanup_error or exc
             for item in self._pending_completions.values():
-                if not item['hold_released']:
-                    try:
+                try:
+                    self._release_completed_hold(item)
+                    if unconfirmed_cuts_cleared and not item['hold_released']:
                         reply = self._store.release_closure(item['ref'], owner=item['owner'])
                         if reply.present is not None or reply.charged_bytes != 0:
                             raise DataflowError('UNKNOWN_EFFECT', 'Completion root cleanup is not confirmed')
                         item['hold_released'] = True
-                    except Exception as exc:
-                        cleanup_error = cleanup_error or exc
+                except Exception as exc:
+                    cleanup_error = cleanup_error or exc
             self._store.close()
             from ..storage.gc import collect_published_orphans, defer_run_gc
             if self._physical is None and self._state == 'succeeded':

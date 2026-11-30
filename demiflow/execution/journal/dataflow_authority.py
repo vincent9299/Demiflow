@@ -306,8 +306,40 @@ class DriverJournalService:
         """Forget only active authority after original-provider confirmed exit."""
         owner = (lease.allocation_id, lease.boot_id)
         self._require_confirmed_worker_cleanup(lease.allocation_id)
+        self.discard_exited_worker_replies(lease)
         if self._forget_worker(lease) and self._request_shares is not None:
             self._request_shares.confirm_holder_exit(owner)
+
+    def discard_exited_worker_replies(self, lease):
+        """Drop only completed replies for a worker birth with persisted exit evidence."""
+        owner = (lease.allocation_id, lease.boot_id)
+        with self._lock:
+            replies = [completed for completed in self._completed
+                       if (completed.allocation_id, completed.boot_id) == owner]
+            if not replies:
+                return
+            if self._closed and not self.physically_stopped():
+                raise DataflowError('CAPACITY_PENDING', 'Journal still owns the original RPC work', retryable=True)
+            registered = self._leases.get(lease.allocation_id)
+            if registered is None or registered.boot_id != lease.boot_id:
+                raise DataflowError('FENCED', 'Reply cleanup differs from this worker birth')
+            row = self._require_confirmed_worker_cleanup(lease.allocation_id)
+            observation = json.loads(row[2])
+            evidence = observation.get('evidence_ref')
+            # The allocation has a single registered birth. Some host
+            # providers attach exit evidence without copying boot_id into the
+            # resource observation, since it already belongs to this allocation.
+            if (observation.get('boot_id') not in (None, registered.boot_id)
+                    or not evidence or evidence.startswith('never-spawned:')
+                    or any(self._pending_payloads[completed.reply.operation_id].scope_id != row[1]
+                           for completed in replies)):
+                raise DataflowError('FENCED', 'Reply cleanup lacks original worker exit evidence')
+            self._completed = [completed for completed in self._completed
+                               if (completed.allocation_id, completed.boot_id) != owner]
+            for completed in replies:
+                self._pending_payloads.pop(completed.reply.operation_id, None)
+            if not self._completed:
+                self._drain_reply_waitable_locked()
 
     def _worker_allocation(self, allocation_id):
         with self._journal._connection() as db:
@@ -332,6 +364,7 @@ class DriverJournalService:
                     or observation.get('boot_id') not in (None, scope.binding.holder[1])
                     or not evidence or evidence.startswith('never-spawned:')):
                 raise DataflowError('FENCED', 'Worker cleanup has no proof of the original sender birth and scope')
+        return row
 
     def finish_worker_request_scopes(self):
         """Settle each bound sender against its original allocation's confirmed exit."""
@@ -569,34 +602,39 @@ class DriverJournalService:
         return True
 
     def poll_replies(self, *, max_replies: int) -> tuple[CompletedControl, ...]:
-        return self._take_replies(max_replies=max_replies, worker=None)
+        """Inspect pending deliveries without releasing their original RPC slots."""
+        return self._peek_replies(max_replies=max_replies, worker=None)
 
     def poll_worker_replies(self, *, max_replies: int, allocation_id: str,
                             boot_id: str) -> tuple[CompletedControl, ...]:
         """Deliver this boot's original completed RPCs during K3 cleanup."""
         identifier(allocation_id)
         identifier(boot_id)
-        return self._take_replies(max_replies=max_replies, worker=(allocation_id, boot_id))
+        return self._peek_replies(max_replies=max_replies, worker=(allocation_id, boot_id))
 
-    def _take_replies(self, *, max_replies, worker):
+    def _peek_replies(self, *, max_replies, worker):
         if type(max_replies) is not int or max_replies <= 0:
             raise DataflowError("INVALID_CONTRACT", "max_replies must be a positive int")
         with self._lock:
-            batch, retained = [], []
+            batch = []
             for completed in self._completed:
-                if (len(batch) < max_replies and (worker is None or
-                        (completed.allocation_id, completed.boot_id) == worker)):
+                if worker is None or (completed.allocation_id, completed.boot_id) == worker:
                     batch.append(completed)
-                else:
-                    retained.append(completed)
-            self._completed = retained
-            for completed in batch:
-                self._pending_payloads.pop(completed.reply.operation_id, None)
-            # Other workers retain both reply order and the readiness byte.
-            # This is the original queue and accounting, not a retry path.
-            if not self._completed:
-                self._drain_reply_waitable_locked()
+                    if len(batch) == max_replies:
+                        break
         return tuple(batch)
+
+    def acknowledge_reply(self, completed: CompletedControl) -> None:
+        """Release the original queue slot only after its endpoint delivers this reply."""
+        with self._lock:
+            for index, original in enumerate(self._completed):
+                if original is completed:
+                    del self._completed[index]
+                    self._pending_payloads.pop(completed.reply.operation_id, None)
+                    if not self._completed:
+                        self._drain_reply_waitable_locked()
+                    return
+            raise DataflowError('FENCED', 'Acknowledgement does not name an original pending reply')
 
     def close(self, *, deadline_ms: int) -> None:
         if type(deadline_ms) is not int or deadline_ms < 0:
@@ -664,8 +702,7 @@ class DriverJournalService:
             reply = self.dispatch_reply(event)
             completed = CompletedControl(allocation_id=event.allocation_id, boot_id=event.boot_id, reply=reply)
             with self._lock:
-                self._inflight.pop(event.operation_id, None)
-                if not self._closed:
+                if self._inflight.pop(event.operation_id, None) is not None:
                     was_empty = not self._completed
                     self._completed.append(completed)
                     if was_empty:

@@ -928,6 +928,8 @@ class DataflowCheckpointCoordinator:
                 raise DataflowError("INVALID_CONTRACT", "abort of a cut not owned by this attempt")
             if pending.aborted and not pending.owned_refs:
                 return
+            if not self._can_abandon_candidate(pending):
+                raise DataflowError('UNKNOWN_EFFECT', 'Prepared cut material still belongs to the original commit')
             if pending.request.work_specs is not None:
                 pending.aborted = True
                 self._release_pending_material(pending)
@@ -944,6 +946,15 @@ class DataflowCheckpointCoordinator:
                         pass
             del self._pending[cut_id]
 
+    def _can_abandon_candidate(self, pending):
+        action = self._action
+        sequence = pending.request.sequence
+        commit_id = identity([action.context.ref.run_id, action.action_id, sequence])
+        fact = self._commit.journal.execution_commit(commit_id)
+        return (fact is None or
+                ((fact['action_id'], fact['sequence'], fact['status']) == (action.action_id, sequence, 'pending')
+                 and fact['prepared'] is None and not fact['receipts']))
+
     def _release_pending_material(self, pending):
         # Called only after the native ACK owns the committed state carrier, or
         # when abandoning this candidate. Other producer/prepared/unknown roots
@@ -954,22 +965,24 @@ class DataflowCheckpointCoordinator:
                 raise DataflowError('UNKNOWN_EFFECT', 'Cut material cleanup is not confirmed')
             del pending.owned_refs[ref]
 
-    def close(self) -> None:
+    def close(self) -> bool:
+        """Reconcile unprepared candidates after producers stop; report whether all are clear."""
         with self._lock:
             errors = []
-            for pending in tuple(self._pending.values()):
-                if pending.owned_refs:
-                    try:
+            for cut_id, pending in tuple(self._pending.items()):
+                try:
+                    if self._can_abandon_candidate(pending):
                         self._release_pending_material(pending)
-                    except Exception as error:
-                        errors.append(error)
+                        del self._pending[cut_id]
+                except Exception as error:
+                    errors.append(error)
             self._closed = True
-            self._pending = {key: pending for key, pending in self._pending.items() if pending.owned_refs}
             with _OWNERS_LOCK:
                 if _OWNERS.get(self._owner_key) is self:
                     del _OWNERS[self._owner_key]
             if errors:
                 raise ExceptionGroup('Checkpoint closure cleanup remains owned', errors)
+            return not self._pending
 
 
 # -- D007 -----------------------------------------------------------------

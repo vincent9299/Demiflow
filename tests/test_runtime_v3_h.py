@@ -1168,6 +1168,7 @@ def test_h067():
                 break
             time.sleep(0.01)
         assert len(replies) == 1 and replies[0].reply.status == 'ok'
+        svc.acknowledge_reply(replies[0])
         with pytest.raises(DataflowError):
             svc.poll_replies(max_replies=0)
         assert svc.poll_replies(max_replies=8) == ()
