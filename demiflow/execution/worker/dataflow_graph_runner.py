@@ -776,6 +776,22 @@ class WorkerGraphRunner:
                 with self._condition:
                     generation = self._wake_generation
                 processed = self._step_ready()
+                reason = self._drained_reason
+                if reason is not None:
+                    try:
+                        completion = self.capture_work_completion(reason=reason)
+                    except DataflowError as exc:
+                        with self._condition:
+                            # A command may arrive between step and capture.
+                            # Process it in the old order unless this was an
+                            # actually missing proof at the final frontier.
+                            if exc.code != 'CAPACITY_PENDING' or self._whole_drained():
+                                raise
+                            self._drained_reason = None
+                        continue
+                    if not self.e._cancel_event.is_set():
+                        self._send('work_finished', ref=completion)
+                    return
                 if not processed:
                     with self._condition:
                         # A command/credit/native completion can notify after
@@ -1157,10 +1173,10 @@ class WorkerGraphRunner:
         if snapshot_request is not None and self._cut is snapshot_request:
             self._send_cut(snapshot_request)
             self._cut = None
-        if done and getattr(self.e, '_work_binding', None) is not None:
+        if getattr(self.e, '_work_binding', None) is not None:
             with self._condition:
-                if self._whole_drained():
-                    self._drained_reason = self._completion_reason()
+                self._drained_reason = (self._completion_reason()
+                    if done and self._done_sent and self._whole_drained() else None)
         return WorkerStep(processed=processed, blocked=not bool(processed), end_of_input=done, events=())
 
     def _whole_drained(self):
@@ -1169,6 +1185,7 @@ class WorkerGraphRunner:
                 and set(self.e._readers) == self._finished_splits
                 and not self._queue and not self._cut_controls and self._cut is None
                 and not self._active_finishes and self._read_batch is None
+                and not (self._park_requested and self._park_finish_pending)
                 and set(self._credits) == set(self._credit_payloads)
                 and all(lease is not None and peer_key is None for lease, peer_key in self._credits.values())
                 and all(kernel.checkpoint_ready and not kernel.pending_calls for kernel in self.e._kernels.values()))
