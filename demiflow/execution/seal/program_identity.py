@@ -238,7 +238,8 @@ def describe(value, depth=0):
         # Runtime validators/observation coordinates are not semantic parameters.
         return {"type": type(value).__module__ + "." + type(value).__qualname__,
                 "fields": {f.name: describe(getattr(value, f.name), depth + 1)
-                           for f in fields(value) if f.name not in {"runtime_contract", "label"}}}
+                           for f in fields(value) if f.name not in {"runtime_contract", "label"}
+                           and not (f.name == '_execution_token' and type(value).__module__ == 'demiflow.data.plan')}}
     native = getattr(value, "recovery_identity", None)
     if callable(native):
         return {"native": describe(type(value), depth + 1), "declaration": native()}
@@ -416,7 +417,8 @@ def operation_identity(operation):
             # UUID node coordinates are execution ownership, not prompt semantics.
             return {'model_map': fact['arguments']}
         return describe(operation)
-    names = ('concurrency', 'queue_depth', 'catch', 'hard_timeout', 'execution')
+    names = ('concurrency', 'queue_depth', 'catch', 'hard_timeout', 'execution',
+             'node_concurrency', 'concurrency_group')
     if specialized:
         names += ('max_batch', 'flush_interval')
     # Native producers already own their canonical JSON declaration. Running it
@@ -520,7 +522,8 @@ def literal_source_digest(value, *, max_bytes=256 * 1024**2):
             # another semantic depth level in the existing describe function.
             emit(b'{"fields":{', sink)
             members = sorted(f.name for f in fields(item)
-                             if f.name not in {'runtime_contract', 'label'})
+                             if f.name not in {'runtime_contract', 'label'}
+                             and not (f.name == '_execution_token' and type(item).__module__ == 'demiflow.data.plan'))
             for index, name in enumerate(members):
                 if index:
                     emit(b',', sink)

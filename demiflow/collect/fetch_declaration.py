@@ -48,8 +48,8 @@ def declare_fetch(*, request, output, policy, layout, max_bytes, concurrency, qu
                   label, node_concurrency, concurrency_group, request_policy):
     if layout != 'reference':
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'map_fetch currently supports the reference layout')
-    if node_concurrency is not None or concurrency_group is not None:
-        raise DataflowError('UNSUPPORTED_CAPABILITY', 'map_fetch currently uses its whole worker concurrency limit')
+    from demiflow.execution.contracts.execution_shares import ExecutionLimits
+    ExecutionLimits(concurrency, node_concurrency, concurrency_group)
     integer(max_bytes, 'max_bytes', 1, 2**63-1)
     identifier(label)
     declaration = FetchDeclaration(request, output, policy, concurrency, request_policy)

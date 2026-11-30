@@ -72,6 +72,20 @@ class LogicalOp:
     """Marker base for typed logical operations."""
 
 
+def _initialize_execution_control(operation):
+    """Validate one passive declaration and retain its construction-only token."""
+    options = getattr(operation, 'stream_options', None) or operation
+    from demiflow.execution.contracts.execution_shares import ExecutionLimits
+    limits = ExecutionLimits(getattr(options, 'concurrency', 1),
+                             getattr(options, 'node_concurrency', None),
+                             getattr(options, 'concurrency_group', None))
+    if limits.node is not None or limits.group is not None:
+        if operation._execution_token is None:
+            object.__setattr__(operation, '_execution_token', uuid.uuid4().hex)
+    elif operation._execution_token is not None:
+        raise ValueError('an execution token requires a shared execution limit')
+
+
 @dataclass(frozen=True)
 class MapStreamOptions:
     """Explicit local streaming policy; absence preserves ordinary lazy map."""
@@ -84,8 +98,12 @@ class MapStreamOptions:
     callable_scope: str = "stage"
     row_result: str | None = None
     hard_timeout: float | None = None
+    node_concurrency: int | None = None
+    concurrency_group: str | None = None
 
     def __post_init__(self):
+        from demiflow.execution.contracts.execution_shares import ExecutionLimits
+        ExecutionLimits(self.concurrency, self.node_concurrency, self.concurrency_group)
         for name in ("concurrency", "queue_depth"):
             value = getattr(self, name)
             if name == "queue_depth" and value is None:
@@ -132,12 +150,23 @@ class MapOp(LogicalOp):
     callable: CallableSpec
     native_options: NativeOptions | None = None
     stream_options: MapStreamOptions | None = None
+    _execution_token: str | None = field(default=None, repr=False, compare=False, kw_only=True)
+
+    def __post_init__(self):
+        _initialize_execution_control(self)
 
 
 @dataclass(frozen=True)
 class FlatMapOp(LogicalOp):
     callable: CallableSpec
     native_options: NativeOptions | None = None
+    concurrency: int = field(default=1, kw_only=True)
+    node_concurrency: int | None = field(default=None, kw_only=True)
+    concurrency_group: str | None = field(default=None, kw_only=True)
+    _execution_token: str | None = field(default=None, repr=False, compare=False, kw_only=True)
+
+    def __post_init__(self):
+        _initialize_execution_control(self)
 
 
 @dataclass(frozen=True)
@@ -147,6 +176,13 @@ class MapBatchesOp(LogicalOp):
     batch_format: str = "default"
     zero_copy_batch: bool = False
     native_options: NativeOptions | None = None
+    concurrency: int = field(default=1, kw_only=True)
+    node_concurrency: int | None = field(default=None, kw_only=True)
+    concurrency_group: str | None = field(default=None, kw_only=True)
+    _execution_token: str | None = field(default=None, repr=False, compare=False, kw_only=True)
+
+    def __post_init__(self):
+        _initialize_execution_control(self)
 
 
 @dataclass(frozen=True)
@@ -157,6 +193,10 @@ class BoundMapOp(LogicalOp):
     outputs: Optional[Mapping[str, str]] = None
     native_options: NativeOptions | None = None
     stream_options: MapStreamOptions | None = None
+    _execution_token: str | None = field(default=None, repr=False, compare=False, kw_only=True)
+
+    def __post_init__(self):
+        _initialize_execution_control(self)
 
 
 @dataclass(frozen=True)
@@ -171,12 +211,26 @@ class OperatorLLMMapOp(LogicalOp):
     options: Mapping[str, Any] | None = None
     max_requests: int | None = None
     node_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    concurrency: int = field(default=1, kw_only=True)
+    node_concurrency: int | None = field(default=None, kw_only=True)
+    concurrency_group: str | None = field(default=None, kw_only=True)
+    _execution_token: str | None = field(default=None, repr=False, compare=False, kw_only=True)
+
+    def __post_init__(self):
+        _initialize_execution_control(self)
 
 
 @dataclass(frozen=True)
 class FilterOp(LogicalOp):
     callable: CallableSpec
     native_options: NativeOptions | None = None
+    concurrency: int = field(default=1, kw_only=True)
+    node_concurrency: int | None = field(default=None, kw_only=True)
+    concurrency_group: str | None = field(default=None, kw_only=True)
+    _execution_token: str | None = field(default=None, repr=False, compare=False, kw_only=True)
+
+    def __post_init__(self):
+        _initialize_execution_control(self)
 
 
 class StreamStage:
@@ -230,6 +284,12 @@ class AsyncMapOp(LogicalOp):
     label: str | None = None
     hard_timeout: float | None = None   # 单行硬超时；超时计 miss（活性层）
     execution: str = "inline"          # thread: 同步阻塞 fn，由本级专用线程池执行
+    node_concurrency: int | None = field(default=None, kw_only=True)
+    concurrency_group: str | None = field(default=None, kw_only=True)
+    _execution_token: str | None = field(default=None, repr=False, compare=False, kw_only=True)
+
+    def __post_init__(self):
+        _initialize_execution_control(self)
 
 
 @dataclass(frozen=True)
@@ -266,6 +326,12 @@ class BatchMapOp(LogicalOp):
     catch: Tuple[type[BaseException], ...] = ()
     label: str | None = None
     hard_timeout: float | None = None     # 单批调用硬超时；同 AsyncMapOp
+    node_concurrency: int | None = field(default=None, kw_only=True)
+    concurrency_group: str | None = field(default=None, kw_only=True)
+    _execution_token: str | None = field(default=None, repr=False, compare=False, kw_only=True)
+
+    def __post_init__(self):
+        _initialize_execution_control(self)
 
 
 @dataclass(frozen=True)

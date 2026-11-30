@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Callable, Mapping
+from types import MappingProxyType
 
 from demiflow.execution.contracts.execution_shares import (
     ExecutionLimits, freeze_control_bindings, freeze_control_replay,
@@ -78,14 +79,27 @@ class CompileInputs:
     explicit_limits: frozenset[str] = frozenset()
     control_declarations: Mapping[str, str] = field(default_factory=dict)
     control_replay: tuple[tuple[int, str, ExecutionLimits], ...] | None = None
+    node_groups: Mapping[str, int] = field(default_factory=dict)
 
     def __post_init__(self):
         object.__setattr__(self, 'control_declarations', freeze_control_bindings(self.control_declarations))
         object.__setattr__(self, 'control_replay', freeze_control_replay(self.control_replay))
+        if not isinstance(self.node_groups, Mapping) or len(self.node_groups) > 65536:
+            from demiflow.execution.contracts.dataflow_errors import DataflowError
+            raise DataflowError('INVALID_CONTRACT', 'node groups require a bounded mapping')
+        groups = {}
+        for name, limit in self.node_groups.items():
+            ExecutionLimits(limit, group=name)
+            groups[name] = limit
+        object.__setattr__(self, 'node_groups', MappingProxyType(groups))
 
 
-def compile_inputs(request) -> CompileInputs:
-    """Resolve the compiler's report binding using the request's frozen inputs."""
+def compile_inputs(request, *, control_declarations=None, control_replay=None, node_groups=None) -> CompileInputs:
+    """Combine frozen execution defaults with the driver's control declarations.
+
+    Control mappings are copied and frozen. The caller supplies the run table
+    and any original topology replay; this helper does not allocate or commit IDs.
+    """
     from demiflow.execution.pipeline.checked import current
     context = current()
     execution = request.execution
@@ -95,4 +109,7 @@ def compile_inputs(request) -> CompileInputs:
                                  partitions=execution.partitions),
         report=ReportBindings(context) if context is not None else None,
         explicit_limits=execution.explicit_limits,
+        control_declarations={} if control_declarations is None else control_declarations,
+        control_replay=control_replay,
+        node_groups={} if node_groups is None else node_groups,
     )

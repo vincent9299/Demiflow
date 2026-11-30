@@ -55,16 +55,17 @@ _REJECT_SHAPES = frozenset({'actor_binding_version', 'occurrence_id', 'program',
     'publication_workspace', 'row_result', 'task_batch_rows', 'task_group', 'task_origin', 'terminal_memory'})
 _NEW = object()
 _HISTORY_REVALIDATION = object()
+_SCHEMA_ONLY = object()
 
 
 def _check_purpose(purpose):
-    if not any(purpose is allowed for allowed in (_NEW, _HISTORY_REVALIDATION)):
+    if not any(purpose is allowed for allowed in (_NEW, _HISTORY_REVALIDATION, _SCHEMA_ONLY)):
         from ..execution.contracts.dataflow_errors import DataflowError
         raise DataflowError('INVALID_CONTRACT', 'Unknown internal configuration inspection purpose')
 
 # Operation fields the generic lowering does not copy into the configuration.
 NOT_COPIED = frozenset({'runtime_contract', 'label', 'node_id', 'source_dataset',
-                        'callable', 'native_options', 'stream_options'})
+                        'callable', 'native_options', 'stream_options', '_execution_token'})
 TASK_KINDS = kinds_with('task')
 # Column projections never start a task group; they stay in the one they follow.
 TASK_FOLLOWERS = frozenset({'SelectColumnsOp', 'DropColumnsOp', 'RenameColumnsOp', 'RandomSampleOp'})
@@ -146,6 +147,9 @@ PREDICTION_KEYS = {key.name: key for key in (
 )}
 
 COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
+    _key('control_declaration_id', 'shared', _text, 'canonical shared execution declaration bound after graph adaptation'),
+    _key('node_concurrency', 'capture', lambda value: value is None or _count(value), 'run-wide node call limit'),
+    _key('concurrency_group', 'capture', lambda value: value is None or _text(value), 'reference to the frozen run execution group'),
     *PREDICTION_KEYS.values(),
     _key('resource_budget', 'lowering', _mapping, 'sealed cumulative sender admission'),
     _key('request_policy_ref', 'lowering', _text, 'declared request policy of the authenticated sender occurrence'),
@@ -203,7 +207,8 @@ COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
 # Stream options are copied onto a map that declares them; on the operations that
 # declare the same names as fields they are ordinary declaration keys.
 STREAM_KEYS = frozenset({'streaming_map', 'concurrency', 'callable_scope', 'execution', 'queue_depth', 'catch',
-                         'row_result', 'hard_timeout'})
+                         'row_result', 'hard_timeout', 'node_concurrency', 'concurrency_group'})
+CONTROL_KEYS = frozenset({'concurrency', 'node_concurrency', 'concurrency_group', 'control_declaration_id'})
 VARIANT_KEYS = frozenset({'native_operation', 'native_key'})
 GRAPH_MARKS = frozenset({'graph_route', 'graph_reader', 'graph_observe', 'graph_private_tag', 'graph_literal_prefix'})
 SHARED_KEYS = frozenset({'actor_binding_version', 'actor_recovery_rows', 'shared_actor'})
@@ -307,7 +312,7 @@ def _admitted(node) -> frozenset | None:
     common = {'occurrence_id', 'program', 'codec_min_bytes', 'call_input_min_bytes', 'call_output_min_bytes'} | GRAPH_MARKS | SHARED_KEYS
     common |= contract
     if kind in MODEL_KEYS:
-        return MODEL_KEYS[kind] | common
+        return MODEL_KEYS[kind] | common | CONTROL_KEYS
     declared = declared_fields(kind)
     if declared is None:
         return None
@@ -316,6 +321,8 @@ def _admitted(node) -> frozenset | None:
         keys |= STREAM_KEYS
     if _has_field(kind, 'callable'):
         keys |= VARIANT_KEYS
+    if _has_field(kind, '_execution_token'):
+        keys |= CONTROL_KEYS
     if kind == 'AsyncMapOp' and node.kernel.configuration.get('material_output') is True:
         keys |= {'resource_budget', 'material_output', 'request_policy_ref'}
     if kind == 'MapBatchesOp':

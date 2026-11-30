@@ -53,10 +53,10 @@ from .dataflow_budget import (
     CodecWindow, codec_window, default_profile, declare_codec_windows, relational_profile, terminal_budget,
 )
 from .dataflow_registry import operator_registry, source_registry, terminal_registry
-from .dataflow_configuration import _NEW, _check_purpose
+from .dataflow_configuration import _NEW, _SCHEMA_ONLY, _check_purpose
 
 _SCHEMA = "demiflow.dataflow_graph.v3"
-_NON_SEMANTIC_FIELDS = frozenset({"runtime_contract", "label", "node_id", "source_dataset"})
+_NON_SEMANTIC_FIELDS = frozenset({"runtime_contract", "label", "node_id", "source_dataset", "_execution_token"})
 # The compiler symbol of a kind lowered by compile_kernel_spec itself. Any other
 # registered compiler symbol names the kind's own lowering function:
 #     lower(operation, *, program_ref, bounds) -> KernelSpec
@@ -294,7 +294,19 @@ def _with_operator_facts(kernel, *, operation=None, facts=None):
     from demiflow.execution.compiler_support.dataflow_native import operator_execution_fields
 
     fields, effect = operator_execution_fields(kernel, operation=operation, facts=facts)
-    return replace(kernel, configuration={**_plain(kernel.configuration), **fields}, effect=effect)
+    configuration = {**_plain(kernel.configuration), **fields}
+    if operation is not None and hasattr(operation, '_execution_token'):
+        options = getattr(operation, 'stream_options', None) or operation
+        from demiflow.execution.contracts.execution_shares import ExecutionLimits
+        limits = ExecutionLimits(getattr(options, 'concurrency', 1),
+                                 getattr(options, 'node_concurrency', None),
+                                 getattr(options, 'concurrency_group', None))
+        if limits.node is not None or limits.group is not None:
+            configuration.update(concurrency=limits.replica, node_concurrency=limits.node,
+                                 concurrency_group=limits.group)
+        elif 'concurrency' in configuration:
+            configuration['concurrency'] = limits.replica
+    return replace(kernel, configuration=configuration, effect=effect)
 
 
 def compile_kernel_spec(
@@ -593,6 +605,10 @@ class _Capture:
         self.report = inputs.report
         self.source_schema = inputs.source_schema
         self.explicit_limits = inputs.explicit_limits
+        self.control_declarations = inputs.control_declarations
+        self.control_replay = inputs.control_replay
+        self.node_groups = inputs.node_groups
+        self.control_tokens = {}
         self.jobs = []
         self.value_edges = []
         self.fit_ids = {}
@@ -855,6 +871,9 @@ class _Capture:
                 if isinstance(callable_spec, CallableSpec) else {}
             )
             new_index = self._add_node("transform", kernel, semantic, {}, code_identity, None)
+            control_token = getattr(operation, '_execution_token', None)
+            if control_token is not None:
+                self.control_tokens[new_index] = control_token
             # The provenance check in codec_window compares the actual profile
             # and retains specialized/fixed demands. A passive native factory
             # can still use the generic kernel workspace (e.g. save_lance).
@@ -971,6 +990,69 @@ def _lower_request(request: ActionRequest) -> ActionRequest:
     return request
 
 
+def _bind_execution_controls(capture, nodes, *, schema_only):
+    """Bind retained declarations once, after graph adaptation, without writing run state."""
+    from demiflow.execution.contracts.execution_shares import ExecutionLimits
+    from demiflow.execution.contracts.recovery_contract import identity, document
+
+    bounds = capture.bounds
+    if (len(capture.control_declarations) > bounds.max_nodes
+            or len(capture.node_groups) > bounds.max_nodes
+            or len(capture.control_tokens) > bounds.max_nodes):
+        raise _error('BUDGET_EXCEEDED', 'execution declarations exceed the original graph bound')
+    document(dict(capture.control_declarations), bounds.max_control_bytes)
+    document(dict(capture.node_groups), bounds.max_control_bytes)
+    if any(index >= len(nodes) for index in capture.control_tokens):
+        raise _error('INVALID_CONTRACT', 'graph adaptation removed a controlled declaration')
+    limits_by_index = {}
+    for index in capture.control_tokens:
+        config = nodes[index].kernel.configuration
+        limits = ExecutionLimits(config['concurrency'], config.get('node_concurrency'),
+                                 config.get('concurrency_group'))
+        if limits.group is not None and limits.group not in capture.node_groups:
+            raise _error('INVALID_CONTRACT', 'execution group is absent from the frozen run table')
+        limits_by_index[index] = limits
+    if schema_only:
+        return nodes, {}
+
+    replay = capture.control_replay
+    replay_by_index = {} if replay is None else {index: (decl, limits) for index, decl, limits in replay}
+    if replay is not None and set(replay_by_index) != set(capture.control_tokens):
+        raise _error('INCOMPATIBLE_HISTORY', 'controlled declaration topology differs from the original action')
+    bindings, declared_limits = dict(capture.control_declarations), {}
+    reverse = {}
+    for token, declaration in bindings.items():
+        if declaration in reverse and reverse[declaration] != token:
+            raise _error('INVALID_CONTRACT', 'different current build tokens share a canonical declaration')
+        reverse[declaration] = token
+    result = list(nodes)
+    for index in sorted(capture.control_tokens):
+        token = capture.control_tokens[index]
+        limits = limits_by_index[index]
+        declaration = bindings.get(token)
+        if replay is not None:
+            original, original_limits = replay_by_index[index]
+            if limits != original_limits or declaration not in (None, original):
+                raise _error('INCOMPATIBLE_HISTORY', 'execution limits or declaration sharing differ')
+            declaration = original
+        if declaration is None:
+            declaration = identity(['execution-node-v1', capture.request.action.action_id, index])
+        if declaration in reverse and reverse[declaration] != token:
+            raise _error('INCOMPATIBLE_HISTORY' if replay is not None else 'INVALID_CONTRACT',
+                         'execution declaration sharing cannot be merged or split')
+        if declaration in declared_limits and declared_limits[declaration] != limits:
+            raise _error('INVALID_CONTRACT', 'one execution declaration has conflicting limits')
+        bindings[token], reverse[declaration], declared_limits[declaration] = declaration, token, limits
+        node = nodes[index]
+        result[index] = replace(node, kernel=replace(node.kernel, configuration={
+            **_plain(node.kernel.configuration), 'control_declaration_id': declaration}))
+    if len(bindings) > bounds.max_nodes:
+        raise _error('BUDGET_EXCEEDED', 'run execution declarations exceed the original graph bound')
+    document(bindings, bounds.max_control_bytes)
+    return tuple(result), {token: declaration for token, declaration in bindings.items()
+                           if token not in capture.control_declarations}
+
+
 def capture_graph(request: ActionRequest, *, bounds: Bounds, inputs=None, on_compiled=None,
                   _configuration_purpose=_NEW, _explain=False) -> CompiledDataflow:
     """Capture the real source/plan/PlanInput topology into a v3 graph.
@@ -1020,6 +1102,8 @@ def capture_graph(request: ActionRequest, *, bounds: Bounds, inputs=None, on_com
     declarations = tuple(decl for _, decl in capture.declarations)
     from .dataflow_shared import bind_shared_actors
     bound_nodes = bind_shared_actors(bound_nodes, edges, declarations)
+    bound_nodes, control_bindings = _bind_execution_controls(capture, bound_nodes,
+        schema_only=_explain or _configuration_purpose is _SCHEMA_ONLY)
     sources = tuple(node.occurrence_id for node in bound_nodes if node.kind == "source")
     terminals = (bound_nodes[terminal].occurrence_id,)
     graph = DataflowGraph(
@@ -1047,7 +1131,8 @@ def capture_graph(request: ActionRequest, *, bounds: Bounds, inputs=None, on_com
                                 "mode": mode})
     compiled = CompiledDataflow(graph=graph, declarations=declarations,
                                 report_bindings=tuple(report_bindings),
-                                observation_labels=capture.observation_labels)
+                                observation_labels=capture.observation_labels,
+                                control_bindings=control_bindings)
     if on_compiled is not None:
         # Final occurrence identities only: graph decoration/shared actors and
         # validation have finished. No provenance allocation on execution paths.
@@ -1082,14 +1167,14 @@ def lower_action(request: ActionRequest, *, bounds: Bounds, inputs=None, on_comp
                          _configuration_purpose=_configuration_purpose)
 
 
-def revalidate_action(request: ActionRequest, *, bounds: Bounds) -> CompiledDataflow:
+def revalidate_action(request: ActionRequest, *, bounds: Bounds, inputs=None) -> CompiledDataflow:
     """Rebuild declarations for the two existing historical replay checks.
 
     This internal engine entry retains diagnostic configuration semantics;
     execution cannot choose the purpose from a request or persisted field.
     """
     from .dataflow_configuration import _HISTORY_REVALIDATION
-    return lower_action(request, bounds=bounds, _configuration_purpose=_HISTORY_REVALIDATION)
+    return lower_action(request, bounds=bounds, inputs=inputs, _configuration_purpose=_HISTORY_REVALIDATION)
 
 
 def explain_action(request, *, inputs, bounds, policy):

@@ -105,7 +105,12 @@ def native_model_declaration(operation):
         from demiflow.operator_llm.runtime import validate_prompt_binding
         validate_prompt_binding(operation, operation.config)
         # The execution occurrence supplies the per-node request namespace.
-        return CallableSpec.create(PromptFactory, fn_constructor_args=(replace(operation, node_id=None), {}))
+        # The graph alone owns shared execution declarations. A construction
+        # token must not enter the actual serialized factory program either.
+        value = replace(operation, node_id=None, node_concurrency=None,
+                        concurrency_group=None, _execution_token=None)
+        return CallableSpec.create(PromptFactory,
+            fn_constructor_args=(value, {'concurrency': operation.concurrency}))
     import types
     target = getattr(getattr(operation, 'callable', None), 'target', None)
     actor = target.__self__ if type(target) in (types.MethodType, types.BuiltinMethodType) else target

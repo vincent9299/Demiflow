@@ -674,7 +674,8 @@ def _check_bounds(bounds: Bounds) -> None:
 
 
 def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow) -> None:
-    if physical.schema != ("demiflow.physical_dataflow.v4" if graph.jobs else "demiflow.physical_dataflow.v3"):
+    if physical.schema not in ("demiflow.physical_dataflow.v5",
+                              "demiflow.physical_dataflow.v4" if graph.jobs else "demiflow.physical_dataflow.v3"):
         raise _error("INVALID_CONTRACT", "unexpected physical schema")
     if physical.dag_id != graph.dag_id:
         raise _error("INVALID_CONTRACT", "physical dag_id does not match the graph")
@@ -1129,6 +1130,134 @@ def compile_physical_dataflow(
     bounds: Bounds,
     constants_ref: ArtifactRef,
     finite_spool_bound=None,
+    node_groups=None,
+) -> PhysicalDataflow:
+    """Select the original resource layout, then prove shared-call progress.
+
+    ``node_groups`` is the frozen run table supplied by the driver. A failed
+    execution proof never retries with fewer partitions or a different handoff.
+    """
+    physical = _select_physical_dataflow(graph, snapshots, splits, policy=policy,
+        hosts=hosts, bounds=bounds, constants_ref=constants_ref, finite_spool_bound=finite_spool_bound)
+    return _bind_execution_progress(graph, physical, node_groups={} if node_groups is None else node_groups)
+
+
+def _bind_execution_progress(graph, physical, *, node_groups):
+    """Prove actual simultaneous callback frontiers of supported streaming paths."""
+    from collections import Counter, deque
+    from demiflow.execution.contracts.execution_shares import ExecutionLimits, execution_cohort_id
+    from demiflow.execution.contracts.recovery_contract import document
+
+    if not isinstance(node_groups, Mapping):
+        raise _error('INVALID_CONTRACT', 'execution groups require the frozen run mapping')
+    controls, declarations = {}, {}
+    for node in graph.nodes:
+        config = node.kernel.configuration
+        declaration = config.get('control_declaration_id')
+        if declaration is None:
+            if config.get('node_concurrency') is not None or config.get('concurrency_group') is not None:
+                raise _error('INVALID_CONTRACT', 'shared execution requires its original declaration identity')
+            continue
+        limits = ExecutionLimits(config['concurrency'], config.get('node_concurrency'), config.get('concurrency_group'))
+        if limits.group is not None and limits.group not in node_groups:
+            raise _error('INVALID_CONTRACT', 'execution group has no frozen run limit')
+        if declaration in declarations and declarations[declaration] != limits:
+            raise _error('INVALID_CONTRACT', 'one execution declaration has inconsistent limits')
+        controls[node.occurrence_id], declarations[declaration] = (declaration, limits), limits
+    if not controls:
+        return physical
+    if len(node_groups) > physical.bounds.max_nodes:
+        raise _error('BUDGET_EXCEEDED', 'execution groups exceed the original graph bound')
+    for group, maximum in node_groups.items():
+        ExecutionLimits(maximum, group=group)
+    document(dict(node_groups), physical.bounds.max_control_bytes)
+
+    stages = _stage_of_occurrence(physical.stages)
+    cohorts = {stage: execution_cohort_id(group)
+               for group in physical.residency.simultaneous_groups for stage in group}
+    exchanges = {exchange.edge_id: exchange for exchange in physical.exchanges}
+    nodes = _node_map(graph)
+    incoming = {key: [] for key in nodes}
+    outgoing = {key: [] for key in nodes}
+    for edge in graph.edges:
+        incoming[edge.consumer].append(edge)
+        outgoing[edge.producer].append(edge)
+    remaining = {key: len(edges) for key, edges in incoming.items()}
+    readers = {key: len(edges) for key, edges in outgoing.items()}
+    ready = deque(key for key, count in remaining.items() if not count)
+    live, progress, group_progress = {}, {}, {}
+    visited = 0
+    scalar = {'MapOp', 'BoundMapOp', 'FilterOp', 'MapBatchesOp', 'AsyncMapOp', 'BatchMapOp',
+              'prompt', 'embedding', 'agent', 'fetch', 'document'}
+    relay = {'SelectColumnsOp', 'DropColumnsOp', 'RenameColumnsOp', 'AddColumnOp',
+             'RandomSampleOp', 'LimitOp', 'RepartitionOp'}
+    while ready:
+        occurrence = ready.popleft()
+        node = nodes[occurrence]
+        active = set()
+        for edge in incoming[occurrence]:
+            held = live.get(edge.producer, ())
+            exchange = exchanges.get(edge.edge_id)
+            if held and exchange is not None and exchange.mode != _MEMORY_MODE:
+                if exchange.mode != 'finite_sealed':
+                    raise _error('RESOURCE_INFEASIBLE', 'shared generator has no proven completed handoff')
+                held = ()
+            active.update(held)
+            readers[edge.producer] -= 1
+            if not readers[edge.producer]:
+                live.pop(edge.producer, None)
+        if active and (len(incoming[occurrence]) > 1 or len(outgoing[occurrence]) > 1):
+            raise _error('RESOURCE_INFEASIBLE', 'shared generator progress through branching input is unproven')
+        if active and node.kind not in ('source', 'terminal') and node.kernel.kind not in scalar | relay | {'FlatMapOp'}:
+            raise _error('RESOURCE_INFEASIBLE', 'shared generator progress through this kernel is unproven')
+        if occurrence in controls:
+            if node.kernel.kind not in scalar | {'FlatMapOp'}:
+                raise _error('RESOURCE_INFEASIBLE', 'shared callback lifetime is not proven by its registered kind')
+            simultaneous = active | {occurrence}
+            # A lone callback needs no fixed inter-node progress reservation.
+            # Scalar results hold buffers, not execution slots, downstream.
+            if len(simultaneous) > 1:
+                cohort = cohorts[stages[occurrence].stage_id]
+                if any(cohorts[stages[item].stage_id] != cohort for item in simultaneous):
+                    raise _error('RESOURCE_INFEASIBLE', 'live callbacks cross an unproven residency boundary')
+                node_counts = Counter(controls[item][0] for item in simultaneous)
+                group_counts = Counter(controls[item][1].group for item in simultaneous
+                                       if controls[item][1].group is not None)
+                for declaration, count in node_counts.items():
+                    limits = declarations[declaration]
+                    if limits.node is not None and count > limits.node:
+                        raise _error('RESOURCE_INFEASIBLE', 'node execution cap cannot advance its live callback chain')
+                    values = progress.setdefault(cohort, {})
+                    values[declaration] = max(values.get(declaration, 0), count)
+                for group, count in group_counts.items():
+                    if count > node_groups[group]:
+                        raise _error('RESOURCE_INFEASIBLE', 'execution group cannot advance its live callback chain')
+                    values = group_progress.setdefault(cohort, {})
+                    values[group] = max(values.get(group, 0), count)
+            if node.kernel.kind == 'FlatMapOp':
+                if graph.jobs or graph.value_edges:
+                    raise _error('RESOURCE_INFEASIBLE', 'shared generator progress with value dependencies is unproven')
+                active.add(occurrence)
+        if active and len(outgoing[occurrence]) > 1:
+            raise _error('RESOURCE_INFEASIBLE', 'shared generator fanout has no proven simultaneous input set')
+        live[occurrence] = frozenset(active)
+        visited += 1
+        for edge in outgoing[occurrence]:
+            remaining[edge.consumer] -= 1
+            if not remaining[edge.consumer]:
+                ready.append(edge.consumer)
+    if visited != len(nodes):
+        raise _error('INVALID_CONTRACT', 'execution progress requires an acyclic original graph')
+    document({'nodes': progress, 'groups': group_progress}, physical.bounds.max_control_bytes)
+    residency = replace(physical.residency, execution_progress=progress, execution_group_progress=group_progress)
+    result = replace(physical, schema='demiflow.physical_dataflow.v5', residency=residency, plan_id='0' * 64)
+    result = replace(result, plan_id=compute_physical_digest(result))
+    validate_physical_dataflow(graph, result)
+    return result
+
+
+def _select_physical_dataflow(
+    graph, snapshots, splits, *, policy, hosts, bounds, constants_ref, finite_spool_bound=None,
 ) -> PhysicalDataflow:
     """Select and seal one physical layout.
 

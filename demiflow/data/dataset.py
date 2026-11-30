@@ -285,7 +285,7 @@ class Dataset:
         return self.map_async(CachedMap(fn, cache_dir, version, **options),
                               concurrency=concurrency, queue_depth=queue_depth)
 
-    def lookup(self, source, *, key, output='lookup', when=None, concurrency=1, queue_depth=1):
+    def lookup(self, source, *, key, output='lookup', when=None, concurrency=1, queue_depth=1, node_concurrency=None, concurrency_group=None):
         """Read one KV value per input row; missing is {hit: False, value: None}.
 
         Source is an explicit resource with get(key). Errors propagate, reads
@@ -297,7 +297,7 @@ class Dataset:
             configuration={"key": key, "output": output, "concurrency": concurrency},
             bindings={"key": key})
         return self.map(Lookup(source, key, output, when), execution='thread',
-                        concurrency=concurrency, queue_depth=queue_depth, label='lookup')
+                        concurrency=concurrency, queue_depth=queue_depth, label='lookup', node_concurrency=node_concurrency, concurrency_group=concurrency_group)
 
     @_flow_api("union", datasets=("self", "others"))
     def union(self, *others):
@@ -383,6 +383,8 @@ class Dataset:
         label: Optional[str] = None,
         callable_scope: Optional[str] = None,
         hard_timeout: Optional[float] = None,
+        node_concurrency: int | None = None,
+        concurrency_group: str | None = None,
     ) -> "Dataset":
         """Append a synchronous or asynchronous one-row transformation.
 
@@ -417,6 +419,8 @@ class Dataset:
         An asynchronous inline callable may use ``hard_timeout``.
         Queues bound row counts, not payload bytes or arbitrary callback memory.
         See docs/streaming-map.md for lifecycle, resource and replay contracts.
+        ``node_concurrency`` caps this declaration across its replicas in the
+        run; ``concurrency_group`` shares the run's named execution cap.
         """
         spec = CallableSpec.create(
             fn,
@@ -428,7 +432,8 @@ class Dataset:
         native_options = parse_native_options(backend_options, family="row_transform")
         from .plan import is_async_callable
         values = dict(concurrency=concurrency, queue_depth=queue_depth, execution=execution,
-                      catch=catch, label=label, callable_scope=callable_scope, hard_timeout=hard_timeout)
+                      catch=catch, label=label, callable_scope=callable_scope, hard_timeout=hard_timeout,
+                      node_concurrency=node_concurrency, concurrency_group=concurrency_group)
         stream_options = None
         if (any(value is not None for value in values.values()) or is_async_callable(spec.target)
                 or inputs is not None and output is None and outputs is None):
@@ -470,8 +475,16 @@ class Dataset:
         fn_constructor_args: Optional[Sequence[Any]] = None,
         fn_constructor_kwargs: Optional[Mapping[str, Any]] = None,
         backend_options=None,
+        concurrency: int = 1,
+        node_concurrency: int | None = None,
+        concurrency_group: str | None = None,
     ) -> "Dataset":
-        """Append a lazy transform that emits zero or more row mappings per input row."""
+        """Append a lazy transform emitting zero or more mappings per input.
+
+        ``concurrency`` caps one replica; ``node_concurrency`` and the named
+        ``concurrency_group`` also constrain calls across the run. A generator
+        keeps its execution slot until it is exhausted or actually closed.
+        """
         operation = FlatMapOp(
             CallableSpec.create(
                 fn, fn_args=fn_args, fn_kwargs=fn_kwargs,
@@ -479,6 +492,7 @@ class Dataset:
                 fn_constructor_kwargs=fn_constructor_kwargs,
             ),
             parse_native_options(backend_options, family="row_transform"),
+            concurrency=concurrency, node_concurrency=node_concurrency, concurrency_group=concurrency_group,
         )
         return Dataset(
             self._source, self._plan.append(operation), self._executor, self._stages,
@@ -498,6 +512,7 @@ class Dataset:
         checkpoint=None,
         checkpoint_operator: Optional[str] = None,
         checkpoint_lease_s: float = 300.0,
+        node_concurrency: int | None = None, concurrency_group: str | None = None,
     ) -> "Dataset":
         """Append one async streaming transformation（**推模型**执行路径）。
 
@@ -532,6 +547,7 @@ class Dataset:
         from demiflow.execution.compiler_support.capabilities import require_action
         require_action('async_map', dict(checkpoint=checkpoint,
             checkpoint_operator=checkpoint_operator, checkpoint_lease_s=checkpoint_lease_s))
+        from demiflow.execution.contracts.execution_shares import ExecutionLimits
         import inspect
         owner = fn.__self__ if inspect.ismethod(fn) else fn
         policy_attrs = ("label", "concurrency", "queue_depth", "catch",
@@ -540,8 +556,7 @@ class Dataset:
             inspect.isfunction(owner) or inspect.isbuiltin(owner)
         )
         if any(hasattr(owner, a) for a in policy_attrs):
-            conc = int(concurrency if concurrency is not None
-                       else getattr(owner, "concurrency", 1))
+            conc = concurrency if concurrency is not None else getattr(owner, "concurrency", 1)
             depth = (queue_depth if queue_depth is not None
                      else getattr(owner, "queue_depth", None))
             ctch = tuple(catch) if catch is not None \
@@ -550,11 +565,12 @@ class Dataset:
             hto = (hard_timeout if hard_timeout is not None
                    else getattr(owner, "hard_timeout", None))
         else:
-            conc = int(concurrency if concurrency is not None else 1)
+            conc = concurrency if concurrency is not None else 1
             depth = queue_depth
             ctch = tuple(catch) if catch is not None else ()
             lbl = label
             hto = hard_timeout
+        ExecutionLimits(conc, node_concurrency, concurrency_group)
         from .flow_contract import normalize_stream_parameters
         policy = normalize_stream_parameters(dict(concurrency=conc, queue_depth=depth,
             hard_timeout=hto, execution=execution), effective=False)
@@ -573,6 +589,7 @@ class Dataset:
             lbl,
             None if hto is None else float(hto),
             execution,
+            node_concurrency=node_concurrency, concurrency_group=concurrency_group,
         )
         return Dataset(
             self._source, self._plan.append(operation), self._executor,
@@ -595,6 +612,7 @@ class Dataset:
         checkpoint=None,
         checkpoint_operator: Optional[str] = None,
         checkpoint_lease_s: float = 300.0,
+        node_concurrency: int | None = None, concurrency_group: str | None = None,
     ) -> "Dataset":
         """Append a batching async transformation（引擎攒批，2026-09-14）。
 
@@ -607,6 +625,8 @@ class Dataset:
         from demiflow.execution.compiler_support.capabilities import require_action
         require_action('batch_map', dict(checkpoint=checkpoint,
             checkpoint_operator=checkpoint_operator, checkpoint_lease_s=checkpoint_lease_s))
+        from demiflow.execution.contracts.execution_shares import ExecutionLimits
+        ExecutionLimits(concurrency, node_concurrency, concurrency_group)
         from .flow_contract import normalize_stream_parameters
         policy = normalize_stream_parameters(dict(max_batch=max_batch, flush_interval=flush_interval,
             concurrency=concurrency, queue_depth=queue_depth, hard_timeout=hard_timeout), batch=True, effective=False)
@@ -622,6 +642,7 @@ class Dataset:
             tuple(catch) if catch is not None else (),
             label,
             policy['hard_timeout'],
+            node_concurrency=node_concurrency, concurrency_group=concurrency_group,
         )
         return Dataset(
             self._source, self._plan.append(operation), self._executor,
@@ -632,8 +653,8 @@ class Dataset:
     # （策略随对象、显式 kwargs 覆盖、记入计划算子表供 aclose）。注入
     # 形态二元：map（惰性 fn）与 map_async（流式 fn|actor）。
 
-    def _native_web_node(self, actor, node_type, fields, concurrency, queue_depth, label):
-        declared = self.map_async(actor, concurrency=concurrency, queue_depth=queue_depth, label=label)
+    def _native_web_node(self, actor, node_type, fields, concurrency, queue_depth, label, node_concurrency=None, concurrency_group=None):
+        declared = self.map_async(actor, concurrency=concurrency, queue_depth=queue_depth, label=label, node_concurrency=node_concurrency, concurrency_group=concurrency_group)
         operation = declared._plan.operations[-1]
         return Dataset(self._source, self._plan.append(node_type(**vars(operation), **fields)),
                        self._executor, declared._stages)
@@ -641,7 +662,7 @@ class Dataset:
     def search_web(self, *, requests, output, session, max_candidates=5,
                    request_concurrency=2, concurrency=8, queue_depth=None, when=None,
                    checkpoint=None, checkpoint_operator='search_web', checkpoint_lease_s=300.0,
-                   label='search_web'):
+                   label='search_web', node_concurrency=None, concurrency_group=None):
         """Search each row's bounded list of {request_id,query,bindings} requests.
 
         Optional per-request language, pageno, safesearch, time_range, engines,
@@ -686,7 +707,7 @@ class Dataset:
         return self._native_web_node(actor, SearchWebOp,
             dict(requests=requests, output=output, checkpoint=checkpoint_path,
                  checkpoint_operator=checkpoint_operator, checkpoint_lease_s=checkpoint_lease_s),
-            concurrency, queue_depth, label)
+            concurrency, queue_depth, label, node_concurrency=node_concurrency, concurrency_group=concurrency_group)
 
     @_flow_api('read_object', datasets=('self',), execution='stream', effects=('objects',),
                normalize=_collect_contract.normalize_object, resource_references=_collect_contract.object_resources,
@@ -777,7 +798,7 @@ class Dataset:
                                    label=label, node_concurrency=node_concurrency, concurrency_group=concurrency_group,
                                    request_policy=request_policy)
         operation = AsyncMapOp(CallableSpec.create(FetchFactory, fn_constructor_args=(plan,)),
-                               concurrency, depth, (), label)
+                               concurrency, depth, (), label, node_concurrency=node_concurrency, concurrency_group=concurrency_group)
         return Dataset(self._source, self._plan.append(operation), self._executor, self._stages)
 
     @_flow_api('fetch',datasets=('self',),execution='stream',effects=('network','objects'),
@@ -985,7 +1006,7 @@ class Dataset:
 
     @_flow_api('lookup', datasets=('self',), execution='stream', effects=('read_table',),
                normalize=_normalize_lookup, resource_references=_lookup_resources, analyze=_analyze_lookup)
-    def lookup_lance(self, source, *, on, columns=None, output='matches', max_matches=1, max_bytes=1024**2):
+    def lookup_lance(self, source, *, on, columns=None, output='matches', max_matches=1, max_bytes=1024**2, node_concurrency=None, concurrency_group=None):
         """Attach bounded exact-key matches from a fixed Lance version per row.
 
         Does not buffer the input stream. A single actor owns a 128-key/8MiB
@@ -999,7 +1020,7 @@ class Dataset:
                            "output": output, "max_matches": max_matches, "max_bytes": max_bytes},
             bindings={"output": output})
         return self.map_async(LanceLookup(source, on, columns, output, max_matches, max_bytes),
-            concurrency=1, queue_depth=1, label='lookup_'+output)
+            concurrency=1, queue_depth=1, label='lookup_'+output, node_concurrency=node_concurrency, concurrency_group=concurrency_group)
 
     @_flow_api('prepend', datasets=('self','other'), execution='stream',
                normalize=_flow_grouping.normalize_prepend, analyze=_flow_grouping.analyze_prepend)
@@ -1117,8 +1138,15 @@ class Dataset:
         fn_constructor_args: Optional[Sequence[Any]] = None,
         fn_constructor_kwargs: Optional[Mapping[str, Any]] = None,
         backend_options=None,
+        concurrency: int = 1,
+        node_concurrency: int | None = None,
+        concurrency_group: str | None = None,
     ) -> "Dataset":
-        """Append a lazy batch transform using the requested backend-supported batch format."""
+        """Append a lazy fixed-batch transform in the requested batch format.
+
+        Each actual batch call counts once against ``concurrency`` per replica,
+        optional ``node_concurrency`` and the run's named ``concurrency_group``.
+        """
         if batch_size is not None and int(batch_size) <= 0:
             raise ValueError("map_batches batch_size must be positive or None")
         operation = MapBatchesOp(
@@ -1129,6 +1157,7 @@ class Dataset:
             ),
             None if batch_size is None else int(batch_size),
             _batch_format(batch_format), bool(zero_copy_batch), parse_native_options(backend_options, family="batch_transform"),
+            concurrency=concurrency, node_concurrency=node_concurrency, concurrency_group=concurrency_group,
         )
         return Dataset(
             self._source, self._plan.append(operation), self._executor,
@@ -1146,6 +1175,7 @@ class Dataset:
         temperature: float | None = None,
         max_requests: int | None = None,
         backend_options=None,
+        concurrency: int = 1, node_concurrency: int | None = None, concurrency_group: str | None = None,
     ) -> "Dataset":
         """Append a model node with its own configuration and request budget.
 
@@ -1257,6 +1287,7 @@ class Dataset:
             parse_native_options(backend_options, family="row_transform"),
             options=deepcopy(dict(merged_options)) if merged_options is not None else None,
             max_requests=max_requests,
+            node_concurrency=node_concurrency, concurrency_group=concurrency_group, concurrency=concurrency,
         )
         validate_prompt_options(merged_options)
         from ..operator_llm.runtime import validate_prompt_binding
@@ -1279,6 +1310,7 @@ class Dataset:
         filter_column: str | None = None, storage_options=None,
         concurrency: int = 4, queue_depth: int | None = None,
         options: Mapping[str, Any] | None = None, label: str = 'search_vectors',
+        node_concurrency: int | None = None, concurrency_group: str | None = None,
     ) -> "Dataset":
         """Search Lance once per input row, preserving rows and adding top-k hits.
 
@@ -1316,7 +1348,7 @@ class Dataset:
             filter_column=filter_column, storage_options=storage_options,
             options=options, label=label)
         declared = self.map_async(actor, concurrency=concurrency,
-            queue_depth=queue_depth, label=label, execution='thread')
+            queue_depth=queue_depth, label=label, execution='thread', node_concurrency=node_concurrency, concurrency_group=concurrency_group)
         operation = declared._plan.operations[-1]
         from copy import deepcopy
         typed = VectorSearchOp(**vars(operation), query=query, output=output,
@@ -1337,6 +1369,7 @@ class Dataset:
         concurrency=1, queue_depth=None, flush_interval=None, prefetch_batches=0,
         call_output=None, error_output=None, options=None, max_requests=None,
         service=None, request_gate=None, request_policy=None, label='map_embeddings',
+        node_concurrency: int | None = None, concurrency_group: str | None = None,
     ) -> "Dataset":
         """Encode images or text through a native, bounded async embedding node.
 
@@ -1388,8 +1421,8 @@ class Dataset:
         actor._request_policy = execution['request_policy']
         freeze_declaration(actor)
         declared = self.batch_map(actor.__call__, max_batch=batch_size,
-            concurrency=concurrency + prefetch_batches, queue_depth=queue_depth,
-            flush_interval=flush_interval, label=actor.label)
+            concurrency=concurrency, queue_depth=queue_depth,
+            flush_interval=flush_interval, label=actor.label, node_concurrency=node_concurrency, concurrency_group=concurrency_group)
         operation = declared._plan.operations[-1]
         typed = EmbeddingMapOp(**vars(operation), model_contract=actor.model.contract(),
                                inputs=actor.inputs, output=output)
@@ -1451,6 +1484,7 @@ class Dataset:
         max_requests: int | None = None,
         service=None, request_policy=None, token_budget=None,
         routes=None, route=None, isolate_route_failures=False,
+        node_concurrency: int | None = None, concurrency_group: str | None = None,
     ) -> "Dataset":
         """Native streaming prompt actor, sharing map_prompt's prompt-pack contract.
 
@@ -1599,7 +1633,7 @@ class Dataset:
             actor = RoutedPromptActor(actors, limits, route, isolate_failures=isolate_route_failures,
                                       max_requests=max_requests)
             declared = self.map_async(actor, concurrency=concurrency, queue_depth=queue_depth,
-                catch=catch, label=label)
+                catch=catch, label=label, node_concurrency=node_concurrency, concurrency_group=concurrency_group)
             return Dataset(declared._source, declared._plan, declared._executor,
                            declared._stages+tuple(actors.values()))
         if route is not None or isolate_route_failures:
@@ -1661,9 +1695,9 @@ class Dataset:
                            "concurrency": concurrency, "queue_depth": queue_depth, "label": label},
             bindings=dict(operation.inputs))
         return self.map_async(actor, concurrency=concurrency, queue_depth=queue_depth,
-                              catch=catch, label=label)
+                              catch=catch, label=label, node_concurrency=node_concurrency, concurrency_group=concurrency_group)
 
-    def agentmap_async(self, prompt: str, *, config, **kwargs) -> "Dataset":
+    def agentmap_async(self, prompt: str, *, config, node_concurrency=None, concurrency_group=None, **kwargs) -> "Dataset":
         """One row -> model/operator interactions -> one final business result.
 
         config is one demiflow_agent_v2 YAML path or resolved AgentConfig.
@@ -1708,7 +1742,8 @@ class Dataset:
             raise ValueError('options.codex_agent requires environment.runtime=codex')
         # Declaration only: reuse the same node/client/coordinator/lifecycle.
         # The newly-created actor is private to this returned immutable plan.
-        declared = self.map_prompt_async(prompt, **kwargs)
+        declared = self.map_prompt_async(prompt, node_concurrency=node_concurrency,
+                                        concurrency_group=concurrency_group, **kwargs)
         actor = declared._stages[-1]
         environment.prompt(actor._prompt)  # validate generated schema before execution
         actor.environment = environment
@@ -1734,8 +1769,15 @@ class Dataset:
         fn_constructor_args: Optional[Sequence[Any]] = None,
         fn_constructor_kwargs: Optional[Mapping[str, Any]] = None,
         backend_options=None,
+        concurrency: int = 1,
+        node_concurrency: int | None = None,
+        concurrency_group: str | None = None,
     ) -> "Dataset":
-        """Append a lazy predicate; Demiflow plans bounded parallelism."""
+        """Append a lazy predicate with bounded callback parallelism.
+
+        ``concurrency`` caps one replica; optional ``node_concurrency`` and
+        ``concurrency_group`` also constrain actual calls across the run.
+        """
         spec = CallableSpec.create(
             fn,
             fn_args=fn_args,
@@ -1746,6 +1788,7 @@ class Dataset:
         operation = FilterOp(
             spec,
             parse_native_options(backend_options, family="row_transform"),
+            concurrency=concurrency, node_concurrency=node_concurrency, concurrency_group=concurrency_group,
         )
         return Dataset(
             self._source, self._plan.append(operation), self._executor, self._stages,
