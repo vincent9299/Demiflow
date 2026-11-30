@@ -35,7 +35,7 @@ def test_real_finite_cuts_do_not_rewrite_committed_payload_prefix(tmp_path):
     # all 24 rows past the first checkpoint request on an unloaded machine.
     with RunContext.start(tmp_path/'run',limits={'checkpoint_rows':4,
             'checkpoint_unconfirmed_rows':4, 'checkpoint_interval_ms':60000,'max_row_bytes':8192,'max_batch_bytes':16384}) as run:
-        result = data.from_items([{'n':i,'value':'x'*128} for i in reversed(range(count))]).sort('n').take_all()
+        result = data.from_items([{'n':i,'value':'x'*128} for i in reversed(range(count))]).sort('n').take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert result == [{'n':i,'value':'x'*128} for i in range(count)]
         assert len(run.journal.execution_commits('action-1')) >= 4
         finite_rows = 0

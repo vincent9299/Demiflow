@@ -9,7 +9,7 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 @pytest.mark.parametrize('main,prefix', [([{'n':3}],[{'n':1},{'n':2}]),([],[]),([],[{'n':1}]),([{'n':3}],[])])
 def test_prepend_exact_order_including_empty_ports(tmp_path,main,prefix):
     with RunContext.start(tmp_path/'run'),data.local_execution():
-        assert data.from_items(main).prepend(data.from_items(prefix),max_rows=2).take_all()==prefix+main
+        assert data.from_items(main).prepend(data.from_items(prefix),max_rows=2).take_all(max_rows=1_000_000, max_bytes=1024**3)==prefix+main
 
 
 def test_prefix_reaches_downstream_before_live_main_can_start(tmp_path):
@@ -35,7 +35,7 @@ def test_prefix_reaches_downstream_before_live_main_can_start(tmp_path):
 def test_prepend_bound_rejects_without_any_result_commit(tmp_path):
     with pytest.raises(DataflowError,match='max_rows'):
         with RunContext.start(tmp_path/'run') as run,data.local_execution():
-            data.from_items([{'n':3}]).prepend(data.from_items([{'n':1},{'n':2}]),max_rows=1).take_all()
+            data.from_items([{'n':3}]).prepend(data.from_items([{'n':1},{'n':2}]),max_rows=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert not run.journal.execution_action('action-1')['result']
 
 
@@ -69,7 +69,7 @@ with scope as run,data.local_execution():
         commit.fault_point=boundary
     base=data.from_items([{'n':n} for n in range(1,15)])
     ds=base.prepend(base.limit(3),max_rows=3) if shared else data.from_items([{'n':n} for n in range(3,15)]).prepend(data.from_items([{'n':1},{'n':2}]),max_rows=2)
-    rows=ds.take_all()
+    rows=ds.take_all(max_rows=128, max_bytes=65536)
     (root/'result.json').write_text(json.dumps({'rows':rows,'attempt':run.attempt,'fence':run.fence,'commits':run.journal.execution_commits('action-1')}))
 '''
     env=dict(os.environ,PYTHONPATH=str(root)+':'+str(root/'tests'),PYTHONDONTWRITEBYTECODE='1')
@@ -108,7 +108,7 @@ def test_prepend_cancel_after_prefix_reaches_downstream(tmp_path):
             thread=threading.Thread(target=cancel);thread.start()
             try:
                 with pytest.raises(Exception,match='[Cc]ancel'):
-                    data.from_iter(endless).prepend(data.from_items([{'n':1},{'n':2}]),max_rows=2).map(observe).take_all()
+                    data.from_iter(endless).prepend(data.from_items([{'n':1},{'n':2}]),max_rows=2).map(observe).take_all(max_rows=1_000_000, max_bytes=1024**3)
             finally: thread.join(12)
             assert ready.exists() and not thread.is_alive()
             assert not run.journal.execution_action('action-1')['result']
@@ -121,6 +121,6 @@ def test_shared_source_prefix_runs_original_source_once(tmp_path):
         return row
     with RunContext.start(tmp_path/'run',limits={'checkpoint_rows':2,'timeout_s':15}),data.local_execution():
         shared=data.from_items([{'n':n} for n in range(1,5)]).map(record)
-        result=shared.prepend(shared.limit(3),max_rows=3).take_all()
+        result=shared.prepend(shared.limit(3),max_rows=3).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert result==[{'n':n} for n in (1,2,3,1,2,3,4)]
     assert seen.read_text().splitlines()==['1','2','3','4']

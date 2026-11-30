@@ -194,6 +194,6 @@ def test_public_join_decodes_repeated_mutable_envelopes_independently(tmp_path):
 
     rows = (source.from_items([{'k': 1, 'payload': {'items': [0]}}])
             .join(source.from_items([{'k': 1, 'tag': 0}, {'k': 1, 'tag': 1}]), on='k')
-            .map(annotate).take_all())
+            .map(annotate).take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert sorted(rows, key=lambda row: row['tag']) == [
         {'tag': 0, 'before_mutation': 0}, {'tag': 1, 'before_mutation': 0}]

@@ -44,7 +44,7 @@ def test_real_ray_join_seals_public_native_limits(tmp_path, monkeypatch, partiti
                 'max_scratch_bytes':64*1024**2, 'timeout_s':90}) as run:
             left = api.from_items([{'k': i, 'a': str(i)} for i in range(8)])
             right = api.from_items([{'k': i, 'b': i*2} for i in range(8)])
-            rows = left.join(right, on='k').take_all()
+            rows = left.join(right, on='k').take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert sorted(rows, key=lambda r:r['k']) == [
                 {'k':i, 'a':str(i), 'b':i*2} for i in range(8)]
             physical = load_sealed_plan(run.ref.directory, 'action-1')['physical']

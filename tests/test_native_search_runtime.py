@@ -295,7 +295,7 @@ def test_public_dataset_entry_and_schema(server, engines, tmp_path):
         .search_web(requests='requests', output='found', session=s, request_concurrency=2, concurrency=2, queue_depth=2))
     # Managed workers do not mutate the driver's captured Python containers.
     # Inspect the actual committed public result and observed native metrics.
-    rows = dataset.take_all()
+    rows = dataset.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(rows) == 1 and len(rows[0]['found']) == 2
     assert all(r['status'] == 'ok' for r in rows[0]['found'])
     assert pa.array(rows[0]['found'], type=SEARCH_RESULT)[0].as_py()['engine_receipts']

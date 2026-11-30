@@ -96,7 +96,7 @@ def evaluate(tmp_path, cli, *, effort='low', model='fixture-model', limit=1, tas
     return (data.from_items([{'task': task, 'images': list(images)}])
             .map_prompt_async('author', config=pack, options=options, max_requests=limit,
                               inputs=['task', 'images'], output='answer', call_output='call', error_output='error')
-            .materialize().take_all()[0])
+            .materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)[0])
 
 
 def test_cli_roundtrip_schema_images_and_cache(tmp_path, fake_cli):

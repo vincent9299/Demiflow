@@ -36,12 +36,12 @@ def test_group_pressure_preserves_all_rows_and_oversize_refuses(tmp_path):
     rows=[{'key':str(i%3),'value':'x'*600,'id':i} for i in range(20)]
     with RunContext.start(tmp_path/'run'),data.local_execution(workers=4):
         groups=data.from_items(rows).group_batches('key',max_rows=100,flush_interval=30,
-            chunk_bytes=2048,buffer_bytes=4096,max_groups=2).take_all()
+            chunk_bytes=2048,buffer_bytes=4096,max_groups=2).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted((r for g in groups for r in g['items']),key=lambda r:r['id'])==rows
     assert all(set(g)=={'key','items'} for g in groups)
     with pytest.raises(ValueError,match='chunk_bytes'),RunContext.start(tmp_path/'oversize'),data.local_execution(workers=4):
         data.from_items([{'key':'a','value':'x'*10000}]).group_batches('key',flush_interval=.03,
-            chunk_bytes=2048,buffer_bytes=4096).take_all()
+            chunk_bytes=2048,buffer_bytes=4096).take_all(max_rows=1_000_000, max_bytes=1024**3)
 
 
 CHILD=r'''
@@ -79,7 +79,7 @@ ctx=RunContext.resume(RunRef(str(p),old['run_id'])) if old else RunContext.start
 with ctx as run,data.local_execution(workers=4):
  contexts.append(run)
  result=data.from_items([{'key':'a','id':i} for i in range(3)]).group_batches('key',max_rows=8,
-     flush_interval=30,chunk_bytes=4096,buffer_bytes=8192).take_all()
+     flush_interval=30,chunk_bytes=4096,buffer_bytes=8192).take_all(max_rows=128, max_bytes=65536)
  (root/'result.json').write_text(json.dumps({'rows':result,'attempt':run.attempt,
      'commits':[{'id':f['commit_id'],'status':f['status']} for f in run.journal.execution_commits('action-1')]}))
 '''

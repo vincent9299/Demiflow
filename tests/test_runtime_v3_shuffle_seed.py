@@ -17,8 +17,8 @@ def test_explicit_seed_repeats_the_original_thirty_row_order(tmp_path, reuse_shu
     with RunContext.start(tmp_path / 'run'), data.local_execution():
         source = data.from_items(ROWS)
         shuffled = source.random_shuffle(seed=7)
-        first = shuffled.take_all()
-        second = (shuffled if reuse_shuffle else source.random_shuffle(seed=7)).take_all()
+        first = shuffled.take_all(max_rows=1_000_000, max_bytes=1024**3)
+        second = (shuffled if reuse_shuffle else source.random_shuffle(seed=7)).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert Counter(row['b'] for row in first) == Counter(row['b'] for row in ROWS)
     # Preserve the original failing ordered assertion; multiplicity alone is insufficient.
     assert [row['b'] for row in first] == [row['b'] for row in second]
@@ -30,9 +30,9 @@ def test_seed_repeats_union_flatmap_multiplicity_despite_input_order(tmp_path):
 
     with RunContext.start(tmp_path / 'run'), data.local_execution(workers=2, partitions=3):
         source = data.range(30).flat_map(expand)
-        first = source.union(source).random_shuffle(seed=7, num_blocks=2).take_all()
+        first = source.union(source).random_shuffle(seed=7, num_blocks=2).take_all(max_rows=1_000_000, max_bytes=1024**3)
         alternate = data.from_items([{'v': i % 5} for i in reversed(range(30)) for _ in range(4)])
-        second = alternate.random_shuffle(seed=7, num_blocks=4).take_all()
+        second = alternate.random_shuffle(seed=7, num_blocks=4).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert Counter(row['v'] for row in first) == {i: 24 for i in range(5)}
     assert first == second
     # Every value appears in multiple runs, rather than one digest-equal group.
@@ -488,8 +488,8 @@ def test_same_typed_input_order_on_local_and_ray_core(tmp_path):
                 source = data.range(30).map(lambda row: {
                     'a': row['id'] % 3, 'b': row['id'], 'v': float(row['id'])})
                 same = source.random_shuffle(seed=7, num_blocks=2)
-                first, again = same.take_all(), same.take_all()
-                changed_layout = source.random_shuffle(seed=7, num_blocks=4).take_all()
+                first, again = same.take_all(max_rows=1_000_000, max_bytes=1024**3), same.take_all(max_rows=1_000_000, max_bytes=1024**3)
+                changed_layout = source.random_shuffle(seed=7, num_blocks=4).take_all(max_rows=1_000_000, max_bytes=1024**3)
                 assert first == again == changed_layout
                 results.append(first)
     assert results[0] == results[1]
@@ -506,7 +506,7 @@ def test_original_nonfinal_cut_resumes_the_same_seeded_order(tmp_path, monkeypat
     limits = {'memory_bytes': 32 << 20, 'max_row_bytes': 4096, 'max_batch_bytes': 1 << 20,
               'checkpoint_interval_ms': 60000, 'checkpoint_rows': 5}
     with RunContext.start(tmp_path / 'expected', limits=limits), data.local_execution():
-        expected = dataset().take_all()
+        expected = dataset().take_all(max_rows=1_000_000, max_bytes=1024**3)
     cuts = []
     finish_publication = DataflowExecution._finish_publication
     def interrupt(execution, image):
@@ -522,13 +522,13 @@ def test_original_nonfinal_cut_resumes_the_same_seeded_order(tmp_path, monkeypat
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, '_finish_publication', interrupt)
-                dataset().take_all()
+                dataset().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(cuts) == 1
     with RunContext.resume(ref) as run, data.local_execution():
         original_seal = run.journal.source_binding('action-1-dataflow-sealed')
         with monkeypatch.context() as patch:
             patch.setattr(execution_module, 'lower_action', lambda *a, **k: pytest.fail('recovery recompiled the graph'))
-            actual = dataset().take_all()
+            actual = dataset().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert run.journal.source_binding('action-1-dataflow-sealed') == original_seal
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
     assert actual == expected

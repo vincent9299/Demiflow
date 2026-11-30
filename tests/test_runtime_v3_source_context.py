@@ -49,7 +49,7 @@ def test_source_open_pull_close_has_only_original_run_view(tmp_path, mode, failu
     def execute():
         with RunContext.start(tmp_path / 'run') as run, data.local_execution(worker_mode=mode):
             try:
-                result = data.from_iter(factory).take_all()
+                result = data.from_iter(factory).take_all(max_rows=1_000_000, max_bytes=1024**3)
                 assert result == [{'key': key} for key in range(3)]
                 assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
             finally:

@@ -48,7 +48,7 @@ def test_real_sealed_assignment_projects_only_its_routed_credentials(tmp_path,mo
     names=('ROUTE_A_KEY','ROUTE_A_URL','ROUTE_B_KEY','ROUTE_B_URL')
     for name in names:monkeypatch.setenv(name,'owned-test-value')
     monkeypatch.setenv('UNRELATED_TEST_SECRET','never-forward-test-value')
-    with prepared(tmp_path,pipeline(),kind='take_all',arguments={'limit':None}) as (execution,services):
+    with prepared(tmp_path,pipeline(),kind='take_all',arguments={'max_rows': 1_000_000, 'max_bytes': 1024**3}) as (execution,services):
         node=next(n for n in execution._graph.nodes if n.kernel.kind=='prompt')
         stage=next(s for s in execution._physical.stages if node.occurrence_id in s.occurrences)
         # This typed assignment is used only for environment contract checking;

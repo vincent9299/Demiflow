@@ -1,6 +1,6 @@
 # 关系运算：关联、分组、排序
 
-Dataset 提供关联、分组、排序、去重这类跨行运算。写法和其他 Dataset 方法一样，都是惰性的，遇到 `take_all()`、`count()`、`write_lance()` 等终结动作才执行。数据量超过内存时由平台自动落盘，不需要选择执行引擎。
+Dataset 提供关联、分组、排序、去重这类跨行运算。写法和其他 Dataset 方法一样，都是惰性的，遇到 `take_all(max_rows=..., max_bytes=...)`、`take()` 或 `write_lance()` 等消费操作才执行。数据量超过内存时由平台自动落盘，不需要选择执行引擎。
 
 ## 关联：`join`
 
@@ -10,7 +10,7 @@ from demiflow import data
 users = data.from_items([{"uid": 1, "name": "Ann"}, {"uid": 2, "name": "Bo"}, {"uid": 3, "name": "Cy"}])
 orders = data.from_items([{"uid": 1, "amount": 30}, {"uid": 1, "amount": 12}, {"uid": 3, "amount": 7}])
 
-users.join(orders, on="uid").take_all()
+users.join(orders, on="uid").take_all(max_rows=1000, max_bytes=8 * 1024**2)
 # [{'uid': 1, 'name': 'Ann', 'amount': 30}, {'uid': 1, 'name': 'Ann', 'amount': 12},
 #  {'uid': 3, 'name': 'Cy', 'amount': 7}]
 ```
@@ -23,7 +23,7 @@ users.join(orders, on="uid").take_all()
 | `anti` | 左边没有匹配的行 |
 
 ```python
-users.join(orders, on="uid", how="anti").take_all()
+users.join(orders, on="uid", how="anti").take_all(max_rows=1000, max_bytes=8 * 1024**2)
 # [{'uid': 2, 'name': 'Bo'}]
 ```
 
@@ -42,7 +42,7 @@ totals = orders.reduce_by_key(
     "uid",
     lambda state, row: {"uid": row["uid"], "total": (state or {}).get("total", 0) + row["amount"]},
 )
-totals.take_all()
+totals.take_all(max_rows=1000, max_bytes=8 * 1024**2)
 # [{'uid': 1, 'total': 42}, {'uid': 3, 'total': 7}]
 ```
 
@@ -56,7 +56,7 @@ totals.take_all()
 把同一个键的行收成列表，每批最多 `max_rows` 行，适合“每组一起送给模型”：
 
 ```python
-orders.group_batches("uid", max_rows=10, output="items").take_all()
+orders.group_batches("uid", max_rows=10, output="items").take_all(max_rows=1000, max_bytes=8 * 1024**2)
 # [{'uid': 1, 'items': [{'uid': 1, 'amount': 30}, {'uid': 1, 'amount': 12}], 'group_index': 0, 'group_last': True},
 #  {'uid': 3, 'items': [{'uid': 3, 'amount': 7}], 'group_index': 0, 'group_last': True}]
 ```
@@ -123,7 +123,7 @@ scored.join(labels, on="id")
 
 ```python
 with data.local_execution(native_resources={"memory_bytes": 2 * 1024**3, "threads": 2}):
-    result = users.join(orders, on="uid").take_all()
+    result = users.join(orders, on="uid").take_all(max_rows=1000, max_bytes=8 * 1024**2)
 ```
 
 可设置的项：`memory_bytes`、`max_rss_bytes`、`max_scratch_bytes`、`max_row_bytes`、`threads`、`partitions`、`batch_rows`、`timeout_s`、`admission_timeout_s`。它们只能调低，不能超过平台默认值。

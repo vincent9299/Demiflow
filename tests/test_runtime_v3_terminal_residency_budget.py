@@ -15,7 +15,7 @@ def test_terminal_metadata_uses_only_room_after_control_and_payload(tmp_path):
         with pytest.raises(StopAfterResult):
             with RunContext.start(tmp_path / 'run', limits=LIMITS) as run, data.local_execution(workers=4):
                 ref = run.ref
-                assert data.from_items([{'n': n} for n in range(8)]).take_all() == [
+                assert data.from_items([{'n': n} for n in range(8)]).take_all(max_rows=1_000_000, max_bytes=1024**3) == [
                     {'n': n} for n in range(8)]
                 commits = run.journal.execution_commits('action-1')
                 assert len(commits) > 2 and all(item['status'] == 'acked' for item in commits)
@@ -31,7 +31,7 @@ def test_terminal_metadata_uses_only_room_after_control_and_payload(tmp_path):
         assert observed['charged_peak']['memory_bytes'] == 35 * 1024
         launches = len(observed['launches'])
         with RunContext.resume(ref) as resumed, data.local_execution(workers=4):
-            assert data.from_items([{'n': n} for n in range(8)]).take_all() == [
+            assert data.from_items([{'n': n} for n in range(8)]).take_all(max_rows=1_000_000, max_bytes=1024**3) == [
                 {'n': n} for n in range(8)]
             assert resumed.journal.execution_commits('action-1') == commits
         assert len(observed['launches']) == launches
@@ -56,7 +56,7 @@ def test_terminal_accounts_live_index_and_payload_in_one_worker_grant(tmp_path, 
     monkeypatch.setattr(TerminalBlocks, '_check_workspace', observe)
     with observe_execution(workers=4, memory_bytes=limits['memory_bytes']) as observed:
         with RunContext.start(tmp_path / 'run', limits=limits), data.local_execution(workers=4, worker_mode='thread'):
-            assert data.from_items([{'n': 1}]).take_all() == [{'n': 1}]
+            assert data.from_items([{'n': 1}]).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': 1}]
 
     sealed = observed['plans'][0]
     terminal = next(node for node in sealed['graph']['nodes'] if node['kind'] == 'terminal')
@@ -79,7 +79,7 @@ def test_terminal_minimum_workspace_and_index_reject_before_launch(tmp_path, ove
     with observe_execution(workers=4, memory_bytes=limits['memory_bytes']) as observed:
         with pytest.raises(DataflowError) as raised:
             with RunContext.start(tmp_path / 'run', limits=limits) as run, data.local_execution(workers=4):
-                data.from_items([{'n': 1}]).take_all()
+                data.from_items([{'n': 1}]).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert raised.value.code == 'RESOURCE_INFEASIBLE'
         assert dict(raised.value.context) == {'resource': resource, 'required': required, 'available': available}
         assert run.journal.execution_commits('action-1') == []
@@ -91,7 +91,7 @@ def test_terminal_small_grant_rejects_real_codec_peak(tmp_path):
     row = {'text': 'a' * 7000}
     with pytest.raises(DataflowError, match='workspace') as raised:
         with RunContext.start(tmp_path / 'run', limits=limits), data.local_execution(worker_mode='thread'):
-            data.from_items([row]).take_all()
+            data.from_items([row]).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert raised.value.code == 'BUDGET_EXCEEDED'
 
 

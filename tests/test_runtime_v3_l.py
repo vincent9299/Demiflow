@@ -38,9 +38,9 @@ from demiflow.errors import (  # noqa: E402
 
 # C02 ActionRequest.kind enum (frozen).
 KINDS = {
-    'take', 'take_all', 'take_batch', 'iter_rows', 'iter_batches', 'count',
+    'take', 'take_all', 'iter_rows', 'iter_batches', 'count',
     'aggregate', 'schema', 'columns', 'size_bytes', 'materialize',
-    'write_datasink', 'write_lance', 'write_file', 'run_stream', 'collect_summary',
+    'write_datasink', 'write_lance', 'write_file', 'run_stream',
 }
 
 RETIRED = (
@@ -354,10 +354,10 @@ def test_l009(ex, engine):
 
 def test_l010(ex, engine):
     engine.result = {'id': [0, 1]}
-    assert Dataset(_source(), _plan(), ex).take_batch(8, batch_format='pyarrow') == {'id': [0, 1]}
+    assert Dataset(_source(), _plan(), ex).take(8, format='pyarrow') == {'id': [0, 1]}
     req = engine.requests[-1]
-    assert req.kind == 'take_batch'
-    assert req.arguments == {'batch_size': 8, 'batch_format': 'pyarrow'}
+    assert req.kind == 'take'
+    assert req.arguments == {'limit': 8, 'format': 'pyarrow'}
     _assert_retired_absent()
 
 

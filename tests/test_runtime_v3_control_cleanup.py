@@ -22,7 +22,7 @@ def test_repeated_real_failure_releases_driver_sockets_with_tracebacks_alive(tmp
     for number in range(3):
         try:
             with RunContext.start(tmp_path/str(number)),data.local_execution():
-                data.from_items([{'id':3}]).prepend(data.from_items([{'id':1},{'id':2}]),max_rows=1).take_all()
+                data.from_items([{'id':3}]).prepend(data.from_items([{'id':1},{'id':2}]),max_rows=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
         except Exception as exc:
             assert 'max_rows' in str(exc);errors.append(exc)
         else:pytest.fail('oversized prefix was accepted')
@@ -46,7 +46,7 @@ def test_real_phase_retirement_and_stream_terminal_close_owned_transports(tmp_pa
         return result
     monkeypatch.setattr(DataflowExecution,'_launch_phase',launched)
     with RunContext.start(tmp_path/'phases',limits=LIMITS),data.local_execution():
-        assert dataset().take_all()==[{'n':n} for n in range(1,5)]
+        assert dataset().take_all(max_rows=1_000_000, max_bytes=1024**3)==[{'n':n} for n in range(1,5)]
     assert len(launches)>=3
     assert executions[-1].services.resources.provider._control.driver_socks=={}
     launches.clear()

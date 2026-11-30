@@ -23,7 +23,7 @@ def test_pure_callable_worker_does_not_initialize_lance(tmp_path, monkeypatch):
                            ('DEMIFLOW_FORGE_DOMAIN', 'forge-domain')):
         monkeypatch.setenv(key, str(tmp_path / directory))
     with RunContext.start(tmp_path / 'run') as run, data.local_execution(workers=2):
-        output = data.from_items([{'id': 1}, {'id': 2}]).map(_inspect_modules).take_all()
+        output = data.from_items([{'id': 1}, {'id': 2}]).map(_inspect_modules).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert [row['id'] for row in output] == [1, 2]
         assert all(row['pid'] != os.getpid() for row in output)
         assert all(not row['native_writer_loaded'] and not row['lance_loaded'] for row in output)

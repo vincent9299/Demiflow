@@ -182,8 +182,8 @@ def test_mixed_sources_materialize_udf_and_early_close_keep_original_rows(tmp_pa
     with RunContext.start(tmp_path/'run', limits=LIMITS) as run, data.local_execution(workers=2, batch_rows=8):
         ds = data.read_lance(source, version=1, batch_size=8)
         result = ds.union(data.from_items(table.slice(0,2).to_pylist())).materialize()
-        assert result.take_all() == table.to_pylist() + table.slice(0,2).to_pylist()
-        assert ds.select_columns(['id']).rename_columns({'id':'n'}).map(lambda row: {'n':row['n']+1}).take_all() == [dict(n=i+1) for i in range(16)]
+        assert result.take_all(max_rows=1_000_000, max_bytes=1024**3) == table.to_pylist() + table.slice(0,2).to_pylist()
+        assert ds.select_columns(['id']).rename_columns({'id':'n'}).map(lambda row: {'n':row['n']+1}).take_all(max_rows=1_000_000, max_bytes=1024**3) == [dict(n=i+1) for i in range(16)]
         iterator = ds.iter_rows()
         assert next(iterator) == table.to_pylist()[0]
         iterator.close()
@@ -251,7 +251,7 @@ def test_original_gc_keeps_shared_batch_reachable_from_real_materialized_result(
             from demiflow.execution.storage.gc import _Trace
             reachable = _Trace(run.journal, execution._bounds).walk()
             assert all((execution._store.store_id, digest) in reachable for digest in digests)
-            assert materialized.take_all() == table.to_pylist()
+            assert materialized.take_all(max_rows=1_000_000, max_bytes=1024**3) == table.to_pylist()
             assert run.journal.execution_commits('action-1') == commits
         finally:
             materialized.release()
@@ -279,7 +279,7 @@ def test_nonsequential_graphs_use_original_rows_without_batch_rereads(tmp_path, 
             expected = [dict(row, value=row['value']+'!') for row in rows]
         else:
             result, expected = ds, rows+rows
-        actual = result.take_all()
+        actual = result.take_all(max_rows=1_000_000, max_bytes=1024**3)
         if kind in ('join', 'split'):
             actual = sorted(actual, key=lambda row: (row['id'], row['value']))
             expected = sorted(expected, key=lambda row: (row['id'], row['value']))

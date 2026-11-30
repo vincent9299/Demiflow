@@ -46,9 +46,9 @@ def test_prompt_service_commits_original_results_and_reuses_cache(tmp_path, monk
     value = fixture(tmp_path, monkeypatch, request)
     with RunContext.start(tmp_path/'run') as run, data.local_execution():
         saved = dataset(value, tmp_path, cached=cached).materialize()
-        rows = saved.take_all()
+        rows = saved.take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert [row['answer'] for row in rows] == ['ok']*8
-        assert saved.take_all() == rows
+        assert saved.take_all(max_rows=1_000_000, max_bytes=1024**3) == rows
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
     assert_reaped(value, requests=8)
     if cached:
@@ -57,7 +57,7 @@ def test_prompt_service_commits_original_results_and_reuses_cache(tmp_path, monk
         assert len(before) == 8 and all('native_occurrence' not in json.loads(row[1]) for row in before)
         value['script'].unlink()  # A cache-only execution must never start it.
         with RunContext.start(tmp_path/'replay'), data.local_execution():
-            rows = dataset(value, tmp_path, maximum=0).materialize().take_all()
+            rows = dataset(value, tmp_path, maximum=0).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert [row['answer'] for row in rows] == ['ok']*8
         assert_reaped(value, requests=8)
         with sqlite3.connect(tmp_path/'cache.sqlite') as db:
@@ -67,7 +67,7 @@ def test_prompt_service_commits_original_results_and_reuses_cache(tmp_path, monk
 def test_zero_prompt_budget_starts_no_service(tmp_path, monkeypatch, request):
     value = fixture(tmp_path, monkeypatch, request)
     with RunContext.start(tmp_path/'run'), data.local_execution():
-        rows = dataset(value, tmp_path, maximum=0).take_all()
+        rows = dataset(value, tmp_path, maximum=0).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(rows) == 8 and all(row['error']['type'] == 'PromptBudgetExceededError' for row in rows)
     assert events(value) == []
 
@@ -185,7 +185,7 @@ def test_prompt_service_runs_on_its_actual_original_gpu_grant(tmp_path, monkeypa
         thread = threading.Thread(target=observe); thread.start()
         try:
             saved = dataset(value, tmp_path, cached=False).materialize()
-            assert [row['answer'] for row in saved.take_all()] == ['cuda:[3.0, 4.0, 0.0]']*8
+            assert [row['answer'] for row in saved.take_all(max_rows=1_000_000, max_bytes=1024**3)] == ['cuda:[3.0, 4.0, 0.0]']*8
             assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
         finally:
             done.set(); thread.join(42)

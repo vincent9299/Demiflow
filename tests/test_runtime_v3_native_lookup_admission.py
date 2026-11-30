@@ -31,7 +31,7 @@ def test_public_admission_starts_worker_and_preserves_original_reservations(tmp_
                 quotas=[{'on': [], 'limit': 1}])
         return ds.deduplicate('group', path=path, key='id', keep_duplicates=True)
     with RunContext.start(tmp_path / 'run') as run, data.local_execution():
-        actual = build().take_all()
+        actual = build().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
     output = 'admission' if kind == 'admit' else 'deduplication'
     expected = ['admitted', 'duplicate', 'limited' if kind == 'admit' else 'admitted']
@@ -39,7 +39,7 @@ def test_public_admission_starts_worker_and_preserves_original_reservations(tmp_
     with sqlite3.connect(path) as db:
         before = db.execute('SELECT count(*) FROM accepted').fetchone()[0]
     with data.local_execution():
-        replay = build().take_all()
+        replay = build().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert [r[output]['status'] for r in replay] == expected
     assert [r['id'] for r in replay] == [r['id'] for r in actual]
     assert all(r[output]['reason'] == 'reused' for r in replay if r[output]['status'] == 'admitted')
@@ -62,7 +62,7 @@ def test_public_pinned_lance_operation_runs_and_replays_original_commit(tmp_path
     with pytest.raises(Interrupted):
         with RunContext.start(tmp_path / 'run') as run, data.local_execution():
             ref = run.ref
-            actual = build().take_all()
+            actual = build().take_all(max_rows=1_000_000, max_bytes=1024**3)
             commits = run.journal.execution_commits('action-1')
             assert commits[-1]['status'] == 'acked'
             raise Interrupted()
@@ -74,7 +74,7 @@ def test_public_pinned_lance_operation_runs_and_replays_original_commit(tmp_path
     lance.write_dataset(pa.table({'id': ['a'], 'value': [99], 'vector': pa.array([[0., 1.]],
         type=pa.list_(pa.float32(), 2))}), uri, mode='overwrite')
     with RunContext.resume(ref) as run, data.local_execution():
-        assert build().take_all() == actual
+        assert build().take_all(max_rows=1_000_000, max_bytes=1024**3) == actual
         assert run.journal.execution_commits('action-1') == commits
 
 

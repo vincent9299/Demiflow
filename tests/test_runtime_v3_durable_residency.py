@@ -12,7 +12,7 @@ LIMITS = {'memory_bytes': 40*1024, 'max_batch_bytes': 16*1024,
 
 def test_two_stage_dataset_progresses_when_only_one_stage_fits(tmp_path, monkeypatch):
     with RunContext.start(tmp_path/'run', limits=LIMITS) as run, data.local_execution():
-        rows = data.from_items([{'n': n} for n in range(8)]).take_all()
+        rows = data.from_items([{'n': n} for n in range(8)]).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows == [{'n': n} for n in range(8)]
         facts = run.journal.execution_commits('action-1')
         assert len(facts) > 2 and all(f['status'] == 'acked' for f in facts)
@@ -56,10 +56,10 @@ def test_durable_resume_preserves_original_delivery_and_actual_ack(tmp_path, mon
                     patch.setattr(DataflowCheckpointCoordinator, 'commit', stop_before)
                 else:
                     patch.setattr(DataflowExecution, '_retire_phase', stop)
-                dataset().take_all()
+                dataset().take_all(max_rows=1_000_000, max_bytes=1024**3)
     with RunContext.resume(ref) as run, data.local_execution():
         previous, states_before = facts(run)
-        assert dataset().take_all() == [{'n': n} for n in range(8)]
+        assert dataset().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': n} for n in range(8)]
         commits, states = facts(run)
         assert commits[:len(previous)] == previous
         assert states[-1]['cut']['final']
@@ -82,7 +82,7 @@ def test_lost_consumer_ack_reconciles_only_actual_input_frontier(tmp_path, monke
     with RunContext.start(tmp_path/'run', limits=LIMITS) as run, data.local_execution():
         with monkeypatch.context() as patch:
             patch.setattr(DataflowExecution, '_handle_event', drop)
-            assert dataset().take_all() == [{'n': n} for n in range(8)]
+            assert dataset().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': n} for n in range(8)]
         _, states = facts(run)
         assert dropped
         assert any(e['consumed'] and e['consumer_cut'] for s in states for e in s['residency']['deliveries'].values())
@@ -99,17 +99,17 @@ def test_first_uncommitted_park_does_not_invent_recovery_proof(tmp_path, monkeyp
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowCheckpointCoordinator, 'commit', stop)
-                dataset().take_all()
+                dataset().take_all(max_rows=1_000_000, max_bytes=1024**3)
     with pytest.raises(DataflowError, match='No committed cut with journal proof'):
         with RunContext.resume(ref) as run, data.local_execution():
             assert run.journal.execution_commits('action-1') == []
-            dataset().take_all()
+            dataset().take_all(max_rows=1_000_000, max_bytes=1024**3)
 
 
 def test_default_checkpoint_quantum_respects_durable_credit(tmp_path):
     limits = {k: v for k, v in LIMITS.items() if k != 'checkpoint_rows'}
     with RunContext.start(tmp_path/'run', limits=limits), data.local_execution():
-        assert dataset().take_all() == [{'n': n} for n in range(8)]
+        assert dataset().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': n} for n in range(8)]
 
 
 def test_shared_source_branches_keep_multiplicity(tmp_path):
@@ -117,7 +117,7 @@ def test_shared_source_branches_keep_multiplicity(tmp_path):
     with RunContext.start(tmp_path/'run', limits=LIMITS) as run, data.local_execution():
         source = data.from_items([{'n': 0}, {'n': 1}])
         rows = source.map(lambda row: {'n': row['n'], 'side': 'a'}).union(
-            source.map(lambda row: {'n': row['n'], 'side': 'b'})).take_all()
+            source.map(lambda row: {'n': row['n'], 'side': 'b'})).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert Counter((r['n'], r['side']) for r in rows) == Counter((n, side) for n in range(2) for side in ('a', 'b'))
         _, states = facts(run)
         assert states[-1]['cut']['final']
@@ -139,7 +139,7 @@ def test_ray_core_durable_parking_uses_same_protocol(tmp_path, monkeypatch):
         with RunContext.start(tmp_path/'run', limits=LIMITS) as run:
             ds = data.from_items([{'n': n} for n in range(4)])
             hosted = Dataset(ds._source, ds._plan, RayDatasetExecutor())
-            assert hosted.take_all() == [{'n': n} for n in range(4)]
+            assert hosted.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': n} for n in range(4)]
             commits, states = facts(run)
             assert len(commits) > 2 and states[-1]['cut']['final']
             assert all(f['status'] == 'acked' for f in commits)
@@ -156,7 +156,7 @@ def _many_rows():
 
 def test_parked_limit_propagates_real_input_satisfaction(tmp_path):
     with RunContext.start(tmp_path/'run', limits=LIMITS) as run, data.local_execution():
-        assert data.range(10000).limit(2).map(lambda row: row).take_all() == [{'id': 0}, {'id': 1}]
+        assert data.range(10000).limit(2).map(lambda row: row).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'id': 0}, {'id': 1}]
         _, states = facts(run)
         assert states[-1]['cut']['final']
         assert any(not c['end_of_input'] for c in states[-1]['dataflow.sources.v3'])
@@ -181,7 +181,7 @@ def test_attempt_only_input_cannot_automatically_park(tmp_path, monkeypatch):
     with observe_execution(workers=1, memory_bytes=LIMITS['memory_bytes']) as observed:
         with pytest.raises(DataflowError, match='cannot safely park'):
             with RunContext.start(tmp_path/'run', limits=LIMITS), data.local_execution(workers=1):
-                data.from_iter(_many_rows).take_all()
+                data.from_iter(_many_rows).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert not observed['launches']
 
 
@@ -193,7 +193,7 @@ def test_attempt_only_input_can_complete_in_one_fused_worker(tmp_path):
 
     with observe_execution(workers=1, memory_bytes=LIMITS['memory_bytes']) as observed:
         with RunContext.start(tmp_path/'run', limits=LIMITS), data.local_execution(workers=1):
-            assert data.from_iter(rows).take_all() == [{'n': n} for n in range(4)]
+            assert data.from_iter(rows).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': n} for n in range(4)]
     physical = observed['plans'][0]['physical']
     assert len(physical['stages']) == 1
     assert [edge['mode'] for edge in physical['exchanges']] == ['memory_incremental']
@@ -216,9 +216,9 @@ def test_limit_recovery_preserves_actual_closed_input_proof(tmp_path, monkeypatc
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, '_retire_phase', stop)
-                limited().take_all()
+                limited().take_all(max_rows=1_000_000, max_bytes=1024**3)
     with RunContext.resume(ref) as run, data.local_execution():
-        assert limited().take_all() == [{'id': 0}, {'id': 1}]
+        assert limited().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'id': 0}, {'id': 1}]
         _, states = facts(run)
         assert states[-1]['cut']['final']
         assert all(c['next_sequence'] <= 4 and not c['end_of_input'] for c in states[-1]['dataflow.sources.v3'])

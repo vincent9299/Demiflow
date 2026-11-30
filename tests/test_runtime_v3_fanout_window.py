@@ -71,7 +71,7 @@ def test_actual_shared_source_fanout_keeps_one_read_and_original_ack(tmp_path, m
         with RunContext.start(tmp_path/'run',limits=limits) as run, data.local_execution(workers=4,worker_mode='thread'):
             nonlocal reference
             reference=run.ref
-            return _flow().take_all()
+            return _flow().take_all(max_rows=1_000_000, max_bytes=1024**3)
     reference=None
     with monkeypatch.context() as patch:
         patch.setattr(DataflowCheckpointCoordinator,'commit',interrupt)
@@ -88,7 +88,7 @@ def test_actual_shared_source_fanout_keeps_one_read_and_original_ack(tmp_path, m
         acked_source = source_frontiers[0]
         assert acked_source <= first_attempt_reads <= 5
         with RunContext.resume(reference), data.local_execution(workers=4,worker_mode='thread'):
-            rows=_flow().take_all()
+            rows=_flow().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert journal.execution_commits('action-1')[:len(before)]==before
     assert Counter((r['i'],r['branch']) for r in rows)==Counter((i,b) for i in range(5) for b in range(16))
     if resume:
@@ -146,7 +146,7 @@ def test_unfused_source_parks_at_64_real_deliveries_before_reading_fifth_row(tmp
                 'checkpoint_rows':64,'checkpoint_interval_ms':60000}) as run, data.local_execution(
                     workers=4,worker_mode='thread'):
             reference = run.ref
-            _flow().take_all()
+            _flow().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert reads == [0, 1, 2, 3]  # 4 records × 16 recipients = original 64 slots
     assert len(images) == 1 and not images[0].cut.final
     assert len(images[0].source_vector) == 1
@@ -168,5 +168,5 @@ def test_single_source_invocation_wider_than_all_slots_still_rejects(tmp_path, m
                 'max_scratch_bytes':2*1024**3,'timeout_s':30}) as run, data.local_execution(
                     workers=4,worker_mode='thread'):
             reference=run.ref
-            _flow(rows=1,branches=65).take_all()
+            _flow(rows=1,branches=65).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert not RunJournal(reference.directory).execution_commits('action-1')

@@ -1947,40 +1947,14 @@ class Dataset:
             LogicalPlan(), self._executor,
         )
 
-    def take(self, limit: int = 20) -> list[object]:
-        """Execute and return at most ``limit`` rows to the Driver.
+    def take(self, n: int = 20, *, format: str = "rows") -> Any:
+        """Return at most n rows as Python values or one formatted batch."""
+        return self._executor.execute(_actions.Take(self._source, self._plan, n, format))
 
-        Use for bounded sampling or inspection. Fewer rows may be returned, and
-        global order is not stable without explicit sorting.
-        """
-        maximum = int(limit)
-        if maximum < 0:
-            raise ValueError("Dataset.take limit must be non-negative")
-        return self._executor.execute(_actions.Take(self._source, self._plan, maximum))
-
-    def take_all(self, limit: Optional[int] = None) -> list[object]:
-        """Execute and collect accepted rows in Driver memory.
-
-        Without ``limit`` every row is collected. With ``limit``, Demiflow
-        verifies that no additional row exists and raises rather than silently
-        truncating. Use only for statically bounded analysis. Do not use
-        ``take_all`` followed by ``ctx.data.from_items`` solely to write the
-        same detail rows. On a non-materialized Dataset this action can repeat
-        every upstream operation.
-        """
-        maximum = None if limit is None else int(limit)
-        if maximum is not None and maximum < 0:
-            raise ValueError("Dataset.take_all limit must be non-negative")
-        return self._executor.execute(_actions.TakeAll(self._source, self._plan, maximum, limit))
-
-    def take_batch(
-        self, batch_size: int = 20, *, batch_format: Optional[str] = "default",
-    ) -> Any:
-        """Execute and return one bounded batch in the requested supported batch format."""
-        size = int(batch_size)
-        if size <= 0:
-            raise ValueError("Dataset.take_batch batch_size must be positive")
-        return self._executor.execute(_actions.TakeBatch(self._source, self._plan, size, batch_format))
+    @_flow_api('take_all', datasets=('self',), role='query', execution='action')
+    def take_all(self, *, max_rows: int, max_bytes: int) -> list[object]:
+        """Collect a complete bounded result, or raise if either limit is exceeded."""
+        return self._executor.execute(_actions.TakeAll(self._source, self._plan, max_rows, max_bytes))
 
     @_flow_api('require_columns', datasets=('self',), role='action', execution='action')
     def require_columns(self, columns: list[str], *, exact: bool = True) -> None:
@@ -2000,17 +1974,6 @@ class Dataset:
         from .aggregate import Count
 
         return self.aggregate(Count(alias_name="count"))
-
-    @_flow_api('collect_summary', datasets=('self',), role='query', execution='action')
-    def collect_summary(self, *, max_rows: int, max_bytes: int = 65536) -> list[dict]:
-        """Collect an explicitly bounded summary; overflow fails, never truncates.
-
-        Use after aggregation/reduction. At most 128 JSON rows / 256 KiB are retained;
-        the native reader and process budget still bound individual allocations.
-        """
-        from .flow_contract import normalize_arguments
-        normalize_arguments('collect_summary', 'action', dict(max_rows=max_rows, max_bytes=max_bytes))
-        return self._executor.execute(_actions.CollectSummary(self._source, self._plan, max_rows, max_bytes))
 
     def aggregate(self, *aggs: AggregateFnV2) -> Dataset:
         """Declare one result row with a field for each aggregation."""

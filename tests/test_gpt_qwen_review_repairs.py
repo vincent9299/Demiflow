@@ -104,7 +104,7 @@ def test_constructed_factory_uses_actual_owner_concurrency(tmp_path, scope, monk
         assert not called.exists()
     else:
         with RunContext.start(tmp_path/'run'):
-            rows = ds.materialize().take_all()
+            rows = ds.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert len(rows) == 6
             assert sum(row['count'] == 1 for row in rows) == 3
             assert all(1 <= row['count'] <= 4 for row in rows)
@@ -188,10 +188,10 @@ def test_resource_restriction_does_not_block_completed_result_reuse(tmp_path):
         with pytest.raises(RuntimeError, match='later'):
             with RunContext.start(tmp_path/'run') as run:
                 reference = run.ref
-                assert ds.materialize().take_all() == [{'i': 1}]
+                assert ds.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'i': 1}]
                 raise RuntimeError('later')
         with RunContext.resume(reference):
-            assert ds.materialize().take_all() == [{'i': 1}]
+            assert ds.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'i': 1}]
     finally:
         executor.close()
 
@@ -211,7 +211,7 @@ def test_folded_predicate_uses_actual_stage_concurrency(tmp_path):
     ds = data.from_items([{'i': i} for i in range(6)]).map_async(
         lambda row: row, concurrency=3).filter(Predicate())
     with RunContext.start(tmp_path/'run'):
-        assert sorted(ds.materialize().take_all(), key=lambda r: r['i']) == [{'i': i} for i in range(6)]
+        assert sorted(ds.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3), key=lambda r: r['i']) == [{'i': i} for i in range(6)]
     assert observed.read_text().splitlines() == [str(i) for i in range(1, 7)]
 
 

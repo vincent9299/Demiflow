@@ -40,9 +40,13 @@ def test_real_terminal_methods_reach_the_compiler_without_running(result):
     refused = {name: item['error'] for name, item in result['captured'].items() if not item['ok']}
     assert not refused, refused
     kinds = {name: item['kind'] for name, item in result['captured'].items()}
-    assert {kinds[name] for name in ('take', 'take_zero')} == {'take'}
+    assert {kinds[name] for name in ('take', 'take_zero', 'take_formatted', 'take_formatted_zero')} == {'take'}
+    assert kinds['take_all'] == kinds['take_all_zero'] == 'take_all'
+    assert result['cases']['terminal_take_all_missing_bytes']['error'].startswith('DataflowError:INVALID_CONTRACT')
     assert {kinds[name] for name in ('write_parquet', 'write_json', 'write_csv')} == {'write_file'}
-    assert {kinds[name] for name in ('sum', 'aggregate')} == {'aggregate'}
+    assert {kinds[name] for name in ('count', 'sum', 'aggregate')} == {'take_all'}
+    assert all(any(n['kernel_kind'] == 'AggregateOp' for n in result['captured'][name]['nodes'])
+               for name in ('count', 'sum', 'aggregate'))
     assert kinds['write_lance'] == 'write_lance' and kinds['write_datasink'] == 'write_datasink'
     assert all(item['action_id'] == 'preview' and item['provider'] == 'local' for item in result['captured'].values())
 

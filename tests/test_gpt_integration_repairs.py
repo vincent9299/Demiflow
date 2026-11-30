@@ -87,7 +87,7 @@ def test_embedding_batch_workers_share_native_journal(embedding_server, tmp_path
         ds = data.from_items([{'text': str(i)} for i in range(7)]).map_embeddings(
             model=embedding_server['model'], inputs={'text': 'text'}, batch_size=2,
             concurrency=2, max_requests=8)
-        result = ds.materialize().take_all()
+        result = ds.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert sorted(row['text'] for row in result) == list(map(str, range(7)))
         assert run._native_prompt_journal.path == run.journal.path
 
@@ -105,7 +105,7 @@ def test_plain_instance_auto_state_and_prepend_public_composition(tmp_path):
     with RunContext.start(tmp_path / 'run'):
         ds = data.from_items([{'id': 1}, {'id': 2}]).prepend(
             data.from_items([{'id': 0}]), max_rows=1).map(Counter(), concurrency=1)
-        assert ds.materialize().take_all() == [dict(id=i, count=i+1) for i in range(3)]
+        assert ds.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3) == [dict(id=i, count=i+1) for i in range(3)]
 
 
 def test_embedding_known_http_failure_is_replayed_without_request(embedding_server, tmp_path):
@@ -132,7 +132,7 @@ def test_auto_json_state_restores_with_committed_prepend_frontier(tmp_path, monk
     from demiflow.execution.journal.run_journal import RunJournal
     def build():
         return data.from_items([{'id': i} for i in range(1, 9)]).prepend(
-            data.from_items([{'id': 0}]), max_rows=1).map(Counter(), concurrency=1).materialize().take_all()
+            data.from_items([{'id': 0}]), max_rows=1).map(Counter(), concurrency=1).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     def crash(name, commit_id):
         fact = RunJournal(tmp_path / 'run').execution_commit(commit_id)
         if name == 'after_acked' and fact['intent']['sinks'] == ['materialize']:
@@ -191,7 +191,7 @@ scope = RunContext.resume(RunRef(root, prior['run_id'])) if prior else RunContex
 with scope:
     rows = data.from_items([{'text':str(i)} for i in range(23)]).map_embeddings(
         model=EmbeddingModel('fixture', 'fixed-revision', 3, endpoint),
-        inputs={'text':'text'}, batch_size=3, concurrency=2, max_requests=30).materialize().take_all()
+        inputs={'text':'text'}, batch_size=3, concurrency=2, max_requests=30).materialize().take_all(max_rows=128, max_bytes=65536)
 Path(root, 'result.json').write_text(json.dumps(rows))
 '''
     root = Path(__file__).resolve().parents[1]
@@ -212,7 +212,7 @@ def test_materialized_inputs_survive_nested_relational_binding(tmp_path):
     with RunContext.start(tmp_path / 'run'):
         held = data.from_items([{'id': 1, 'x': 2}]).materialize()
         combined = held.union(held).join(data.from_items([{'id': 1, 'y': 3}]), on='id')
-        assert combined.take_all() == [{'id': 1, 'x': 2, 'y': 3}] * 2
+        assert combined.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'id': 1, 'x': 2, 'y': 3}] * 2
 
 
 def test_native_program_stage_swap_is_rejected_before_execution(tmp_path):
@@ -237,7 +237,7 @@ def test_timed_embedding_packed_requests_keep_distinct_membership(embedding_serv
         rows = [{'text': str(i) + 'x'*160} for i in range(9)]
         result = data.from_items(rows).map_embeddings(model=embedding_server['model'],
             inputs={'text':'text'}, batch_size=3, concurrency=2, flush_interval=.01,
-            options={'batch_request_bytes':300, 'max_request_bytes':1024}).materialize().take_all()
+            options={'batch_request_bytes':300, 'max_request_bytes':1024}).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(r['text'] for r in result) == sorted(r['text'] for r in rows)
     assert sorted(t for body in embedding_server['bodies'] for t in body['input']) == sorted(r['text'] for r in rows)
     assert len(embedding_server['bodies']) == 9

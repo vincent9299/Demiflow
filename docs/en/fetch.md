@@ -25,7 +25,7 @@ with RunContext.start("/data/runs/fetch-example"):
         .fetch(store=LocalObjectStore("/data/raw"),
                policy=FetchPolicy(max_object_bytes=64 * 1024**2), concurrency=4)
         .materialize()
-        .take_all()
+        .take_all(max_rows=1000, max_bytes=8 * 1024**2)
     )
 
 for row in rows:

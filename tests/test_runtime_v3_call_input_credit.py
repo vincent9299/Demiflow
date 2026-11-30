@@ -137,7 +137,7 @@ def test_a_capped_prompt_keeps_its_declared_concurrency_in_flight(server):
     server['respond'] = respond
     with data.local_execution(workers=2, worker_mode='thread'):
         rows = prompt(DataAPI().from_items([{'item': i} for i in range(16)]), concurrency=16,
-                      options={'max_response_bytes': 65536, 'max_event_bytes': 65536}).take_all()
+                      options={'max_response_bytes': 65536, 'max_event_bytes': 65536}).take_all(max_rows=1_000_000, max_bytes=1024**3)
     # With a full output row per call the default budget held about seven.
     assert len(rows) == 16 and server['peak'] == 16
 
@@ -323,7 +323,7 @@ def test_memory_limited_concurrency_is_visible_in_stats(tmp_path):
 
 def test_local_stats_carry_the_same_concurrency_facts(tmp_path):
     with data.local_execution(workers=2, worker_mode='thread') as local:
-        rows = data.from_items([{'i': i} for i in range(6)]).map_async(_slow_async, concurrency=3).take_all()
+        rows = data.from_items([{'i': i} for i in range(6)]).map_async(_slow_async, concurrency=3).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(row['i'] for row in rows) == list(range(6))
     entry, = [item for item in local.stats['call_concurrency'] if item['capacity'] == 3]
     assert 1 <= entry['peak'] <= 3 and entry['limited_by'] is None
@@ -336,7 +336,7 @@ def test_a_concurrency_that_does_not_fit_as_slots_runs_with_fewer_calls(tmp_path
     # plan used to be refused before starting; it now runs with fewer calls.
     with RunContext.start(tmp_path / 'run', limits={'max_row_bytes': 32 * 1024, 'max_batch_bytes': 32 * 1024}), \
             data.local_execution(workers=1, memory_bytes=128 * 1024) as local:
-        rows = data.from_items([{'n': n} for n in range(5)]).map_async(_slow_async, concurrency=4).take_all()
+        rows = data.from_items([{'n': n} for n in range(5)]).map_async(_slow_async, concurrency=4).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(row['n'] for row in rows) == list(range(5))
     entry, = [item for item in local.stats['call_concurrency'] if item['capacity'] == 4]
     assert 1 <= entry['peak'] < 4
@@ -354,7 +354,7 @@ def test_waiting_input_and_output_encoding_keep_a_batch_window(tmp_path, mode):
     # its encoding overran the grant by a few dozen bytes (found in review).
     limits = dict(memory_bytes=160 * 1024, max_row_bytes=8192, max_batch_bytes=32768, max_state_bytes=16384)
     with RunContext.start(tmp_path / 'run', limits=limits), data.local_execution(workers=2, worker_mode=mode):
-        rows = data.from_items([{'i': i} for i in range(6)]).map_async(_enrich, concurrency=2).take_all()
+        rows = data.from_items([{'i': i} for i in range(6)]).map_async(_enrich, concurrency=2).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(rows, key=lambda r: r['i']) == [{'i': i, 'payload': list(range(100))} for i in range(6)]
 
 
@@ -402,7 +402,7 @@ def test_an_output_beyond_its_call_reserve_is_refused():
 def test_default_budget_window_holds_every_declared_fetch_call(tmp_path):
     from test_raw_fetch import origin_server
     with origin_server() as (url, calls), data.local_execution(workers=2, worker_mode='thread') as local:
-        rows = _fetch(tmp_path, [{'request': {'uri': url + '/file'}} for _ in range(24)], concurrency=16).take_all()
+        rows = _fetch(tmp_path, [{'request': {'uri': url + '/file'}} for _ in range(24)], concurrency=16).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(rows) == 24 and all(row['result']['status'] == 'ok' for row in rows)
     entry, = [item for item in local.stats['call_concurrency'] if item['capacity'] == 16]
     # With a full 16 MiB row reserved per call the window held about 7 calls;

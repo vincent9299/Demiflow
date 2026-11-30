@@ -93,4 +93,4 @@ def test_packing_is_checked_against_actual_native_actor(tmp_path, monkeypatch, m
         else:
             with context.bind_context():
                 result = flow.run()
-            assert len(result.take_all()[0]['ranges']) == 3
+            assert len(result.take_all(max_rows=1_000_000, max_bytes=1024**3)[0]['ranges']) == 3

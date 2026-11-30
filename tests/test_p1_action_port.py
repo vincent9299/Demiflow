@@ -5,7 +5,6 @@ from types import SimpleNamespace
 import pytest
 
 from demiflow.data import execution_contract as contracts
-from demiflow.data.aggregate import Sum
 from demiflow.data.dataset import Dataset, MaterializedDataset
 from demiflow.data.datasink import WriteResult
 from demiflow.data.plan import LogicalPlan
@@ -82,19 +81,17 @@ def boundary(monkeypatch):
 
 
 @pytest.mark.parametrize('method,args,result,arguments,completion', [
-    ('count', (), 3, {}, 'value'),
     ('take', (1,), [{'x': 1}], {'limit': 1}, None),
-    ('take_all', ('3',), [{'x': 1}], {'limit': '3'}, None),
-    ('take_batch', (2,), [{'x': 1}], {'batch_size': 2, 'batch_format': 'default'}, None),
+    ('take_all', (), [{'x': 1}], {'max_rows': 3, 'max_bytes': 65536}, 'value'),
     ('size_bytes', (), 16, {}, None),
     ('columns', (), ['x'], {'fetch_if_missing': True}, None),
     ('schema', (), object(), {'fetch_if_missing': True}, None),
-    ('aggregate', (Sum('x'),), {'sum(x)': 1}, {'aggregates': ['sum(x)']}, None),
 ])
 def test_action_identity_binding_and_no_added_completion(boundary, method, args, result, arguments, completion):
     state = boundary
     state.result = result
-    assert getattr(state.dataset, method)(*args) is result
+    options = arguments if method == 'take_all' else {}
+    assert getattr(state.dataset, method)(*args, **options) is result
     kind, source, plan, _, actual_arguments = state.checks[0]
     assert kind == method
     assert source is state.original_source and plan is state.original_plan
@@ -107,11 +104,8 @@ def test_action_identity_binding_and_no_added_completion(boundary, method, args,
         observer = state.observers[0]
         assert observer.source is state.original_source and observer.plan is state.original_plan
     if method == 'take_all':
-        assert request.arguments == {'limit': 3}
-        assert state.observers[0].completed == [{'limit': '3'}]
-    if method == 'aggregate':
-        assert request.arguments == {'names': ['sum(x)']}
-        assert request.programs[0].value is args[0]
+        assert request.arguments == arguments
+        assert state.observers[0].completed == [arguments]
 
 
 def test_materialize_keeps_none_declaration_and_wraps_original_handle(boundary):
@@ -134,28 +128,13 @@ def test_nonfetch_metadata_does_not_open_an_action(boundary):
     assert boundary.events == []
 
 
-def test_require_columns_one_checked_action_and_bounded_summary_closes_on_error(boundary):
+def test_require_columns_one_checked_action(boundary):
     state = boundary
     state.result = ['x']
     assert state.dataset.require_columns(['x']) is None
     assert [item[0] for item in state.checks] == ['require_columns']
     assert [request.kind for request in state.requests] == ['columns']
     assert state.events[-2] == ('value', None)
-    closed = []
-
-    def rows():
-        try:
-            yield {'x': 1}
-            yield {'x': 2}
-        finally:
-            closed.append(True)
-
-    state.result = rows()
-    with pytest.raises(ValueError, match='Summary row budget exceeded'):
-        state.dataset.collect_summary(max_rows=1)
-    assert closed == [True]
-    assert state.observers == []
-    assert not any(kind == 'value' and isinstance(value, list) for kind, value in state.events)
 
 
 @pytest.mark.parametrize('method', ['iter_rows', 'iter_batches'])
@@ -192,11 +171,14 @@ def test_delivery_scope_starts_on_first_pull_and_closes_with_iterator(boundary, 
         assert state.requests[0].arguments == dict(batch_size=2, batch_format='default', drop_last=False, prefetch_batches=7)
 
 
-def test_take_batch_format_error_still_occurs_inside_checked_scope(boundary):
-    with pytest.raises(ValueError, match='batch_format must be'):
-        boundary.dataset.take_batch(batch_format='invalid')
-    assert boundary.events == [('enter', 'take_batch'), ('exit', 'take_batch')]
-    assert boundary.requests == []
+def test_formatted_take_validates_and_routes_through_one_checked_scope(boundary):
+    with pytest.raises(ValueError, match='format must be'):
+        boundary.dataset.take(format='invalid')
+    assert boundary.events == [] and boundary.requests == []
+    boundary.result = {'x': [1]}
+    assert boundary.dataset.take(2, format='numpy') is boundary.result
+    assert boundary.requests[0].arguments == {'limit': 2, 'format': 'numpy'}
+    assert boundary.events == [('enter', 'take'), ('request', 'take'), ('execute', 'take'), ('exit', 'take')]
 
 
 def test_datasink_preserves_original_source_and_file_uses_checked_source(boundary):

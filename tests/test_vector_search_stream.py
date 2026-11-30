@@ -71,7 +71,7 @@ def test_static_and_per_row_filters_empty_hits_and_materialization(table):
     uri, _ = table
     rows = plan(uri, [dict(vector=[0., 1.], predicate="id = 'c'"),
                       dict(vector=[0., 1.], predicate="id = 'b'")],
-                filter="group = 'x'", filter_column='predicate').materialize().take_all()
+                filter="group = 'x'", filter_column='predicate').materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     by_filter = {r['predicate']: r['hits'] for r in rows}
     assert by_filter["id = 'c'"][0]['id'] == 'c'
     assert by_filter["id = 'b'"] == []
@@ -296,7 +296,7 @@ def test_hnsw_refinement_stream_chain_matches_exact(hnsw_table, monkeypatch, ef)
         .search_vectors(query='vector', output='hits', uri=uri, version=version,
             vector_column='embedding', columns=['id'], top_k=20, metric='cosine',
             concurrency=2, queue_depth=1, options=options))
-    actual = stream.materialize().take_all()
+    actual = stream.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(actual) == len(rows) and len(opened) == 1
     for row in actual:
         assert row['vector'] == rows[row['qid']]['vector']

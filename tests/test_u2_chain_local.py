@@ -53,7 +53,7 @@ def test_local_chain_full_real_worker(tmp_path):
     with RunContext.start(tmp_path / "run",
                           limits={"checkpoint_rows": 4, "checkpoint_interval_ms": 60000}) as run:
         handle = dataset.materialize()
-        rows = handle.take_all()
+        rows = handle.take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows == expected
         assert len(rows) == len(expected)
         # The worker attached under the granted fence; ownership never moved.
@@ -90,7 +90,7 @@ def test_default_in_driver_path_unchanged(tmp_path):
     dataset = Dataset(ItemsSource(items), plan, executor)
     with RunContext.start(tmp_path / "run",
                           limits={"checkpoint_rows": 4, "checkpoint_interval_ms": 60000}):
-        rows = dataset.materialize().take_all()
+        rows = dataset.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert rows == expected
     # The old opt-in flag is inert: the default uses the same managed engine.
     records = list((tmp_path / 'run-driver-resources' / 'units').glob('*/*/process.json'))
@@ -118,7 +118,7 @@ def test_wide_row_admitted_with_raised_limit(tmp_path):
     with RunContext.start(tmp_path / "run",
                           limits={"max_row_bytes": 4 * 1024 ** 2,
                                   "checkpoint_rows": 4, "checkpoint_interval_ms": 60000}):
-        rows = dataset.materialize().take_all()
+        rows = dataset.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(rows) == 2
     assert all(len(r["wide"]) == 2 * 1024 * 1024 for r in rows)
 
@@ -139,6 +139,6 @@ def test_wide_row_exceeding_limit_rejected(tmp_path):
         with RunContext.start(tmp_path / "run",
                               limits={"max_row_bytes": 1 * 1024 ** 2,
                                       "checkpoint_rows": 4, "checkpoint_interval_ms": 60000}):
-            dataset.materialize().take_all()
+            dataset.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert exc_info.value.code == "BUDGET_EXCEEDED"
     assert "byte budget" in str(exc_info.value).lower()

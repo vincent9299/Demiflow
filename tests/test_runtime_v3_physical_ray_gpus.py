@@ -122,7 +122,7 @@ def test_multi_host_six_real_gpu_grants_and_cleanup(tmp_path,monkeypatch,mode):
             source=data.from_items([{'n':0,'mode':mode,'ready':str(root/'ready'),'gate':str(root/'gate')}]).map(_before)
             branches=[source.map(_cuda,fn_kwargs={'lane':lane},backend_options={'ray':{'worker_resources':{
                 'gpu':1,'memory_bytes':2*1024**3}}}) for lane in range(6)]
-            result=branches[0].union(*branches[1:]).map(_after).take_all()
+            result=branches[0].union(*branches[1:]).map(_after).take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert mode=='normal' and len(result)==6 and {r['gpu']['lane'] for r in result}==set(range(6))
             assert len({r['cpu_before'] for r in result})==1
             assert all((r['cpu_before_host'],r['cpu_before'])!=(r['gpu']['hostname'],r['gpu']['pid'])
@@ -168,7 +168,7 @@ def test_legacy_numeric_inventory_uses_default_ray_visibility(tmp_path,monkeypat
                  object_store_memory=128*1024**2,_temp_dir=tempfile.mkdtemp(prefix='demiflow-numeric-gpu-'))
         with RunContext.start(tmp_path/'run',limits={'timeout_s':90,'memory_bytes':4*1024**3}),_use_executor(RayDatasetExecutor()):
             rows=data.from_items([{'n':0}]).map(_before).map(_cuda,backend_options={'ray':{'worker_resources':{
-                'gpu':1,'memory_bytes':2*1024**3}}}).map(_after).take_all()
+                'gpu':1,'memory_bytes':2*1024**3}}}).map(_after).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(rows)==1 and rows[0]['gpu']['visible'].isdecimal()
         assert rows[0]['gpu']['binding']['devices'][0]['uuid'] in hardware
         pool=DevicePool(tmp_path/'capacity/devices',inventory={'devices':devices});assert not pool.snapshot()['active']
@@ -286,7 +286,7 @@ def test_multi_host_remote_gpu_actor_loss_resumes_original_ack(tmp_path, monkeyp
                     ref = run.ref
                     with monkeypatch.context() as patch:
                         patch.setattr(DataflowExecution, '_advance_cut', capture_cut)
-                        _recovery_pipeline(root).take_all()
+                        _recovery_pipeline(root).take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert len(killed) == 1 and not pool.snapshot()['active']
             before_calls = Counter((c['n'], c['lane']) for c in calls())
             with RunContext.resume(ref) as run:
@@ -294,7 +294,7 @@ def test_multi_host_remote_gpu_actor_loss_resumes_original_ack(tmp_path, monkeyp
                 assert before and before[-1]['status'] == 'acked'
                 with monkeypatch.context() as patch:
                     patch.setattr(DataflowExecution, '_advance_cut', capture_cut)
-                    rows = _recovery_pipeline(root).take_all()
+                    rows = _recovery_pipeline(root).take_all(max_rows=1_000_000, max_bytes=1024**3)
                 after = run.journal.execution_commits('action-1')
                 assert after[:len(before)] == before and after[-1]['status'] == 'acked'
             assert not blocker.attempts

@@ -291,7 +291,7 @@ def _one_business(root, base, calls, model_calls, *, explicit=False, recover=Fal
         assert run.journal.budget_consumed('requests') == 12
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
     with RunContext.start(root/'postprocess'):
-        rows = data.read_lance(str(target), version=1).map(_postprocess).take_all()
+        rows = data.read_lance(str(target), version=1).map(_postprocess).take_all(max_rows=1_000_000, max_bytes=1024**3)
     expected = sorted(key + ':' + str(part) for key in ('oak-0', 'oak-1', 'pine-0') for part in range(2))
     assert sorted(row['item_id'] for row in rows) == expected and all(row['accepted'] for row in rows)
     assert len(model_calls) - before_models == 12

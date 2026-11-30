@@ -35,7 +35,7 @@ def test_explicit_scan_bounds_reach_lance_and_preserve_rows(tmp_path, monkeypatc
         def scanner(self, **kwargs): return self.ds.scanner(**kwargs)
     monkeypatch.setattr(read, 'open_lance_dataset', lambda *a: Tracked(real(*a)))
     rows = DataAPI().read_lance(uri, version=1, batch_size=1, batch_readahead=1,
-                               fragment_readahead=1).take_all()
+                               fragment_readahead=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert rows == [{'i': i} for i in range(7)]
     calls = [json.loads(line) for line in probe.read_text().splitlines()]
     assert len(calls) == 1

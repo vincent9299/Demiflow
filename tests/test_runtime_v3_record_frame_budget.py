@@ -34,7 +34,7 @@ def test_real_small_budget_typed_rows_keep_payload_bound(tmp_path):
               'checkpoint_rows': 1, 'checkpoint_interval_ms': 60000}
     with RunContext.start(tmp_path / 'run', limits=limits) as run:
         with data.local_execution(workers=2):
-            actual = data.from_items(rows).map(lambda row: row).take_all()
+            actual = data.from_items(rows).map(lambda row: row).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert actual == rows
         assert all(isinstance(row['value'], tuple) and math.copysign(1, row['value'][2]) == -1 for row in actual)
         cuts = run.journal.execution_commits('action-1')
@@ -123,19 +123,19 @@ def test_real_nonfinal_ack_resume_and_stored_handle_keep_wide_typed_rows(tmp_pat
             reference = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowCheckpointCoordinator, 'commit', stop)
-                flow().take_all()
+                flow().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(prefixes) == 1 and 0 < prefixes[0] < len(rows)
     with RunContext.resume(reference) as run, data.local_execution(workers=2):
         before = run.journal.execution_commits('action-1')
         assert before and all(c['status']=='acked' for c in before)
         assert not StateArtifacts(run).read(before[-1]['prepared']['state']['dataflow-cut-v3'])['cut']['final']
-        assert flow().take_all() == rows
+        assert flow().take_all(max_rows=1_000_000, max_bytes=1024**3) == rows
         after = run.journal.execution_commits('action-1')
         assert after[:len(before)] == before
         assert StateArtifacts(run).read(after[-1]['prepared']['state']['dataflow-cut-v3'])['cut']['final']
     with RunContext.start(tmp_path/'stored', limits=limits), data.local_execution(workers=2):
         saved = data.from_items(rows).materialize()
-        try: assert saved.take_all() == rows
+        try: assert saved.take_all(max_rows=1_000_000, max_bytes=1024**3) == rows
         finally: saved.release()
 
 
@@ -210,7 +210,7 @@ def test_real_ray_core_near_limit_frame_preserves_original_ack_and_no_ray_data(t
                      object_store_memory=128*1024**2, _temp_dir=scratch)
             with RunContext.start(tmp_path/'run', limits={'memory_bytes':1024*1024,
                     'max_row_bytes':4096,'max_batch_bytes':8192,'max_state_bytes':32768}) as run:
-                assert DataAPI(executor).from_items(rows).map(lambda row:row).take_all() == rows
+                assert DataAPI(executor).from_items(rows).map(lambda row:row).take_all(max_rows=1_000_000, max_bytes=1024**3) == rows
                 assert load_sealed_plan(run.directory,'action-1',version='v3')['physical'].policy.provider == 'ray_core'
                 assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
             assert not blocked.attempts

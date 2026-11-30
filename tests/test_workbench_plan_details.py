@@ -17,7 +17,7 @@ def meaningful_transform(row):
 def test_function_material_is_the_compiled_function_and_file_digest():
     root = Path(__file__).parent
     digest = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
-    compiled = capture_pipeline(lambda: data.from_items([{'item': 'x'}]).map(meaningful_transform).take_all(), {}).compiled
+    compiled = capture_pipeline(lambda: data.from_items([{'item': 'x'}]).map(meaningful_transform).take_all(max_rows=1_000_000, max_bytes=1024**3), {}).compiled
     details = build_plan_details(compiled, sources={Path(__file__).name: digest}, root=root)
     node = next(n for n in compiled.graph.nodes if n.kernel.kind == 'MapOp')
     value = details[node.occurrence_id]['implementation']
@@ -34,7 +34,7 @@ def test_function_material_is_the_compiled_function_and_file_digest():
 def test_prompt_material_is_selected_compiled_template_not_reopened_path():
     pack = parse_prompt_pack(PACK)
     compiled = capture_pipeline(lambda: data.from_items([{'item': 'x'}]).map_prompt_async(
-        'enrich', config=pack, inputs={'payload': 'item'}, output='answer', max_requests=1).take_all(), {}).compiled
+        'enrich', config=pack, inputs={'payload': 'item'}, output='answer', max_requests=1).take_all(max_rows=1_000_000, max_bytes=1024**3), {}).compiled
     details = build_plan_details(compiled, sources={}, root=Path('/nonexistent'))
     node = next(n for n in compiled.graph.nodes if n.kernel.kind == 'prompt')
     value = details[node.occurrence_id]['prompt']
@@ -60,7 +60,7 @@ def test_prompt_node_retains_its_explicit_business_predicate_definition():
     pack = parse_prompt_pack(PACK)
     compiled = capture_pipeline(lambda: data.from_items([{'item': 'x'}]).map_prompt_async(
         'enrich', config=pack, inputs={'payload': 'item'}, output='answer', when=prompt_condition,
-        max_requests=1).take_all(), {}).compiled
+        max_requests=1).take_all(max_rows=1_000_000, max_bytes=1024**3), {}).compiled
     path = Path(__file__)
     details = build_plan_details(compiled, sources={path.name:hashlib.sha256(path.read_bytes()).hexdigest()}, root=path.parent)
     node = next(n for n in compiled.graph.nodes if n.kernel.kind == 'prompt')
@@ -97,7 +97,7 @@ def test_legal_deep_prompt_schema_degrades_material_without_discarding_graph():
         'template': '{{ value }}', 'response_schema': {'type': 'object', 'properties': {'result': schema},
             'required': ['result'], 'additionalProperties': False}}}}))
     compiled = capture_pipeline(lambda: data.from_items([{'value': 'x'}]).map_prompt_async(
-        'p', config=pack, inputs=['value'], output='answer', max_requests=1).take_all(), {}).compiled
+        'p', config=pack, inputs=['value'], output='answer', max_requests=1).take_all(max_rows=1_000_000, max_bytes=1024**3), {}).compiled
     details = build_plan_details(compiled, sources={}, root=Path('/nonexistent'))
     assert len(details) == len(compiled.graph.nodes) == 3
     prompt = next(n for n in compiled.graph.nodes if n.kernel.kind == 'prompt')
@@ -116,7 +116,7 @@ class PassiveActor:
 
 def test_actor_material_comes_from_bound_class_without_construction():
     path = Path(__file__)
-    compiled = capture_pipeline(lambda: data.from_items([{'item': 'x'}]).map_async(PassiveActor).take_all(), {}).compiled
+    compiled = capture_pipeline(lambda: data.from_items([{'item': 'x'}]).map_async(PassiveActor).take_all(max_rows=1_000_000, max_bytes=1024**3), {}).compiled
     details = build_plan_details(compiled, sources={path.name: hashlib.sha256(path.read_bytes()).hexdigest()}, root=path.parent)
     item = next(v['implementation'] for v in details.values() if v['implementation'].get('referenced'))
     assert item['availability'] == 'available', item

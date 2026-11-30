@@ -82,7 +82,7 @@ def test_stream_lance_schema_mismatch_preserves_value_error_not_internal_protoco
     ds = data.from_items([{'case_id': 'c1', 'author_error': {'category': 'http_error', 'detail': '400'}}])
     ds = ds.save_lance(target, schema=schema, key='case_id', stage='author', mode='append', max_batch=4, max_rows=10)
     with pytest.raises(ValueError) as exc_info:
-        ds.take_all()
+        ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert not isinstance(exc_info.value, DataflowError)
     message = str(exc_info.value)
     assert 'INTERNAL_PROTOCOL' not in message
@@ -179,7 +179,7 @@ def test_map_prompt_async_explicit_temperature_and_replay_key_separation(monkeyp
         rows = data.from_items([{'text': '1+1'}]).map_prompt_async(
             'sum_prompt', config=str(cfg), inputs={'text': 'text'}, output='out',
             options={'sqlite_journal': {'path': journal_path}}, max_requests=4,
-        ).take_all()
+        ).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows[0]['out'] == 'ok'
         assert len(seen_payloads) == 1
         assert 'temperature' not in seen_payloads[0]
@@ -189,7 +189,7 @@ def test_map_prompt_async_explicit_temperature_and_replay_key_separation(monkeyp
             'sum_prompt', config=str(cfg), inputs={'text': 'text'}, output='out',
             temperature=0,
             options={'sqlite_journal': {'path': journal_path}}, max_requests=4,
-        ).take_all()
+        ).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows2[0]['out'] == 'ok'
         assert len(seen_payloads) == 2
         assert seen_payloads[1]['temperature'] == 0
@@ -199,7 +199,7 @@ def test_map_prompt_async_explicit_temperature_and_replay_key_separation(monkeyp
             'sum_prompt', config=str(cfg), inputs={'text': 'text'}, output='out',
             temperature=0,
             options={'sqlite_journal': {'path': journal_path}}, max_requests=4,
-        ).take_all()
+        ).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows3[0]['out'] == 'ok'
         assert len(seen_payloads) == 2
     finally:
@@ -301,7 +301,7 @@ print('```')
     with pytest.raises(_Interrupt):
         with RunContext.start(tmp_path / 'run', limits=limits) as run, data.local_execution(workers=4):
             ref = run.ref
-            rows1 = pipeline().take_all()
+            rows1 = pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert rows1[0].get('err') is None
             assert rows1[0]['out'] == 'seen:1'
             assert rows1[0]['call']['transport'] == 'cli'
@@ -311,7 +311,7 @@ print('```')
 
     # Second run replays from native RunContext journal without launching CLI again
     with RunContext.resume(ref) as run, data.local_execution(workers=4):
-        rows2 = pipeline().take_all()
+        rows2 = pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows2 == rows1
         assert counter.read_text() == '1'
         with run.journal._connection() as db:
@@ -369,7 +369,7 @@ pathlib.Path(a.out).write_text(json.dumps({'answer': 'with-artifact'}))
     rows = data.from_items([{'text': 'img-case', 'img': _PNG_1X1}]).map_prompt_async(
         'sum_prompt', config=str(cfg), inputs={'text': 'text', 'img': 'img'},
         output='out', call_output='call', error_output='err', options=opts, max_requests=2,
-    ).take_all()
+    ).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert rows[0].get('err') is None
     assert rows[0]['out'] == 'with-artifact'
     from demiflow.objects import ObjectRef
@@ -389,7 +389,7 @@ def test_cli_nonzero_exit_and_timeout_captured_in_error_output(tmp_path):
         'sum_prompt', config=str(cfg), inputs={'text': 'text'}, output='out',
         call_output='call', error_output='err',
         options={'cli': {'command': [fail_script]}, 'timeout_s': 10}, max_requests=2,
-    ).take_all()
+    ).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert rows_fail[0]['err'] is not None
     assert rows_fail[0]['err']['call']['exit_code'] == 2
     assert rows_fail[0]['err']['call']['execution_status'] == 'completed'
@@ -398,7 +398,7 @@ def test_cli_nonzero_exit_and_timeout_captured_in_error_output(tmp_path):
         'sum_prompt', config=str(cfg), inputs={'text': 'text'}, output='out',
         call_output='call', error_output='err',
         options={'cli': {'command': [slow_script]}, 'timeout_s': 0.3}, max_requests=2,
-    ).take_all()
+    ).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert rows_timeout[0]['err'] is not None
     assert rows_timeout[0]['err']['call']['execution_status'] == 'timed_out'
 
@@ -421,7 +421,7 @@ print(json.dumps({'answer': 'from-dsh'}))
         call_output='call', error_output='err',
         options={'cli': {'command': [fake_dsh, '--profile', 'headless', '--extra']}, 'timeout_s': 15},
         max_requests=2,
-    ).take_all()
+    ).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert rows[0].get('err') is None
     assert rows[0]['out'] == 'from-dsh'
     assert rows[0]['call']['transport'] == 'cli'
@@ -441,7 +441,7 @@ print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 3, 'output
         call_output='call', error_output='err',
         options={'codex_exec': {'bin': fake_codex, 'extra_args': ['--custom-flag']}, 'timeout_s': 15},
         max_requests=2,
-    ).take_all()
+    ).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert rows_codex[0].get('err') is None
     assert rows_codex[0]['out'] == 'from-codex-legacy'
     assert rows_codex[0]['call']['transport'] == 'codex_exec'

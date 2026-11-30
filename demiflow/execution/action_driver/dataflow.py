@@ -197,8 +197,7 @@ class DataflowExecution:
         self._done = set()
         self._stopping = False
         self._terminal_stop_deadline = None
-        self._limit = (request.arguments.get("limit") if request.kind == "take" else
-                       request.arguments.get("batch_size", 20) if request.kind == "take_batch" else None)
+        self._limit = request.arguments.get("limit") if request.kind == "take" else None
         self._failure = None
         self._checkpoint_requested = False
         self._checkpoint_deadline = None

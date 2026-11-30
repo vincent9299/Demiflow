@@ -180,7 +180,7 @@ def test_owned_worker_loss_before_registration_preserves_recovery_admission(tmp_
         return {'n': row['n'] * 2}
 
     def execute():
-        return data.from_items([{'n': i} for i in range(4)]).map(double).take_all()
+        return data.from_items([{'n': i} for i in range(4)]).map(double).take_all(max_rows=1_000_000, max_bytes=1024**3)
 
     # Keep real separate stages so a later bootstrap can fail after a real
     # acknowledged phase, without manufacturing a recoverable journal record.

@@ -30,9 +30,9 @@ def test_gzip_csv_join_keeps_original_strings_and_multiplicity(tmp_path, how):
         csv_rows = data.read_csv(str(path),
             parse_options=pacsv.ParseOptions(newlines_in_values=True),
             convert_options=pacsv.ConvertOptions(column_types={'id': pa.string(), 'description': pa.string()}))
-        assert csv_rows.take_all() == right
+        assert csv_rows.take_all(max_rows=1_000_000, max_bytes=1024**3) == right
         result = data.read_lance(str(lp), version=1).join(csv_rows, on='id', how=how)
-        assert_same_rows(result.take_all(), _oracle_join(left, right, ['id'], ['id'], how))
+        assert_same_rows(result.take_all(max_rows=1_000_000, max_bytes=1024**3), _oracle_join(left, right, ['id'], ['id'], how))
         # The unified engine reads native CSV in its sealed source worker;
         # DataFusion no longer owns a second file-scan plan or query directory.
         from demiflow.execution.seal.plan import load_dataflow
@@ -68,7 +68,7 @@ def test_tsv_strict_width_and_literal_quotes(tmp_path):
     with data.local_execution(workers=1, partitions=2, temp_directory=str(tmp_path)):
         right = data.read_csv(str(path), parse_options=pacsv.ParseOptions(delimiter='\t', quote_char=False),
             convert_options=pacsv.ConvertOptions(column_types={'id': pa.string(), 'name': pa.string()}))
-        rows = data.read_lance(str(lp), version=1).join(right, on='id').take_all()
+        rows = data.read_lance(str(lp), version=1).join(right, on='id').take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert_same_rows(rows, [{'id': 'a', 'name': '"quoted"'}, {'id': 'b', 'name': ''}])
     with gzip.open(path, 'wt') as stream:
         stream.write('id\tname\na\textra\tbroken\n')
@@ -79,7 +79,7 @@ def test_tsv_strict_width_and_literal_quotes(tmp_path):
             data.local_execution(workers=1, partitions=2, temp_directory=str(tmp_path)):
         right = data.read_csv(str(path), parse_options=pacsv.ParseOptions(delimiter='\t', quote_char=False),
             convert_options=pacsv.ConvertOptions(column_types={'id': pa.string(), 'name': pa.string()}))
-        data.read_lance(str(lp), version=1).join(right, on='id').take_all()
+        data.read_lance(str(lp), version=1).join(right, on='id').take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert failed_run.journal.execution_action('action-1')['result'] is None
     from demiflow.execution.storage.state_artifacts import StateArtifacts
     assert not any(StateArtifacts(failed_run).read(c['prepared']['state']['dataflow-cut-v3'])['cut']['final']

@@ -86,7 +86,7 @@ def test_same_actor_has_one_state_and_lifecycle(tmp_path, monkeypatch, worker_mo
     actor = Counter(tmp_path/'actor.jsonl')
     with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 4, 'checkpoint_interval_ms': 60000, 'max_row_bytes': 1024**2, 'max_batch_bytes': 1024**2}), \
             data.local_execution(worker_mode=worker_mode, workers=3, partitions=1):
-        result = build(actor).materialize().take_all()
+        result = build(actor).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(result, key=lambda r: r['id']) == [{'id': i} for i in range(12)]
     assert len(traces) >= 2
     for trace in traces:
@@ -108,7 +108,7 @@ def test_distinct_same_value_actors_keep_two_owners(tmp_path, monkeypatch):
     first, second = Counter(tmp_path/'events'), Counter(tmp_path/'events')
     with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 4, 'max_row_bytes': 1024**2, 'max_batch_bytes': 1024**2}), \
             data.local_execution(worker_mode='thread', workers=3, partitions=1):
-        result = build(first, second=second).materialize().take_all()
+        result = build(first, second=second).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(result) == 12
     final = traces[-1]['states']
     assert [s for _, s in final if s['mode'] == 'shared_owner'] == []
@@ -121,7 +121,7 @@ def test_distinct_same_value_actors_keep_two_owners(tmp_path, monkeypatch):
 def test_shared_actor_default_public_entry_fits_original_budget(tmp_path):
     actor = Counter(tmp_path/'events')
     with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 4}):
-        result = build(actor).materialize().take_all()
+        result = build(actor).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(result, key=lambda r: r['id']) == [{'id': i} for i in range(12)]
     events = [json.loads(v) for v in Path(actor.log).read_text().splitlines()]
     assert [v['event'] for v in events].count('start') == 1
@@ -136,7 +136,7 @@ def test_shared_actor_limited_collection_stops_its_live_upstream(tmp_path):
     actor = Observed(tmp_path/'events')
     with pytest.raises(ValueError, match='more than the take_all limit'):
         with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 4}):
-            build(actor).take_all(limit=1)
+            build(actor).take_all(max_rows=1, max_bytes=1024**3)
     events = [json.loads(v) for v in Path(actor.log).read_text().splitlines()]
     seen = {event['row'] for event in events if event['event'] == 'call'}
     assert 0 < len(seen) < 12
@@ -164,7 +164,7 @@ def test_shared_actor_resumes_original_cut_once(tmp_path, monkeypatch, worker_mo
             build(actor).materialize()
     assert len(fault) == 1
     with RunContext.resume(run.ref), data.local_execution(worker_mode=worker_mode, workers=3, partitions=1):
-        result = build(Counter(tmp_path/'events')).materialize().take_all()
+        result = build(Counter(tmp_path/'events')).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(result, key=lambda r: r['id']) == [{'id': i} for i in range(12)]
     events = [json.loads(v) for v in Path(actor.log).read_text().splitlines()]
     assert [v['count'] for v in events if v['event'] == 'restore'] == fault
@@ -179,7 +179,7 @@ def test_shared_actor_keeps_per_occurrence_call_bindings(tmp_path):
     with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 4}):
         result = data.from_items([{'id': i} for i in range(6)]).map_async(
             partial(actor.__call__, amount=2)).map_async(
-            partial(actor.__call__, amount=3)).materialize().take_all()
+            partial(actor.__call__, amount=3)).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert result == [{'id': i} for i in range(6)]
     events = [json.loads(v) for v in Path(actor.log).read_text().splitlines()]
     assert [v['event'] for v in events].count('start') == 1
@@ -212,7 +212,7 @@ def test_shared_sync_owner_survives_original_task_boundaries(tmp_path):
             'max_row_bytes': 1024**2, 'max_batch_bytes': 1024**2}), \
             data.local_execution(batch_rows=2, workers=3, partitions=1):
         result = data.from_items([{'id': i} for i in range(6)]).map(
-            actor, fn_kwargs={'amount': 2}).map(actor, fn_kwargs={'amount': 3}).take_all()
+            actor, fn_kwargs={'amount': 2}).map(actor, fn_kwargs={'amount': 3}).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert result == [{'id': i} for i in range(6)]
     events = [json.loads(v) for v in Path(actor.log).read_text().splitlines()]
     assert [v['event'] for v in events].count('start') == 1
@@ -262,7 +262,7 @@ def test_shared_actor_real_ray_cut_recovery(tmp_path, monkeypatch, owned_ray):
             build(Counter(tmp_path/'events'), api=owned_ray).materialize()
     assert len(fault) == 1
     with RunContext.resume(run.ref):
-        result = build(Counter(tmp_path/'events'), api=owned_ray).materialize().take_all()
+        result = build(Counter(tmp_path/'events'), api=owned_ray).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(result, key=lambda r: r['id']) == [{'id': i} for i in range(12)]
     events = [json.loads(v) for v in (tmp_path/'events').read_text().splitlines()]
     assert [v['count'] for v in events if v['event'] == 'restore'] == fault
@@ -276,7 +276,7 @@ def test_two_identical_shared_bundles_do_not_merge_distinct_actors(tmp_path, mon
     first, second = Counter(tmp_path/'events'), Counter(tmp_path/'events')
     with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 2}):
         result = data.from_items([{'id': i} for i in range(4)]).map_async(first).map_async(
-            first).map_async(second).map_async(second).take_all()
+            first).map_async(second).map_async(second).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert result == [{'id': i} for i in range(4)]
     states = traces[-1]['states']
     assert sorted(s['value']['count'] for _, s in states if s['mode'] == 'hooks') == [8, 8]
@@ -295,7 +295,7 @@ def test_shared_lifecycle_observation_reports_actual_close(tmp_path, monkeypatch
     monkeypatch.setattr(DataflowExecution, 'close', close)
     actor = Counter(tmp_path/'events')
     with RunContext.start(tmp_path/'run'):
-        assert data.from_items([]).map_async(actor).map_async(actor).take_all() == []
+        assert data.from_items([]).map_async(actor).map_async(actor).take_all(max_rows=1_000_000, max_bytes=1024**3) == []
     assert observed
     assert sum(v['created'] for v in observed) == 1
     assert sum(v['started'] for v in observed) == 1
@@ -345,7 +345,7 @@ def test_repeated_class_factory_is_not_a_shared_instance(tmp_path, monkeypatch):
     with RunContext.start(tmp_path/'run'):
         result = data.from_items([{'id': i} for i in range(4)]).map(
             SyncCounter, fn_constructor_args=[str(tmp_path/'events')]).map(
-            SyncCounter, fn_constructor_args=[str(tmp_path/'events')]).take_all()
+            SyncCounter, fn_constructor_args=[str(tmp_path/'events')]).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert result == [{'id': i} for i in range(4)]
     assert all(s['mode'] != 'shared_owner' for t in traces for _, s in t['states'])
     events = [json.loads(v) for v in (tmp_path/'events').read_text().splitlines()]
@@ -357,7 +357,7 @@ def test_same_function_remains_two_real_invocations(tmp_path):
     def increment(row):
         return {'id': row['id'] + 1}
     with RunContext.start(tmp_path/'run') as run:
-        assert data.from_items([{'id': 0}]).map(increment).map(increment).take_all() == [{'id': 2}]
+        assert data.from_items([{'id': 0}]).map(increment).map(increment).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'id': 2}]
         graph = load_sealed_plan(run.ref.directory, 'action-1')['graph']
         maps = [n for n in graph.nodes if n.kernel.kind == 'MapOp']
         assert len(maps) == 2

@@ -219,7 +219,7 @@ def _recover(fx,name,build,*,eligible=None,workers=8,first_run=None,parked=False
             with RunContext.start(root,limits=limits) as run:
                 ref=run.ref
                 with patch.object(DataflowExecution,'_advance_cut',boundary):
-                    if first_run is None:build().take_all()
+                    if first_run is None:build().take_all(max_rows=1_000_000, max_bytes=1024**3)
                     else:first_run(build(),run)
         except (DataflowError,BrokenPipeError,ConnectionResetError) as failure:
             error={'type':type(failure).__name__,'code':getattr(failure,'code',None),'message':str(failure)}
@@ -243,7 +243,7 @@ def _recover(fx,name,build,*,eligible=None,workers=8,first_run=None,parked=False
         assert before[-1]['status']=='acked' and not loss['boundary']['final']
         with RunContext.resume(ref) as resumed:
             assert resumed.attempt==loss['attempt']+1 and resumed.fence!=loss['fence']
-            rows=build().take_all()
+            rows=build().take_all(max_rows=1_000_000, max_bytes=1024**3)
             after=resumed.journal.execution_commits('action-1')
             assert after[:len(before)]==before and after[-1]['status']=='acked'
             attempts={'old':loss['attempt'],'new':resumed.attempt,'old_fence':loss['fence'],'new_fence':resumed.fence}
@@ -399,7 +399,7 @@ def _first_native_action(fx,dataset,run,routing,evidence):
     from demiflow.execution.contracts.dataflow_codec import compute_physical_digest
     from runtime_v3_residency_scenarios import _provider
     from demiflow.execution.outputs.terminals import open_terminal, collect_rows
-    request=make_action_request(dataset._executor,dataset._source,dataset._plan,kind='take_all',arguments={'limit':None})
+    request=make_action_request(dataset._executor,dataset._source,dataset._plan,kind='take_all',arguments={'max_rows': 1_000_000, 'max_bytes': 1024**3})
     policy,bounds=resolve_runtime_policy({'worker_mode':'process'},run.limits,provider=fx.provider)
     policy=replace(policy,fusion=False,default_partitions=1,max_replicas=2)
     services=make_driver_services(request.action,policy=policy,bounds=bounds)
@@ -550,7 +550,7 @@ def public_unknown_model(fx):
     with _model_server() as calls:
         try:
             with _provider(fx,workers=3,fusion=False),RunContext.start(fx.journal_dir/'public-unknown-model') as run:
-                _pipeline([{'item':'a','route':'undeclared'}],total=1).take_all()
+                _pipeline([{'item':'a','route':'undeclared'}],total=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
         except KeyError as error:
             assert 'undeclared' in str(error)
             result={'error':str(error),'http_requests':list(calls),

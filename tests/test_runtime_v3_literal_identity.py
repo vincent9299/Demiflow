@@ -70,8 +70,8 @@ def test_real_large_literal_dataset_commits_and_reuses_original_result(tmp_path)
         before = source_identity(ds._source)
         result = ds.map(lambda row: {'bytes': len(row['image'])}).materialize()
         try:
-            assert result.take_all() == [{'bytes': len(payload)}]
-            assert result.take_all() == [{'bytes': len(payload)}]
+            assert result.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'bytes': len(payload)}]
+            assert result.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'bytes': len(payload)}]
             assert source_identity(ds._source) == before
         finally:
             result.release()

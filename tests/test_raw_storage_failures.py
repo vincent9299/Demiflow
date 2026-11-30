@@ -46,7 +46,7 @@ def test_partial_writes_complete_or_fail_before_prepare(tmp_path,monkeypatch,fai
                 assert db.execute("SELECT count(*) FROM runtime_commits WHERE status='prepared'").fetchone()[0]==0
         else:
             assert failure is None
-            row,=result.take_all()
+            row,=result.take_all(max_rows=1_000_000, max_bytes=1024**3)
             from urllib.parse import urlsplit
             assert Path(urlsplit(row['result']['raw_ref']['uri']).path).read_bytes()==BODY
         assert calls['/file']==1

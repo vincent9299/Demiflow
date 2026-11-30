@@ -461,7 +461,7 @@ def _clean_baseline(tmp_path, rows_in, transform):
     with RunContext.start(clean_root, limits=LIMITS):
         with data.local_execution(workers=1, worker_mode="thread", partitions=1):
             rows = (data.from_items(rows_in).map_async(transform, concurrency=1)
-                    .materialize().take_all())
+                    .materialize().take_all(max_rows=1_000_000, max_bytes=1024**3))
     return clean_root, {r["input"]: r["value"] for r in rows}
 
 
@@ -484,11 +484,11 @@ def test_s6_gate9_real_worker_sigkill_recovery_same_quota(tmp_path, monkeypatch)
         with RunContext.start(root, limits=LIMITS) as run:
             reference = run.ref
             with data.local_execution(workers=1, worker_mode="process", partitions=1):
-                pipeline().materialize().take_all()
+                pipeline().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert marker.exists(), "first run must SIGKILL the worker after acked cuts"
     with RunContext.resume(reference):
         with data.local_execution(workers=1, worker_mode="process", partitions=1):
-            resumed = pipeline().materialize().take_all()
+            resumed = pipeline().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert {r["input"]: r["value"] for r in resumed} == clean_values
     assert _output_budgets(root) == clean_budget, "real-worker SIGKILL recovery doubled output quota"
     assert RunJournal(root).execution_status()["status"] == "succeeded"
@@ -526,7 +526,7 @@ def test_s6_gate9_real_worker_window3_recovery_same_quota(tmp_path, monkeypatch)
             reference = run.ref
             with data.local_execution(workers=1, worker_mode="process", partitions=1):
                 (data.from_items(rows_in).map_async(transform, concurrency=1)
-                 .materialize().take_all())
+                 .materialize().take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert crashed[0], "driver must crash in window-3 with a real worker running"
     assert any(c["status"] == "pending"
                for c in RunJournal(root).execution_commits("action-1")), \
@@ -535,7 +535,7 @@ def test_s6_gate9_real_worker_window3_recovery_same_quota(tmp_path, monkeypatch)
     with RunContext.resume(reference):
         with data.local_execution(workers=1, worker_mode="process", partitions=1):
             resumed = (data.from_items(rows_in).map_async(transform, concurrency=1)
-                       .materialize().take_all())
+                       .materialize().take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert {r["input"]: r["value"] for r in resumed} == clean_values
     assert _output_budgets(root) == clean_budget, "window-3 re-prepare doubled output quota"
     assert RunJournal(root).execution_status()["status"] == "succeeded"

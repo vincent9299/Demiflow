@@ -108,7 +108,7 @@ def test_public_native_rss_cap_rejects_before_any_worker_launch(tmp_path, monkey
     monkeypatch.setattr(DataflowExecution, '_prepare_launch', lambda *args: launches.append(args))
     with pytest.raises(DataflowError, match='RSS'):
         with RunContext.start(tmp_path/'run'), data.local_execution(native_resources={'max_rss_bytes': 1}):
-            data.from_items([{'n': 1}]).take_all()
+            data.from_items([{'n': 1}]).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert not launches
 
 
@@ -142,7 +142,7 @@ def test_resume_retains_native_ceilings_and_original_plan_when_option_omitted(tm
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, '_retire_phase', stop)
-                _mapped().take_all()
+                _mapped().take_all(max_rows=1_000_000, max_bytes=1024**3)
     original = DataflowExecution._prepare_launch
     observed = []
     def launch(execution, lease, stage):
@@ -155,7 +155,7 @@ def test_resume_retains_native_ceilings_and_original_plan_when_option_omitted(tm
     with RunContext.resume(ref), data.local_execution(workers=2):
         with monkeypatch.context() as patch:
             patch.setattr(DataflowExecution, '_prepare_launch', launch)
-            assert _mapped().take_all() == [{'n': i+1} for i in range(8)]
+            assert _mapped().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': i+1} for i in range(8)]
     assert observed
 
 
@@ -170,7 +170,7 @@ def test_public_native_admission_deadline_bounds_real_scheduler_retry(tmp_path, 
     with pytest.raises(DataflowError, match='admission deadline'):
         with RunContext.start(tmp_path/'run'), data.local_execution(
                 native_resources={'admission_timeout_s': .03}):
-            data.from_items([{'n':1}]).take_all()
+            data.from_items([{'n':1}]).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(retries) > 1
     assert retries[-1] - retries[0] < .5
 
@@ -186,6 +186,6 @@ def test_public_native_execution_deadline_does_not_publish_result(tmp_path, monk
         with RunContext.start(tmp_path/'run') as run, data.local_execution(
                 native_resources={'timeout_s': .02}):
             try:
-                data.from_items([{'n':1}]).take_all()
+                data.from_items([{'n':1}]).take_all(max_rows=1_000_000, max_bytes=1024**3)
             finally:
                 assert not run.journal.execution_commits('action-1')

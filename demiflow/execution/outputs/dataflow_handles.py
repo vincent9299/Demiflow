@@ -205,26 +205,26 @@ class RuntimeActionHandle:
 
     def _admit_collection(self, size, pending_rows, pending_bytes):
         kind = getattr(self.request, 'kind', None)
-        if kind not in {'take', 'take_all', 'take_batch'}:
+        if kind not in {'take', 'take_all'}:
             return
         count = self._yielded_rows + pending_rows
-        arguments = self.request.arguments
-        maximum = (arguments.get('limit') if kind in {'take', 'take_all'}
-                   else arguments.get('batch_size', 20))
-        if size is not None and kind == 'take_all' and maximum is not None and count >= maximum:
-            raise ValueError(f'Dataset contains more than the take_all limit of {maximum} rows')
-        if size is not None and count >= self._bounds.max_output_rows:
-            raise _error('BUDGET_EXCEEDED', 'collected rows exceed the output row budget')
-        if (self._yielded_bytes + pending_bytes + (size or 0) + self.read_buffer_reserve()
+        if size is not None:
+            if kind == 'take_all':
+                maximum = self.request.arguments['max_rows']
+                if maximum <= self._bounds.max_output_rows and count >= maximum:
+                    raise ValueError(f'Dataset contains more than the take_all limit of {maximum} rows')
+            if count >= self._bounds.max_output_rows:
+                raise _error('BUDGET_EXCEEDED', 'collected rows exceed the output row budget')
+        if (self._read_admission is None
+                and self._yielded_bytes + pending_bytes + (size or 0) + self.read_buffer_reserve()
                 > self._bounds.max_resident_bytes):
             raise _error('BUDGET_EXCEEDED', 'collected bytes exceed the driver resident budget')
 
     def _read_records(self, *, values=False):
         maximum = _PULL_CREDIT_RECORDS
         kind = getattr(self.request, 'kind', None)
-        if kind in {'take', 'take_batch'}:
-            limit = (self.request.arguments.get('limit', 20) if kind == 'take'
-                     else self.request.arguments.get('batch_size', 20))
+        if kind == 'take':
+            limit = self.request.arguments.get('limit', 20)
             if limit is not None:
                 maximum = min(maximum, max(1, limit - self._yielded_rows))
         if self._read_count is not None:
@@ -242,7 +242,7 @@ class RuntimeActionHandle:
         read = getattr(self._subscription, 'read_admitted', None)
         try:
             if read is not None:
-                bounded = kind in {'take', 'take_all', 'take_batch'} or self._read_admission is not None
+                bounded = kind in {'take', 'take_all'} or self._read_admission is not None
                 options = {'batch_values': True} if values and self.request.kind == 'iter_rows' else {}
                 records = read(max_records=maximum, deadline_ms=0, admit=admit if bounded else None,
                                admit_workspace=workspace if bounded else None, **options)

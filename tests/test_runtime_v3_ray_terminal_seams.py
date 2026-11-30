@@ -64,7 +64,7 @@ def test_final_ack_replay_without_worker_or_new_commit(tmp_path, monkeypatch, ac
     with pytest.raises(InterruptedAfterAction):
         with RunContext.start(tmp_path / 'run', limits=limits) as run:
             ref = run.ref
-            assert data.read_json(str(source)).take_all() == rows
+            assert data.read_json(str(source)).take_all(max_rows=1_000_000, max_bytes=1024**3) == rows
             before = run.journal.execution_commits('action-1')
             assert before[-1]['status'] == 'acked'
             raise InterruptedAfterAction()
@@ -72,7 +72,7 @@ def test_final_ack_replay_without_worker_or_new_commit(tmp_path, monkeypatch, ac
         raise AssertionError('final replay must not launch any Ray worker')
     monkeypatch.setattr(DataflowExecution, '_launch_phase', forbidden)
     with RunContext.resume(ref) as run:
-        assert data.read_json(str(source)).take_all() == rows
+        assert data.read_json(str(source)).take_all(max_rows=1_000_000, max_bytes=1024**3) == rows
         assert run.journal.execution_commits('action-1') == before
     # Replayable sources restore through the ordinary native image. The
     # completed-live special case is not the contract for every source kind.
@@ -104,8 +104,8 @@ def test_iter_rows_close_keeps_real_nonfinal_prefix(tmp_path, actual_ray):
 def test_take_all_exact_and_overflow_are_distinct(tmp_path, limit):
     limits = {'timeout_s':30, 'max_output_rows':max(1,limit)}
     with RunContext.start(tmp_path/'exact',limits=limits) as run:
-        assert data.range(limit).take_all(limit=limit) == [{'id':i} for i in range(limit)]
+        assert data.range(limit).take_all(max_rows=limit, max_bytes=1024**3) == [{'id':i} for i in range(limit)]
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
     with pytest.raises(ValueError,match='take_all limit'):
         with RunContext.start(tmp_path/'overflow',limits=limits):
-            data.range(limit+1).take_all(limit=limit)
+            data.range(limit+1).take_all(max_rows=limit, max_bytes=1024**3)

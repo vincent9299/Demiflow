@@ -26,7 +26,7 @@ AGGREGATE_RESULT_MEDIA_TYPE = "application/x-demiflow-aggregate-result-v3"
 
 def terminal_scalar(stream, *, spec, services, schema_ref=None):
     kind = spec.kind
-    if kind not in ('schema', 'columns', 'size_bytes', 'collect_summary'):
+    if kind not in ('schema', 'columns', 'size_bytes'):
         return None
     rows, size, schema = 0, 0, None
     from demiflow.execution.storage.record_schema import RecordSchemas

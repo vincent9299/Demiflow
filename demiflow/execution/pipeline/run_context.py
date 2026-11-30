@@ -512,6 +512,14 @@ class RunContext:
         self.position += 1
         action_id = action_id or "action-" + str(self.position)
         old = self.journal.execution_action(action_id)
+        if old is not None:
+            kind = old['declaration']['kind']
+            arguments = old['declaration'].get('arguments', {})
+            if kind in {'take_batch', 'collect_summary'} or (
+                    kind == 'take_all' and ('max_rows' not in arguments or 'max_bytes' not in arguments)):
+                if old['result'] is None:
+                    raise RecoveryContractError('Cannot resume retired Dataset consumption; start a new run')
+                raise RecoveryContractError('Retired Dataset consumption is available only as an original confirmed result')
         restriction = self.journal.source_binding(action_id + '-state-recovery-restriction')
         if old is not None and old.get('result') is None and restriction is not None:
             raise RecoveryContractError('Cannot resume attempt-only actor state; '

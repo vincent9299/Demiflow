@@ -79,7 +79,7 @@ def test_actual_function_keeps_stage_state_across_worker_parking(tmp_path, worke
         flow = data.from_items([{'i':i} for i in range(8)]).map_async(identity, concurrency=1).map_async(
             counter(path, form), concurrency=1)
         materialized = flow.materialize()
-        assert materialized.take_all() == [{'i':i, 'count':i+1} for i in range(8)]
+        assert materialized.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'i':i, 'count':i+1} for i in range(8)]
         from demiflow.execution.seal.sealed_plans import load_sealed_plan
         bundle = load_sealed_plan(run.ref.directory, 'action-1')
         maps = [node for node in bundle['graph'].nodes if node.kernel.kind == 'AsyncMapOp']
@@ -193,12 +193,12 @@ def test_actual_function_restore_uses_committed_counter_and_no_prefix_reexecutio
                     'checkpoint_interval_ms':60000}) as run, data.local_execution(
                         workers=1,worker_mode='process',partitions=1):
                 reference = run.ref
-                build().take_all()
+                build().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert 0 < captured['count'] < 8
     prefix = [v for v in recorded(path) if v['i'] < captured['count']]
     assert [v['i'] for v in prefix] == list(range(captured['count']))
     with RunContext.resume(reference) as run, data.local_execution(workers=1,worker_mode='process',partitions=1):
-        assert build().take_all() == [{'i':i,'count':i+1} for i in range(8)]
+        assert build().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'i':i,'count':i+1} for i in range(8)]
         assert captured['commit'] in {c['commit_id'] for c in run.journal.execution_commits('action-1')}
     assert [v for v in recorded(path) if v['i'] < captured['count']] == prefix
 
@@ -226,7 +226,7 @@ def test_instances_do_not_mutate_sealed_importable_function_or_other_occurrence(
     with RunContext.start(tmp_path/'run'), data.local_execution(workers=4, worker_mode='thread',partitions=1):
         flow = data.from_items([{'i':i} for i in range(8)]).map_async(
             declared_counter,concurrency=1).map_async(declared_counter,concurrency=1)
-        assert flow.take_all() == [{'i':i,'counts':[i+1,i+1]} for i in range(8)]
+        assert flow.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'i':i,'counts':[i+1,i+1]} for i in range(8)]
     assert declared_counter.__defaults__[0] == before == [0]
 
 
@@ -235,7 +235,7 @@ def test_task_function_keeps_original_batch_boundary_through_parking(tmp_path, f
     callback = counter(tmp_path/'calls',form)
     with RunContext.start(tmp_path/'run',limits={'checkpoint_rows':1,'checkpoint_interval_ms':60000}), data.local_execution(
             workers=1,worker_mode='thread',partitions=1,batch_rows=3):
-        assert [r['count'] for r in data.from_items([{'i':i} for i in range(8)]).map(callback).take_all()] == [1,2,3,1,2,3,1,2]
+        assert [r['count'] for r in data.from_items([{'i':i} for i in range(8)]).map(callback).take_all(max_rows=1_000_000, max_bytes=1024**3)] == [1,2,3,1,2,3,1,2]
 
 
 def test_nonrecoverable_alias_can_run_resident_but_never_silently_park(tmp_path, separate_stages):
@@ -251,11 +251,11 @@ def test_nonrecoverable_alias_can_run_resident_but_never_silently_park(tmp_path,
         return data.from_items([{'i':i} for i in range(3)]).map_async(identity,concurrency=1).map_async(callback,concurrency=1)
     with pytest.raises(DataflowError,match='cannot safely park') as failed:
         with RunContext.start(tmp_path/'small'), data.local_execution(workers=1,worker_mode='thread',partitions=1):
-            build().take_all()
+            build().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert failed.value.code == 'RESOURCE_INFEASIBLE'
     assert not path.exists()
     with RunContext.start(tmp_path/'resident'), data.local_execution(workers=4,worker_mode='thread',partitions=1):
-        assert build().take_all() == [{'i':i,'count':i+1} for i in range(3)]
+        assert build().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'i':i,'count':i+1} for i in range(3)]
     assert path.read_text().splitlines() == ['0','1','2']
 
 
@@ -298,7 +298,7 @@ def test_nested_global_cannot_be_downgraded_by_ordinary_task_declaration(tmp_pat
     assert function_residency_kind(callback) == 'nonrecoverable'
     with pytest.raises(DataflowError,match='cannot safely park'):
         with RunContext.start(tmp_path/'run'), data.local_execution(workers=1,worker_mode='thread',partitions=1):
-            data.from_items([{'i':0}]).map(callback).take_all()
+            data.from_items([{'i':0}]).map(callback).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert namespace['outside'] == []
 
 
@@ -321,7 +321,7 @@ def test_explicit_bound_function_data_is_owned_and_survives_park(tmp_path,form,w
         else:
             options.update({'fn_args':[state]} if form=='args' else {'fn_kwargs':{'state':state}})
             flow=source.map(callback,**options)
-        assert flow.take_all()==[{'i':i,'count':i+1} for i in range(3)]
+        assert flow.take_all(max_rows=1_000_000, max_bytes=1024**3)==[{'i':i,'count':i+1} for i in range(3)]
     assert state==[0]  # The driver declaration is not the active state owner.
 
 
@@ -343,7 +343,7 @@ def test_readonly_task_dependencies_need_no_state_reservation(tmp_path, separate
         assert module.loads('null') is None and path.name
         return row
     with RunContext.start(tmp_path/'run') as run,data.local_execution(workers=1,worker_mode='thread',partitions=1,batch_rows=3):
-        assert data.from_items([{'i':0}]).map(readonly).take_all()==[{'i':0}]
+        assert data.from_items([{'i':0}]).map(readonly).take_all(max_rows=1_000_000, max_bytes=1024**3)==[{'i':0}]
         from demiflow.execution.seal.sealed_plans import load_sealed_plan
         bundle=load_sealed_plan(run.ref.directory,'action-1')
         node=next(n for n in bundle['graph'].nodes if n.kernel.kind=='MapOp')

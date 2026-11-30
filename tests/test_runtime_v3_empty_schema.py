@@ -34,13 +34,13 @@ def test_empty_typed_public_result_keeps_exact_schema(tmp_path, kind, action):
         if action == 'schema':
             actual = ds.schema()
         elif action == 'take_batch':
-            batch = ds.take_batch(3, batch_format='pyarrow')
+            batch = ds.take(3, format='pyarrow')
             assert batch.num_rows == 0
             actual = batch.schema
         else:
             saved = ds.materialize()
             try:
-                assert saved.take_all() == []
+                assert saved.take_all(max_rows=1_000_000, max_bytes=1024**3) == []
                 actual = saved.schema()
             finally:
                 saved.release()
@@ -67,7 +67,7 @@ def test_empty_typed_materialized_same_run_restore_keeps_schema(tmp_path, kind):
         saved = build().materialize()
         try:
             assert saved.schema().equals(expected, check_metadata=True)
-            assert saved.take_batch(3, batch_format='pyarrow').schema.equals(expected, check_metadata=True)
+            assert saved.take(3, format='pyarrow').schema.equals(expected, check_metadata=True)
             assert run.journal.execution_commits('action-1') == commits
         finally:
             saved.release()
@@ -107,7 +107,7 @@ def test_filter_projection_keeps_declared_empty_types_and_field_order(tmp_path):
         ds = data.from_arrow(table).filter(lambda row: False).drop_columns(['discard']).rename_columns(
             {'text': 'body'}).select_columns(['body', 'id'])
         assert ds.schema().equals(expected, check_metadata=True)
-        result = ds.take_batch(batch_format='pyarrow')
+        result = ds.take(format='pyarrow')
         assert result.num_rows == 0 and result.schema.equals(expected, check_metadata=True)
 
 
@@ -160,4 +160,4 @@ def test_heterogeneous_inputs_remain_valid_row_collections(composition):
     with data.local_execution():
         ds = data.from_arrow([first, second]) if composition == 'blocks' else data.from_arrow(first).union(
             data.from_arrow(second))
-        assert sorted(ds.take_all(), key=lambda row: str(row['value'])) == [{'value': 1}, {'value': 'x'}]
+        assert sorted(ds.take_all(max_rows=1_000_000, max_bytes=1024**3), key=lambda row: str(row['value'])) == [{'value': 1}, {'value': 'x'}]

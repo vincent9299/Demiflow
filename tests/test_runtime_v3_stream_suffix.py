@@ -139,13 +139,13 @@ def test_nonfinal_live_checkpoint_cannot_recreate_retired_attempt(tmp_path, monk
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowCheckpointCoordinator, 'commit', interrupt)
-                pipeline().take_all()
+                pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
     before = events.read_text()
     assert len(committed) == 1 and not committed[0].cut.final
     assert 0 < len(before.splitlines()) < 8
     with pytest.raises(DataflowError,match='no final ACKed result'):
         with RunContext.resume(ref), data.local_execution(workers=2):
-            pipeline().take_all()
+            pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert events.read_text() == before
 
 
@@ -157,7 +157,7 @@ def test_shared_prepend_has_four_real_workers_one_source_and_original_ports(tmp_
         return row
     with RunContext.start(tmp_path/'run',limits={'checkpoint_rows':2,'timeout_s':15}), data.local_execution(workers=4):
         source = data.from_items([{'n':n} for n in range(1,5)]).map(once)
-        assert source.prepend(source.limit(3),max_rows=3).take_all() == [{'n':n} for n in (1,2,3,1,2,3,4)]
+        assert source.prepend(source.limit(3),max_rows=3).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n':n} for n in (1,2,3,1,2,3,4)]
     graph, physical = plans[0]
     assert len(physical.stages) == len(allocations) == 4
     assert seen.read_text().splitlines() == ['1','2','3','4']
@@ -181,13 +181,13 @@ def test_completed_live_result_still_rejects_actual_code_drift(tmp_path, monkeyp
     with pytest.raises(Finished):
         with RunContext.start(tmp_path/'run') as run,data.local_execution(workers=2):
             ref=run.ref
-            assert pipeline().take_all()==[{'n':0}]
+            assert pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)==[{'n':0}]
             raise Finished()
     before=len(allocations)
     callback.__code__=(lambda row: {'n':99}).__code__
     with pytest.raises((DataflowError,RecoveryContractError),match='pin|identity|declaration|changed|differ|mismatch'):
         with RunContext.resume(ref),data.local_execution(workers=2):
-            pipeline().take_all()
+            pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(allocations)==before
 
 
@@ -278,7 +278,7 @@ def test_unfused_independent_workers_keep_summed_grants(tmp_path, monkeypatch):
     monkeypatch.setattr(action_limits, 'resolve_runtime_policy', unfused)
     plans, allocations = _capture(monkeypatch)
     with RunContext.start(tmp_path/'run') as run, data.local_execution(workers=3):
-        assert data.from_items([{'n':0},{'n':1}]).map(lambda r: {'n':r['n']+1}).take_all() == [{'n':1},{'n':2}]
+        assert data.from_items([{'n':0},{'n':1}]).map(lambda r: {'n':r['n']+1}).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n':1},{'n':2}]
     graph, physical = plans[0]
     originals = partition_stages(graph, policy=physical.policy, bounds=physical.bounds)
     assert len(originals) == len(physical.stages) == len(allocations) == 3

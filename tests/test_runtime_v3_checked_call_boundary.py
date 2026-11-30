@@ -50,7 +50,7 @@ def test_original_actor_state_owner_is_closed_after_output_rejection(tmp_path):
             with open(self.marker,'a') as f:f.write('close\n')
     ds=checked(data.from_items([{'x':1}]).map_async(Actor,concurrency=1))
     with pytest.raises(RuntimeContractError,match='expected int'):
-        with RunContext.start(tmp_path/'run'),data.local_execution(workers=4):ds.take_all()
+        with RunContext.start(tmp_path/'run'),data.local_execution(workers=4):ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert Path(marker).read_text().splitlines()==['start','close']
 
 
@@ -58,5 +58,5 @@ def test_checked_bound_call_arguments_and_unchecked_compatibility(tmp_path):
     def adjusted(row,amount=1):return {'x':row['x']+amount}
     ds=checked(data.from_items([{'x':1}]).map(adjusted,fn_kwargs={'amount':2}))
     with RunContext.start(tmp_path/'run'),data.local_execution(workers=4):
-        assert ds.take_all()==[{'x':3}]
-        assert data.from_items([{'x':1}]).map(lambda row:{'x':'allowed-without-a-contract'}).take_all()==[{'x':'allowed-without-a-contract'}]
+        assert ds.take_all(max_rows=1_000_000, max_bytes=1024**3)==[{'x':3}]
+        assert data.from_items([{'x':1}]).map(lambda row:{'x':'allowed-without-a-contract'}).take_all(max_rows=1_000_000, max_bytes=1024**3)==[{'x':'allowed-without-a-contract'}]

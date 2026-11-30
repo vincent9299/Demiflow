@@ -112,7 +112,7 @@ def run_collect(root, family, window=None):
                 "max_batch_bytes": 2 * 1024**2,
             },
         ) as run:
-            result = collect_graph(root, family).materialize().take_all()
+            result = collect_graph(root, family).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
             return result, run.ref
     finally:
         protocol.fault_point = original
@@ -310,7 +310,7 @@ def run_batch(root, window=None):
     protocol.fault_point = fault
     try:
         with scope(directory, {"max_row_bytes": 4096, "max_batch_bytes": 8192}) as run:
-            result = batch_graph().take_all()
+            result = batch_graph().take_all(max_rows=1_000_000, max_bytes=1024**3)
             return result, run.ref
     finally:
         protocol.fault_point = original
@@ -388,7 +388,7 @@ def test_fixed_batch_empty_and_short_eof_commit_exact_source(tmp_path, count):
             data.from_items([{"id": i} for i in range(count)])
             .batch_map(fixed_batch, max_batch=7, concurrency=1)
             .materialize()
-            .take_all()
+            .take_all(max_rows=1_000_000, max_bytes=1024**3)
         )
     assert result == ([{"id": 0, "group_start": 0, "group_size": 1}] if count else [])
     facts = RunJournal(tmp_path / "run").execution_commits("action-1")

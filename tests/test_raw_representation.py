@@ -44,7 +44,7 @@ def test_server_content_encoding_does_not_decode_the_raw_representation(tmp_path
         row,=data.from_items([{'request':{'uri':'http://127.0.0.1:'+str(server.server_port),
             'expected_size':len(encoded),'expected_sha256':hashlib.sha256(encoded).hexdigest()}}]).fetch(
                 store=LocalObjectStore(tmp_path/'objects'),concurrency=1,
-                policy=FetchPolicy(max_object_bytes=65536,http=HttpSource(allow_private=True))).take_all()
+                policy=FetchPolicy(max_object_bytes=65536,http=HttpSource(allow_private=True))).take_all(max_rows=1_000_000, max_bytes=1024**3)
         result=row['result']
         assert headers==['identity'] and result['status']=='ok' and result['size_bytes']==len(encoded)
         assert result['source']['content_encoding']=='gzip'

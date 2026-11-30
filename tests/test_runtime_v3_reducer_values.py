@@ -149,7 +149,7 @@ def test_original_list_scalar_dict_outputs_and_map_inputs(provider, tmp_path):
                 if mapped:
                     flow = flow.map(_box, fn_kwargs={'expected_tree': str(ROOT)})
                 want = ([{'type': type(v).__name__, 'value': v} for v in expected] if mapped else expected)
-                _assert_rows(flow.take_all(), want)
+                _assert_rows(flow.take_all(max_rows=1_000_000, max_bytes=1024**3), want)
                 assert load_sealed_plan(run.directory, 'action-1')['physical'].policy.provider == provider
                 assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
         assert initial == ({'values': []} if name == 'dict' else [] if name == 'list' else 0)
@@ -161,11 +161,11 @@ def test_typed_values_materialize_read_and_map_without_aliases(provider, tmp_pat
     with RunContext.start(tmp_path / 'run', limits=LIMITS):
         saved = _typed_flow(calls).materialize()
         try:
-            first = saved.take_all()
+            first = saved.take_all(max_rows=1_000_000, max_bytes=1024**3)
             _assert_rows(first, expected)
             first[0].append('caller mutation')
-            _assert_rows(saved.take_all(), expected)
-            _assert_rows(saved.map(_box, fn_kwargs={'expected_tree': str(ROOT)}).take_all(),
+            _assert_rows(saved.take_all(max_rows=1_000_000, max_bytes=1024**3), expected)
+            _assert_rows(saved.map(_box, fn_kwargs={'expected_tree': str(ROOT)}).take_all(max_rows=1_000_000, max_bytes=1024**3),
                           [{'type': 'list', 'value': v} for v in expected])
         finally:
             saved.release()
@@ -176,7 +176,7 @@ def test_false_zero_empty_values_are_outputs_and_only_none_drops(provider, tmp_p
     values = [False, 0, [], {}, (), b'', '', None]
     with RunContext.start(tmp_path / 'run', limits=LIMITS):
         flow = data.from_items([{'k': i, 'value': value} for i, value in enumerate(values)])
-        _assert_rows(flow.reduce_by_key('k', lambda state, row: row['value']).take_all(), values[:-1])
+        _assert_rows(flow.reduce_by_key('k', lambda state, row: row['value']).take_all(max_rows=1_000_000, max_bytes=1024**3), values[:-1])
 
 
 @pytest.mark.parametrize('reverse', [False, True])
@@ -193,8 +193,8 @@ def test_mixed_values_do_not_invent_table_columns(provider, tmp_path, reverse):
         assert saved.schema(fetch_if_missing=False) is None
         assert saved.columns(fetch_if_missing=False) is None
         with RunContext.start(tmp_path / 'read', limits=LIMITS):
-            _assert_rows(saved.take_all(), values)
-            _assert_rows(saved.map(_box, fn_kwargs={'expected_tree': str(ROOT)}).take_all(),
+            _assert_rows(saved.take_all(max_rows=1_000_000, max_bytes=1024**3), values)
+            _assert_rows(saved.map(_box, fn_kwargs={'expected_tree': str(ROOT)}).take_all(max_rows=1_000_000, max_bytes=1024**3),
                          [{'type': type(v).__name__, 'value': v} for v in values])
         for kind in ('schema', 'columns'):
             with pytest.raises(DataflowError, match='requires mapping rows'):
@@ -211,7 +211,7 @@ def test_relational_region_keeps_nonmapping_reducer_result(provider, tmp_path):
         joined = left.join(data.from_items([{'k': 1, 'r': 2}]), on='k').join(
             data.from_items([{'k': 1, 'z': 4}]), on='k')
         _assert_rows(joined.reduce_by_key('k', _fold_list, initial=[],
-            fn_kwargs={'expected_tree': str(ROOT)}).take_all(), [[3, 5]])
+            fn_kwargs={'expected_tree': str(ROOT)}).take_all(max_rows=1_000_000, max_bytes=1024**3), [[3, 5]])
         physical = load_sealed_plan(run.directory, 'action-1')['physical']
         assert any(stage.stage_id.startswith('relational-v1-') for stage in physical.stages)
 
@@ -227,7 +227,7 @@ def test_final_original_ack_replays_values_without_workers_or_reducer(provider, 
     with pytest.raises(InterruptedAfterAck):
         with RunContext.start(tmp_path / 'run', limits=LIMITS) as run:
             reference = run.ref
-            _assert_rows(_typed_flow(calls).take_all(), expected)
+            _assert_rows(_typed_flow(calls).take_all(max_rows=1_000_000, max_bytes=1024**3), expected)
             original = run.journal.execution_commits('action-1')
             call_log = calls.read_bytes()
             assert original and all(fact['status'] == 'acked' for fact in original)
@@ -236,7 +236,7 @@ def test_final_original_ack_replays_values_without_workers_or_reducer(provider, 
         raise AssertionError('final ACK replay must not launch a worker')
     monkeypatch.setattr(DataflowExecution, '_prepare_launch', forbidden)
     with RunContext.resume(reference) as run:
-        _assert_rows(_typed_flow(calls).take_all(), expected)
+        _assert_rows(_typed_flow(calls).take_all(max_rows=1_000_000, max_bytes=1024**3), expected)
         assert run.journal.execution_commits('action-1') == original
     assert calls.read_bytes() == call_log
 
@@ -272,7 +272,7 @@ def test_materialized_reducer_values_resume_original_nonfinal_ack(provider, tmp_
                 reference = run.ref
                 with monkeypatch.context() as patch:
                     patch.setattr(DataflowCheckpointCoordinator, 'commit', interrupted)
-                    saved.filter(_slow_keep).take_all()
+                    saved.filter(_slow_keep).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(prefixes) == 1 and 0 < prefixes[0] < len(expected)
         with RunContext.resume(reference) as run:
             before = run.journal.execution_commits('action-1')
@@ -281,7 +281,7 @@ def test_materialized_reducer_values_resume_original_nonfinal_ack(provider, tmp_
             assert not original['cut']['final']
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowCheckpointCoordinator, 'commit', interrupted)
-                _assert_rows(saved.filter(_slow_keep).take_all(), expected)
+                _assert_rows(saved.filter(_slow_keep).take_all(max_rows=1_000_000, max_bytes=1024**3), expected)
             after = run.journal.execution_commits('action-1')
             assert after[:len(before)] == before
             assert StateArtifacts(run).read(after[-1]['prepared']['state']['dataflow-cut-v3'])['cut']['final']
@@ -299,7 +299,7 @@ def test_reducer_value_limits_reject_without_committed_output(tmp_path, bound):
         with RunContext.start(tmp_path / 'run', limits=limits) as run, data.local_execution(workers=1):
             data.from_items([{'k': 1}]).reduce_by_key('k', _oversized_value,
                 fn_kwargs={'calls': str(tmp_path / 'calls'),
-                           'width': 16000 if bound == 'state' else 6000}).take_all()
+                           'width': 16000 if bound == 'state' else 6000}).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert failure.value.code == 'BUDGET_EXCEEDED'
     assert any(message in str(failure.value) for message in (
         ('reducer state', 'Reducer retained objects') if bound == 'state' else

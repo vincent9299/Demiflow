@@ -37,7 +37,7 @@ def evaluate(ctx, tmp_path, images=()):
         .map_prompt_async('author', config=parse_prompt_pack(PACK), options={'offline_dir':str(tmp_path)}, max_requests=0, inputs=['task', 'images'],
                           output='answer', call_output='call', error_output='error')
         .map(lambda row: {**row, 'applied': True})
-        .map_async(lambda row: row).take_all())
+        .map_async(lambda row: row).take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert rows[0]['applied']
     return rows[0]
 
@@ -116,7 +116,7 @@ def test_sync_map_after_async_preserves_arguments_and_failure_boundary(tmp_path)
     (data.from_items([{'value': 2}]).map_async(lambda row: row)
         .map(add, fn_args=[3], fn_kwargs={'suffix': 'mapped'})
         .write_lance(str(target)))
-    actual = data.read_lance(str(target)).take_all()
+    actual = data.read_lance(str(target)).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert actual == [{'value': 5, 'label': 'mapped'}]
     def fail(row):
         raise ValueError('business validation failed')

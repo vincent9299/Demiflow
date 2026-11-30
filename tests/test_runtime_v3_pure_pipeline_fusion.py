@@ -124,11 +124,11 @@ def test_resume_uses_original_unfused_seal_instead_of_new_automatic_layout(tmp_p
         with monkeypatch.context() as patch:
             patch.setattr(dataflow_fusion,'fuse_single_worker_pipeline',previous_layout)
             patch.setattr(DataflowCheckpointCoordinator,'commit',interrupt)
-            simple().take_all()
+            simple().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(plans[0][1].stages)==2
     with RunContext.resume(ref) as resumed,data.local_execution(workers=4):
         before=resumed.journal.execution_commits('action-1')
-        assert simple().take_all()==[{'v':4},{'v':10},{'v':16}]
+        assert simple().take_all(max_rows=1_000_000, max_bytes=1024**3)==[{'v':4},{'v':10},{'v':16}]
         after=resumed.journal.execution_commits('action-1')
         assert after[:len(before)]==before and all(x['status']=='acked' for x in after)
     assert plans[-1][1]==plans[0][1]

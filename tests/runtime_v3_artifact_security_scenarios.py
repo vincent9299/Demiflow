@@ -329,7 +329,7 @@ def artifact_security(fx, fault=None):
             patch.object(dataflow_module, 'lower_action', lower), \
             patch.object(builtins, 'open', read_observer(builtins.open)), \
             patch.object(io, 'open', read_observer(io.open)):
-        output = data.from_items([{'value':i,'payload':'x'*98304} for i in (1,2)]).map(_summarize).take_all()
+        output = data.from_items([{'value':i,'payload':'x'*98304} for i in (1,2)]).map(_summarize).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(executions) == 1
     execution = executions[0]
     cases['oversized_bootstrap'] = _bootstrap_attack(root)

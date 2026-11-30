@@ -166,7 +166,7 @@ def producer_loss(fx):
             with RunContext.start(root/'run',limits=limits) as run:
                 reference, first_fence = run.ref, run.fence
                 with patch.object(DataflowExecution, '_advance_cut', advance):
-                    pipeline().take_all()
+                    pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
         except DataflowError as error:
             failure = {'type':type(error).__name__,'code':error.code,'message':str(error)}
         assert lost and failure and failure['code'] == 'UNKNOWN_EFFECT', (lost,failure)
@@ -183,7 +183,7 @@ def producer_loss(fx):
         assert cached_files, 'must remove an actual dead-worker code cache'
         with RunContext.resume(reference) as resumed:
             assert resumed.fence != first_fence and resumed.attempt == lost['first_attempt']+1
-            output = pipeline().take_all()
+            output = pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
             after = resumed.journal.execution_commits('action-1')
             assert after[:len(before)] == before and after[-1]['status'] == 'acked'
             assert sorted(row['id'] for row in output) == list(range(12))
@@ -280,7 +280,7 @@ def unknown_model_owner_loss(fx, kind):
                 'checkpoint_rows':1,'checkpoint_interval_ms':60000}) as run:
                 reference, original_fence, original_attempt = run.ref,run.fence,run.attempt
                 with patch.object(DataflowExecution,'_launch_phase',launched):
-                    _model_pipeline(kind).take_all()
+                    _model_pipeline(kind).take_all(max_rows=1_000_000, max_bytes=1024**3)
         except Exception as error:
             first_errors.append({'type':type(error).__name__,'code':getattr(error,'code',None),'message':str(error)})
         assert not errors, errors
@@ -293,7 +293,7 @@ def unknown_model_owner_loss(fx, kind):
         try:
             with RunContext.resume(reference) as resumed:
                 assert resumed.attempt==original_attempt+1 and resumed.fence!=original_fence
-                _model_pipeline(kind).take_all()
+                _model_pipeline(kind).take_all(max_rows=1_000_000, max_bytes=1024**3)
         except Exception as error:
             resumed_error = {'type':type(error).__name__,'message':str(error)}
         assert resumed_error and resumed_error['type']=='UncertainPromptCall', resumed_error

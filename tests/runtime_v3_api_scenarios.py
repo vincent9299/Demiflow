@@ -137,7 +137,7 @@ def _cases(source):
     def neg(name, api, group, run, error=(ValueError, TypeError), match=None, execution=False):
         cases.append(Case(name, (api,), group, run, error, match, execution, 'negative'))
     def take(ds):
-        return _same(ROWS, ds.take_all())
+        return _same(ROWS, ds.take_all(max_rows=1_000_000, max_bytes=1024**3))
     pos('literal-items', 'from_items,Dataset.take_all', 'sources', lambda r: take(data.from_items(ROWS)), 'list dicts; order and duplicate multiplicity')
     pos('literal-python-types', 'from_items,Dataset.map,Dataset.take_all', 'sources', _literal_types, 'tuple/list/bytes/-0.0 preserved through actual worker')
     pos('iterator-factory', 'from_iter,Dataset.iter_rows', 'sources', lambda r: _same(ROWS, list(data.from_iter(_iterate).iter_rows())), 'zero-arg reusable factory')
@@ -149,28 +149,28 @@ def _cases(source):
         neg('bad-'+name, name, 'sources', lambda r,n=name,a=arg: getattr(data,n)(a), (TypeError,DataflowError), 'requires')
     neg('negative-range', 'range', 'sources', lambda r: data.range(-1), match='non-negative')
     for name, suffix in [('read_json','jsonl'), ('read_csv','csv'), ('read_parquet','parquet')]:
-        pos(name, name, 'readers', lambda r,n=name,s=suffix: _same([{k:str(v) for k,v in row.items()} for row in ROWS] if n=='read_csv' else ROWS,getattr(data,n)(str(source/('rows.'+s))).take_all()), 'local file')
+        pos(name, name, 'readers', lambda r,n=name,s=suffix: _same([{k:str(v) for k,v in row.items()} for row in ROWS] if n=='read_csv' else ROWS,getattr(data,n)(str(source/('rows.'+s))).take_all(max_rows=1_000_000, max_bytes=1024**3)), 'local file')
         neg('empty-'+name, name, 'readers', lambda r,n=name:getattr(data,n)([]), match='at least one path')
     pos('read-lance-version', 'read_lance', 'readers', lambda r: take(data.read_lance(str(source/'rows.lance'),version=1,batch_size=1)), 'pinned version; bounded batches')
     neg('lance-bad-version','read_lance','readers',lambda r:data.read_lance(str(source/'rows.lance'),version=0), match='version')
     pos('sql-sqlite','read_sql','readers', lambda r: take(data.read_sql('SELECT id,k,v FROM rows ORDER BY rowid', partial(_sql_connect,str(source/'input.sqlite')))), 'read-only SELECT over owned SQLite input')
-    neg('sql-invalid-query','read_sql','readers',lambda r:data.read_sql('SELECT invalid_column FROM rows',partial(_sql_connect,str(source/'input.sqlite'))).take_all(),(Exception,), 'invalid_column', execution=True)
+    neg('sql-invalid-query','read_sql','readers',lambda r:data.read_sql('SELECT invalid_column FROM rows',partial(_sql_connect,str(source/'input.sqlite'))).take_all(max_rows=1_000_000, max_bytes=1024**3),(Exception,), 'invalid_column', execution=True)
     pos('datasource','read_datasource','readers',lambda r:take(data.read_datasource(OwnedSource())), 'real user Datasource/ReadTask')
     neg('datasource-unsupported-option','read_datasource','readers',lambda r:data.read_datasource(OwnedSource(),magic=1),match='unsupported')
-    pos('text-empty-lines','read_text','readers',lambda r:_same([{'text':'first'},{'text':''},{'text':'last'}],data.read_text(str(source/'lines.txt'),drop_empty_lines=False).take_all()), 'drop_empty_lines=False')
-    pos('binary','read_binary_files','readers',lambda r:_same([{'bytes':b'\x00binary\xff'}],data.read_binary_files(str(source/'binary.bin')).take_all()), 'binary bytes')
+    pos('text-empty-lines','read_text','readers',lambda r:_same([{'text':'first'},{'text':''},{'text':'last'}],data.read_text(str(source/'lines.txt'),drop_empty_lines=False).take_all(max_rows=1_000_000, max_bytes=1024**3)), 'drop_empty_lines=False')
+    pos('binary','read_binary_files','readers',lambda r:_same([{'bytes':b'\x00binary\xff'}],data.read_binary_files(str(source/'binary.bin')).take_all(max_rows=1_000_000, max_bytes=1024**3)), 'binary bytes')
     pos('image','read_images','readers',lambda r:_image_read(source), 'RGB 2x1; ndarray pixel values')
     pos('records-provenance','read_records','readers',lambda r:_record_read(source), 'bad JSON retained with line provenance')
     for name in ('read_text','read_binary_files','read_images'):
         neg('empty-'+name,name,'readers',lambda r,n=name:getattr(data,n)([]),match='at least one path')
     neg('empty-read-records','read_records','readers',lambda r:data.read_records([]),match='requires paths')
-    pos('map-bindings','Dataset.map','transforms',lambda r:_same([{'id':x['id'],'k':x['k'],'v':x['v'],'out':x['v']*2} for x in ROWS],_ds().map(lambda value,factor:value*factor,inputs={'value':'v'},output='out',fn_kwargs={'factor':2}).take_all()), 'inputs/output/fn_kwargs')
-    pos('flat-map','Dataset.flat_map','transforms',lambda r:_same([x for row in ROWS for x in (row,row)],_ds().flat_map(_flat).take_all()), 'duplicate expansion')
-    pos('map-async','Dataset.map_async','transforms',lambda r:_same([_inc(x) for x in ROWS],_ds().map_async(_ainc,concurrency=1).take_all()), 'async callable')
-    pos('batch-map','Dataset.batch_map','transforms',lambda r:_same([_inc(x) for x in ROWS],_ds().batch_map(_abatch,max_batch=2,concurrency=1).take_all()), 'bounded async batches and final partial batch')
-    pos('map-batches-arrow','Dataset.map_batches','transforms',lambda r:_same([_inc(x) for x in ROWS],_ds().map_batches(_arrow_batch,batch_size=2,batch_format='pyarrow').take_all()), 'Arrow format; final partial batch')
-    pos('projection-filter','Dataset.filter,Dataset.select_columns,Dataset.drop_columns,Dataset.rename_columns,Dataset.limit','transforms',lambda r:_same([{'value':3}],_ds().filter(_filter).select_columns(['id','v']).drop_columns('id').rename_columns({'v':'value'}).limit(1).take_all()), 'predicate, projection, rename mapping, early limit')
-    pos('add-column','Dataset.add_column','transforms',lambda r:_same([{**x,'twice':x['v']*2} for x in ROWS],_ds().add_column('twice',_column).take_all()), 'pandas batch column')
+    pos('map-bindings','Dataset.map','transforms',lambda r:_same([{'id':x['id'],'k':x['k'],'v':x['v'],'out':x['v']*2} for x in ROWS],_ds().map(lambda value,factor:value*factor,inputs={'value':'v'},output='out',fn_kwargs={'factor':2}).take_all(max_rows=1_000_000, max_bytes=1024**3)), 'inputs/output/fn_kwargs')
+    pos('flat-map','Dataset.flat_map','transforms',lambda r:_same([x for row in ROWS for x in (row,row)],_ds().flat_map(_flat).take_all(max_rows=1_000_000, max_bytes=1024**3)), 'duplicate expansion')
+    pos('map-async','Dataset.map_async','transforms',lambda r:_same([_inc(x) for x in ROWS],_ds().map_async(_ainc,concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)), 'async callable')
+    pos('batch-map','Dataset.batch_map','transforms',lambda r:_same([_inc(x) for x in ROWS],_ds().batch_map(_abatch,max_batch=2,concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)), 'bounded async batches and final partial batch')
+    pos('map-batches-arrow','Dataset.map_batches','transforms',lambda r:_same([_inc(x) for x in ROWS],_ds().map_batches(_arrow_batch,batch_size=2,batch_format='pyarrow').take_all(max_rows=1_000_000, max_bytes=1024**3)), 'Arrow format; final partial batch')
+    pos('projection-filter','Dataset.filter,Dataset.select_columns,Dataset.drop_columns,Dataset.rename_columns,Dataset.limit','transforms',lambda r:_same([{'value':3}],_ds().filter(_filter).select_columns(['id','v']).drop_columns('id').rename_columns({'v':'value'}).limit(1).take_all(max_rows=1_000_000, max_bytes=1024**3)), 'predicate, projection, rename mapping, early limit')
+    pos('add-column','Dataset.add_column','transforms',lambda r:_same([{**x,'twice':x['v']*2} for x in ROWS],_ds().add_column('twice',_column).take_all(max_rows=1_000_000, max_bytes=1024**3)), 'pandas batch column')
     pos('random-sample-full','Dataset.random_sample','transforms',lambda r:take(_ds().random_sample(1.,seed=5)), 'fraction 1 preserves all duplicates')
     for name in ('map','flat_map','filter'):
         neg('not-callable-'+name,'Dataset.'+name,'transforms',lambda r,n=name:getattr(_ds(),n)(None),match='callable')
@@ -181,15 +181,15 @@ def _cases(source):
         neg('invalid-'+name,'Dataset.'+name,'transforms',lambda r,n=name,a=arg:getattr(_ds(),n)(a))
     neg('add-empty-column','Dataset.add_column','transforms',lambda r:_ds().add_column('',_column),match='non-empty')
     neg('sample-invalid-fraction','Dataset.random_sample','transforms',lambda r:_ds().random_sample(2),match='fraction')
-    pos('sort-multiple','Dataset.sort','relations',lambda r:_same(sorted(ROWS,key=lambda x:(x['k'],-x['v'])),_ds().sort(['k','v'],descending=[False,True]).take_all()), 'multiple keys and per-key descending')
-    pos('union','Dataset.union','relations',lambda r:_same(ROWS+ROWS,_ds().union(_ds()).take_all(),ordered=False), 'bag union preserves duplicates')
+    pos('sort-multiple','Dataset.sort','relations',lambda r:_same(sorted(ROWS,key=lambda x:(x['k'],-x['v'])),_ds().sort(['k','v'],descending=[False,True]).take_all(max_rows=1_000_000, max_bytes=1024**3)), 'multiple keys and per-key descending')
+    pos('union','Dataset.union','relations',lambda r:_same(ROWS+ROWS,_ds().union(_ds()).take_all(max_rows=1_000_000, max_bytes=1024**3),ordered=False), 'bag union preserves duplicates')
     pos('join-duplicate','Dataset.join','relations',lambda r:_join_case(), 'duplicate keys multiply; suffix; no order guarantee')
-    pos('reduce-ordered','Dataset.reduce_by_key','relations',lambda r:_same([{'k':'a','v':12},{'k':'b','v':10}],_ds().reduce_by_key('k',_reduce,fn_kwargs={'factor':2}).sort('k').take_all()), 'fn_kwargs and initial None; non-associative row fold')
+    pos('reduce-ordered','Dataset.reduce_by_key','relations',lambda r:_same([{'k':'a','v':12},{'k':'b','v':10}],_ds().reduce_by_key('k',_reduce,fn_kwargs={'factor':2}).sort('k').take_all(max_rows=1_000_000, max_bytes=1024**3)), 'fn_kwargs and initial None; non-associative row fold')
     pos('group-complete','Dataset.group_batches','relations',lambda r:_groups(), 'group_index/group_last; bounded max_rows')
-    pos('exclude-pinned','Dataset.exclude_keys','relations',lambda r:_same([ROWS[0]],data.read_lance(str(source/'rows.lance'),version=1).exclude_keys(data.from_items([{'k':'a'}]),on='k').take_all()), 'untransformed fixed Lance source; anti keys')
-    pos('repartition','Dataset.repartition','relations',lambda r:_same(ROWS,_ds().repartition(num_blocks=2,shuffle=True,keys=['k']).take_all(),ordered=False), 'key shuffle; bag semantics')
-    pos('shuffle','Dataset.random_shuffle','relations',lambda r:_same(ROWS,_ds().random_shuffle(seed=11,num_blocks=2).take_all(),ordered=False), 'seed and output partitions')
-    pos('block-randomize','Dataset.randomize_block_order','relations',lambda r:_same(ROWS,_ds().randomize_block_order(seed=11).take_all(),ordered=False), 'block order does not lose rows')
+    pos('exclude-pinned','Dataset.exclude_keys','relations',lambda r:_same([ROWS[0]],data.read_lance(str(source/'rows.lance'),version=1).exclude_keys(data.from_items([{'k':'a'}]),on='k').take_all(max_rows=1_000_000, max_bytes=1024**3)), 'untransformed fixed Lance source; anti keys')
+    pos('repartition','Dataset.repartition','relations',lambda r:_same(ROWS,_ds().repartition(num_blocks=2,shuffle=True,keys=['k']).take_all(max_rows=1_000_000, max_bytes=1024**3),ordered=False), 'key shuffle; bag semantics')
+    pos('shuffle','Dataset.random_shuffle','relations',lambda r:_same(ROWS,_ds().random_shuffle(seed=11,num_blocks=2).take_all(max_rows=1_000_000, max_bytes=1024**3),ordered=False), 'seed and output partitions')
+    pos('block-randomize','Dataset.randomize_block_order','relations',lambda r:_same(ROWS,_ds().randomize_block_order(seed=11).take_all(max_rows=1_000_000, max_bytes=1024**3),ordered=False), 'block order does not lose rows')
     neg('sort-direction-arity','Dataset.sort','relations',lambda r:_ds().sort(['id','v'],descending=[True]),match='one bool per key')
     neg('union-not-dataset','Dataset.union','relations',lambda r:_ds().union(1))
     neg('join-invalid-how','Dataset.join','relations',lambda r:_ds().join(_ds(),on='id',how='invalid'))
@@ -200,26 +200,29 @@ def _cases(source):
     neg('shuffle-invalid-seed','Dataset.random_shuffle','relations',lambda r:_ds().random_shuffle(seed=True),match='seed')
     neg('block-order-invalid-seed','Dataset.randomize_block_order','relations',lambda r:_ds().randomize_block_order(seed=True),match='seed')
     pos('take-bound','Dataset.take','terminals',lambda r:_same(ROWS[:2],_ds().take(2)), 'bounded take')
-    pos('take-batch-arrow','Dataset.take_batch','terminals',lambda r:_same(ROWS[:2],_ds().take_batch(2,batch_format='pyarrow').to_pylist()), 'Arrow batch result')
+    pos('take-formatted-arrow','Dataset.take','terminals',lambda r:_same(ROWS[:2],_ds().take(2,format='pyarrow').to_pylist()), 'Arrow batch result')
     pos('iter-batches','Dataset.iter_batches','terminals',lambda r:_iter_batches(), 'batch_size 2; drop_last true/false')
     pos('require-columns','Dataset.require_columns','terminals',lambda r:_same(None,_ds().require_columns(['id','k','v'])), 'exact schema prerequisite')
-    pos('count-duplicates','Dataset.count','terminals',lambda r:_same(3,_ds().count()), 'count retains duplicate multiplicity')
-    pos('summary','Dataset.collect_summary','terminals',lambda r:_same(ROWS,_ds().collect_summary(max_rows=3,max_bytes=4096)), 'explicit row and byte budgets')
+    pos('count-duplicates','Dataset.count','terminals',lambda r:_same([{'count':3}],_ds().count().take(1)), 'count retains duplicate multiplicity')
+    pos('bounded-collection','Dataset.take_all','terminals',lambda r:_same(ROWS,_ds().take_all(max_rows=3,max_bytes=65536)), 'explicit row and resident byte budgets')
     pos('schema-columns-size','Dataset.schema,Dataset.columns,Dataset.size_bytes','terminals',lambda r:_schema(), 'schema names/types; actual encoded bytes')
     pos('materialized-lifecycle','Dataset.materialize,MaterializedDataset.num_blocks,MaterializedDataset.release','terminals',lambda r:_materialized(), 'current-run durable materialization; pin release and use-after-release rejection')
     pos('diagnostics','Dataset.stats,Dataset.execution_metadata','terminals',lambda r:_diagnostics(), 'real completed action diagnostic observation')
     from demiflow.data.aggregate import Sum, Count
-    pos('aggregate','Dataset.aggregate','terminals',lambda r:_same({'sum(v)':11,'count()':3},_ds().aggregate(Sum('v'),Count())), 'multiple named aggregates')
+    pos('aggregate','Dataset.aggregate','terminals',lambda r:_same([{'sum(v)':11,'count()':3}],_ds().aggregate(Sum('v'),Count()).take(1)), 'multiple named aggregates')
     for name,want in [('sum',11),('min',3),('max',5),('mean',11/3),('std',math.sqrt(4/3))]:
-        pos('aggregate-'+name,'Dataset.'+name,'terminals',lambda r,n=name,w=want:_numeric(w,getattr(_ds(),n)('v')), 'scalar column wrapper executes aggregate action')
-        neg('bad-column-'+name,'Dataset.'+name,'terminals',lambda r,n=name:getattr(_ds(),n)('missing'),(Exception,),'missing', execution=True)
+        pos('aggregate-'+name,'Dataset.'+name,'terminals',lambda r,n=name,w=want:_numeric(w,getattr(_ds(),n)('v').take(1)[0][n+'(v)']), 'lazy column aggregate returns one row')
+        neg('bad-column-'+name,'Dataset.'+name,'terminals',lambda r,n=name:getattr(_ds(),n)('missing').take(1),(Exception,),'missing', execution=True)
     neg('negative-take','Dataset.take','terminals',lambda r:_ds().take(-1),match='non-negative')
-    neg('take-all-overflow','Dataset.take_all','terminals',lambda r:_ds().take_all(limit=2),match='limit',execution=True)
-    neg('batch-bad-format','Dataset.take_batch','terminals',lambda r:_ds().take_batch(batch_format='invalid'),match='batch_format')
+    neg('take-all-overflow','Dataset.take_all','terminals',lambda r:_ds().take_all(max_rows=2, max_bytes=1024**3),match='limit',execution=True)
+    neg('take-bad-format','Dataset.take','terminals',lambda r:_ds().take(format='invalid'),match='format')
     neg('iter-bad-batch','Dataset.iter_batches','terminals',lambda r:list(_ds().iter_batches(batch_size=0)),match='batch_size')
     neg('require-missing-column','Dataset.require_columns','terminals',lambda r:_ds().require_columns(['missing']),match='columns',execution=True)
-    neg('summary-overflow','Dataset.collect_summary','terminals',lambda r:_ds().collect_summary(max_rows=2),match='budget',execution=True)
+    neg('take-all-byte-overflow','Dataset.take_all','terminals',lambda r:_ds().take_all(max_rows=3, max_bytes=128),(Exception,), 'bounded terminal window',execution=True)
     neg('aggregate-empty','Dataset.aggregate','terminals',lambda r:_ds().aggregate(),match='at least one')
+    for name in ('take_batch', 'collect_summary'):
+        neg('retired-'+name, 'Dataset.'+name, 'retired', lambda r,n=name:getattr(_ds(),n),
+            (AttributeError,), name, execution=False)
     for name in ('checkpoint','checkpoint_async','checkpoint_lance','checkpoint_lance_async'):
         neg('retired-'+name,'Dataset.'+name,'retired',lambda r,n=name:_retired(n,r),(Exception,),'retired|not supported|unsupported|execution-owned|not an executable',execution=False)
     for name in ('json','csv','parquet','lance'):
@@ -233,13 +236,13 @@ def _cases(source):
 def _literal_types(root):
     from demiflow import data
     rows=[{'value': {'tuple':(b'x',-0.0),'list':[b'y',0.0]}}]
-    return _same(rows,data.from_items(rows).map(lambda x:x).take_all())
+    return _same(rows,data.from_items(rows).map(lambda x:x).take_all(max_rows=1_000_000, max_bytes=1024**3))
 
 
 def _numpy_read():
     from demiflow import data
     import numpy as np
-    output=data.from_numpy(np.array([2,1,1],dtype=np.int64)).take_all()
+    output=data.from_numpy(np.array([2,1,1],dtype=np.int64)).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(output)==3 and all(isinstance(row['data'],np.int64) for row in output)
     assert [int(row['data']) for row in output]==[2,1,1]
     return {'dtype':'int64','rows':3}
@@ -248,7 +251,7 @@ def _numpy_read():
 def _image_read(source):
     from demiflow import data
     import numpy as np
-    row=data.read_images(str(source/'image.png'),size=(1,1),mode='L').take_all()[0]
+    row=data.read_images(str(source/'image.png'),size=(1,1),mode='L').take_all(max_rows=1_000_000, max_bytes=1024**3)[0]
     assert isinstance(row['image'],np.ndarray) and row['image'].dtype==np.uint8
     assert row['image'].shape==(1,1) and row['image'].tolist()==[[18]]
     assert 'path' not in row
@@ -257,7 +260,7 @@ def _image_read(source):
 
 def _record_read(source):
     from demiflow import data
-    rows=data.read_records(str(source/'records.jsonl')).take_all()
+    rows=data.read_records(str(source/'records.jsonl')).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(rows)==3 and rows[0]['value']=={'id':1} and rows[2]['value']=={'id':2}
     assert rows[1]['error'] and rows[1]['value'] is None
     return {'records':3,'bad_record_preserved':rows[1]}
@@ -267,11 +270,11 @@ def _join_case():
     from demiflow import data
     right=data.from_items([{'id':1,'tag':'x'},{'id':1,'tag':'y'}])
     expected=[{**row,'tag':tag} for row in ROWS if row['id']==1 for tag in ('x','y')]
-    return _same(expected,_ds().join(right,on='id').take_all(),ordered=False)
+    return _same(expected,_ds().join(right,on='id').take_all(max_rows=1_000_000, max_bytes=1024**3),ordered=False)
 
 
 def _groups():
-    rows=_ds().group_batches('k',max_rows=1).take_all()
+    rows=_ds().group_batches('k',max_rows=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
     _same(ROWS,[item for group in rows for item in group['items']],ordered=False)
     assert len(rows)==3
     for key in ('a','b'):
@@ -302,9 +305,9 @@ def _materialized():
     materialized=_ds().map(_inc).materialize()
     blocks=materialized.num_blocks()
     assert blocks>0
-    _same([_inc(x) for x in ROWS],materialized.take_all())
+    _same([_inc(x) for x in ROWS],materialized.take_all(max_rows=1_000_000, max_bytes=1024**3))
     materialized.release(); materialized.release()
-    try: materialized.take_all()
+    try: materialized.take_all(max_rows=1_000_000, max_bytes=1024**3)
     except Exception as exc:
         assert 'released' in str(exc)
         return {'blocks':blocks,'after_release':{'type':type(exc).__name__,'message':str(exc)}}
@@ -313,7 +316,7 @@ def _materialized():
 
 def _diagnostics():
     ds=_ds().map(_inc)
-    _same([_inc(x) for x in ROWS],ds.take_all())
+    _same([_inc(x) for x in ROWS],ds.take_all(max_rows=1_000_000, max_bytes=1024**3))
     stats=ds.stats(); metadata=ds.execution_metadata()
     assert isinstance(stats,str) and stats
     assert metadata is not None
@@ -339,7 +342,7 @@ def _write_read(kind,root):
     receipt=getattr(_ds(),'write_'+kind)(str(target),**kwargs)
     if kind=='lance': assert receipt.status=='committed' and receipt.written_rows==3
     else: assert receipt is None
-    return _same([{k:str(v) for k,v in row.items()} for row in ROWS] if kind=='csv' else ROWS,getattr(data,'read_'+kind)(str(target)).take_all(),ordered=False)
+    return _same([{k:str(v) for k,v in row.items()} for row in ROWS] if kind=='csv' else ROWS,getattr(data,'read_'+kind)(str(target)).take_all(max_rows=1_000_000, max_bytes=1024**3),ordered=False)
 
 
 NA_NEGATIVE={
@@ -430,12 +433,14 @@ def api_matrix(fx,fault=None,*,case_observer=None):
         symbol=api['symbol']; reached=[c for c in outcomes if symbol in c['apis']]
         positive=[c for c in reached if c['kind']=='positive']; negative=[c for c in reached if c['kind']=='negative']
         failed=[c['name'] for c in reached if c['status']=='failed']
-        retired=api['disposition']=='retired_preserved_rejection'
+        disposition = ('retired_preserved_rejection' if symbol in {'Dataset.take_batch', 'Dataset.collect_summary'}
+                       else api['disposition'])
+        retired=disposition=='retired_preserved_rejection'
         missing=[]
         if not positive and not retired: missing.append('No positive execution in this selected matrix; not claimed.')
         if not negative and symbol not in NA_NEGATIVE: missing.append('No invalid-input execution in this selected matrix; not claimed.')
         status='failed' if failed else 'not_run' if missing else 'tested'
-        mapping[symbol]={'status':status,'signature':api['signature'],'disposition':api['disposition'],
+        mapping[symbol]={'status':status,'signature':api['signature'],'disposition':disposition,
                          'positive':[c['name'] for c in positive],'negative':[c['name'] for c in negative],
                          'negative_not_applicable':NA_NEGATIVE.get(symbol),'not_run':missing,'failed':failed}
     report={'api_count':len(plan),'api':mapping,'cases':outcomes,
@@ -476,8 +481,8 @@ def _extra_cases(source):
     neg('dedup-empty-keys','Dataset.deduplicate',lambda r:_ds().deduplicate([],path=r/'db',key='id'),'deduplicate')
     pos('pinned-lookup','Dataset.lookup_lance',lambda r:_lance_lookup(source))
     neg('lookup-zero-matches','Dataset.lookup_lance',lambda r:_ds().lookup_lance({'uri':str(source/'rows.lance'),'version':1},on='id',max_matches=0),'Invalid lookup bounds')
-    pos('prepend-order','Dataset.prepend',lambda r:_same([{'id':0}]+ROWS,_ds().prepend(data.from_items([{'id':0}]),max_rows=1).take_all()))
-    neg('prepend-bound','Dataset.prepend',lambda r:_ds().prepend(data.from_items(ROWS),max_rows=1).take_all(),'max_rows')
+    pos('prepend-order','Dataset.prepend',lambda r:_same([{'id':0}]+ROWS,_ds().prepend(data.from_items([{'id':0}]),max_rows=1).take_all(max_rows=1_000_000, max_bytes=1024**3)))
+    neg('prepend-bound','Dataset.prepend',lambda r:_ds().prepend(data.from_items(ROWS),max_rows=1).take_all(max_rows=1_000_000, max_bytes=1024**3),'max_rows')
     pos('native-stream-write','Dataset.save_lance,Dataset.run_stream',_save_stream)
     neg('save-invalid-batch','Dataset.save_lance',lambda r:_ds().save_lance(r/'out.lance',schema=pa.Table.from_pylist(ROWS).schema,key='id',stage='out',max_batch=0),'max_batch')
     neg('run-stream-negative-log','Dataset.run_stream',lambda r:_ds().map_async(_ainc).run_stream(log_every=-1),'log_every')
@@ -494,7 +499,7 @@ def _extra_cases(source):
     pos('receipt-source','read_document_receipts',_receipts)
     neg('receipt-wrong-sha','read_document_receipts',lambda r:_receipts(r,bad=True),'SHA256')
     pos('wiki-native','Dataset.parse_wikitext',_wiki)
-    neg('wiki-character-bound','Dataset.parse_wikitext',lambda r:data.from_items([{'text':'[[A]]'}]).parse_wikitext(column='text',output='syntax',max_chars=1).take_all(),'max_chars|character')
+    neg('wiki-character-bound','Dataset.parse_wikitext',lambda r:data.from_items([{'text':'[[A]]'}]).parse_wikitext(column='text',output='syntax',max_chars=1).take_all(max_rows=1_000_000, max_bytes=1024**3),'max_chars|character')
     for family,apis in [('document','Dataset.read_object,Dataset.decode_document'),('image','Dataset.read_object,Dataset.encode_image')]:
         pos('object-'+family,apis,lambda r,f=family:_object(r,f))
     neg('object-invalid-limit','Dataset.read_object',lambda r:_ds().read_object(reference='ref',output='raw',root=str(r),max_bytes=0),'max_bytes')
@@ -512,7 +517,7 @@ def _cache(root,sync):
     async def avalue(text): return value(text)
     for number in (1,2):
         rows=data.from_items([{'text':'one','current':number}]).map_cached(value if sync else avalue,
-            cache_dir=root/'cache',version='v1',synchronous=sync,inputs=['text'],output='answer').take_all()
+            cache_dir=root/'cache',version='v1',synchronous=sync,inputs=['text'],output='answer').take_all(max_rows=1_000_000, max_bytes=1024**3)
         _same([{'text':'one','current':number,'answer':'ONE'}],rows)
     assert calls.read_text().splitlines()==['one']
     return {'provider_calls':len(calls.read_text().splitlines())}
@@ -523,7 +528,7 @@ def _kv_lookup(root):
     from demiflow.kv import SQLiteKV
     store=SQLiteKV(root/'lookup.sqlite','owned',missing='empty')
     store.put_many([('a',{'ref':'value'})])
-    rows=data.from_items([{'key':'a'},{'key':'missing'}]).lookup(store,key='key',output='found').take_all()
+    rows=data.from_items([{'key':'a'},{'key':'missing'}]).lookup(store,key='key',output='found').take_all(max_rows=1_000_000, max_bytes=1024**3)
     return _same([{'key':'a','found':{'hit':True,'value':{'ref':'value'}}},{'key':'missing','found':{'hit':False,'value':None}}],rows)
 
 
@@ -533,7 +538,7 @@ def _admission(root,dedup):
     ds=data.from_items(rows)
     ds=(ds.deduplicate('key',path=root/'admission.sqlite',key='id') if dedup else
         ds.admit_rows(path=root/'admission.sqlite',key='id',unique_on=['key']))
-    out=ds.take_all()
+    out=ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert [r['id'] for r in out]==(['a','c'] if dedup else ['a','b','c'])
     if not dedup: assert [r['admission']['status'] for r in out]==['admitted','duplicate','admitted']
     return {'rows':out}
@@ -541,7 +546,7 @@ def _admission(root,dedup):
 
 def _lance_lookup(source):
     from demiflow import data
-    out=data.from_items([{'id':2},{'id':9}]).lookup_lance({'uri':str(source/'rows.lance'),'version':1},on='id',max_matches=1).take_all()
+    out=data.from_items([{'id':2},{'id':9}]).lookup_lance({'uri':str(source/'rows.lance'),'version':1},on='id',max_matches=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
     return _same([{'id':2,'matches':[ROWS[0]]},{'id':9,'matches':[]}],out)
 
 
@@ -562,13 +567,13 @@ def _vectors(source,per_row):
     uri=str(source/'vectors.lance')
     if per_row:
         out=data.from_items([{'q':[1.,0.]},{'q':[0.,1.]}]).search_vectors(query='q',output='hits',
-            uri=uri,version=1,vector_column='vector',columns=['id'],top_k=1,metric='l2').take_all()
+            uri=uri,version=1,vector_column='vector',columns=['id'],top_k=1,metric='l2').take_all(max_rows=1_000_000, max_bytes=1024**3)
         # Native searches complete concurrently. Preserve the full row/query
         # association and multiplicity without inventing an input-order promise.
         _same([{'q':[1.,0.], 'hits':[{'id':1, '_distance':0.}]},
                {'q':[0.,1.], 'hits':[{'id':2, '_distance':0.}]}], out, ordered=False)
     else:
-        out=data.vector_search_lance(uri,[1.,0.],version=1,vector_column='vector',columns=['id'],top_k=1,metric='l2').take_all()
+        out=data.vector_search_lance(uri,[1.,0.],version=1,vector_column='vector',columns=['id'],top_k=1,metric='l2').take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(out)==1 and out[0]['id']==1 and out[0]['_distance']==0
     return {'rows':out}
 
@@ -587,7 +592,7 @@ def _model_case(root,kind):
             if kind=='prompt':
                 ds=data.from_items([{'item':'one'}]).map_prompt('enrich',config=parse_prompt_pack(PACK),inputs={'payload':'item'},output='answer',max_requests=1)
             else: ds=_model_pipeline('prompt' if kind=='async' else kind)
-            out=ds.take_all()
+            out=ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
             _same([{'item':'one','embedding':[1.,0.,0.]}] if kind=='embedding' else [{'item':'one','answer':'ok'}],out)
             assert len(requests)==1
             return {'rows':out,'http_requests':len(requests)}
@@ -606,7 +611,7 @@ def _receipts(root,bad=False):
     from test_document_receipt_source import snapshot
     from demiflow import data
     path,digest=snapshot(root)
-    out=data.read_document_receipts(str(path),sha256='b'*64 if bad else digest).take_all()
+    out=data.read_document_receipts(str(path),sha256='b'*64 if bad else digest).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert [r['receipt']['status'] for r in out]==['ok','timeout']
     assert hashlib.sha256(path.read_bytes()).hexdigest()==digest
     return {'rows':out,'source_unchanged':True}
@@ -614,7 +619,7 @@ def _receipts(root,bad=False):
 
 def _wiki(root):
     from demiflow import data
-    out=data.from_items([{'text':'[[A|label]] {{lang|en|word}}'}]).parse_wikitext(column='text',output='syntax').take_all()
+    out=data.from_items([{'text':'[[A|label]] {{lang|en|word}}'}]).parse_wikitext(column='text',output='syntax').take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert out[0]['text']=='[[A|label]] {{lang|en|word}}'
     assert any(n.get('name')=='A' for n in out[0]['syntax']['nodes'])
     return {'nodes':len(out[0]['syntax']['nodes'])}
@@ -630,7 +635,7 @@ def _object(root,family):
     if family=='image':
         ds=ds.encode_image(column='raw',output='image',profile='oriented_white_bicubic_v1',max_side=17,memory_bytes=268435456)
     else: ds=ds.decode_document(column='raw',output='document')
-    out=ds.take_all()
+    out=ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert out[0]['raw']==raw
     if family=='image': assert out[0]['image']['data_url'].startswith('data:image/jpeg;base64,')
     else:
@@ -686,7 +691,7 @@ def _register_document(root):
     request={'format':'text','text':'中文正文。\n\nSecond paragraph.',
         'source':{'url':'https://fixture.invalid/a','final_url':'https://fixture.invalid/a','title':'Owned','retrieved_at':''}}
     library=DocumentLibrary(index_path=root/'index.sqlite',object_directory=root/'objects')
-    out=data.from_items([{'request':request}]).register_documents(request='request',output='registration',library=library).take_all()
+    out=data.from_items([{'request':request}]).register_documents(request='request',output='registration',library=library).take_all(max_rows=1_000_000, max_bytes=1024**3)
     ref=out[0]['registration']['document_ref']
     assert out[0]['registration']['status']=='ok'
     assert library.lookup('https://fixture.invalid/a',max_bytes=1024,max_document_bytes=4096)['document_ref']==ref
@@ -708,7 +713,7 @@ def _read_documents(root):
     request=api_call(resource.__wrapped__(root))['arguments']['request']
     context=PromptContext(parse_prompt_pack(PACK).prompt_definitions['enrich'],CharacterBudget(60000),_reading_inputs)
     expected=asyncio.run(read_documents(request,context=context))
-    out=data.from_items([{'request':request}]).read_documents(request='request',output='reading',context=context,concurrency=1).take_all()
+    out=data.from_items([{'request':request}]).read_documents(request='request',output='reading',context=context,concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
     _same(expected,out[0]['reading'])
     assert out[0]['reading']['status']=='ok' and out[0]['reading']['material_chars']>0
     return {'material_chars':out[0]['reading']['material_chars'],'prompt_chars':out[0]['reading']['prompt_chars']}
@@ -725,7 +730,7 @@ def _document_embeddings(root):
     with _http_fixture(root) as (requests,url):
         model=EmbeddingModel('owned','fixed',3,url+'/v1')
         out=data.from_items([{'id':'ok','document_input':value},{'id':'bad','document_input':bad}]).document_embeddings(
-            model=model,batch_size=2,concurrency=1,error_output='error',call_output='call').take_all()
+            model=model,batch_size=2,concurrency=1,error_output='error',call_output='call').take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(requests)==1 and requests[0]['body']['input']==[text]
         good=next(r for r in out if r['id']=='ok');invalid=next(r for r in out if r['id']=='bad')
         assert good['embedding']==[1.,0.,0.] and good['call']['input_text_sha256']==value['text_sha256']
@@ -739,7 +744,7 @@ def _packing(root):
     from test_prompt_packing_contract import definition,arguments,row
     args=arguments();prompt=args.pop('prompt');config=root/'prompt.yaml';config.write_text(definition());args['config']=str(config)
     original=row()
-    out=data.from_items([original]).pack_prompt_inputs(prompt,**args).take_all()
+    out=data.from_items([original]).pack_prompt_inputs(prompt,**args).take_all(max_rows=1_000_000, max_bytes=1024**3)
     expected=[{'start':0,'stop':2,'error':None},{'start':2,'stop':4,'error':None},{'start':4,'stop':5,'error':None}]
     _same({**original,'ranges':expected},out[0])
     return {'ranges':out[0]['ranges']}
@@ -752,7 +757,7 @@ def _search(root):
     with contextmanager(server.__wrapped__)() as srv,pytest.MonkeyPatch.context() as patch:
         declared=engines.__wrapped__(srv,patch)
         ds=_dataset(_session(root,declared))
-        out=ds.take_all()
+        out=ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(out)==1 and out[0]['found'][0]['status']=='ok' and out[0]['found'][0]['candidates']
         assert len(srv[1])==1
         metrics=ds.execution_metadata().diagnostics['resources']['WebSession:0']
@@ -784,7 +789,7 @@ def _queue(root,explicit):
             else: assert ds.write_datasink(QueueResultSink(channel.config,pool='p')) is None
         assert channel.state('p')['queue_drained'] and calls['/file']==2
         with RunContext.start(root/'history'):
-            history=data.read_queue_records(channel.config,pool='p',through=channel.snapshot('p'),results=True).take_all()
+            history=data.read_queue_records(channel.config,pool='p',through=channel.snapshot('p'),results=True).take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert len(history)==2 and all(r['verification']['status']=='verified' for r in history)
             for row in history: assert ObjectRef(**row['result']['raw_ref']).read(max_bytes=len(BODY))==BODY
         return {'native_scopes':[str(root/name) for name in ('producer','consumer','history')],
@@ -796,7 +801,7 @@ def _legacy(root,bad=False):
     from test_sqlite_channel import archive
     path,digest=archive(root)
     for results in (False,True):
-        out=data.read_legacy_queue_records(str(path),sha256='0'*64 if bad else digest,pool='p',through=1,results=results).take_all()
+        out=data.read_legacy_queue_records(str(path),sha256='0'*64 if bad else digest,pool='p',through=1,results=results).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(out)==1 and out[0]['task_id']=='one' and out[0]['verification']['status']=='legacy_not_certified'
         assert ('old_status' in out[0]['value']) is results
     assert hashlib.sha256(path.read_bytes()).hexdigest()==digest
@@ -810,7 +815,7 @@ def _register_document_batch(root):
     from test_runtime_v3_document_batch import rows
     library=DocumentLibrary(index_path=root/'index.sqlite',object_directory=root/'objects')
     output=data.from_items(rows()).register_documents(request='request',output='registration',
-        library=library,batch_size=2,concurrency=1,prepare_workers=1).take_all()
+        library=library,batch_size=2,concurrency=1,prepare_workers=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(output)==2 and all(r['registration']['status']=='ok' for r in output)
     for i,row in enumerate(output):
         assert library.lookup('https://fixture.invalid/'+str(i),max_bytes=1024,max_document_bytes=4096)['document_ref']==row['registration']['document_ref']

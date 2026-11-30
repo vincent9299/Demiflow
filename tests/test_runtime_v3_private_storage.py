@@ -109,7 +109,7 @@ def test_real_prompt_then_embedding_share_path_and_replay_without_extra_charge(t
             ds = _pipeline(path, items=('a',)).map_embeddings(model=server['model'], inputs={'text': 'answer'},
                 batch_size=1, concurrency=1, call_output='embedding_call',
                 options={'sqlite_journal': {'path': str(folder/'shared.sqlite')}})
-            rows = ds.take_all()
+            rows = ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert len(rows) == 1 and rows[0]['answer'] == 'ok' and len(rows[0]['embedding']) == 3
             assert rows[0]['embedding_call']['reused'] == bool(action)
             assert _charged(run) == 2
@@ -130,7 +130,7 @@ def test_real_history_exceeds_private_share_before_any_http(tmp_path, native_ser
     before = path.read_bytes()
     with pytest.raises(DataflowError, match='pages'), RunContext.start(tmp_path/'run', limits={'max_scratch_bytes': 32*MiB}), data.local_execution():
         _pipeline(path, items=('a',)).map_embeddings(model=server['model'], inputs={'text': 'answer'}, batch_size=1,
-            options={'sqlite_journal': {'path': str(tmp_path/'embed.sqlite')}}).take_all()
+            options={'sqlite_journal': {'path': str(tmp_path/'embed.sqlite')}}).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert path.read_bytes() == before and not native_server and not server['bodies']
     assert not (tmp_path/'embed.sqlite').exists()
 
@@ -144,7 +144,7 @@ def test_real_existing_artifact_prevents_mixed_cache_overcommit_before_http(tmp_
             file.truncate(17*MiB)
         _pipeline(tmp_path/'prompt.sqlite', items=('a',)).map_embeddings(model=server['model'],
             inputs={'text': 'answer'}, batch_size=1,
-            options={'sqlite_journal': {'path': str(tmp_path/'embed.sqlite')}}).take_all()
+            options={'sqlite_journal': {'path': str(tmp_path/'embed.sqlite')}}).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert not native_server and not server['bodies'] and not _private_reservations(run)
     assert not (tmp_path/'prompt.sqlite').exists() and not (tmp_path/'embed.sqlite').exists()
 

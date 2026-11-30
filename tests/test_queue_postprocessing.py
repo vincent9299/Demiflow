@@ -78,7 +78,7 @@ def test_stateless_actor_field_binding_and_projection_settle(channel,tmp_path,mo
             .map(annotate,inputs={'status':'status'},output='label'))
         if explicit:ds.ack_queue(channel.config).run_stream()
         else:assert ds.write_datasink(QueueResultSink(channel.config,pool='p')) is None
-        row,=data.read_queue_records(channel.config,pool='p',through=channel.snapshot('p'),results=True).take_all()
+        row,=data.read_queue_records(channel.config,pool='p',through=channel.snapshot('p'),results=True).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert row['business_accepted'] is False and row['label']=='downloaded'
         assert row['result']['status']=='ok' and row['verification']['status']=='verified'
         assert channel.state('p')['queue_drained'] and calls['/file']==1

@@ -50,7 +50,7 @@ def test_original_string_join_uses_raw_columns_after_structural_chain(tmp_path, 
     with RunContext.start(tmp_path/'run', limits={'memory_bytes': 1<<30, 'max_row_bytes':8192,
                                                  'max_batch_bytes':65536}) as run, data.local_execution(
             workers=1, partitions=1, worker_mode='thread', memory_bytes=1<<30):
-        rows = build().take_all()
+        rows = build().take_all(max_rows=1_000_000, max_bytes=1024**3)
         plan = load_sealed_plan(run.directory, 'action-1')['physical']
         assert any(s.stage_id.endswith('-typed-join1') for s in plan.stages)
     assert len(queries) == 1
@@ -85,7 +85,7 @@ def test_fixed_typed_lance_join_keeps_original_sql_when_right_payload_exceeds_in
     with RunContext.start(tmp_path/'run', limits={'memory_bytes':1<<30,'max_row_bytes':8192,'max_batch_bytes':65536}), \
             data.local_execution(workers=1, partitions=1, worker_mode='thread', memory_bytes=1<<30):
         rows = data.read_lance(str(tmp_path/'left'), version=1).join(
-            data.read_lance(str(tmp_path/'right'), version=1), on='k', how='left').take_all()
+            data.read_lance(str(tmp_path/'right'), version=1), on='k', how='left').take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(queries) == 1 and len(queries[0]) == 2
     assert sorted((r['left'],r.get('right',-1)) for r in rows) == [(0,1),(0,2),(1,1),(1,2),(2,0),(3,-1),(4,-1)]
 
@@ -104,7 +104,7 @@ def test_typed_projection_preserves_schema_and_field_metadata_at_both_public_ter
             workers=1, partitions=1, memory_bytes=1<<30, worker_mode='thread'):
         left = data.read_lance(str(tmp_path/'left'), version=1).select_columns(['k','v']).rename_columns({'v':'value'})
         result = left.join(data.read_lance(str(tmp_path/'right'), version=1), on='k', right_on='key', how='semi')
-        taken = result.take_batch(5, batch_format='pyarrow')
+        taken = result.take(5, format='pyarrow')
         result.write_lance(str(tmp_path/'target'), mode='create')
     written = lance.dataset(str(tmp_path/'target')).to_table()
     for table in (taken, written):
@@ -124,7 +124,7 @@ def test_typed_join_ineligible_conditions_keep_the_original_input(tmp_path, monk
         right = csv_table(tmp_path/'right.csv', ['k','r'], [('a','4')])
         if reason == 'udf':
             left = left.map(lambda row: row)
-        rows = left.join(right, on='k').take_all()
+        rows = left.join(right, on='k').take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(rows, key=lambda row:row['v']) == [{'k':'a','v':'1','r':'4'}, {'k':'a','v':'3','r':'4'}]
 
 
@@ -143,7 +143,7 @@ def test_typed_join_completed_resume_does_not_scan_or_run_sql(tmp_path, monkeypa
         with RunContext.start(tmp_path/'run', limits={'memory_bytes':1<<30}) as run, data.local_execution(
                 workers=1, partitions=1, worker_mode='thread', memory_bytes=1<<30):
             ref = run.ref
-            expected = build().take_all()
+            expected = build().take_all(max_rows=1_000_000, max_bytes=1024**3)
             commits = run.journal.execution_commits('action-1')
             raise Interrupted()
     def forbidden(*args, **kwargs):
@@ -151,7 +151,7 @@ def test_typed_join_completed_resume_does_not_scan_or_run_sql(tmp_path, monkeypa
     monkeypatch.setattr(host, 'query_region_offsets', forbidden)
     monkeypatch.setattr(pacsv, 'open_csv', forbidden)
     with RunContext.resume(ref) as run, data.local_execution(workers=1, partitions=1, worker_mode='thread', memory_bytes=1<<30):
-        assert build().take_all() == expected
+        assert build().take_all(max_rows=1_000_000, max_bytes=1024**3) == expected
         assert run.journal.execution_commits('action-1') == commits
 
 
@@ -251,7 +251,7 @@ def test_typed_join_output_bound_falls_back_on_the_same_finite_inputs(tmp_path, 
             workers=1, partitions=1, worker_mode='thread', memory_bytes=1<<30):
         left = csv_table(tmp_path/'left.csv', ['k'], [('left'+str(i),) for i in range(300)])
         right = csv_table(tmp_path/'right.csv', ['k'], [('right'+str(i),) for i in range(300)])
-        assert left.join(right, on='k').take_all() == []
+        assert left.join(right, on='k').take_all(max_rows=1_000_000, max_bytes=1024**3) == []
     assert len(opened) == 2
 
 
@@ -271,7 +271,7 @@ def test_typed_join_sql_failure_is_not_retried_through_a_second_algorithm(tmp_pa
             left = csv_table(tmp_path/'left.csv', ['k'], [('x',)])
             right = csv_table(tmp_path/'right.csv', ['k'], [('x',)])
             try:
-                left.join(right, on='k').take_all()
+                left.join(right, on='k').take_all(max_rows=1_000_000, max_bytes=1024**3)
             except DataflowError:
                 assert not run.journal.execution_commits('action-1')
                 raise

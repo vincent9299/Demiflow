@@ -20,6 +20,7 @@
    "AsyncMapOp",
    "BatchMapOp",
    "BoundMapOp",
+   "Count",
    "DecodeDocument",
    "EncodeImage",
    "LanceLookup",
@@ -39,6 +40,7 @@
    "StreamLanceSink"
   ],
   "planning.compiler": [
+   "AggregateOp",
    "BoundMapOp",
    "Count",
    "DatasourceSource",
@@ -61,6 +63,7 @@
   ],
   "planning.legacy_traits": [
    "AddColumnOp",
+   "AggregateOp",
    "BatchMapOp",
    "BoundMapOp",
    "EmbeddingMapOp",
@@ -164,6 +167,12 @@
    "actor_recovery_rows": [
     "planning/dataflow_shared.py"
    ],
+   "aggregate_batch_rows": [
+    "execution/kernels/aggregate.py"
+   ],
+   "aggregate_names": [
+    "execution/kernels/aggregate.py"
+   ],
    "aggregates": [
     "operators/aggregate.py"
    ],
@@ -174,8 +183,7 @@
     "execution/contracts/dataflow.py",
     "execution/contracts/relational_region.py",
     "execution/seal/plan.py",
-    "execution/worker/dataflow_graph_runner.py",
-    "planning/dataflow_place.py"
+    "execution/worker/dataflow_graph_runner.py"
    ],
    "batch_size": [
     "execution/journal/dataflow_authority.py",
@@ -303,6 +311,7 @@
     "execution/kernels/operator.py"
    ],
    "integer_aggregate_blocks": [
+    "execution/kernels/aggregate.py",
     "execution/worker/dataflow_graph_runner.py"
    ],
    "keys": [
@@ -581,6 +590,12 @@
    "actor_binding_version": [
     "planning/dataflow_shared.py"
    ],
+   "aggregate_batch_rows": [
+    "planning/dataflow_compile.py"
+   ],
+   "aggregate_names": [
+    "planning/dataflow_compile.py"
+   ],
    "bulk_key_hydration": [
     "planning/dataflow_compile.py"
    ],
@@ -606,6 +621,9 @@
    ],
    "input_carrier": [
     "planning/dataflow_budget.py"
+   ],
+   "integer_aggregate_blocks": [
+    "planning/dataflow_compile.py"
    ],
    "keys": [
     "execution/kernels/operator.py",
@@ -880,6 +898,22 @@
    "ordering_finish": false,
    "row_call": true,
    "row_call_uses_slot_instance": true,
+   "sealable_without_program_as_transform": true,
+   "stream_group": false,
+   "task_scoped": false
+  },
+  "AggregateOp": {
+   "admitted": true,
+   "aggregate_finish": true,
+   "batch_call": false,
+   "input_finite_complete": true,
+   "input_global_ordering": true,
+   "layout_preserving": false,
+   "native_batch_membership": false,
+   "needs_instance": false,
+   "ordering_finish": false,
+   "row_call": false,
+   "row_call_uses_slot_instance": false,
    "sealable_without_program_as_transform": true,
    "stream_group": false,
    "task_scoped": false
@@ -1367,22 +1401,6 @@
   "aggregate": {
    "admitted": true,
    "aggregate_finish": true,
-   "batch_call": false,
-   "input_finite_complete": false,
-   "input_global_ordering": false,
-   "layout_preserving": false,
-   "native_batch_membership": false,
-   "needs_instance": false,
-   "ordering_finish": false,
-   "row_call": false,
-   "row_call_uses_slot_instance": false,
-   "sealable_without_program_as_transform": false,
-   "stream_group": false,
-   "task_scoped": false
-  },
-  "collect_summary": {
-   "admitted": false,
-   "aggregate_finish": false,
    "batch_call": false,
    "input_finite_complete": false,
    "input_global_ordering": false,
@@ -2164,22 +2182,6 @@
    "stream_group": false,
    "task_scoped": false
   },
-  "take_batch": {
-   "admitted": false,
-   "aggregate_finish": false,
-   "batch_call": false,
-   "input_finite_complete": false,
-   "input_global_ordering": false,
-   "layout_preserving": false,
-   "native_batch_membership": false,
-   "needs_instance": false,
-   "ordering_finish": false,
-   "row_call": false,
-   "row_call_uses_slot_instance": false,
-   "sealable_without_program_as_transform": false,
-   "stream_group": false,
-   "task_scoped": false
-  },
   "union": {
    "admitted": true,
    "aggregate_finish": false,
@@ -2248,6 +2250,7 @@
  "tables": {
   "compiler.finite_complete_kinds": [
    "AgentMapOp",
+   "AggregateOp",
    "EmbeddingMapOp",
    "OperatorLLMMapOp",
    "RandomShuffleOp",
@@ -2384,6 +2387,7 @@
    ]
   },
   "compiler.ordering_kinds": [
+   "AggregateOp",
    "RandomShuffleOp",
    "RandomizeBlockOrderOp",
    "SortOp"
@@ -2399,6 +2403,12 @@
     "adapter",
     "journaled",
     "remote_api",
+    false
+   ],
+   "AggregateOp": [
+    "none",
+    "pure",
+    "cpu",
     false
    ],
    "AsyncMapOp": [
@@ -2584,6 +2594,13 @@
      "main"
     ],
     "kernel_symbol": "demiflow.execution.operator_bindings.dataflow_models:bind_model_services"
+   },
+   "AggregateOp": {
+    "compiler_symbol": "demiflow.planning.dataflow_compile:compile_aggregate",
+    "inputs": [
+     "main"
+    ],
+    "kernel_symbol": "demiflow.execution.kernels.aggregate:finish_aggregate"
    },
    "AsyncMapOp": {
     "compiler_symbol": "demiflow.planning.dataflow_compile:compile_kernel_spec",
@@ -3034,10 +3051,6 @@
     "adapter_symbol": "demiflow.execution.outputs.terminals:collect_rows",
     "result_kind": "scalar"
    },
-   "collect_summary": {
-    "adapter_symbol": "demiflow.execution.outputs.terminals:collect_rows",
-    "result_kind": "rows"
-   },
    "columns": {
     "adapter_symbol": "demiflow.execution.outputs.terminals:inspect_result",
     "result_kind": "columns"
@@ -3078,10 +3091,6 @@
     "adapter_symbol": "demiflow.execution.outputs.terminals:collect_rows",
     "result_kind": "rows"
    },
-   "take_batch": {
-    "adapter_symbol": "demiflow.execution.outputs.terminals:collect_rows",
-    "result_kind": "batches"
-   },
    "write_datasink": {
     "adapter_symbol": "demiflow.execution.outputs.terminals:write_result",
     "result_kind": "write_result"
@@ -3096,6 +3105,7 @@
    }
   },
   "runtime.aggregate_kinds": [
+   "AggregateOp",
    "aggregate"
   ],
   "runtime.batch_instance_kinds": [
@@ -3147,6 +3157,7 @@
   "runtime.kernel_kinds": [
    "AddColumnOp",
    "AgentMapOp",
+   "AggregateOp",
    "AsyncMapOp",
    "BatchMapOp",
    "BoundMapOp",

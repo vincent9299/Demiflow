@@ -47,7 +47,7 @@ def test_public_numpy_batch_exchange_materialize_and_committed_replay(tmp_path):
             ref = run.ref
             materialized = dataset().materialize()
             try:
-                rows = materialized.take_all()
+                rows = materialized.take_all(max_rows=1_000_000, max_bytes=1024**3)
             finally:
                 materialized.release()
             commits = run.journal.execution_commits('action-1')
@@ -55,7 +55,7 @@ def test_public_numpy_batch_exchange_materialize_and_committed_replay(tmp_path):
     with RunContext.resume(ref) as run, data.local_execution():
         materialized = dataset().materialize()
         try:
-            restored = materialized.take_all()
+            restored = materialized.take_all(max_rows=1_000_000, max_bytes=1024**3)
         finally:
             materialized.release()
         assert run.journal.execution_commits('action-1') == commits

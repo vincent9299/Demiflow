@@ -31,7 +31,7 @@ def two_flows(root):
     (root / 'flows/navigation.py').write_text(
         'from demiflow import data\n'
         'def run(*, minimum=0.3):\n'
-        '    return data.from_items([{ "minimum": minimum }]).take_all()\n')
+        '    return data.from_items([{ "minimum": minimum }]).take_all(max_rows=128, max_bytes=65536)\n')
     (root / 'flows/navigation.json').write_text(json.dumps({
         'format': 'demiflow_forge_flow_parameters_v1', 'arguments': {'minimum': 0.3}}))
     declare_existing_flow(root, SECOND, params='flows/navigation.json')

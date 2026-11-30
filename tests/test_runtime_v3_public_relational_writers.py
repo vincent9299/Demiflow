@@ -20,7 +20,7 @@ def test_real_file_writer_commits_and_readable_rows(kind,tmp_path):
         assert getattr(data.from_items(rows),'write_'+kind)(str(target)) is None
         commits=run.journal.execution_commits('action-1')
         assert commits and all(c['status']=='acked' for c in commits)
-        out=getattr(data,'read_'+kind)(str(target)).take_all()
+        out=getattr(data,'read_'+kind)(str(target)).take_all(max_rows=1_000_000, max_bytes=1024**3)
         expected=[{'id':str(r['id']),'v':r['v']} for r in rows] if kind=='csv' else rows
         assert sorted(out,key=lambda x:str(x['id']))==sorted(expected,key=lambda x:str(x['id']))
 

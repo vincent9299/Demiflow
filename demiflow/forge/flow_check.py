@@ -527,6 +527,18 @@ class FlowChecker:
             )
         if isinstance(node, ast.Subscript):
             parent, key = visit(node.value), visit(node.slice)
+            if isinstance(parent, RuntimeValue) and isinstance(node.slice, ast.Constant):
+                ref = parent.expression.get('runtime_value')
+                if ref is not None and set(ref) == {'node'} and type(key) is int and key == 0:
+                    producer = self.node_index[ref['node']]
+                    parents = self.parent_index[ref['node']]
+                    if (producer['kind'] == 'take_all' and producer['normalized_parameters']['max_rows'] == 1
+                            and self.node_index[parents[0]]['analysis'].get('exact_rows') == 1):
+                        return RuntimeValue({'runtime_value': {**ref, 'index': 0}}, parent.type['item'])
+                if ref is not None and set(ref) == {'node', 'index'} and type(key) is str:
+                    value = parent.type['fields'].get(key)
+                    if value is not None and value['required']:
+                        return RuntimeValue({'runtime_value': {**ref, 'field': key}}, value['type'])
             if type(parent) not in (dict, list, tuple) or type(key) not in (str, int):
                 self.fail(
                     "FL-07",
@@ -1140,9 +1152,9 @@ class FlowChecker:
         if kind == 'from_items':
             items = values['items']
             if not isinstance(items, RuntimeValue) and (type(items) is not list or not 1 <= len(items) <= 128):
-                self.fail('FL-06', 'Managed from_items requires 1..128 bounded summary rows', node, module)
-            if isinstance(items, RuntimeValue) and any(self.node_index[origin]['kind'] != 'collect_summary' for origin in runtime_values):
-                self.fail('FL-06', 'Runtime row lists require the bounded summary query', node, module)
+                self.fail('FL-06', 'Managed from_items requires 1..128 bounded rows', node, module)
+            if isinstance(items, RuntimeValue) and any(self.node_index[origin]['kind'] != 'take_all' for origin in runtime_values):
+                self.fail('FL-06', 'Runtime row lists require a completed take_all action', node, module)
             resources['value_types'] = {'items': self._value_type(items)}
         if kind == "read_table":
             uri, version = values.get("uri"), values.get("version")

@@ -15,7 +15,7 @@ def identity(row):
 def test_real_worker_identity_stage_counts_and_admitted_bounds(tmp_path):
     with data.local_execution(workers=2) as session:
         plan = data.from_items([{'i': i} for i in range(3)]).map(identity)
-        result = plan.take_all()
+        result = plan.take_all(max_rows=1_000_000, max_bytes=1024**3)
         facts = plan.execution_metadata().diagnostics
         observed = {(item['worker_process_id'], item['runner_thread_id']) for item in facts['workers']}
         assert {(row['pid'], row['tid']) for row in result} <= observed
@@ -36,7 +36,7 @@ def test_failed_business_status_is_not_overwritten_by_cleanup_cancel(tmp_path):
         with RunContext.start(tmp_path / 'run') as run, data.local_execution() as session:
             plan = data.from_items([{'i': 1}]).map(fail)
             try:
-                plan.take_all()
+                plan.take_all(max_rows=1_000_000, max_bytes=1024**3)
             finally:
                 assert session.stats['status'] == 'failed'
                 assert session.stats['failure_type'] == 'builtins.ValueError'

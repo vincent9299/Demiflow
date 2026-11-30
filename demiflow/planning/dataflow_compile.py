@@ -914,14 +914,13 @@ class _Capture:
 
 def _lower_request(request: ActionRequest) -> ActionRequest:
     """Zero-row take terminals become an explicit literal_empty zero-read plan."""
-    if (request.kind == "take" and request.arguments.get("limit") == 0
-            or request.kind == "take_batch" and request.arguments.get("batch_size") == 0):
+    if request.kind == "take" and request.arguments.get("limit") == 0:
         return replace(request, source=ItemsSource(()), plan=LogicalPlan())
     return request
 
 
 def capture_graph(request: ActionRequest, *, bounds: Bounds, inputs=None, on_compiled=None,
-                  _configuration_purpose=_NEW) -> CompiledDataflow:
+                  _configuration_purpose=_NEW, _explain=False) -> CompiledDataflow:
     """Capture the real source/plan/PlanInput topology into a v3 graph.
 
     ``inputs`` is a ``CompileInputs``: the executor defaults and report bindings
@@ -929,15 +928,16 @@ def capture_graph(request: ActionRequest, *, bounds: Bounds, inputs=None, on_com
     from the request's action and the current report context.
     """
     _check_purpose(_configuration_purpose)
-    if terminal_registry().get(request.kind) is None:
-        raise _error("UNSUPPORTED_CAPABILITY", "terminal kind is not registered: " + request.kind)
-    request = _lower_request(request)
+    if not _explain:
+        if terminal_registry().get(request.kind) is None:
+            raise _error("UNSUPPORTED_CAPABILITY", "terminal kind is not registered: " + request.kind)
+        request = _lower_request(request)
     if inputs is None:
         from demiflow.execution.compiler_support.dataflow_compile_inputs import compile_inputs
         inputs = compile_inputs(request)
     capture = _Capture(request, bounds, inputs)
     producer = capture.capture_chain(request.source, request.plan, ())
-    captured_terminal = capture.capture_terminal(producer)
+    captured_terminal = producer if _explain else capture.capture_terminal(producer)
     from .dataflow_configuration import report_configuration_stage
     def report_stage(stage):
         report_configuration_stage(capture.nodes,
@@ -946,7 +946,7 @@ def capture_graph(request: ActionRequest, *, bounds: Bounds, inputs=None, on_com
             stage=stage, edge_count=len(capture.edges), _purpose=_configuration_purpose)
     report_stage('capture')
     from .dataflow_graph_adapter import decorate_graph_capture
-    terminal = decorate_graph_capture(capture, request, terminal=captured_terminal)
+    terminal = captured_terminal if _explain else decorate_graph_capture(capture, request, terminal=captured_terminal)
     report_stage('graph')
     declare_codec_windows(capture.nodes, capture.codec_windows, capture.publication_windows)
     report_stage('budget')
@@ -1040,7 +1040,7 @@ def revalidate_action(request: ActionRequest, *, bounds: Bounds) -> CompiledData
 def explain_action(request, *, inputs, bounds, policy):
     """Compile the supplied declaration and report unresolved recovery domains."""
     from demiflow.planning.dataflow_place import infer_recovery
-    compiled = lower_action(request, bounds=bounds, inputs=inputs)
+    compiled = capture_graph(request, bounds=bounds, inputs=inputs, _explain=True)
     return infer_recovery(compiled.graph, (), policy=policy)
 
 

@@ -281,7 +281,7 @@ def _real_long_finite_fold(tmp_path, monkeypatch, workers, record_property, *, p
               'checkpoint_rows': 1000, 'checkpoint_interval_ms': 60000}
     execution_context = data.local_execution(workers=workers) if provider == 'local' else nullcontext()
     with RunContext.start(tmp_path/'run', limits=limits) as run, execution_context:
-        actual = data.from_items([{'k': 0, 'v': i} for i in range(8)]).reduce_by_key('k', fold).take_all()
+        actual = data.from_items([{'k': 0, 'v': i} for i in range(8)]).reduce_by_key('k', fold).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert actual == [{'k': 0, 'count': 8, 'sum': 28}]
         assert run.limits['checkpoint_timeout_s'] == 1 and run.limits['timeout_s'] == 60
     assert requested and notices and any(x['occurrence_id'] is not None for x in notices)

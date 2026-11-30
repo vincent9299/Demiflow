@@ -21,7 +21,7 @@ def test_local_exception_whitelist_preserves_qualified_identity(batch):
     ds = DataAPI().from_items([{'id': 0}, {'id': 1}])
     ds = (ds.batch_map(callback, max_batch=1, catch=(Soft,)) if batch
           else ds.map_async(callback, catch=(Soft,)))
-    assert ds.take_all() == [{'id': 1}]
+    assert ds.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'id': 1}]
 
 
 def test_identically_named_exception_outside_whitelist_still_fails():
@@ -38,7 +38,7 @@ def test_identically_named_exception_outside_whitelist_still_fails():
     async def callback(row):
         raise rejected('outside whitelist')
     with pytest.raises(DataflowError, match='outside whitelist') as error:
-        DataAPI().from_items([{'id': 1}]).map_async(callback, catch=(allowed,)).take_all()
+        DataAPI().from_items([{'id': 1}]).map_async(callback, catch=(allowed,)).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert error.value.code == 'INTERNAL_PROTOCOL'
 
 

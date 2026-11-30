@@ -39,7 +39,7 @@ def test_final_ack_replay_admits_each_window_and_preserves_result(tmp_path, monk
     with pytest.raises(InterruptedAfterAction):
         with RunContext.start(tmp_path / 'run', limits=limits) as run, data.local_execution(memory_bytes=256*1024):
             ref = run.ref
-            assert data.read_json(str(source)).take_all() == rows
+            assert data.read_json(str(source)).take_all(max_rows=1_000_000, max_bytes=1024**3) == rows
             previous = run.journal.execution_commits('action-1')
             raise InterruptedAfterAction()
     decoder = record_codec._decode_record_document
@@ -65,7 +65,7 @@ def test_final_ack_replay_admits_each_window_and_preserves_result(tmp_path, monk
         def replay():
             with RunContext.resume(ref) as run, data.local_execution(workers=1,
                     memory_bytes=(96 if limited else 256)*1024):
-                result = data.read_json(str(source)).take_all()
+                result = data.read_json(str(source)).take_all(max_rows=1_000_000, max_bytes=1024**3)
                 assert result == rows
                 assert run.journal.execution_commits('action-1') == previous
         if limited:
@@ -91,7 +91,7 @@ def test_shared_source_respects_total_limit(tmp_path,limit,overflow):
     def work():
         with RunContext.start(tmp_path/'run',limits={'timeout_s':30,'max_output_rows':4}) as run,data.local_execution(workers=4) as scope:
             source=data.from_items([{'i':0},{'i':1}])
-            result=source.map(lambda r:{**r,'side':'a'}).union(source.map(lambda r:{**r,'side':'b'})).take_all(limit=limit)
+            result=source.map(lambda r:{**r,'side':'a'}).union(source.map(lambda r:{**r,'side':'b'})).take_all(max_rows=limit, max_bytes=1024**3)
             assert Counter((r['i'],r['side']) for r in result)==Counter((i,s) for i in (0,1) for s in ('a','b'))
             assert run.journal.execution_commits('action-1')[-1]['status']=='acked'
     if overflow:
@@ -118,12 +118,12 @@ def test_checkpoint_prefix_counts_toward_limit(tmp_path,monkeypatch,count,overfl
             ref=run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution,'_retire_phase',stop)
-                data.from_items(rows).take_all(limit=4)
+                data.from_items(rows).take_all(max_rows=4, max_bytes=1024**3)
     assert prefix and prefix[0]==2
     def resume():
         with RunContext.resume(ref) as run,data.local_execution():
             old=run.journal.execution_commits('action-1')
-            result=data.from_items(rows).take_all(limit=4)
+            result=data.from_items(rows).take_all(max_rows=4, max_bytes=1024**3)
             assert result==rows
             new=run.journal.execution_commits('action-1')
             assert new[:len(old)]==old
@@ -149,7 +149,7 @@ def test_original_published_blocks_probe_limit_without_decoding_payload(tmp_path
         patch.setattr(dataflow.DataflowExecution, '_set_result', remember)
         with RunContext.start(tmp_path/'run', limits={'timeout_s':30}) as run, data.local_execution():
             rows = [{'i':i,'typed':(b'\xff', -0.0, None)} for i in range(3)]
-            assert data.from_items(rows).repartition(2).take_all() == rows
+            assert data.from_items(rows).repartition(2).take_all(max_rows=1_000_000, max_bytes=1024**3) == rows
             before = run.journal.execution_commits('action-1')
     execution, publication = captured[-1]
     subscription = TerminalSubscription(execution._bounds, execution._exchange, batch_commands=partial(batch_business_commands, ()))

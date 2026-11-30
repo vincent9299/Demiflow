@@ -16,7 +16,7 @@ def test_three_rows_nullable_values_nondefault_index(kind,tmp_path):
     frame.index=[9,3,11]
     with RunContext.start(tmp_path/'run') as run, data.local_execution():
         ds=data.from_arrow(table) if kind=='arrow' else data.from_pandas(frame)
-        assert ds.take_all()==expected
+        assert ds.take_all(max_rows=1_000_000, max_bytes=1024**3)==expected
         assert run.journal.execution_commits('action-1')[-1]['status']=='acked'
 
 
@@ -24,14 +24,14 @@ def test_three_rows_nullable_values_nondefault_index(kind,tmp_path):
 def test_empty_typed_input_is_really_empty(kind,tmp_path):
     values={'arrow':pa.table({'id':pa.array([],type=pa.int64())}), 'pandas':pd.DataFrame({'id':pd.Series([],dtype='int64')}), 'numpy':np.empty((0,2),dtype=np.float32)}
     with RunContext.start(tmp_path/'run'), data.local_execution():
-        assert getattr(data,'from_'+kind)(values[kind]).take_all()==[]
+        assert getattr(data,'from_'+kind)(values[kind]).take_all(max_rows=1_000_000, max_bytes=1024**3)==[]
 
 
 @pytest.mark.parametrize('array', [np.array([2,1,1],dtype=np.int16),np.array([[-0.,np.nan],[1.,2.]],dtype=np.float32),np.array(7,dtype=np.uint16)])
 def test_numpy_scalar_and_two_dimensional_rows_preserve_dtype(array,tmp_path):
     expected=[array[()]] if array.ndim==0 else list(array)
     with RunContext.start(tmp_path/'run') as run, data.local_execution():
-        rows=data.from_numpy(array).take_all()
+        rows=data.from_numpy(array).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(rows)==len(expected)
         for row,want in zip(rows,expected):
             value=row['data']

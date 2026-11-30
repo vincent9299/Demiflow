@@ -148,7 +148,7 @@ def test_finite_reader_prefix_original_ack_gc_and_exact_recovery(tmp_path, monke
             with pytest.raises(InterruptedAfterFinitePrefix, match='finite-reader ACK'):
                 with RunContext.start(tmp_path/'run', limits=limits) as run:
                     run_ref = run.ref
-                    _pipeline().take_all()
+                    _pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert boundary and 0 < boundary['prefix'] < 1000
         gc = first['gc']
         assert gc is not None and gc['blocked'] is None and gc['removed'] >= 1
@@ -175,7 +175,7 @@ def test_finite_reader_prefix_original_ack_gc_and_exact_recovery(tmp_path, monke
                         'WHERE store_id=? AND digest=?',
                         (first['orphan'].store_id, first['orphan'].digest)).fetchall()
                 assert reclaimed == [(first['orphan'].size_bytes, 'done')]
-                rows = _pipeline().take_all()
+                rows = _pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
                 after = resumed.journal.execution_commits('action-1')
                 assert after[:len(before)] == before and after[-1]['status'] == 'acked'
         assert resumed_stages and not set(resumed_stages) & boundary['completed']

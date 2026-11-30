@@ -16,7 +16,7 @@ result = (
          concurrency=4, queue_depth=2, execution="thread", label="prepare")
     .materialize()
 )
-print(sorted(row["value"] for row in result.take_all()))
+print(sorted(row["value"] for row in result.take_all(max_rows=1000, max_bytes=8 * 1024**2)))
 # [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22]
 ```
 
@@ -45,7 +45,7 @@ print(sorted(row["value"] for row in result.take_all()))
 | 方法 | 行为 |
 | --- | --- |
 | `run_stream()` | 执行整条链，返回统计对象，不保留结果行 |
-| `materialize()` | 执行并把结果固定下来，之后可以 `take_all()`、`count()` 或接关系运算 |
+| `materialize()` | 执行并把结果固定下来，之后可以用有界 `take_all` 读取，也可以继续聚合或做关系运算 |
 | `take` / `iter_rows` / `write_lance` 等 | 直接执行并交付结果或写出 |
 
 `join`、`reduce_by_key`、`union` 等关系运算不能直接接在带并发参数的节点后面，先 `materialize()`。

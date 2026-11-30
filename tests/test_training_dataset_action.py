@@ -90,7 +90,7 @@ def test_batched_predictions_preserve_duplicate_input_occurrences(tmp_path, mode
         with RunContext.start(tmp_path / 'run', training=deployment):
             fit = data.read_lance(str(source), version=1).fit(recipe=replace(recipe(), predictor=spec))
             scores = fit.checkpoints.select(steps=[1]).predict(on=data.from_items([{'x': 4}, {'x': 4}]))
-            return scores.take_all()
+            return scores.take_all(max_rows=1_000_000, max_bytes=1024**3)
 
     if mode == 'valid':
         assert execute() == [{'x': 4}, {'x': 4}]
@@ -130,7 +130,7 @@ def test_managed_native_checkpoint_reconciliation_runs_in_cpu_unit(tmp_path):
         train = data.read_lance(str(source), version=1)
         scores = train.fit(recipe=replace(recipe(), trainer=native_checkpoint_crash)).checkpoints.select(
             steps=[1, 3]).predict(on=data.from_items([{'x': 9}]))
-        assert sorted(row['step'] for row in scores.take_all()) == [1, 3]
+        assert sorted(row['step'] for row in scores.take_all(max_rows=1_000_000, max_bytes=1024**3)) == [1, 3]
     launches = {p.parent: json.loads(p.read_bytes()) for p in (tmp_path / 'run' / 'training').glob('*/launch.json')}
     assert len(launches) == 3
     inspector, = [launch for launch in launches.values() if 'inspect_source' in launch]

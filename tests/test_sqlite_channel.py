@@ -22,7 +22,7 @@ def archive(tmp_path):
 def test_v1_archive_is_read_only_and_not_certified_as_v2(tmp_path):
     path,digest=archive(tmp_path)
     for results in (False,True):
-        rows=data.read_legacy_queue_records(str(path),sha256=digest,pool='p',through=1,results=results).take_all()
+        rows=data.read_legacy_queue_records(str(path),sha256=digest,pool='p',through=1,results=results).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows[0]['task_id']=='one' and rows[0]['verification']['status']=='legacy_not_certified'
         assert ('old_status' in rows[0]['value']) is results
     assert hashlib.sha256(path.read_bytes()).hexdigest()==digest
@@ -42,9 +42,9 @@ def test_v1_rejected_before_any_journal_or_schema_mutation(tmp_path):
 def test_v1_checksum_and_finite_inspection_bound(tmp_path):
     path,digest=archive(tmp_path)
     with pytest.raises(RecoveryContractError,match='SHA256'):
-        data.read_legacy_queue_records(str(path),sha256='0'*64,pool='p',through=1).take_all()
+        data.read_legacy_queue_records(str(path),sha256='0'*64,pool='p',through=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
     with pytest.raises(HistoryReadLimit,match='hash budget'):
-        data.read_legacy_queue_records(str(path),sha256=digest,pool='p',through=1,limits=HistoryReadLimits(max_hash_bytes=0)).take_all()
+        data.read_legacy_queue_records(str(path),sha256=digest,pool='p',through=1,limits=HistoryReadLimits(max_hash_bytes=0)).take_all(max_rows=1_000_000, max_bytes=1024**3)
 
 
 def test_retired_combination_and_queue_runner_apis_are_absent():
@@ -69,7 +69,7 @@ def test_v1_history_cursor_resumes_only_the_same_archive(tmp_path):
     assert next(rows)['task_id']=='one'
     with pytest.raises(HistoryReadLimit) as caught:next(rows)
     remainder=data.read_legacy_queue_records(str(path),sha256=digest,pool='p',through=2,
-        after=caught.value.next_cursor).take_all()
+        after=caught.value.next_cursor).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert [row['task_id'] for row in remainder]==['two']
     with pytest.raises(ValueError,match='differs'):
         data.read_legacy_queue_records(str(path),sha256=digest,pool='other',through=2,

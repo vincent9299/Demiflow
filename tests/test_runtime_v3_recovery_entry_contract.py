@@ -139,7 +139,7 @@ def test_real_worker_budget_failure_keeps_class_name_and_message(tmp_path):
         raise ExecutionBudgetExceeded('row_bytes',message='worker admitted row budget is exhausted')
     with pytest.raises(ExecutionBudgetExceeded,match='worker admitted row budget is exhausted') as caught:
         with RunContext.start(tmp_path/'run'),data.local_execution(workers=1,worker_mode='process'):
-            data.range(1).map(reject).take_all()
+            data.range(1).map(reject).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert caught.value.budget=='row_bytes'
     assert events.read_text().splitlines()==['call']
 
@@ -153,20 +153,20 @@ def test_native_coordinator_budget_rejection_is_not_mislabeled_unknown(tmp_path,
         monkeypatch.setattr(CommitCoordinator,'commit',reject)
         with pytest.raises(ExecutionBudgetExceeded,match='original native storage admission rejected'):
             with RunContext.start(tmp_path/'run'),data.local_execution(workers=1):
-                data.range(1).take_all()
+                data.range(1).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert RunJournal(tmp_path/'run').execution_commits('action-1')==[]
     else:
         class Finished(Exception):pass
         with pytest.raises(Finished):
             with RunContext.start(tmp_path/'run') as run,data.local_execution(workers=1):
                 reference=run.ref
-                assert data.range(1).take_all()==[{'id':0}]
+                assert data.range(1).take_all(max_rows=1_000_000, max_bytes=1024**3)==[{'id':0}]
                 raise Finished()
         original=RunJournal(reference.directory).execution_commits('action-1')
         monkeypatch.setattr(CommitCoordinator,'recover',reject)
         with pytest.raises(ExecutionBudgetExceeded,match='original native storage admission rejected'):
             with RunContext.resume(reference),data.local_execution(workers=1):
-                data.range(1).take_all()
+                data.range(1).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert RunJournal(reference.directory).execution_commits('action-1')==original
 
 

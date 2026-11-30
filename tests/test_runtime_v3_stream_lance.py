@@ -27,7 +27,7 @@ def test_when_and_output_ref_are_visible_only_from_original_confirmed_receipts(t
     target=tmp_path/'out.lance'
     with RunContext.start(tmp_path/'run') as run,data.local_execution():
         result=data.from_items(rows).save_lance(target,schema=SCHEMA,key='id',stage='saved',max_batch=1,
-            when=lambda row:row['keep'],output_ref='snapshot').take_all()
+            when=lambda row:row['keep'],output_ref='snapshot').take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert 'snapshot' not in result[1]
         assert [result[i]['snapshot']['version'] for i in (0,2)]==[1,2]
         assert lance.dataset(**result[0]['snapshot']).to_table().to_pylist()==[{'id':'a','value':1}]
@@ -69,7 +69,7 @@ def test_append_identical_keys_reuse_prior_version_and_conflicts_cannot_publish(
     lance.write_dataset(pa.Table.from_pylist([{'id':'a','value':1}],schema=SCHEMA),str(target),mode='create')
     with RunContext.start(tmp_path/'run') as run,data.local_execution():
         output=data.from_items([{'id':'a','value':1},{'id':'a','value':1},{'id':'b','value':2}]).save_lance(
-            target,schema=SCHEMA,key='id',stage='out',mode='append',max_batch=1,output_ref='ref').take_all()
+            target,schema=SCHEMA,key='id',stage='out',mode='append',max_batch=1,output_ref='ref').take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert [row['ref']['version'] for row in output]==[1,1,2]
     with pytest.raises(ValueError,match='conflicting saved content'):
         with RunContext.start(tmp_path/'conflict'),data.local_execution():

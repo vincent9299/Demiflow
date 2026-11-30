@@ -219,7 +219,7 @@ def test_unified_chain_repeated_map_async_runs_end_to_end(tmp_path, mode):
             assert any(edge.producer == nodes[0].occurrence_id and
                        edge.consumer == nodes[1].occurrence_id for edge in graph.edges)
             assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
-            rows = handle.take_all()
+            rows = handle.take_all(max_rows=1_000_000, max_bytes=1024**3)
             handle.release()
     assert sorted(rows, key=lambda r: r["x"]) == [{"x": i + 2} for i in range(8)]
     calls = events(evidence)

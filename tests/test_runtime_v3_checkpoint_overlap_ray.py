@@ -41,7 +41,7 @@ def test_ray_core_publication_keeps_original_bounded_source_credit(tmp_path, mon
                 object_store_memory=128*1024**2, _temp_dir=tempfile.mkdtemp(prefix='demiflow-or-', dir='/tmp'))
             with RunContext.start(tmp_path/'run', limits={'timeout_s': 60, 'checkpoint_rows': 4,
                     'checkpoint_unconfirmed_rows': 6, 'checkpoint_interval_ms': 60000}):
-                rows = api.from_items([{'id': i} for i in range(15)]).map(record).materialize().take_all()
+                rows = api.from_items([{'id': i} for i in range(15)]).map(record).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert rows == [{'id': i} for i in range(15)]
             assert len(checked) == 1
             assert all(f['status'] == 'acked' for f in RunJournal(tmp_path/'run').execution_commits('action-1'))

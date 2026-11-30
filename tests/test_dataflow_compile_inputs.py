@@ -222,7 +222,7 @@ def test_public_sdk_action_passes_driver_local_inputs_and_returns_worker_observa
         workers=1, partitions=1, batch_rows=3, worker_mode='process'
     ) as session:
         dataset = data.from_items([{'x': 1}, {'x': 2}]).map(identity)
-        assert dataset.take_all() == [{'x': 1}, {'x': 2}]
+        assert dataset.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'x': 1}, {'x': 2}]
         stats = session.stats
     (request,) = requests
     assert not hasattr(request, 'executor')

@@ -71,7 +71,7 @@ def test_shared_remount_ordinary_actor_and_readonly_history_consume_original_rec
         before=_facts(channel)
         for mode in ('artifacts','metadata'):
             row,=(data.read_queue_records(channel.config,pool='p',through=channel.snapshot('p'),results=True,verify=mode)
-                  .map(ReadQuality,fn_kwargs={'store':store}).take_all())
+                  .map(ReadQuality,fn_kwargs={'store':store}).take_all(max_rows=1_000_000, max_bytes=1024**3))
             assert row['result']==original and row['consumed_bytes']==len(BODY)
             assert row['content_sha256']==hashlib.sha256(BODY).hexdigest()
             assert row['verification']['status']==('verified' if mode=='artifacts' else 'not_checked')

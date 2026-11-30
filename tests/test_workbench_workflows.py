@@ -347,7 +347,7 @@ def test_cross_project_dag_fanout_fanin_multi_instance_and_rerun_reuse(tmp_path,
     # Read actual final Lance table rows to verify end-to-end math:
     # proj_a: id=1..4, value = id*10 -> base: value+5, tuned: value+50 -> gain = 45!
     cmp_out = done['nodes']['compare']['artifacts']['outputs']['output_table']
-    rows = sorted(df_data.read_lance(cmp_out['uri'], version=cmp_out['version']).take_all(), key=lambda r: r['id'])
+    rows = sorted(df_data.read_lance(cmp_out['uri'], version=cmp_out['version']).take_all(max_rows=1_000_000, max_bytes=1024**3), key=lambda r: r['id'])
     assert len(rows) == 4
     assert [r['gain'] for r in rows] == [45, 45, 45, 45]
     assert [r['base_score'] for r in rows] == [15, 25, 35, 45]

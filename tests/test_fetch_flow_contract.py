@@ -35,5 +35,5 @@ def test_forge_inspection_and_actual_fetch_share_native_contract(root,monkeypatc
             operators=report['operators'],source_root=root,limits=DEFAULT_LIMITS,record=lambda *a:None,check_stop=lambda:None)
         with RunContext.start(root/'native-run'):
             with context.bind_context():result=flow.run()
-        row,=result.take_all()
+        row,=result.take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert row['result']['status']=='ok' and row['result']['size_bytes']==len(BODY) and calls['/file']==1

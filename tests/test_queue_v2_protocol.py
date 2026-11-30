@@ -307,22 +307,22 @@ def test_public_producer_consumer_history_and_explicit_ack(channel,tmp_path):
         p=publish_and_consume(channel,tmp_path,url,explicit=True)
         assert channel.state('p')['queue_drained'] and calls['/file']==3
         tasks=channel.snapshot('p',kind='tasks')
-        assert len(data.read_queue_records(channel.config,pool='p',through=tasks).take_all())==3
+        assert len(data.read_queue_records(channel.config,pool='p',through=tasks).take_all(max_rows=1_000_000, max_bytes=1024**3))==3
         snapshot=channel.snapshot('p')
         with pytest.raises(HistoryReadLimit) as caught:
-            data.read_queue_records(channel.config,pool='p',through=snapshot,results=True,limits=HistoryReadLimits(max_rows=2)).take_all()
+            data.read_queue_records(channel.config,pool='p',through=snapshot,results=True,limits=HistoryReadLimits(max_rows=2)).take_all(max_rows=1_000_000, max_bytes=1024**3)
         cursor=caught.value.next_cursor
         assert cursor['next_ordinal']==3
-        rows=data.read_queue_records(channel.config,pool='p',through=snapshot,results=True,after=cursor).take_all()
+        rows=data.read_queue_records(channel.config,pool='p',through=snapshot,results=True,after=cursor).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(rows)==1 and rows[0]['verification']['status']=='verified'
         with pytest.raises(HistoryReadLimit,match='hash budget'):
-            data.read_queue_records(channel.config,pool='p',through=snapshot,results=True,limits=HistoryReadLimits(max_hash_bytes=0)).take_all()
+            data.read_queue_records(channel.config,pool='p',through=snapshot,results=True,limits=HistoryReadLimits(max_hash_bytes=0)).take_all(max_rows=1_000_000, max_bytes=1024**3)
         from urllib.parse import urlsplit,unquote
         obj=Path(unquote(urlsplit(rows[0]['result']['raw_ref']['uri']).path))
         before=obj.read_bytes();obj.write_bytes(b'x'*len(before))
         with pytest.raises(DataflowUnresolvedCommit,match='checksum'):
-            data.read_queue_records(channel.config,pool='p',through=snapshot,results=True).take_all()
-        metadata=data.read_queue_records(channel.config,pool='p',through=snapshot,results=True,verify='metadata').take_all()
+            data.read_queue_records(channel.config,pool='p',through=snapshot,results=True).take_all(max_rows=1_000_000, max_bytes=1024**3)
+        metadata=data.read_queue_records(channel.config,pool='p',through=snapshot,results=True,verify='metadata').take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(metadata)==3 and all(r['verification']['status']=='not_checked' for r in metadata)
         assert calls['/file']==3
 

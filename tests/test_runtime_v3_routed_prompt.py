@@ -82,7 +82,7 @@ def test_routed_native_overlap_and_provider_isolation(tmp_path, routed_server):
     routes = {name: {'concurrency': 1, 'max_requests': 5} for name in ('slow', 'broken', 'fast')}
     with RunContext.start(tmp_path/'run') as run, data.local_execution():
         pipeline = _pipeline(rows, total=5, routes=routes, concurrency=5)
-        saved = pipeline.take_all()
+        saved = pipeline.take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(saved) == len(routed_server.calls) == 5
         assert routed_server.finished.index('fast') < routed_server.finished.index('slow')
         assert all(n == 1 for n in routed_server.peaks.values())
@@ -108,7 +108,7 @@ def test_routed_native_atomic_budget_layers(tmp_path, routed_server, scope, tota
     with RunContext.start(tmp_path/'run', limits={'max_requests': run_limit}) as run, data.local_execution():
         saved = _pipeline(rows, total=total, routes={
             'a': {'concurrency': 1, 'max_requests': route_a},
-            'b': {'concurrency': 1, 'max_requests': 3}}, concurrency=concurrency).take_all()
+            'b': {'concurrency': 1, 'max_requests': 3}}, concurrency=concurrency).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(saved) == 3
         assert len(routed_server.calls) == expected
         assert sum('answer' in row for row in saved) == expected
@@ -141,13 +141,13 @@ def test_routed_native_original_ack_resume(tmp_path, routed_server, monkeypatch,
             ref, old_attempt = run.ref, run.attempt
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, 'pump', interrupt)
-                _pipeline(rows).take_all()
+                _pipeline(rows).take_all(max_rows=1_000_000, max_bytes=1024**3)
     before = list(routed_server.calls)
     assert 0 < len(before) < 8
     committed = run.journal.execution_commits('action-1')
     assert committed and all(c['status'] == 'acked' for c in committed)
     with _provider(fixture, workers=3), RunContext.resume(ref) as run:
-        saved = _pipeline(rows).take_all()
+        saved = _pipeline(rows).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert run.attempt > old_attempt
         assert sorted((row['item'], row['route'], row['answer']) for row in saved) == [
             (str(i), 'a' if i % 2 == 0 else 'b', 'a' if i % 2 == 0 else 'b') for i in range(8)]
@@ -165,18 +165,18 @@ def test_routed_native_unknown_request_stays_unknown(tmp_path, routed_server):
     rows = [{'item': 'a', 'route': 'a'}, {'item': '__drop_response__', 'route': 'b'}]
     with pytest.raises(DataflowError), RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 1}) as run, data.local_execution():
         ref = run.ref
-        _pipeline(rows, total=2, concurrency=1, error_output=None).take_all()
+        _pipeline(rows, total=2, concurrency=1, error_output=None).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(routed_server.calls) == 2
     calls, budgets = _calls(run)
     assert sum(row[1] is None for row in calls) == 1 and budgets['requests'] == 2
     with pytest.raises(UncertainPromptCall), RunContext.resume(ref), data.local_execution():
-        _pipeline(rows, total=2, concurrency=1, error_output=None).take_all()
+        _pipeline(rows, total=2, concurrency=1, error_output=None).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(routed_server.calls) == 2
 
 
 def test_unknown_route_never_selects_another_model(tmp_path, routed_server):
     with pytest.raises(KeyError, match='undeclared'), RunContext.start(tmp_path/'run') as run, data.local_execution():
-        _pipeline([{'item': 'a', 'route': 'undeclared'}]).take_all()
+        _pipeline([{'item': 'a', 'route': 'undeclared'}]).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert not routed_server.calls
     assert not run.journal.execution_commits('action-1')
 
@@ -213,12 +213,12 @@ def test_routed_mutable_predicate_cannot_claim_http_only_recovery(tmp_path, rout
         ref = run.ref
         with monkeypatch.context() as patch:
             patch.setattr(DataflowExecution, 'pump', interrupt)
-            pipeline().take_all()
+            pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
     before = len(routed_server.calls)
     assert 0 < before < 4
     with pytest.raises((DataflowError, RecoveryContractError), match='attempt|recover|state'), \
             RunContext.resume(ref), data.local_execution():
-        pipeline().take_all()
+        pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(routed_server.calls) == before
 
 
@@ -254,7 +254,7 @@ def test_routed_global_stop_is_not_provider_route_failure(tmp_path,routed_server
     with pytest.raises(ServiceStopped):
         with RunContext.start(tmp_path/'run') as run, data.local_execution():
             _pipeline([{'item':0,'route':'a'},{'item':1,'route':'a'}],total=2,
-                routes={'a':{'concurrency':1,'max_requests':2}},concurrency=1).take_all()
+                routes={'a':{'concurrency':1,'max_requests':2}},concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(routed_server.calls)==len(routed_server.finished)==1
     calls,budgets=_calls(run)
     assert len(calls)==1 and calls[0][1] is not None and budgets['requests']==1

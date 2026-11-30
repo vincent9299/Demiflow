@@ -37,7 +37,7 @@ def test_schema_survives_worker_exchange_and_materialized_reread(tmp_path, reade
                   data.read_lance(str(tmp_path / 'input.lance'), version=1) if reader == 'lance'
                   else data.read_parquet(str(tmp_path / 'input.parquet')))
         materialized = source.map_batches(check, batch_format='pyarrow').materialize()
-        actual = materialized.take_batch(8, batch_format='pyarrow')
+        actual = materialized.take(8, format='pyarrow')
         assert actual.equals(table, check_metadata=True)
         assert materialized.schema().equals(table.schema, check_metadata=True)
         batches = list(materialized.iter_batches(batch_size=3, batch_format='pyarrow'))
@@ -71,8 +71,8 @@ def test_exact_global_default_batch_and_native_write(tmp_path):
 def test_projection_rename_preserves_declared_field_types(tmp_path):
     table = _table()
     with RunContext.start(tmp_path / 'run'), data.local_execution():
-        actual = data.from_arrow(table).select_columns(['items']).rename_columns({'items': 'nested'}).take_batch(
-            8, batch_format='pyarrow')
+        actual = data.from_arrow(table).select_columns(['items']).rename_columns({'items': 'nested'}).take(
+            8, format='pyarrow')
     assert actual.schema.field('nested').type == table.schema.field('items').type
     assert actual.to_pylist() == [{'nested': row['items']} for row in table.to_pylist()]
 

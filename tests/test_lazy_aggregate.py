@@ -54,7 +54,7 @@ def test_completed_aggregate_result_replays_through_ordinary_action(tmp_path, mo
         pass
 
     def pipeline():
-        return data.range(7).aggregate(Sum('id', alias_name='total')).take_all()
+        return data.range(7).aggregate(Sum('id', alias_name='total')).take_all(max_rows=1_000_000, max_bytes=1024**3)
 
     expected = [{'total': 21}]
     with pytest.raises(Interrupted):
@@ -90,7 +90,7 @@ def test_recovery_after_first_input_cut_yields_one_aggregate_row(tmp_path, monke
         return image
 
     def consume():
-        return data.range(193).aggregate(Sum('id', alias_name='total'), Count(alias_name='count')).take_all()
+        return data.range(193).aggregate(Sum('id', alias_name='total'), Count(alias_name='count')).take_all(max_rows=1_000_000, max_bytes=1024**3)
 
     with monkeypatch.context() as patched:
         patched.setattr(DataflowCheckpointCoordinator, 'commit', commit)

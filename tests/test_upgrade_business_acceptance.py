@@ -341,7 +341,7 @@ def _chain_recovery(fixture, *, fault):
 
     def execute():
         with data.local_execution(workers=1, worker_mode='process', partitions=1):
-            return pipeline().materialize().take_all()
+            return pipeline().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
 
     run_dir = root / 'run'
     started = time.monotonic()
@@ -770,7 +770,7 @@ def test_queue_settle_and_fixed_prefix_history(tmp_path, pidfds):
     # Fixed publication prefix: results history with native ACK + proof + types.
     snapshot = channel.snapshot(fixture['pool'])
     rows = data.read_queue_records(fixture['config'], pool=fixture['pool'],
-                                   through=snapshot, results=True).take_all()
+                                   through=snapshot, results=True).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(rows) == 3
     assert [r['queue_record']['ordinal'] for r in rows] == [1, 2, 3]
     for row in rows:
@@ -780,7 +780,7 @@ def test_queue_settle_and_fixed_prefix_history(tmp_path, pidfds):
         assert type(row['queue_record']['task_id']) is str
     # Task prefix preserves payload types and occurrence identity.
     tasks = data.read_queue_records(fixture['config'], pool=fixture['pool'],
-                                    through=channel.snapshot(fixture['pool'], kind='tasks')).take_all()
+                                    through=channel.snapshot(fixture['pool'], kind='tasks')).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(tasks) == 3
     assert all(type(t['payload']) is dict and 'request' in t['payload'] for t in tasks)
     assert all(t['verification']['status'] == 'verified' for t in tasks)
@@ -795,7 +795,7 @@ def test_queue_history_unknown_effect_excluded_from_prefix(tmp_path, pidfds):
     snapshot = channel.snapshot(fixture['pool'])
     assert snapshot.cursor == 1, 'unsettled tasks must stay outside the results prefix'
     rows = data.read_queue_records(fixture['config'], pool=fixture['pool'],
-                                   through=snapshot, results=True).take_all()
+                                   through=snapshot, results=True).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(rows) == 1
     assert channel.state(fixture['pool'])['counts'].get('done_ok') == 1
     assert not channel.state(fixture['pool'])['queue_drained']
@@ -809,8 +809,8 @@ def test_queue_history_budget_cursor_resumes(tmp_path, pidfds):
     snapshot = channel.snapshot(fixture['pool'])
     with pytest.raises(HistoryReadLimit) as caught:
         data.read_queue_records(fixture['config'], pool=fixture['pool'], through=snapshot,
-                                results=True, limits=HistoryReadLimits(max_rows=2)).take_all()
+                                results=True, limits=HistoryReadLimits(max_rows=2)).take_all(max_rows=1_000_000, max_bytes=1024**3)
     resumed = data.read_queue_records(fixture['config'], pool=fixture['pool'], through=snapshot,
-                                      results=True, after=caught.value.next_cursor).take_all()
+                                      results=True, after=caught.value.next_cursor).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(resumed) == 1
     assert resumed[0]['queue_record']['ordinal'] == 3

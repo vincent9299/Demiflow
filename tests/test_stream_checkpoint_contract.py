@@ -45,12 +45,12 @@ def test_empty_checkpoint_read_and_fixed_completed_read(tmp_path):
     # A typed empty native publication supplies an actual fixed read receipt.
     # There is no independently writable checkpoint descriptor.
     empty = save([], outputs, schema).outputs['out']
-    assert data.read_lance(**empty).take_all() == []
+    assert data.read_lance(**empty).take_all(max_rows=1_000_000, max_bytes=1024**3) == []
     first = save([{'id': 'a'}], outputs, schema).outputs['out']
     fixed = data.read_lance(**first)
-    assert fixed.take_all() == [{'id': 'a'}]
+    assert fixed.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'id': 'a'}]
     second = save([{'id': 'b'}], outputs, schema).outputs['out']
-    assert fixed.take_all() == [{'id': 'a'}]
+    assert fixed.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'id': 'a'}]
     assert data.read_lance(**empty).count() == 0
     assert data.read_lance(**second).count() == 2
 
@@ -194,7 +194,7 @@ def test_recovery_after_table_commit_before_checkpoint_publish(tmp_path, monkeyp
     with RunContext.resume(reference) as recovered:
         stats = execute()
     assert stats.outputs['out']['version'] == 2
-    assert data.read_lance(**stats.outputs['out']).take_all() == rows
+    assert data.read_lance(**stats.outputs['out']).take_all(max_rows=1_000_000, max_bytes=1024**3) == rows
     assert recovered.journal.execution_commit(calls[-1])['status'] == 'acked'
     facts = [f for key, _ in native_scopes(recovered.journal) for f in recovered.journal.execution_commits(key)]
     assert all(f['status'] == 'acked' for f in facts)

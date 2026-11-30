@@ -48,30 +48,42 @@ class Materialize(_DatasetAction):
 @dataclass(frozen=True)
 class Take(_DatasetAction):
     limit: int
+    format: str
+
+    def __post_init__(self):
+        validate_take(self.limit, self.format)
 
 
 @dataclass(frozen=True)
 class TakeAll(_DatasetAction):
-    limit: int | None
-    original_limit: int | None
+    max_rows: int
+    max_bytes: int
+
+    def __post_init__(self):
+        validate_take_all(self.max_rows, self.max_bytes)
 
 
-@dataclass(frozen=True)
-class TakeBatch(_DatasetAction):
-    batch_size: int
-    batch_format: str | None
+TAKE_FORMATS = ("rows", "default", "numpy", "pandas", "pyarrow")
+
+
+def validate_take(limit, format):
+    if type(limit) is not int or limit < 0:
+        raise ValueError("Dataset.take n must be a non-negative integer")
+    if type(format) is not str or format not in TAKE_FORMATS:
+        raise ValueError("Dataset.take format must be rows, default, numpy, pandas or pyarrow")
+
+
+def validate_take_all(max_rows, max_bytes):
+    if type(max_rows) is not int or max_rows < 0:
+        raise ValueError("Dataset.take_all max_rows must be a non-negative integer")
+    if type(max_bytes) is not int or max_bytes <= 0:
+        raise ValueError("Dataset.take_all max_bytes must be a positive integer")
 
 
 @dataclass(frozen=True)
 class RequireColumns(_DatasetAction):
     columns: list[str]
     exact: bool
-
-
-@dataclass(frozen=True)
-class CollectSummary(_DatasetAction):
-    max_rows: int
-    max_bytes: int
 
 
 @dataclass(frozen=True)
@@ -140,8 +152,8 @@ class RunStream(_DatasetAction):
 
 
 ActionSpec = (
-    Count | Materialize | Take | TakeAll | TakeBatch | RequireColumns |
-    CollectSummary | Aggregate | IterRows | IterBatches | Schema | Columns |
+    Count | Materialize | Take | TakeAll | RequireColumns |
+    Aggregate | IterRows | IterBatches | Schema | Columns |
     SizeBytes | WriteDatasink | WriteLance | WriteFile | RunStream
 )
 
@@ -156,9 +168,7 @@ class ExecutionPort(Protocol):
     @overload
     def execute(self, request: Count | SizeBytes) -> int: ...
     @overload
-    def execute(self, request: Take | TakeAll) -> list[object]: ...
-    @overload
-    def execute(self, request: CollectSummary) -> list[dict[str, Any]]: ...
+    def execute(self, request: TakeAll) -> list[object]: ...
     @overload
     def execute(self, request: RequireColumns | WriteDatasink | WriteFile) -> None: ...
     @overload
@@ -172,7 +182,7 @@ class ExecutionPort(Protocol):
     @overload
     def execute(self, request: RunStream) -> StreamStats: ...
     @overload
-    def execute(self, request: TakeBatch | Schema | Aggregate) -> Any: ...
+    def execute(self, request: Take | Schema | Aggregate) -> Any: ...
     def execute(self, request: ActionSpec) -> ActionResult: ...
     def prepare_input(self, request: InputSpec) -> MaterializedHandle: ...
     def schema(self, source: SourcePlan, plan: LogicalPlan, *, fetch_if_missing: bool = True) -> Any: ...

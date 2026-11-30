@@ -46,7 +46,7 @@ with context as run,data.local_execution(workers=8,worker_mode='thread'):
     schema=pa.schema([('id',pa.string()),('value',pa.int64())])
     rows=data.from_items([{'id':key,'value':1,'padding':'x'*22000} for key in 'abcd']).map_async(Reorder,concurrency=4)
     result=rows.save_lance(root/'stage.lance',schema=schema,key='id',stage='saved',max_batch=2,
-        flush_interval=5,output_ref='saved').take_all()
+        flush_interval=5,output_ref='saved').take_all(max_rows=128, max_bytes=65536)
     (root/'result.json').write_text(json.dumps(result))
 '''
 

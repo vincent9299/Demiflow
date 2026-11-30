@@ -44,7 +44,7 @@ def test_native_field_map_raw_map_outputs_and_binding(tmp_path):
         def increment(value: int, *, amount: int = 1) -> int:
             return value + amount
 
-        rows = source.map(increment, inputs={"value": "x"}, output="x").take_all()
+        rows = source.map(increment, inputs={"value": "x"}, output="x").take_all(max_rows=1_000_000, max_bytes=1024**3)
         predicted = transfer_fields(
             "map",
             schema,
@@ -52,7 +52,7 @@ def test_native_field_map_raw_map_outputs_and_binding(tmp_path):
             returns=scalar("int"),
         )
         assert rows == [{"x": 2, "keep": "k"}] and set(rows[0]) == set(predicted)
-        rows = source.map(lambda row: {"only": row["x"]}).take_all()
+        rows = source.map(lambda row: {"only": row["x"]}).take_all(max_rows=1_000_000, max_bytes=1024**3)
         predicted = transfer_fields(
             "map",
             schema,
@@ -64,7 +64,7 @@ def test_native_field_map_raw_map_outputs_and_binding(tmp_path):
             lambda value: {"computed": value + 1},
             inputs={"value": "x"},
             outputs={"computed": "result"},
-        ).take_all()
+        ).take_all(max_rows=1_000_000, max_bytes=1024**3)
         predicted = transfer_fields(
             "map",
             schema,
@@ -114,7 +114,7 @@ def test_native_join_multiplicity_missing_null_and_materialize(
                 {"id": None, "right": 30},
             ]
         )
-        result = a.join(b, on="id", how=how).materialize().take_all()
+        result = a.join(b, on="id", how=how).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(result) == expected_count
         for row in result:
             assert all(name in row for name, f in predicted.items() if f["required"])
@@ -149,7 +149,7 @@ def test_native_collision_and_empty_write_contract(tmp_path):
             with pytest.raises(ValueError, match="collision"):
                 data.from_items([{"id": "a", "x": 1, "x_right": 2}]).join(
                     data.from_items([{"id": "a", "x": 3}]), on="id"
-                ).take_all()
+                ).take_all(max_rows=1_000_000, max_bytes=1024**3)
             target = tmp_path / "empty.lance"
             with pytest.raises(ValueError):
                 data.from_items([]).write_lance(

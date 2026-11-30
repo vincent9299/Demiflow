@@ -252,10 +252,10 @@ def test_real_dataset_restores_committed_pack_or_old_images_then_continues_packi
             reference = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowCheckpointCoordinator, 'commit', stop)
-                flow().take_all()
+                flow().take_all(max_rows=1_000_000, max_bytes=1024**3)
     with RunContext.resume(reference) as run, data.local_execution(workers=2):
         before = run.journal.execution_commits('action-1')
-        assert flow().take_all() == [{'v': (i + 1) * 2} for i in range(12)]
+        assert flow().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'v': (i + 1) * 2} for i in range(12)]
         after = run.journal.execution_commits('action-1')
         assert after[:len(before)] == before
         assert committed[0] in {item['commit_id'] for item in after}

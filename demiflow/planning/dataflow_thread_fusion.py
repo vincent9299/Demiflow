@@ -6,8 +6,8 @@ or timed batch flushes. Logical state/recovery/effect declarations remain intact
 from dataclasses import replace
 from ..resources.contracts import ResourceProfile
 
-_TERMINALS = frozenset({'take', 'take_all', 'take_batch', 'iter_rows', 'iter_batches',
-    'count', 'columns', 'schema', 'size_bytes', 'materialize', 'collect_summary', 'run_stream',
+_TERMINALS = frozenset({'take', 'take_all', 'iter_rows', 'iter_batches',
+    'count', 'columns', 'schema', 'size_bytes', 'materialize', 'run_stream',
     'write_lance', 'write_file'})
 
 

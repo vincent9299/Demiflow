@@ -224,7 +224,7 @@ def test_f7c_default_edit_same_run_resume_refuses(tmp_path, monkeypatch, form):
         with RunContext.start(root, limits=LIMITS) as run:
             reference = run.ref
             with data.local_execution(workers=1, worker_mode="process", partitions=1):
-                pipeline().materialize().take_all()
+                pipeline().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     # SIGKILL belongs to an actual managed child, never pytest's thread host.
     assert crashed.value.code == 'UNKNOWN_EFFECT'
     assert 'worker connection closed' in str(crashed.value)
@@ -241,7 +241,7 @@ def test_f7c_default_edit_same_run_resume_refuses(tmp_path, monkeypatch, form):
     with pytest.raises(DataflowError, match="Loaded program code differs from the sealed pin") as excinfo:
         with RunContext.resume(reference):
             with data.local_execution(workers=1, worker_mode="process", partitions=1):
-                pipeline().materialize().take_all()
+                pipeline().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert not isinstance(excinfo.value, TimeoutError)
     assert excinfo.value.code == 'INVALID_CONTRACT'  # existing v3 code-pin rejection vocabulary
     assert journal.execution_commits('action-1') == commits
@@ -289,7 +289,7 @@ def test_f7c_default_clean_run_succeeds(tmp_path, monkeypatch, form):
     with RunContext.start(root, limits=LIMITS):
         with data.local_execution(workers=1, worker_mode="thread", partitions=1):
             out = (data.from_items(rows_in).map_async(transform, concurrency=1)
-                   .materialize().take_all())
+                   .materialize().take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert {r["input"]: r["value"] for r in out} == {i: i + 1 for i in range(8)}
 
 

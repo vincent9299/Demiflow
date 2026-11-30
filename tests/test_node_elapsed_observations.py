@@ -98,7 +98,7 @@ def test_worker_progress_carries_monotonic_busy_time_for_operators(tmp_path, mon
     with RunContext.start(tmp_path / 'run'), data.local_execution(workers=1, partitions=1):
         result = (data.range(4).map(lambda row: {'x': row['id'] + 1})
                   .filter(lambda row: row['x'] % 2 == 0)
-                  .flat_map(lambda row: [row, {'x': row['x'] + 10}]).take_all())
+                  .flat_map(lambda row: [row, {'x': row['x'] + 10}]).take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert result == [{'x': 2}, {'x': 12}, {'x': 4}, {'x': 14}]
     kinds = {kind for kind, _ in seen}
     assert {'MapOp', 'FilterOp', 'FlatMapOp'} <= kinds

@@ -17,7 +17,7 @@ def test_async_calls_really_overlap_without_losing_outputs(tmp_path):
             await asyncio.sleep((2 - row['n'] % 3) * .01)
             return {'n': row['n']}
     with RunContext.start(tmp_path / 'run'), data.local_execution():
-        actual = data.from_items([{'n': i} for i in range(6)]).map_async(Actor, concurrency=3).take_all()
+        actual = data.from_items([{'n': i} for i in range(6)]).map_async(Actor, concurrency=3).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert sorted(actual, key=lambda r: r['n']) == [{'n': i} for i in range(6)]
 
 
@@ -32,7 +32,7 @@ def test_shared_auto_json_actor_rejected_before_any_business_call(tmp_path):
     with pytest.raises(DataflowError, match='auto_json state requires concurrency 1'):
         with RunContext.start(tmp_path / 'run'), data.local_execution():
             data.from_items([{'n': 1}]).map(Counter, concurrency=3,
-                execution='thread', callable_scope='stage').take_all()
+                execution='thread', callable_scope='stage').take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert not called.exists()
 
 
@@ -46,7 +46,7 @@ def test_thread_calls_really_overlap(tmp_path):
             return row
     with RunContext.start(tmp_path / 'run'), data.local_execution():
         rows = data.from_items([{'n': i} for i in range(6)]).map(Actor,
-            concurrency=3, execution='thread').take_all()
+            concurrency=3, execution='thread').take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert sorted(rows, key=lambda r: r['n']) == [{'n': i} for i in range(6)]
 
 
@@ -84,9 +84,9 @@ def _factory_slots_and_rotation_resume(tmp_path, monkeypatch, *, scope, concurre
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, 'pump', interrupt)
-                pipeline().take_all()
+                pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
     with RunContext.resume(ref), data.local_execution():
-        rows = pipeline().take_all()
+        rows = pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert sorted(r['n'] for r in rows) == list(range(9))
         owners = {r['owner'] for r in rows}
         assert len(owners) == concurrency
@@ -112,5 +112,5 @@ def test_fast_result_reaches_consumer_while_predecessor_is_blocked(tmp_path):
         return row
     with RunContext.start(tmp_path / 'run'), data.local_execution():
         rows = data.from_items([{'n': 0}, {'n': 1}]).map(produce, concurrency=2,
-            execution='thread').map(consume).take_all()
+            execution='thread').map(consume).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows == [{'n': 1}, {'n': 0}]

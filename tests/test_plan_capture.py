@@ -38,7 +38,7 @@ def test_helper_chain_and_parameter_branch_use_real_dataset_graph(no_execution):
         rows = transform(data.range(5))
         if choice == 'sorted':
             rows = rows.sort('id')
-        return rows.take_all()
+        return rows.take_all(max_rows=1_000_000, max_bytes=1024**3)
 
     plain = capture_pipeline(entry, {'choice': 'plain'})
     sorted_plan = capture_pipeline(entry, {'choice': 'sorted'})
@@ -53,7 +53,7 @@ def test_shared_union_and_join_preserve_all_ports(no_execution):
     def entry():
         rows = data.range(4).map(forbidden)
         other = data.from_items([{'id': 1}])
-        return rows.union(rows.filter(forbidden)).join(other, on='id').take_all()
+        return rows.union(rows.filter(forbidden)).join(other, on='id').take_all(max_rows=1_000_000, max_bytes=1024**3)
 
     captured = capture_pipeline(entry, {})
     graph = captured.compiled.graph
@@ -86,7 +86,7 @@ def test_lazy_inputs_are_never_acquired(no_execution, tmp_path, source):
             ds = data.read_lance(str(tmp_path / 'does-not-exist.lance'), version=1)
         else:
             ds = data.read_datasource(Source())
-        return ds.map(forbidden).take_all()
+        return ds.map(forbidden).take_all(max_rows=1_000_000, max_bytes=1024**3)
 
     captured = capture_pipeline(entry, {})
     assert captured.kind == 'take_all'
@@ -95,7 +95,7 @@ def test_lazy_inputs_are_never_acquired(no_execution, tmp_path, source):
 
 def test_source_labels_use_frozen_table_name_and_version_without_io(no_execution):
     captured = capture_pipeline(lambda: data.read_lance(
-        's3://bucket/concepts.lance', version=7).take_all(), {})
+        's3://bucket/concepts.lance', version=7).take_all(max_rows=1_000_000, max_bytes=1024**3), {})
     graph = captured.compiled.graph
     view = build_logical_plan_view(graph)
     source = next(node for node in view['nodes'] if node['op_kind'] == 'lance')
@@ -111,7 +111,7 @@ def test_actor_factory_is_not_constructed(no_execution):
         __init__ = forbidden
         __call__ = forbidden
 
-    captured = capture_pipeline(lambda: data.range(3).map(Actor).take_all(), {})
+    captured = capture_pipeline(lambda: data.range(3).map(Actor).take_all(max_rows=1_000_000, max_bytes=1024**3), {})
     assert 'MapOp' in kinds(captured)
 
 
@@ -160,7 +160,7 @@ def test_prompt_configuration_is_compiled_without_model_lifecycle(no_execution, 
     def entry():
         return data.from_items([{'item': 'declared'}]).map_prompt_async(
             'enrich', config=pack, inputs={'payload': 'item'}, output='answer',
-            max_requests=1, concurrency=1).take_all()
+            max_requests=1, concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
 
     captured = capture_pipeline(entry, {})
     assert 'prompt' in kinds(captured)
@@ -176,7 +176,7 @@ def test_both_providers_use_identical_logical_compiler_without_ray_initializatio
     from demiflow.execution.executors.ray import RayDatasetExecutor
 
     def entry(executor):
-        return DataAPI(executor).range(3).map(forbidden).sort('id').take_all()
+        return DataAPI(executor).range(3).map(forbidden).sort('id').take_all(max_rows=1_000_000, max_bytes=1024**3)
 
     local = capture_pipeline(entry, {'executor': LocalDatasetExecutor(workers=2)})
     ray = capture_pipeline(entry, {'executor': RayDatasetExecutor(workers=2)})
@@ -188,7 +188,7 @@ def test_program_labels_read_only_frozen_compiler_facts(no_execution):
     def named_transform(row):
         forbidden()
 
-    captured = capture_pipeline(lambda: data.range(2).map(named_transform).take_all(), {})
+    captured = capture_pipeline(lambda: data.range(2).map(named_transform).take_all(max_rows=1_000_000, max_bytes=1024**3), {})
     view = build_logical_plan_view(captured.compiled.graph, declarations=captured.compiled.declarations)
     transform = next(n for n in view['nodes'] if n['op_kind'] == 'MapOp')
     assert transform['label'].endswith('named_transform')
@@ -197,7 +197,7 @@ def test_program_labels_read_only_frozen_compiler_facts(no_execution):
 
 
 def test_declared_business_labels_are_compiler_facts_not_topology(no_execution):
-    captured = capture_pipeline(lambda: data.range(2).map(forbidden, label='筛选参考候选').take_all(), {})
+    captured = capture_pipeline(lambda: data.range(2).map(forbidden, label='筛选参考候选').take_all(max_rows=1_000_000, max_bytes=1024**3), {})
     before = build_logical_plan_view(captured.compiled.graph, declarations=captured.compiled.declarations)
     after = build_logical_plan_view(captured.compiled.graph, declarations=captured.compiled.declarations,
                                    observation_labels=captured.compiled.observation_labels)
@@ -231,7 +231,7 @@ def test_local_configuration_resolves_native_limits_without_run(no_execution):
     def entry():
         with data.local_execution(workers=2, worker_mode='thread', memory_bytes=64 * 1024**2,
                                   native_resources={'memory_bytes': 32 * 1024**2, 'batch_rows': 7}):
-            return data.range(4).take_all()
+            return data.range(4).take_all(max_rows=1_000_000, max_bytes=1024**3)
 
     captured = capture_pipeline(entry, {})
     assert captured.policy.max_active_workers == 2
@@ -243,7 +243,7 @@ def test_stops_at_first_result_dependent_action(no_execution):
     reached = []
 
     def entry():
-        result = data.range(3).take_all()
+        result = data.range(3).take_all(max_rows=1_000_000, max_bytes=1024**3)
         reached.append(result)
         return data.from_items(result).count()
 
@@ -256,7 +256,7 @@ def test_stops_at_first_result_dependent_action(no_execution):
 def test_prerequisite_failure_and_no_action_are_not_success(no_execution):
     def entry():
         data.require(False, 'real prerequisite')
-        return data.range(1).count().take_all()
+        return data.range(1).count().take_all(max_rows=1_000_000, max_bytes=1024**3)
 
     with pytest.raises(ValueError, match='real prerequisite'):
         capture_pipeline(entry, {})
@@ -275,7 +275,7 @@ def test_lance_location_alias_uses_authoritative_manifest_without_cache_writes(n
     monkeypatch.setattr(IndexedLocations, '_ensure', forbidden)
     cache = tmp_path / 'absent-cache'
     monkeypatch.setenv('DEMIFLOW_LOCATION_CACHE', str(cache))
-    captured = capture_pipeline(lambda: data.read_lance(str(root / 'logical.lance'), version=2).take_all(), {})
+    captured = capture_pipeline(lambda: data.read_lance(str(root / 'logical.lance'), version=2).take_all(max_rows=1_000_000, max_bytes=1024**3), {})
     source = next(d.source_spec for d in captured.compiled.declarations if d.source_spec is not None)
     assert source.query.uri == str(root / 'physical/table.lance')
     assert source.query.version == 2
@@ -300,14 +300,14 @@ def test_readonly_location_lookup_keeps_duplicate_and_whole_document_validation(
 def test_swallowed_boundary_and_nested_capture_fail_closed(no_execution):
     def swallowed():
         try:
-            data.range(1).count().take_all()
+            data.range(1).count().take_all(max_rows=1_000_000, max_bytes=1024**3)
         except BaseException:
             pass
 
     with pytest.raises(DataflowError, match='swallowed'):
         capture_pipeline(swallowed, {})
     with pytest.raises(DataflowError, match='cannot nest'):
-        capture_pipeline(lambda: capture_pipeline(lambda: data.range(1).count().take_all(), {}), {})
+        capture_pipeline(lambda: capture_pipeline(lambda: data.range(1).count().take_all(max_rows=1_000_000, max_bytes=1024**3), {}), {})
     assert current_capture() is None
 
 
@@ -317,7 +317,7 @@ def test_explicit_run_start_is_rejected_before_creation(tmp_path):
 
     def entry():
         with RunContext.start(target):
-            data.range(1).count().take_all()
+            data.range(1).count().take_all(max_rows=1_000_000, max_bytes=1024**3)
 
     with pytest.raises(DataflowError, match='explicit run'):
         capture_pipeline(entry, {})
@@ -326,9 +326,9 @@ def test_explicit_run_start_is_rejected_before_creation(tmp_path):
 
 def test_capture_does_not_leak_into_ordinary_execution(tmp_path):
     from demiflow.execution.pipeline.run_context import RunContext
-    captured = capture_pipeline(lambda: data.range(3).take_all(), {})
+    captured = capture_pipeline(lambda: data.range(3).take_all(max_rows=1_000_000, max_bytes=1024**3), {})
     with RunContext.start(tmp_path / 'run'):
-        assert data.range(3).take_all() == [{'id': 0}, {'id': 1}, {'id': 2}]
+        assert data.range(3).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'id': 0}, {'id': 1}, {'id': 2}]
     assert captured.kind == 'take_all'
     assert current_capture() is None
 
@@ -344,7 +344,7 @@ def test_close_keeps_capture_bound_and_does_not_swallow_a_second_boundary(no_exe
             raise _Captured()
     def entry():
         try:
-            data.range(1).take_all()
+            data.range(1).take_all(max_rows=1_000_000, max_bytes=1024**3)
         except _Captured:
             events.append(current_capture().result is not None)
         result = closing()
@@ -362,8 +362,8 @@ def test_compile_callback_failure_resets_only_its_capture_scope(no_execution):
         assert current_capture() is not None
         raise failure
     with pytest.raises(ValueError) as caught:
-        capture_pipeline(lambda: data.range(1).take_all(), {}, on_compiled=callback)
+        capture_pipeline(lambda: data.range(1).take_all(max_rows=1_000_000, max_bytes=1024**3), {}, on_compiled=callback)
     assert caught.value is failure
     assert current_capture() is None
-    result = capture_pipeline(lambda: data.range(1).count().take_all(), {})
+    result = capture_pipeline(lambda: data.range(1).count().take_all(max_rows=1_000_000, max_bytes=1024**3), {})
     assert result.kind == 'take_all' and kinds(result) == ['range', 'AggregateOp', 'take_all']

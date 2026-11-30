@@ -153,9 +153,9 @@ def test_real_process_assignment_and_restore_launch_stay_below_original_64k(tmp_
             reference = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowCheckpointCoordinator, 'commit', interrupt)
-                pipeline().take_all()
+                pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
     with RunContext.resume(reference) as run, data.local_execution(workers=2, worker_mode='process'):
-        assert pipeline().take_all() == [{'i': i} for i in range(6)]
+        assert pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'i': i} for i in range(6)]
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
     assert observed and restores
 

@@ -21,9 +21,9 @@ def test_join_chain_matches_serial_with_duplicate_and_null_keys(first_how,second
         a,b,c=api.from_items(left),api.from_items(right),api.from_items(last)
         return a.join(b,on='k',right_on='kb',how=first_how).join(c,on='k',how=second_how).reduce_by_key(
             'k',lambda s,r:{'sequence':(s or {}).get('sequence',[])+[r]})
-    assert build(DataAPI()).take_all()==expected
+    assert build(DataAPI()).take_all(max_rows=1_000_000, max_bytes=1024**3)==expected
     with data.local_execution(workers=2,worker_mode='thread',partitions=3,batch_rows=2) as local:
-        assert build(data).take_all()==expected
+        assert build(data).take_all(max_rows=1_000_000, max_bytes=1024**3)==expected
         graph,physical,counters=native_region_evidence(local)
         assert len(counters)==1
         assert counters[0]['partition_builds']==3
@@ -54,9 +54,9 @@ def test_reuse_join_partitions_on_both_sides_and_reject_changed_keys(mode):
         if change:
             lhs=[{**row,'k':3-row['k']} for row in lhs]
         expected=oracle_join(lhs,oracle_join(c,d,on='x'),right_on='x')
-        assert_same_rows(build(DataAPI(),change).take_all(),expected)
+        assert_same_rows(build(DataAPI(),change).take_all(max_rows=1_000_000, max_bytes=1024**3),expected)
         with data.local_execution(workers=2,worker_mode=mode,partitions=3,batch_rows=1) as local:
-            assert_same_rows(build(data,change).take_all(),expected)
+            assert_same_rows(build(data,change).take_all(max_rows=1_000_000, max_bytes=1024**3),expected)
             graph,physical,counters=native_region_evidence(local)
             assert len(counters)==1
             assert counters[0]['partition_builds']==(3 if change else 4)
@@ -80,7 +80,7 @@ def test_reduce_with_rewritten_visible_key_is_repartitioned():
         left=api.from_items([{'k':1}]).reduce_by_key('k',lambda s,r:{'k':2})
         return left.join(api.from_items([{'k':2,'v':'matched'}]),on='k')
     with data.local_execution(workers=1,worker_mode='thread',partitions=2) as local:
-        assert build(data).take_all()==[{'k':2,'v':'matched'}]
+        assert build(data).take_all(max_rows=1_000_000, max_bytes=1024**3)==[{'k':2,'v':'matched'}]
         graph,physical,counters=native_region_evidence(local)
         assert counters==[]
         kinds={node.occurrence_id:node.kernel.kind for node in graph.nodes}

@@ -42,7 +42,7 @@ def test_public_task_batch_rebuilds_every_callable_shape(tmp_path, form):
     before = len(events(path))
     with RunContext.start(tmp_path / 'run') as run, data.local_execution(workers=2, batch_rows=3):
         options = {'fn_constructor_args': [path]} if form == 'class' else {}
-        actual = data.from_items([{'i': i} for i in range(7)]).map(callback, **options).take_all()
+        actual = data.from_items([{'i': i} for i in range(7)]).map(callback, **options).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert [row['within_task'] for row in actual] == [1, 2, 3, 1, 2, 3, 1]
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
     observed = events(path)[before:]
@@ -72,7 +72,7 @@ def test_public_task_batch_rebuilds_every_callable_shape(tmp_path, form):
 def test_explicit_streaming_scope_does_not_become_task_scope(scope):
     with data.local_execution(batch_rows=3):
         result = data.from_items([{'i': i} for i in range(7)]).map(Number,
-            execution='thread', callable_scope=scope, concurrency=1).take_all()
+            execution='thread', callable_scope=scope, concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert [row['within_task'] for row in result] == list(range(1, 8))
 
 
@@ -144,13 +144,13 @@ def test_filtered_and_expanded_chains_keep_original_task_boundaries():
     with data.local_execution(batch_rows=3):
         source = data.from_items([{'i': i} for i in range(7)])
         filtered = source.filter(lambda row: row['i'] % 2 == 0).select_columns(['i']).map(Number)
-        assert [row['within_task'] for row in filtered.take_all()] == [1, 2, 1, 1]
+        assert [row['within_task'] for row in filtered.take_all(max_rows=1_000_000, max_bytes=1024**3)] == [1, 2, 1, 1]
         expanded = source.flat_map(lambda row: [row, row]).rename_columns({'i': 'value'}).map(
             lambda row: {'i': row['value']}).map(Number)
-        assert [row['within_task'] for row in expanded.take_all()] == [1,2,3,4,5,6,1,2,3,4,5,6,1,2]
+        assert [row['within_task'] for row in expanded.take_all(max_rows=1_000_000, max_bytes=1024**3)] == [1,2,3,4,5,6,1,2,3,4,5,6,1,2]
         # Limit deliberately ends the old task group and creates a new batch.
         limited = source.filter(lambda row: row['i'] % 2 == 0).limit(4).map(Number)
-        assert [row['within_task'] for row in limited.take_all()] == [1, 2, 3, 1]
+        assert [row['within_task'] for row in limited.take_all(max_rows=1_000_000, max_bytes=1024**3)] == [1, 2, 3, 1]
 
 
 @pytest.mark.parametrize('form', ['class', 'closure'])
@@ -200,7 +200,7 @@ def test_actual_driver_resume_preserves_partial_task_and_committed_prefix(tmp_pa
             with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 1,
                     'checkpoint_interval_ms': 1, 'checkpoint_unconfirmed_rows': 2}) as run, data.local_execution(workers=4, batch_rows=5):
                 ref = run.ref
-                build().take_all()
+                build().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert 0 < cut['frontier'] < 23
     before = events(path)
     committed_calls = [event for event in before if event['event'] == 'call' and event['row'] < cut['frontier']]
@@ -214,7 +214,7 @@ def test_actual_driver_resume_preserves_partial_task_and_committed_prefix(tmp_pa
         with RunContext.resume(ref), data.local_execution(workers=2, batch_rows=999):
             # This seal has a 3-worker memory cohort. A tighter live envelope
             # cannot silently replace its exchanges or start a partial cohort.
-            build().take_all()
+            build().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert rejected.value.code == 'RESOURCE_INFEASIBLE'
     assert time.monotonic() - started < 30
     assert events(path) == before
@@ -222,7 +222,7 @@ def test_actual_driver_resume_preserves_partial_task_and_committed_prefix(tmp_pa
     with RunContext.resume(ref) as resumed, data.local_execution(workers=4, batch_rows=999):
         # Feasible resources still use the original sealed batch size, never
         # today's executor default or a replay of the committed task prefix.
-        rows = build().take_all()
+        rows = build().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert [row['within_task'] for row in rows] == [i % 5 + 1 for i in range(23)]
         assert any(fact['commit_id'] == cut['commit'] for fact in resumed.journal.execution_commits('action-1'))
     after = [event for event in events(path) if event['event'] == 'call' and event['row'] < cut['frontier']]

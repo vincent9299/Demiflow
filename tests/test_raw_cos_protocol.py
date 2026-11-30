@@ -77,7 +77,7 @@ def test_cos_version_path_signing_if_match_and_known_failures(tmp_path,monkeypat
         requests=[{'uri':'cos://fixture-bucket/中文%20file','source_version':{'kind':'cos_version_id','value':'v1+&two'}},
             {'uri':'cos://fixture-bucket/etag','source_version':{'kind':'http_etag','value':'"version-etag"'}},
             {'uri':'cos://fixture-bucket/missing'},{'uri':'cos://fixture-bucket/denied'}]
-        rows=data.from_items([{'id':i,'request':r} for i,r in enumerate(requests)]).fetch(store=LocalObjectStore(tmp_path/'objects'),policy=p).take_all()
+        rows=data.from_items([{'id':i,'request':r} for i,r in enumerate(requests)]).fetch(store=LocalObjectStore(tmp_path/'objects'),policy=p).take_all(max_rows=1_000_000, max_bytes=1024**3)
         results={r['id']:r['result'] for r in rows}
         assert results[0]['status']=='ok' and ObjectRef(**results[0]['raw_ref']).read(max_bytes=1024)==body
         assert results[0]['source']['cos_version_id']=='v1+&two'
@@ -93,7 +93,7 @@ def test_cos_version_path_signing_if_match_and_known_failures(tmp_path,monkeypat
 def test_remote_tls_rejection_is_a_terminal_receipt(tmp_path,monkeypatch,expired,hostname):
     with cos_origin(tmp_path,expired=expired,hostname=hostname) as (endpoint,cert,body,seen):
         rows=data.from_items([{'request':{'uri':'cos://fixture-bucket/item'}}]).fetch(
-            store=LocalObjectStore(tmp_path/'objects'),policy=policy(endpoint,cert,monkeypatch)).take_all()
+            store=LocalObjectStore(tmp_path/'objects'),policy=policy(endpoint,cert,monkeypatch)).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows[0]['result']['reason']=='tls_peer_rejected' and rows[0]['result']['terminal']
         assert not seen
 

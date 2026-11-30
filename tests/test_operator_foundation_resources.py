@@ -21,7 +21,7 @@ def test_releasing_one_result_keeps_the_other_readable(tmp_path):
         first = data.from_items([{'value': 1}]).materialize()
         second = data.from_items([{'value': 2}]).materialize()
         first.release()
-        assert second.take_all() == [{'value': 2}]
+        assert second.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'value': 2}]
         second.release()
 
 

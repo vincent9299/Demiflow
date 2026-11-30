@@ -77,7 +77,7 @@ def test_finite_join_output_checkpoint_restores_exact_prefix_and_multiplicity(tm
             with RunContext.start(tmp_path/'run',limits={'checkpoint_rows':64,
                     'checkpoint_interval_ms':60000,'timeout_s':60}) as run,data.local_execution(workers=4):
                 run_ref=run.ref
-                pipeline(100,10).take_all()
+                pipeline(100,10).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert 0 < boundary['emitted'] < 1000
     def launch(execution, lease, stage):
         resumed_stages.append(stage.stage_id)
@@ -85,7 +85,7 @@ def test_finite_join_output_checkpoint_restores_exact_prefix_and_multiplicity(tm
     with monkeypatch.context() as patch:
         patch.setattr(DataflowExecution, '_prepare_launch', launch)
         with RunContext.resume(run_ref) as run,data.local_execution(workers=4):
-            rows=pipeline(100,10).take_all()
+            rows=pipeline(100,10).take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert sorted((r['i'],r['j']) for r in rows)==[(i,j) for i in range(100) for j in range(10)]
             assert len(rows)==1000
             assert any(f['commit_id']==boundary['commit_id'] and f['status']=='acked'
@@ -113,7 +113,7 @@ def test_finite_join_memory_transport_does_not_accumulate_per_row_history(tmp_pa
     with RunContext.start(tmp_path/'run',limits={'checkpoint_rows':512,
             'max_row_bytes':64*1024,'max_batch_bytes':256*1024,
             'checkpoint_interval_ms':60000,'timeout_s':60}) as run,data.local_execution(workers=4):
-        rows=pipeline(16,16).take_all()
+        rows=pipeline(16,16).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert sorted((r['i'],r['j']) for r in rows)==[(i,j) for i in range(16) for j in range(16)]
         assert len(rows)==256
         frontiers=[]
@@ -163,7 +163,7 @@ def test_duplicate_memory_delivery_is_rejected_before_second_business_call(tmp_p
         # delivery within the original total budget; never mutate a sealed plan.
         with RunContext.start(tmp_path/'run',limits={'max_row_bytes':64*1024,
                 'max_batch_bytes':256*1024}),data.local_execution(workers=5,worker_mode='thread'):
-            pipeline(1,1).map(observe).take_all()
+            pipeline(1,1).map(observe).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(injected)==1
     assert events(path)==[{'event':'call','pid':os.getpid(),'i':0,'j':0}]
 

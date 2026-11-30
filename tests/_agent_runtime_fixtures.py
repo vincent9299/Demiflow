@@ -38,7 +38,7 @@ def collect_before_commit(dataset, directory, monkeypatch):
             with monkeypatch.context() as fault:
                 fault.setattr(TerminalSubscription, 'read_admitted', observed)
                 fault.setattr(DataflowCheckpointCoordinator, 'commit', interrupted)
-                dataset.take_all()
+                dataset.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert rows, 'the real worker must have produced a row before the injected interruption'
     assert run.journal.execution_commits('action-1') == []
     return rows, reference
@@ -46,7 +46,7 @@ def collect_before_commit(dataset, directory, monkeypatch):
 
 def resume_collect(dataset, reference):
     with RunContext.resume(reference), data.local_execution():
-        return dataset.take_all()
+        return dataset.take_all(max_rows=1_000_000, max_bytes=1024**3)
 
 
 def call_metrics(row):

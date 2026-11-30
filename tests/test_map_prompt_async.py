@@ -158,7 +158,7 @@ def test_nodes_bind_separate_models_options_and_budgets(server, method):
         inputs={'payload': 'first'}, output='second',
     )
     first_options['request_options']['max_tokens'] = 999
-    assert ds.materialize().take_all() == [{'item': 1, 'first': 'ok', 'second': 'ok'}]
+    assert ds.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'item': 1, 'first': 'ok', 'second': 'ok'}]
     assert [(r['body']['model'], r['body']['max_tokens']) for r in server['requests']] == [
         ('model-a', 13), ('model-b', 29),
     ]
@@ -187,7 +187,7 @@ def test_config_is_a_real_yaml_path_and_is_bound_at_declaration(server, tmp_path
         'enrich', config='prompts/enrich.yaml', inputs={'payload': 'item'}, output='answer',
     )
     path.write_text('invalid replacement')
-    assert ds.take_all()[0]['answer'] == 'ok'
+    assert ds.take_all(max_rows=1_000_000, max_bytes=1024**3)[0]['answer'] == 'ok'
 
 
 @pytest.mark.parametrize('limit', [-1, True, 1.5])
@@ -203,7 +203,7 @@ def test_numbered_images_reach_the_request_in_order(server):
     pictures=['data:image/png;base64,AAAA','data:image/png;base64,BBBB']
     rows=(DataAPI().from_items([{'item':{'task':'compare'},'pixels':pictures}])
           .map_prompt_async('enrich',config=parsed,inputs={'payload':'item','pictures':'pixels'},output='answer')
-          .take_all())
+          .take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert rows[0]['answer']=='ok' and len(server['requests'])==1
     content=server['requests'][0]['body']['messages'][1]['content']
     positions=[]
@@ -222,7 +222,7 @@ def test_images_and_multiple_outputs_map_onto_the_original_row(server):
     rows=(DataAPI().from_items([{'item':1,'image':'https://example.org/a.png','keep':True}])
           .map_prompt_async('enrich',config=parse_prompt_pack(pack),inputs={'payload':'item','picture':'image'},
                             outputs={'result':'answer','n':'count'})
-          .take_all())
+          .take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert rows==[{'item':1,'image':'https://example.org/a.png','keep':True,'answer':'ok','count':2}]
     parts=server['requests'][0]['body']['messages'][1]['content']
     assert any(p.get('image_url',{}).get('url')=='https://example.org/a.png' for p in parts)
@@ -231,7 +231,7 @@ def test_images_and_multiple_outputs_map_onto_the_original_row(server):
 def test_skipped_and_failed_rows_keep_their_original_data(server):
     server['status']=503
     items=[{'item':1,'skip':True},{'item':2,'skip':False}]
-    rows=prompt(DataAPI().from_items(items),when=lambda r:not r['skip'],error_output='error').take_all()
+    rows=prompt(DataAPI().from_items(items),when=lambda r:not r['skip'],error_output='error').take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert rows[0]==items[0]
     assert {k:rows[1][k] for k in items[1]}==items[1] and 'answer' not in rows[1]
     assert rows[1]['error']['type']

@@ -73,7 +73,7 @@ def run_graph(root, window=None):
         run = stack.enter_context(scope)
         rows = [{"id": i} for i in range(1093)] + [{"id": 1}] * 7
         materialized = data.from_items(rows).map_async(Counter(), concurrency=1).materialize()
-        result = materialized.take_all()
+        result = materialized.take_all(max_rows=1_000_000, max_bytes=1024**3)
         return result, run.ref
 
 
@@ -241,7 +241,7 @@ def test_checkpoint_accepts_plain_state_and_explicit_hooks(tmp_path, monkeypatch
     monkeypatch.setattr(action_limits, 'resolve_runtime_policy', checkpoint)
     with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 2}) as run:
         rows = data.from_items([{'id': i} for i in range(4)]).map_async(
-            HookCounter if hooks else PlainCounter).materialize().take_all()
+            HookCounter if hooks else PlainCounter).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows == [{'id': i, 'n': i+1} for i in range(4)]
         assert run.journal.source_binding('action-1-state-recovery-restriction') is None
         assert all(f['status'] == 'acked' for f in run.journal.execution_commits('action-1'))
@@ -352,8 +352,8 @@ def test_fixed_source_is_reused_after_source_capture_commit(tmp_path):
     with pytest.raises(RuntimeError):
         with RunContext.start(tmp_path / "run") as run:
             reference = run.ref
-            result = data.from_iter(source).map_async(Counter()).materialize().take_all()
+            result = data.from_iter(source).map_async(Counter()).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
             raise RuntimeError("later action failed")
     path.write_text('[{"id":999}]')
     with RunContext.resume(reference):
-        assert data.from_iter(source).map_async(Counter()).materialize().take_all() == result
+        assert data.from_iter(source).map_async(Counter()).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3) == result

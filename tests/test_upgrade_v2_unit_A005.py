@@ -62,7 +62,7 @@ def test_local_relational_streaming_map_uses_real_unified_execution(tmp_path, bo
         result = (source.map(lambda x: x + 1, inputs={'x': 'x'}, output='y', execution='thread')
                   if bound else source.map(lambda row: {'x': row['x'] + 1}, execution='thread'))
         expected = [{'x': 1, 'y': 2}, {'x': 2, 'y': 3}] if bound else [{'x': 2}, {'x': 3}]
-        assert sorted(result.take_all(), key=lambda row: row['x']) == expected
+        assert sorted(result.take_all(max_rows=1_000_000, max_bytes=1024**3), key=lambda row: row['x']) == expected
         assert run.journal.source_binding('action-1-dataflow-sealed') is not None
         commits = run.journal.execution_commits('action-1')
         assert commits and all(item['status'] == 'acked' for item in commits)

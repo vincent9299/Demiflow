@@ -71,8 +71,8 @@ def test_real_eight_concurrent_prompts_wait_for_original_response_capacity(tmp_p
         run = runs[0]
         assert run.limits['max_control_bytes'] == 64*1024**2
         assert run.directory.is_relative_to('/tmp')
-        assert len(saved.take_all()) == len(native_server) == 8
-        assert all(row['answer'] == 'ok' for row in saved.take_all())
+        assert len(saved.take_all(max_rows=1_000_000, max_bytes=1024**3)) == len(native_server) == 8
+        assert all(row['answer'] == 'ok' for row in saved.take_all(max_rows=1_000_000, max_bytes=1024**3))
         assert pending
         with run.journal._connection() as db:
             assert db.execute("SELECT consumed FROM runtime_budgets WHERE name='requests'").fetchone()[0] == 8

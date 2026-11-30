@@ -28,7 +28,7 @@ def test_real_shared_and_nested_stream_input_join_limit_and_terminal(tmp_path, p
         nested = shared.join(data.from_items([{'k': 1, 'tag': 'ok'}]), on='k').limit(1)
         assert events(path) == []
         with RunContext.start(tmp_path / 'run', limits={'timeout_s': 60}) as run:
-            assert nested.take_all() == [{'k': 1, 'value': 11, 'value_right': 11, 'tag': 'ok'}]
+            assert nested.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'k': 1, 'value': 11, 'value_right': 11, 'tag': 'ok'}]
             first = events(path)
             assert [event['k'] for event in first] == [0, 1, 2]
             assert nested.run_stream().emitted == 1

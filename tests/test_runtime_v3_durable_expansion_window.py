@@ -54,13 +54,13 @@ def test_two_outputs_park_and_resume_before_single_row_consumer(tmp_path, monkey
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, '_retire_phase', retire)
-                actual = pipeline().take_all()
+                actual = pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
             previous = run.journal.execution_commits('action-1')
     except Interrupted:
         assert interrupt and observed
         with RunContext.resume(ref) as run, data.local_execution(workers=1, worker_mode='process'):
             previous = run.journal.execution_commits('action-1')
-            actual = pipeline().take_all()
+            actual = pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
             current = run.journal.execution_commits('action-1')
             assert current[:len(previous)] == previous
             assert all(item['status'] == 'acked' for item in current)

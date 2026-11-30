@@ -30,7 +30,7 @@ def test_exclusion_keeps_scope_order_duplicates_nulls_and_pinned_payloads(tmp_pa
     pending=ds.exclude_keys(api.read_lance(blocked.uri,version=blocked.version),on='key')
     lance.write_dataset(pa.Table.from_pylist([values[0]]),source.uri,mode='overwrite')
     with RunContext.start(tmp_path / 'run') as run:
-        assert pending.take_all()==expected
+        assert pending.take_all(max_rows=1_000_000, max_bytes=1024**3)==expected
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
     proof = events(proof_path)
     scans = [e for e in proof if e['event'] == 'key_scan']
@@ -52,7 +52,7 @@ def test_empty_and_all_excluded(tmp_path,blocked):
     source=lance.write_dataset(pa.table({'key':[1,2,3],'v':['a','b','c']}),tmp_path/'source')
     keys=lance.write_dataset(pa.table({'key':pa.array(blocked,type=pa.int64())}),tmp_path/'keys')
     result=data.read_lance(source.uri,version=1).exclude_keys(data.read_lance(keys.uri,version=1),on='key')
-    assert result.take_all()==([] if blocked else source.to_table().to_pylist())
+    assert result.take_all(max_rows=1_000_000, max_bytes=1024**3)==([] if blocked else source.to_table().to_pylist())
 
 
 def test_composite_keys_and_early_close(tmp_path):
@@ -72,7 +72,7 @@ def test_empty_source_and_typed_projection(tmp_path):
     source=lance.write_dataset(pa.table({'key':pa.array([],type=pa.string()),
         'body':pa.array([],type=pa.large_string())}),tmp_path/'empty')
     assert data.read_lance(source.uri,version=1,columns=['body']).exclude_keys(
-        data.from_items([{'key':'missing'}]),on='key').take_all()==[]
+        data.from_items([{'key':'missing'}]),on='key').take_all(max_rows=1_000_000, max_bytes=1024**3)==[]
 
 
 def test_rejects_transforms_projection_missing_keys_and_native_failure(tmp_path,monkeypatch):
@@ -84,13 +84,13 @@ def test_rejects_transforms_projection_missing_keys_and_native_failure(tmp_path,
     with pytest.raises(ValueError,match='projection'):
         data.read_lance(source.uri,version=1,projection={'key':'key'}).exclude_keys(ds,on='key')
     with pytest.raises(InvalidLanceRequest, match="Lance columns not found:.*missing"):
-        ds.exclude_keys(ds,on='missing').take_all()
+        ds.exclude_keys(ds,on='missing').take_all(max_rows=1_000_000, max_bytes=1024**3)
     proof_path = install_lance_key_probe(tmp_path, monkeypatch, fail_relation=True)
     def payload(row):
         emit(proof_path, 'payload')
         return row
     with pytest.raises(RuntimeError,match='native test failure'):
-        ds.exclude_keys(ds,on='key').map(payload).take_all()
+        ds.exclude_keys(ds,on='key').map(payload).take_all(max_rows=1_000_000, max_bytes=1024**3)
     proof = events(proof_path)
     assert len([e for e in proof if e['event'] == 'relation']) == 1
     assert all(e['event'] not in {'payload', 'hydrate'} for e in proof)

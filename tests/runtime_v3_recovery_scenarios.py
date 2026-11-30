@@ -387,7 +387,7 @@ def _run_model_child(config):
     try:
         with _scope(directory) as run, _provider(config['provider']), recorder, _RayDataBlocker() as blocker:
             run_holder.append(run)
-            rows = _model_pipeline(config['model'], remote=config['task'] == 'remote_journal').take_all()
+            rows = _model_pipeline(config['model'], remote=config['task'] == 'remote_journal').take_all(max_rows=1_000_000, max_bytes=1024**3)
     except Exception as exc:
         if fault != 'after_send':
             raise

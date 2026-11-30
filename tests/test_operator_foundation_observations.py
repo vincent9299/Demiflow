@@ -74,7 +74,7 @@ def test_worker_metrics_match_real_expansion_and_filter(tmp_path, monkeypatch):
     with RunContext.start(tmp_path/'run'), data.local_execution(workers=1, partitions=1):
         result = (data.range(4).map(lambda row: {'x': row['id'] + 1})
                   .filter(lambda row: row['x'] % 2 == 0)
-                  .flat_map(lambda row: [row, {'x': row['x'] + 10}]).take_all())
+                  .flat_map(lambda row: [row, {'x': row['x'] + 10}]).take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert result == [{'x': 2}, {'x': 12}, {'x': 4}, {'x': 14}]
     assert ('MapOp', 4, 4) in finished
     assert ('FilterOp', 4, 2) in finished

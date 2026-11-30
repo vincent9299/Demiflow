@@ -40,7 +40,7 @@ if TYPE_CHECKING:  # runtime-type imports stay deferred (C04); no import cycle
     from demiflow.execution.action_driver.dataflow import DataflowExecution
 
 _BATCH_FORMATS = ("default", "numpy", "pandas", "pyarrow", "list")
-_INSPECT_KINDS = ("schema", "columns", "size_bytes", "stats", "collect_summary")
+_INSPECT_KINDS = ("schema", "columns", "size_bytes", "stats")
 _DEFAULT_BATCH_SIZE = 256
 
 
@@ -71,56 +71,87 @@ def _record_row(record: "Record", handle: "ActionHandle") -> "Row":
 
 
 def collect_rows(handle: "ActionHandle", *, limit: "int | None", bounds: "Bounds",
-                 schema_receiver=None, verify_complete: bool = False) -> "list[Row]":
-    """Bounded driver collection. limit=0 reads nothing; exceeding a budget fails
-    outright (never a truncated success). Reaching the limit closes the subscription
-    and keeps already-committed effect facts. With verify_complete (take_all),
-    one extra Record proves overflow without decoding or collecting it. Thus
-    an exact-limit result needs no extra slot in the returned collection."""
-    if limit is not None:
-        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
-            raise _error("INVALID_CONTRACT", "limit must be a non-negative integer or None")
-        if limit > bounds.max_output_rows:
-            raise _error("BUDGET_EXCEEDED", "take limit exceeds the output row budget")
-    if limit == 0 and not verify_complete:
-        handle.result()
-        handle.close()
-        return []
+                 schema_receiver=None, verify_complete: bool = False,
+                 max_bytes: "int | None" = None) -> "list[Row]":
+    """Collect into the original driver window, probing for EOI on complete results."""
+    from sys import getsizeof
+    from demiflow.execution.contracts.record_codec import _typed_shape
+
+    if limit is not None and (type(limit) is not int or limit < 0):
+        raise _error("INVALID_CONTRACT", "limit must be a non-negative integer or None")
+    if max_bytes is not None and (type(max_bytes) is not int or max_bytes <= 0):
+        raise _error("INVALID_CONTRACT", "max_bytes must be a positive integer or None")
+    maximum_rows = min(limit, bounds.max_output_rows) if limit is not None else bounds.max_output_rows
+    maximum_bytes = min(max_bytes, bounds.max_resident_bytes) if max_bytes is not None else bounds.max_resident_bytes
     rows: list = []
-    total_bytes = 0
-    records = handle.rows()
+    retained_bytes = 0
+    set_admission = getattr(handle, 'set_read_admission', None)
+    read_buffer = getattr(handle, 'read_buffer_reserve', lambda: 0)
+    conversion_reserve = getattr(handle, 'conversion_reserve', lambda: 0)
+
+    def admit_bytes(workspace):
+        if getsizeof(rows) + retained_bytes + workspace > maximum_bytes:
+            raise _error("BUDGET_EXCEEDED", "collected bytes exceed the bounded terminal window")
+
+    def admit_read(size, pending_rows, pending_bytes):
+        admit_bytes(size + pending_bytes + read_buffer())
+
+    records = None
     try:
-        for record in records:
-            if verify_complete and limit is not None and len(rows) == limit:
-                raise ValueError(f"Dataset contains more than the take_all limit of {limit} rows")
-            if len(rows) >= bounds.max_output_rows:
-                raise _error("BUDGET_EXCEEDED", "collected rows exceed the output row budget")
-            next_bytes = total_bytes + record.encoded_bytes
-            if next_bytes > bounds.max_resident_bytes:
-                raise _error("BUDGET_EXCEEDED", "collected bytes exceed the driver resident budget")
-            if schema_receiver is not None:
-                schema_receiver(record.schema_ref)
-            rows.append(_record_row(record, handle))
-            total_bytes = next_bytes
-            del record
-            if not verify_complete and limit is not None and len(rows) >= limit:
-                if hasattr(handle._execution, "satisfy_terminal"):
-                    handle._execution.satisfy_terminal()
-                    handle.result()
-                break
+        admit_bytes(0)
+        if maximum_rows == 0 and not verify_complete:
+            handle.result()
+        else:
+            if set_admission is not None:
+                set_admission(admit_read, read_count=lambda: maximum_rows - len(rows) + verify_complete)
+            records = handle.rows()
+            for record in records:
+                if len(rows) == maximum_rows:
+                    if verify_complete and limit == maximum_rows:
+                        raise ValueError(f"Dataset contains more than the take_all limit of {limit} rows")
+                    raise _error("BUDGET_EXCEEDED", "collected rows exceed the output row budget")
+                reserve = conversion_reserve()
+                if record.inline is not None:
+                    # The frozen value and the private public containers can
+                    # coexist. Reuse the typed codec's pre-copy shape proof.
+                    _, native, tree = _typed_shape(record.inline, bounds.max_row_bytes)
+                    admit_bytes(reserve + native + tree + 128)
+                else:
+                    # Legacy references are handled by the original bounded
+                    # payload reader. Charge its frame alongside retained rows.
+                    admit_bytes(reserve + record.payload_ref.size_bytes + record.encoded_bytes)
+                if schema_receiver is not None:
+                    schema_receiver(record.schema_ref)
+                row = _record_row(record, handle)
+                _, native, _ = _typed_shape(row, bounds.max_row_bytes)
+                rows.append(row)
+                retained_bytes += native
+                admit_bytes(reserve)
+                del record, row
+                if not verify_complete and len(rows) == maximum_rows:
+                    if hasattr(handle._execution, "satisfy_terminal"):
+                        handle._execution.satisfy_terminal()
+                        handle.result()
+                    break
+            if verify_complete:
+                handle.result()
+        if not rows and schema_receiver is not None:
+            ref = result_schema_ref(handle.result(), services=handle.services)
+            if ref is not None:
+                schema_receiver(ref)
     except BaseException:
-        handle._cleanup()  # cancel producers without masking the active failure
-        try:
-            records.close()
-        except Exception:
-            pass  # the active collection error remains authoritative
+        handle._cleanup()
+        if records is not None:
+            try:
+                records.close()
+            except Exception:
+                pass  # Retain the collection error.
         raise
-    records.close()
-    if not rows and schema_receiver is not None:
-        from demiflow.execution.outputs.terminals import result_schema_ref
-        ref = result_schema_ref(handle.result(), services=handle.services)
-        if ref is not None:
-            schema_receiver(ref)
+    finally:
+        if set_admission is not None:
+            set_admission(None)
+    if records is not None:
+        records.close()
     handle.close()
     return rows
 
@@ -391,10 +422,14 @@ class TerminalSubscription:
         try:
             while not self.closed and self._replay is not None and len(records) < max_records:
                 try:
-                    if batch_values:
-                        self._replay.peek_unit(check_workspace=workspace)
-                        if not records and (arrow := self._replay.pop_batch()) is not None:
-                            return (arrow,)
+                    unit = self._replay.peek_unit(check_workspace=workspace)
+                    if batch_values and not records and (arrow := self._replay.pop_batch()) is not None:
+                        return (arrow,)
+                    if admit is not None:
+                        # A real pending unit proves there is a next row. For
+                        # an Arrow unit this is before any scalar conversion.
+                        admit(0, len(records), payload_bytes)
+                    del unit
                     raw, record_id, sequence, size = self._replay.peek(check_workspace=workspace)
                 except StopIteration:
                     self._replay.close()
@@ -425,7 +460,11 @@ class TerminalSubscription:
                     from demiflow.execution.storage.record_schema import RecordSchemas
                     from demiflow.execution.contracts.dataflow import ArtifactRef
                     header = self._queue[0]
+                    if header['rows'] and admit is not None:
+                        admit(0, len(records), payload_bytes)
                     if self._live_arrow is None:
+                        if admit_workspace is not None:
+                            workspace(6 * header['result_batch']['size_bytes'] + 65536)
                         self._live_arrow = PublishedArrowRows(ArtifactRef(**header['result_batch']),
                             rows=header['rows'], first=header['sequence'], schema_ref=ArtifactRef(**header['schema_ref']),
                             schemas=RecordSchemas(store=self._store, bounds=self._bounds))
@@ -434,6 +473,12 @@ class TerminalSubscription:
                         records.append(arrow)
                     else:
                         while arrow.index < arrow.batch.num_rows and len(records) < max_records:
+                            if admit is not None:
+                                admit(0, len(records), payload_bytes)
+                            if admit_workspace is not None:
+                                current = arrow.batch.slice(arrow.index, 1)
+                                row_work = 8 * current.nbytes + 512 + 128 * len(current.schema)
+                                workspace(arrow.bytes + row_work)
                             record = arrow.record()
                             if records and payload_bytes + record.encoded_bytes > byte_window:
                                 break
@@ -476,6 +521,8 @@ class TerminalSubscription:
                 try:
                     with self._batch_commands():
                         for payload in batch:
+                            if admit is not None:
+                                admit(0, len(records), payload_bytes)
                             workspace(receive_bytes)
                             raw = next(frames)
                             size = record_encoded_bytes(raw, maximum=self._bounds.max_row_bytes,
@@ -524,23 +571,25 @@ def deliver_action_result(request, handle, *, bounds):
                                batch_format=arguments.get("batch_format", "default"),
                                drop_last=arguments.get("drop_last", False))
     if request.kind == "take":
-        return collect_rows(handle, limit=arguments.get("limit", 20), bounds=bounds)
-    if request.kind == "take_all":
-        return collect_rows(handle, limit=arguments.get("limit"), bounds=bounds,
-                            verify_complete=True)
-    if request.kind == "take_batch":
-        from demiflow.execution.storage.record_schema import RecordSchemas
-        schemas, seen = RecordSchemas(handle.services), []
+        format = arguments.get("format", "rows")
+        if format == "rows":
+            return collect_rows(handle, limit=arguments.get("limit", 20), bounds=bounds)
+        schemas = RecordSchemas(handle.services)
+        seen = []
+
         def receive_schema(ref):
             schema = schemas.read(ref)
             if not seen:
                 seen.append(schema)
             elif schema != seen[0]:
-                raise DataflowError('INVALID_CONTRACT', 'take_batch cannot mix declared schemas')
-        rows = collect_rows(handle, limit=arguments.get("batch_size", 20), bounds=bounds,
+                raise DataflowError('INVALID_CONTRACT', 'formatted take cannot mix declared schemas')
+
+        rows = collect_rows(handle, limit=arguments.get("limit", 20), bounds=bounds,
                             schema_receiver=receive_schema)
-        return _convert_batch(rows, arguments.get("batch_format", "default"), handle,
-                              schema=seen[0] if seen else None)
+        return _convert_batch(rows, format, handle, schema=seen[0] if seen else None)
+    if request.kind == "take_all":
+        return collect_rows(handle, limit=arguments["max_rows"], max_bytes=arguments["max_bytes"],
+                            bounds=bounds, verify_complete=True)
     result = handle.result()
     if request.kind == "count":
         return result.scalar
@@ -553,7 +602,7 @@ def deliver_action_result(request, handle, *, bounds):
         return materialized_handle(result, execution=handle._execution)
     if request.kind in {"write_datasink", "write_lance", "write_file"}:
         return write_result(result, kind=request.kind)
-    if request.kind in {"schema", "columns", "size_bytes", "collect_summary"}:
+    if request.kind in {"schema", "columns", "size_bytes"}:
         return inspect_result(handle, kind=request.kind)
     return result
 

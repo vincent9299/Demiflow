@@ -48,7 +48,7 @@ def test_one_worker_crosses_credit_windows_without_process_restarts(tmp_path, mo
     monkeypatch.setattr(DataflowExecution, '_set_result', finishing)
     monkeypatch.setattr(DataflowExecution, '_prepare_launch', allocating)
     with RunContext.start(tmp_path / 'run', limits={'timeout_s': 60}) as run, data.local_execution(workers=1):
-        assert pipeline().take_all() == [{'n': n + 1} for n in range(300)]
+        assert pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': n + 1} for n in range(300)]
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
     graph, physical = plans[0]
     assert len(allocations) == len(physical.stages) == 1
@@ -86,10 +86,10 @@ def test_fused_checkpoint_restores_original_plan_and_result_prefix(tmp_path, mon
         ref = run.ref
         with monkeypatch.context() as patch:
             patch.setattr(DataflowCheckpointCoordinator, 'commit', interrupt)
-            small_pipeline().take_all()
+            small_pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
     with RunContext.resume(ref) as resumed, data.local_execution(workers=1):
         before = resumed.journal.execution_commits('action-1')
-        assert small_pipeline().take_all() == [{'n': n} for n in range(6)]
+        assert small_pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': n} for n in range(6)]
         after = resumed.journal.execution_commits('action-1')
         assert after[:len(before)] == before
     assert len(plans[0].stages) == 1 and plans[1].plan_id == plans[0].plan_id

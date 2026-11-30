@@ -6,7 +6,6 @@ from contextvars import ContextVar
 
 from typing import Any, Mapping
 from demiflow.data import execution_contract as actions
-from demiflow.data.execution_contract import normalize_batch_format as _batch_format
 from demiflow.data.datasink import validate_write_result
 from demiflow.observability import observe_action, observe_batches, observe_rows
 
@@ -21,12 +20,8 @@ def execute_action(executor: actions.ExecutionPort, request: actions.ActionSpec)
         return _take(executor, request)
     if isinstance(request, actions.TakeAll):
         return _take_all(executor, request)
-    if isinstance(request, actions.TakeBatch):
-        return _take_batch(executor, request)
     if isinstance(request, actions.RequireColumns):
         return _require_columns(executor, request)
-    if isinstance(request, actions.CollectSummary):
-        return _collect_summary(executor, request)
     if isinstance(request, actions.Aggregate):
         return _aggregate(executor, request)
     if isinstance(request, actions.IterRows):
@@ -81,49 +76,35 @@ def _materialize(executor: actions.ExecutionPort, spec: actions.Materialize):
 
 
 def _take(executor: actions.ExecutionPort, spec: actions.Take):
-    maximum = spec.limit
     from demiflow.execution.pipeline.checked import action
     from demiflow.execution.executors.dataflow_api import make_action_request, run_dataset_action
-    with action("take", spec.source, spec.plan, arguments={"limit": maximum}) as checked, \
+    arguments = {"limit": spec.limit}
+    # The Python-row default preserves the original take declaration on resume.
+    if spec.format != "rows":
+        arguments["format"] = spec.format
+    with action("take", spec.source, spec.plan, arguments=arguments) as checked, \
             observe_action("take", spec.source, spec.plan, executor) as observer:
-        request = make_action_request(executor, checked.source, checked.plan,
-                                      kind="take", arguments={"limit": maximum})
-        rows = run_dataset_action(request)
-        observer.rows = len(rows)
-        observer.complete(limit=maximum, early_stopped=len(rows) == maximum)
-    return rows
+        request = make_action_request(executor, checked.source, checked.plan, kind="take", arguments=arguments)
+        value = run_dataset_action(request)
+        observer.rows = _batch_row_count(value)
+        if spec.format != "rows":
+            observer.batches = 1
+        observer.complete(limit=spec.limit, format=spec.format)
+    return value
 
 
 def _take_all(executor: actions.ExecutionPort, spec: actions.TakeAll):
-    maximum, limit = spec.limit, spec.original_limit
     from demiflow.execution.pipeline.checked import action
     from demiflow.execution.executors.dataflow_api import make_action_request, run_dataset_action
-    with action("take_all", spec.source, spec.plan, arguments={"limit": limit}) as checked, \
+    arguments = {"max_rows": spec.max_rows, "max_bytes": spec.max_bytes}
+    with action("take_all", spec.source, spec.plan, arguments=arguments) as checked, \
             observe_action("take_all", spec.source, spec.plan, executor) as observer:
-        request = make_action_request(executor, checked.source, checked.plan,
-                                      kind="take_all", arguments={"limit": maximum})
+        request = make_action_request(executor, checked.source, checked.plan, kind="take_all", arguments=arguments)
         rows = run_dataset_action(request)
+        checked.value(rows)
         observer.rows = len(rows)
-        observer.complete(limit=limit)
+        observer.complete(**arguments)
     return rows
-
-
-def _take_batch(executor: actions.ExecutionPort, spec: actions.TakeBatch):
-    size, batch_format = spec.batch_size, spec.batch_format
-    from demiflow.execution.pipeline.checked import action
-    from demiflow.execution.executors.dataflow_api import make_action_request, run_dataset_action
-    with action("take_batch", spec.source, spec.plan,
-                arguments={"batch_size": size, "batch_format": batch_format}) as checked, \
-            observe_action("take_batch", spec.source, spec.plan, executor) as observer:
-        request = make_action_request(executor, checked.source, checked.plan,
-                                      kind="take_batch",
-                                      arguments={"batch_size": size,
-                                                 "batch_format": _batch_format(batch_format)})
-        batch = run_dataset_action(request)
-        observer.rows = _batch_row_count(batch)
-        observer.batches = 1
-        observer.complete(batch_size=size, batch_format=batch_format)
-    return batch
 
 
 def _require_columns(executor: actions.ExecutionPort, spec: actions.RequireColumns):
@@ -141,38 +122,6 @@ def _require_columns(executor: actions.ExecutionPort, spec: actions.RequireColum
         if not expected <= set(actual) or exact and expected != set(actual):
             raise ValueError('Dataset columns differ from the explicit prerequisite')
         checked.value(None)
-
-
-def _collect_summary(executor: actions.ExecutionPort, spec: actions.CollectSummary):
-    max_rows, max_bytes = spec.max_rows, spec.max_bytes
-    from demiflow.data.runtime_contract import check_size
-    from demiflow.execution.pipeline.checked import action
-    from demiflow.execution.executors.dataflow_api import make_action_request, run_dataset_action
-    arguments = dict(max_rows=max_rows, max_bytes=max_bytes)
-    with action('collect_summary', spec.source, spec.plan, arguments=arguments) as checked:
-        result, used = [], 0
-        request = make_action_request(executor, checked.source, checked.plan,
-                                      kind="iter_rows", arguments={})
-        rows = iter(run_dataset_action(request))
-        try:
-            for row in rows:
-                if len(result) >= max_rows:
-                    raise ValueError('Summary row budget exceeded')
-                used += check_size(row, max_bytes)
-                if used > max_bytes:
-                    raise ValueError('Summary byte budget exceeded')
-                result.append(row)
-            check_size(result, max_bytes)
-            import json
-            raw = json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False).encode() + b'\n'
-            if len(raw) > max_bytes:
-                raise ValueError('Summary encoded byte budget exceeded')
-            checked.value(result)
-            return result
-        finally:
-            close = getattr(rows, 'close', None)
-            if close is not None:
-                close()
 
 
 def _aggregate(executor: actions.ExecutionPort, spec: actions.Aggregate):

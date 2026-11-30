@@ -11,7 +11,7 @@ def test_moduleless_business_callable_keeps_original_public_execution(tmp_path,m
     assert restored.__module__ is None and restored({'id':3})=={'id':4}
     monkeypatch.setenv('DEMIFLOW_RESOURCE_ROOT',str(tmp_path/'resources'))
     with RunContext.start(tmp_path/'run'),data.local_execution(workers=1,worker_mode='process'):
-        assert data.from_items([{'id':3}]).map(fn).take_all()==[{'id':4}]
+        assert data.from_items([{'id':3}]).map(fn).take_all(max_rows=1_000_000, max_bytes=1024**3)==[{'id':4}]
 
 
 def test_large_business_helper_keeps_original_public_execution(tmp_path,monkeypatch):
@@ -31,7 +31,7 @@ def test_large_business_helper_keeps_original_public_execution(tmp_path,monkeypa
     assert restored({'id':3})==expected[0]
     monkeypatch.setenv('DEMIFLOW_RESOURCE_ROOT',str(tmp_path/'resources'))
     with RunContext.start(tmp_path/'run'),data.local_execution(workers=1,worker_mode='process'):
-        assert data.from_items([{'id':3}]).map(map_row).take_all()==expected
+        assert data.from_items([{'id':3}]).map(map_row).take_all(max_rows=1_000_000, max_bytes=1024**3)==expected
 
 
 

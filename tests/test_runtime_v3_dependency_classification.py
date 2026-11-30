@@ -320,7 +320,7 @@ def test_process_worker_runs_a_row_function_with_a_lazy_absolute_import(lazy_abs
     if preloaded:
         importlib.import_module(names['helper'])    # the driver uses the helper too
     with RunContext.start(tmp_path / 'run'), data.local_execution(workers=1, worker_mode='process'):
-        rows = data.from_items([{'x': 1}, {'x': 2}]).map(entry.transform).take_all()
+        rows = data.from_items([{'x': 1}, {'x': 2}]).map(entry.transform).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(row['x'] for row in rows) == [10, 20] and {row['tag'] for row in rows} == {'v1'}
 
 
@@ -350,7 +350,7 @@ if sys.argv[1] == 'start':
 else:
     context = RunContext.resume(RunRef(str(path), RunJournal(path).recovery_identity()['run_id']))
 with context, data.local_execution(workers=1, worker_mode=sys.argv[2]):
-    rows = data.from_items([{'n': n} for n in range(10)]).map(transform).take_all()
+    rows = data.from_items([{'n': n} for n in range(10)]).map(transform).take_all(max_rows=128, max_bytes=65536)
 print(sorted(row['value'] for row in rows))
 """)
     env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1]), PYTHONDONTWRITEBYTECODE='1',

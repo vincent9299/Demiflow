@@ -135,7 +135,7 @@ def run_boundaries(root, base, calls):
     path,digest=archive(case)
     with RunContext.start(case/'reader'):
         for results in (False,True):
-            rows=data.read_legacy_queue_records(str(path),sha256=digest,pool='p',through=1,results=results).take_all()
+            rows=data.read_legacy_queue_records(str(path),sha256=digest,pool='p',through=1,results=results).take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert len(rows)==1 and rows[0]['verification']['status']=='legacy_not_certified'
     assert hashlib.sha256(path.read_bytes()).hexdigest()==digest
     assert not Path(str(path)+'-wal').exists() and not Path(str(path)+'-shm').exists()

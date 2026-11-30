@@ -887,9 +887,7 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
             nodes[occ].kernel.configuration.get('shared_actor') for occ in stage.occurrences)}
         terminals = (nodes[occ].kernel for occ in graph.terminals)
         complete_action = all(s.finite for s in snapshots) and all(
-            kernel.kind == 'materialize' or (
-                kernel.kind == 'take_all' and kernel.configuration['arguments'].get('limit') is None)
-            for kernel in terminals)
+            kernel.kind in {'materialize', 'take_all'} for kernel in terminals)
         def park(exchange, reason):
             producer = nodes[edges[exchange.edge_id].producer].kernel
             # A finite kernel emits its complete result inside finish(). An

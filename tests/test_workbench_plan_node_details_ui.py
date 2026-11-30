@@ -31,7 +31,7 @@ def setup_materials(original):
         'def run_pipeline():\n'
         '    rows = data.from_items([{\"item\": \"x\"}]).map(clean, label="整理输入")\n'
         '    return rows.map_prompt_async("enrich", config="prompts/prompt.yaml",\n'
-        '        inputs={"payload":"item"}, output="answer", max_requests=1, label="联合出题").take_all()\n')
+        '        inputs={"payload":"item"}, output="answer", max_requests=1, label="联合出题").take_all(max_rows=128, max_bytes=65536)\n')
 
     register_fixture_flow(original)
 

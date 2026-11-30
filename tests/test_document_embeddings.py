@@ -37,12 +37,12 @@ def test_native_document_payload_and_replay(server, tmp_path):
         options={'sqlite_journal': {'path': str(tmp_path / 'journal.sqlite')}})
     # M004 and the pre-v3 native recovery guard already forbid materialize +
     # private SQLite. Delivery retains the original explicit request-cache mode.
-    rows = ds.take_all()
+    rows = ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert server['bodies'][0]['input'] == [text]
     assert len(server['bodies']) == 1
     assert next(r for r in rows if r['id'] == 'bad')['embedding'] is None
     assert next(r for r in rows if r['id'] == 'ok')['call']['input_text_sha256'] == value['text_sha256']
-    ds.take_all()
+    ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(server['bodies']) == 1
 
 

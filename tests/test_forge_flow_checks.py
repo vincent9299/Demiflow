@@ -276,7 +276,7 @@ def test_native_range_filter_count_declares_a_dataset_consumed_by_summary(tmp_pa
 from operators.rules import is_even
 
 def run():
-    return data.range(10).filter(is_even).count().collect_summary(max_rows=1)
+    return data.range(10).filter(is_even).count().take_all(max_rows=1, max_bytes=65536)
 """
     predicate = """from typing import TypedDict
 class Row(TypedDict):
@@ -286,7 +286,7 @@ def is_even(row: Row) -> bool:
 """
     report = simple_flow(tmp_path, catalog, source, predicate)
     assert report['status'] == 'checked', report['diagnostics']
-    assert [node['kind'] for node in report['nodes']] == ['range', 'filter', 'count', 'collect_summary']
+    assert [node['kind'] for node in report['nodes']] == ['range', 'filter', 'count', 'take_all']
     assert report['nodes'][0]['fields']['id'] == field(scalar('int'))
     assert report['nodes'][-2]['fields'] == {'count': field(scalar('int'))}
     assert report['nodes'][-2]['result'] == 'dataset'
