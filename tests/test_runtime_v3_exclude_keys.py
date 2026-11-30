@@ -63,17 +63,11 @@ def test_public_key_exclusion_uses_native_anti_join_and_bulk_hydrates_survivors(
     from demiflow.execution.hosts import datafusion
     from demiflow.execution.seal.sealed_plans import load_sealed_plan
     from demiflow.execution.contracts.relational_region import KEY_SQL_SUFFIX
-    from demiflow.operators.relational_sql import RelationalSQL
 
     keys = [None, *range(256), 127]
     source = str(tmp_path / 'fixed.lance')
     lance.write_dataset(pa.table({'k': keys, 'n': range(len(keys))}), source)
-    reads, string_joins = [], []
-    original_string_join = RelationalSQL.string_join
-    def string_join(*args):
-        string_joins.append(True)
-        return original_string_join(*args)
-    monkeypatch.setattr(RelationalSQL, 'string_join', string_join)
+    reads = []
     take = lance.LanceDataset._take_rows
 
     def key_only(*args, **kwargs):
@@ -82,12 +76,11 @@ def test_public_key_exclusion_uses_native_anti_join_and_bulk_hydrates_survivors(
     def selected_rows(dataset, ids, *, columns, **kwargs):
         reads.append((len(ids), tuple(columns)))
         return take(dataset, ids, columns=columns, **kwargs)
-    monkeypatch.setattr(datafusion, 'query_region_offsets', key_only)
+    monkeypatch.setattr(datafusion, '_start_sql_worker', key_only)
     monkeypatch.setattr(lance.LanceDataset, '_take_rows', selected_rows)
     expected = [{'k': k, 'n': i} for i, k in enumerate(keys) if k not in (2, 20)]
     for grant in (64, 1024):
         reads.clear()
-        string_joins.clear()
         with RunContext.start(tmp_path / str(grant), limits={'memory_bytes': grant << 20,
                 'max_row_bytes': 65536, 'max_batch_bytes': 2 << 20}) as run, data.local_execution(
                 workers=2, partitions=1, worker_mode='thread', memory_bytes=grant << 20):
@@ -96,7 +89,6 @@ def test_public_key_exclusion_uses_native_anti_join_and_bulk_hydrates_survivors(
             stages = load_sealed_plan(run.directory, 'action-1', version='v3')['physical'].stages
         assert result == expected
         assert all(not s.stage_id.endswith(KEY_SQL_SUFFIX) for s in stages)
-        assert string_joins == []
         assert reads == [(256, ('k', 'n'))]
 
 
@@ -105,7 +97,6 @@ def test_fixed_native_key_exclusion_admits_wide_reads_only_for_survivors(tmp_pat
     from demiflow.execution.seal.sealed_plans import load_sealed_plan
     from demiflow.execution.contracts.relational_region import KEY_BATCH_ARROW_SUFFIX
     from demiflow.operators import relational
-    from demiflow.operators.relational_sql import RelationalSQL
 
     left = str(tmp_path / 'left.lance')
     right = str(tmp_path / 'right.lance')
@@ -114,12 +105,7 @@ def test_fixed_native_key_exclusion_admits_wide_reads_only_for_survivors(tmp_pat
     lance.write_dataset(pa.table({'k': [9, None, -1, 9]}), right)
     expected = [row for row in raw if row['k'] not in (9, -1)]
     membership, read = relational.key_membership, lance.LanceDataset._take_rows
-    calls, inputs, constructors = [], [], []
-    old_join = RelationalSQL.join
-    def original_join(builder, left, right, source):
-        constructors.append(source.how)
-        return old_join(builder, left, right, source)
-    monkeypatch.setattr(RelationalSQL, 'join', original_join)
+    calls, inputs = [], []
 
     def query(*args, **kwargs):
         raise AssertionError('native typed key selection invoked SQL offsets')
@@ -132,13 +118,12 @@ def test_fixed_native_key_exclusion_admits_wide_reads_only_for_survivors(tmp_pat
         inputs.extend(ids)
         return read(ds, ids, columns=columns, **kwargs)
 
-    monkeypatch.setattr(datafusion, 'query_region_offsets', query)
+    monkeypatch.setattr(datafusion, '_start_sql_worker', query)
     monkeypatch.setattr(relational, 'key_membership', contains)
     monkeypatch.setattr(lance.LanceDataset, '_take_rows', hydrate)
     for memory in (64, 1024):
         calls.clear()
         inputs.clear()
-        constructors.clear()
         with RunContext.start(tmp_path / str(memory), limits={'memory_bytes': memory<<20,
                 'max_row_bytes': 65536, 'max_batch_bytes': 2<<20}) as run, data.local_execution(
                 workers=2, partitions=1, worker_mode='thread', memory_bytes=memory<<20):
@@ -147,7 +132,6 @@ def test_fixed_native_key_exclusion_admits_wide_reads_only_for_survivors(tmp_pat
             physical = load_sealed_plan(run.directory,'action-1',version='v3')['physical']
         assert len(physical.stages) == 1 and physical.stages[0].stage_id.endswith(KEY_BATCH_ARROW_SUFFIX)
         assert calls and set(calls) == {'membership'}
-        assert not constructors
         assert len(set(inputs)) == len(inputs) == len(expected)
 
 
@@ -224,7 +208,7 @@ def test_fixed_sources_with_string_keys_use_native_spool_exclusion(tmp_path, mon
     def unexpected(*args, **kwargs):
         raise AssertionError('string keys require ordinary native spool exclusion')
 
-    monkeypatch.setattr(datafusion, 'query_region_offsets', unexpected)
+    monkeypatch.setattr(datafusion, '_start_sql_worker', unexpected)
     monkeypatch.setattr(BatchKeySelection, 'append', unexpected)
     with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 1024 << 20}) as context, data.local_execution(
             workers=1, partitions=1, worker_mode='thread', memory_bytes=1024 << 20):

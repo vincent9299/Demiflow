@@ -1,15 +1,11 @@
-"""Internal process-isolated execution for the Dataset compiler.
-
-This module is platform implementation, not a supported business API. Submit
-work through Dataset; only the ordinary writer publishes business destinations.
-"""
+"""Optional process-isolated SQL over fixed private Lance inputs."""
 from __future__ import annotations
 
 from demiflow.execution.hosts.capacity import sample_cgroup_memory as _cgroup_memory
 from demiflow.execution.journal.native_diagnostics import write_document
 
 from demiflow.execution.hosts.bounded_process import (
-    LimitedWriter, PipeLog, ProcessSlots, mandatory_json, slot,
+    PipeLog, ProcessSlots, slot,
     _cpu_capacity, _directory_bytes, _save, _stop, _worker_environment,
 )
 
@@ -97,117 +93,6 @@ def _start_sql_worker(request, env, log, descriptors):
         start_new_session=True, pass_fds=(*descriptors, *inherited_unit()))
 
 
-def query_region_offsets(sql, *, tables, max_pairs, rss_bytes, check_stop, selection=False,
-                         key_functions=()):
-    """Use one already-granted CPU and RSS window for a complete finite relation.
-
-    Each input is an ordered sequence of (canonical binary key or null, spool
-    offset), or a compact typed-key column for a left-row selection. The
-    relation kernel owns SQL, join semantics, and offset hydration.
-    Anonymous IPC consumes part of the same grant; no storage or result commits.
-    """
-    import pickle
-    import psutil
-    from demiflow.execution.hosts.datafusion import LimitedWriter
-    from demiflow.execution.contracts.dataflow_errors import DataflowError
-    if type(max_pairs) is not int or max_pairs < 0 or type(rss_bytes) is not int or rss_bytes <= 0:
-        raise DataflowError('INVALID_CONTRACT', 'invalid native relation window')
-    check_stop()
-    # Keep both anonymous files plus the child's interpreter and Arrow pool
-    # inside the declared total. Callers separately own their input/output lists.
-    wire_limit = rss_bytes // 16
-    if selection:
-        import pyarrow as pa
-        from demiflow.execution.contracts.relational_region import selection_wire_bytes
-        wire_limit = selection_wire_bytes(rss_bytes)
-        if (max_pairs + 7) // 8 > wire_limit:
-            raise DataflowError('BUDGET_EXCEEDED', 'native row selection exceeds its window')
-    if type(sql) is not str or not sql.strip() or type(tables) is not dict or not tables:
-        raise DataflowError('INVALID_CONTRACT', 'invalid native relation query or bindings')
-    if len(sql) >= wire_limit or len(sql.encode()) >= wire_limit:
-        raise DataflowError('BUDGET_EXCEEDED', 'native relation SQL exceeds its memory window')
-    import pyarrow as pa
-    input_bytes = 0
-    for name, rows in tables.items():
-        if type(name) is not str or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
-            raise DataflowError('INVALID_CONTRACT', 'invalid native relation input name')
-        if isinstance(rows, pa.Table):
-            if (selection or len(rows.schema.names) != len(set(rows.schema.names))
-                    or 'off' not in rows.schema.names or rows.schema.field('off').type != pa.int64()):
-                raise DataflowError('INVALID_CONTRACT', 'native typed input needs unique columns and int64 offsets')
-            input_bytes += rows.get_total_buffer_size() + sum(512 * c.num_chunks for c in rows.columns)
-            if input_bytes + 4096 > wire_limit or len(rows) > wire_limit // 8:
-                raise DataflowError('BUDGET_EXCEEDED', 'native typed input exceeds its window')
-            continue
-        if selection:
-            if not isinstance(rows, pa.ChunkedArray) or not (
-                    pa.types.is_binary(rows.type) or pa.types.is_integer(rows.type)
-                    or pa.types.is_boolean(rows.type) or pa.types.is_string(rows.type)
-                    or pa.types.is_large_string(rows.type)):
-                raise DataflowError('INVALID_CONTRACT', 'native selection requires a bounded primitive key column')
-            input_bytes += rows.get_total_buffer_size() + 512 * rows.num_chunks
-            if input_bytes + 4096 > wire_limit or len(rows) > wire_limit // 8:
-                raise DataflowError('BUDGET_EXCEEDED', 'native key selection exceeds its window')
-            continue
-        if not isinstance(rows, (list, tuple)):
-            raise DataflowError('INVALID_CONTRACT', 'native relation input must be a finite key table')
-        for index, (key, offset) in enumerate(rows):
-            if index % 1024 == 0:
-                check_stop()
-            if (key is not None and type(key) is not bytes or type(offset) is not int
-                    or not 0 <= offset < 2**63):
-                raise DataflowError('INVALID_CONTRACT', 'invalid canonical key or input offset')
-            input_bytes += (len(key) if key is not None else 0) + 128
-            if input_bytes > wire_limit:
-                raise DataflowError('BUDGET_EXCEEDED', 'native relation input exceeds its memory window')
-    with (tempfile.TemporaryFile(dir='/dev/shm') as request,
-          tempfile.TemporaryFile(dir='/dev/shm') as result):
-        spec = dict(region_offsets=True, selection=selection, tables=tables, sql=sql, max_pairs=max_pairs, parent_pid=os.getpid(),
-                    result_fd=result.fileno(), options={'threads': 1}, slot=0, rss_bytes=rss_bytes,
-                    wire_limit=wire_limit, key_functions=key_functions)
-        try:
-            pickle.dump(spec, LimitedWriter(request, wire_limit), protocol=5)
-        except ValueError as exc:
-            raise DataflowError('BUDGET_EXCEEDED', 'native relation request exceeds its memory window') from exc
-        request_bound = request.tell()
-        request.flush()
-        request.seek(0)
-        check_stop()
-        process = _start_sql_worker(f'/proc/self/fd/{request.fileno()}', _worker_environment(1),
-                                    subprocess.DEVNULL, (request.fileno(), result.fileno()))
-        try:
-            observed = psutil.Process(process.pid)
-            while process.poll() is None:
-                check_stop()
-                try:
-                    rss = observed.memory_info().rss
-                except psutil.NoSuchProcess:
-                    break
-                if rss + request_bound + wire_limit > rss_bytes:
-                    raise DataflowError('BUDGET_EXCEEDED', 'native relation child exceeded its granted RSS')
-                try:
-                    process.wait(timeout=.05)
-                except subprocess.TimeoutExpired:
-                    pass
-            check_stop()
-            if process.wait() != 0:
-                raise DataflowError('INTERNAL_PROTOCOL', 'native relation child exited without a result')
-            if not 0 < os.fstat(result.fileno()).st_size <= wire_limit:
-                raise DataflowError('INTERNAL_PROTOCOL', 'invalid native relation response size')
-            result.seek(0)
-            status, value = pickle.load(result)
-            if status == 'complete':
-                if selection and (type(value) is not bytearray or len(value) != (max_pairs + 7) // 8):
-                    raise DataflowError('INTERNAL_PROTOCOL', 'invalid native row selection')
-                return value
-            if status == 'budget':
-                raise DataflowError('BUDGET_EXCEEDED', value)
-            raise DataflowError('INTERNAL_PROTOCOL', value)
-        finally:
-            _stop(process)
-            process.wait()
-
-
 class DataFusionSession:
     """Internal query session, sharing admission slots by directory.
 
@@ -282,7 +167,7 @@ class DataFusionSession:
                 self._active -= 1
                 self._condition.notify_all()
 
-    def query(self, sql, *, sources, schema=None, views=None, batch_transform=None, label='query', _dataset_spec=None):
+    def query(self, sql, *, sources, schema=None, views=None, batch_transform=None, label='query'):
         """Execute one read-only SELECT and materialize a private typed result.
 
         sources maps SQL identifiers to {uri, version} or prior session results.
@@ -301,11 +186,6 @@ class DataFusionSession:
                 raise ValueError('Invalid source SQL identifier')
             if isinstance(ref, DataFusionResult):
                 ref = ref.source()
-            if _dataset_spec is not None and ref.get('format') == 'csv':
-                from demiflow.execution.sources.csv_source import assert_csv_unchanged
-                assert_csv_unchanged(ref)
-                bindings[name] = dict(ref)
-                continue
             if set(ref) != {'uri', 'version'} or type(ref['version']) is not int or ref['version'] < 1:
                 raise ValueError('Each source requires exactly uri and a fixed positive version')
             bindings[name] = {'uri': str(resolve_local_uri(ref['uri'])), 'version': ref['version']}
@@ -318,13 +198,13 @@ class DataFusionSession:
             self._active += 1
         try:
             with self._admit() as (slot, lock):
-                return self._run(sql, bindings, schema, views, batch_transform, label, slot, lock, dataset_spec=_dataset_spec)
+                return self._run(sql, bindings, schema, views, batch_transform, label, slot, lock)
         finally:
             with self._condition:
                 self._active -= 1
                 self._condition.notify_all()
 
-    def _run(self, sql, bindings, schema, views, transform, label, slot, lock, dataset_spec=None):
+    def _run(self, sql, bindings, schema, views, transform, label, slot, lock):
         from demiflow.execution.hosts.datafusion import slot as diagnostic_slot
         query_id = label + '-' + uuid.uuid4().hex
         with ExitStack() as stack:
@@ -338,10 +218,10 @@ class DataFusionSession:
                     diagnostic=Path(stack.enter_context(tempfile.TemporaryDirectory(
                         prefix='diagnostics-',dir=self._temporary.name)))
             return self._run_query(sql, bindings, schema, views, transform, label, slot, lock,
-                dataset_spec, query_id=query_id, managed_directory=diagnostic)
+                query_id=query_id, managed_directory=diagnostic)
 
     def _run_query(self, sql, bindings, schema, views, transform, label, slot, lock,
-                   dataset_spec, *, query_id, managed_directory):
+                   *, query_id, managed_directory):
         import cloudpickle
         import psutil
         directory = Path(self._temporary.name) / query_id
@@ -365,10 +245,10 @@ class DataFusionSession:
                    'batch_transform': transform, 'options': asdict(options),
                    'directory': str(directory), 'diagnostic': str(ipc_directory),
                    'managed_diagnostics': self.managed_diagnostics,
-                   'parent_pid': os.getpid(), 'slot': slot, 'dataset_spec': dataset_spec}
+                   'parent_pid': os.getpid(), 'slot': slot}
         payload = directory / 'request.pickle'
         payload.write_bytes(cloudpickle.dumps(request))
-        description = {k: v for k, v in request.items() if k not in {'schema', 'batch_transform', 'dataset_spec'}}
+        description = {k: v for k, v in request.items() if k not in {'schema', 'batch_transform'}}
         save_diagnostic(diagnostic / 'request.json', description)
         if sql is not None:
             if self.managed_diagnostics:
@@ -439,10 +319,6 @@ class DataFusionSession:
             result_path = ipc_directory / 'worker_result.json'
             result = json.loads(result_path.read_text()) if result_path.exists() else {}
             report['worker'] = result
-            if (not report['guard'] and dataset_spec and result.get('error_origin') == 'python_callback'):
-                callback_error = cloudpickle.loads((ipc_directory / 'callback_error.pickle').read_bytes())
-                if isinstance(callback_error, Exception):
-                    raise callback_error
             if report['guard'] or code or not result.get('complete') or not result.get('success'):
                 error = DataFusionQueryTimeout if report['guard'] == 'timeout' else DataFusionQueryError
                 raise error(f"DataFusion query failed ({report['guard'] or result.get('error_type') or code}); see {diagnostic}", report)
