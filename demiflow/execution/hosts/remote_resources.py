@@ -470,6 +470,12 @@ class RemoteResources:
         if record is None:
             return {**provider._observation(scope, allocation, "REQUESTED", "STALE_UNKNOWN"),
                     "physical_identity": None, "worker_boot_id": None}
+        if record.get("state") == "never_admitted":
+            observation = provider._observation(
+                scope, allocation, "TERMINATED", "FRESH", cleanup="CONFIRMED",
+                evidence_ref=record["cleanup_evidence"])
+            return {**observation, "boot_id": record["worker_boot"], "physical_identity": None,
+                    "worker_boot_id": record["worker_boot"]}
         prior = _read_record(self.unit.directory(scope, allocation) / "process.json")
         if prior is not None and prior.get("spec_hash") != record["spec_hash"]:
             raise DataflowError("FENCED", "Native worker process belongs to a different spec")
@@ -668,12 +674,48 @@ class RemoteResources:
                                                scope_id=scope, allocation_id=allocation)
         return {**observation, "boot_id": key["worker_boot"]}
 
+    def _never_admitted(self, provider, path, scope, allocation, worker_boot, provider_uid, operation_id, deadline):
+        unconfirmed = {"allocation_id": allocation, "cleanup": "UNCONFIRMED", "evidence_ref": None,
+                       "observed_at_ms": int(time.time() * 1000)}
+        if (provider_uid is not None or operation_id is None
+                or any(unit[1] == allocation for unit in self._state["units"])):
+            return unconfirmed
+        try:
+            path.parent.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            return unconfirmed
+        if provider.pool.record(allocation) is not None:
+            return unconfirmed
+        _remaining(deadline)
+        # The unit binding and controller index both precede reserve/Popen.
+        # Persist this cancellation in the same slot before exposing absence.
+        # A subsequent launch with the same allocation must see the fence.
+        record = {"controller": self._controller, "scope": scope, "allocation": allocation,
+                  "worker_boot": worker_boot, "retirement": operation_id, "state": "never_admitted",
+                  "cleanup_evidence": "never-spawned:" + allocation,
+                  "observed_at_ms": int(time.time() * 1000)}
+        path.parent.mkdir(parents=True, exist_ok=False)
+        self.unit.persist_provider_binding(record, scope_id=scope, allocation_id=allocation)
+        return self._no_spawn_receipt(record)
+
+    @staticmethod
+    def _no_spawn_receipt(record):
+        return {"allocation_id": record["allocation"], "cleanup": "CONFIRMED",
+                "evidence_ref": record["cleanup_evidence"], "observed_at_ms": record["observed_at_ms"]}
+
     def _absent(self, provider, scope, allocation, worker_boot, provider_uid, operation_id, deadline):
         path, record = self._record(scope, allocation)
         if record is None:
-            return {"allocation_id": allocation, "cleanup": "UNCONFIRMED", "evidence_ref": None}
+            return self._never_admitted(provider, path, scope, allocation, worker_boot,
+                                        provider_uid, operation_id, deadline)
         if record["worker_boot"] != worker_boot:
             raise DataflowError("FENCED", "Native worker cleanup differs from its original worker boot")
+        if record.get("state") == "never_admitted":
+            if provider_uid is not None or record["retirement"] != operation_id:
+                raise DataflowError("FENCED", "Native worker cleanup differs from its original retirement")
+            return self._no_spawn_receipt(record)
         observed = self._observe(provider, scope, allocation, record)
         if provider_uid is not None and provider_uid != observed.get("provider_uid"):
             raise DataflowError("FENCED", "Native worker cleanup differs from its recorded process")

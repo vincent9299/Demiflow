@@ -169,7 +169,7 @@ def test_bound_run_and_original_local_resources_are_real_and_idempotent(environm
     with open_host_session(host, run, deadline=deadline()) as session:
         assert session.probe_artifact(ref, expected, deadline=deadline()).digest == ref.digest
         assert session.inspect(SCOPE, allocation, deadline=deadline())["observation"] == "STALE_UNKNOWN"
-        assert retire(session, allocation)["cleanup"] == "UNCONFIRMED"
+        assert retire(session, allocation, provider_uid="unobserved-unit")["cleanup"] == "UNCONFIRMED"
         normal = session.describe_and_normalize(SCOPE, request, deadline=deadline())
         assert normal["spec"] == request
         assert ledger(environment).record(allocation) is None
@@ -471,3 +471,53 @@ def test_legacy_controller_requires_original_binding_and_audits_real_retired_uni
     publish_run_binding(environment, next_run)
     with open_host_session(host, next_run, deadline=deadline()):
         assert json.loads(controller.read_text())["previous_closure"] == finish["closure"]
+
+
+def test_never_delivered_present_is_confirmed_and_late_start_is_fenced(environment):
+    host, run, _, _, marker, _, children, _ = environment
+    allocation = "driver-only-allocation"
+    request, ref = invocation(environment, allocation)
+    with open_host_session(host, run, deadline=deadline()) as abandoned:
+        digest = abandoned.describe_and_normalize(SCOPE, request, deadline=deadline())["spec_hash"]
+        children[-1].kill()
+        assert children[-1].wait(timeout=5) is not None
+    with abandoned.reconnect(deadline=deadline()) as recovery:
+        proof = retire(recovery, allocation)
+        assert proof == {
+            "allocation_id": allocation, "cleanup": "CONFIRMED",
+            "evidence_ref": "never-spawned:" + allocation, "observed_at_ms": proof["observed_at_ms"],
+        }
+        assert type(proof["observed_at_ms"]) is int and proof["observed_at_ms"] > 0
+        assert retire(recovery, allocation) == proof
+        assert recovery.inspect(SCOPE, allocation, deadline=deadline())["phase"] == "TERMINATED"
+        with pytest.raises(DataflowError) as late:
+            ensure(recovery, request, ref, digest)
+        assert late.value.code == "FENCED"
+        assert recovery.finish_attempt(deadline=deadline())["retired"] == 0
+    assert ledger(environment).record(allocation) is None
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("evidence", ["unit-directory", "different-scope-index", "local-reservation"])
+def test_never_delivered_cleanup_requires_all_three_empty_authorities(environment, evidence):
+    host, run, *_ = environment
+    allocation = "not-proved-absent"
+    with open_host_session(host, run, deadline=deadline()):
+        pass
+    controller = controller_path(environment)
+    if evidence == "unit-directory":
+        (controller.parent / SCOPE / allocation).mkdir(parents=True)
+    elif evidence == "different-scope-index":
+        record = json.loads(controller.read_text())
+        record["units"] = [["original-other-scope", allocation]]
+        record["issued"] = 1
+        controller.write_text(json.dumps(record))
+    else:
+        ledger(environment).reserve(allocation, "a" * 64,
+                                    {"cpu_millis": 1, "memory_bytes": 1 << 20}, deadline_ms=1000)
+    with open_host_session(host, run, deadline=deadline()) as session:
+        result = retire(session, allocation)
+        assert result["cleanup"] == "UNCONFIRMED" and result["evidence_ref"] is None
+        assert result["observed_at_ms"] > 0
+    if evidence == "local-reservation":
+        assert ledger(environment).record(allocation)["state"] == "RESERVED"
