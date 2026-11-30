@@ -148,6 +148,13 @@ def publishes_natively(sink) -> bool:
     return not isinstance(sink, QueueResultSink)
 
 
+def validate_terminal_write_declaration(request) -> None:
+    """Check the output module's passive target declaration before opening input."""
+    from demiflow.execution.outputs.sinks import terminal_write_target
+
+    terminal_write_target(request)
+
+
 # A typed row encodes each JSON value as {"t": kind, "v": value}: at most nine times
 # the value's canonical JSON bytes with its separator (one digit and a comma become
 # '{"t":"int","v":1}' and a comma). Ten bounds that, plus the field it is stored in.

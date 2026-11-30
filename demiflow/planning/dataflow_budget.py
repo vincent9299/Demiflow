@@ -175,8 +175,8 @@ def terminal_budget(request, nodes, producer, *, bounds, semantic):
     from demiflow.execution.contracts.dataflow import MIN_TERMINAL_INDEX, MIN_TERMINAL_WORKSPACE
     native_publication = request.kind in {'write_lance', 'write_file', 'write_datasink'}
     if native_publication:
-        from demiflow.execution.outputs.sinks import terminal_write_target
-        terminal_write_target(request)
+        from demiflow.execution.compiler_support.dataflow_native import validate_terminal_write_declaration
+        validate_terminal_write_declaration(request)
     # The first terminal block and its first forest root occupy 3 KiB
     # while the input/output payload is still resident. Seal both windows
     # into the original profile; do not borrow half of that payload grant.
