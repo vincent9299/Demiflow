@@ -279,6 +279,16 @@ def _aggregates():
                  for index, value in enumerate(values))
 
 
+def _lance_write_case(context, dataset):
+    from demiflow.execution.contracts.dataflow import ActionProgram
+    from demiflow.lance.model import LanceWriteSpec
+
+    uri = context.path('written.lance')
+    spec = LanceWriteSpec(uri, mode='create')
+    return case(dataset, 'write_lance', {'uri': uri, 'mode': 'create'},
+                programs=(ActionProgram(name='write_lance', kind='sink', value=spec),))
+
+
 def _queue_sink(c):
     from demiflow.execution.native_queue.queue_sinks import QueueResultSink
     return QueueResultSink(c.queue(), pool='default', result='result')
@@ -476,10 +486,11 @@ CASES = {
     'terminal_write_datasink': lambda c: case(c.rows().map(identity), 'write_datasink', sink=FixedSink()),
     'terminal_write_datasink_missing': lambda c: case(c.rows().map(identity), 'write_datasink'),
     'terminal_write_datasink_queue': lambda c: case(c.rows().map(identity), 'write_datasink', sink=_queue_sink(c)),
-    'terminal_write_lance': lambda c: case(c.rows().map(identity), 'write_lance', {'uri': c.path('written.lance'), 'mode': 'create'}),
-    'terminal_write_lance_sorted': lambda c: case(c.rows().sort('x'), 'write_lance', {'uri': c.path('written.lance'), 'mode': 'create'}),
-    'terminal_write_lance_join': lambda c: case(c.rows().join(c.rows(), on='k'), 'write_lance',
-                                                {'uri': c.path('written.lance'), 'mode': 'create'}),
+    'terminal_write_lance': lambda c: _lance_write_case(c, c.rows().map(identity)),
+    'terminal_write_lance_sorted': lambda c: _lance_write_case(c, c.rows().sort('x')),
+    'terminal_write_lance_join': lambda c: _lance_write_case(c, c.rows().join(c.rows(), on='k')),
+    'terminal_write_lance_missing_program': lambda c: case(c.rows(), 'write_lance',
+        {'uri': c.path('written.lance'), 'mode': 'create'}),
     'terminal_write_file': lambda c: case(c.rows().map(identity), 'write_file',
                                           {'format': 'parquet', 'path': c.path('out.parquet'), 'options': {}}),
     'terminal_unknown': lambda c: case(c.rows().map(identity), 'not_a_terminal'),
@@ -539,7 +550,7 @@ for _name, _build in {
     'prepend': lambda c: case(c.rows().prepend(c.rows([{'x': 0}]), max_rows=10)),
     'exclude_keys': lambda c: case(c.lance().exclude_keys(c.lance(), on='k')),
     'take_zero': lambda c: case(c.rows().map(identity), 'take', {'limit': 0}),
-    'write_lance': lambda c: case(c.rows().map(identity), 'write_lance', {'uri': c.path('written.lance'), 'mode': 'create'}),
+    'write_lance': lambda c: _lance_write_case(c, c.rows().map(identity)),
     'graph_broadcast': lambda c: _graph(c, 'broadcast'),
     'graph_target': lambda c: _graph(c, 'target', target_field='k', target_classes={'a': ['first'], 'b': ['second']}),
     'graph_literal_prefix': lambda c: _graph(c, 'broadcast', base=_data().range(5)),
@@ -563,16 +574,13 @@ _BUDGET_PLANS = {
                                                              output='answer', concurrency=2), 'take_all', {'limit': None}),
     'embeddings': lambda c: case(c.rows().map_embeddings(model=c.model, inputs={'text': 'text'}), 'take_all', {'limit': None}),
     'fetch': lambda c: case(c.rows().fetch(store=c.store()), 'take_all', {'limit': None}),
-    'write_lance': lambda c: case(c.rows().map(identity), 'write_lance', {'uri': c.path('written.lance'), 'mode': 'create'}),
-    'write_lance_items': lambda c: case(c.rows(), 'write_lance', {'uri': c.path('written.lance'), 'mode': 'create'}),
-    'write_lance_sorted': lambda c: case(c.rows().sort('x'), 'write_lance', {'uri': c.path('written.lance'), 'mode': 'create'}),
-    'write_lance_join': lambda c: case(c.rows().join(c.rows(), on='k'), 'write_lance',
-                                       {'uri': c.path('written.lance'), 'mode': 'create'}),
-    'write_lance_two_joins': lambda c: case(c.rows().join(c.rows(), on='k').join(c.rows(), on='k'), 'write_lance',
-                                            {'uri': c.path('written.lance'), 'mode': 'create'}),
-    'write_lance_prompt': lambda c: case(c.rows().map_prompt('enrich', config=c.pack, inputs={'payload': 'item'},
-                                                             output='answer'),
-                                         'write_lance', {'uri': c.path('written.lance'), 'mode': 'create'}),
+    'write_lance': lambda c: _lance_write_case(c, c.rows().map(identity)),
+    'write_lance_items': lambda c: _lance_write_case(c, c.rows()),
+    'write_lance_sorted': lambda c: _lance_write_case(c, c.rows().sort('x')),
+    'write_lance_join': lambda c: _lance_write_case(c, c.rows().join(c.rows(), on='k')),
+    'write_lance_two_joins': lambda c: _lance_write_case(c, c.rows().join(c.rows(), on='k').join(c.rows(), on='k')),
+    'write_lance_prompt': lambda c: _lance_write_case(c, c.rows().map_prompt(
+        'enrich', config=c.pack, inputs={'payload': 'item'}, output='answer')),
     'write_file': lambda c: case(c.rows().map(identity), 'write_file',
                                  {'format': 'parquet', 'path': c.path('out.parquet'), 'options': {}}),
     'write_datasink': lambda c: case(c.rows().map(identity), 'write_datasink', sink=FixedSink()),

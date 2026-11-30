@@ -8,6 +8,7 @@ coordinates platform writers; unrelated external mutation is detected at each
 inspection and is never adopted as our successful publication.
 """
 from contextlib import contextmanager
+from dataclasses import dataclass
 import csv
 import fcntl
 import hashlib
@@ -62,23 +63,47 @@ class _BudgetFile:
         self.closed = True
 
 
-class FileSink(Datasink):
-    def __init__(self, action, arguments):
-        self.action, self.run = action, action.context
-        self.format = arguments['format']
-        self.target = Path(arguments['path']).absolute()
+@dataclass(frozen=True)
+class FileWriteTarget:
+    """The passive declaration of the existing whole-file replacement."""
+
+    format: str
+    path: str
+    options: tuple
+
+    def __post_init__(self):
         if self.format not in ('json', 'csv', 'parquet'):
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Unknown file output format')
-        if '..' in self.target.parts or any(p.is_symlink() for p in (self.target, *self.target.parents)):
+        if type(self.path) is not str or not self.path:
+            raise DataflowError('INVALID_CONTRACT', 'File output requires a path')
+        if '..' in Path(self.path).parts:
             raise RecoveryContractError('File output destination contains a symlink or traversal')
-        self.options = dict(arguments.get('options') or {})
-        if self.options.pop('filesystem', None) is not None or arguments.get('native_options'):
+        options = dict(self.options)
+        if options.pop('filesystem', None) is not None:
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'File output requires a local filesystem')
-        if self.format == 'json':
-            if not self.options.pop('lines', True):
-                raise DataflowError('UNSUPPORTED_CAPABILITY', 'write_json requires lines=True for bounded streaming')
-        if self.format != 'parquet' and self.options:
-            raise TypeError('unsupported write_' + self.format + ' options: ' + str(sorted(self.options)))
+        if self.format == 'json' and not options.pop('lines', True):
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'write_json requires lines=True for bounded streaming')
+        if self.format != 'parquet' and options:
+            raise TypeError('unsupported write_' + self.format + ' options: ' + str(sorted(options)))
+        object.__setattr__(self, 'options', tuple(options.items()))
+
+    @classmethod
+    def from_arguments(cls, arguments):
+        if arguments.get('native_options'):
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'File output requires a local filesystem')
+        return cls(arguments.get('format'), arguments.get('path'),
+                   tuple((arguments.get('options') or {}).items()))
+
+
+class FileSink(Datasink):
+    def __init__(self, action, arguments):
+        target = arguments if type(arguments) is FileWriteTarget else FileWriteTarget.from_arguments(arguments)
+        self.action, self.run = action, action.context
+        self.format = target.format
+        self.target = Path(target.path).absolute()
+        if any(p.is_symlink() for p in (self.target, *self.target.parents)):
+            raise RecoveryContractError('File output destination contains a symlink or traversal')
+        self.options = dict(target.options)
         key = self.action.action_id + '-file-target'
         binding = self.run.journal.source_binding(key)
         declaration = {'target': str(self.target), 'format': self.format}

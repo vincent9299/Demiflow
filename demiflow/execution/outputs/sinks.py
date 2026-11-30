@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 from collections.abc import Mapping
 from demiflow.data.datasink import Datasink, WriteContext
@@ -18,14 +19,99 @@ _DURABLE_METHODS = ("prepare", "commit", "inspect", "abort")
 
 def _require_durable(sink) -> None:
     """A legacy write callback is never proof of a recoverable four-method sink."""
-    if not isinstance(sink, Datasink):
+    kind = type(sink)
+    if Datasink not in type.__getattribute__(kind, '__mro__'):
         raise DataflowError("INVALID_CONTRACT",
                             "Sink declaration is not a native Datasink; a write callback cannot commit durably")
     for method in _DURABLE_METHODS:
-        impl = getattr(type(sink), method, None)
+        impl = inspect.getattr_static(kind, method, None)
+        if type(impl) in (staticmethod, classmethod):
+            impl = impl.__func__
         if not callable(impl) or impl is getattr(Datasink, method):
             raise DataflowError("INVALID_CONTRACT",
                                 "Sink lacks native durable " + method + "; legacy write is not recoverable")
+
+
+def describe_target(target, *, mode: str, commit_scope: str) -> Mapping:
+    """Read passive capabilities of the existing target adapters."""
+    from demiflow.execution.outputs.file_sink import FileSink, FileWriteTarget
+    from demiflow.execution.outputs.lance_sink import LanceSink
+    from demiflow.lance.model import LanceWriteSpec
+
+    if type(mode) is not str or type(commit_scope) is not str:
+        raise DataflowError('INVALID_CONTRACT', 'Write mode and commit scope must be strings')
+    if type(target) is NativeTerminalSink:
+        return describe_target(target.native, mode=mode, commit_scope=commit_scope)
+    if type(target) is LanceSink:
+        target = target.spec
+    lookup, prepared, output_ref = 'none', False, False
+    if type(target) is LanceWriteSpec:
+        modes = ('create', 'append', 'overwrite', 'merge')
+        if mode in modes and mode != target.mode:
+            raise DataflowError('INVALID_CONTRACT', 'Write mode differs from its sealed Lance declaration')
+        lookup, prepared, output_ref = ('limited' if mode == 'merge' else 'supported'), True, True
+    elif type(target) in (FileWriteTarget, FileSink):
+        # The existing action replaces a bound file, creating it if absent.
+        modes, lookup, prepared = ('overwrite',), 'supported', True
+    else:
+        _require_durable(target)
+        # Such a sink may prove a particular receipt under the formal
+        # protocol. Its Python declarations do not prove backend guarantees.
+        modes = ('write',)
+    scopes = ('whole',)
+    if mode not in modes or commit_scope not in scopes:
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Write mode or commit scope is not supported by this target',
+                            context={'mode': mode, 'commit_scope': commit_scope})
+    return dict(modes=modes, scopes=scopes, commit_lookup=lookup, durable_prepare=prepared,
+                output_ref=output_ref, controlled_attempts=False)
+
+
+def terminal_write_target(request):
+    """Project the actual target declaration of an existing write action."""
+    from demiflow.execution.outputs.file_sink import FileWriteTarget
+    from demiflow.lance.model import LanceWriteSpec
+
+    if request.kind == 'write_lance':
+        programs = [program for program in request.programs if program.name == 'write_lance']
+        if (len(programs) != 1 or programs[0].kind != 'sink'
+                or type(programs[0].value) is not LanceWriteSpec):
+            raise DataflowError('INVALID_CONTRACT', 'write_lance requires its sealed LanceWriteSpec')
+        target = programs[0].value
+        mode = target.mode
+    elif request.kind == 'write_file':
+        target, mode = FileWriteTarget.from_arguments(request.arguments), 'overwrite'
+    elif request.kind == 'write_datasink':
+        target, mode = request.sink, 'write'
+    else:
+        raise DataflowError('INVALID_CONTRACT', 'unknown native terminal adapter')
+    options = dict(mode=request.arguments.get('mode', mode),
+                   commit_scope=request.arguments.get('commit_scope', 'whole'),
+                   request_policy=request.arguments.get('request_policy'))
+    _check_target_options(target, options)
+    return target, options
+
+
+def _check_target_options(target, options):
+    capabilities = describe_target(target, mode=options['mode'], commit_scope=options['commit_scope'])
+    if options.get('request_policy') is not None and not capabilities['controlled_attempts']:
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Write target cannot control its actual request attempts')
+
+
+def resolve_native_target(action, target_identity, *, write_options, exact_merge_source=False):
+    """Bind a checked declaration to its existing publication implementation."""
+    from demiflow.execution.outputs.file_sink import FileSink, FileWriteTarget
+    from demiflow.execution.outputs.lance_sink import LanceSink
+    from demiflow.lance.model import LanceWriteSpec
+
+    if type(target_identity) is NativeTerminalSink:
+        raise DataflowError('INVALID_CONTRACT', 'Native target binding requires the underlying target declaration')
+    _check_target_options(target_identity, write_options)
+    if type(target_identity) is LanceWriteSpec:
+        return LanceSink(action, target_identity, exact_merge_source=exact_merge_source)
+    if type(target_identity) is FileWriteTarget:
+        return FileSink(action, target_identity)
+    return target_identity
+
 
 def make_sink_adapter(spec: KernelSpec, *, services: DriverServices) -> Datasink:
     if not isinstance(spec, KernelSpec):
@@ -644,6 +730,7 @@ class NativeTerminalSink(_DataflowArtifactSink):
 
 def make_native_terminal_sink(spec, *, request, services, publication_reserved_bytes=None, admit_publication=None):
     from demiflow.execution.scheduler.dataflow_publication_budget import workspace_bytes
+    declaration, write_options = terminal_write_target(request)
     workspace = workspace_bytes(spec.configuration)
     if workspace:
         control = max(1, min(services.bounds.max_control_bytes, services.bounds.max_resident_bytes // 8))
@@ -652,11 +739,6 @@ def make_native_terminal_sink(spec, *, request, services, publication_reserved_b
                 or publication_reserved_bytes > services.bounds.max_resident_bytes):
             raise DataflowError('INVALID_CONTRACT', 'native publication workspace lacks sealed residency reservation')
     if request.kind == 'write_lance':
-        from demiflow.execution.outputs.lance_sink import LanceSink
-        from demiflow.lance.model import LanceWriteSpec
-        declaration = next((p.value for p in request.programs if p.name == 'write_lance'), None)
-        if not isinstance(declaration, LanceWriteSpec):
-            raise DataflowError('INVALID_CONTRACT', 'write_lance requires its sealed LanceWriteSpec')
         if declaration.expected_version is not None and not services.action.replaying:
             from demiflow.lance.storage import inspect_lance
             from demiflow.errors import LanceWriteConflict
@@ -675,7 +757,8 @@ def make_native_terminal_sink(spec, *, request, services, publication_reserved_b
             and isinstance(request.source.query, LanceScanSpec)
             and not request.source.query.filter and not request.source.query.projection
             and not request.plan.operations)
-        native = LanceSink(services.action, declaration, exact_merge_source=exact_merge_source)
+        native = resolve_native_target(services.action, declaration,
+                                       write_options=write_options, exact_merge_source=exact_merge_source)
         if declaration.mode == 'create':
             from demiflow.lance.storage import inspect_lance
             from demiflow.errors import LanceResourceNotFound, LanceWriteConflict
@@ -702,21 +785,15 @@ def make_native_terminal_sink(spec, *, request, services, publication_reserved_b
                             action.action_id + '-create-target-absent', binding)
                 else:
                     raise LanceWriteConflict('Create target already exists')
-    elif request.kind == 'write_file':
-        from demiflow.execution.outputs.file_sink import FileSink
-        native = FileSink(services.action, request.arguments)
-    elif request.kind == 'write_datasink':
-        native = request.sink
+    else:
         from demiflow.execution.native_queue.queue_sinks import QueueResultSink
-        if isinstance(native, QueueResultSink):
+        if isinstance(declaration, QueueResultSink):
             # Each task is already atomically settled by the original queue
             # authority before the terminal can publish it. This cut only owns
             # the Dataset result manifest; never submit those tasks twice.
             return _DataflowArtifactSink(sink_id=request.kind, store=services.store,
                 action=services.action, bounds=services.bounds, configuration=dict(spec.configuration))
-        _require_durable(native)
-    else:
-        raise DataflowError('INVALID_CONTRACT', 'unknown native terminal adapter')
+        native = resolve_native_target(services.action, declaration, write_options=write_options)
     batch_rows = min(256, (services.policy.native_limits or {}).get("batch_rows", 256),
                      services.action.context.limits['batch_rows'])
     if spec.configuration.get('input_carrier') == FIXED_SCAN_BATCHES:
