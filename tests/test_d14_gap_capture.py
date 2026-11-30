@@ -239,3 +239,30 @@ def test_frame_saving_respects_the_callers_other_live_owners(bounds):
     gc.collect()
     gap.close(); assert b.drain_releases() == 1
     a.release(locator['key']); a.close(); b.close()
+
+
+def test_native_gap_save_uses_same_physical_workspace_for_restore_and_encoding(bounds):
+    import numpy as np
+    from demiflow.execution.contracts.dataflow import describe_buffer_block
+    a, b = pair(bounds, same_process=False)
+    rows = (record({'n': np.arange(20)}), record({'n': np.arange(20, 40)}))
+    native = describe_buffer_block(rows, bounds=bounds)
+    locator = a.put(native, format='buffer_views', row_count=2,
+                    encoded_bytes=sum(row.encoded_bytes for row in rows), carriers=('tcp',), deadline_ms=500)
+    value = payload(TransferBlock('demiflow.transfer_block.v1', '1' * 64, 2, 20, None, locator))
+    body = read_peer(locator, bounds=bounds, receiver=b.endpoint, transport=b, deadline_ms=500, on_released=lambda: None)
+    gap = capture(bounds); gap.adopt(value, body.retain()); body.close()
+    operations = []
+    def physical_workspace(function, *args, retained=0, **kwargs):
+        operations.append(function.__name__)
+        return function(*args, resident_bytes=1024 * 1024, retained=retained + 2048, **kwargs)
+    store = FakeStore()
+    assert gap.persist(store=store, owner=CAPTURE, frame_call=physical_workspace) == 1
+    assert '_restore_rows' in operations and operations.count('encode_frame') == 2
+    gap.set_frontier(frontier(value)); assert gap.snapshot() is not None
+    ref = next(iter(store.refs.values()))
+    result = tuple(iter_record_frames(store.read(ref, max_bytes=ref.size_bytes), bounds,
+                                     max_bytes=ref.size_bytes, max_rows=2))
+    np.testing.assert_array_equal(result[1].inline['n'], np.arange(20, 40))
+    gap.close(); assert b.drain_releases() == 1
+    a.release(locator['key']); a.close(); b.close()
