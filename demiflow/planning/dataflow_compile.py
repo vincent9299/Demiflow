@@ -263,14 +263,22 @@ def compile_aggregate(operation, *, program_ref, bounds):
 
 
 def compile_write(operation, *, program_ref, bounds):
-    from demiflow.execution.compiler_support.dataflow_native import file_write_configuration
+    from demiflow.execution.compiler_support.dataflow_native import graph_write_configuration
     from demiflow.execution.scheduler.dataflow_publication_budget import FIELD, PHASE_SCHEMA
     from .dataflow_budget import payload_workspace
 
-    config = file_write_configuration(operation)
+    config = graph_write_configuration(operation)
     config['completion_barrier'] = 'authenticated_finite_input'
+    resident = payload_workspace(bounds) + bounds.max_batch_bytes
+    if config['target_kind'] == 'lance_schema_merge':
+        from demiflow.lance.schema_merge import SCHEMA_MERGE_RSS
+        resident += SCHEMA_MERGE_RSS
+        control = max(1, min(bounds.max_control_bytes, bounds.max_resident_bytes // 8))
+        if resident + control >= bounds.max_resident_bytes:
+            raise _error('RESOURCE_INFEASIBLE', 'Lance schema merge leaves no owned write worker memory',
+                         resource='memory_bytes', required=resident + control + 1, available=bounds.max_resident_bytes)
     config[FIELD] = {'schema': PHASE_SCHEMA,
-                     'resident_bytes': payload_workspace(bounds) + bounds.max_batch_bytes}
+                     'resident_bytes': resident}
     return KernelSpec(kind='WriteOp', implementation_ref=program_ref, configuration=config,
                       inputs=(_input_port('main', 'WriteOp'),), state='none', effect='journaled',
                       resource_role='cpu', profile=default_profile(operation, bounds=bounds),

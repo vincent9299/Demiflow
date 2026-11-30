@@ -19,10 +19,11 @@ from demiflow.execution.contracts.errors import ExecutionBudgetExceeded
 
 
 class LanceSink(Datasink):
-    def __init__(self, action, spec, *, exact_merge_source=False):
+    def __init__(self, action, spec, *, exact_merge_source=False, schema_merge_disk_bytes=None):
         self.action, self.run, self.spec = action, action.context, spec
         self.sink_id = "lance"
         self.exact_merge_source = exact_merge_source
+        self.schema_merge_disk_bytes = schema_merge_disk_bytes
         self.root = self.run.directory / "materializations" / action.action_id / "lance"
 
     def write(self, blocks, context):
@@ -39,6 +40,9 @@ class LanceSink(Datasink):
             raise LanceWriteConflict("Create target already exists")
         if self.spec.expected_version is not None and base != self.spec.expected_version:
             raise LanceWriteConflict("Lance CAS baseline changed")
+        if self.schema_merge_disk_bytes is not None:
+            from demiflow.lance.schema_merge import added_columns
+            added_columns(self.spec, current.schema)
         append_schema = current.schema if self.spec.mode == 'append' and base is not None else None
         if append_schema is not None and self.spec.schema is not None:
             from demiflow.lance.storage import require_compatible_schema
@@ -131,8 +135,14 @@ class LanceSink(Datasink):
         with path.open("rb") as stream:
             for raw in iter(lambda: stream.read(1024**2), b""):
                 digest.update(raw)
-        return dict(path=str(path.relative_to(self.run.directory)), bytes=path.stat().st_size,
-                    sha256=digest.hexdigest(), rows=rows, schema_hash=schema_hash(schema), base_version=base)
+        result = dict(path=str(path.relative_to(self.run.directory)), bytes=path.stat().st_size,
+                      sha256=digest.hexdigest(), rows=rows, schema_hash=schema_hash(schema), base_version=base)
+        if self.schema_merge_disk_bytes is not None:
+            from demiflow.lance.schema_merge import persist_schema_merge
+            result['schema_merge'] = persist_schema_merge(self.run, self.spec,
+                source=path, source_rows=rows, root=self.root, disk_limit=self.schema_merge_disk_bytes,
+                batch_rows=self.run.limits['batch_rows'])
+        return result
 
     def prepare_publication(self, blocks, context, publication):
         """A pinned merge already owns durable, authenticated terminal segments."""
@@ -207,6 +217,14 @@ class LanceSink(Datasink):
             dataset = open_lance_dataset(self.spec.uri, native.committed_version, self.spec.storage_options)
             if schema_hash(dataset.schema) != native.schema_hash:
                 raise RecoveryContractError("Committed Lance schema differs")
+            if 'schema_merge' in prepared:
+                original = prepared['schema_merge']['facts']
+                counts = dict(updated_rows=original['updated'], inserted_rows=0,
+                              ignored_rows=original['rows'] - original['updated'])
+                if (native.committed_version != original['base'] + 1
+                        or native.schema_hash != original['schema_hash'] or native.merge_stats != counts
+                        or dataset.count_rows() != original['target_rows']):
+                    raise RecoveryContractError('Native Lance receipt differs from its prepared schema merge')
             if self.spec.mode != "merge":
                 transaction = dataset.read_transaction(native.committed_version)
                 actual = (transaction.transaction_properties or {}).get("__lance_commit_message")
@@ -251,7 +269,23 @@ class LanceSink(Datasink):
                                 expected_version=prepared["base_version"])
         if self.spec.mode == 'merge':
             effective = replace(self.spec, expected_version=prepared['base_version'])
-        if blocks is not None:
+        if 'schema_merge' in prepared:
+            from demiflow.lance.schema_merge import publish_schema_merge
+            import time
+            from datetime import timedelta
+
+            schema = prepared['schema_merge']
+            relative = Path(schema['stage'])
+            stage = self.run.directory / relative
+            if (self.schema_merge_disk_bytes is None or relative.is_absolute() or '..' in relative.parts
+                    or stage.parent != self.root or any(p.is_symlink() for p in (stage, *stage.parents))):
+                raise RecoveryContractError('Lance schema merge stage escapes its original owner')
+            timeout = timedelta(seconds=max(.001, self.run.deadline - time.time()))
+            receipt = publish_schema_merge(effective, schema['facts'], stage=stage,
+                check_stop=self.run.check_stop, commit_timeout=timeout)
+            if receipt.status != 'committed':
+                raise UnresolvedCommit('Native Lance schema merge returned an indeterminate effect')
+        elif blocks is not None:
             limits = dict(self.run.limits, batch_rows=batch_rows)
             receipt = write_lance(effective, blocks, limits=limits, check_stop=self.run.check_stop,
                                   _source_row_count=prepared['rows'])

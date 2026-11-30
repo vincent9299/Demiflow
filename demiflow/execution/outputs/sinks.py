@@ -97,7 +97,8 @@ def _check_target_options(target, options):
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Write target cannot control its actual request attempts')
 
 
-def resolve_native_target(action, target_identity, *, write_options, exact_merge_source=False):
+def resolve_native_target(action, target_identity, *, write_options, exact_merge_source=False,
+                          schema_merge_disk_bytes=None):
     """Bind a checked declaration to its existing publication implementation."""
     from demiflow.execution.outputs.file_sink import FileSink, FileWriteTarget
     from demiflow.execution.outputs.lance_sink import LanceSink
@@ -107,7 +108,8 @@ def resolve_native_target(action, target_identity, *, write_options, exact_merge
         raise DataflowError('INVALID_CONTRACT', 'Native target binding requires the underlying target declaration')
     _check_target_options(target_identity, write_options)
     if type(target_identity) is LanceWriteSpec:
-        return LanceSink(action, target_identity, exact_merge_source=exact_merge_source)
+        return LanceSink(action, target_identity, exact_merge_source=exact_merge_source,
+                         schema_merge_disk_bytes=schema_merge_disk_bytes)
     if type(target_identity) is FileWriteTarget:
         return FileSink(action, target_identity)
     return target_identity

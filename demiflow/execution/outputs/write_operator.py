@@ -118,35 +118,46 @@ class GraphWriteService:
         from demiflow.data.datasink import FileWriteTarget
         from demiflow.execution.checkpoint.commit import CommitCoordinator
         from demiflow.execution.pipeline.run_context import RunAction, payload_scope
+        from demiflow.execution.outputs.lance_sink import spec_from_identity
         from demiflow.execution.outputs.sinks import resolve_native_target
 
         config = thaw_json(node.kernel.configuration)
-        if config['target_kind'] != 'file':
+        disk_bytes = None
+        bounds = self.bounds
+        if config['target_kind'] == 'file':
+            target = FileWriteTarget.from_arguments(config['target'])
+            sink_id = 'file'
+        elif config['target_kind'] == 'lance_schema_merge':
+            from demiflow.lance.schema_merge import SCHEMA_MERGE_RSS
+            target = spec_from_identity(config['target'])
+            bounds = replace(bounds, max_resident_bytes=bounds.max_resident_bytes - SCHEMA_MERGE_RSS)
+            disk_bytes = bounds.max_spill_bytes
+            sink_id = 'lance'
+        else:
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Graph write has no bound target adapter')
-        target = FileWriteTarget.from_arguments(config['target'])
         options = {key: config[key] for key in ('mode', 'commit_scope', 'request_policy')}
         scope_id = command.operation_id
         declaration = dict(schema=_SCHEMA, node_id=node.occurrence_id,
                            request=body, target=config['target'], options=options)
         self.run.journal.bind_commit_scope(self.run.fence, scope_id, self.action.action_id, declaration)
         scope = RunAction(self.run, scope_id, declaration)
-        limits = dict(memory_bytes=self.bounds.max_resident_bytes,
-                      max_row_bytes=self.bounds.max_row_bytes, max_batch_bytes=self.bounds.max_batch_bytes)
+        limits = dict(memory_bytes=bounds.max_resident_bytes,
+                      max_row_bytes=bounds.max_row_bytes, max_batch_bytes=bounds.max_batch_bytes)
         with payload_scope(self.run, None, owner_limits=limits):
-            sink = resolve_native_target(scope, target, write_options=options)
+            sink = resolve_native_target(scope, target, write_options=options, schema_merge_disk_bytes=disk_bytes)
             coordinator = CommitCoordinator(scope)
             existing = self.run.journal.latest_execution_commit(scope_id)
             try:
                 if existing is not None and existing['status'] != 'pending':
-                    fact, = coordinator.recover({'file': sink})
+                    fact, = coordinator.recover({sink_id: sink})
                 else:
                     manifest = self._manifest(ref, spec, body['partition'])
                     from demiflow.execution.outputs.sinks import publication_blocks
-                    blocks = publication_blocks(manifest, store=self.store, bounds=self.bounds,
+                    blocks = publication_blocks(manifest, store=self.store, bounds=bounds,
                         batch_rows=self.run.limits['batch_rows'],
-                        publication_workspace=self.bounds.max_resident_bytes, publication_metadata=True, finite=True)
+                        publication_workspace=bounds.max_resident_bytes, publication_metadata=True, finite=True)
                     try:
-                        fact = coordinator.commit(1, outputs={'file': (sink, blocks)},
+                        fact = coordinator.commit(1, outputs={sink_id: (sink, blocks)},
                             position=SourcePosition(body['work_id'], manifest['total_rows']))
                     finally:
                         blocks.close()
@@ -155,7 +166,7 @@ class GraphWriteService:
         if fact['status'] != 'acked':
             raise DataflowError('UNKNOWN_EFFECT', 'Graph write lacks its original ACK')
         return NativeJournalReply(command.operation_id,
-            {'status': 'acked', 'receipt': fact['receipts']['file']}, None)
+            {'status': 'acked', 'receipt': fact['receipts'][sink_id]}, None)
 
     def _manifest(self, ref, spec, partition):
         from demiflow.execution.exchange.dataflow_channels import finite_scope_members

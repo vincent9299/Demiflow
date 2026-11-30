@@ -137,8 +137,10 @@ class FileWriteTarget:
         return {'format': self.format, 'path': self.path, 'options': dict(self.options)}
 
 
-def _require_file_write_target(target):
-    if type(target) is not FileWriteTarget:
+def _require_graph_write_target(target):
+    from demiflow.lance.model import LanceWriteSpec
+
+    if type(target) not in (FileWriteTarget, LanceWriteSpec):
         from demiflow.execution.contracts.dataflow_errors import DataflowError
 
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Graph write requires a supported passive target declaration')
