@@ -1,7 +1,8 @@
 """Real native Prompt lifecycle and the previous-work drain barrier."""
 import asyncio
+from contextvars import ContextVar
 from dataclasses import replace
-from threading import Barrier, Event
+from threading import Barrier, Event, get_ident
 from time import monotonic
 from types import SimpleNamespace
 
@@ -20,10 +21,10 @@ from test_unified_operator_execution import _kernel
 
 _ROWS = 64
 
-def _prompt(**kwargs):
-    return data.from_items([{'item': str(i)} for i in range(_ROWS)]).map_prompt_async(
+def _prompt(*, items=_ROWS, **kwargs):
+    return data.from_items([{'item': str(i)} for i in range(items)]).map_prompt_async(
         'enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'item'}, output='answer',
-        concurrency=1, max_requests=_ROWS, options={'trust_env': False}, **kwargs)
+        concurrency=1, max_requests=items, options={'trust_env': False}, **kwargs)
 
 
 def test_native_prompt_residency_is_a_passive_bound_ability(native_server, monkeypatch):
@@ -77,6 +78,85 @@ def test_resident_holder_refuses_rebind_while_cancelled_to_thread_is_live():
     finally:
         release.set()
         instance.close()
+
+
+def test_successful_owner_keeps_one_loop_and_never_inherits_first_work_context():
+    active = ContextVar('test_prompt_work', default=None)
+    events = []
+
+    class Owner:
+        async def astart(self):
+            events.append(('start', get_ident(), active.get()))
+
+        async def __call__(self, value):
+            return value, get_ident(), active.get()
+
+        async def aclose(self):
+            events.append(('close', get_ident(), active.get()))
+
+    def services(work):
+        return SimpleNamespace(work=work, bounds=SimpleNamespace(timeout_ms=2000), check_stop=lambda: None)
+
+    async def detach(_target, *, deadline):
+        events.append(('detach', get_ident(), active.get()))
+
+    context = active.set('old')
+    owner = AsyncInstance(Owner(), services('old'), resident=True)
+    try:
+        owner.start()
+        old = owner('old')
+        owner.native_call_ordinal = 12
+        owner.detach_work(detach, deadline=monotonic() + 1)
+        assert owner.services is None and owner.native_call_ordinal == 0
+        with pytest.raises(DataflowError, match='no current work'):
+            owner('stale')
+        active.set('next')
+        owner.rebind_work(services('next'),
+                          lambda target: events.append(('bind', get_ident(), active.get())),
+                          deadline=monotonic() + 1)
+        owner.start()
+        new = owner('next')
+        assert old[0::2] == ('old', 'old') and new[0::2] == ('next', 'next')
+        assert old[1] == new[1]
+    finally:
+        active.reset(context)
+        owner.close()
+    assert events == [('start', old[1], None), ('detach', old[1], 'old'),
+                      ('bind', old[1], 'next'), ('close', old[1], None)]
+
+
+def test_public_prompt_detaches_authenticated_work_before_physical_close(tmp_path, native_server, monkeypatch):
+    from demiflow.execution.operator_bindings import dataflow_model_journal
+    from demiflow.operator_llm.runtime import PromptActor
+
+    events = []
+    bind, detach = dataflow_model_journal.bind_prompt_adapter, dataflow_model_journal.detach_prompt_work
+    close = PromptActor.aclose
+
+    def bound(actor, *, services, node_id):
+        bind(actor, services=services, node_id=node_id)
+        events.append(('bind', actor, services.work.work_id))
+
+    async def detached(actor, *, deadline):
+        await detach(actor, deadline=deadline)
+        assert actor._runtime.native_recovery is None and not actor._runtime._clients
+        events.append(('detach', actor))
+
+    async def closed(actor):
+        await close(actor)
+        events.append(('close', actor))
+
+    monkeypatch.setattr(dataflow_model_journal, 'bind_prompt_adapter', bound)
+    monkeypatch.setattr(dataflow_model_journal, 'detach_prompt_work', detached)
+    monkeypatch.setattr(PromptActor, 'aclose', closed)
+    config = ExecutionConfig(workers=3, partitions=1, worker_mode='thread', memory_bytes=768 * 1024**2)
+    with RunContext.start(tmp_path / 'run', execution=config, limits={'memory_bytes': config.memory_bytes}) as run:
+        assert _prompt(items=1).take_all(max_rows=1, max_bytes=65536) == [{'item': '0', 'answer': 'ok'}]
+        assert run.journal.budget_consumed('requests') == 1
+        assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
+    assert len(native_server) == 1
+    assert [name for name, *_ in events] == ['bind', 'detach', 'close']
+    assert len({event[1] for event in events}) == 1
 
 
 def test_native_prompt_reuses_two_actual_owners_across_eight_logical_partitions(
