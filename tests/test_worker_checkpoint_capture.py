@@ -531,3 +531,30 @@ def test_capture_admitted_before_natural_seal_keeps_original_deadline():
     executor._request_checkpoint_capture({**command, 'deadline_ms': command['deadline_ms']+1000})
     assert executor._checkpoint_command is original
     assert executor._checkpoint_completion_waiter is None
+
+
+def test_completion_exact_coverage_uses_reachable_forward_members_including_empty_streams():
+    from dataclasses import replace
+    from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
+    from demiflow.execution.exchange.completion_coverage import project_completion_coverage, validate_completion_coverage
+    from test_runtime_v3_c import make
+    from test_runtime_v3_x import make_bounds
+    limits = make_bounds()
+    incoming = replace(make('ExchangeSpec'), channel_id='in', edge_id=identity('incoming'), routing='forward',
+        producer_partitions=('a', 'b'), consumer_partitions=('work-0', 'work-1'))
+    outgoing = replace(incoming, channel_id='out', edge_id=identity('outgoing'),
+        producer_partitions=('work-0', 'work-1'), consumer_partitions=('u', 'v'))
+    runner = WorkerGraphRunner.__new__(WorkerGraphRunner)
+    runner.partition = 'work-1'
+    runner.e = SimpleNamespace(_input_specs=(incoming,), _output_specs=(outgoing,))
+    runner._checkpoint_prefix = {'inputs': [], 'outputs': [], 'output_positions': []}
+    runner._checkpoint_input_blocks, runner._checkpoint_output_blocks = {}, {}
+    coverage = runner.checkpoint_exchange_coverage()
+    assert [(item['stream']['producer_partition'], item['stream']['target_partition'])
+            for item in coverage['inputs']] == [('b', 'work-1')]
+    assert [(item['stream']['producer_partition'], item['stream']['target_partition'])
+            for item in coverage['outputs']] == [('work-1', 'v')]
+    assert all(not item['coverage']['blocks'] for direction in ('inputs', 'outputs') for item in coverage[direction])
+    projected = project_completion_coverage(coverage, specs=(incoming, outgoing), bounds=limits)
+    for spec in (incoming, outgoing):
+        validate_completion_coverage(projected[spec.channel_id], spec=spec, partition='work-1', bounds=limits)

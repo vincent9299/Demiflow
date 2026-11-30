@@ -105,6 +105,7 @@ class WorkerGraphRunner:
         self._transport_tails = {}
         self._checkpoint_input_blocks = {}
         self._checkpoint_output_blocks = {}
+        self._checkpoint_prefix = {'inputs': [], 'outputs': [], 'output_positions': []}
         self._checkpoint_metadata_bytes = 0
         self._terminal_delivery_sequence = 0
         physical = executor._physical
@@ -1821,6 +1822,31 @@ class WorkerGraphRunner:
         values[payload['delivery_id']] = value
         self._checkpoint_metadata_bytes += size
 
+    def checkpoint_exchange_coverage(self):
+        """Project actual boundary streams, including reachable empty streams."""
+        from demiflow.execution.exchange.streams import exchange_stream_producers, exchange_stream_targets
+        from demiflow.execution.contracts.local_boundary import checkpoint_stream_id
+        from demiflow.execution.contracts.dataflow import thaw_json
+        result = {'inputs': [], 'outputs': [], 'prefix': thaw_json(self._checkpoint_prefix)}
+        for direction, specs in (('inputs', self.e._input_specs), ('outputs', self.e._output_specs)):
+            prefixes = {checkpoint_stream_id(item['stream']): item['through_route']
+                        for item in self._checkpoint_prefix[direction]}
+            for spec in specs:
+                members = (exchange_stream_producers(spec, self.partition) if direction == 'inputs'
+                           else exchange_stream_targets(spec, self.partition))
+                for member in members:
+                    producer, target = ((member, self.partition) if direction == 'inputs' else (self.partition, member))
+                    stream = dict(kind='edge', edge_id=spec.edge_id, producer_partition=producer,
+                                  target_partition=target, route_epoch=spec.route_epoch)
+                    if direction == 'inputs':
+                        blocks = list(self._checkpoint_input_blocks.get((spec.edge_id, producer), {}).values())
+                    else:
+                        blocks = [item['block'] for item in self._checkpoint_output_blocks.get(spec.edge_id, {}).values()
+                                  if item['stream'] == stream]
+                    result[direction].append(dict(stream=stream, coverage=dict(kind='edge',
+                        through_route=prefixes.get(checkpoint_stream_id(stream), 0), blocks=blocks)))
+        return result
+
     def _transfer_records(self, body, format):
         if format == 'records':
             yield from body
@@ -2395,7 +2421,8 @@ class WorkerGraphRunner:
         if reason == 'source_exhausted' and any(not cursor.end_of_input for cursor in sources):
             raise DataflowError('CAPACITY_PENDING', 'Whole work has an unproven source EOF')
         store = self.services.store
-        refs = snapshot_channels(channels, cut=None, store=store, work_id=work.work_id, frontier=frontier)
+        refs = snapshot_channels(channels, cut=None, store=store, work_id=work.work_id, frontier=frontier,
+                                 exact_coverage=self.checkpoint_exchange_coverage())
         buffers = tuple(completion.manifest_ref for spec in self.e._output_specs
                         for completion in channels.completions(spec.channel_id).values())
         sinks = self._terminal_manifests(final=True, retained=(refs, buffers, sources))

@@ -101,6 +101,7 @@ def _capture_snapshot(runner, command, *, deadline, captures):
     from demiflow.execution.contracts.checkpoint import cursor_json
     from demiflow.execution.contracts.worker_frontier import worker_frontier_roots
     from demiflow.execution.exchange.gap_capture import GapCapture
+    from demiflow.execution.exchange.streams import exchange_stream_producers
     e, services, bounds = runner.e, runner.services, runner.bounds
     work, epoch = runner._work_binding
     if command.role != 'business':
@@ -160,7 +161,7 @@ def _capture_snapshot(runner, command, *, deadline, captures):
                 raise DataflowError('CAPACITY_PENDING', 'Finite input capture requires its original block coverage')
             continue
         edge = next(edge for edge in e._graph.edges if edge.edge_id == spec.edge_id)
-        for producer in spec.producer_partitions:
+        for producer in exchange_stream_producers(spec, work.partition_id):
             stream = dict(kind='edge', edge_id=edge.edge_id, producer_partition=producer,
                           target_partition=work.partition_id, route_epoch=spec.route_epoch)
             port = dict(occurrence_id=edge.consumer, input_port=edge.input_port)
