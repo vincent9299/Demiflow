@@ -1163,24 +1163,75 @@ class WorkCompletion:
         object.__setattr__(self, 'sinks', _ref_map(self.sinks, 'WorkCompletion.sinks'))
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class ReadyWork:
-    stage_id: str
-    partition_id: str
-    input_refs: tuple[ArtifactRef, ...]
+    """A physical preparation request or one immutable logical work demand.
+
+    Pass ``work`` for business scheduling; its identity and inputs are exposed
+    as read-only projections. Without it, the original fields describe only
+    physical preparation. ``resident_bytes`` is the required resident budget,
+    never a resource grant.
+    """
+
     resident_bytes: int
-    operation_id: str
+    work: PartitionWork | None
+    _preparation: tuple | None = field(repr=False)
+
+    def __init__(self, stage_id=None, partition_id=None, input_refs=None,
+                 resident_bytes=0, operation_id=None, *, work=None, _preparation=None):
+        supplied = (stage_id, partition_id, input_refs, operation_id)
+        if work is not None:
+            if any(value is not None for value in supplied) or _preparation is not None:
+                raise _err('ReadyWork logical work cannot carry duplicate preparation fields')
+        elif _preparation is None:
+            _preparation = supplied
+        elif any(value is not None for value in supplied):
+            raise _err('ReadyWork preparation has two definitions')
+        object.__setattr__(self, 'resident_bytes', resident_bytes)
+        object.__setattr__(self, 'work', work)
+        object.__setattr__(self, '_preparation', _preparation)
+        self.__post_init__()
 
     def __post_init__(self):
-        _ident(self.stage_id, "ReadyWork.stage_id")
-        _ident(self.partition_id, "ReadyWork.partition_id")
-        object.__setattr__(self, "input_refs", _ref_tuple(self.input_refs, "ReadyWork.input_refs"))
         _int(self.resident_bytes, "ReadyWork.resident_bytes")
-        _sha256(self.operation_id, "ReadyWork.operation_id")
+        if self.work is not None:
+            if not isinstance(self.work, PartitionWork) or self._preparation is not None:
+                raise _err('ReadyWork requires one immutable PartitionWork')
+            return
+        if type(self._preparation) is not tuple or len(self._preparation) != 4:
+            raise _err('ReadyWork requires a closed physical preparation request')
+        stage, partition, refs, operation = self._preparation
+        _ident(stage, 'ReadyWork.stage_id')
+        _ident(partition, 'ReadyWork.partition_id')
+        _sha256(operation, 'ReadyWork.operation_id')
+        refs = _ref_tuple(refs, 'ReadyWork.input_refs')
+        object.__setattr__(self, '_preparation', (stage, partition, refs, operation))
+
+    @property
+    def stage_id(self):
+        return self.work.stage_id if self.work is not None else self._preparation[0]
+
+    @property
+    def partition_id(self):
+        return self.work.partition_id if self.work is not None else self._preparation[1]
+
+    @property
+    def input_refs(self):
+        return self.work.input_refs if self.work is not None else self._preparation[2]
+
+    @property
+    def operation_id(self):
+        return self.work.work_id if self.work is not None else self._preparation[3]
 
 
 @dataclass(frozen=True)
 class WorkerLease:
+    """A physical Worker and its sealed stage partition allowance.
+
+    ``partition_ids`` is the immutable service range, not its currently assigned
+    work. The scheduler and authenticated work binding own the active partition.
+    ``grant_ref`` identifies the original physical resource grant.
+    """
     allocation_id: str
     boot_id: str
     stage_id: str
@@ -1194,7 +1245,12 @@ class WorkerLease:
         _ident(self.allocation_id, "WorkerLease.allocation_id")
         _ident(self.boot_id, "WorkerLease.boot_id")
         _ident(self.stage_id, "WorkerLease.stage_id")
-        object.__setattr__(self, "partition_ids", _str_tuple(self.partition_ids, "WorkerLease.partition_ids"))
+        partitions = _str_tuple(self.partition_ids, "WorkerLease.partition_ids")
+        if not partitions or len(partitions) != len(set(partitions)):
+            raise _err('WorkerLease.partition_ids must be nonempty and unique')
+        for partition in partitions:
+            _ident(partition, 'WorkerLease.partition_ids')
+        object.__setattr__(self, "partition_ids", partitions)
         _ident(self.host_id, "WorkerLease.host_id")
         _text(self.endpoint_ref, "WorkerLease.endpoint_ref", max_len=1024)
         _ref(self.grant_ref, "WorkerLease.grant_ref")
@@ -2526,6 +2582,10 @@ class HostEndpoint(Protocol):
 
     def deliver_reply(self, reply: ControlReply) -> None: ...
     def activate(self, assignment: WorkerAssignment) -> None: ...
+    def assign_work(self, work: PartitionWork, *, assignment_epoch: int,
+                    restore_ref: ArtifactRef | None = None) -> None:
+        """Send one exact logical dispatch; only work_started proves admission."""
+        ...
     def poll(self, *, max_events: int, deadline_ms: int) -> tuple[WorkerEvent, ...]: ...
     def request_cut(self, request: CutRequest) -> None: ...
     def cancel(self, reason: str, *, deadline_ms: int) -> None: ...

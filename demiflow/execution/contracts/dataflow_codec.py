@@ -601,6 +601,10 @@ _V4_FIELDS = {
 
 def _wire_fields(type_name, payload):
     original = _WIRE_TYPES[type_name][1]
+    if type_name == 'ReadyWork' and 'work' in payload:
+        if payload['work'] is None:
+            return (("work", ("lit", None)), *original)
+        return (("work", _dto('PartitionWork')), ("resident_bytes", _i()))
     if type_name == "NativeJournalCommand" and payload.get("operation") == "resource_budget":
         return tuple((name, ("lit", None) if name == "request_ref" else spec) for name, spec in original)
     work_schema = {'CutRequest': 'demiflow.dataflow_cut_request.v4',
@@ -628,6 +632,10 @@ def _wire_fields(type_name, payload):
 
 
 def _frame_schema(type_name, payload):
+    if (type_name == 'ReadyWork' and 'work' in payload
+            or type_name == 'ScheduleChoice' and isinstance(payload.get('work'), dict)
+            and 'work' in payload['work']):
+        return "demiflow.runtime_wire.v5"
     if type_name == 'RecoveryImage' and type(payload) is dict and payload.get('schema') == RECOVERY_IMAGE_SCHEMA:
         return "demiflow.runtime_wire.v5"
     if (type_name in {'CutRequest', 'CutContribution'} and type(payload) is dict
