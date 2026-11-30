@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager, closing
+from dataclasses import asdict
 import ctypes
 import fcntl
 import json
@@ -19,13 +20,14 @@ from demiflow.execution.contracts.errors import ProtocolError
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, identity
 from demiflow.execution.hosts.capacity import local_capacity
 from demiflow.execution.hosts.remote_session import (
-    MAX_OPERATION_MS, _data_address, _fields, _identifier, _remaining, _same_run,
+    HostRunIdentity, MAX_OPERATION_MS, _DIGEST, _data_address, _fields, _identifier, _remaining, _valid,
 )
 from demiflow.execution.storage.objects import RunArtifactStore, _no_symlink
 from demiflow.resources.capacity import LocalCapacityPool
 from demiflow.resources.contracts import ResourceError, parse_plan
 from demiflow.resources.local import LocalResourceProvider
 from demiflow.resources.evidence import read_evidence_file
+from demiflow.resources.process_observation import unit_lock_status
 from demiflow.resources.process_unit import ManagedProcessUnit
 
 WORKER_ARGV = (sys.executable, "-B", "-m", "demiflow.execution.hosts.worker_bootstrap")
@@ -33,6 +35,7 @@ _GRANT_FIELDS = ("grant_id", "run_id", "attempt", "fence", "scope_id", "allocati
                  "controller_epoch", "expires_at_ms")
 _RECORD_BYTES = 8192
 _MAX_SESSION_UNITS = 64
+_MAX_LEGACY_ENTRIES = 512
 
 
 def _read_record(path):
@@ -70,14 +73,17 @@ class RemoteRunRoots:
                 raise DataflowError("INVALID_CONTRACT", "Native host deployment roots must be existing absolute directories")
             _no_symlink(root)
 
-    def resolve(self, run):
-        _identifier(run["run_id"])
-        binding = _read_record(self.bindings_root / (run["run_id"] + ".json"))
+    def resolve(self, run_id):
+        _identifier(run_id)
+        binding = _read_record(self.bindings_root / (run_id + ".json"))
         if binding is None:
             raise DataflowError("FENCED", "Native host deployment has no admitted run binding")
         _fields(binding, ("run", "relative_run", "store_id"))
-        if not _same_run(binding["run"], run):
-            raise DataflowError("FENCED", "Native host deployment run fence differs")
+        declaration = binding["run"]
+        _fields(declaration, HostRunIdentity.__dataclass_fields__)
+        run = asdict(HostRunIdentity(**declaration))
+        if run["run_id"] != run_id:
+            raise DataflowError("FENCED", "Native host deployment run identity differs")
         relative = binding["relative_run"]
         if type(relative) is not str or not 0 < len(relative) <= 1024:
             raise DataflowError("INVALID_CONTRACT", "Invalid deployment run directory")
@@ -90,7 +96,7 @@ class RemoteRunRoots:
         _no_symlink(root)
         if not root.is_dir():
             raise DataflowError("RESOURCE_INFEASIBLE", "Native host deployment shared artifact directory is unavailable")
-        return directory, root, store_id
+        return run, (directory, root, store_id)
 
 
 class _InterfaceAddress(ctypes.Structure):
@@ -151,10 +157,13 @@ class RemoteResources:
         self.roots = roots
         self.run = run
         self.observed = observed
-        self.directory, self.artifact_root, self.store_id = roots.resolve(run)
+        published, _ = roots.resolve(run["run_id"])
         domain, self.capacity = local_capacity()
         self.pool_root = domain / "capacity"
-        self.unit = ManagedProcessUnit(domain / "remote-units" / run["run_id"])
+        unit_root = domain / "remote-units" / run["run_id"]
+        if published != run and not unit_root.is_dir():
+            raise DataflowError("FENCED", "Native host has no original controller for this run binding")
+        self.unit = ManagedProcessUnit(unit_root)
         if data_ipv4 is None and transport_domain is None:
             self.data_ipv4, self.transport_domain = None, None
         else:
@@ -171,19 +180,242 @@ class RemoteResources:
     @contextmanager
     def opened(self, deadline):
         with _session_lock(self.unit.root, deadline):
-            self.check_binding()
+            published, location = self.roots.resolve(self.run["run_id"])
+            self.directory, self.artifact_root, self.store_id = location
+            self._storage = identity(["native-run-storage-v1", str(self.directory), self.store_id])
             marker = _read_record(self.unit.root / "controller.json")
-            if marker is not None and marker != self._controller:
-                raise DataflowError("FENCED", "Native host controller differs from its original boot and fence")
-            self.recovery_only = marker is not None
+            self._open_controller(marker, published, deadline)
             try:
                 yield self
             finally:
                 self._cleanup_owned()
 
+    def _controller_state(self, previous_closure=None):
+        return {"version": 2, "controller": self._controller, "deployment": self.observed.deployment_id,
+                "storage": self._storage, "phase": "ACTIVE", "units": [], "issued": 0,
+                "retired": 0, "retirement_digest": identity(["native-retirements-v1", self._controller]),
+                "closure": None, "previous_closure": previous_closure}
+
+    def _save_controller(self, state):
+        self.unit.persist_provider_binding(state)
+        self._state = state
+
+    @staticmethod
+    def _closure(state):
+        return identity(["native-attempt-closed-v1", {key: state[key] for key in
+                        ("controller", "deployment", "storage", "issued", "retired",
+                         "retirement_digest", "previous_closure")}])
+
+    def _close_controller(self):
+        state = {**self._state, "phase": "CLOSED"}
+        self._save_controller({**state, "closure": self._closure(state)})
+
+    def _open_controller(self, marker, published, deadline):
+        if marker is None:
+            if self.run != published:
+                raise DataflowError("FENCED", "Native host deployment run fence differs")
+            if self.run["attempt"] != 1:
+                raise DataflowError("UNKNOWN_EFFECT", "Prior native host controller evidence is missing")
+            # Only a virgin root establishes an empty first controller.
+            with os.scandir(self.unit.root) as entries:
+                if any(entry.name != "controller.lock" for entry in entries):
+                    raise DataflowError("UNKNOWN_EFFECT", "Native host controller evidence is missing")
+            self._require_no_live_capacity(deadline)
+            self._save_controller(self._controller_state())
+            self.recovery_only = False
+            return
+        if type(marker) is dict and set(marker) == {"run", "host_id", "host_boot"}:
+            if marker != self._controller or self.run != published:
+                raise DataflowError("FENCED", "Original native host binding is required to audit legacy resources")
+            self._migrate_controller(deadline)
+            self.recovery_only = True
+            return
+
+        original = self._verify_controller(marker)
+        self._state = marker
+        if self.run == original:
+            if published != self.run and published["attempt"] <= self.run["attempt"]:
+                raise DataflowError("FENCED", "Native host deployment run fence differs")
+            self.recovery_only = published != self.run or marker["issued"] > 0 or marker["phase"] == "CLOSED"
+            return
+        if self.run != published or self.run["attempt"] <= original["attempt"]:
+            raise DataflowError("FENCED", "Native host attempt is not newer than its original binding")
+        if marker["units"]:
+            raise DataflowError("UNKNOWN_EFFECT", "Original native host attempt has no confirmed closure")
+        self._require_no_live_capacity(deadline)
+        _remaining(deadline)
+        if marker["phase"] != "CLOSED":
+            # A complete and explicitly empty durable index proves that all
+            # original units have already retired, including after Driver loss.
+            self._close_controller()
+        _remaining(deadline)
+        self._save_controller(self._controller_state(previous_closure=self._state["closure"]))
+        self.recovery_only = False
+
+    def _verify_controller(self, marker):
+        _fields(marker, self._controller_state().keys())
+        controller = marker["controller"]
+        _fields(controller, self._controller.keys())
+        _fields(controller["run"], HostRunIdentity.__dataclass_fields__)
+        original = asdict(HostRunIdentity(**controller["run"]))
+        if (original["run_id"] != self.run["run_id"] or controller["host_id"] != self.observed.host_id
+                or controller["host_boot"] != self.observed.boot_id
+                or marker["deployment"] != self.observed.deployment_id or marker["storage"] != self._storage):
+            raise DataflowError("FENCED", "Native host controller differs from its original deployment, boot or store")
+        units = marker["units"]
+        if (type(marker["version"]) is not int or marker["version"] != 2
+                or marker["phase"] not in ("ACTIVE", "CLOSED")
+                or any(type(marker[key]) is not int or marker[key] < 0 for key in ("issued", "retired"))
+                or type(units) is not list or len(units) > _MAX_SESSION_UNITS
+                or not _valid(_DIGEST, marker["retirement_digest"])
+                or (marker["previous_closure"] is not None and not _valid(_DIGEST, marker["previous_closure"]))):
+            raise DataflowError("UNKNOWN_EFFECT", "Native host controller evidence is invalid")
+        entries = set()
+        for unit in units:
+            if type(unit) is not list or len(unit) != 2:
+                raise DataflowError("UNKNOWN_EFFECT", "Native host unit index is invalid")
+            entries.add(tuple(_identifier(item) for item in unit))
+        if (len(entries) != len(units) or marker["issued"] != marker["retired"] + len(units)
+                or marker["phase"] == "CLOSED" and (entries or marker["closure"] != self._closure(marker))
+                or marker["phase"] == "ACTIVE" and marker["closure"] is not None):
+            raise DataflowError("UNKNOWN_EFFECT", "Native host controller closure is invalid")
+        return original
+
     def check_binding(self):
-        if self.roots.resolve(self.run) != (self.directory, self.artifact_root, self.store_id):
+        published, location = self.roots.resolve(self.run["run_id"])
+        if location != (self.directory, self.artifact_root, self.store_id):
             raise DataflowError("FENCED", "Native host run storage binding changed")
+        if published != self.run:
+            if published["attempt"] <= self.run["attempt"]:
+                raise DataflowError("FENCED", "Native host deployment run fence differs")
+            self.recovery_only = True
+
+    def _migration_units(self):
+        count = 0
+        with os.scandir(self.unit.root) as scopes:
+            for scope in scopes:
+                count += 1
+                if count > _MAX_LEGACY_ENTRIES:
+                    raise DataflowError("BUDGET_EXCEEDED", "Legacy native host unit audit exceeds its bound")
+                if scope.name in ("controller.lock", "controller.json", "controller.json.tmp"):
+                    continue
+                if not scope.is_dir(follow_symlinks=False):
+                    raise DataflowError("UNKNOWN_EFFECT", "Legacy native host scope evidence is invalid")
+                with os.scandir(scope.path) as allocations:
+                    for allocation in allocations:
+                        count += 1
+                        if count > _MAX_LEGACY_ENTRIES:
+                            raise DataflowError("BUDGET_EXCEEDED", "Legacy native host unit audit exceeds its bound")
+                        if not allocation.is_dir(follow_symlinks=False):
+                            raise DataflowError("UNKNOWN_EFFECT", "Legacy native host unit evidence is invalid")
+                        yield _identifier(scope.name), _identifier(allocation.name)
+
+    def _migrate_controller(self, deadline):
+        state = self._controller_state()
+        provider = self._provider(deadline)
+        for scope, allocation in self._migration_units():
+            _remaining(deadline)
+            _, record = self._record(scope, allocation)
+            if record is None:
+                raise DataflowError("UNKNOWN_EFFECT", "Original native host unit binding is missing")
+            state["issued"] += 1
+            if self._closed_proof(provider, scope, allocation, record):
+                state["retired"] += 1
+                state["retirement_digest"] = self._retirement_digest(state, record)
+            else:
+                state["units"].append([scope, allocation])
+                if len(state["units"]) > _MAX_SESSION_UNITS:
+                    raise DataflowError("BUDGET_EXCEEDED", "Legacy unresolved native unit count exceeds its bound")
+        indexed = {str(self.unit.directory(scope, allocation)) for scope, allocation in state["units"]}
+        if not self._live_capacity_directories(deadline) <= indexed:
+            raise DataflowError("UNKNOWN_EFFECT", "Legacy native host has an unindexed physical reservation")
+        self._save_controller(state)
+
+    def _live_capacity_directories(self, deadline):
+        if not self.pool_root.is_dir():
+            return set()
+        run_units = set()
+        for record in self._provider(deadline).pool.live_records():
+            _remaining(deadline)
+            directory = (record.get("origin") or {}).get("directory")
+            if type(directory) is str and Path(directory).is_relative_to(self.unit.root):
+                run_units.add(directory)
+        return run_units
+
+    def _require_no_live_capacity(self, deadline):
+        if self._live_capacity_directories(deadline):
+            raise DataflowError("UNKNOWN_EFFECT", "Native host has an original physical reservation")
+
+    @staticmethod
+    def _retirement_digest(state, record):
+        return identity(["native-unit-retired-v1", state["retirement_digest"], record["scope"],
+                         record["allocation"], record["worker_boot"], record["spec_hash"],
+                         record["cleanup_evidence"]])
+
+    def _index_unit(self, scope, allocation):
+        key = [scope, allocation]
+        if key not in self._state["units"]:
+            if len(self._state["units"]) >= _MAX_SESSION_UNITS:
+                raise DataflowError("BUDGET_EXCEEDED", "Unresolved native host allocation count exceeds its bound")
+            self._save_controller({**self._state, "units": [*self._state["units"], key],
+                                   "issued": self._state["issued"] + 1})
+
+    def _unindex_unit(self, scope, allocation, record):
+        key = [scope, allocation]
+        if key in self._state["units"]:
+            self._save_controller({**self._state, "units": [unit for unit in self._state["units"] if unit != key],
+                "retired": self._state["retired"] + 1,
+                "retirement_digest": self._retirement_digest(self._state, record)})
+
+    def _closed_proof(self, provider, scope, allocation, record):
+        reference = record.get("cleanup_evidence")
+        if record.get("state") != "closed" or type(reference) is not str:
+            return False
+        directory = self.unit.directory(scope, allocation)
+        capacity = provider.pool.record(allocation)
+        if capacity is not None and (
+                capacity["state"] != "RELEASED" or capacity["spec_hash"] != record["spec_hash"]
+                or capacity.get("origin", {}).get("directory") != str(directory)):
+            return False
+        process = _read_record(directory / "process.json")
+        if process is None:
+            # Only the explicit original Local no-spawn outcome can prove
+            # this case. A missing birth record alone carries no evidence.
+            if (reference != "never-spawned:" + allocation or record.get("phase") not in ("PENDING", "FAILED")
+                    or (capacity is not None and capacity["identity"] is not None)):
+                return False
+            try:
+                return unit_lock_status(directory / "unit.lock") == "released"
+            except FileNotFoundError:
+                return True
+        if (capacity is None or process.get("spec_hash") != record["spec_hash"]
+                or capacity["identity"] != process.get("identity") or capacity.get("release_evidence") != reference):
+            return False
+        evidence = provider.resolve_evidence(scope, allocation, reference)
+        if evidence is None:
+            return False
+        if reference == self.unit.evidence_ref(scope, allocation, "cleanup.json"):
+            return all(evidence.get(key) is True for key in
+                       ("unit_stopped", "birth_identity_gone", "descendants_empty"))
+        # The same Local provider can retire its own observed release record.
+        return evidence.get("identity") == capacity["identity"] and evidence.get("state") == "RELEASED"
+
+    def _finish_attempt(self, deadline):
+        if self._state["units"]:
+            provider = self._provider(deadline)
+            for scope, allocation in tuple(self._state["units"]):
+                _remaining(deadline)
+                _, record = self._record(scope, allocation)
+                if record is not None and self._closed_proof(provider, scope, allocation, record):
+                    self._unindex_unit(scope, allocation, record)
+        if self._state["units"]:
+            raise DataflowError("UNKNOWN_EFFECT", "Original native host allocations still lack confirmed retirement")
+        self._require_no_live_capacity(deadline)
+        _remaining(deadline)
+        if self._state["phase"] != "CLOSED":
+            self._close_controller()
+        self.recovery_only = True
+        return {"closure": self._state["closure"], "retired": self._state["retired"]}
 
     def _provider(self, deadline):
         pool = LocalCapacityPool(self.pool_root, capacity=self.capacity, deadline=deadline)
@@ -296,6 +528,9 @@ class RemoteResources:
 
     def invoke(self, operation, body, *, bounds, deadline):
         self.check_binding()
+        if operation == "finish_attempt":
+            _fields(body, ())
+            return self._finish_attempt(deadline)
         if operation == "describe_host":
             _fields(body, ())
             address = _verified_data_ipv4(self.data_ipv4) if self.data_ipv4 is not None else None
@@ -412,10 +647,13 @@ class RemoteResources:
         if provider.pool.record(allocation) is not None or (not retry and path.parent.exists()):
             raise DataflowError("FENCED", "Native worker allocation already belongs to another binding")
         _remaining(deadline)
-        if not self._owned:
-            self.unit.persist_provider_binding(self._controller)
+        self.check_binding()
+        if self.recovery_only:
+            raise DataflowError("FENCED", "Recovered native host session can only reconcile original allocations")
         self.unit.prepare(scope, allocation, body["spec_hash"])
         self.unit.persist_provider_binding({**key, "state": "armed"}, scope_id=scope, allocation_id=allocation)
+        # Index is durable before the Local provider can reserve or spawn.
+        self._index_unit(scope, allocation)
         self._owned[(scope, allocation)] = key["worker_boot"]
         if context is not None:
             self.connector.stage(allocation, context)
@@ -459,8 +697,11 @@ class RemoteResources:
                     "boot_id": worker_boot, "provider_uid": provider_uid},
                     max(1, int(_remaining(deadline) * 1000)), strict_deadline=True)
         if result["cleanup"] == "CONFIRMED":
-            self.unit.persist_provider_binding({**record, "state": "closed",
-                "cleanup_evidence": result["evidence_ref"]}, scope_id=scope, allocation_id=allocation)
+            closed = {**record, "state": "closed", "cleanup_evidence": result["evidence_ref"]}
+            self.unit.persist_provider_binding(closed, scope_id=scope, allocation_id=allocation)
+            if not self._closed_proof(provider, scope, allocation, closed):
+                return {**result, "cleanup": "UNCONFIRMED"}
+            self._unindex_unit(scope, allocation, closed)
             self._owned.pop((scope, allocation), None)
             self._control_readers.pop(allocation, None)
             self._control_timeouts.pop(allocation, None)
