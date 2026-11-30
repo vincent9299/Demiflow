@@ -723,6 +723,14 @@ class WorkerGraphRunner:
         with self._condition:
             if (getattr(self, '_inputs_sealed', False)
                     and kind in ('data', 'finite_input', 'edge_eoi', 'input_drained')):
+                if kind in ('edge_eoi', 'input_drained'):
+                    member = (command.get('edge_id'), command.get('producer_partition'))
+                    known = self._finished_inputs if kind == 'edge_eoi' else self._drained_inputs
+                    if all(type(value) is str for value in member) and member in known:
+                        spec = self._exchange.get(member[0])
+                        if (spec is not None and spec in self.e._input_specs
+                                and self.partition in spec.consumer_partitions and member[1] in spec.producer_partitions):
+                            return  # The original input tail carried by recovery is already installed.
                 raise DataflowError('FENCED', 'Delivery arrived after the authenticated input drain')
             if 'activity_generation' in command:
                 generation = command['activity_generation']

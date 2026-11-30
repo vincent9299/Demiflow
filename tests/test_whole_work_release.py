@@ -1,7 +1,7 @@
 """A held whole completion is released by the original local work service."""
 
 from collections import deque
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import threading
 from types import SimpleNamespace
 
@@ -290,8 +290,124 @@ def test_closed_consumer_processes_its_real_inflight_delivery_before_the_ordered
         assert runner._closed_inputs_drained() and runner._finished_inputs == set()
         assert exchange.snapshot_acks()[0] == 1 and exchange.edge_eoi == set()
         runner._inputs_sealed = True
+        runner.receive(tail)
+        assert not runner._queue and runner._finished_inputs == set()
+        with pytest.raises(DataflowError, match='authenticated input drain'):
+            runner.receive({'kind': 'edge_eoi', 'edge_id': spec.edge_id, 'producer_partition': 'producer'})
+        runner._finished_inputs.add((spec.edge_id, 'producer'))  # A real EOF restored from its earlier cut.
+        runner.receive({'kind': 'edge_eoi', 'edge_id': spec.edge_id, 'producer_partition': 'producer'})
+        assert not runner._queue and len(producer_feedback) == 1
+        with pytest.raises(DataflowError, match='authenticated input drain'):
+            runner.receive({**tail, 'producer_partition': 'foreign'})
+        with pytest.raises(DataflowError, match='authenticated input drain'):
+            runner.receive({'kind': 'finite_input', 'edge_id': spec.edge_id})
         with pytest.raises(DataflowError, match='authenticated input drain'):
             runner.receive({'kind': 'data', **payload})
         with pytest.raises(DataflowError, match='original producer tail'):
             exchange.route({**payload, 'delivery_id': identity('late')}, spec, producer, by_partition,
                            parking=False, bounds=store._bounds)
+
+
+@pytest.fixture
+def unfused_runtime(monkeypatch):
+    from demiflow.execution.action_driver import services
+
+    resolve = services.resolve_action_runtime
+
+    def unfused(request):
+        policy, bounds = resolve(request)
+        return replace(policy, fusion=False), bounds
+
+    monkeypatch.setattr(services, 'resolve_action_runtime', unfused)
+
+
+def test_local_sdk_returns_the_actual_late_peer_before_releasing_a_closed_consumer(
+        tmp_path, monkeypatch, unfused_runtime):
+    from demiflow import data
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
+    from demiflow.execution.contracts.dataflow import thaw_json
+    from demiflow.execution.pipeline.run_context import RunContext
+
+    publish, handle = WorkerGraphRunner._publish, DataflowExecution._handle_event
+    second, closed = threading.Event(), threading.Event()
+    trace, edge_ids, deliveries, consumers = [], [], [], []
+
+    def publish_with_barrier(runner, record, **kwargs):
+        edge = kwargs.get('edge')
+        if edge is not None:
+            consumer = next(node for node in runner.e._graph.nodes if node.occurrence_id == edge.consumer)
+            if consumer.kernel.kind == 'LimitOp':
+                if not edge_ids:
+                    edge_ids.append(edge.edge_id)
+                deliveries.append(kwargs['delivery'])
+                if len(deliveries) == 2:
+                    second.set()
+                    assert closed.wait(10), trace
+        return publish(runner, record, **kwargs)
+
+    def observe(driver, event):
+        payload = thaw_json(event.payload) if event.payload is not None else {}
+        own_edge = edge_ids and payload.get('edge_id') == edge_ids[0]
+        if own_edge and payload.get('scope') == 'output_stopped':
+            trace.append('stopped')
+        if event.kind == 'ack' and len(deliveries) > 1 and payload.get('delivery_id') == deliveries[1]:
+            trace.append(payload.get('phase', 'late_ack'))
+        if event.kind == 'work_released' and event.allocation_id in consumers:
+            trace.append('consumer_released')
+        result = handle(driver, event)
+        if own_edge and payload.get('scope') == 'input_satisfied':
+            assert second.wait(5), trace
+            consumers.append(event.allocation_id)
+            trace.append('consumer_closed')
+            closed.set()  # Driver has sent close_output while the second delivery is in progress.
+        return result
+
+    monkeypatch.setattr(WorkerGraphRunner, '_publish', publish_with_barrier)
+    monkeypatch.setattr(DataflowExecution, '_handle_event', observe)
+    with RunContext.start(tmp_path / 'run', limits={'timeout_s': 30, 'checkpoint_interval_ms': 60000}) as run:
+        with data.local_execution(workers=4, worker_mode='thread'):
+            rows = data.from_items([{'n': i} for i in range(8)]).limit(1).map(lambda row: row).take_all(
+                max_rows=16, max_bytes=65536)
+        assert rows == [{'n': 0}]
+        assert trace.index('consumer_closed') < trace.index('stopped') < trace.index('late_ack')
+        assert trace.index('late_ack') < trace.index('consumer_released')
+        assert 'producer_released' in trace
+        assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
+
+
+def test_one_local_worker_transfers_actual_parked_roots_and_next_wave_consumes_them(
+        tmp_path, monkeypatch, unfused_runtime):
+    from demiflow import data
+    from demiflow.execution.pipeline.run_context import RunContext
+
+    transfer, acknowledge = DeliveryExchange.transfer_parked_custody, DeliveryExchange.acknowledge
+    transferred, consumed = set(), set()
+
+    def observe_custody(exchange, **kwargs):
+        previous = exchange._custody_transfers.copy()
+        transfer(exchange, **kwargs)
+        for key in exchange._custody_transfers - previous:
+            image = kwargs['image']
+            assert run.journal.execution_commit(image.commit_id)['status'] == 'acked'
+            assert exchange._inflight[key].receiver is None
+            park = exchange.parked_snapshot()[key]
+            assert not park['consumed'] and park['consumer_cut'] is None
+            transferred.add(key)
+
+    def observe_ack(exchange, key, receiver):
+        acknowledge(exchange, key, receiver)
+        if key in transferred:
+            assert key not in consumed
+            consumed.add(key)
+
+    monkeypatch.setattr(DeliveryExchange, 'transfer_parked_custody', observe_custody)
+    monkeypatch.setattr(DeliveryExchange, 'acknowledge', observe_ack)
+    with RunContext.start(tmp_path / 'run', limits={'timeout_s': 45, 'checkpoint_rows': 64,
+            'checkpoint_unconfirmed_rows': 64, 'checkpoint_interval_ms': 60000}) as run:
+        with data.local_execution(workers=1, worker_mode='thread'):
+            rows = data.from_items([{'n': i} for i in range(3)]).map(lambda row: row).take_all(
+                max_rows=16, max_bytes=65536)
+        assert rows == [{'n': i} for i in range(3)]
+        assert len(transferred) == 6 and transferred == consumed
+        facts = run.journal.execution_commits('action-1')
+        assert len(facts) == 3 and all(fact['status'] == 'acked' for fact in facts)
