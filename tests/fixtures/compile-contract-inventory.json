@@ -317,8 +317,7 @@
    "lance_key_source": [
     "execution/contracts/relational_region.py",
     "execution/sources/source_readers.py",
-    "planning/dataflow_configuration.py",
-    "planning/dataflow_relational_regions.py"
+    "planning/dataflow_configuration.py"
    ],
    "limit": [
     "execution/kernels/operator.py",
