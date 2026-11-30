@@ -145,3 +145,52 @@ def test_coordinator_fences_live_contributions_by_frozen_work_and_original_owner
             assert tuple(coord._pending[cut.cut_id].contributions.values()) == (value,)
         finally:
             coord.close()
+
+
+def test_completed_work_enters_cut_by_verified_immutable_material_and_never_overwrites_snapshot():
+    from test_runtime_v3_h import driver_env
+    from test_runtime_v3_d import make_graph, make_physical
+    from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
+    from demiflow.execution.contracts.dataflow import WORK_COMPLETION_MEDIA
+
+    with driver_env('work-completion-adoption') as env:
+        physical = make_physical(env.action.action_id, make_graph(env.action.action_id), env.store,
+                                 partitions=('p0',))
+        work_id = compute_whole_work_id(env.action.action_id, physical.plan_revision, 'stage-0', 'p0')
+        work = PartitionWork('demiflow.partition_work.v1', work_id, 'stage-0', 'p0', (), ())
+        leaf = env.store.put(iter((b'required-output',)), max_bytes=15, media_type='application/octet-stream')
+        value = completion(run_id=env.ctx.ref.run_id, action_id=env.action.action_id,
+            attempt=env.ctx.attempt, fence=env.ctx.fence, plan_id=physical.plan_id,
+            plan_revision=physical.plan_revision, stage_id='stage-0', partition_id='p0',
+            participant_id=compute_participant_id('stage-0', 'p0'), work_id=work_id, buffers=(leaf,))
+        raw = encode_wire(value, type_name='WorkCompletion', bounds=physical.bounds)
+        ref = env.store.put(iter((raw,)), max_bytes=len(raw), media_type=WORK_COMPLETION_MEDIA)
+        assert env.store.retain_closure(ref, owner='original-producer').present is True
+        coord = DataflowCheckpointCoordinator(env.action, physical, store=env.store)
+        try:
+            fields = dict(work_specs={work_id: work}, work_assignments={work_id: ('allocation', 'boot', 3)},
+                          completed_work={}, chunk_frontiers={}, handoff_completions={})
+            cut = coord.begin(final=False, **fields)
+            forged = CutContribution(cut.cut_id, value.participant_id, value.boot_id, (), {}, {}, (), (), {},
+                False, schema='demiflow.dataflow_cut_contribution.v4', work_id=work_id,
+                allocation_id=value.allocation_id, assignment_epoch=3, completion_ref=ref)
+            with pytest.raises(DataflowError, match='contribute_completion'):
+                coord.contribute(forged)
+            accepted = coord.contribute_completion(cut.cut_id, ref)
+            assert accepted.completion_ref == ref and accepted.operator_states == {}
+            assert coord.contribute_completion(cut.cut_id, ref) is accepted
+            assert b''.join(env.store.read(ref, max_bytes=len(raw))) == raw
+            with env.ctx.journal._connection() as db:
+                held = db.execute('SELECT count(*) FROM runtime_artifact_closures WHERE owner=? AND status=?',
+                                  (cut.cut_id, 'complete')).fetchone()[0]
+            assert held >= 1
+            coord.abort(cut.cut_id, reason='next actual candidate')
+            next_cut = coord.begin(final=False, **fields)
+            earlier = replace(forged, cut_id=next_cut.cut_id, completion_ref=None)
+            coord.contribute(earlier)
+            assert coord.contribute_completion(next_cut.cut_id, ref) is earlier
+            assert earlier.completion_ref is None
+            assert b''.join(env.store.read(ref, max_bytes=len(raw))) == raw
+        finally:
+            coord.close()
+            env.store.release_closure(ref, owner='original-producer')
