@@ -16,6 +16,7 @@ from ..contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.errors import UnprovenGC
 from .lease import exclusive_access, exclusive_here, journal_identity
 from .objects import RunArtifactStore, _no_symlink, _sync_directory
+from .segments import MATERIAL_RECORDS_MEDIA
 
 
 
@@ -138,21 +139,23 @@ def recover_published_gc(journal, fence, *, deadline=None):
 _REF_FIELDS = {'digest', 'size_bytes', 'store_id', 'key', 'media_type'}
 _LEAVES = {'application/octet-stream', 'application/vnd.demiflow.arrow-schema.v1',
     'application/vnd.demiflow.arrow-batch.v1', 'application/vnd.apache.arrow.stream',
-    'application/vnd.demiflow.mapped-arrow-batch.v1',
+    'application/vnd.demiflow.mapped-arrow-batch.v1', 'application/vnd.demiflow.record.v3',
     'application/x-demiflow-program-payload-v3', 'text/x-python', 'text/plain'}
 _STRUCTURED = {'application/json',
     'application/x-demiflow-worker-assignment-v3', 'application/x-demiflow-recovery-image-v3',
     'application/x-demiflow-graph-v3', 'application/x-demiflow-physical-v3',
     'application/x-demiflow-program-v3', 'application/x-demiflow-code-pin-v3',
     'application/x-demiflow-bridge-v3', 'application/x-demiflow-constants-v3',
-    'application/vnd.demiflow.source-manifest.v3', 'application/vnd.demiflow.record.v3',
+    'application/vnd.demiflow.source-manifest.v3',
     'application/x-demiflow-record-v3', 'application/x-demiflow-record-v1',
     'application/x-demiflow-kernel-image-v3', 'application/x-demiflow-aggregate-state-v3',
     'application/x-demiflow-aggregate-result-v3', 'application/x-demiflow-sink-manifest-v3',
     'application/x-demiflow-sink-publication-v3', 'application/x-demiflow-terminal-segments.v1',
     'application/vnd.demiflow.segment.v3', 'application/vnd.demiflow.seal.v3',
     'application/vnd.demiflow.channel_state.v3'}
-_LINES = {'application/x-demiflow-records-v3', 'application/x-demiflow-finite-records-v3'}
+_LINES = {'application/x-demiflow-records-v3', 'application/x-demiflow-finite-records-v3', MATERIAL_RECORDS_MEDIA}
+_RECORD_FIELDS = {'v', 'sp', 'eb', 'p', 'r'}
+_FRAME_FIELDS = {'record_id', 'sequence', 'document'}
 
 
 class _Trace:
@@ -161,6 +164,7 @@ class _Trace:
         self.maximum = min(journal.recovery_identity()['limits']['max_artifacts'],
                            max(1, min(bounds.max_state_bytes, bounds.max_resident_bytes // 16) // 2048))
         self.refs, self.pending, self.states = {}, [], set()
+        self.sizes = {}
         self.steps, self.bytes = 0, 0
         self.deadline = deadline if deadline is not None else time.monotonic() + min(5, bounds.timeout_ms / 1000)
 
@@ -215,21 +219,59 @@ class _Trace:
         return json.loads(raw)
 
     def add(self, value):
-        ref = ArtifactRef(**value)
+        ref = value if type(value) is ArtifactRef else ArtifactRef(**value)
         key = (ref.store_id, ref.key, ref.media_type)
         if ref.key != ref.digest:
             raise UnprovenGC('Unrecognized artifact key domain')
+        if self.sizes.setdefault((ref.store_id, ref.digest), ref.size_bytes) != ref.size_bytes:
+            raise UnprovenGC('Artifact references disagree on content size')
         if key not in self.refs:
             if len(self.refs) >= self.maximum:
                 raise UnprovenGC('Complete root trace exceeds reference budget')
             self.refs[key] = ref
             self.pending.append(ref)
 
-    def value(self, value, depth=0):
+    def record(self, value, store_id):
+        from demiflow.execution.contracts.record_codec import record_dependency_refs
+        original, materials = record_dependency_refs(value)
+        for ref in original:
+            self.add(ref)
+        # Historical queue position is already a declared provenance carrier.
+        # The closed business payload is never examined for references.
+        position = value['sp']
+        if type(position) is dict and 'queue_delivery_ref' in position:
+            raw = position['queue_delivery_ref']
+            if type(raw) is not str or len(raw) > self.bounds.max_control_bytes:
+                raise UnprovenGC('Legacy queue delivery reference exceeds its bound')
+            legacy = self.decode(raw.encode())
+            if type(legacy) is not dict or set(legacy) != _REF_FIELDS:
+                raise UnprovenGC('Legacy queue delivery reference has an unknown shape')
+            self.add(legacy)
+        for ref in materials:
+            if ref.store_id != store_id:
+                raise UnprovenGC('Record material is outside the original artifact store')
+            self.add(ref)
+        return bool(materials)
+
+    def record_frame(self, value, store_id):
+        if (type(value) is not dict or set(value) not in (_FRAME_FIELDS, _FRAME_FIELDS | {'target'})
+                or type(value['document']) is not str):
+            raise UnprovenGC('Record frame has an unknown shape')
+        self.check()
+        return self.record(self.decode(value['document'].encode()), store_id)
+
+    def value(self, value, depth=0, *, store_id=None):
         self.check()
         if depth > min(64, self.bounds.max_depth):
             raise UnprovenGC('Root nesting exceeds trace budget')
         if type(value) is dict:
+            if _RECORD_FIELDS <= value.keys() and type(value['v']) is int:
+                self.record(value, store_id)
+                return
+            if (set(value) in (_FRAME_FIELDS, _FRAME_FIELDS | {'target'})
+                    and type(value['document']) is str):
+                self.record_frame(value, store_id)
+                return
             if set(value) == _REF_FIELDS:
                 self.add(value)
                 return
@@ -246,11 +288,11 @@ class _Trace:
                                 min(self.bounds.max_state_bytes,self.bounds.max_resident_bytes//32),
                                 size=value['bytes'], digest=value['sha256'])
                     self.check(len(raw))
-                    self.value(self.decode(raw), depth + 1)
+                    self.value(self.decode(raw), depth + 1, store_id=store_id)
             if value.get('format') == 'paged-artifacts-v1':
                 from demiflow.execution.storage.artifact_manifest import manifest_pages
                 for _, page in manifest_pages(self.journal.directory, value, maximum=self.maximum):
-                    self.value(page, depth + 1)
+                    self.value(page, depth + 1, store_id=store_id)
             for field in ('data_b64', 'typed_result'):
                 if field in value:
                     import base64
@@ -258,12 +300,16 @@ class _Trace:
                     if len(raw) > max(self.bounds.max_row_bytes, self.bounds.max_state_bytes):
                         raise UnprovenGC('Encoded record carrier exceeds trace bound')
                     self.check(len(raw))
-                    self.value(self.decode(raw), depth + 1)
+                    self.value(self.decode(raw), depth + 1, store_id=store_id)
             for child in value.values():
-                self.value(child, depth + 1)
+                self.value(child, depth + 1, store_id=store_id)
         elif type(value) is list:
+            if (len(value) == 4 and value[0] == 'record'
+                    and type(value[1]) is str and type(value[2]) is int and type(value[3]) is str):
+                self.record(self.decode(value[3].encode()), store_id)
+                return
             for child in value:
-                self.value(child, depth + 1)
+                self.value(child, depth + 1, store_id=store_id)
         elif type(value) is str and value.startswith(('{', '[')):
             # Kernel-state ['record',id,seq,document] and finite record lines
             # embed the original record JSON as a string. Decode data, no code.
@@ -271,7 +317,7 @@ class _Trace:
                 nested = self.decode(value.encode())
             except ValueError:
                 return
-            self.value(nested, depth + 1)
+            self.value(nested, depth + 1, store_id=store_id)
 
     def roots(self):
         from demiflow.execution.journal.run_reader import gc_root_documents, gc_owner_publications
@@ -285,8 +331,13 @@ class _Trace:
         for raw in gc_owner_publications(self.journal, maximum=self.maximum):
             self.value(self.decode(raw.encode()))
 
-    def walk(self):
-        self.roots()
+    def walk(self, *, roots=None):
+        if roots is None:
+            self.roots()
+        else:
+            for ref in roots:
+                self.check()
+                self.add(ref)
         while self.pending:
             ref = self.pending.pop()
             store = RunArtifactStore(root=self.journal.directory / '.dataflow-store',
@@ -297,13 +348,14 @@ class _Trace:
             if media == PACK_MEDIA:
                 self.check(ref.size_bytes)
                 for _, raw in iter_kernel_images(store, ref, self.bounds):
-                    self.value(self.decode(raw))
+                    self.value(self.decode(raw), store_id=ref.store_id)
                     del raw
             elif media in _LEAVES:
                 # A protected opaque leaf may be large; authenticate incrementally.
                 for chunk in store.read(ref, max_bytes=max(1, ref.size_bytes)):
                     self.check(len(chunk))
             elif media in _LINES:
+                sidecar = False
                 pending = b''
                 for chunk in store.read(ref, max_bytes=max(1, ref.size_bytes)):
                     self.check(len(chunk))
@@ -315,12 +367,20 @@ class _Trace:
                         if len(line) > min(self.bounds.max_batch_bytes,self.bounds.max_resident_bytes//16):
                             raise UnprovenGC('Record carrier exceeds line bound')
                         if line:
-                            self.value(self.decode(line))
+                            decoded = self.decode(line)
+                            if media == MATERIAL_RECORDS_MEDIA:
+                                sidecar |= self.record_frame(decoded, ref.store_id)
+                            else:
+                                self.value(decoded, store_id=ref.store_id)
                     pending = pending[offset:]
                     if len(pending) > min(self.bounds.max_batch_bytes,self.bounds.max_resident_bytes//16):
                         raise UnprovenGC('Record carrier exceeds line bound')
                 if pending:
-                    self.value(self.decode(pending))
+                    if media == MATERIAL_RECORDS_MEDIA:
+                        raise UnprovenGC('Material record carrier ends with an incomplete frame')
+                    self.value(self.decode(pending), store_id=ref.store_id)
+                if media == MATERIAL_RECORDS_MEDIA and not sidecar:
+                    raise UnprovenGC('Material record carrier has no typed material sidecar')
             elif media in _STRUCTURED:
                 maximum = max(self.bounds.max_control_bytes, self.bounds.max_state_bytes,
                               self.bounds.max_batch_bytes)
@@ -335,10 +395,27 @@ class _Trace:
                     if not (type(decoded) is dict and (decoded.get('schema') in schemas
                             or set(decoded) == {'ref','count','bytes'})):
                         raise UnprovenGC('Unknown generic JSON artifact carrier')
-                self.value(decoded)
+                self.value(decoded, store_id=ref.store_id)
             else:
                 raise UnprovenGC('Unknown artifact carrier: ' + media)
         return {(ref.store_id, ref.digest) for ref in self.refs.values()}
+
+
+def validate_material_closure(run, bounds, roots):
+    """Verify new record leaves before the original publication can be pinned."""
+    from itertools import chain
+
+    roots = iter(roots)
+    first = next(roots, None)
+    if first is None:
+        return
+    now = time.monotonic()
+    remaining = min(run.deadline - time.time(), run.limits['timeout_s'] - (now - run.started),
+                    bounds.timeout_ms / 1000)
+    try:
+        _Trace(run.journal, bounds, deadline=now + remaining).walk(roots=chain((first,), roots))
+    except (UnprovenGC, OSError, ValueError, DataflowError) as exc:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Cannot verify the original record material closure') from exc
 
 
 def collect_published_orphans(action, *, bounds, max_objects=64):

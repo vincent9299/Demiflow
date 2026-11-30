@@ -193,14 +193,19 @@ class _DataflowArtifactSink(Datasink):
         pub_ref = self._store.put(iter([raw]), max_bytes=self._bounds.max_control_bytes,
                                   media_type=PUBLICATION_MEDIA)
         witness = self._store.object_signature(pub_ref)
-        for partition in blocks["partitions"]:
-            data_ref = _artifact_from_json(partition["data_ref"])
-            from demiflow.execution.storage.segments import segment_refs
-            for ref in segment_refs(self._store, data_ref, self._bounds):
-                # Authenticate the entire prefix before publication, including
-                # old leaves. The traversal reads and authenticates each index.
-                if not self._leaf_present(ref, witness):
-                    raise DataflowError('UNKNOWN_EFFECT', 'Cannot pin an absent artifact')
+        from demiflow.execution.storage.gc import validate_material_closure
+        from demiflow.execution.storage.segments import MATERIAL_RECORDS_MEDIA, segment_refs
+
+        def material_roots():
+            for partition in blocks["partitions"]:
+                data_ref = _artifact_from_json(partition["data_ref"])
+                for ref in segment_refs(self._store, data_ref, self._bounds):
+                    if ref.media_type == MATERIAL_RECORDS_MEDIA:
+                        yield ref
+                    elif not self._leaf_present(ref, witness):
+                        raise DataflowError('UNKNOWN_EFFECT', 'Cannot pin an absent artifact')
+
+        validate_material_closure(self._action.context, self._bounds, material_roots())
         self._store.retain(pub_ref, owner=context.commit_id)
         self._action.context.allocate_artifact(self._marker(context), commit_id=context.commit_id)
         return {"ref": _artifact_json(pub_ref), "sink_id": self._sink_id,
@@ -277,13 +282,14 @@ def prepare_sink_partition(records, *, spec: KernelSpec, services: RuntimeServic
     sink_id = spec.configuration.get("sink_id") or spec.kind
     identifier(sink_id)
     rows, total, columns = 0, 0, None
-    non_mapping_values = False
+    non_mapping_values = has_materials = False
     chunks = []
     for record in records:
         services.check_stop()
         if not isinstance(record, Record):
             raise DataflowError("INVALID_CONTRACT", "Sink staging requires Record values")
         encoded = _encode_record(record, bounds, resident_bytes=stage_resident_bytes(getattr(services, 'assignment', None)), retained=total + 64 * len(chunks))
+        has_materials |= bool(record.material_refs)
         rows += 1
         total += len(encoded) + 1
         if rows > bounds.max_output_rows:
@@ -296,7 +302,9 @@ def prepare_sink_partition(records, *, spec: KernelSpec, services: RuntimeServic
         elif not non_mapping_values and columns is None and isinstance(record.inline, Mapping):
             columns = sorted(record.inline)
         chunks.append(encoded + b"\n")
-    data_ref = store.put(iter(chunks), max_bytes=bounds.max_batch_bytes, media_type=RECORDS_MEDIA)
+    from demiflow.execution.storage.segments import MATERIAL_RECORDS_MEDIA
+    media = MATERIAL_RECORDS_MEDIA if has_materials else RECORDS_MEDIA
+    data_ref = store.put(iter(chunks), max_bytes=bounds.max_batch_bytes, media_type=media)
     manifest = {"schema": _MANIFEST_SCHEMA, "sink_id": sink_id, "partition_id": partition_id,
                 "rows": rows, "bytes": total, "columns": columns,
                 "data_ref": _artifact_json(data_ref)}
