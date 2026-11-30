@@ -269,7 +269,10 @@ def declared_fields(kind: str):
     operation = getattr(plan, kind, None)
     if not (isinstance(operation, type) and is_dataclass(operation)):
         return None
-    return frozenset(field.name for field in fields(operation)) - NOT_COPIED
+    keys = frozenset(field.name for field in fields(operation)) - NOT_COPIED
+    # The callable tuple is sealed as a program. Only aggregate_names is
+    # emitted by the new lowering. The old inline key has reader-only status.
+    return keys - {'aggregates'} if kind == 'AggregateOp' else keys
 
 
 @lru_cache(maxsize=None)
@@ -303,7 +306,7 @@ def _admitted(node) -> frozenset | None:
     if kind == 'SortOp':
         keys |= {'wide_body_refs'}
     if kind == 'AggregateOp':
-        keys = (keys - {'aggregates'}) | {'aggregate_names', 'integer_aggregate_blocks', 'aggregate_batch_rows'}
+        keys |= {'aggregate_names', 'integer_aggregate_blocks', 'aggregate_batch_rows'}
     if kind == 'RandomShuffleOp':
         keys |= {'shuffle_order_version'}
     if kind in TASK_KINDS:

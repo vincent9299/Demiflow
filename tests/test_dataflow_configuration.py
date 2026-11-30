@@ -79,7 +79,6 @@ def test_names_owned_by_other_modules_are_mirrored_exactly():
 
 def test_every_key_a_reader_asks_for_is_explained():
     """Source scan: a key read from a configuration is written by a known stage, or listed as a gap."""
-    import dataclasses
     import compile_contract_inventory as inventory
     from demiflow.data import plan
     from demiflow.planning.dataflow_training import FIT_CONFIGURATION_FIELDS
@@ -87,9 +86,8 @@ def test_every_key_a_reader_asks_for_is_explained():
     read = set(access['literal']) | set(access['accessor'])
     declared = set()
     for name in dir(plan):
-        operation = getattr(plan, name)
-        if isinstance(operation, type) and dataclasses.is_dataclass(operation) and name.endswith('Op'):
-            declared |= {field.name for field in dataclasses.fields(operation)}
+        if name.endswith('Op'):
+            declared.update(schema.declared_fields(name) or ())
     written = (set(schema.COMPILER_KEYS) | set().union(*schema.SOURCE_KEYS.values())
                | set().union(*schema.MODEL_KEYS.values()) | schema.TERMINAL_KEYS | schema.STREAM_KEYS
                | {schema.SCHEMA_KEY} | declared | schema.SEAL_KEYS | FIT_CONFIGURATION_FIELDS)
