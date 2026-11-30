@@ -296,6 +296,9 @@ def test_real_native_alias_releases_original_input_after_old_work_and_runner_are
     executor._cancel_event = threading.Event()
     executor._transport_dirty = threading.Event()
     executor._execution_dirty = threading.Event()
+    executor._checkpoint_dirty = threading.Event()
+    executor._checkpoint_saver = None
+    executor._service_stop = False
     executor._pending_work_command = None
     executor._execution_slots = None
     executor._peer = middle
@@ -371,6 +374,7 @@ def test_real_native_alias_releases_original_input_after_old_work_and_runner_are
             sink_borrow.close()
         with executor._work_condition:
             executor._cancel_event.set()
+            executor._service_stop = True
             executor._work_condition.notify_all()
         service.join(timeout=2)
         assert not service.is_alive()
