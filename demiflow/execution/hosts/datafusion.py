@@ -6,6 +6,7 @@ work through Dataset; only the ordinary writer publishes business destinations.
 from __future__ import annotations
 
 import fcntl
+from demiflow.execution.hosts.capacity import sample_cgroup_memory as _cgroup_memory
 from demiflow.execution.journal.native_diagnostics import FILE_BYTES, write_document
 
 SLOTS = 16
@@ -132,31 +133,6 @@ class DataFusionResult:
     def dataset(self):
         from demiflow.data.read_api import read_lance
         return read_lance(**self.source())
-
-
-def _cgroup_memory(root=Path('/sys/fs/cgroup')):
-    """Conservative working set and limit; clean inactive file cache is reclaimable.
-
-    Keep active cache, dirty/writeback pages, anonymous and kernel allocations
-    charged. Missing/malformed statistics fall back to the raw current charge.
-    RSS guards and the reservation/headroom remain separate constraints.
-    """
-    root = Path(root)
-    try:
-        limit = (root / 'memory.max').read_text().strip()
-        if limit != 'max':
-            current = int((root / 'memory.current').read_text())
-            reclaimable = 0
-            try:
-                stats = {k: int(v) for k, v in
-                         (line.split() for line in (root / 'memory.stat').read_text().splitlines())}
-                reclaimable = max(0, stats['inactive_file'] - stats['file_dirty'] - stats['file_writeback'])
-            except (OSError, ValueError, KeyError):
-                pass
-            return max(0, current - reclaimable), int(limit)
-    except (OSError, ValueError):
-        pass
-    return None
 
 
 def _cpu_capacity():

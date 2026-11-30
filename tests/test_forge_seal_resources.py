@@ -184,8 +184,15 @@ def test_worker_starts_with_allocator_control_and_keeps_allocation_guard(tmp_pat
     code = '''
 import json, os, resource, sys
 sys.path.insert(0, sys.argv[1])
+class NoSqlRuntime:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname in ('datafusion', 'demiflow.execution.hosts.datafusion'):
+            raise AssertionError(f'Forge or the native host loaded {fullname}')
+sys.meta_path.insert(0, NoSqlRuntime())
 from demiflow.forge.runs.worker import allocation_guard
 allocation_guard(dict(memory_bytes=64 * 1024**2, max_rss_bytes=1024**3))
+from demiflow.execution.hosts.configuration import NativeBudgetGuard
+NativeBudgetGuard(dict(cgroup_headroom_bytes=1)).check()
 assert os.environ['MALLOC_ARENA_MAX'] == '2'
 assert sys.flags.isolated == 1
 soft, hard = resource.getrlimit(resource.RLIMIT_AS)
