@@ -249,7 +249,7 @@ def stage_dataflow_programs(compiled: CompiledDataflow, *, action: RunAction,
         raise DataflowError("INVALID_CONTRACT", "Program staging requires a driver RunAction")
     graph = compiled.graph
     from demiflow.execution.contracts.operator_execution import require_execution_contract
-    require_execution_contract(graph)
+    require_execution_contract(graph, historical=False)
     declarations = {}
     for declaration in compiled.declarations:
         if declaration.occurrence_id in declarations:

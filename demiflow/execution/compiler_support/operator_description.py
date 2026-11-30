@@ -106,14 +106,14 @@ def _cardinality(spec, ordinary_fetch):
 
 def operator_execution_fields(spec, *, operation=None, facts=None):
     """Project the actually selected kernel and its original passive proofs."""
-    adapter = binding_adapter_for(spec.kind)
-    if adapter is None:
-        raise DataflowError('INVALID_CONTRACT', 'No trusted adapter for kernel ' + spec.kind)
     facts = facts or {}
     kind = spec.kind
-    roles = kind_records()[kind].roles
     variant = facts.get('variant')
     fetch = variant is not None and variant.name == 'resource_material_output'
+    adapter = binding_adapter_for(kind, 'material_output' if fetch else '')
+    if adapter is None:
+        raise DataflowError('INVALID_CONTRACT', 'No trusted adapter for kernel ' + kind)
+    roles = kind_records()[kind].roles
     fixed = ('batch_instance' in roles or 'batch_membership' in roles
              or kind == 'WriteOp' and spec.configuration.get('commit_scope') == 'batch')
     field_only = kind in {'SelectColumnsOp', 'DropColumnsOp', 'RenameColumnsOp'}

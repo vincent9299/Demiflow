@@ -2,7 +2,7 @@
 from collections.abc import Mapping
 
 from .dataflow_errors import DataflowError
-from .dataflow_kinds import binding_adapter_for
+from .dataflow_kinds import permits_execution_adapter
 
 
 EXECUTION_EFFECTS = frozenset({'pure', 'replayable_external', 'committing', 'unknown_replay_forbidden'})
@@ -35,8 +35,7 @@ def validate_execution_contract(spec):
     adapter = config['binding_adapter']
     if (not isinstance(contract, Mapping) or set(contract) != _FIELDS
             or type(config['ordered_output']) is not bool
-            or not isinstance(adapter, Mapping) or set(adapter) != {'adapter_id', 'version'}
-            or adapter != binding_adapter_for(spec.kind)):
+            or not isinstance(adapter, Mapping) or set(adapter) != {'adapter_id', 'version'}):
         raise _invalid('capability fields, ordered output or binding adapter')
     row_local = contract['row_local']
     membership = contract['batch_membership']
@@ -54,6 +53,8 @@ def validate_execution_contract(spec):
     if row_local and (membership != 'row' or owner != 'none' or spec.state != 'none'
                       or len(spec.inputs) != 1 or spec.effect not in {'pure', 'replayable_external'}):
         raise _invalid('row-local work requires a single independent row input')
+    if not permits_execution_adapter(spec.kind, adapter, row_local=row_local):
+        raise _invalid('the sealed adapter has no corresponding registered capability')
     if ((owner == 'none') != (snapshot == 'none')
             or owner == 'none' and spec.state != 'none'
             or spec.state == 'nonrecoverable' and snapshot != 'unsupported'
@@ -87,8 +88,9 @@ def validate_execution_contract(spec):
             raise _invalid('distribution kind, keys or encoding')
 
 
-def require_execution_contract(graph):
+def require_execution_contract(graph, *, historical=True):
     """Reject active computation from a sealed graph without original facts."""
     for node in graph.nodes:
         if node.kind in {'transform', 'relational'} and 'execution_contract' not in node.kernel.configuration:
-            raise DataflowError('INCOMPATIBLE_HISTORY', 'Original graph lacks sealed operator execution capabilities')
+            code = 'INCOMPATIBLE_HISTORY' if historical else 'INVALID_CONTRACT'
+            raise DataflowError(code, 'Original graph lacks sealed operator execution capabilities')

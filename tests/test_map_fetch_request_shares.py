@@ -57,12 +57,14 @@ def _policy(**kwargs):
     return FetchPolicy(max_object_bytes=4096, http=HttpSource(allow_private=True), **kwargs)
 
 
-def test_real_fetch_waits_for_other_workers_physical_response_close(tmp_path, monkeypatch):
+@pytest.mark.parametrize('one_occurrence', [False, True])
+def test_real_fetch_waits_for_other_workers_physical_response_close(tmp_path, monkeypatch, one_occurrence):
     monkeypatch.setenv('DF_TEST_FETCH_KEY', 'ordinary-test-credential')
     monkeypatch.setenv('DEMIFLOW_RESOURCE_ROOT', str(tmp_path / 'capacity'))
     first_response, capacity_wait, reclaim, release = (threading.Event() for _ in range(4))
     requests, allocations, returns, wakeups, failures = [], [], [], [], []
     participants = set()
+    occurrences = set()
     lock = threading.Lock()
 
     def handle(handler):
@@ -88,6 +90,7 @@ def test_real_fetch_waits_for_other_workers_physical_response_close(tmp_path, mo
             owner = self._lease.allocation_id
             first_owner = not participants or owner in participants
             participants.add(owner)
+            occurrences.add(occurrence)
         if not first_owner:
             assert first_response.wait(8)
         result = ask(self, occurrence, command)
@@ -124,6 +127,7 @@ def test_real_fetch_waits_for_other_workers_physical_response_close(tmp_path, mo
             assert first_response.wait(12) and capacity_wait.wait(12) and reclaim.wait(12)
             assert len(requests) == 1 and not returns and not wakeups
             assert len({allocation for allocation, _, _ in allocations}) == 2
+            assert len(occurrences) == (1 if one_occurrence else 2)
             assert all((cmd.identity.account, cmd.identity.egress, cmd.identity.replica, cmd.identity.target)
                        == ('account', 'egress', 'replica', 'target') for _, cmd, _ in allocations)
         except BaseException as error:
@@ -131,16 +135,18 @@ def test_real_fetch_waits_for_other_workers_physical_response_close(tmp_path, mo
         finally:
             release.set()
 
-    with _origin(handle) as url, RunContext.start(tmp_path / 'run', execution=_execution(url),
-            limits={'timeout_s': 35, 'cancel_grace_s': 3}) as run:
+    with _origin(handle) as url, RunContext.start(tmp_path / 'run',
+            execution=replace(_execution(url), partitions=2) if one_occurrence else _execution(url),
+            limits={'timeout_s': 35, 'cancel_grace_s': 3, 'memory_bytes': 512*1024**2}) as run:
         watch = threading.Thread(target=authorize_response, daemon=True)
         watch.start()
-        def fetch(start):
-            rows = [{'id': index, 'request': url + '/data'} for index in range(start, start + 4)]
+        def fetch(start, stop):
+            rows = [{'id': index, 'request': url + '/data'} for index in range(start, stop)]
             return data.from_items(rows).map_fetch(policy=_policy(read_idle_timeout_s=15), concurrency=1,
                                                   request_policy='shared')
 
-        rows = fetch(0).union(fetch(4)).take_all(max_rows=8, max_bytes=1 << 20)
+        dataset = fetch(0, 8) if one_occurrence else fetch(0, 4).union(fetch(4, 8))
+        rows = dataset.take_all(max_rows=8, max_bytes=1 << 20)
         watch.join(1)
         assert not failures, failures
         assert len(rows) == len(requests) == 8
@@ -149,6 +155,8 @@ def test_real_fetch_waits_for_other_workers_physical_response_close(tmp_path, mo
         assert wakeups and returns[0].idle_concurrency == 1
         assert run.journal.budget_consumed('requests') == len(requests)
         assert run.journal.budget_consumed('raw_wire_bytes') == 4 * len(requests)
+        with run.journal._connection() as db:
+            assert db.execute('SELECT count(*),count(DISTINCT owner) FROM runtime_raw_scopes').fetchone() == (8, 2)
         assert not run.request_shares._senders
 
 

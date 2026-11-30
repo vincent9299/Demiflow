@@ -43,7 +43,7 @@ class UnverifiedProperty:
 def test_passive_compiler_uses_known_facts_and_does_not_build_adapters(tmp_path, monkeypatch):
     from demiflow.execution.compiler_support.operator_description import describe_operator
     from demiflow.execution.compiler_support.operator_policy import classify_operator_state
-    from demiflow.execution.operator_bindings.dataflow_fetch import FetchFactory
+    from demiflow.collect.fetch_declaration import FetchFactory
 
     plain = data.from_items([{'request': 'http://127.0.0.1/file'}])
     actor = plain.map(UnstartedActor)
@@ -82,20 +82,28 @@ def test_invalid_ownership_batch_and_effect_combinations_fail_in_kernel_spec():
             replace(spec, configuration=configuration)
     with pytest.raises(DataflowError, match='historical effect'):
         replace(spec, effect='journaled', configuration=thaw_json(spec.configuration))
+    plain = _kernel(data.range(1).map(_identity))
+    configuration = thaw_json(plain.configuration)
+    configuration['execution_contract']['row_local'] = True
+    with pytest.raises(DataflowError, match='no corresponding registered capability'):
+        replace(plain, configuration=configuration)
     legacy = replace(spec, effect='journaled', configuration={})
     assert legacy == decode_wire(encode_wire(legacy, type_name='KernelSpec', bounds=PREFLIGHT_BOUNDS),
                                  type_name='KernelSpec', bounds=PREFLIGHT_BOUNDS)
 
 
 def test_open_real_sealed_graph_retains_the_one_contract_and_replica_bounds(tmp_path):
+    from demiflow.execution.pipeline.execution_config import ExecutionConfig
     from demiflow.execution.seal.sealed_plans import load_sealed_plan
 
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution(
-            workers=2, partitions=2, worker_mode='thread'):
-        assert data.range(4).map(_identity).select_columns(['id']).take_all(
-            max_rows=4, max_bytes=65536) == [{'id': number} for number in range(4)]
+    memory = 512*1024**2
+    execution = ExecutionConfig(workers=4, partitions=2, worker_mode='thread', memory_bytes=memory)
+    with RunContext.start(tmp_path / 'run', execution=execution, limits={'memory_bytes': memory}) as run:
+        rows = data.range(4).map(_identity).select_columns(['id']).take_all(max_rows=4, max_bytes=65536)
+        assert sorted(row['id'] for row in rows) == list(range(4))
         bundle = load_sealed_plan(run.directory, 'action-1')
     graph, physical = bundle['graph'], bundle['physical']
+    assert physical.policy.default_partitions == 2
     map_node = next(node for node in graph.nodes if node.kernel.kind == 'MapOp')
     assert map_node.kernel.configuration['execution_contract']['row_local'] is False
     owner = next(stage for stage in physical.stages if map_node.occurrence_id in stage.occurrences)
