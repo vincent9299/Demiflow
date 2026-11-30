@@ -516,6 +516,7 @@ def make_runtime_services(assignment: WorkerAssignment, *, transport: "ControlTr
     store = RunArtifactStore(root=shared_store.root, store_id=store_id, journal=journal, bounds=bounds)
     try:
         programs = load_worker_programs(assignment, store=store, bounds=bounds, cache=cache)
+        journal.bind_request_policy_refs(getattr(programs, 'request_policy_refs', {}))
         for occurrence, (binding, configuration) in programs.prediction_bindings.items():
             programs[occurrence] = _bind_prediction_program(programs[occurrence], binding, configuration)
         constants = read_execution_constants(assignment.sealed.constants_ref, store=store, bounds=bounds)
@@ -552,6 +553,8 @@ class WorkerJournalClient:
         self._pending: dict[str, float] = {}
         self._lock = threading.Lock()
         self._grant_doc = None
+        self._request_policy_refs = None
+        self._request_share_receiver = None
 
     def _grant(self):
         if self._grant_doc is None:
@@ -636,6 +639,96 @@ class WorkerJournalClient:
         value = self._request("native_request", command.operation_id, payload)
         return NativeJournalReply(operation_id=value["operation_id"], value=_thaw_json(value.get("value")),
                                   value_ref=_ref_from_json(value.get("value_ref")))
+
+    def bind_request_policy_refs(self, policies):
+        """Install only the owned requests named by the verified sealed graph."""
+        if not policies:
+            return
+        with self._lock:
+            if self._request_policy_refs is not None:
+                raise DataflowError('FENCED', 'Worker request policy binding cannot be replaced')
+            self._request_policy_refs = dict(policies)
+            self._request_share_control = threading.Lock()
+
+    def request_share_sender(self):
+        """Project the original Worker birth and whole scope for the trusted sender adapter."""
+        from demiflow.execution.contracts.request_shares import worker_request_sender_id
+
+        if self._request_policy_refs is None:
+            raise DataflowError('FENCED', 'Worker has no sealed request policy')
+        grant = self._grant()
+        sender = worker_request_sender_id(run_id=grant['run_id'], quota_epoch=grant['attempt'],
+                                           scope_id=grant['scope_id'], allocation_id=self._lease.allocation_id,
+                                           boot_id=self._lease.boot_id)
+        return sender, grant['attempt']
+
+    def bind_request_share_receiver(self, receiver):
+        """The original sender installs one nonblocking stop-notification handler."""
+        self.request_share_sender()
+        if not callable(receiver):
+            raise DataflowError('INVALID_CONTRACT', 'Worker request share receiver must be callable')
+        with self._lock:
+            if self._request_share_receiver is not None:
+                raise DataflowError('FENCED', 'Worker request share receiver cannot be replaced')
+            self._request_share_receiver = receiver
+
+    def _request_share(self, kind, command, *, occurrence_id=None):
+        from demiflow.execution.contracts.request_shares import (
+            encode_worker_request_share, worker_request_operation_id,
+        )
+
+        sender, epoch = self.request_share_sender()
+        if self._request_share_receiver is None or (command.sender_id, command.quota_epoch) != (sender, epoch):
+            raise DataflowError('FENCED', 'Request share command has no original sender receiver')
+        payload = encode_worker_request_share(command, occurrence_id=occurrence_id, bounds=self._bounds)
+        outer_id = worker_request_operation_id(sender_id=sender, kind=kind, operation_id=command.operation_id)
+        if not self._request_share_control.acquire(blocking=False):
+            raise DataflowError('BUDGET_EXCEEDED', 'Worker request sender already has a pending control')
+        try:
+            response = self._request(kind, outer_id, payload)
+        finally:
+            self._request_share_control.release()
+        if not isinstance(response, Mapping) or response.keys() != {'result'}:
+            raise DataflowError('INVALID_CONTRACT', 'Worker request share reply has an unexpected shape')
+        return response['result']
+
+    def request_quota_shares(self, occurrence_id, command):
+        from demiflow.execution.contracts.request_shares import RequestShareRequest, decode_request_share_reply
+
+        if (type(command) is not RequestShareRequest or self._request_policy_refs is None
+                or self._request_policy_refs.get(occurrence_id) != command.identity.policy_ref):
+            raise DataflowError('FENCED', 'Worker request policy differs from its sealed occurrence')
+        reply = self._request_share('request_share_request', command, occurrence_id=occurrence_id)
+        result = decode_request_share_reply(reply, bounds=self._bounds)
+        holder = (self._lease.allocation_id, self._lease.boot_id)
+        if type(result) is tuple and any((grant.sender_id, grant.quota_epoch, grant.holder)
+                != (command.sender_id, command.quota_epoch, holder) for grant in result):
+            raise DataflowError('FENCED', 'Worker received request shares from another sender or epoch')
+        return result
+
+    def return_quota_shares(self, command):
+        from demiflow.execution.contracts.request_shares import RequestShareReturn
+
+        if type(command) is not RequestShareReturn:
+            raise DataflowError('INVALID_CONTRACT', 'Expected a Worker request share return')
+        if self._request_share('request_share_return', command) is not None:
+            raise DataflowError('INVALID_CONTRACT', 'Worker request share return carried an unexpected result')
+
+    def receive_request_share_reclaim(self, message):
+        from demiflow.execution.contracts.request_shares import decode_worker_request_share_reclaim
+
+        reclaim = decode_worker_request_share_reclaim(message, bounds=self._bounds)
+        grant = self._grant()
+        sender, epoch = self.request_share_sender()
+        if (message['sender_id'] != sender or reclaim.quota_epoch != epoch
+                or any(message[name] != grant[name] for name in ('run_id', 'fence', 'scope_id'))
+                or (message['allocation_id'], message['boot_id']) != (self._lease.allocation_id, self._lease.boot_id)):
+            raise DataflowError('FENCED', 'Worker request share reclaim differs from its original allocation or scope')
+        with self._lock:
+            receiver = self._request_share_receiver
+        if receiver is None:
+            raise DataflowError('FENCED', 'Worker request share reclaim has no original sender receiver')
+        receiver(reclaim)
 
     def read_action(self, action_id: str) -> Mapping[str, object]:
         identifier(action_id)

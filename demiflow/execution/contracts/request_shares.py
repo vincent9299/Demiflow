@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 from demiflow.secrets import Secret
 from .dataflow_errors import DataflowError
-from .recovery_contract import RecoveryContractError, document, identifier
+from .recovery_contract import RecoveryContractError, document, identifier, identity
 
 _RESOURCE_KINDS = frozenset(('account', 'egress', 'target', 'replica', 'pool'))
 _POOL_MEMBER_KINDS = frozenset(('account', 'egress', 'replica'))
@@ -341,6 +341,7 @@ class RequestSenderBinding:
     policy_refs: tuple[str, ...]
     work_id: str | None = None
     assignment_epoch: int | None = None
+    whole_scope: str | None = None
 
     def __post_init__(self):
         for name in ('run_id', 'fence', 'action_id', 'sender_id'):
@@ -353,6 +354,10 @@ class RequestSenderBinding:
         if self.work_id is not None:
             _identifier(self.work_id)
             _integer(self.assignment_epoch)
+        if self.whole_scope is not None:
+            if self.work_id is not None:
+                raise _invalid('A request sender cannot own both a whole scope and an independently assigned work')
+            _identifier(self.whole_scope)
 
 
 @dataclass(frozen=True)
@@ -605,3 +610,70 @@ def decode_request_bindings(payload, *, bounds):
                                raw['member_pools'])
     check_request_bindings_bounds(bindings, bounds)
     return bindings
+
+
+def sealed_request_policy_refs(graph, occurrences):
+    """Read only explicit references from the caller's authenticated graph."""
+    owned = frozenset(occurrences)
+    return {node.occurrence_id: sealed_request_policy_ref(node)
+            for node in graph.nodes if node.occurrence_id in owned
+            and 'request_policy_ref' in node.kernel.configuration}
+
+
+def sealed_request_policy_ref(node):
+    return _identifier(node.kernel.configuration['request_policy_ref'])
+
+
+def worker_request_sender_id(*, run_id, quota_epoch, scope_id, allocation_id, boot_id):
+    """A sender identifies the original birth in the original whole run scope."""
+    return identity(['native-request-sender-v1', run_id, quota_epoch, scope_id, allocation_id, boot_id])
+
+
+def worker_request_operation_id(*, sender_id, kind, operation_id):
+    request_operation_sequence(operation_id)
+    return identity(['native-worker-request-control-v1', sender_id, kind, operation_id])
+
+
+def encode_worker_request_share(command, *, occurrence_id, bounds):
+    if type(command) is RequestShareRequest:
+        _identifier(occurrence_id)
+    elif type(command) is not RequestShareReturn or occurrence_id is not None:
+        raise _invalid('Invalid occurrence for a Worker request share command')
+    payload = {'occurrence_id': occurrence_id, 'command': encode_request_share_payload(command, bounds=bounds)}
+    _bounded_document(payload, bounds)
+    return payload
+
+
+def decode_worker_request_share(kind, payload, *, bounds):
+    if not isinstance(payload, Mapping) or payload.keys() != {'occurrence_id', 'command'}:
+        raise _invalid('Unknown or missing Worker request share field')
+    command = decode_request_share_payload(kind, payload['command'], bounds=bounds)
+    if type(command) not in (RequestShareRequest, RequestShareReturn):
+        raise _invalid('Unsupported Worker request share command')
+    occurrence_id = payload['occurrence_id']
+    encode_worker_request_share(command, occurrence_id=occurrence_id, bounds=bounds)
+    return occurrence_id, command
+
+
+def encode_worker_request_share_reclaim(binding, reclaim, *, bounds):
+    if type(binding) is not RequestSenderBinding or binding.whole_scope is None:
+        raise _invalid('Worker request share reclaim needs its original whole scope')
+    if type(reclaim) is not RequestShareReclaim or reclaim.quota_epoch != binding.quota_epoch:
+        raise _invalid('Worker request share reclaim differs from original authority epoch')
+    payload = {'kind': 'share_reclaim', 'sender_id': binding.sender_id, 'run_id': binding.run_id,
+               'fence': binding.fence, 'scope_id': binding.whole_scope, 'allocation_id': binding.holder[0],
+               'boot_id': binding.holder[1], 'reclaim': encode_request_share_payload(reclaim, bounds=bounds)}
+    _bounded_document(payload, bounds)
+    return payload
+
+
+def decode_worker_request_share_reclaim(payload, *, bounds):
+    if (not isinstance(payload, Mapping) or payload.keys() != {
+            'kind', 'sender_id', 'run_id', 'fence', 'scope_id', 'allocation_id', 'boot_id', 'reclaim'}
+            or payload['kind'] != 'share_reclaim'):
+        raise _invalid('Unknown or missing Worker request reclaim field')
+    for name in ('sender_id', 'run_id', 'fence', 'scope_id', 'allocation_id', 'boot_id'):
+        _identifier(payload[name])
+    reclaim = decode_request_share_payload('share_reclaim', payload['reclaim'], bounds=bounds)
+    _bounded_document(dict(payload), bounds)
+    return reclaim

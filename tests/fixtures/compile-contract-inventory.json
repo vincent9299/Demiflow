@@ -479,6 +479,10 @@
    "reducer_kwargs": [
     "execution/kernels/relational.py"
    ],
+   "request_policy_ref": [
+    "execution/contracts/request_shares.py",
+    "execution/seal/plan.py"
+   ],
    "response_format": [
     "execution/operator_bindings/dataflow_models.py"
    ],

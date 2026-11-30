@@ -413,6 +413,13 @@ class DataflowExecution:
     def _activate(self, lease: WorkerLease, stage) -> None:
         endpoint = self._endpoints[lease.allocation_id]
         endpoint.activate(self._assignment(lease, stage))
+        if getattr(self._action.context, 'request_shares', None) is not None:
+            from demiflow.execution.contracts.request_shares import sealed_request_policy_refs
+
+            refs = sealed_request_policy_refs(self._graph, stage.occurrences)
+            if refs:
+                self._services.journal_service.bind_worker_request_scope(lease, scope_id=self._scheduler.scope_id,
+                    plan_revision=self._physical.plan_revision, policy_refs=refs)
         # A successful activation receipt means the original leased worker is
         # resident. EOI is not an exit; only confirmed retirement removes it.
         self._active_worker_allocations.add(lease.allocation_id)
@@ -1093,6 +1100,10 @@ class DataflowExecution:
         self._advance_cut()
         if not events and not replies:
             pause = min(.002, deadline_ms / 1000)
+            next_share_wakeup = getattr(self._services.journal_service, 'next_request_share_wakeup', None)
+            wake = next_share_wakeup() if next_share_wakeup is not None else None
+            if wake is not None:
+                pause = min(pause, max(0, wake - time.monotonic()))
             sockets = [getattr(endpoint, '_sock', None) for endpoint in self._endpoints.values()]
             if self._policy.provider == 'local' and sockets and all(sock is not None for sock in sockets):
                 # The same driver still owns every read and control reply.
@@ -1123,14 +1134,25 @@ class DataflowExecution:
                 except Exception:
                     if not draining:
                         raise
+        if not draining:
+            self._deliver_request_share_reclaims(max_events)
         # A destructive endpoint poll transfers ownership to the driver. Keep
         # unread RPCs through backpressure and a sibling failure in this batch.
         events = self._polled_events
         if not events:
-            for endpoint in self._endpoints.values():
+            from demiflow.execution.contracts.dataflow_kinds import REQUEST_SHARE_EVENTS
+
+            for allocation_id, endpoint in self._endpoints.items():
                 remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
                 try:
-                    events.extend(endpoint.poll(max_events=max_events, deadline_ms=remaining_ms))
+                    spoofed = False
+                    for event in endpoint.poll(max_events=max_events, deadline_ms=remaining_ms):
+                        if event.kind in REQUEST_SHARE_EVENTS and event.allocation_id != allocation_id:
+                            spoofed = True
+                        else:
+                            events.append(event)
+                    if spoofed:
+                        raise DataflowError('FENCED', 'Worker request shares came from a different allocation connection')
                 except Exception:
                     if not draining:
                         raise
@@ -1157,6 +1179,32 @@ class DataflowExecution:
                         raise
         self._update_checkpoint_wait_clock()
         return self._pending_events - len(events), replies
+
+    def _deliver_request_share_reclaims(self, max_events):
+        control = self._services.journal_service
+        poll = getattr(control, 'poll_request_share_reclaims', None)
+        if poll is None:
+            return
+        notifications = poll(max_replies=max_events)
+        if not notifications:
+            return
+        from demiflow.execution.contracts.request_shares import encode_worker_request_share_reclaim
+
+        failure = None
+        for binding, notice in notifications:
+            allocation, boot = binding.holder
+            endpoint = self._endpoints.get(allocation)
+            lease = self._scheduler.leases.get(allocation)
+            if endpoint is None or lease is None or lease.boot_id != boot:
+                control.fence_request_share_sender(binding)
+                continue
+            try:
+                endpoint.send_business(encode_worker_request_share_reclaim(binding, notice, bounds=self._bounds))
+            except Exception as exc:
+                control.fence_request_share_sender(binding)
+                failure = failure or exc
+        if failure is not None:
+            raise failure
 
     def _settle_polled_controls(self):
         # Model admission has closed. Return each outstanding journal RPC to
@@ -2004,6 +2052,13 @@ class DataflowExecution:
     def _close_owned_handles(self, *, physical_closed, deadline_ms,
                              cleanup_error=None, wait_for_service=False):
         if physical_closed:
+            control = self._services.journal_service
+            finish = getattr(control, 'finish_worker_request_scopes', None)
+            if finish is not None:
+                try:
+                    finish()
+                except Exception as exc:
+                    cleanup_error = cleanup_error or exc
             for endpoint in self._endpoints.values():
                 try:
                     endpoint.discard_prepared()

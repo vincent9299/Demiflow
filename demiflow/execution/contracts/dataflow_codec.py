@@ -41,6 +41,7 @@ from demiflow.resources.contracts import ResourceProfile
 from .dataflow import thaw_json as _thaw_json, AggregateState, ArtifactCommand, ArtifactRef, ArtifactReply, Bounds, CapabilityReport, CompletedControl, ControlReply, CreditLease, CutContribution, CutRequest, DataLocation, DataflowGraph, FitJobNode, FitJobStage, ValueEdge, DomainProof, EffectCommand, EffectReply, ExchangeSpec, ExecutionStatus, FiniteScope, GraphEdge, GraphNode, HistoricalBinding, HostDescriptor, InputPort, KernelSpec, NativeJournalCommand, NativeJournalReply, NodeObservation, OperatorDefinition, PhysicalDataflow, ProducerCompletion, QueueBinding, QueueCommand, QueueReply, ReadyWork, Record, BlockPartition, RecoveryImage, ResidencyPlan, RoutedRecord, RuntimePolicy, ScheduleChoice, SealedExecution, SourceCursor, SourceDefinition, SourcePoll, SourceSnapshot, SourceSplit, StageSpec, TerminalDefinition, TerminalResult, WorkerAssignment, WorkerEvent, WorkerLease, WorkerStep, _artifact_key
 from .dataflow import WORKER_PROVIDERS
 from .dataflow_errors import DATAFLOW_ERROR_CODES, DataflowError
+from .dataflow_kinds import REQUEST_SHARE_EVENTS
 
 WIRE_SCHEMA = "demiflow.runtime_wire.v3"
 
@@ -66,7 +67,7 @@ _EFFECT_STATUSES = frozenset({"absent", "reserved", "sent", "confirmed", "unknow
 _EVENT_KINDS = frozenset({
     "ready", "progress", "cut", "effect", "artifact", "reserve", "read_action",
     "read_configuration", "restrict_recovery", "check_grant", "queue", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait",
-})
+}) | REQUEST_SHARE_EVENTS
 _COMPLETIONS = frozenset({"source_exhausted", "terminal_satisfied", "cancelled", "incomplete"})
 _PRODUCER_STATUSES = frozenset({"succeeded", "failed", "cancelled", "unknown"})
 _POLL_STATUSES = frozenset({"record", "pending", "eoi"})
@@ -658,6 +659,9 @@ def _cross_sourcepoll(p):
 def _cross_workerevent(p):
     if (p["payload"] is not None) == (p["payload_ref"] is not None):
         raise _err("WorkerEvent payload must have exactly one of payload/payload_ref")
+    if p['kind'] in REQUEST_SHARE_EVENTS and (type(p['payload']) is not dict
+            or p['payload'].keys() != {'occurrence_id', 'command'}):
+        raise _err('Worker request share event requires a closed inline command')
 
 
 def _cross_controlreply(p):

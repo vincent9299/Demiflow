@@ -209,12 +209,14 @@ def test_fenced_sender_retains_capacity_until_original_birth_physically_exits():
     state.register_sender(b)
     (first,) = lease(state, a, 1)
     state.fence_sender(a)
+    state.fence_sender(a)
     with pytest.raises(DataflowError, match='Old work or lost sender'):
         lease(state, a, 2)
     assert lease(state, b, 1) == ShareWait('capacity')
     state.confirm_holder_exit(('a', 'wrong-boot'))
     assert lease(state, b, 2) == ShareWait('capacity')
     state.confirm_holder_exit(a.holder)
+    state.fence_sender(a)
     (second,) = lease(state, b, 3)
     assert second.grant_id != first.grant_id
     with pytest.raises(DataflowError, match='no registered original owner'):

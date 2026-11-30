@@ -43,6 +43,7 @@ from typing import Mapping
 
 SHUFFLE_ORDER_FIELD = "shuffle_order_version"
 SHUFFLE_ORDER_VERSION = "typed-multiset-v1"
+REQUEST_SHARE_EVENTS = frozenset(('request_share_request', 'request_share_return'))
 
 TYPED = "typed"
 NATIVE = "native"
