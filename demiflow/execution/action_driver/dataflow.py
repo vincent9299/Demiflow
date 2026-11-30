@@ -2243,7 +2243,11 @@ class DataflowExecution:
                 raise pause.failure
             if not pause.invalidated and not self._action.context.journal.ensure_checkpoint_plan_capacity(
                     self._fence(), self._action.action_id, physical_digest=self._physical.plan_id):
-                raise DataflowError('CAPACITY_PENDING', 'Checkpoint space remains owned after actual bounded reclamation')
+                if pause.result is not None and pause.result['blocked'] is None:
+                    raise DataflowError('BUDGET_EXCEEDED',
+                        'Retained runtime material leaves insufficient space for the next checkpoint')
+                raise DataflowError('CAPACITY_PENDING',
+                    'Original physical ownership still prevents checkpoint space reclamation')
             if self._resume_after_storage:
                 self._resume_after_storage = False
                 self._resume_workers()
