@@ -20,7 +20,6 @@ def allocation_guard(limits, *, native_execution=None):
     # Import the trusted native libraries before establishing virtual headroom.
     import pyarrow as pa
     import lance
-    import datafusion
     import cloudpickle
     pa.set_cpu_count(2)
     pa.set_io_thread_count(2)
