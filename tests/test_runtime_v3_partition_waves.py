@@ -1,5 +1,6 @@
 """Real named graph partitions retain one-worker admission and original ACKs."""
 from copy import deepcopy
+import json
 from pathlib import Path
 
 import pytest
@@ -30,6 +31,7 @@ def test_single_worker_partition_wave_resume_keeps_original_membership(graph_env
               'checkpoint_interval_ms': 60000, 'timeout_s': 120}
     retire, finish = DataflowExecution._retire_phase, DataflowExecution.finish
     stops, handles, outputs = [], [], []
+    result_refs = []
     def interrupt(execution, image):
         active = image.cut.participants
         router = next(s for s in execution._physical.stages if s.partitions == ('left', 'right'))
@@ -41,6 +43,7 @@ def test_single_worker_partition_wave_resume_keeps_original_membership(graph_env
         return retire(execution, image)
     def observe(execution):
         result = finish(execution)
+        result_refs.append(result.result_ref)
         stored = materialized_handle(result, execution=execution)
         try:
             outputs.extend(stored.rows())
@@ -63,18 +66,27 @@ def test_single_worker_partition_wave_resume_keeps_original_membership(graph_env
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, 'finish', observe)
                 result = executor.materialize_graph(spec)
-            assert result['egress_rows'] == 3
-            assert result['target_rows'] == {reader: sum(row['reader_id'] == reader for row in outputs)
-                                             for reader in ('left', 'right')}
+            assert result['egress_rows'] is None
+            assert result['target_rows'] == {'left': None, 'right': None}
+            assert result['result_ref'] == result_refs[0]
             action.complete({'kind': 'graph-materialized'})
         after = run.journal.execution_commits('action-1')
         assert after[:len(before)] == before
-        states = [StateArtifacts(run).read(f['prepared']['state']['dataflow-cut-v3']) for f in after]
-        assert states[-1]['cut']['final']
-        assert all(s['residency']['schema'] == 'demiflow.durable_residency.v2' for s in states)
-        assert all(len(s['cut']['participants']) == 1 for s in states)
-        assert {p for s in states for p in s['residency']['active_partitions']} >= {'left', 'right'}
+        assert all(fact['status'] == 'acked' for fact in after)
+        from demiflow.execution.contracts.dataflow_codec import decode_wire_document
+        physical = handles[0]._physical
+        artifacts = StateArtifacts(run)
+        carriers = [artifacts.read(f['prepared']['state']['dataflow-cut-v3']) for f in after]
+        images = [decode_wire_document(carrier['image'], type_name='RecoveryImage', bounds=physical.bounds)
+                  for carrier in carriers]
+        assert [image.commit_id for image in images] == [fact['commit_id'] for fact in after]
+        assert images[-1].cut.final and images[-1].confirmed_sinks['materialize'] == result['result_ref']
+        residencies = [carrier['residency'] for carrier in carriers if carrier['residency'] is not None]
+        assert all(r['schema'] == 'demiflow.durable_residency.v2' for r in residencies)
+        assert all(len(image.cut.participants) == 1 for image in images if image.cut.participants)
+        assert {p for r in residencies for p in r['active_partitions']} >= {'left', 'right'}
         assert handles[0]._peak_active_workers == 1
+        assert [json.loads(line)['x'] for line in (root/'ancestor.jsonl').read_text().splitlines()] == [10, 11, 12]
         actual = sorted((r['reader_id'], r['row']['x']) for r in outputs)
         if routing == 'broadcast':
             assert actual == [('left', 110), ('left', 111), ('left', 112),
@@ -89,21 +101,25 @@ def test_single_worker_partition_wave_resume_keeps_original_membership(graph_env
         # Every inherited participant must retain an actual earlier ACKed fact;
         # a forged "completed" partition may not be used to skip business work.
         from demiflow.execution.checkpoint.residency import validate_durable_residency as validate_recovered
-        from demiflow.execution.contracts.checkpoint import cut_from_json as _cut_from_json, contribution_from_json as _contribution_from_json
         from demiflow.execution.contracts.dataflow_errors import DataflowError
-        value = states[-1]
-        kwargs = dict(facts=after, artifacts=StateArtifacts(run), current_commit=after[-1]['commit_id'],
-                      store=handles[0]._store)
-        contributions = tuple(_contribution_from_json(c) for c in value['contributions'])
-        validate_recovered(handles[0]._physical, _cut_from_json(value['cut']), contributions,
-                           value['residency'], **kwargs)
-        forged = deepcopy(value['residency'])
+        final = images[-1]
+        origins = {contribution.work_id: contribution
+                   for image in images[:-1] for contribution in image.contributions
+                   if contribution.cut_id == image.cut.cut_id and contribution.completion_ref is not None}
+        for contribution in final.contributions:
+            if contribution.cut_id != final.cut.cut_id:
+                assert origins[contribution.work_id] == contribution
+        index = max(i for i, carrier in enumerate(carriers) if carrier['residency'] is not None)
+        original, residency = images[index], carriers[index]['residency']
+        kwargs = dict(current_commit=original.commit_id, store=handles[0]._store, image=original)
+        validate_recovered(physical, original.cut, original.contributions, residency, **kwargs)
+        forged = deepcopy(residency)
         forged['visited_partitions'].remove('left')
         with pytest.raises(DataflowError):
-            validate_recovered(handles[0]._physical, _cut_from_json(value['cut']), contributions, forged, **kwargs)
-        with pytest.raises(DataflowError, match='ACKed completion'):
-            validate_recovered(handles[0]._physical, _cut_from_json(value['cut']), contributions,
-                value['residency'], **{**kwargs, 'facts': [after[-1]]})
+            validate_recovered(physical, original.cut, original.contributions, forged, **kwargs)
+        with pytest.raises(DataflowError, match='does not belong to this recovery image'):
+            validate_recovered(physical, original.cut, original.contributions, residency,
+                               **{**kwargs, 'current_commit': after[0]['commit_id']})
 
 
 @pytest.mark.parametrize('mode,workers', [('finite_sealed', 4), ('memory_incremental', 1)])
