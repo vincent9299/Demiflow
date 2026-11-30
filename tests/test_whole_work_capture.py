@@ -1,5 +1,6 @@
 """Live WorkerGraphRunner whole completion at its original business frontier."""
 
+from dataclasses import asdict
 import json
 
 import pytest
@@ -11,6 +12,7 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.execution.exchange.dataflow_channels import CHANNEL_COMPLETION_MEDIA, read_completion_frontiers
 from demiflow.execution.pipeline.run_context import RunContext
+from demiflow.execution.storage.state_artifacts import StateArtifacts
 from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
 
 
@@ -65,6 +67,11 @@ def test_live_runner_holds_a_single_natural_completion(tmp_path, monkeypatch):
         expected_owner = identity(['work-completion-owner-v1', work.run_id, work.action_id,
                                    work.allocation_id, work.boot_id, work.work_id, work.assignment_epoch])
         assert self._completion_owner == expected_owner
+        with run.journal._connection() as db:
+            assert db.execute('SELECT status FROM runtime_artifact_closures WHERE owner=?',
+                              (expected_owner,)).fetchone() == ('complete',)
+            assert db.execute('SELECT 1 FROM runtime_artifact_closure_members WHERE owner=? AND digest=?',
+                              (expected_owner, ref.digest)).fetchone() == (1,)
         channels = read_completion_frontiers(work, physical=self.e._physical,
                                             store=self.services.store, bounds=self.e._physical.bounds)
         for name, channel in channels.items():
@@ -87,10 +94,17 @@ def test_live_runner_holds_a_single_natural_completion(tmp_path, monkeypatch):
         assert any(work.sources and all(cursor.end_of_input for cursor in work.sources)
                    for _, work, _ in retained.values())
         assert any(work.sinks for _, work, _ in retained.values())
+        commitment = run.journal.execution_commits('action-1')[-1]
+        assert commitment['status'] == 'acked'
+        saved = StateArtifacts(run).read(commitment['prepared']['state']['dataflow-cut-v3'])['image']['payload']
         with run.journal._connection() as db:
-            for ref, _, owner in retained.values():
-                assert db.execute('SELECT 1 FROM runtime_artifact_closure_members WHERE owner=? AND digest=?',
-                                  (owner, ref.digest)).fetchone() == (1,)
+            for ref, work, owner in retained.values():
+                assert db.execute('SELECT status FROM runtime_artifact_closures WHERE owner=?',
+                                  (owner,)).fetchone() == ('released',)
+                assert db.execute('SELECT count(*) FROM runtime_artifact_closure_members WHERE owner=?',
+                                  (owner,)).fetchone() == (0,)
+                assert saved['completed_work'][work.work_id] == asdict(ref)
+                assert asdict(ref) in saved['material_roots']
 
 
 def test_legacy_consumption_preserves_empty_frontier_and_rejects_missing_channels():
