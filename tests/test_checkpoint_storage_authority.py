@@ -105,13 +105,30 @@ def test_revision_projection_rejects_inflight_work_change_but_same_birth_can_res
         driver = root.pause_checkpoint_storage(pause)
         run.journal.record_checkpoint_storage_pause(run.fence, action.action_id,
             pause_id=pause, binding=None, facts=driver, bounds=bounds)
-        def event(kind, value=facts):
+        def event(kind, value=None):
+            value = facts if value is None else value
             return WorkerEvent('demiflow.dataflow_event.v4', kind, identity([pause, kind]),
                 run.ref.run_id, run.attempt, run.fence, lease.allocation_id, lease.boot_id,
                 execution._physical.plan_revision, 'pause-scope', run.attempt, None, value, work.work_id, 1)
         try:
             with pytest.raises(DataflowError, match='physical birth'):
                 service.record_checkpoint_storage_event(replace(event('checkpoint_storage_quiesced'), boot_id='wrong', payload=facts))
+            # One participant can resume its original business before the
+            # driver's final receipt. Its reacquired SH already prevents GC.
+            service.record_checkpoint_storage_event(event('checkpoint_storage_quiesced'))
+            resumed = worker_store.resume_checkpoint_storage(pause)
+            service.record_checkpoint_storage_event(event('checkpoint_storage_resumed', resumed))
+            assert worker_store.put(iter((b'original callback after actual resume',)), max_bytes=64,
+                                    media_type='application/octet-stream').size_bytes > 0
+            root.resume_checkpoint_storage(pause)
+            assert run.journal.end_checkpoint_storage_pause(run.fence, action.action_id,
+                pause_id=pause, binding=None, facts=driver, bounds=bounds)
+            pause = identity('worker revision race after resumed round')
+            _begin(execution, generation, pause_id=pause, bindings=bindings)
+            facts = worker_store.pause_checkpoint_storage(pause)
+            driver = root.pause_checkpoint_storage(pause)
+            run.journal.record_checkpoint_storage_pause(run.fence, action.action_id,
+                pause_id=pause, binding=None, facts=driver, bounds=bounds)
             service.register_worker(lease, stage.occurrences, work=work, assignment_epoch=1, business_enabled=False)
             with pytest.raises(DataflowError, match='changed while'):
                 service.record_checkpoint_storage_event(event('checkpoint_storage_quiesced'))

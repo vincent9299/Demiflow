@@ -261,7 +261,7 @@ def require_publication_open(db, binding, *, driver_action_id=None):
         _check_binding(db, binding, purpose)
         saved = db.execute('SELECT checkpoint_storage_pause FROM runtime_worker_bindings WHERE allocation_id=?',
                            (binding[0],)).fetchone()[0]
-        if saved is not None:
+        if saved is not None and json.loads(saved)['state'] == 'paused':
             raise DataflowError('CAPACITY_PENDING', 'Quiesced worker cannot admit new publication')
         # 09 still has to drain an actual callback before 14 can quiesce.
         # Its original work/revision may complete already admitted I/O.
@@ -272,7 +272,7 @@ def require_publication_open(db, binding, *, driver_action_id=None):
         where, params = ('checkpoint_pause_action=?', (driver_action_id,)) if driver_action_id is not None else (
             'checkpoint_pause_action IS NOT NULL', ())
         if db.execute('SELECT 1 FROM runtime_sources WHERE ' + where +
-                " AND json_extract(document,'$.driver') IS NOT NULL LIMIT 1", params).fetchone():
+                " AND json_extract(document,'$.driver.state')='paused' LIMIT 1", params).fetchone():
             raise DataflowError('CAPACITY_PENDING', 'Quiesced driver cannot admit new publication')
 
 
