@@ -1,0 +1,310 @@
+"""Bounded, instance-owned capture of missing original exchange block slices.
+
+The existing checkpoint saver calls ``persist``. This object owns no thread,
+queue service, storage authority or ACK ledger. Its holds share the original
+11 borrow and remain live until actual saving exits and ``close`` is called.
+"""
+from dataclasses import asdict, dataclass
+import hashlib
+import threading
+
+from ..contracts import local_boundary as contract
+from ..contracts.dataflow import ArtifactRef, restore_buffer_block, thaw_json
+from ..contracts.dataflow_errors import DataflowError
+from ..contracts.record_codec import RECORD_FRAMES_MEDIA_TYPE, encode_frame, iter_record_frames
+from ..contracts.transport import validate_transfer_payload
+from .dataflow_transport import BorrowedBlock
+
+
+def _fail(code, message):
+    raise DataflowError(code, message)
+
+
+def _subtract(ranges, removed):
+    result = []
+    for start, end in ranges:
+        for left, right in removed:
+            if right <= start or left >= end:
+                continue
+            if left > start:
+                result.append([start, left])
+            start = max(start, right)
+            if start >= end:
+                break
+        if start < end:
+            result.append([start, end])
+    return result
+
+
+def _intersection(left, right):
+    return contract._union_ranges([[max(a, c), min(b, d)] for a, b in left
+                                   for c, d in right if max(a, c) < min(b, d)])
+
+
+def _selected(block, coverage):
+    if block['last_route_sequence'] < coverage['through_route']:
+        return [[0, block['row_count']]]
+    if block['first_route_sequence'] < coverage['through_route']:
+        _fail('INVALID_CONTRACT', 'compressed prefix splits an original block')
+    for previous in coverage['blocks']:
+        if previous['delivery_id'] == block['delivery_id']:
+            if not contract._same_block(previous, block):
+                _fail('FENCED', 'same delivery changed original block coordinates')
+            return previous['rows']
+    return []
+
+
+@dataclass
+class _Entry:
+    payload: dict
+    block: object
+    descriptor: dict
+    hold: object
+    materials: tuple = ()
+
+
+class GapCapture:
+    def __init__(self, *, cut_id, capture_id, work_id, assignment_epoch, stream,
+                 downstream_boundary, processed, pending, bounds):
+        self.cut_id, self.capture_id = contract._digest(cut_id), contract._digest(capture_id)
+        self.work_id = contract._digest(work_id)
+        self.assignment_epoch = contract._uint(assignment_epoch)
+        self.downstream_boundary = contract._digest(downstream_boundary)
+        budget = contract._Budget(bounds)
+        self.stream = contract._stream(budget.copy(stream))
+        if self.stream['kind'] != 'edge':
+            _fail('INVALID_CONTRACT', 'gap capture requires an original exchange edge')
+        self._processed = contract._coverage(budget.copy(processed), budget)
+        self._pending = contract._coverage(budget.copy(pending), budget)
+        if self._processed['kind'] != 'edge' or self._pending['kind'] != 'edge':
+            _fail('INVALID_CONTRACT', 'gap coverage differs from original edge stream')
+        if contract._intersects(self._processed, self._pending):
+            _fail('INVALID_CONTRACT', 'gap processed and pending inputs overlap')
+        self._bounds, self._lock = bounds, threading.Lock()
+        self._entries, self._frontier, self._expected = {}, None, None
+        self._metadata = self._saved_bytes = 0
+        self._saving = self._closed = False
+        self._owner = None
+
+    def _open(self):
+        if self._closed:
+            _fail('FENCED', 'original gap capture is closed')
+
+    def _needed(self, block):
+        removed = contract._union_ranges(_selected(block, self._processed) + _selected(block, self._pending))
+        return _subtract(block['rows'], removed)
+
+    def adopt(self, payload, hold, *, rows=None):
+        """Take an already-retained original body before post-capture business work.
+
+        Ownership transfers on success (including an exact retransmission), and
+        remains with the caller on failure. ``rows`` are block indices, never
+        route ordinal arithmetic. The bounded window applies before adoption.
+        """
+        budget = contract._Budget(self._bounds, durable=False)
+        payload = budget.copy(payload)
+        block = validate_transfer_payload(payload)
+        if any(payload[name] != self.stream[name] for name in
+               ('edge_id', 'producer_partition', 'target_partition', 'route_epoch')):
+            _fail('FENCED', 'gap body belongs to another original edge stream')
+        descriptor = dict(delivery_id=payload['delivery_id'], block_id=block.block_id,
+            first_route_sequence=payload['first_route_sequence'], last_route_sequence=payload['last_route_sequence'],
+            row_count=block.row_count, rows=[[0, block.row_count]] if rows is None else rows)
+        descriptor = contract._block(budget.copy(descriptor), budget)
+        if block.peer is not None:
+            if type(hold) is not BorrowedBlock or not hold.matches_peer(block.peer):
+                _fail('FENCED', 'gap must hold the original authenticated borrowed body')
+        elif hold is not None:
+            _fail('INVALID_CONTRACT', 'durable gap body must use its original artifact')
+        size = len(budget.raw(payload)) + len(budget.raw(descriptor))
+        with self._lock:
+            self._open()
+            old = self._entries.get(payload['delivery_id'])
+            if old is not None:
+                if old.payload != payload or old.descriptor != descriptor:
+                    _fail('FENCED', 'gap retransmission changed its original body or selection')
+                if hold is not None and hold is not old.hold:
+                    hold.close()
+                return
+            if (len(self._entries) >= self._bounds.max_pending_events
+                    or self._metadata + size > self._bounds.max_control_bytes):
+                _fail('CAPACITY_PENDING', 'gap capture window is full; save or advance the original cut')
+            needed = self._needed(descriptor)
+            if self._expected is not None:
+                expected = self._expected.get(payload['delivery_id'])
+                needed = [] if expected is None else _intersection(needed, expected['rows'])
+            if not needed:
+                if hold is not None:
+                    hold.close()
+                return
+            self._entries[payload['delivery_id']] = _Entry(payload, block, descriptor, hold)
+            self._metadata += size
+
+    def set_frontier(self, output_frontier):
+        """Fix the original producer's authenticated captured output descriptors."""
+        frontier = contract.decode_logical_output_frontier(output_frontier, bounds=self._bounds)
+        expected = {}
+        for output in frontier['outputs']:
+            for item in output['blocks']:
+                if dict(item['stream']) != self.stream:
+                    continue
+                block = thaw_json(item['block'])
+                previous = expected.get(block['delivery_id'])
+                if previous is not None:
+                    if not contract._same_block(previous, block):
+                        _fail('FENCED', 'frontier changes an original delivery block')
+                    block['rows'] = contract._union_ranges(previous['rows'] + block['rows'])
+                expected[block['delivery_id']] = block
+        for block in expected.values():
+            block['rows'] = self._needed(block)
+        expected = {key: block for key, block in expected.items() if block['rows']}
+        with self._lock:
+            self._open()
+            if self._frontier is not None and self._frontier != frontier:
+                _fail('FENCED', 'captured producer frontier cannot advance or be rebound')
+            for key, entry in self._entries.items():
+                if key in expected and not contract._same_block(entry.descriptor, expected[key]):
+                    _fail('FENCED', 'frontier differs from the actually received block')
+            self._frontier, self._expected = frontier, expected
+
+    def _records(self, entry, store):
+        if entry.block.artifact is not None:
+            ref = entry.block.artifact
+            if ref.media_type != RECORD_FRAMES_MEDIA_TYPE:
+                _fail('INVALID_CONTRACT', 'gap artifact is not original record frames')
+            chunks = store.read(ref, max_bytes=ref.size_bytes)
+            return iter_record_frames(chunks, self._bounds, max_bytes=ref.size_bytes,
+                                      max_rows=entry.block.row_count)
+        hold = entry.hold
+        if hold.format == 'records':
+            return iter(hold.body)
+        if hold.format == 'buffer_views':
+            body = hold.body
+            return iter(restore_buffer_block(body.layout, body.buffers, owner=body.owner, bounds=self._bounds))
+        if hold.format == 'record_frames':
+            view = hold.body
+            step = min(65536, max(1, self._bounds.max_row_bytes // 4))
+            chunks = (bytes(view[offset:offset + step]) for offset in range(0, len(view), step))
+            return iter_record_frames(chunks, self._bounds, max_bytes=len(view), max_rows=entry.block.row_count)
+        _fail('INVALID_CONTRACT', 'gap holds an unsupported original body')
+
+    def persist(self, *, store, owner):
+        """Save on the existing saver slot under its registered checkpoint P view."""
+        if type(owner) is not str or not owner:
+            _fail('INVALID_CONTRACT', 'gap saving requires original checkpoint owner')
+        with self._lock:
+            self._open()
+            if self._saving:
+                _fail('CAPACITY_PENDING', 'original gap saver is still active')
+            if self._owner is not None and self._owner != owner:
+                _fail('FENCED', 'gap material cannot switch checkpoint owner')
+            self._owner, self._saving = owner, True
+            entries = tuple(entry for entry in self._entries.values() if not entry.materials)
+        completed = 0
+        try:
+            for entry in entries:
+                selected = self._needed(entry.descriptor)
+                with self._lock:
+                    if self._expected is not None:
+                        expected = self._expected.get(entry.descriptor['delivery_id'])
+                        selected = [] if expected is None else _intersection(selected, expected['rows'])
+                if not selected:
+                    continue
+                count, size, digest = 0, 0, hashlib.sha256()
+                def frames():
+                    nonlocal count, size
+                    records = self._records(entry, store)
+                    try:
+                        for index, record in enumerate(records):
+                            count += 1
+                            if any(start <= index < end for start, end in selected):
+                                raw = encode_frame(record, self._bounds)
+                                size += len(raw)
+                                if size + self._saved_bytes > self._bounds.max_spill_bytes:
+                                    _fail('BUDGET_EXCEEDED', 'gap materials exceed the original spill bound')
+                                digest.update(raw)
+                                yield raw
+                        if count != entry.block.row_count:
+                            _fail('CORRUPT_ARTIFACT', 'gap body row count differs from original transfer')
+                    finally:
+                        close = getattr(records, 'close', None)
+                        if close is not None:
+                            close()
+                if entry.block.artifact is not None:
+                    # Existing durable material already contains these original
+                    # frame positions. Validate it once and transfer its hold;
+                    # do not rewrite it merely to create a checkpoint wrapper.
+                    records = self._records(entry, store)
+                    try:
+                        count = sum(1 for _ in records)
+                    finally:
+                        close = getattr(records, 'close', None)
+                        if close is not None:
+                            close()
+                    if count != entry.block.row_count:
+                        _fail('CORRUPT_ARTIFACT', 'gap body row count differs from original transfer')
+                    ref = entry.block.artifact
+                else:
+                    ref = store.put(frames(), max_bytes=self._bounds.max_spill_bytes - self._saved_bytes,
+                                    media_type=RECORD_FRAMES_MEDIA_TYPE)
+                    if (type(ref) is not ArtifactRef or ref.size_bytes != size
+                            or ref.digest != digest.hexdigest() or ref.media_type != RECORD_FRAMES_MEDIA_TYPE):
+                        _fail('CORRUPT_ARTIFACT', 'gap store returned a mismatched saved body')
+                store.retain(ref, owner=owner)
+                materials, offset = [], 0
+                for start, end in selected:
+                    if entry.block.artifact is not None:
+                        offset = start
+                    materials.append(dict(kind='block', data_ref=asdict(ref), frame_start=offset,
+                        frame_end=offset + end - start, delivery_id=entry.descriptor['delivery_id'],
+                        block_id=entry.block.block_id, block_row_start=start))
+                    offset += end - start
+                with self._lock:
+                    entry.materials = tuple(materials)
+                    self._saved_bytes += size
+                completed += 1
+            return completed
+        finally:
+            with self._lock:
+                self._saving = False
+
+    def snapshot(self):
+        """Return the existing durable Gap value only after its full fixed frontier."""
+        with self._lock:
+            self._open()
+            if self._frontier is None or self._saving:
+                _fail('CAPACITY_PENDING', 'gap frontier or actual saver completion is pending')
+            if not self._expected:
+                return None
+            blocks, materials = [], []
+            for key, block in self._expected.items():
+                entry = self._entries.get(key)
+                if entry is None or not entry.materials:
+                    _fail('CAPACITY_PENDING', 'original producer frontier still has an unsaved gap')
+                if not contract._contains_ranges(entry.descriptor['rows'], block['rows']):
+                    _fail('CAPACITY_PENDING', 'gap capture has not adopted every selected original row')
+                blocks.append(block)
+                for material in entry.materials:
+                    start = material['block_row_start']
+                    end = start + material['frame_end'] - material['frame_start']
+                    for left, right in _intersection([[start, end]], block['rows']):
+                        materials.append({**material, 'frame_start': material['frame_start'] + left - start,
+                            'frame_end': material['frame_start'] + right - start, 'block_row_start': left})
+            gap = dict(stream=self.stream, downstream_boundary=self.downstream_boundary,
+                coverage=dict(kind='edge', through_route=0, blocks=blocks),
+                recovery=dict(kind='material', materials=materials))
+            budget = contract._Budget(self._bounds)
+            return contract._freeze(contract._gap(budget.copy(gap), budget))
+
+    def close(self):
+        """Release only this capture's holds, after its actual saver has returned."""
+        with self._lock:
+            if self._saving:
+                _fail('CAPACITY_PENDING', 'cannot release a body while its gap saver is active')
+            if self._closed:
+                return
+            self._closed = True
+            entries, self._entries = tuple(self._entries.values()), {}
+        for entry in entries:
+            if entry.hold is not None:
+                entry.hold.close()

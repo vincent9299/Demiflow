@@ -211,6 +211,7 @@ class _Stored:
 @dataclass
 class _Borrow:
     producer: tuple
+    source_key: str
     core: object
     views: tuple
     charge: int
@@ -234,10 +235,29 @@ class BorrowedBlock:
     def bind_release(self, callback):
         self._transport._bind_release(self._token, callback)
 
+    def retain(self):
+        """Take an independent root of this exact borrow, without another read/ACK."""
+        with self._transport._lock:
+            if self._owner is None or self._owner.entry.closed:
+                _fail('FENCED', 'closed borrow cannot acquire another hold')
+            return BorrowedBlock(self._transport, self._token, self._owner,
+                                 self.body, self.format, self.held_bytes)
+
+    def matches_peer(self, locator):
+        """Match original immutable body identity, not the receiver's current work."""
+        producer = validate_peer_locator(locator)
+        with self._transport._lock:
+            owner = self._owner
+            return (owner is not None and not owner.entry.closed
+                    and owner.entry.producer == producer.identity
+                    and owner.entry.source_key == locator['key']
+                    and self.format == locator['format'])
+
     def close(self):
         # Dropping the root is not proof that an extracted array/memoryview died.
-        self.body = None
-        self._owner = None
+        with self._transport._lock:
+            self.body = None
+            self._owner = None
 
     def __enter__(self):
         return self
@@ -635,7 +655,7 @@ class PeerBuffers:
         validate_peer_locator(locator, row_count=entry.rows)
         return locator
 
-    def _borrow(self, producer, *, body, format, layout, views, charge, callback, cleanup, reservation=None):
+    def _borrow(self, producer, *, source_key, body, format, layout, views, charge, callback, cleanup, reservation=None):
         with self._lock:
             if reservation is None:
                 self._authorize(producer)
@@ -646,7 +666,7 @@ class PeerBuffers:
             reserved = 0 if reservation is None else self._receiving[reservation][1]
             self._reserve_bytes(max(0, charge - reserved))
             token = secrets.token_hex(16)
-            entry = _Borrow(producer.identity, body, views, charge, callback, cleanup)
+            entry = _Borrow(producer.identity, source_key, body, views, charge, callback, cleanup)
             owner = _BorrowOwner(entry)
             self._borrows[token] = entry
             if reservation is not None: self._receiving.pop(reservation)
@@ -687,7 +707,7 @@ class PeerBuffers:
         try:
             with receiver._lock:
                 receiver._authorize(self.endpoint, shared=True)
-                return receiver._borrow(self.endpoint, body=entry.body, format=entry.format,
+                return receiver._borrow(self.endpoint, source_key=key, body=entry.body, format=entry.format,
                     layout=entry.layout, views=entry.views, charge=entry.charge,
                     callback=None, cleanup=release_local)
         except BaseException:
@@ -1107,7 +1127,7 @@ def read_peer(locator, *, bounds, receiver, transport, deadline_ms, on_released)
     with transport._receiving_slot(producer, physical_size + metadata + 256, shared=carrier == 'shm') as reservation:
         body, views, cleanup, charge = transport._fetch(locator, carrier=carrier, deadline=deadline, reservation=reservation)
         try:
-            return transport._borrow(producer, body=body, format=locator['format'], layout=locator['layout'],
+            return transport._borrow(producer, source_key=locator['key'], body=body, format=locator['format'], layout=locator['layout'],
                 views=views, charge=charge + metadata, callback=on_released, cleanup=cleanup, reservation=reservation)
         except BaseException:
             views = (); body = None
