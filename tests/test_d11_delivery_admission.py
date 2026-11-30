@@ -101,3 +101,22 @@ def test_impossible_minimum_fails_before_business_and_failed_binding_is_atomic()
         exchange.bind_admission(physical, graph, works)
     assert error.value.code == 'RESOURCE_INFEASIBLE'
     assert exchange._admission_plan is None and not exchange._inflight
+
+
+def test_real_process_sdk_join_sustains_one_thousand_rows_inside_unchanged_64_event_window(tmp_path, monkeypatch):
+    from demiflow import data
+    from demiflow.execution.pipeline.run_context import RunContext
+    from demiflow.execution.scheduler import native_limits
+    original = native_limits.resolve_runtime_policy
+    def bounded(*args, **kwargs):
+        policy, bounds = original(*args, **kwargs)
+        return replace(policy, fusion=False), replace(bounds, max_pending_events=64)
+    monkeypatch.setattr(native_limits, 'resolve_runtime_policy', bounded)
+    with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 2048,
+            'max_row_bytes': 64 * 1024, 'max_batch_bytes': 256 * 1024,
+            'checkpoint_interval_ms': 60000, 'timeout_s': 60}), data.local_execution(workers=4):
+        rows = data.from_items([{'k': 0, 'i': index} for index in range(100)]).join(
+            data.from_items([{'k': 0, 'j': index} for index in range(10)]), on='k').take_all(
+                max_rows=1_000_000, max_bytes=1024 ** 3)
+    assert sorted((row['i'], row['j']) for row in rows) == [(i, j) for i in range(100) for j in range(10)]
+    assert len(rows) == 1000
