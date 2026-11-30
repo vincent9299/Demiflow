@@ -996,7 +996,7 @@ class RunJournal:
                           (origin,)).fetchone():
                 raise DataflowError('CAPACITY_PENDING', 'Work still owns an artifact closure', retryable=True)
 
-            binding.update(work_id=None, assignment_epoch=None, last_released=released)
+            binding.update(work_id=None, assignment_epoch=None, partition_id=None, last_released=released)
             raw = json.dumps(binding, sort_keys=True, separators=(',', ':'))
             db.execute('UPDATE runtime_worker_bindings SET revision=?,document=? WHERE allocation_id=?',
                        (row[0] + 1, raw, allocation_id))

@@ -227,17 +227,21 @@ class DriverJournalService:
         if work is not None:
             if (type(work) is not PartitionWork or type(assignment_epoch) is not int
                     or not 0 < assignment_epoch < 2**63 or work.stage_id != lease.stage_id
-                    or (work.partition_id,) != lease.partition_ids):
+                    or work.partition_id not in lease.partition_ids):
                 raise DataflowError('FENCED', 'Work differs from its original physical lease')
         binding = {'work_id': work.work_id if work else None, 'assignment_epoch': assignment_epoch,
+                   'partition_id': work.partition_id if work else None,
                    'business_enabled': business_enabled, 'program_loading': program_loading,
                    'action_id': self._action.action_id, 'boot_id': lease.boot_id, 'fence': self._fence}
+        occurrences = frozenset(occurrences)
         with self._lock:
             if len(self._leases) >= self._bounds.max_partitions and lease.allocation_id not in self._leases:
                 raise DataflowError('BUDGET_EXCEEDED', 'Worker authority table exceeds bound')
             current = self._leases.get(lease.allocation_id)
-            if (current is not None and current.expires_at_ms > lease.expires_at_ms
-                    and replace(current, expires_at_ms=lease.expires_at_ms) == lease):
+            if current is not None:
+                if (replace(current, expires_at_ms=lease.expires_at_ms) != lease
+                        or occurrences != self._worker_occurrences[(current.allocation_id, current.boot_id)]):
+                    raise DataflowError('FENCED', 'Registration changed the original physical worker lease')
                 lease = current
             with self._journal.execution_guard(self._fence) as db:
                 db.execute("""CREATE TABLE IF NOT EXISTS runtime_worker_bindings (
@@ -245,11 +249,11 @@ class DriverJournalService:
                 previous = db.execute('SELECT revision, document FROM runtime_worker_bindings WHERE allocation_id=?',
                                       (lease.allocation_id,)).fetchone()
                 old = json.loads(previous[1]) if previous is not None else None
+                if old is not None and any(binding[key] != old[key] for key in ('action_id', 'boot_id', 'fence')):
+                    raise DataflowError('FENCED', 'Registration changed the original worker birth')
                 last = old.get('last_released') if old is not None else None
                 if last is not None:
                     binding['last_released'] = last
-                    if any(binding[key] != old[key] for key in ('action_id', 'boot_id', 'fence')):
-                        raise DataflowError('FENCED', 'Released work belongs to another physical worker binding')
                     if ((work is None and (business_enabled or program_loading))
                             or (work is not None and assignment_epoch <= last['assignment_epoch'])):
                         raise DataflowError('FENCED', 'New work must advance the original released assignment epoch')
@@ -263,7 +267,7 @@ class DriverJournalService:
                     db.execute('INSERT OR REPLACE INTO runtime_worker_bindings VALUES (?,?,?)',
                                (lease.allocation_id, revision, raw))
             self._leases[lease.allocation_id] = lease
-            self._worker_occurrences[(lease.allocation_id, lease.boot_id)] = frozenset(occurrences)
+            self._worker_occurrences[(lease.allocation_id, lease.boot_id)] = occurrences
         if self._native is not None and hasattr(self._native, 'register_worker'):
             self._native.register_worker(lease, occurrences)
 
@@ -971,20 +975,25 @@ class DriverJournalService:
             if (event.kind != 'native_request' or _native_command(payload) != command
                     or (event.work_id is None and event.operation_id != command.operation_id)):
                 raise DataflowError('FENCED', 'Resource budget differs from the original authenticated command')
-            self._authorize_worker_rpc(event, payload)
             with self._lock:
+                authorized, binding = self._authorize_worker_rpc(event, payload)
                 authority = self._resource_budget
                 if (authority is None or self._closed or lease is None
-                        or len(lease.partition_ids) != 1 or event.scope_id != authority.scope_id
+                        or event.scope_id != authority.scope_id
                         or event.plan_revision != authority.plan_revision
                         or event.controller_epoch != self._action.context.attempt
                         or (event.allocation_id, event.boot_id) != (lease.allocation_id, lease.boot_id)
-                        or self._leases.get(lease.allocation_id) != lease or lease.expires_at_ms <= _now_ms()
+                        or replace(authorized, expires_at_ms=lease.expires_at_ms) != lease
                         or command.node_id not in self._worker_occurrences.get((lease.allocation_id, lease.boot_id), ())):
                     raise DataflowError('FENCED', 'Resource budget requires a current sealed whole worker sender')
+                partition = binding.get('partition_id')
+                if event.work_id is None and len(authorized.partition_ids) == 1:
+                    partition, = authorized.partition_ids
+                if partition is None:
+                    raise DataflowError('FENCED', 'Resource budget has no authenticated work partition')
                 if command.options['step'] in {'open', 'start', 'extend'}:
                     self._check_model_admission()
-                result = authority.apply(command, lease)
+                result = authority.apply(command, authorized, partition_id=partition)
             return NativeJournalReply(operation_id=command.operation_id, value=result, value_ref=None)
         if command.operation in {'reserve', 'reserve_http_retry'}:
             self._check_model_admission()

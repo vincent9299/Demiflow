@@ -266,16 +266,16 @@ class ResourceBudgetAuthority:
                 if column not in existing:
                     db.execute('ALTER TABLE runtime_raw_scopes ADD COLUMN ' + column + ' ' + kind)
 
-    def apply(self, command, lease):
+    def apply(self, command, lease, *, partition_id):
         declaration = self._declarations.get(command.node_id)
-        if declaration is None:
+        if declaration is None or partition_id not in lease.partition_ids:
             raise DataflowError('FENCED', 'Occurrence has no sealed resource budget capability')
         options = command.options
         if options['step'] == 'open' and options['declaration_digest'] != declaration.declaration_digest:
             raise DataflowError('FENCED', 'Resource budget declaration differs from the sealed occurrence')
         owner = identity(['resource-budget-owner-v1', self._run.ref.run_id, self._run.attempt,
                           self._run.fence, command.action_id, lease.allocation_id, lease.boot_id,
-                          lease.stage_id, lease.partition_ids[0]])
+                          lease.stage_id, partition_id])
         fingerprint = identity([command.operation_id, dict(options)])
         try:
             with self._run.journal.execution_guard(self._run.fence) as db:

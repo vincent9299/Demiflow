@@ -131,6 +131,12 @@ def make_work(*, stage_id='stage-0', partition_id='p0', resident=4, op=None):
     return dto.ReadyWork(stage_id, partition_id, (), resident, op or identity(uuid.uuid4().hex))
 
 
+def make_logical_work(partition_id='p0', *, stage_id='stage-0', resident=4):
+    work = dto.PartitionWork('demiflow.partition_work.v1', identity((stage_id, partition_id)),
+                             stage_id, partition_id, (), ())
+    return dto.ReadyWork(work=work, resident_bytes=resident)
+
+
 def place(scheduler, work):
     return scheduler.place(work, prepare=scheduler._resources.prepare)
 
@@ -280,7 +286,11 @@ def test_e012():
     assert isinstance(lease, dto.WorkerLease) and lease.allocation_id in scheduler.leases
     assert scheduler._resident_used == scheduler._cumulative_cost == 4
     assert scheduler._resources.applied and scheduler.grants[lease.allocation_id]
-    with pytest.raises(DataflowError): place(scheduler, work)
+    assert not scheduler._work_assignments
+    assert place(scheduler, work) == lease
+    assert len(scheduler._resources.applied) == 1
+    with pytest.raises(DataflowError, match='changed its payload'):
+        place(scheduler, make_work(op=work.operation_id, resident=5))
     pending, item = new_scheduler(phase='PENDING'), make_work()
     for _ in range(2):
         with pytest.raises(DataflowError) as exc: place(pending, item)
@@ -292,31 +302,38 @@ def test_e012():
 
 
 def test_e013():
-    scheduler, work = new_scheduler(), make_work()
-    place(scheduler, work)
-    scheduler.complete(work.operation_id, receipt_ref=_ref('receipt'))
-    scheduler.complete(work.operation_id, receipt_ref=_ref('receipt'))
+    scheduler, work = new_scheduler(), make_logical_work()
+    lease = place(scheduler, make_work())
+    epoch = scheduler.assign_work(lease, work.work)
+    scheduler.complete(work.operation_id, assignment_epoch=epoch, completion_ref=_ref('completion'))
+    scheduler.complete(work.operation_id, assignment_epoch=epoch, completion_ref=_ref('completion'))
     assert scheduler._resident_used == 4  # actual process still owns its memory
-    assert scheduler._cumulative_cost == 4 and work.operation_id in scheduler._completed
+    assert scheduler._cumulative_cost == 4 and work.operation_id in scheduler._released_for_phase
+    with pytest.raises(DataflowError, match='changed its original evidence'):
+        scheduler.complete(work.operation_id, assignment_epoch=epoch, completion_ref=_ref('changed'))
+    with pytest.raises(DataflowError):
+        scheduler.complete(identity('unknown'), assignment_epoch=epoch, completion_ref=_ref())
+    with pytest.raises(DataflowError):
+        scheduler.complete(work.operation_id, assignment_epoch=epoch, completion_ref='not-a-ref')
+    scheduler.complete_phase(receipt_ref=_ref('phase'), completed_work_ids=(work.operation_id,))
+    assert not scheduler._released_for_phase
     scheduler.drain('stage-0', deadline_ms=100)
     assert scheduler._resident_used == 0 and scheduler._cumulative_cost == 4
-    with pytest.raises(DataflowError): scheduler.complete(identity('unknown'), receipt_ref=_ref())
-    other = make_work()
-    place(scheduler, other)
-    with pytest.raises(DataflowError): scheduler.complete(other.operation_id, receipt_ref='not-a-ref')
 
 
 def test_e014():
-    scheduler, work = new_scheduler(), make_work()
-    place(scheduler, work); scheduler.complete(work.operation_id, receipt_ref=_ref())
+    scheduler = new_scheduler()
+    place(scheduler, make_work())
     scheduler.drain('stage-0', deadline_ms=100)
     assert not scheduler.leases
     with pytest.raises(DataflowError): scheduler.drain('unknown', deadline_ms=100)
-    running = new_scheduler(); place(running, make_work())
+    running = new_scheduler()
+    lease = place(running, make_work())
+    running.assign_work(lease, make_logical_work().work)
     with pytest.raises(DataflowError) as exc: running.drain('stage-0', deadline_ms=100)
     assert exc.value.code == 'DEADLINE_EXCEEDED'
-    pending, work = new_scheduler(cleanup='PENDING'), make_work()
-    place(pending, work); pending.complete(work.operation_id, receipt_ref=_ref())
+    pending = new_scheduler(cleanup='PENDING')
+    place(pending, make_work())
     with pytest.raises(DataflowError) as exc: pending.drain('stage-0', deadline_ms=100)
     assert exc.value.code == 'DEADLINE_EXCEEDED' and pending._resident_used == 4
 
@@ -428,6 +445,75 @@ def test_group_placement_reserves_publication_and_checks_each_host():
         scheduler.place_hosts([(stage, work), (stage, make_work(resident=500))])
     assert scheduler.place_hosts([(stage, work)]) == {work.operation_id: 'one'}
     assert not scheduler._resources.applied and not scheduler.leases
+
+
+def test_two_live_leases_rotate_through_eight_sealed_work_bindings():
+    physical = make_physical()
+    partitions = tuple(f'p{i}' for i in range(8))
+    stage = replace(physical.stages[0], partitions=partitions)
+    physical = replace(physical, stages=(stage,), policy=replace(physical.policy, max_active_workers=2))
+    host = NS(host_id='machine', logical_resources={'cpu_millis': 2000, 'memory_bytes': 512})
+    resources = ResourceObservations()
+    scheduler = S.DataflowScheduler(physical, resources=resources, hosts=(host,))
+    works = tuple(make_logical_work(partition) for partition in partitions)
+    previous = {}
+
+    for offset in range(0, len(works), 2):
+        batch = works[offset:offset + 2]
+        hosts = scheduler.place_hosts([(stage, work) for work in batch])
+        selected = set()
+        for work in batch:
+            lease = scheduler.place(work, prepare=resources.prepare, host_id=hosts[work.operation_id],
+                                    deadline_ms=100, excluded_allocations=selected)
+            assert lease.partition_ids == partitions and lease.allocation_id not in selected
+            selected.add(lease.allocation_id)
+            saved = _ref(work.partition_id)
+            epoch = scheduler.assign_work(lease, work.work, restore_ref=saved)
+            assert scheduler.assign_work(lease, work.work, restore_ref=saved) == epoch
+            with pytest.raises(DataflowError, match='changed its payload'):
+                scheduler.assign_work(lease, work.work, restore_ref=_ref('changed'))
+            if lease.allocation_id in previous:
+                old_work, old_epoch, old_ref = previous[lease.allocation_id]
+                assert old_epoch < epoch
+                scheduler.complete(old_work, assignment_epoch=old_epoch, completion_ref=old_ref)
+                assert scheduler._allocation_by_work[work.operation_id] == lease.allocation_id
+            previous[lease.allocation_id] = (work.operation_id, epoch, saved)
+        assert len(resources.applied) == 2 and scheduler._resident_used == 8
+        for allocation_id in selected:
+            work_id, epoch, saved = previous[allocation_id]
+            scheduler.complete(work_id, assignment_epoch=epoch, completion_ref=saved)
+        scheduler.complete_phase(receipt_ref=_ref('phase'), completed_work_ids=tuple(w.operation_id for w in batch))
+
+    assert len(resources.boots) == 2 and scheduler._assignment_epoch == 8
+    with pytest.raises(DataflowError, match='admission pending'):
+        place(scheduler, make_work())  # physical-only preparation cannot borrow an idle lease
+    assert len(resources.applied) == 2 and scheduler._resident_used == scheduler._cumulative_cost == 8
+
+
+def test_unknown_retirement_replays_same_mutation_without_releasing_resident_or_work():
+    scheduler = new_scheduler()
+    resources = scheduler._resources
+    lease = place(scheduler, make_work())
+    work = make_logical_work()
+    scheduler.assign_work(lease, work.work)
+    original = resources.apply
+    calls = []
+
+    def lose_receipt(context, plan):
+        calls.append((context, plan))
+        if len(calls) == 1:
+            original(context, plan)
+            raise ConnectionError('fixture lost the retirement acknowledgement')
+        return {'desired_revision': len(resources.applied)}
+
+    resources.apply = lose_receipt
+    with pytest.raises(DataflowError, match='retirement remains unconfirmed'):
+        scheduler.retire_worker(lease, deadline_ms=100)
+    assert scheduler._resident_used == 4 and scheduler._allocation_by_work[work.operation_id] == lease.allocation_id
+    scheduler.retire_worker(lease, deadline_ms=50)
+    assert len(calls) == 2 and calls[0] == calls[1]
+    assert not scheduler.leases and not scheduler._allocation_by_work and scheduler._resident_used == 0
+    assert work.operation_id not in scheduler._released_for_phase
 
 
 @pytest.mark.parametrize('failure', ['before_accept', 'after_accept', 'second_activate'])

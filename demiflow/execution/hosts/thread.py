@@ -238,13 +238,21 @@ class ThreadHostEndpoint(_EndpointBase):
         command = self._activity_command(command)
         if command.get('kind') == 'assign_work':
             # The host control thread carries the original allocation context.
-            future = self._connector.units[self._allocation_id].submit('receive', command)
-            future.result(timeout=self._services.policy.control_timeout_ms / 1000)
+            if self._pending_work_send is None:
+                future = self._connector.units[self._allocation_id].submit('receive', command)
+                self._pending_work_send = (future, time.monotonic())
         else:
             host.receive(command)
         self._activity_generation = command.get('activity_generation', getattr(self, '_activity_generation', 0))
 
     def poll(self, *, max_events, deadline_ms):
+        if self._pending_work_send is not None:
+            future, started = self._pending_work_send
+            if future.done():
+                self._pending_work_send = None
+                future.result()
+            elif time.monotonic() - started >= self._services.policy.control_timeout_ms / 1000:
+                raise DataflowError('UNKNOWN_EFFECT', 'Thread work dispatch exceeded its deadline')
         events = []
         while self._events and len(events) < max_events:
             events.append(self._events.popleft())

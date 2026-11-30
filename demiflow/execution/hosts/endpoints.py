@@ -13,7 +13,7 @@ import time
 import uuid
 from collections import deque
 from contextlib import contextmanager, ExitStack
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import TYPE_CHECKING
 
 from demiflow.execution.contracts.dataflow_codec import encode_wire, decode_wire, event_from_dict as _event_from_dict, reply_frame as _reply_frame
@@ -118,8 +118,10 @@ class _EndpointBase:
         self._business_bytes = 0
         self._activity_generation = 0
         self._work_binding = None
+        self._work_dispatch = None
         self._last_released_work = None
         self._work_started = False
+        self._pending_work_send = None
 
     @property
     def worker_identity(self) -> tuple[str, str]:
@@ -129,6 +131,14 @@ class _EndpointBase:
     def logical_worker_identity(self):
         """Identify the exact logical work on this physical worker connection."""
         return self.worker_identity, self._work_binding
+
+    def update_lease(self, lease) -> None:
+        """Record successful renewal of the same physical lease for subsequent dispatch."""
+        original = self._lease
+        if (type(lease) is not type(original) or lease.expires_at_ms <= original.expires_at_ms
+                or replace(lease, expires_at_ms=original.expires_at_ms) != original):
+            raise DataflowError('FENCED', 'Worker renewal changed the original physical lease')
+        self._lease = lease
 
     def _build_launch(self, assignment: "WorkerAssignment") -> tuple[dict, dict, dict]:
         run = self._services.action.context
@@ -141,6 +151,11 @@ class _EndpointBase:
         if (grant["scope_id"] != scope_id or grant["allocation_id"] != lease.allocation_id
                 or grant["boot_id"] != lease.boot_id):
             raise DataflowError("FENCED", "worker grant differs from staged allocation")
+        if (grant.get("action_id"), grant.get("plan_id"), grant.get("plan_revision"),
+                grant.get("stage_id"), grant.get("partition_ids")) != (
+                assignment.action_id, assignment.plan_id, assignment.plan_revision,
+                lease.stage_id, list(lease.partition_ids)):
+            raise DataflowError("FENCED", "worker grant differs from its sealed service range")
         # The v3 grant artifact also carries scheduling metadata; K3 consumes
         # its frozen nine-field authority projection, not those extra fields.
         grant = {key: grant[key] for key in ("grant_id", "run_id", "attempt", "fence",
@@ -197,8 +212,16 @@ class _EndpointBase:
                 or event.fence != assignment.fence or event.allocation_id != self._allocation_id
                 or event.boot_id != self._boot_id or event.plan_revision != assignment.plan_revision):
             raise DataflowError("FENCED", "Worker event differs from its allocation/attempt")
-        if (self._work_binding is not None or event.work_id is not None) and (
-                event.work_id, event.assignment_epoch) != self._work_binding:
+        binding = (event.work_id, event.assignment_epoch)
+        if event.kind == 'work_started':
+            if binding != self._work_binding or self._work_binding is None:
+                raise DataflowError('FENCED', 'Work startup differs from the original dispatch')
+            if (event.payload is None or set(event.payload) != {'worker_process_id', 'runner_thread_id'}
+                    or any(type(value) is not int or not 0 < value < 2**63 for value in event.payload.values())):
+                raise DataflowError('INVALID_CONTRACT', 'Work startup requires the observed physical PID and TID')
+            self._work_started = True
+            return
+        if (self._work_binding is not None or event.work_id is not None) and binding != self._work_binding:
             previous = self._last_released_work
             if (event.kind == 'work_released' and previous is not None
                     and (event.work_id, event.assignment_epoch) == previous[:2]
@@ -212,32 +235,50 @@ class _EndpointBase:
 
                 if event.payload.get('kind') in PROGRAM_SCRATCH_CLEANUP_KINDS:
                     return  # The original program scratch owner is checked by 15.
-            if (event.kind == 'request_share_return' and event.work_id is not None
-                    and self._work_binding is not None and event.assignment_epoch < self._work_binding[1]):
-                # The journal still checks the original live grant's work.
+            if event.kind == 'request_share_return' and event.work_id is not None:
+                # The journal checks the original held grant, including while
+                # the physical shell is between work assignments.
                 return
             raise DataflowError("FENCED", "Worker event differs from the dispatched work")
 
-    def assign_work(self, work, *, assignment_epoch):
+    def assign_work(self, work, *, assignment_epoch, restore_ref=None):
+        """Send one authorized work through the original channel without waiting for startup."""
+        from demiflow.execution.contracts.dataflow import PartitionWork
+
         assignment = self._assignment
         if not self._activated or self._cleanup_completed or self._closed_flag:
             raise DataflowError('FENCED', 'Work dispatch requires an active physical shell')
+        if (type(work) is not PartitionWork or type(assignment_epoch) is not int
+                or not 0 < assignment_epoch < 2**63
+                or restore_ref is not None and type(restore_ref) is not ArtifactRef):
+            raise DataflowError('INVALID_CONTRACT', 'Invalid authorized work dispatch')
         binding = (work.work_id, assignment_epoch)
-        if self._work_binding == binding and self._work_started:
-            return
-        if self._work_binding is not None:
-            raise DataflowError('FENCED', 'Physical shell already has an outstanding work binding')
+        dispatch = (work, assignment_epoch, restore_ref)
+        if self._work_binding == binding:
+            if self._work_dispatch != dispatch:
+                raise DataflowError('INVALID_CONTRACT', 'Original work dispatch changed its payload')
+            if self._work_started:
+                return
+        elif self._work_binding is not None:
+            if assignment_epoch <= self._work_binding[1]:
+                raise DataflowError('FENCED', 'Work dispatch has a stale assignment epoch')
+            raise DataflowError('CAPACITY_PENDING', 'Physical shell still owns an outstanding work', retryable=True)
+        if self._last_released_work is not None and assignment_epoch <= self._last_released_work[1]:
+            raise DataflowError('FENCED', 'Work dispatch cannot reopen a released assignment')
+        if self._lease.expires_at_ms <= self._services.clock_ms():
+            raise DataflowError('FENCED', 'Physical worker lease has expired')
         if (work.stage_id != assignment.lease.stage_id
-                or (work.partition_id,) != assignment.lease.partition_ids
-                or work.source_split_ids != tuple(split.split_id for split in assignment.source_splits)):
+                or work.partition_id not in assignment.lease.partition_ids
+                or not set(work.source_split_ids) <= {split.split_id for split in assignment.source_splits}):
             raise DataflowError('FENCED', 'Work dispatch exceeds the original physical assignment')
         wire = encode_wire(work, type_name='PartitionWork', bounds=assignment.bounds).decode()
         self._work_binding = binding
+        self._work_dispatch = dispatch
         self.send_business({'kind': 'assign_work', 'work': wire, 'assignment_epoch': assignment_epoch,
+            'restore_ref': asdict(restore_ref) if restore_ref is not None else None,
             'run_id': assignment.run_id, 'attempt': assignment.attempt, 'fence': assignment.fence,
             'allocation_id': self._allocation_id, 'boot_id': self._boot_id, 'scope_id': self._scope_id,
             'plan_revision': assignment.plan_revision, 'controller_epoch': assignment.attempt})
-        self._await_work_start()
 
     def release_work(self, work_id, *, assignment_epoch, completion_ref):
         """Forget only the exact logical binding already released by the worker."""
@@ -248,37 +289,8 @@ class _EndpointBase:
             raise DataflowError('FENCED', 'Logical release differs from this endpoint work')
         self._last_released_work = released
         self._work_binding = None
+        self._work_dispatch = None
         self._work_started = False
-
-    def _await_work_start(self):
-        from demiflow.execution.contracts.dataflow import JOURNAL_EVENT_KINDS, thaw_json
-        from demiflow.execution.contracts.dataflow_failures import restore_failure
-
-        deferred = []
-        limit = self._services.bounds.max_pending_events
-        deadline = time.monotonic() + self._services.policy.control_timeout_ms / 1000
-        try:
-            while not self._work_started:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise DataflowError('DEADLINE_EXCEEDED', 'No work_started from the assigned Worker')
-                self._deliver_pending_journal_replies()
-                for event in self.poll(max_events=limit, deadline_ms=min(50, max(1, int(remaining * 1000)))):
-                    self._check_event_identity(event)
-                    if event.kind in JOURNAL_EVENT_KINDS:
-                        self._early_event(event)
-                        continue
-                    if len(deferred) >= limit:
-                        raise DataflowError('BUDGET_EXCEEDED', 'Work startup events exceed the control window')
-                    deferred.append(event)
-                    if event.kind == 'failure':
-                        raise restore_failure(thaw_json(event.payload))
-                    if event.kind == 'work_started':
-                        self._work_started = True
-                if not self._work_started:
-                    time.sleep(min(.002, remaining))
-        finally:
-            self._events.extendleft(reversed(deferred))
 
     def _k3_envelope(self, kind: str, payload: dict) -> dict:
         from demiflow.execution.contracts.envelope import WORKER_PROTOCOL_VERSION
@@ -331,9 +343,34 @@ class _EndpointBase:
         # This is a live, per-boot control watermark, never a data identity or
         # durable frontier. ACK/receipt/lease traffic does not admit work and
         # must not repeatedly invalidate an otherwise current idle report.
-        if command.get('kind') not in ('data', 'finite_input', 'edge_eoi', 'input_drained',
+        kind = command.get('kind')
+        binding = getattr(self, '_work_binding', None)
+        if kind in ('ack', 'receipt', 'work_completion_accepted', 'parked_delivery_custody'):
+            work_id, epoch = command.get('work_id'), command.get('assignment_epoch')
+            if (type(work_id) is not str or len(work_id) != 64
+                    or any(char not in '0123456789abcdef' for char in work_id)
+                    or type(epoch) is not int or not 0 < epoch < 2**63):
+                raise DataflowError('FENCED', 'Work cleanup command requires its original logical owner')
+            if kind in ('work_completion_accepted', 'parked_delivery_custody'):
+                if (work_id, epoch) != binding:
+                    raise DataflowError('FENCED', 'Completion control differs from the current work')
+            elif kind == 'receipt':
+                cut = self._cuts.get(command.get('cut_id'))
+                if cut is None or (cut.work_assignments or {}).get(work_id) != (
+                        self._allocation_id, self._boot_id, epoch):
+                    raise DataflowError('FENCED', 'Receipt differs from the original worker cut')
+            return command
+        if kind not in ('data', 'finite_input', 'edge_eoi', 'input_drained',
                 'close_output', 'satisfy', 'pause', 'park', 'resume', 'park_policy'):
             return command
+        if binding is None and getattr(self, '_assignment', None) is not None:
+            raise DataflowError('FENCED', 'Business input requires a started work')
+        if binding is not None:
+            if not self._work_started:
+                raise DataflowError('CAPACITY_PENDING', 'Work startup still has no receipt', retryable=True)
+            if (command.get('work_id', binding[0]), command.get('assignment_epoch', binding[1])) != binding:
+                raise DataflowError('FENCED', 'Business command differs from the current work')
+            command = dict(command, work_id=binding[0], assignment_epoch=binding[1])
         generation = getattr(self, '_activity_generation', 0) + 1
         if generation >= 2**63:
             raise DataflowError('BUDGET_EXCEEDED', 'worker activity generation exhausted')
@@ -342,6 +379,8 @@ class _EndpointBase:
     def send_business(self, command):
         from demiflow.execution.hosts.worker_bootstrap import _MAX_CONTROL_BYTES, _CONTROL_BATCH_EVENTS
         from demiflow.execution.contracts.recovery_contract import document
+        if command.get('kind') == 'assign_work':
+            self.flush_business()
         command = self._activity_command(command)
         raw = document({"type": "dataflow_command", "command": command})
         if getattr(self, '_business_batch', None) is None:
@@ -400,6 +439,11 @@ class _EndpointBase:
             if existing != request:
                 raise DataflowError("INVALID_CONTRACT", "conflicting cut identity")
             return
+        binding = self._work_binding
+        if (not self._work_started or binding is None
+                or (request.work_assignments or {}).get(binding[0]) != (
+                    self._allocation_id, self._boot_id, binding[1])):
+            raise DataflowError('FENCED', 'Cut does not own this worker\'s original active work')
         self._cuts[request.cut_id] = request
         self._connector.request_cut(self._allocation_id, request)
 
@@ -805,6 +849,11 @@ class RayHostEndpoint(_EndpointBase):
 
     def _send_business_frames(self, frames, *, batch):
         actor = self._connector._actor(self._allocation_id)
+        if len(frames) == 1 and frames[0][0].get('kind') == 'assign_work':
+            if self._pending_work_send is None:
+                pending = actor.receive.remote(frames[0][0])
+                self._pending_work_send = (pending, time.monotonic())
+            return
         if batch:
             pending = actor.receive_many.remote(tuple(command for command, _ in frames))
         else:
@@ -873,6 +922,17 @@ class RayHostEndpoint(_EndpointBase):
         return result.get("receipt")
 
     def poll(self, *, max_events: int, deadline_ms: int):
+        if self._pending_work_send is not None:
+            pending, started = self._pending_work_send
+            try:
+                ready, _ = ray.wait([pending], timeout=0)
+                if ready:
+                    self._pending_work_send = None
+                    ray.get(pending)
+                elif time.monotonic() - started >= self._services.policy.control_timeout_ms / 1000:
+                    raise DataflowError('UNKNOWN_EFFECT', 'Ray work dispatch exceeded its deadline')
+            except (RayActorError, GetTimeoutError) as exc:
+                raise DataflowError('UNKNOWN_EFFECT', 'Ray work dispatch became unreachable') from exc
         events = []
         while self._events and len(events) < max_events:
             events.append(self._events.popleft())
