@@ -91,7 +91,9 @@ _EVENT_KINDS = JOURNAL_EVENT_KINDS | frozenset({
 _COMPLETIONS = frozenset({"source_exhausted", "terminal_satisfied", "cancelled", "incomplete"})
 _PRODUCER_STATUSES = frozenset({"succeeded", "failed", "cancelled", "unknown"})
 _POLL_STATUSES = frozenset({"record", "pending", "eoi"})
-_ARTIFACT_KINDS = frozenset({"pin", "unpin", "inspect", "reserve_staging", "begin_staging", "prepare_staging", "grow_staging", "settle_staging", "release_staging"})
+_ARTIFACT_KINDS = frozenset({"pin", "unpin", "inspect", "reserve_staging", "begin_staging", "prepare_staging",
+                            "grow_staging", "settle_staging", "release_staging", "retain_closure",
+                            "release_closure", "retire_scope"})
 _REPLY_STATUSES = frozenset({"ok", "error", "pending"})
 _SCOPE_CONDITIONS = frozenset({"input_eoi", "terminal_limit", "queue_drain_declared"})
 _QUEUE_MODES = frozenset({"sink", "explicit", "raw_fetch", "producer", "native_search"})
@@ -1877,10 +1879,16 @@ class ArtifactCommand:
     grow/settle/release retain owner=reservation and existing idempotency rules.
     """
     operation_id: str
-    kind: Literal["pin", "unpin", "inspect", "reserve_staging", "begin_staging", "prepare_staging", "grow_staging", "settle_staging", "release_staging"]
+    kind: Literal["pin", "unpin", "inspect", "reserve_staging", "begin_staging", "prepare_staging",
+                  "grow_staging", "settle_staging", "release_staging", "retain_closure", "release_closure",
+                  "retire_scope"]
     ref: ArtifactRef | None
     owner: str
     size_bytes: int
+    allocation_scope_id: str | None = None
+    scope_proposal: Mapping[str, Json] | None = None
+    transfer_operation_id: str | None = None
+    checkpoint_id: str | None = None
 
     def __post_init__(self):
         _sha256(self.operation_id, "ArtifactCommand.operation_id")
@@ -1888,6 +1896,39 @@ class ArtifactCommand:
         _opt_ref(self.ref, "ArtifactCommand.ref")
         _ident(self.owner, "ArtifactCommand.owner")
         _int(self.size_bytes, "ArtifactCommand.size_bytes")
+        if self.allocation_scope_id is not None:
+            _sha256(self.allocation_scope_id, "ArtifactCommand.allocation_scope_id")
+        if self.transfer_operation_id is not None:
+            _sha256(self.transfer_operation_id, "ArtifactCommand.transfer_operation_id")
+            if self.kind != "retire_scope":
+                raise _err("Artifact transfer is limited to producer retirement")
+        if self.checkpoint_id is not None:
+            _ident(self.checkpoint_id, "ArtifactCommand.checkpoint_id")
+            if self.kind not in {"begin_staging", "prepare_staging", "grow_staging", "settle_staging", "release_staging"}:
+                raise _err("Artifact checkpoints are limited to registered staging commands")
+        if self.scope_proposal is not None:
+            proposal = _json_map(self.scope_proposal, "ArtifactCommand.scope_proposal")
+            if (self.kind != "begin_staging" or self.allocation_scope_id is None
+                    or set(proposal) != {"domain_id", "split_ordinal", "chunk_ordinal", "start"}):
+                raise _err("Invalid artifact scope proposal fields")
+            _sha256(proposal["domain_id"], "ArtifactCommand.scope_proposal.domain_id")
+            _int(proposal["split_ordinal"], "ArtifactCommand.scope_proposal.split_ordinal")
+            _int(proposal["chunk_ordinal"], "ArtifactCommand.scope_proposal.chunk_ordinal")
+            from .dataflow_codec import decode_artifact_reference
+
+            start = thaw_record_value(proposal["start"])
+            if type(start) is not dict or set(start) != {
+                    "split_id", "offset", "next_sequence", "end_of_input", "lease_ref", "pending_refs"} \
+                    or type(start["pending_refs"]) is not list:
+                raise _err("Artifact scope proposal needs an original source cursor")
+            SourceCursor(**{**start, "lease_ref": decode_artifact_reference(start["lease_ref"]),
+                            "pending_refs": tuple(decode_artifact_reference(ref) for ref in start["pending_refs"])})
+            object.__setattr__(self, "scope_proposal", proposal)
+        if self.kind in {"retain_closure", "release_closure"} and (self.ref is None or self.size_bytes != 0):
+            raise _err("Artifact closure commands need a root reference and zero bytes")
+        if self.kind == "retire_scope" and (self.ref is not None or self.size_bytes != 0
+                                             or self.allocation_scope_id is None):
+            raise _err("Artifact retirement needs a scope and zero bytes without a reference")
 
 
 @dataclass(frozen=True)

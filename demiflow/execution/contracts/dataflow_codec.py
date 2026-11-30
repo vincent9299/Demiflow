@@ -71,7 +71,9 @@ _EVENT_KINDS = frozenset({
 _COMPLETIONS = frozenset({"source_exhausted", "terminal_satisfied", "cancelled", "incomplete"})
 _PRODUCER_STATUSES = frozenset({"succeeded", "failed", "cancelled", "unknown"})
 _POLL_STATUSES = frozenset({"record", "pending", "eoi"})
-_ARTIFACT_KINDS = frozenset({"pin", "unpin", "inspect", "reserve_staging", "begin_staging", "prepare_staging", "grow_staging", "settle_staging", "release_staging"})
+_ARTIFACT_KINDS = frozenset({"pin", "unpin", "inspect", "reserve_staging", "begin_staging", "prepare_staging",
+                            "grow_staging", "settle_staging", "release_staging", "retain_closure",
+                            "release_closure", "retire_scope"})
 _REPLY_STATUSES = frozenset({"ok", "error", "pending"})
 _SCOPE_CONDITIONS = frozenset({"input_eoi", "terminal_limit", "queue_drain_declared"})
 _QUEUE_MODES = frozenset({"sink", "explicit", "raw_fetch", "producer", "native_search"})
@@ -351,6 +353,7 @@ _WIRE_TYPES = {
     )),
     "ArtifactCommand": (ArtifactCommand, (
         ("operation_id", _S), ("kind", _e(_ARTIFACT_KINDS)), ("ref", _OR), ("owner", _I), ("size_bytes", _i()),
+        ("allocation_scope_id", _OS), ("scope_proposal", _OJM), ("transfer_operation_id", _OS), ("checkpoint_id", _OI),
     )),
     "ArtifactReply": (ArtifactReply, (
         ("operation_id", _S), ("present", _OB), ("charged_bytes", _i()),
@@ -623,7 +626,7 @@ def _frame_schema(type_name, payload):
     if (type_name in {'CutRequest', 'CutContribution'} and type(payload) is dict
             and payload.get('schema') in {'demiflow.dataflow_cut_request.v4', 'demiflow.dataflow_cut_contribution.v4'}):
         return "demiflow.runtime_wire.v5"
-    if type_name in {"PartitionWork", "WorkCompletion"} or (type_name == "WorkerEvent" and type(payload) is dict
+    if type_name in {"PartitionWork", "WorkCompletion", "ArtifactCommand"} or (type_name == "WorkerEvent" and type(payload) is dict
                                       and payload.get("schema") == "demiflow.dataflow_event.v4"):
         return "demiflow.runtime_wire.v5"
     if type_name in {"FitJobNode", "FitJobStage", "ValueEdge"}:
@@ -701,6 +704,8 @@ def _cross_workerevent(p):
         if type(p['payload']) is not dict or 'operation_id' not in p['payload']:
             raise _err('Worker journal RPC requires an inline inner operation ID')
         _validate_field(p['payload']['operation_id'], _I, 'WorkerEvent.inner_operation_id')
+        if p['kind'] == 'artifact':
+            decode_artifact_command(p['payload'], work_wire=True)
     if p["kind"] == "work_started":
         payload = p["payload"]
         if (p["schema"] != "demiflow.dataflow_event.v4" or type(payload) is not dict
@@ -718,6 +723,10 @@ def _cross_controlreply(p):
             raise _err("ControlReply.error status requires error_code")
     elif p["error_code"] is not None:
         raise _err("ControlReply non-error status must not carry error_code")
+
+
+def _cross_artifactcommand(p):
+    decode_artifact_command(p, work_wire=True)
 
 
 def _cross_journalreply(p):
@@ -768,6 +777,7 @@ _CROSS_VALIDATORS = {
     "Record": _cross_record,
     "SourcePoll": _cross_sourcepoll,
     "WorkerEvent": _cross_workerevent,
+    "ArtifactCommand": _cross_artifactcommand,
     "ControlReply": _cross_controlreply,
     "NativeJournalReply": _cross_journalreply,
     "NativeJournalCommand": _cross_native_command,
@@ -1324,10 +1334,20 @@ def decode_effect_command(payload) -> EffectCommand:
                          payload_ref=decode_artifact_reference(payload.get("payload_ref")),
                          budget=payload.get("budget", {}))
 
-def decode_artifact_command(payload) -> ArtifactCommand:
+_ARTIFACT_SCOPE_FIELDS = frozenset(("allocation_scope_id", "scope_proposal", "transfer_operation_id", "checkpoint_id"))
+
+
+def decode_artifact_command(payload, *, work_wire=False) -> ArtifactCommand:
+    required = {"operation_id", "kind", "owner"}
+    allowed = required | {"ref", "size_bytes"}
+    if work_wire:
+        required = allowed = allowed | _ARTIFACT_SCOPE_FIELDS
+    if type(payload) is not dict or not required <= payload.keys() <= allowed:
+        raise _err("Artifact command fields are not closed for this work wire")
     return ArtifactCommand(operation_id=payload["operation_id"], kind=payload["kind"],
                            ref=decode_artifact_reference(payload.get("ref")), owner=payload["owner"],
-                           size_bytes=payload.get("size_bytes", 0))
+                           size_bytes=payload.get("size_bytes", 0),
+                           **{name: payload.get(name) for name in _ARTIFACT_SCOPE_FIELDS})
 
 def decode_queue_command(payload) -> QueueCommand:
     from demiflow.execution.contracts.dataflow import QueueBinding

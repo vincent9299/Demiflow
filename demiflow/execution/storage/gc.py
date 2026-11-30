@@ -401,21 +401,28 @@ class _Trace:
         return {(ref.store_id, ref.digest) for ref in self.refs.values()}
 
 
-def validate_material_closure(run, bounds, roots):
-    """Verify new record leaves before the original publication can be pinned."""
+def material_closure_members(run, bounds, roots):
+    """Resolve and verify every typed member using the original artifact reader."""
     from itertools import chain
 
     roots = iter(roots)
     first = next(roots, None)
     if first is None:
-        return
+        return ()
     now = time.monotonic()
     remaining = min(run.deadline - time.time(), run.limits['timeout_s'] - (now - run.started),
                     bounds.timeout_ms / 1000)
     try:
-        _Trace(run.journal, bounds, deadline=now + remaining).walk(roots=chain((first,), roots))
+        trace = _Trace(run.journal, bounds, deadline=now + remaining)
+        trace.walk(roots=chain((first,), roots))
+        return tuple(trace.refs.values())
     except (UnprovenGC, OSError, ValueError, DataflowError) as exc:
         raise DataflowError('CORRUPT_ARTIFACT', 'Cannot verify the original record material closure') from exc
+
+
+def validate_material_closure(run, bounds, roots):
+    """Verify new record leaves before the original publication can be pinned."""
+    material_closure_members(run, bounds, roots)
 
 
 def collect_published_orphans(action, *, bounds, max_objects=64):

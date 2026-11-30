@@ -24,6 +24,13 @@ from pathlib import Path
 from demiflow.execution.contracts.recovery_contract import identifier
 
 
+_PROGRAM_SCRATCH_OWNER_PREFIX = b'demiflow.program-scratch.v1:'
+
+
+def program_scratch_owner(original):
+    return _PROGRAM_SCRATCH_OWNER_PREFIX + identity(list(original)).encode('ascii')
+
+
 def staging_paths(root, store_id, reservation_id):
     from demiflow.execution.storage.objects import _no_symlink
     identifier(store_id)
@@ -62,8 +69,13 @@ def _same_inode(path, fd):
     current, held = path.lstat(), os.fstat(fd)
     if (not stat.S_ISREG(current.st_mode) or current.st_nlink != 1
             or (current.st_dev, current.st_ino) != (held.st_dev, held.st_ino)
-            or held.st_size != 0):
+            or held.st_size not in (0, len(_PROGRAM_SCRATCH_OWNER_PREFIX) + 64)):
         raise DataflowError('INVALID_CONTRACT', 'Staging owner lease was replaced or malformed')
+    if held.st_size:
+        proof = os.pread(fd, held.st_size, 0)
+        if (not proof.startswith(_PROGRAM_SCRATCH_OWNER_PREFIX)
+                or len(proof) != held.st_size or any(c not in b'0123456789abcdef' for c in proof[-64:])):
+            raise DataflowError('INVALID_CONTRACT', 'Invalid program scratch owner lease')
     return held.st_dev, held.st_ino
 
 
@@ -73,11 +85,16 @@ class StagingLease:
         self.inode = _same_inode(path, fd)
 
     @classmethod
-    def create(cls, path):
+    def create(cls, path, *, original_program_owner=None):
         from demiflow.execution.storage.objects import _sync_directory
         fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if original_program_owner is not None:
+                marker = program_scratch_owner(original_program_owner)
+                if os.write(fd, marker) != len(marker):
+                    raise OSError('Program scratch ownership proof was not fully written')
+                os.fsync(fd)
             lease = cls(path, fd)
             _sync_directory(path.parent)
             return lease
@@ -113,7 +130,7 @@ class StagingLease:
         os.close(self.fd)
 
 
-def inspect_held_owner(path):
+def inspect_held_owner(path, *, original_program_owner=None):
     """Bind begin to the already locked original inode, never a future lock."""
     fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
@@ -122,6 +139,10 @@ def inspect_held_owner(path):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             _same_inode(path, fd)
+            proof = os.pread(fd, len(_PROGRAM_SCRATCH_OWNER_PREFIX) + 65, 0)
+            expected = b'' if original_program_owner is None else program_scratch_owner(original_program_owner)
+            if proof != expected:
+                raise DataflowError('FENCED', 'Staging lease does not prove the original program scratch owner')
             return inode
         raise DataflowError('INVALID_CONTRACT', 'Staging registration requires a held writer lease')
     finally:
@@ -217,18 +238,28 @@ def grow_staging(journal, operation, *, reserved, required, maximum, spill_budge
         return admit(required)
 
 
-_ARTIFACT_KINDS = frozenset({"pin", "unpin", "inspect", "reserve_staging", "begin_staging", "prepare_staging", "grow_staging", "settle_staging", "release_staging"})
-
-def apply_artifact_command(action: "RunAction", command: ArtifactCommand, *, bounds: "Bounds") -> ArtifactReply:
-    """Single pin/unpin/inspect/reserve_staging transaction shared by the driver
-    port and the verified worker service (H074)."""
+def apply_artifact_command(action: "RunAction", command: ArtifactCommand, *, bounds: "Bounds",
+                           binding=None) -> ArtifactReply:
+    """Apply driver and worker artifact operations to the original run journal."""
     from demiflow.execution.storage.objects import ARTIFACT_STAGING_BUDGET
-    if command.kind not in _ARTIFACT_KINDS:
-        raise DataflowError("INVALID_CONTRACT", "unknown artifact command kind")
+    if (command.allocation_scope_id is not None or command.scope_proposal is not None
+            or command.transfer_operation_id is not None or command.checkpoint_id is not None):
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Scoped chunk or cut artifact authority is not admitted here')
     identifier(command.operation_id)
     identifier(command.owner)
     journal = action.context.journal
     fence = action.context.fence
+    if command.kind == 'retain_closure':
+        from demiflow.execution.storage.gc import material_closure_members
+
+        members = material_closure_members(action.context, bounds, (command.ref,))
+        journal.retain_artifact_closure(fence, command.ref, owner=command.owner, operation_id=command.operation_id,
+                                        members=members, binding=binding)
+        return ArtifactReply(command.operation_id, True, 0)
+    if command.kind == 'release_closure':
+        journal.release_artifact_closure(fence, command.ref, owner=command.owner, operation_id=command.operation_id,
+                                         binding=binding)
+        return ArtifactReply(command.operation_id, None, 0)
     if command.kind == 'begin_staging':
         # operation_id is the reservation; owner is its store_id. The physical
         # lease must already be held before either ownership or quota is recorded.
@@ -236,21 +267,23 @@ def apply_artifact_command(action: "RunAction", command: ArtifactCommand, *, bou
             raise DataflowError('INVALID_CONTRACT', 'Begin requires a positive size without a ref')
 
         owner, _ = staging_paths(action.context.directory / '.dataflow-store', command.owner, command.operation_id)
-        inode = inspect_held_owner(owner)
+        original = ((action.context.ref.run_id, action.action_id, *binding[:2])
+                    if binding is not None and binding[2] is None else None)
+        inode = inspect_held_owner(owner, original_program_owner=original)
         charged = journal.begin_dataflow_staging(fence, command.operation_id, command.owner,
-            inode, command.size_bytes, ceiling=bounds.max_spill_bytes)
+            inode, command.size_bytes, ceiling=bounds.max_spill_bytes, binding=binding)
         return ArtifactReply(command.operation_id, None, charged)
     if command.kind == 'prepare_staging':
         # owner is the original reservation; ref is the exact upcoming object.
         if command.ref is None or command.size_bytes != command.ref.size_bytes:
             raise DataflowError('INVALID_CONTRACT', 'Prepare requires its exact publication ref')
-        journal.prepare_dataflow_staging(fence, command.owner, command.ref)
+        journal.prepare_dataflow_staging(fence, command.owner, command.ref, binding=binding)
         return ArtifactReply(command.operation_id, None, command.size_bytes)
     if command.kind == 'grow_staging':
         if command.ref is not None or command.size_bytes <= 0:
             raise DataflowError('INVALID_CONTRACT', 'Growth requires a positive staging size without a ref')
         charged = journal.grow_dataflow_staging(fence, command.owner, command.size_bytes,
-                                                ceiling=bounds.max_spill_bytes)
+                                                ceiling=bounds.max_spill_bytes, binding=binding)
         return ArtifactReply(operation_id=command.operation_id, present=None, charged_bytes=charged)
     if command.kind in {'settle_staging', 'release_staging'}:
         ref = command.ref
@@ -268,8 +301,11 @@ def apply_artifact_command(action: "RunAction", command: ArtifactCommand, *, bou
                 proposed = ArtifactRef(**owned[3])
                 store = RunArtifactStore(root=action.context.directory / '.dataflow-store',
                     store_id=proposed.store_id, journal=None, bounds=bounds, readonly=True)
-                if store.inspect(proposed):
-                    raise DataflowError('INVALID_CONTRACT', 'Published staging requires artifact settlement')
+                try:
+                    if store.inspect(proposed):
+                        raise DataflowError('INVALID_CONTRACT', 'Published staging requires artifact settlement')
+                finally:
+                    store.close()
         if command.kind == 'release_staging' and ref is not None:
             raise DataflowError('INVALID_CONTRACT', 'Release cannot carry an artifact')
         if command.kind == 'release_staging':
@@ -284,11 +320,16 @@ def apply_artifact_command(action: "RunAction", command: ArtifactCommand, *, bou
             from demiflow.execution.storage.objects import RunArtifactStore
             store = RunArtifactStore(root=action.context.directory / '.dataflow-store',
                 store_id=ref.store_id, journal=None, bounds=bounds, readonly=True)
-            if not store.inspect(ref):
-                raise DataflowError('CORRUPT_ARTIFACT', 'Settlement object is not durable')
-        charged = journal.settle_dataflow_staging(fence, command.owner, ref)
+            try:
+                if not store.inspect(ref):
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Settlement object is not durable')
+            finally:
+                store.close()
+        charged = journal.settle_dataflow_staging(fence, command.owner, ref, binding=binding)
         return ArtifactReply(operation_id=command.operation_id, present=ref is not None, charged_bytes=charged)
     if command.kind == "reserve_staging":
+        if binding is not None:
+            raise DataflowError('FENCED', 'Worker storage requires its original locked staging lease')
         if type(command.size_bytes) is not int or command.size_bytes <= 0:
             raise DataflowError("INVALID_CONTRACT", "reserve_staging needs positive size_bytes")
         if command.size_bytes > bounds.max_spill_bytes:
@@ -296,15 +337,21 @@ def apply_artifact_command(action: "RunAction", command: ArtifactCommand, *, bou
         journal.reserve_budgets(fence, command.operation_id,
                                 {ARTIFACT_STAGING_BUDGET: (command.size_bytes, bounds.max_spill_bytes)})
         return ArtifactReply(operation_id=command.operation_id, present=None, charged_bytes=command.size_bytes)
+    if command.kind == 'inspect' and command.ref is None and command.size_bytes == 0:
+        present = journal.inspect_dataflow_staging(fence, command.owner, binding=binding)
+        return ArtifactReply(command.operation_id, present, 0)
     if command.ref is None:
         raise DataflowError("INVALID_CONTRACT", "artifact command needs a ref")
     ref = command.ref
     if command.kind == "pin":
-        journal.bind_artifact_owner(fence, ref, owner=command.owner, operation_id=command.operation_id)
+        journal.bind_artifact_owner(fence, ref, owner=command.owner, operation_id=command.operation_id, binding=binding)
         return ArtifactReply(operation_id=command.operation_id, present=True, charged_bytes=0)
     if command.kind == "unpin":
-        journal.release_artifact_owner(fence, ref, owner=command.owner, operation_id=command.operation_id)
+        journal.release_artifact_owner(fence, ref, owner=command.owner, operation_id=command.operation_id, binding=binding)
         return ArtifactReply(operation_id=command.operation_id, present=None, charged_bytes=0)
+    if binding is not None:
+        present = journal.inspect_artifact_pin(fence, ref, owner=command.owner, binding=binding)
+        return ArtifactReply(command.operation_id, present, 0)
     owners, _ = journal.artifact_owners(ref, limit=1)
     return ArtifactReply(operation_id=command.operation_id, present=bool(owners), charged_bytes=0)
 

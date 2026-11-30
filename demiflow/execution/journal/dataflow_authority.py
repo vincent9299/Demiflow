@@ -15,6 +15,9 @@ from demiflow.execution.storage.artifacts import resolve_local_artifact
 from demiflow.execution.storage.private_journals import inspect_private_journal as _existing_size, inspect_private_lease_history as _lease_history
 
 from demiflow.execution.contracts.dataflow_kinds import NATIVE_BATCH_SCHEMA as SCHEMA, NATIVE_BATCH_KINDS as KINDS, REQUEST_SHARE_EVENTS
+from demiflow.execution.contracts.dataflow_kinds import (
+    ARTIFACT_CLEANUP_KINDS, PROGRAM_SCRATCH_CLEANUP_KINDS, PROGRAM_SCRATCH_WRITE_KINDS,
+)
 
 import json
 from demiflow.execution.storage.staging import apply_artifact_command
@@ -239,8 +242,11 @@ class DriverJournalService:
                                       (lease.allocation_id,)).fetchone()
                 raw = json.dumps(binding, sort_keys=True, separators=(',', ':'))
                 if previous is None or previous[1] != raw:
-                    if previous is not None and json.loads(previous[1])['work_id'] is not None:
-                        raise DataflowError('FENCED', 'Original work must be released before changing its authorization')
+                    old = json.loads(previous[1]) if previous is not None else None
+                    if old is not None and old['work_id'] is not None:
+                        closing = {**old, 'business_enabled': False}
+                        if binding != closing or not old['business_enabled']:
+                            raise DataflowError('FENCED', 'Original work must be released before changing its authorization')
                     revision = 1 if previous is None else previous[0] + 1
                     db.execute('INSERT OR REPLACE INTO runtime_worker_bindings VALUES (?,?,?)',
                                (lease.allocation_id, revision, raw))
@@ -263,9 +269,9 @@ class DriverJournalService:
 
     def _worker_binding(self, allocation_id):
         with self._journal._connection() as db:
-            row = db.execute('SELECT document FROM runtime_worker_bindings WHERE allocation_id=?',
+            row = db.execute('SELECT revision,document FROM runtime_worker_bindings WHERE allocation_id=?',
                              (allocation_id,)).fetchone()
-        return json.loads(row[0]) if row is not None else None
+        return {**json.loads(row[1]), 'revision': row[0]} if row is not None else None
 
     def _require_confirmed_worker_cleanup(self, allocation_id, *, scope=None):
         self._check_grant()
@@ -479,7 +485,7 @@ class DriverJournalService:
         _payload_bytes(event, self._bounds)
         if event.kind not in JOURNAL_EVENT_KINDS:
             raise DataflowError("INVALID_CONTRACT", "event kind is not a journal command")
-        if event.work_id is not None or event.kind in REQUEST_SHARE_EVENTS:
+        if event.work_id is not None or event.kind in REQUEST_SHARE_EVENTS or event.kind == 'artifact':
             from demiflow.execution.contracts.dataflow import thaw_record_value
 
             self._authorize_worker_rpc(event, thaw_record_value(event.payload) if event.payload is not None else {})
@@ -624,9 +630,13 @@ class DriverJournalService:
 
     # -- validation + fixed dispatch (H002) ---------------------------------
     def _authorize_worker_rpc(self, event, payload):
+        artifact_kind = payload.get('kind') if event.kind == 'artifact' else None
+        if event.kind == 'artifact' and type(artifact_kind) is not str:
+            raise DataflowError('INVALID_CONTRACT', 'Artifact RPC requires a closed command kind')
+        cleanup = artifact_kind in ARTIFACT_CLEANUP_KINDS or event.kind == 'request_share_return'
         lease = self._leases.get(event.allocation_id)
         if (lease is None or lease.boot_id != event.boot_id
-                or (event.kind != 'request_share_return' and lease.expires_at_ms <= _now_ms())):
+                or (not cleanup and lease.expires_at_ms <= _now_ms())):
             raise DataflowError('FENCED', 'Command has no live worker authority')
         self._check_grant()
         binding = self._worker_binding(event.allocation_id)
@@ -636,16 +646,22 @@ class DriverJournalService:
         if event.work_id is None:
             if event.kind in REQUEST_SHARE_EVENTS:
                 raise DataflowError('FENCED', 'Worker request control has no original assigned work')
+            if event.kind == 'artifact':
+                if (artifact_kind in PROGRAM_SCRATCH_CLEANUP_KINDS
+                        or binding['program_loading'] and artifact_kind in PROGRAM_SCRATCH_WRITE_KINDS):
+                    return lease, binding
+                raise DataflowError('FENCED', 'Physical program loading cannot admit this artifact command')
             if (binding['work_id'] is not None or not binding['business_enabled']) and event.kind not in {
                     'read_configuration', 'check_grant'}:
                 raise DataflowError('FENCED', 'Physical program loading cannot admit business journal commands')
-            return lease
+            return lease, binding
         current = (binding['work_id'], binding['assignment_epoch'])
         source = (event.work_id, event.assignment_epoch)
         if not binding['business_enabled'] or source != current:
-            if event.kind != 'request_share_return':
+            if event.kind == 'request_share_return':
+                self._worker_request_scope(event)
+            elif not cleanup or source != current:
                 raise DataflowError('FENCED', 'Journal command differs from the authorized logical work')
-            self._worker_request_scope(event)
         if event.controller_epoch != self._action.context.attempt or event.payload is None:
             raise DataflowError('FENCED', 'Worker journal RPC has no original owner epoch or inline payload')
         if event.kind not in REQUEST_SHARE_EVENTS:
@@ -660,7 +676,7 @@ class DriverJournalService:
             work_id=event.work_id, assignment_epoch=event.assignment_epoch, kind=event.kind, payload=payload)
         if event.operation_id != expected:
             raise DataflowError('FENCED', 'Worker journal RPC identity differs from its work or payload')
-        return lease
+        return lease, binding
 
     def dispatch(self, event: WorkerEvent) -> ControlReply:
         if self._closed:
@@ -672,7 +688,7 @@ class DriverJournalService:
         from demiflow.execution.contracts.dataflow import thaw_record_value
         payload = thaw_record_value(event.payload) if event.payload is not None else {}
         try:
-            lease = self._authorize_worker_rpc(event, payload)
+            lease, authorization = self._authorize_worker_rpc(event, payload)
             inner_id = event.operation_id if event.work_id is None else payload.get('operation_id')
             if event.kind in REQUEST_SHARE_EVENTS:
                 value = self._dispatch_worker_request_share(event, payload)
@@ -684,7 +700,10 @@ class DriverJournalService:
                 self.reserve(inner_id, payload.get("amounts", {}), lease=None)
                 value = {"operation_id": inner_id}
             elif event.kind == "artifact":
-                reply = self.artifact(_artifact_command(payload), lease=None)
+                binding = (event.allocation_id, event.boot_id, event.work_id, event.assignment_epoch,
+                           authorization['revision'])
+                command = _artifact_command(payload, work_wire=event.work_id is not None)
+                reply = self.artifact(command, lease=lease, binding=binding)
                 value = {"operation_id": reply.operation_id, "present": reply.present, "charged_bytes": reply.charged_bytes}
             elif event.kind == "queue":
                 lease = self._leases.get(event.allocation_id)
@@ -805,8 +824,10 @@ class DriverJournalService:
         self._journal.reserve_budgets(self._fence, operation_id, charges)
 
     # -- artifact (H036) ----------------------------------------------------
-    def artifact(self, command: ArtifactCommand, *, lease: "WorkerLease | None") -> ArtifactReply:
-        return apply_artifact_command(self._action, command, bounds=self._bounds)
+    def artifact(self, command: ArtifactCommand, *, lease: "WorkerLease | None", binding=None) -> ArtifactReply:
+        if lease is not None and (binding is None or binding[:2] != (lease.allocation_id, lease.boot_id)):
+            raise DataflowError('FENCED', 'Artifact command lacks its original worker binding')
+        return apply_artifact_command(self._action, command, bounds=self._bounds, binding=binding)
 
     # -- native queue (H056) ------------------------------------------------
     def queue(self, command: QueueCommand, *, lease: "WorkerLease | None") -> QueueReply:

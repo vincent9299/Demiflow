@@ -265,7 +265,7 @@ class RunJournal:
           CREATE TABLE IF NOT EXISTS runtime_actions (action_id TEXT PRIMARY KEY, declaration TEXT NOT NULL, snapshot TEXT, result TEXT);
           CREATE TABLE IF NOT EXISTS runtime_effects (action_id TEXT NOT NULL, effect_id TEXT NOT NULL, document TEXT NOT NULL, PRIMARY KEY(action_id,effect_id));
           CREATE TABLE IF NOT EXISTS runtime_dataflow_recovery (singleton INTEGER PRIMARY KEY CHECK(singleton=1), cursor TEXT NOT NULL);
-          CREATE TABLE IF NOT EXISTS runtime_dataflow_staging (reservation_id TEXT PRIMARY KEY, store_id TEXT NOT NULL, device INTEGER NOT NULL, inode INTEGER NOT NULL, initial_bytes INTEGER NOT NULL, publication TEXT);
+          CREATE TABLE IF NOT EXISTS runtime_dataflow_staging (reservation_id TEXT PRIMARY KEY, store_id TEXT NOT NULL, device INTEGER NOT NULL, inode INTEGER NOT NULL, initial_bytes INTEGER NOT NULL, publication TEXT, worker_origin TEXT);
           CREATE TABLE IF NOT EXISTS runtime_dataflow_objects (store_id TEXT NOT NULL, digest TEXT NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY(store_id,digest));
           CREATE TABLE IF NOT EXISTS runtime_dataflow_gc_protocol (singleton INTEGER PRIMARY KEY CHECK(singleton=1), device INTEGER NOT NULL, inode INTEGER NOT NULL, eligible INTEGER NOT NULL);
           CREATE TABLE IF NOT EXISTS runtime_dataflow_gc (gc_id TEXT PRIMARY KEY, store_id TEXT NOT NULL, digest TEXT NOT NULL, bytes INTEGER NOT NULL, charge_id TEXT NOT NULL, device INTEGER NOT NULL, inode INTEGER NOT NULL, status TEXT NOT NULL);
@@ -278,7 +278,16 @@ class RunJournal:
           CREATE TABLE IF NOT EXISTS runtime_receipts (commit_id TEXT NOT NULL, sink_id TEXT NOT NULL, document TEXT NOT NULL, PRIMARY KEY(commit_id,sink_id));
           CREATE TABLE IF NOT EXISTS runtime_budgets (name TEXT PRIMARY KEY, consumed INTEGER NOT NULL, ceiling INTEGER NOT NULL);
           CREATE TABLE IF NOT EXISTS runtime_reservations (name TEXT NOT NULL, reservation_id TEXT NOT NULL, amount INTEGER NOT NULL, PRIMARY KEY(name,reservation_id));
-          CREATE TABLE IF NOT EXISTS artifact_owner (digest TEXT NOT NULL, store_id TEXT NOT NULL, key TEXT NOT NULL, owner TEXT NOT NULL, operation_id TEXT NOT NULL, PRIMARY KEY(digest,store_id,key,owner));
+          CREATE TABLE IF NOT EXISTS artifact_owner (digest TEXT NOT NULL, store_id TEXT NOT NULL, key TEXT NOT NULL, owner TEXT NOT NULL, operation_id TEXT NOT NULL, direct INTEGER NOT NULL DEFAULT 1, worker_origin TEXT, PRIMARY KEY(digest,store_id,key,owner));
+          CREATE TABLE IF NOT EXISTS runtime_artifact_closures (
+              operation_id TEXT PRIMARY KEY, store_id TEXT NOT NULL, digest TEXT NOT NULL, key TEXT NOT NULL,
+              owner TEXT NOT NULL, root_document TEXT NOT NULL, worker_origin TEXT, members_digest TEXT NOT NULL,
+              member_count INTEGER NOT NULL, status TEXT NOT NULL, release_operation_id TEXT UNIQUE,
+              UNIQUE(store_id,digest,key,owner));
+          CREATE TABLE IF NOT EXISTS runtime_artifact_closure_members (
+              operation_id TEXT NOT NULL, store_id TEXT NOT NULL, digest TEXT NOT NULL, key TEXT NOT NULL,
+              owner TEXT NOT NULL, PRIMARY KEY(operation_id,store_id,digest,key));
+          CREATE INDEX IF NOT EXISTS artifact_closure_members_owner ON runtime_artifact_closure_members(digest,store_id,key,owner);
         ''')
 
         # Additive ownership metadata; historical execution identity is unchanged.
@@ -293,6 +302,14 @@ class RunJournal:
         protocol_columns = {r[1] for r in db.execute('PRAGMA table_info(runtime_dataflow_gc_protocol)')}
         if 'identity_json' not in protocol_columns:
             db.execute('ALTER TABLE runtime_dataflow_gc_protocol ADD COLUMN identity_json TEXT')
+        staging_columns = {r[1] for r in db.execute('PRAGMA table_info(runtime_dataflow_staging)')}
+        if 'worker_origin' not in staging_columns:
+            db.execute('ALTER TABLE runtime_dataflow_staging ADD COLUMN worker_origin TEXT')
+        owner_columns = {r[1] for r in db.execute('PRAGMA table_info(artifact_owner)')}
+        if 'direct' not in owner_columns:
+            db.execute('ALTER TABLE artifact_owner ADD COLUMN direct INTEGER NOT NULL DEFAULT 1')
+        if 'worker_origin' not in owner_columns:
+            db.execute('ALTER TABLE artifact_owner ADD COLUMN worker_origin TEXT')
         db.executescript("""
           CREATE TABLE IF NOT EXISTS runtime_storage (singleton INTEGER PRIMARY KEY CHECK(singleton=1), items INTEGER NOT NULL, bytes INTEGER NOT NULL, object_bytes INTEGER NOT NULL);
           CREATE TABLE IF NOT EXISTS runtime_reservation_count (singleton INTEGER PRIMARY KEY CHECK(singleton=1), items INTEGER NOT NULL);
@@ -913,38 +930,241 @@ class RunJournal:
         except (AttributeError, RecoveryContractError):
             raise RecoveryContractError('Invalid artifact reference identity')
 
-    def bind_artifact_owner(self, fence, ref, *, owner, operation_id):
+    @staticmethod
+    def _artifact_worker_origin(db, binding, *, cleanup=False, program_scratch=False):
+        if binding is None:
+            return None
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        if type(binding) is not tuple or len(binding) != 5:
+            raise DataflowError('FENCED', 'Malformed internal artifact worker binding')
+        allocation, boot, work, epoch, revision = binding
+        if (work is None) != (epoch is None):
+            raise DataflowError('FENCED', 'Incomplete internal artifact work binding')
+        row = db.execute('SELECT revision,document FROM runtime_worker_bindings WHERE allocation_id=?',
+                         (allocation,)).fetchone()
+        if row is None or row[0] != revision:
+            raise DataflowError('FENCED', 'Artifact worker binding changed before the transaction')
+        actual = json.loads(row[1])
+        if actual['boot_id'] != boot:
+            raise DataflowError('FENCED', 'Artifact command belongs to another Worker birth')
+        if work is None:
+            if not program_scratch or (not cleanup and not actual['program_loading']):
+                raise DataflowError('FENCED', 'Artifact command lacks the open program scratch window')
+        elif ((actual['work_id'], actual['assignment_epoch']) != (work, epoch)
+                or (not cleanup and not actual['business_enabled'])):
+            raise DataflowError('FENCED', 'Artifact command lacks its original active work phase')
+        return json.dumps(binding[:4], separators=(',', ':'))
+
+    @staticmethod
+    def _check_staging_worker(db, reservation_id, origin):
+        if origin is None:
+            return  # The original trusted reconciler has independent physical proof.
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        row = db.execute('SELECT worker_origin FROM runtime_dataflow_staging WHERE reservation_id=?',
+                         (reservation_id,)).fetchone()
+        if row is None or row[0] != origin:
+            raise DataflowError('FENCED', 'Artifact staging is owned by a different Worker or work')
+
+    def bind_artifact_owner(self, fence, ref, *, owner, operation_id, binding=None):
         """Idempotent owner pin in the original journal; fence and quota checked."""
         from demiflow.execution.contracts.recovery_contract import identifier, RecoveryContractError
         digest, store_id, key = self._artifact_ref_key(ref)
         identifier(owner)
         identifier(operation_id)
         with self.execution_guard(fence) as db:
+            origin = self._artifact_worker_origin(db, binding)
+            self._require_artifact_not_reclaiming(db, store_id, digest)
             for row in db.execute('SELECT digest,store_id,key,owner FROM artifact_owner WHERE operation_id=?',
                                   (operation_id,)):
                 if tuple(row) != (digest, store_id, key, owner):
                     raise RecoveryContractError('Artifact operation_id reused with a different pin')
-            if db.execute('SELECT 1 FROM artifact_owner WHERE digest=? AND store_id=? AND key=? AND owner=?',
-                          (digest, store_id, key, owner)).fetchone() is not None:
+            row = db.execute('SELECT direct,worker_origin FROM artifact_owner WHERE digest=? AND store_id=? AND key=? AND owner=?',
+                             (digest, store_id, key, owner)).fetchone()
+            if row is not None:
+                if row[0]:
+                    self._check_artifact_pin_origin(origin, row[1])
+                    return
+                db.execute('UPDATE artifact_owner SET operation_id=?,direct=1,worker_origin=? '
+                           'WHERE digest=? AND store_id=? AND key=? AND owner=?',
+                           (operation_id, origin, digest, store_id, key, owner))
                 return
             if db.execute('SELECT count(*) FROM artifact_owner').fetchone()[0] >= _MAX_ARTIFACT_OWNERS:
                 raise RecoveryContractError('Artifact owner pin count exceeds budget')
-            db.execute('INSERT INTO artifact_owner VALUES (?,?,?,?,?)',
-                       (digest, store_id, key, owner, operation_id))
+            db.execute('INSERT INTO artifact_owner(digest,store_id,key,owner,operation_id,direct,worker_origin) '
+                       'VALUES (?,?,?,?,?,1,?)', (digest, store_id, key, owner, operation_id, origin))
 
-    def release_artifact_owner(self, fence, ref, *, owner, operation_id):
+    @staticmethod
+    def _check_artifact_pin_origin(origin, actual):
+        if origin is not None and origin != actual:
+            from demiflow.execution.contracts.dataflow_errors import DataflowError
+            raise DataflowError('FENCED', 'Artifact pin is owned by a different Worker or work')
+
+    @staticmethod
+    def _require_artifact_not_reclaiming(db, store_id, digest):
+        if db.execute("SELECT 1 FROM runtime_dataflow_gc WHERE store_id=? AND digest=? AND status!='done'",
+                      (store_id, digest)).fetchone():
+            from demiflow.execution.contracts.dataflow_errors import DataflowError
+            raise DataflowError('FENCED', 'Artifact already has an original reclamation claim')
+
+    def release_artifact_owner(self, fence, ref, *, owner, operation_id, binding=None):
         """Idempotent unpin of one owner; never a whole-object GC delete decision."""
         from demiflow.execution.contracts.recovery_contract import identifier, RecoveryContractError
         digest, store_id, key = self._artifact_ref_key(ref)
         identifier(owner)
         identifier(operation_id)
         with self.execution_guard(fence) as db:
+            origin = self._artifact_worker_origin(db, binding, cleanup=True)
             for row in db.execute('SELECT digest,store_id,key,owner FROM artifact_owner WHERE operation_id=?',
                                   (operation_id,)):
                 if tuple(row) != (digest, store_id, key, owner):
                     raise RecoveryContractError('Artifact operation_id reused with a different pin')
-            db.execute('DELETE FROM artifact_owner WHERE digest=? AND store_id=? AND key=? AND owner=?',
-                       (digest, store_id, key, owner))
+            row = db.execute('SELECT direct,worker_origin FROM artifact_owner WHERE digest=? AND store_id=? AND key=? AND owner=?',
+                             (digest, store_id, key, owner)).fetchone()
+            if row is None or not row[0]:
+                return
+            self._check_artifact_pin_origin(origin, row[1])
+            self._release_direct_artifact_pin(db, (digest, store_id, key, owner))
+
+    @staticmethod
+    def _release_direct_artifact_pin(db, key):
+        from demiflow.execution.contracts.recovery_contract import identity
+        if db.execute('SELECT 1 FROM runtime_artifact_closure_members WHERE digest=? AND store_id=? AND key=? AND owner=?',
+                      key).fetchone():
+            db.execute('UPDATE artifact_owner SET direct=0,worker_origin=NULL,operation_id=? '
+                       'WHERE digest=? AND store_id=? AND key=? AND owner=?',
+                       (identity(['closure-member-owner', *key]), *key))
+        else:
+            db.execute('DELETE FROM artifact_owner WHERE digest=? AND store_id=? AND key=? AND owner=?', key)
+
+    @staticmethod
+    def _closure_owner(db, store_id, digest, key, owner):
+        from demiflow.execution.contracts.recovery_contract import identity
+        aggregate = (digest, store_id, key, owner)
+        db.execute('INSERT OR IGNORE INTO artifact_owner(digest,store_id,key,owner,operation_id,direct,worker_origin) '
+                   'VALUES (?,?,?,?,?,0,NULL)', (*aggregate, identity(['closure-member-owner', *aggregate])))
+
+    def inspect_artifact_pin(self, fence, ref, *, owner, binding):
+        digest, store_id, key = self._artifact_ref_key(ref)
+        with self.execution_guard(fence) as db:
+            origin = self._artifact_worker_origin(db, binding, cleanup=True)
+            row = db.execute('SELECT direct,worker_origin FROM artifact_owner WHERE digest=? AND store_id=? AND key=? AND owner=?',
+                             (digest, store_id, key, owner)).fetchone()
+            if row is None or not row[0]:
+                return False
+            self._check_artifact_pin_origin(origin, row[1])
+            return True
+
+    def retain_artifact_closure(self, fence, ref, *, owner, operation_id, members, binding=None):
+        """Register a verified typed closure on the original owner and GC ledger."""
+        from dataclasses import asdict
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        from demiflow.execution.contracts.recovery_contract import document, identifier, identity
+        digest, store_id, key = self._artifact_ref_key(ref)
+        identifier(owner)
+        identifier(operation_id)
+        root = document(asdict(ref)).decode()
+        entries = sorted({(part.store_id, part.digest, part.key, part.size_bytes) for part in members})
+        if len(entries) > _MAX_ARTIFACT_OWNERS or (store_id, digest, key, ref.size_bytes) not in entries:
+            raise DataflowError('INVALID_CONTRACT', 'Artifact closure lacks its root or exceeds the owner bound')
+        member_digest = identity(entries)
+
+        with self.execution_guard(fence) as db:
+            origin = self._artifact_worker_origin(db, binding)
+            if origin is not None and not db.execute(
+                    'SELECT 1 FROM runtime_dataflow_staging s JOIN runtime_dataflow_settlements d USING(reservation_id) '
+                    'WHERE s.worker_origin=? AND d.store_id=? AND d.digest=? AND s.publication=?',
+                    (origin, store_id, digest, root)).fetchone():
+                raise DataflowError('FENCED', 'Worker can retain only an original closure it produced')
+            previous = db.execute('SELECT operation_id,root_document,worker_origin,members_digest,member_count,status '
+                'FROM runtime_artifact_closures WHERE store_id=? AND digest=? AND key=? AND owner=?',
+                (store_id, digest, key, owner)).fetchone()
+            expected = (operation_id, root, origin, member_digest, len(entries))
+            if previous is not None:
+                if previous[:5] != expected or previous[5] not in {'registering', 'complete'}:
+                    raise DataflowError('FENCED', 'Artifact closure differs from its original owner or operation')
+                if previous[5] == 'complete':
+                    return
+            else:
+                if db.execute('SELECT 1 FROM runtime_artifact_closures WHERE operation_id=?', (operation_id,)).fetchone():
+                    raise DataflowError('INVALID_CONTRACT', 'Artifact closure operation belongs to another root')
+                if db.execute('SELECT count(*) FROM runtime_artifact_closures').fetchone()[0] >= _MAX_ARTIFACT_OWNERS:
+                    raise DataflowError('BUDGET_EXCEEDED', 'Artifact closure receipt count exceeds the owner bound')
+                db.execute('INSERT INTO runtime_artifact_closures VALUES (?,?,?,?,?,?,?,?,?,\'registering\',NULL)',
+                           (operation_id, store_id, digest, key, owner, root, origin, member_digest, len(entries)))
+
+        for offset in range(0, len(entries), 64):
+            with self.execution_guard(fence) as db:
+                self._artifact_worker_origin(db, binding)
+                status = db.execute('SELECT status FROM runtime_artifact_closures WHERE operation_id=?',
+                                    (operation_id,)).fetchone()[0]
+                if status == 'complete':
+                    return
+                if status != 'registering':
+                    raise DataflowError('FENCED', 'Artifact closure cannot add members after release')
+                for part_store, part_digest, part_key, part_bytes in entries[offset:offset + 64]:
+                    self._require_artifact_not_reclaiming(db, part_store, part_digest)
+                    if db.execute('SELECT bytes FROM runtime_dataflow_objects WHERE store_id=? AND digest=?',
+                                  (part_store, part_digest)).fetchone() != (part_bytes,):
+                        raise DataflowError('CORRUPT_ARTIFACT', 'Artifact closure member lacks its original charge')
+                    db.execute('INSERT OR IGNORE INTO runtime_artifact_closure_members VALUES (?,?,?,?,?)',
+                               (operation_id, part_store, part_digest, part_key, owner))
+                    self._closure_owner(db, part_store, part_digest, part_key, owner)
+                if db.execute('SELECT count(*) FROM artifact_owner').fetchone()[0] > _MAX_ARTIFACT_OWNERS:
+                    raise DataflowError('BUDGET_EXCEEDED', 'Artifact owner pin count exceeds budget')
+
+        with self.execution_guard(fence) as db:
+            self._artifact_worker_origin(db, binding)
+            count = db.execute('SELECT count(*) FROM runtime_artifact_closure_members WHERE operation_id=?',
+                               (operation_id,)).fetchone()[0]
+            if count != len(entries) or not db.execute(
+                    "UPDATE runtime_artifact_closures SET status='complete' WHERE operation_id=? "
+                    "AND status IN ('registering','complete')", (operation_id,)).rowcount:
+                raise DataflowError('UNKNOWN_EFFECT', 'Artifact closure has not completed its original membership')
+
+    def release_artifact_closure(self, fence, ref, *, owner, operation_id, binding=None):
+        """Drop only one completed membership, leaving other roots and pins live."""
+        from dataclasses import asdict
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        from demiflow.execution.contracts.recovery_contract import document, identifier
+        digest, store_id, key = self._artifact_ref_key(ref)
+        identifier(owner)
+        identifier(operation_id)
+        root = document(asdict(ref)).decode()
+        with self.execution_guard(fence) as db:
+            origin = self._artifact_worker_origin(db, binding, cleanup=True)
+            closure = db.execute('SELECT operation_id,root_document,worker_origin,status,release_operation_id '
+                                  'FROM runtime_artifact_closures WHERE store_id=? AND digest=? AND key=? AND owner=?',
+                                  (store_id, digest, key, owner)).fetchone()
+            if closure is None or closure[1] != root:
+                raise DataflowError('FENCED', 'Artifact release lacks the exact original root and owner')
+            self._check_artifact_pin_origin(origin, closure[2])
+            if closure[4] not in (None, operation_id):
+                raise DataflowError('FENCED', 'Artifact release differs from the original operation')
+            if closure[3] == 'released':
+                return
+            if closure[3] == 'registering':
+                raise DataflowError('UNKNOWN_EFFECT', 'Incomplete artifact membership remains held')
+            closure_id = closure[0]
+            if db.execute('SELECT 1 FROM runtime_artifact_closures WHERE release_operation_id=? AND operation_id<>?',
+                          (operation_id, closure_id)).fetchone():
+                raise DataflowError('INVALID_CONTRACT', 'Artifact release operation belongs to another root')
+            db.execute("UPDATE runtime_artifact_closures SET status='releasing',release_operation_id=? WHERE operation_id=?",
+                       (operation_id, closure_id))
+
+        while True:
+            with self.execution_guard(fence) as db:
+                self._artifact_worker_origin(db, binding, cleanup=True)
+                page = db.execute('SELECT digest,store_id,key,owner FROM runtime_artifact_closure_members '
+                                  'WHERE operation_id=? ORDER BY store_id,digest,key LIMIT 64', (closure_id,)).fetchall()
+                if not page:
+                    db.execute("UPDATE runtime_artifact_closures SET status='released' WHERE operation_id=?", (closure_id,))
+                    return
+                for member in page:
+                    db.execute('DELETE FROM runtime_artifact_closure_members WHERE operation_id=? '
+                               'AND digest=? AND store_id=? AND key=? AND owner=?', (closure_id, *member))
+                    db.execute('DELETE FROM artifact_owner WHERE digest=? AND store_id=? AND key=? AND owner=? AND direct=0 '
+                               'AND NOT EXISTS (SELECT 1 FROM runtime_artifact_closure_members '
+                               'WHERE digest=? AND store_id=? AND key=? AND owner=?)', (*member, *member))
 
     def release_materialized_owner(self, ref, *, owner, pin_operation_id):
         """Drop one driver's handle pin after its execution scope has ended.
@@ -958,14 +1178,13 @@ class RunJournal:
         identifier(owner)
         identifier(pin_operation_id)
         with self._transaction() as db:
-            row = db.execute('SELECT operation_id FROM artifact_owner WHERE digest=? AND store_id=? AND key=? AND owner=?',
+            row = db.execute('SELECT operation_id FROM artifact_owner WHERE digest=? AND store_id=? AND key=? AND owner=? AND direct=1',
                 (digest, store_id, key, owner)).fetchone()
             if row is None:
                 return
             if row[0] != pin_operation_id:
                 raise RecoveryContractError('Materialized release does not own the original pin')
-            db.execute('DELETE FROM artifact_owner WHERE digest=? AND store_id=? AND key=? AND owner=? AND operation_id=?',
-                (digest, store_id, key, owner, pin_operation_id))
+            self._release_direct_artifact_pin(db, (digest, store_id, key, owner))
 
     def artifact_owners(self, ref, *, limit, cursor=None):
         """Bounded keyset page of pins for one ref; a failed page raises, never empty."""
@@ -1316,7 +1535,16 @@ class RunJournal:
             raise RecoveryContractError('Durable receipt changed')
         db.execute('INSERT OR IGNORE INTO runtime_receipts VALUES (?,?,?)', (commit_id, sink_id, raw))
 
-    def begin_dataflow_staging(self, fence, reservation_id, store_id, inode, size, *, ceiling):
+    def inspect_dataflow_staging(self, fence, reservation_id, *, binding):
+        with self.execution_guard(fence) as db:
+            origin = self._artifact_worker_origin(db, binding, cleanup=True, program_scratch=True)
+            self._check_staging_worker(db, reservation_id, origin)
+            return db.execute(
+                'SELECT 1 FROM runtime_dataflow_staging WHERE reservation_id=? AND NOT EXISTS '
+                '(SELECT 1 FROM runtime_dataflow_settlements WHERE reservation_id=?)',
+                (reservation_id, reservation_id)).fetchone() is not None
+
+    def begin_dataflow_staging(self, fence, reservation_id, store_id, inode, size, *, ceiling, binding=None):
         """Atomically bind byte admission to an already locked physical owner."""
         from demiflow.execution.contracts.recovery_contract import identifier, RecoveryContractError
         identifier(reservation_id)
@@ -1326,9 +1554,11 @@ class RunJournal:
                 or type(size) is not int or size <= 0):
             raise RecoveryContractError('Invalid staging owner or size')
         with self.execution_guard(fence) as db:
+            origin = self._artifact_worker_origin(db, binding, program_scratch=True)
             old = db.execute('SELECT store_id,device,inode,initial_bytes FROM runtime_dataflow_staging WHERE reservation_id=?', (reservation_id,)).fetchone()
             expected = (store_id, *inode, size)
             if old is not None:
+                self._check_staging_worker(db, reservation_id, origin)
                 if old != expected:
                     raise RecoveryContractError('Staging ownership changed')
                 if db.execute('SELECT 1 FROM runtime_dataflow_settlements WHERE reservation_id=?',
@@ -1338,15 +1568,19 @@ class RunJournal:
             if db.execute("SELECT 1 FROM runtime_reservations WHERE name='artifact_staging_bytes' AND reservation_id=?", (reservation_id,)).fetchone():
                 raise RecoveryContractError('Cannot attach new ownership to a legacy reservation')
             self.reserve_budgets_in_transaction(db, reservation_id, {'artifact_staging_bytes': (size, ceiling)})
-            db.execute('INSERT INTO runtime_dataflow_staging VALUES (?,?,?,?,?,NULL)', (reservation_id, *expected))
+            db.execute('INSERT INTO runtime_dataflow_staging(reservation_id,store_id,device,inode,initial_bytes,publication,worker_origin) '
+                       'VALUES (?,?,?,?,?,NULL,?)', (reservation_id, *expected, origin))
             return size
 
-    def prepare_dataflow_staging(self, fence, reservation_id, ref):
+    def prepare_dataflow_staging(self, fence, reservation_id, ref, *, binding=None):
         """Record the exact future object before the worker may publish it."""
         from dataclasses import asdict
         from demiflow.execution.contracts.recovery_contract import document, RecoveryContractError
         raw = document(asdict(ref)).decode()
         with self.execution_guard(fence) as db:
+            origin = self._artifact_worker_origin(db, binding)
+            self._check_staging_worker(db, reservation_id, origin)
+            self._require_artifact_not_reclaiming(db, ref.store_id, ref.digest)
             row = db.execute('SELECT store_id,publication FROM runtime_dataflow_staging WHERE reservation_id=?', (reservation_id,)).fetchone()
             amount = db.execute("SELECT amount FROM runtime_reservations WHERE name='artifact_staging_bytes' AND reservation_id=?", (reservation_id,)).fetchone()
             if row is None or row[0] != ref.store_id or amount is None or ref.size_bytes > amount[0]:
@@ -1396,7 +1630,7 @@ class RunJournal:
             rows = db.execute('SELECT s.reservation_id,s.store_id,s.device,s.inode,s.publication FROM runtime_dataflow_staging s LEFT JOIN runtime_dataflow_settlements d ON d.reservation_id=s.reservation_id WHERE d.reservation_id IS NULL AND s.reservation_id>? ORDER BY s.reservation_id LIMIT ?', (after, limit)).fetchall()
         return [(r, s, d, i, json.loads(p) if p else None) for r, s, d, i, p in rows]
 
-    def grow_dataflow_staging(self, fence, reservation_id, size, *, ceiling):
+    def grow_dataflow_staging(self, fence, reservation_id, size, *, ceiling, binding=None):
         """Admit an increase before writing, in the same fenced byte ledger.
 
         Retransmission and stale smaller requests do not charge twice. A settled
@@ -1407,6 +1641,8 @@ class RunJournal:
         if any(type(v) is not int or not 0 < v < 2**63 for v in (size, ceiling)):
             raise RecoveryContractError('Invalid staging growth')
         with self.execution_guard(fence) as db:
+            origin = self._artifact_worker_origin(db, binding, program_scratch=True)
+            self._check_staging_worker(db, reservation_id, origin)
             if db.execute('SELECT 1 FROM runtime_dataflow_settlements WHERE reservation_id=?',
                           (reservation_id,)).fetchone():
                 raise RecoveryContractError('Settled staging cannot grow')
@@ -1424,7 +1660,7 @@ class RunJournal:
             self._storage_usage(db)
             return old[0] + delta
 
-    def settle_dataflow_staging(self, fence, reservation_id, ref):
+    def settle_dataflow_staging(self, fence, reservation_id, ref, *, binding=None):
         """Replace the staging maximum with unique durable bytes, atomically.
 
         No refund for an unknown publication: callers release only after deleting
@@ -1435,6 +1671,8 @@ class RunJournal:
         identifier(reservation_id)
         store_id, digest, size = (ref.store_id, ref.digest, ref.size_bytes) if ref is not None else (None, None, 0)
         with self.execution_guard(fence) as db:
+            origin = self._artifact_worker_origin(db, binding, cleanup=True, program_scratch=ref is None)
+            self._check_staging_worker(db, reservation_id, origin)
             old = db.execute('SELECT store_id,digest,bytes,charged FROM runtime_dataflow_settlements WHERE reservation_id=?',
                              (reservation_id,)).fetchone()
             if old:
@@ -1443,6 +1681,7 @@ class RunJournal:
                 return old[3]
             owner = db.execute('SELECT publication FROM runtime_dataflow_staging WHERE reservation_id=?', (reservation_id,)).fetchone()
             if owner is not None and ref is not None:
+                self._require_artifact_not_reclaiming(db, ref.store_id, ref.digest)
                 from dataclasses import asdict
                 if owner[0] is None or json.loads(owner[0]) != asdict(ref):
                     raise RecoveryContractError('Artifact settlement differs from publication intent')

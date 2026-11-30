@@ -571,6 +571,25 @@ class RunArtifactStore:
         self._journal.artifact(ArtifactCommand(operation_id=operation_id, kind="pin", ref=ref,
                                                owner=owner, size_bytes=ref.size_bytes))
 
+    def retain_closure(self, ref: ArtifactRef, *, owner: str):
+        """Acquire all typed material reachable from the original root."""
+        self._check_writer_open()
+        return self._closure_command('retain_closure', ref, owner)
+
+    def release_closure(self, ref: ArtifactRef, *, owner: str):
+        """Release this root's membership through its original owner port."""
+        return self._closure_command('release_closure', ref, owner)
+
+    def _closure_command(self, kind, ref, owner):
+        from dataclasses import asdict
+        from demiflow.execution.contracts.dataflow import ArtifactCommand
+        if self._readonly:
+            raise DataflowError('FENCED', 'Historical artifact store is read-only')
+        identifier(owner)
+        self._object_path(ref)
+        operation_id = identity([kind, asdict(ref), owner, None])
+        return self._journal.artifact(ArtifactCommand(operation_id, kind, ref, owner, 0))
+
     def release(self, ref: ArtifactRef, *, owner: str) -> None:
         if self._readonly:
             raise DataflowError("FENCED", "historical artifact store is read-only")

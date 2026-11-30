@@ -194,6 +194,11 @@ class _EndpointBase:
                 event.work_id, event.assignment_epoch) != self._work_binding:
             if event.work_id is None and event.kind in {'read_configuration', 'check_grant'}:
                 return
+            if event.work_id is None and event.kind == 'artifact' and event.payload is not None:
+                from demiflow.execution.contracts.dataflow_kinds import PROGRAM_SCRATCH_CLEANUP_KINDS
+
+                if event.payload.get('kind') in PROGRAM_SCRATCH_CLEANUP_KINDS:
+                    return  # The original program scratch owner is checked by 15.
             if (event.kind == 'request_share_return' and event.work_id is not None
                     and self._work_binding is not None and event.assignment_epoch < self._work_binding[1]):
                 # The journal still checks the original live grant's work.

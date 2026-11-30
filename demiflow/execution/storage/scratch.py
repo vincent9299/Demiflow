@@ -46,7 +46,8 @@ class KernelScratch:
             slots.__exit__(None,None,None)
 
     def _open(self):
-        self.lease = StagingLease.create(self.owner)
+        original = getattr(self.store._journal, 'program_scratch_identity', lambda: None)()
+        self.lease = StagingLease.create(self.owner, original_program_owner=original)
         try:
             self.reserved = min(65536, self.maximum)
             self.store._journal.artifact(ArtifactCommand(self.operation, 'begin_staging',

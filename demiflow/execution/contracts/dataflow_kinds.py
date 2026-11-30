@@ -44,6 +44,10 @@ from typing import Mapping
 SHUFFLE_ORDER_FIELD = "shuffle_order_version"
 SHUFFLE_ORDER_VERSION = "typed-multiset-v1"
 REQUEST_SHARE_EVENTS = frozenset(('request_share_request', 'request_share_return'))
+ARTIFACT_CLEANUP_KINDS = frozenset(('inspect', 'settle_staging', 'release_staging', 'unpin',
+                                    'release_closure', 'retire_scope'))
+PROGRAM_SCRATCH_WRITE_KINDS = frozenset(('begin_staging', 'grow_staging'))
+PROGRAM_SCRATCH_CLEANUP_KINDS = frozenset(('inspect', 'release_staging'))
 
 TYPED = "typed"
 NATIVE = "native"
