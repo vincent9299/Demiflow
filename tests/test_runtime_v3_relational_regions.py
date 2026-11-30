@@ -48,7 +48,7 @@ def test_region_planner_preserves_legacy_disable_isolation_and_budget():
     ds = build_chain()
     action = RunAction(_CompileContext(), 'region-compile', {})
     request = ActionRequest(kind='take_all', source=ds._source, plan=ds._plan,
-        arguments={}, sink=None, programs=(), provider='local', action=action)
+        arguments={'max_rows': 128, 'max_bytes': 1 << 20}, sink=None, programs=(), provider='local', action=action)
     policy, bounds = resolve_runtime_policy({}, {}, provider='local')
     graph = lower_action(request, bounds=bounds).graph
     stages = partition_stages(graph, policy=policy, bounds=bounds)
