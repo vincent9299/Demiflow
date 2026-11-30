@@ -10,8 +10,8 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
 
 
-@pytest.mark.parametrize('late_cut', [False, True])
-def test_work_finished_exits_without_cancelling_and_respects_a_preceding_cut(late_cut):
+@pytest.mark.parametrize(('late_cut', 'cancel_after_hold'), [(False, False), (True, False), (False, True)])
+def test_work_finished_respects_the_original_cut_and_cancellation(late_cut, cancel_after_hold):
     runner = WorkerGraphRunner.__new__(WorkerGraphRunner)
     runner.e = SimpleNamespace(_work_binding=object(), _cancel_event=threading.Event())
     runner._condition = threading.Condition()
@@ -37,6 +37,8 @@ def test_work_finished_exits_without_cancelling_and_respects_a_preceding_cut(lat
         if late_cut and len(attempts) == 1:
             ready = False
             raise DataflowError('CAPACITY_PENDING', 'The original cut arrived')
+        if cancel_after_hold:
+            runner.e._cancel_event.set()
         return reference
 
     runner._step_ready = step
@@ -48,6 +50,8 @@ def test_work_finished_exits_without_cancelling_and_respects_a_preceding_cut(lat
     expected = [('work_started', None)]
     if late_cut:
         expected.append(('preceding-cut', None))
-    assert events == [*expected, ('work_finished', reference)]
+    if not cancel_after_hold:
+        expected.append(('work_finished', reference))
+    assert events == expected
     assert len(attempts) == (2 if late_cut else 1)
-    assert not runner.e._cancel_event.is_set()
+    assert runner.e._cancel_event.is_set() is cancel_after_hold
