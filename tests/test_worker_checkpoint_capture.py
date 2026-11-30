@@ -459,3 +459,75 @@ def test_nonzero_terminal_boundary_reuses_its_actual_saved_manifest(tmp_path):
         finally:
             view.close()
             live.close()
+
+
+def test_natural_completion_seal_wins_capture_race_without_reentering_business(tmp_path):
+    """The shared condition orders admission; the ref is actual original material."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Condition, Event
+    from demiflow.execution.worker.dataflow_execution import DataflowWorkerExecutor
+    from demiflow.execution.contracts.dataflow_codec import encode_wire
+    from demiflow.execution.contracts.dataflow import WORK_COMPLETION_MEDIA
+    from test_checkpoint_control import case
+    from test_work_completion_contract import completion
+    from test_runtime_v3_artifact_accounting import store_fixture
+
+    command, assignment, work, bounds = case()
+    with store_fixture(tmp_path) as (_, store, _):
+        raw = encode_wire(completion(), type_name='WorkCompletion', bounds=bounds)
+        ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=WORK_COMPLETION_MEDIA)
+        executor = DataflowWorkerExecutor(services=SimpleNamespace(bounds=bounds, store=store,
+            assignment=assignment), mailbox=SimpleNamespace())
+        executor.assignment = assignment
+        executor._work_binding = binding = work, command['assignment_epoch']
+        runner = SimpleNamespace(_condition=Condition(), _inputs_sealed=False,
+            _pending_completion_ref=None, wake=lambda: None)
+        executor._runner = runner
+        replies = []
+        executor._emit_checkpoint_completed = lambda *values: replies.append(values)
+        entered = Event()
+        def request():
+            entered.set()
+            executor._request_checkpoint_capture(command)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with runner._condition:
+                accepted = pool.submit(request)
+                assert entered.wait(1)
+                # Exactly the original completion seal, before any material
+                # exists. The requester cannot race past this condition.
+                runner._inputs_sealed = True
+            accepted.result(timeout=2)
+        assert executor._checkpoint_command is None and not replies
+        assert executor._checkpoint_completion_waiter is not None
+        runner._pending_completion_ref = ref
+        executor._publish_checkpoint_work_completion(binding, ref)
+        assert len(replies) == 1 and replies[0][2] == ref
+        assert executor._checkpoint_completion_waiter is None
+        executor._request_checkpoint_capture(command)
+        assert replies[-1] == replies[0]
+        # The original released-work record answers the same late request;
+        # no live runner or kernel is needed or reopened.
+        executor._checkpoint_completed = None
+        executor._last_released = ((work.work_id, binding[1], ref), None)
+        executor._work_binding = None
+        del executor._runner
+        executor._request_checkpoint_capture(command)
+        assert replies[-1] == replies[0]
+
+
+def test_capture_admitted_before_natural_seal_keeps_original_deadline():
+    from threading import Condition
+    from demiflow.execution.worker.dataflow_execution import DataflowWorkerExecutor
+    from test_checkpoint_control import case
+    command, assignment, work, bounds = case()
+    executor = DataflowWorkerExecutor(services=SimpleNamespace(bounds=bounds, store=SimpleNamespace(),
+        assignment=assignment), mailbox=SimpleNamespace())
+    executor.assignment = assignment
+    executor._work_binding = work, command['assignment_epoch']
+    executor._runner = SimpleNamespace(_condition=Condition(), _inputs_sealed=False,
+        _pending_completion_ref=None, wake=lambda: None)
+    executor._request_checkpoint_capture(command)
+    original = executor._checkpoint_command
+    executor._request_checkpoint_capture({**command, 'deadline_ms': command['deadline_ms']+1000})
+    assert executor._checkpoint_command is original
+    assert executor._checkpoint_completion_waiter is None

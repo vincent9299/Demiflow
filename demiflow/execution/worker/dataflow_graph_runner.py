@@ -910,6 +910,7 @@ class WorkerGraphRunner:
                     if not self.e._cancel_event.is_set():
                         self.e._mark_work_finished(self._work_binding)
                         self._send('work_finished', ref=completion)
+                        self.e._publish_checkpoint_work_completion(self._work_binding, completion)
                     return
                 if not processed:
                     with self._condition:

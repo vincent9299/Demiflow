@@ -91,6 +91,8 @@ class DataflowWorkerExecutor:
         self._transport_dirty = threading.Event()
         self._checkpoint_dirty = threading.Event()
         self._checkpoint_command = None
+        self._checkpoint_completion_waiter = None
+        self._checkpoint_completed = None
         self._checkpoint_handle = None
         self._checkpoint_waiting = False
         self._checkpoint_generation = 0
@@ -744,25 +746,80 @@ class DataflowWorkerExecutor:
         from demiflow.execution.contracts.checkpoint_control import (
             decode_checkpoint_capture_command, validate_checkpoint_capture_owner)
         command = decode_checkpoint_capture_command(value, bounds=self._instance_services.bounds)
+        from dataclasses import replace
+        completed = None
         with self._work_condition:
+            previous = self._checkpoint_completed
+            if previous is not None and previous[0].capture_id == command.capture_id:
+                if replace(command, deadline_ms=previous[0].deadline_ms) != previous[0]:
+                    raise _dataflow_error('FENCED', 'Repeated completed capture changed its original command')
+                completed = previous
+            waiting = self._checkpoint_completion_waiter
+            if waiting is not None and completed is None:
+                if replace(command, deadline_ms=waiting[0].deadline_ms) != waiting[0]:
+                    raise _dataflow_error('CAPACITY_PENDING', 'Original work completion still owes its capture reply')
+                return
             old = self._checkpoint_command
-            if old is not None:
+            if old is not None and completed is None:
                 previous, _ = old
                 # Retries cannot widen the first deadline or replace content.
-                from dataclasses import replace
                 if replace(command, deadline_ms=previous.deadline_ms) != previous:
                     raise _dataflow_error('CAPACITY_PENDING', 'Physical Worker already owns another capture')
                 return
             if self._cancel_event.is_set() or self._closed:
                 raise _dataflow_error('FENCED', 'Physical Worker stopped checkpoint admission')
-            work, epoch = self._work_binding or (None, None)
-            runner = getattr(self, '_runner', None)
-            if work is None or runner is None:
-                raise _dataflow_error('FENCED', 'Capture requires the original active business work')
-            validate_checkpoint_capture_owner(command, assignment=self.assignment,
-                                               work=work, assignment_epoch=epoch)
-            self._checkpoint_command = command, time.monotonic() + command.deadline_ms / 1000
-        runner.wake()
+            if completed is None:
+                original = (command.work_id, command.assignment_epoch)
+                released = self._last_released
+                if released is not None and released[0][:2] == original:
+                    work = command.cut.work_specs.get(command.work_id)
+                    validate_checkpoint_capture_owner(command, assignment=self.assignment,
+                                                       work=work, assignment_epoch=command.assignment_epoch)
+                    completed = command, work, released[0][2]
+                    self._checkpoint_completed = completed
+                else:
+                    work, epoch = self._work_binding or (None, None)
+                    runner = getattr(self, '_runner', None)
+                    if work is None or runner is None:
+                        raise _dataflow_error('FENCED', 'Capture requires its original active or completed work')
+                    validate_checkpoint_capture_owner(command, assignment=self.assignment,
+                                                       work=work, assignment_epoch=epoch)
+                    # Natural completion checks admission and seals input
+                    # under this same condition. Only the winner may fix state.
+                    with runner._condition:
+                        if runner._inputs_sealed:
+                            ref = runner._pending_completion_ref
+                            if ref is None:
+                                self._checkpoint_completion_waiter = command, work
+                            else:
+                                completed = command, work, ref
+                                self._checkpoint_completed = completed
+                        else:
+                            self._checkpoint_command = command, time.monotonic() + command.deadline_ms / 1000
+                    runner.wake()
+        if completed is not None:
+            self._emit_checkpoint_completed(*completed)
+
+    def _emit_checkpoint_completed(self, command, work, ref):
+        from demiflow.execution.contracts.dataflow_codec import artifact_reference_fields
+        self._mailbox.send(self._event('checkpoint_completed',
+            work_binding=(work, command.assignment_epoch),
+            payload=dict(cut_id=command.cut.cut_id, capture_id=command.capture_id,
+                         completion_ref=artifact_reference_fields(ref))))
+
+    def _publish_checkpoint_work_completion(self, binding, ref):
+        """Reply only after original completion material is actually retained."""
+        with self._control_lock:
+            waiting = self._checkpoint_completion_waiter
+            if waiting is None:
+                return
+            command, work = waiting
+            if (work, command.assignment_epoch) != binding:
+                raise _dataflow_error('FENCED', 'Natural completion changed its waiting capture owner')
+            completed = command, work, ref
+            self._checkpoint_completed = completed
+            self._checkpoint_completion_waiter = None
+        self._emit_checkpoint_completed(*completed)
 
     def _capture_checkpoint_at_boundary(self, runner):
         from demiflow.execution.worker.snapshot import capture_snapshot, CheckpointSaver
