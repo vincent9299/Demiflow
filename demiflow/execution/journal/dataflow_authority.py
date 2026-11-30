@@ -977,7 +977,7 @@ class DriverJournalService:
         if identity_doc is None:
             raise DataflowError("UNKNOWN_EFFECT", "sealed configuration is unavailable")
         result = {"limits": identity_doc["limits"], "run_id": identity_doc["run_id"]}
-        if self._request_shares is not None and event is not None:
+        if self._request_shares is not None and event is not None and event.work_id is not None:
             with self._lock:
                 if (event.allocation_id, event.boot_id) in self._worker_request_scopes:
                     scope = self._worker_request_scope(event)
