@@ -956,15 +956,15 @@ class Handler(BaseHTTPRequestHandler):
                         root, query["left"], query["right"]
                     )
                 elif url.path in {'/api/workflows', '/api/workflow-inspect', '/api/workflow-runs', '/api/workflow-run'}:
-                    from demiflow.workbench.workflows import manager as wf_mgr
-                    inv = self.server.inventory()
-                    ceiling = self.server.permission_ceiling()
+                    from demiflow.forge.workflows import manager as wf_mgr
+                    from demiflow.workbench.workflows.resolver import WorkbenchHost
+                    host = WorkbenchHost(registry_path=self.server.registry, inventory=self.server.inventory(),
+                                         permission_ceiling=self.server.permission_ceiling(),
+                                         source_scope=self.server.source_scope)
                     if url.path == '/api/workflows':
-                        value = wf_mgr.list_workflows(root, registry_path=self.server.registry,
-                                                      registry_inventory=inv, permission_ceiling=ceiling)
+                        value = wf_mgr.list_workflows(root, host=host)
                     elif url.path == '/api/workflow-inspect':
-                        value = wf_mgr.inspect_workflow(root, query['path'], registry_path=self.server.registry,
-                                                        registry_inventory=inv, permission_ceiling=ceiling)
+                        value = wf_mgr.inspect_workflow(root, query['path'], host=host)
                     elif url.path == '/api/workflow-runs':
                         value = wf_mgr.list_workflow_runs(
                             root,
@@ -1187,37 +1187,20 @@ class Handler(BaseHTTPRequestHandler):
                     value = project_ops.audit_check(root, kind=request['kind'], expected_policy=request['expected_policy'],
                                                     report_digest=request.get('digest'), authority=authority.bootstrap())
                 elif name in {'workflow-start', 'workflow-cancel', 'workflow-resume', 'workflow-reconcile'}:
-                    from demiflow.workbench.workflows import manager as wf_mgr
-                    inv = self.server.inventory()
-                    ceiling = self.server.permission_ceiling()
+                    from demiflow.forge.workflows import manager as wf_mgr
+                    from demiflow.workbench.workflows.resolver import WorkbenchHost
+                    host = WorkbenchHost(registry_path=self.server.registry, inventory=self.server.inventory(),
+                                         permission_ceiling=self.server.permission_ceiling(),
+                                         source_scope=self.server.source_scope)
                     if name == 'workflow-start':
-                        value = wf_mgr.start_workflow(
-                            root, request['path'],
-                            inputs=request.get('inputs'),
-                            reuse_runs=request.get('reuse_runs'),
-                            registry_path=self.server.registry,
-                            registry_inventory=inv,
-                            source_scope=self.server.source_scope,
-                            permission_ceiling=ceiling,
-                        )
+                        value = wf_mgr.start_workflow(root, request['path'], inputs=request.get('inputs'),
+                                                      reuse_runs=request.get('reuse_runs'), host=host)
                     elif name == 'workflow-cancel':
-                        value = wf_mgr.cancel_workflow_run(
-                            root, request['wf_run_id'],
-                            expected_attempt=request.get('expected_attempt'),
-                            registry_path=self.server.registry,
-                            registry_inventory=inv,
-                            permission_ceiling=ceiling,
-                        )
+                        value = wf_mgr.cancel_workflow_run(root, request['wf_run_id'],
+                                                           expected_attempt=request.get('expected_attempt'), host=host)
                     elif name == 'workflow-resume':
-                        value = wf_mgr.resume_workflow_run(
-                            root, request['wf_run_id'],
-                            from_node=request.get('from_node'),
-                            reuse_runs=request.get('reuse_runs'),
-                            registry_path=self.server.registry,
-                            registry_inventory=inv,
-                            source_scope=self.server.source_scope,
-                            permission_ceiling=ceiling,
-                        )
+                        value = wf_mgr.resume_workflow_run(root, request['wf_run_id'], from_node=request.get('from_node'),
+                                                           reuse_runs=request.get('reuse_runs'), host=host)
                     else:
                         value = wf_mgr.reconcile_workflow_run(root, request['wf_run_id'])
                 else:

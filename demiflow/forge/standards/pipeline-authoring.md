@@ -8,7 +8,7 @@
 
 ### DF-02
 
-**目录角色**：项目标准角色目录为 `flows/`、`operators/`、`prompts/`、`configs/`、`workflows/`。每条 Flow 在 `flows/` 定义一个明确入口并在 `workspace.json` 登记；多管线 DAG 编排声明（`format: "demiflow_workflow_v1"`）放在 `workflows/*.json`（可选在 `workspace.json` 的 `workflows` 列表登记；引用其他项目写对方项目的名称，即对方 `workspace.json` 里的 `name`，重名时用工作区 ID，不写路径）；共享代码算子放在 `operators/`；版本化的 Prompt 或 Agent 定义放在 `prompts/`；Flow 运行参数与业务/部署配置统一放在 `configs/`。业务数据表与默认运行产物统一放在 `data/`（如 `data/<name>.lance`）；可读运行日志放在 `logs/`；Forge 平台内部状态（`.forge/state.json`、SDK 快照、检查报告、运行账本与锁）统一由 `.forge/` 管理（不进 Git，缺失时按当前环境自动重建）。`workspace.json` 仅保留项目可读清单（`name`、`entries` 及可选 `budgets`、`workflows`）。
+**目录角色**：项目标准角色目录为 `flows/`、`operators/`、`prompts/`、`configs/`、`workflows/`。每条 Flow 在 `flows/` 定义一个明确入口并在 `workspace.json` 登记；多管线 DAG 编排声明（`format: "demiflow_workflow_v1"`）放在 `workflows/*.json`（可选在 `workspace.json` 的 `workflows` 列表登记；引用其他项目写对方项目的路径：绝对路径，或相对本项目根目录的路径）；共享代码算子放在 `operators/`；版本化的 Prompt 或 Agent 定义放在 `prompts/`；Flow 运行参数与业务/部署配置统一放在 `configs/`。业务数据表与默认运行产物统一放在 `data/`（如 `data/<name>.lance`）；可读运行日志放在 `logs/`；Forge 平台内部状态（`.forge/state.json`、SDK 快照、检查报告、运行账本与锁）统一由 `.forge/` 管理（不进 Git，缺失时按当前环境自动重建）。`workspace.json` 仅保留项目可读清单（`name`、`entries` 及可选 `budgets`、`workflows`）。
 
 **工作台数据页目录**：`notebooks/` 与 `data_tools/` 属于工作台数据页（Notebook 文档与数据工具），Forge 对其豁免、不作目录检查，但严格禁止依赖：Flow 与算子代码不得以任何方式导入这两个目录中的代码，静态接线也不得读取其中文件；需要共用的逻辑放到 `operators/` 或已声明的 B 类源码包。用户探索与分析 Notebook 保留在 `notebooks/`（保留原有输出）。
 
@@ -146,7 +146,7 @@ CLI、可选 Notebook 和后台使用同一入口、同一份实际参数。参�
 {
   "format": "demiflow_workflow_v1",
   "name": "生成并评测",
-  "projects": {"evaluation": "eval-project"},
+  "projects": {"evaluation": "../eval-project"},
   "inputs": {"scale": {"type": "integer", "default": 2}},
   "concurrency_groups": {"gpu": 1},
   "policy": {"max_parallel": 2, "on_failure": "fail_fast"},
@@ -160,7 +160,7 @@ CLI、可选 Notebook 和后台使用同一入口、同一份实际参数。参�
 }
 ```
 
-`projects` 将别名映射到对方项目的名称（对方 `workspace.json` 里的 `name`，重名时用工作区 ID），不写路径；别名只是节点使用的简称，可以与项目名相同。省略节点的 `project` 表示当前项目。跨项目前可运行 `demiflow forge projects --root .` 核对宿主登记的目标项目和入口。独立 Forge 检查本地声明时会列出待宿主核实的外部项目。输入声明支持 `type`、`required`、`default`、`description`，类型可选 string、integer、number、boolean、object、array、any。用 `{"$input":"scale"}` 引用已声明输入，这个对象只放一个键。
+`projects` 将别名映射到对方项目的路径：绝对路径，或相对本项目根目录的路径，写哪种由用户决定。相对路径随目录布局一起移动，换机器或共享仓库时只要相对位置不变即可使用；绝对路径只在本机有效。路径不能经过符号链接、进入隐藏目录或指向系统目录，解析后必须是一个 Forge 项目（有 `workspace.json`）；编排图与运行记录同时显示对方项目自己的 `name`，便于核对。项目移动后编排会明确报告找不到项目，不会指向别的项目。别名只是节点使用的简称，可以与项目名相同。省略节点的 `project` 表示当前项目。跨项目前可运行 `demiflow forge projects --root .` 查看宿主登记的项目、入口和相对本项目的路径。`demiflow forge check` 只核对路径写法；`demiflow forge workflow validate --root . --path workflows/<name>.json` 还会解析每个项目路径，并报告能否运行。输入声明支持 `type`、`required`、`default`、`description`，类型可选 string、integer、number、boolean、object、array、any。用 `{"$input":"scale"}` 引用已声明输入，这个对象只放一个键。
 
 训练和预测优先按公开 Dataset 契约接线。`Dataset.fit(recipe=TrainingRecipe(...))` 把训练交给项目的 trainer，回调上报各步权重文件。图内用 `checkpoints.select(...).predict(on=holdout)` 选择模型并预测，业务推理由 `PredictorSpec` 描述。拆成多个 Flow 时，通过编排引用训练交付的模型及上游提交的表版本，保留模型身份和数据来源。
 
@@ -174,6 +174,6 @@ CLI、可选 Notebook 和后台使用同一入口、同一份实际参数。参�
 | WF-04 | 目标入口未登记，或参数文件未绑定到该入口 |
 | WF-05 | 宿主实际提交前核验参与项目的运行权限 |
 | WF-06 | 调度时解析上游已提交的表或模型产物，核实名称、版本和文件 |
-| WF-07 | 声明路径或项目引用非法，例如用宿主绝对路径指代外部项目 |
+| WF-07 | 声明路径或项目引用写法非法，例如以 `~` 开头、写成网址、进入隐藏目录或指向系统目录 |
 
-使用 `demiflow forge check --root . --path workflows/demo.json` 检查，统一用 `demiflow forge add workflow --root . --register --path workflows/demo.json` 登记。
+使用 `demiflow forge check --root . --path workflows/demo.json` 检查，统一用 `demiflow forge add workflow --root . --register --path workflows/demo.json` 登记。运行与查看用 `demiflow forge workflow run|status|logs|cancel|resume --root .`，工作台的编排页面操作同一份运行记录。

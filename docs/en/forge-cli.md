@@ -171,6 +171,19 @@ demiflow workbench run show ./experiment RUN_ID
 
 Managed runs put extra requirements on a Flow; when they are not met, `prepare` refuses and says why. For example, writing a Lance table must use `mode="create"` with an explicit `schema` (as the example above does), and the project directory has to lie inside the run partition the deployment allows.
 
+## Running workflows
+
+A multi-pipeline workflow declared in `workflows/*.json` runs with Forge alone; the Workbench is not needed. A workflow names another project by its path: an absolute path, or a path relative to this project's root.
+
+```bash
+demiflow forge workflow validate --root ./my_project --path workflows/eval.json
+demiflow forge workflow run --root ./my_project --path workflows/eval.json --inputs '{"scale": 2}'
+demiflow forge workflow status --root ./my_project WF_RUN_ID
+demiflow forge workflow resume --root ./my_project WF_RUN_ID --from-node eval_candidate
+```
+
+`validate` resolves every project path and reports whether the workflow can run. Other subcommands: `list`, `runs`, `logs`, `cancel`, `reconcile`; the `workflow.*` operations an Agent may call are listed by `demiflow forge workflow tools`. When a project declares dependencies, give its Python with `--python ALIAS=PATH` (`self=...` for this project). Run records live in this project's `.forge/workflow-runs/`, and the Workbench workflow page reads and writes the same records; the Workbench admits only registered projects with run permission.
+
 ## Limits to be aware of
 
 - Forge's check and registration are not a sandbox: code executed directly with Python, bypassing Forge, is not constrained by them.
