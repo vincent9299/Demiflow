@@ -38,6 +38,7 @@ from demiflow.data.plan import LogicalOp
 from demiflow.resources.contracts import ResourceProfile
 
 from .dataflow_errors import DATAFLOW_ERROR_CODES, DataflowError
+from .dataflow_kinds import REQUEST_SHARE_EVENTS
 
 TERMINAL_WORKSPACE = 'demiflow.terminal_workspace.v1'
 
@@ -83,7 +84,7 @@ _EFFECT_STATUSES = frozenset({"absent", "reserved", "sent", "confirmed", "unknow
 JOURNAL_EVENT_KINDS = frozenset({
     "effect", "artifact", "reserve", "read_action", "read_configuration", "check_grant",
     "restrict_recovery", "queue", "native_request",
-})
+}) | REQUEST_SHARE_EVENTS
 _EVENT_KINDS = JOURNAL_EVENT_KINDS | frozenset({
     "ready", "progress", "cut", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait",
 })

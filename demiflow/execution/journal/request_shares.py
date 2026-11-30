@@ -161,7 +161,12 @@ class RequestShareState:
     def fence_sender(self, binding):
         """Stop further grant admission. A disconnected sender is still charged."""
         with self._lock:
-            sender = self._sender(binding, current_work=True)
+            self._check_binding(binding)
+            sender = self._senders.get(binding.sender_id)
+            if sender is None:
+                return
+            if sender.binding != binding:
+                raise _fenced('Cannot fence a request sender from a different binding')
             sender.active = False
             self._clear_waiting(sender)
 

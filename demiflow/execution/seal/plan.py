@@ -834,11 +834,17 @@ def load_worker_programs(assignment: WorkerAssignment, *, store: RunArtifactStor
         cache = None  # Never mutate sys.path/module namespaces in the hosting process.
     programs = _VerifiedPrograms()
     programs.prediction_bindings = {}
+    programs.request_policy_refs = {}
     programs.native_limits = physical.policy.native_limits
     shared_cache = {}
     owned = {occurrence for stage in assignment.stages for occurrence in stage.occurrences}
     for node in graph.nodes:
-        if node.occurrence_id not in owned or node.program_ref is None:
+        if node.occurrence_id not in owned:
+            continue
+        if 'request_policy_ref' in node.kernel.configuration:
+            from demiflow.execution.contracts.request_shares import sealed_request_policy_ref
+            programs.request_policy_refs[node.occurrence_id] = sealed_request_policy_ref(node)
+        if node.program_ref is None:
             continue
         programs[node.occurrence_id] = verify_dataflow_program(
             node.program_ref, expected_pin=pin["programs"][node.occurrence_id],
