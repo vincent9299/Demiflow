@@ -14,15 +14,16 @@ import pytest
 
 from demiflow import data
 from demiflow.execution.action_driver import dataflow as driver
-from demiflow.execution.contracts.dataflow_codec import compute_graph_digest
+from demiflow.execution.contracts.dataflow_codec import compute_graph_digest, worker_rpc_id
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.request_quota_keys import RequestQuotaKeys
 from demiflow.execution.contracts.request_shares import (
     QuotaLimit, RateLimit, RequestIdentity, RequestPolicyDeclaration, RequestResourceDeclaration,
-    RequestShareRequest, RequestShareReturn, ShareWait, encode_worker_request_share, worker_request_operation_id,
+    RequestShareRequest, RequestShareReturn, ShareWait, encode_worker_request_share,
     worker_request_sender_id,
 )
 from demiflow.execution.pipeline.run_context import ExecutionConfig, RunContext
+from demiflow.execution.journal.dataflow_authority import DriverJournalService
 from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
 from demiflow.execution.worker.runtime import WorkerJournalClient
 
@@ -156,12 +157,25 @@ def test_two_local_workers_wake_a_capacity_waiter_only_after_shared_slot_returns
     controls = replace(controls, request_resources={'service': resource})
     acquired, waiting, asked_to_stop, awakened = (threading.Event() for _ in range(4))
     lock = threading.Lock()
-    participants, wakeups = [], []
+    participants, wakeups, work_rpcs = [], [], set()
     identity = RequestIdentity('http-policy', None, None, 'service', None)
     with RunContext.start(tmp_path / 'run', execution=controls, limits={
             'timeout_s': 25, 'cancel_grace_s': 3, 'max_row_bytes': 8192, 'max_batch_bytes': 65536,
     }) as run:
         quota_keys = RequestQuotaKeys(run.ref.run_id, controls.request_bindings)
+        dispatch = DriverJournalService._dispatch_worker_request_share
+
+        def verify_work_rpc(service, event, payload):
+            expected = worker_rpc_id(run_id=event.run_id, action_id=service._action.action_id,
+                attempt=event.attempt, fence=event.fence, allocation_id=event.allocation_id, boot_id=event.boot_id,
+                work_id=event.work_id, assignment_epoch=event.assignment_epoch, kind=event.kind, payload=payload)
+            assert event.schema == 'demiflow.dataflow_event.v4' and event.operation_id == expected
+            assert payload['command']['operation_id'] in ('1', '2', '3')
+            with lock:
+                work_rpcs.add((event.work_id, event.assignment_epoch))
+            return dispatch(service, event, payload)
+
+        monkeypatch.setattr(DriverJournalService, '_dispatch_worker_request_share', verify_work_rpc)
 
         def on_wakeup(operation_id):
             wakeups.append(operation_id)
@@ -202,6 +216,7 @@ def test_two_local_workers_wake_a_capacity_waiter_only_after_shared_slot_returns
         dataset = data.range(20).repartition(2).map(lambda row: row)
         assert sorted(row['id'] for row in dataset.take_all(max_rows=20, max_bytes=256 << 10)) == list(range(20))
         assert len(set(participants)) == 2
+        assert len(work_rpcs) == 2
         assert wakeups == ['1']
         assert not run.request_shares._senders
 
@@ -257,10 +272,8 @@ def test_same_control_connection_still_cannot_authorize_other_occurrence_or_poli
             if client._request_policy_refs and occurrence in client._request_policy_refs:
                 command = _scope_request(client, keys, RequestIdentity('other-policy', None, None, 'service', None), 1)
                 wrong = encode_worker_request_share(command, occurrence_id=occurrence, bounds=self.bounds)
-                outer = worker_request_operation_id(sender_id=command.sender_id, kind='request_share_request',
-                                                    operation_id=command.operation_id)
                 with pytest.raises(DataflowError, match='differs from its sealed occurrence'):
-                    client._request('request_share_request', outer, wrong)
+                    client._request('request_share_request', command.operation_id, wrong)
                 actual = _scope_request(client, keys, RequestIdentity('http-policy', None, None, 'service', None), 1)
                 client.bind_request_share_receiver(lambda _: None)
                 grant, = client.request_quota_shares(occurrence, actual)
@@ -279,7 +292,7 @@ def test_run_configuration_alone_cannot_open_a_worker_request_sender(tmp_path, m
     cfg = replace(_configuration(), workers=1, partitions=1)
     original_push = WorkerGraphRunner._push_node
     attempted = []
-    with pytest.raises(DataflowError, match='no original assigned whole scope'), RunContext.start(
+    with pytest.raises(DataflowError, match='no original assigned work'), RunContext.start(
             tmp_path / 'run', execution=cfg,
             limits={'timeout_s': 20, 'cancel_grace_s': 3, 'max_row_bytes': 8192, 'max_batch_bytes': 65536}) as run:
         keys = RequestQuotaKeys(run.ref.run_id, cfg.request_bindings)
@@ -295,9 +308,8 @@ def test_run_configuration_alone_cannot_open_a_worker_request_sender(tmp_path, m
                 identity = RequestIdentity('http-policy', None, None, 'service', None)
                 demand = {key: limit.rate.starts for key, limit in keys.matching(identity).items()}
                 command = RequestShareRequest(sender, grant['attempt'], '1', identity, 1, demand)
-                outer = worker_request_operation_id(sender_id=sender, kind='request_share_request', operation_id='1')
                 attempted.append(sender)
-                client._request('request_share_request', outer,
+                client._request('request_share_request', command.operation_id,
                     encode_worker_request_share(command, occurrence_id=occurrence, bounds=self.bounds))
             return original_push(self, occurrence, input_port, record)
 

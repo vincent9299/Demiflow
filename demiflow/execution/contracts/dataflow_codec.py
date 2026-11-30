@@ -39,7 +39,7 @@ from demiflow.data.datasink import WriteResult
 from demiflow.resources.contracts import ResourceProfile
 
 from .dataflow import thaw_json as _thaw_json, AggregateState, ArtifactCommand, ArtifactRef, ArtifactReply, Bounds, CapabilityReport, CompletedControl, ControlReply, CreditLease, CutContribution, CutRequest, DataLocation, DataflowGraph, FitJobNode, FitJobStage, ValueEdge, DomainProof, EffectCommand, EffectReply, ExchangeSpec, ExecutionStatus, FiniteScope, GraphEdge, GraphNode, HistoricalBinding, HostDescriptor, InputPort, KernelSpec, NativeJournalCommand, NativeJournalReply, NodeObservation, OperatorDefinition, PhysicalDataflow, ProducerCompletion, QueueBinding, QueueCommand, QueueReply, ReadyWork, Record, BlockPartition, RecoveryImage, ResidencyPlan, RoutedRecord, RuntimePolicy, ScheduleChoice, SealedExecution, SourceCursor, SourceDefinition, SourcePoll, SourceSnapshot, SourceSplit, StageSpec, TerminalDefinition, TerminalResult, WorkerAssignment, WorkerEvent, WorkerLease, WorkerStep, _artifact_key
-from .dataflow import NATIVE_JOURNAL_OPERATIONS, WORKER_PROVIDERS, PartitionWork
+from .dataflow import JOURNAL_EVENT_KINDS, NATIVE_JOURNAL_OPERATIONS, WORKER_PROVIDERS, PartitionWork
 from .dataflow_errors import DATAFLOW_ERROR_CODES, DataflowError
 from .dataflow_kinds import REQUEST_SHARE_EVENTS
 
@@ -666,9 +666,14 @@ def _cross_sourcepoll(p):
 def _cross_workerevent(p):
     if (p["payload"] is not None) == (p["payload_ref"] is not None):
         raise _err("WorkerEvent payload must have exactly one of payload/payload_ref")
-    if p['kind'] in REQUEST_SHARE_EVENTS and (type(p['payload']) is not dict
-            or p['payload'].keys() != {'occurrence_id', 'command'}):
-        raise _err('Worker request share event requires a closed inline command')
+    if p['kind'] in REQUEST_SHARE_EVENTS:
+        if (p['schema'] != 'demiflow.dataflow_event.v4' or type(p['payload']) is not dict
+                or p['payload'].keys() != {'occurrence_id', 'command'}):
+            raise _err('Worker request share event requires an original work and a closed inline command')
+    elif p['schema'] == 'demiflow.dataflow_event.v4' and p['kind'] in JOURNAL_EVENT_KINDS:
+        if type(p['payload']) is not dict or 'operation_id' not in p['payload']:
+            raise _err('Worker journal RPC requires an inline inner operation ID')
+        _validate_field(p['payload']['operation_id'], _I, 'WorkerEvent.inner_operation_id')
     if p["kind"] == "work_started":
         payload = p["payload"]
         if (p["schema"] != "demiflow.dataflow_event.v4" or type(payload) is not dict
@@ -1224,6 +1229,13 @@ def compute_participant_id(stage_id: str, partition_id: str) -> str:
 def compute_whole_work_id(action_id: str, plan_revision: int, stage_id: str, partition_id: str) -> str:
     """Stable logical work identity independent of attempt, host, and boot."""
     return identity(["partition-work-v1", action_id, plan_revision, stage_id, partition_id])
+
+
+def worker_rpc_id(*, run_id, action_id, attempt, fence, allocation_id, boot_id,
+                  work_id, assignment_epoch, kind, payload):
+    """Correlate an authenticated work RPC without changing its inner operation."""
+    return identity(["worker-rpc-v4", run_id, action_id, attempt, fence, allocation_id, boot_id,
+                     work_id, assignment_epoch, kind, payload])
 
 
 def runtime_scope_id(plan_id: str, attempt: int) -> str:
