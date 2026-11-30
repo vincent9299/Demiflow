@@ -170,14 +170,20 @@ class _ExecutionSlots:
                 if wait is not None and (wait[2] is None or time.monotonic() < wait[2]):
                     continue
                 declaration = self._declarations[occurrence]
+                held = sum(value.remaining for value in self._grants.values()
+                           if value.original.declaration_id == declaration)
                 owned = sum(value.remaining for value in self._grants.values()
                             if value.original.declaration_id == declaration and not value.disabled)
                 desired = self._demand.get(occurrence)
                 wanted = desired.desired if desired is not None else self._limits[occurrence].replica
-                additional = min(wanted, self._limits[occurrence].replica) - owned
+                additional = min(wanted - owned, self._limits[occurrence].replica - held)
                 if additional <= 0:
-                    self._waits.pop(occurrence, None)
-                    self._needs.discard(occurrence)
+                    if wanted <= owned:
+                        self._waits.pop(occurrence, None)
+                        self._needs.discard(occurrence)
+                    # Disabled active slots still belong to this holder until
+                    # their real finish and original return ACK. Keep the need
+                    # for that transition; disabling is not a grant refund.
                     continue
                 command = ExecutionShareRequest(declaration, additional, self._next_id(), self._epoch)
                 self._pending = ('execution_share_request', occurrence, command, self._binding)

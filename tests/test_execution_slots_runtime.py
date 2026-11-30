@@ -99,6 +99,29 @@ def test_reclaim_returns_only_disabled_idle_slots_then_real_active_completion():
     assert not owner._grants
 
 
+def test_disabled_active_grant_still_reduces_the_next_physical_request():
+    owner, work = slots(shared=True, replica=2)
+    owner.try_begin(OCCURRENCE)
+    value = grant(owner, request(owner))
+    active = owner.try_begin(OCCURRENCE)
+    owner.receive_reclaim(ExecutionShareReclaim(3, value.grant_id),
+                          work_key=(work.work_id, 11), occurrence_id=OCCURRENCE)
+    returned = request(owner)
+    assert returned[2].idle_slots == 1
+    owner.accept_reply(returned, None)
+    assert owner.try_begin(OCCURRENCE) is None
+    replacement = request(owner)
+    assert replacement[0] == 'execution_share_request' and replacement[2].desired == 1
+    grant(owner, replacement, number='2')
+    second = owner.try_begin(OCCURRENCE)
+    assert second is not None and owner.try_begin(OCCURRENCE) is None
+    owner.finish(active)
+    returned = request(owner)
+    assert returned[2].grant_id == value.grant_id and returned[2].idle_slots == 1
+    owner.accept_reply(returned, None)
+    owner.finish(second)
+
+
 def test_share_wait_needs_exact_original_wakeup_and_a_new_control_sequence():
     owner, work = slots(shared=True)
     owner.try_begin(OCCURRENCE)
