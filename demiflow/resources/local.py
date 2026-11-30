@@ -216,6 +216,20 @@ class LocalResourceProvider:
             return self._observed_exit(allocation_id, reference)
         return self.unit.resolve_evidence(scope_id, allocation_id, reference)
 
+    def owns_running_process(self, scope_id, allocation_id, observation):
+        """Match the physical observation to this controller's original managed child."""
+        process = self._spawned.get(allocation_id)
+        reference = observation.get('evidence_ref')
+        if (observation.get('allocation_id') != allocation_id or observation.get('phase') != 'RUNNING'
+                or observation.get('observation') != 'FRESH' or process is None or process.poll() is not None
+                or type(reference) is not str or not reference.endswith(':process.json')):
+            return False
+        record = self.resolve_evidence(scope_id, allocation_id, reference)
+        identity = record['identity'] if record is not None else None
+        return (identity is not None and identity['pid'] == process.pid
+                and observation.get('provider_uid') == _provider_uid(identity)
+                and _live(process.pid, identity['start']))
+
     def _accept_observed_exit(self, scope_id, allocation_id):
         """Confirm cleanup from the ledger's own release of this unit, if there is one.
 

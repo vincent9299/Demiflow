@@ -38,6 +38,7 @@ class DataflowLocalConnector(LocalControlConnector):
     def __init__(self):
         super().__init__()
         self._bounds_by_allocation = {}
+        self._authenticated_births = {}
 
     def stage(self, allocation_id, launch_spec):
         from demiflow.execution.contracts.dataflow import Bounds
@@ -54,6 +55,27 @@ class DataflowLocalConnector(LocalControlConnector):
             # Inherited close() also calls abort after physical retirement.
             # Do not retain one Bounds object per parked worker generation.
             self._bounds_by_allocation.pop(allocation_id, None)
+            self._authenticated_births.pop(allocation_id, None)
+
+    def verifies_running_observation(self, provider, scope_id, allocation_id, boot_id, observation, *,
+                                     work_authority):
+        """Use the connected process birth before K3 and the authenticated peer afterward."""
+        socket = self.driver_socks.get(allocation_id)
+        if (socket is None or socket.fileno() < 0
+                or not provider.owns_running_process(scope_id, allocation_id, observation)):
+            return False
+        if not work_authority:
+            return True
+        return self._authenticated_births.get(allocation_id) == (boot_id, observation['provider_uid'], socket)
+
+    def confirm_worker_birth(self, provider, scope_id, allocation_id, boot_id, observation):
+        """Record the result of K3 on the same inherited socket and provider birth."""
+        if not self.verifies_running_observation(provider, scope_id, allocation_id, boot_id, observation,
+                                                 work_authority=False):
+            raise DataflowError('FENCED', 'Worker registration has no original managed process evidence')
+        birth = (boot_id, observation['provider_uid'], self.driver_socks[allocation_id])
+        if self._authenticated_births.setdefault(allocation_id, birth) != birth:
+            raise DataflowError('FENCED', 'Local registration changed its original worker birth')
 
     def spawn_payload(self, allocation_id: str) -> dict:
         launch_spec = self._staged[allocation_id]
@@ -516,6 +538,10 @@ class LocalHostEndpoint(_EndpointBase):
         register = self._receive_registration()
         self._model.handle(register, now_ms=int(time.time() * 1000))
         self._activate_assignment(assignment, grant, manifest_ref)
+        confirm = getattr(self._connector, 'confirm_worker_birth', None)
+        if confirm is not None:
+            observation = self._services.resources.state.read_allocation(self._scope_id, self._allocation_id)
+            confirm(self._provider, self._scope_id, self._allocation_id, self._boot_id, observation or {})
 
     def _receive_registration(self):
         from demiflow.execution.hosts.worker_bootstrap import recv_message

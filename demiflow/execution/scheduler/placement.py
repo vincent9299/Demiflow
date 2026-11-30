@@ -278,9 +278,7 @@ class DataflowScheduler:
                     or host_id is not None and lease.host_id != host_id or lease.expires_at_ms <= _now_ms()
                     or work.resident_bytes > self._resident_by_allocation[allocation]):
                 continue
-            observed = self._observation(allocation)
-            if (observed and observed.get('phase') == 'RUNNING' and observed.get('cleanup') != 'CONFIRMED'
-                    and observed.get('boot_id') == lease.boot_id):
+            if self._matches_running_worker(lease, self._observation(allocation), work_authority=True):
                 return lease
         return None
 
@@ -374,6 +372,19 @@ class DataflowScheduler:
             return reader(self.scope_id, allocation_id)
         return next((a for a in self._resources.get(self.scope_id)['allocations']
                      if a['allocation_id'] == allocation_id), None)
+
+    def _matches_running_worker(self, lease, observation, *, work_authority):
+        if (not observation or observation.get('allocation_id') != lease.allocation_id
+                or observation.get('phase') != 'RUNNING' or observation.get('cleanup') == 'CONFIRMED'):
+            return False
+        boot = observation.get('boot_id')
+        if boot is not None:
+            return boot == lease.boot_id
+        provider = self._resources.provider
+        connector = getattr(provider, '_control', None)
+        verify = getattr(connector, 'verifies_running_observation', None)
+        return (verify is not None and verify(provider, self.scope_id, lease.allocation_id, lease.boot_id, observation,
+                                              work_authority=work_authority))
 
     def _apply_launch(self):
         # Each mutation replaces the scope's whole desired plan. Serialize an
@@ -510,8 +521,10 @@ class DataflowScheduler:
                                 "worker did not reach RUNNING: " + phase,
                                 retryable=pending, context={"allocation_id": allocation_id,
                                 "conditions": list((observed or {}).get("conditions") or ())})
-        if observed.get("boot_id") != lease.boot_id or lease.expires_at_ms <= _now_ms():
-            raise DataflowError("FENCED", "provider reported a different worker boot")
+        if not self._matches_running_worker(lease, observed, work_authority=False):
+            raise DataflowError('FENCED', 'Provider has no matching original physical worker evidence')
+        if lease.expires_at_ms <= _now_ms():
+            raise DataflowError('FENCED', 'Physical worker lease expired before placement')
         if time.monotonic() >= deadline:
             raise DataflowError('CAPACITY_PENDING', 'Worker became ready past its admission deadline', retryable=True,
                                 context={'allocation_id': allocation_id})
@@ -548,9 +561,7 @@ class DataflowScheduler:
         if (work.work_id in self._allocation_by_work or work.work_id in self._released_for_phase
                 or any(previous[0] == work.work_id for previous in self._released_works.values())):
             raise DataflowError('FENCED', 'Work already has an assignment or release')
-        observed = self._observation(lease.allocation_id)
-        if (not observed or observed.get('phase') != 'RUNNING' or observed.get('cleanup') == 'CONFIRMED'
-                or observed.get('boot_id') != lease.boot_id):
+        if not self._matches_running_worker(current, self._observation(lease.allocation_id), work_authority=True):
             raise DataflowError('FENCED', 'Work has no current running physical allocation')
         self._assignment_epoch += 1
         if self._assignment_epoch >= 2**63:
