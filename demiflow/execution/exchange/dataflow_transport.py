@@ -113,6 +113,10 @@ def _remaining(deadline):
     return value
 
 
+class _PeerDisconnected(ConnectionError):
+    """An incomplete immutable transport read, never a business retry."""
+
+
 def _read(sock, size):
     # A single admitted backing allocation, without an accumulator/join copy.
     body = bytearray(size)
@@ -120,7 +124,7 @@ def _read(sock, size):
     while offset < size:
         count = sock.recv_into(memoryview(body)[offset:], size - offset)
         if not count:
-            _fail('CORRUPT_ARTIFACT', 'peer closed an incomplete data frame')
+            raise _PeerDisconnected('peer closed an incomplete data frame')
         offset += count
     return body
 
@@ -800,7 +804,7 @@ class PeerBuffers:
             if thread is not None: thread.join(timeout=_remaining(deadline))
         if any(t is not None and t.is_alive() for t in (self._thread, *self._threads)):
             _fail('UNKNOWN_EFFECT', 'transport I/O did not physically exit')
-        for sock, grant, _ in self._outgoing.values():
+        for sock, grant, _, _ in self._outgoing.values():
             sock.close(); grant.__exit__(None, None, None)
         self._outgoing.clear()
         self._close_listeners()
@@ -825,21 +829,21 @@ class PeerBuffers:
         key = (unix, address)
         previous = self._outgoing.pop(key, None)
         if previous is not None:
-            sock, grant, stamp = previous
+            sock, grant, stamp, requests = previous
             readable, _, _ = select.select((sock,), (), (), 0)
-            if time.monotonic() - stamp < .015 and not readable:
+            if requests < MAX_PEER_BATCH and time.monotonic() - stamp < .015 and not readable:
                 sock.settimeout(_remaining(deadline))
-                return key, sock, grant
+                return key, sock, grant, requests
             sock.close(); grant.__exit__(None, None, None)
         while len(self._outgoing) >= 4:
-            _, (sock, grant, _) = self._outgoing.popitem(last=False)
+            _, (sock, grant, _, _) = self._outgoing.popitem(last=False)
             sock.close(); grant.__exit__(None, None, None)
         grant = self._new_grant()
         sock = socket.socket(socket.AF_UNIX if unix else socket.AF_INET, socket.SOCK_STREAM)
         try:
             sock.settimeout(_remaining(deadline)); sock.connect(address)
             if not unix: sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            return key, sock, grant
+            return key, sock, grant, 0
         except BaseException:
             sock.close(); grant.__exit__(None, None, None)
             raise
@@ -850,43 +854,71 @@ class PeerBuffers:
         if not probe and reservation is None: self._authorize(producer, shared=carrier == 'shm')
         address = locator['local' if carrier in ('shm', 'probe') else 'tcp']
         target = address['path'] if carrier in ('shm', 'probe') else (address['host'], address['port'])
-        # The original fixed I/O lane serializes requests on a pooled socket.
+        # A server closes after its bounded request count or idle interval.
+        # Readiness checks cannot eliminate a FIN race; one failed immutable
+        # read may reconnect within this SAME deadline and body reservation.
         with self._network_lock:
-            key, sock, grant = self._connection(target, unix=carrier in ('shm', 'probe'), deadline=deadline)
-            try:
-                request = _json(dict(token=address['token'], reader=endpoint_document(self.endpoint),
-                                     key=locator['key'], carrier=carrier))
-                if len(request) > min(self._bounds.max_control_bytes, 8192):
-                    _fail('BUDGET_EXCEEDED', 'peer request exceeds control budget')
-                sock.sendall(struct.pack('!I', len(request)))
-                sock.sendall(request)
-                if carrier in ('shm', 'probe'):
-                    result = self._receive_fd(sock, locator, reservation=reservation)
-                else:
-                    size = struct.unpack('!Q', _read(sock, 8))[0]
-                    if size != locator['body_bytes']:
-                        _fail('CORRUPT_ARTIFACT', 'peer body differs from declared size')
-                    if reservation is None:
-                        with self._lock: self._reserve_bytes(size + 256)
-                    body = _read(sock, size)
-                    lengths = (size,) if locator['layout'] is None else tuple(b['length'] for b in locator['layout']['buffers'])
-                    offsets, pos = [], 0
-                    for length in lengths: offsets.append(pos); pos += length
-                    views = tuple(memoryview(body)[offset:offset + length].toreadonly() for offset, length in zip(offsets, lengths))
-                    if _hash(locator['layout'], views) != locator['sha256']:
-                        _fail('CORRUPT_ARTIFACT', 'peer body checksum differs from locator')
-                    result = body, views, lambda: None, size + 256
-                self._outgoing[key] = sock, grant, time.monotonic()
-                return result
-            except BaseException:
-                sock.close(); grant.__exit__(None, None, None)
-                raise
+            for attempt in range(2):
+                key, sock, grant, requests = self._connection(target, unix=carrier in ('shm', 'probe'), deadline=deadline)
+                try:
+                    result = self._fetch_body(sock, locator, address=address, carrier=carrier, reservation=reservation)
+                    if requests + 1 >= MAX_PEER_BATCH:
+                        sock.close(); grant.__exit__(None, None, None)
+                    else:
+                        self._outgoing[key] = sock, grant, time.monotonic(), requests + 1
+                    return result
+                except BaseException as error:
+                    sock.close(); grant.__exit__(None, None, None)
+                    disconnected = isinstance(error, _PeerDisconnected) or (
+                        isinstance(error, OSError) and error.errno in
+                        (errno.EPIPE, errno.ECONNRESET, errno.ECONNABORTED, errno.ENOTCONN))
+                    if disconnected and attempt == 0:
+                        _remaining(deadline)
+                        # _fetch_body / _receive_fd have actually released all
+                        # partial owners before a second allocation is allowed.
+                        error.__traceback__ = None
+                        continue
+                    if disconnected:
+                        raise DataflowError('CORRUPT_ARTIFACT', 'peer connection ended before the immutable body completed') from error
+                    raise
+
+    def _fetch_body(self, sock, locator, *, address, carrier, reservation):
+        body, views = None, ()
+        try:
+            request = _json(dict(token=address['token'], reader=endpoint_document(self.endpoint),
+                                 key=locator['key'], carrier=carrier))
+            if len(request) > min(self._bounds.max_control_bytes, 8192):
+                _fail('BUDGET_EXCEEDED', 'peer request exceeds control budget')
+            sock.sendall(struct.pack('!I', len(request)))
+            sock.sendall(request)
+            if carrier in ('shm', 'probe'):
+                return self._receive_fd(sock, locator, reservation=reservation)
+            size = struct.unpack('!Q', _read(sock, 8))[0]
+            if size != locator['body_bytes']:
+                _fail('CORRUPT_ARTIFACT', 'peer body differs from declared size')
+            if reservation is None:
+                with self._lock: self._reserve_bytes(size + 256)
+            body = _read(sock, size)
+            lengths = (size,) if locator['layout'] is None else tuple(b['length'] for b in locator['layout']['buffers'])
+            offsets, pos = [], 0
+            for length in lengths: offsets.append(pos); pos += length
+            views = tuple(memoryview(body)[offset:offset + length].toreadonly() for offset, length in zip(offsets, lengths))
+            if _hash(locator['layout'], views) != locator['sha256']:
+                _fail('CORRUPT_ARTIFACT', 'peer body checksum differs from locator')
+            return body, views, lambda: None, size + 256
+        except BaseException:
+            # Do not retain failed allocations in the exception traceback while
+            # the bounded reconnect allocates a replacement body.
+            views = (); body = None
+            raise
 
     def _receive_fd(self, sock, locator, *, reservation=None):
         grant = self._new_grant()
         descriptors, mapping = [], None
         try:
             header, ancillary, flags, _ = sock.recvmsg(4, socket.CMSG_SPACE(4 * 4))
+            if not header and not ancillary:
+                raise _PeerDisconnected('peer closed before the original shared descriptor')
             for level, kind, data in ancillary:
                 if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
                     values = array.array('i')

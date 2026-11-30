@@ -291,3 +291,79 @@ def test_receive_window_keeps_budget_and_pair_until_borrow_install(bounds,monkey
     result.pop().close();assert b.drain_releases()==1
     assert b.retire_peer(a.endpoint.identity)
     a.release(locator['key']);a.close();b.close()
+
+
+def _tcp_many_process_reader(connection, bounds, producer):
+    reader = PeerBuffers(bounds=bounds, endpoint=endpoint('tcp-child', process='child-' + str(os.getpid())))
+    try:
+        reader.bind_peer(producer, shared_allowed=False)
+        connection.send(reader.endpoint)
+        locator = connection.recv()
+        for _ in range(1000):
+            body = read_peer(locator, bounds=bounds, receiver=reader.endpoint, transport=reader,
+                             deadline_ms=2000, on_released=lambda: None)
+            assert bytes(body.body) == b'original immutable payload'
+            body.close()
+            assert reader.drain_releases() == 1
+        connection.send(('ok', len(reader._outgoing), reader.retained_bytes))
+    except BaseException as error:
+        connection.send(('failed', type(error).__name__, str(error)))
+        raise
+    finally:
+        reader.close(deadline_ms=2000)
+        connection.close()
+
+
+def test_actual_spawned_tcp_reader_crosses_one_thousand_pooled_request_boundaries(bounds):
+    import multiprocessing
+    producer = PeerBuffers(bounds=bounds, endpoint=endpoint('tcp-parent', process='parent-' + str(os.getpid())))
+    context = multiprocessing.get_context('spawn')
+    parent, child = context.Pipe()
+    process = context.Process(target=_tcp_many_process_reader, args=(child, bounds, producer.endpoint))
+    process.start(); child.close()
+    try:
+        assert parent.poll(10)
+        receiver = parent.recv()
+        producer.bind_peer(receiver, shared_allowed=False)
+        raw = b'original immutable payload'
+        locator = producer.put(raw, format='record_frames', row_count=1, encoded_bytes=len(raw),
+                               carriers=('tcp',), deadline_ms=500)
+        parent.send(locator)
+        assert parent.poll(20)
+        result = parent.recv()
+        assert result[0] == 'ok', result
+        assert result[1] <= 1 and result[2] == 0
+        process.join(5)
+        assert process.exitcode == 0
+        producer.release(locator['key'])
+    finally:
+        if process.is_alive():
+            process.terminate(); process.join(5)
+        parent.close(); producer.close(deadline_ms=2000)
+
+
+def test_idle_fin_race_retries_only_same_body_once_and_releases_connection_grants(bounds, monkeypatch):
+    from demiflow.execution.exchange import dataflow_transport as module
+    a, b = pair(bounds, same_process=False)
+    raw = b'original immutable payload'
+    locator = a.put(raw, format='record_frames', row_count=1, encoded_bytes=len(raw), carriers=('tcp',), deadline_ms=500)
+    real = b._fetch_body
+    calls = []
+    def broken_once(sock, original, **kwargs):
+        calls.append(original['key'])
+        if len(calls) == 1:
+            raise ConnectionResetError(104, 'injected idle FIN race')
+        return real(sock, original, **kwargs)
+    monkeypatch.setattr(b, '_fetch_body', broken_once)
+    result = read_peer(locator, bounds=bounds, receiver=b.endpoint, transport=b,
+                       deadline_ms=500, on_released=lambda: None)
+    assert bytes(result.body) == raw and calls == [locator['key']] * 2
+    result.close(); assert b.drain_releases() == 1
+    def always_broken(sock, original, **kwargs):
+        calls.append(original['key'])
+        raise ConnectionResetError(104, 'injected permanent disconnect')
+    monkeypatch.setattr(b, '_fetch_body', always_broken)
+    with pytest.raises(DataflowError, match='immutable body completed'):
+        read_peer(locator, bounds=bounds, receiver=b.endpoint, transport=b, deadline_ms=500, on_released=lambda: None)
+    assert len(calls) == 4 and not b._outgoing and not b._receiving
+    a.release(locator['key']); a.close(); b.close()
