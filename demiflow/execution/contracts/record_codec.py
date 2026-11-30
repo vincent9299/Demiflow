@@ -566,6 +566,81 @@ def line_limit(bounds):
     return min(2 * document_limit(bounds) + bounds.max_control_bytes + 32,
                bounds.max_resident_bytes)
 
+
+def frame_storage_bound(record_count, payload_bytes, *, bounds,
+                        metadata_bytes=None, outer_metadata_bytes=None):
+    """Upper bytes of the existing JSONL frames, without encoding business data.
+
+    ``payload_bytes`` is the cumulative typed-payload bound, not native backing
+    bytes. The two metadata limits are per row and must be proved by the owner
+    of that row's closed source-position/ref fields. Omission uses the actual
+    codec's control ceiling. The document's quotes/backslashes can each gain
+    one byte in frame_parts; no compression or JSON size multiplier is guessed.
+    """
+    for name, value in (('record_count', record_count), ('payload_bytes', payload_bytes)):
+        if type(value) is not int or value < 0:
+            _fail('INVALID_CONTRACT', name + ' requires a nonnegative integer')
+    metadata_bytes = bounds.max_control_bytes if metadata_bytes is None else metadata_bytes
+    outer_metadata_bytes = bounds.max_control_bytes if outer_metadata_bytes is None else outer_metadata_bytes
+    for value in (metadata_bytes, outer_metadata_bytes):
+        if type(value) is not int or not 0 <= value <= bounds.max_control_bytes:
+            _fail('INVALID_CONTRACT', 'frame metadata bound exceeds the original control limit')
+    if not record_count:
+        if payload_bytes:
+            _fail('INVALID_CONTRACT', 'empty frames cannot contain payload bytes')
+        return 0
+    payload_bytes = min(payload_bytes, record_count * bounds.max_row_bytes)
+    # frame_parts: prefix + escaped document + '\",' + metadata without '{'
+    # + newline. The document's null payload placeholder is not subtracted.
+    framing = len(b'{"document":"') + 2 - 1 + 1
+    return min(record_count * line_limit(bounds),
+               2 * (payload_bytes + record_count * metadata_bytes)
+               + record_count * (outer_metadata_bytes + framing))
+
+
+def json_metadata_memory_bound(encoded_bytes):
+    """Structural upper bound for _json_shape's resident metadata charge.
+
+    Every visited node and every map key consumes at least one encoded byte.
+    Map/list headers and entry charges below are the constants used by
+    _json_shape itself; Unicode bodies occupy at most four bytes per encoded
+    byte. This is a format bound, not a typical expansion estimate.
+    """
+    if type(encoded_bytes) is not int or encoded_bytes < 0:
+        _fail('INVALID_CONTRACT', 'metadata size requires a nonnegative integer')
+    if not encoded_bytes:
+        return 0
+    nodes = min(_MAX_NODES, encoded_bytes)
+    key_header = sys.getsizeof('\U0010ffff')
+    return nodes * (256 + 32 + key_header) + 4 * encoded_bytes
+
+
+def frozen_payload_memory_bound(payload_bytes):
+    """Return (native, typed-tree) bounds for an independently frozen row.
+
+    Each typed value occupies at least the 12-byte null descriptor. Frozen
+    mappings/lists are freshly built and NumPy values are detached by
+    freeze_array, so a caller cannot smuggle a large deleted dict or parent
+    ndarray through this proof. BufferRowRef/shared Arrow parents are outside
+    this helper: their original full backing needs its own owner proof.
+    """
+    if type(payload_bytes) is not int or payload_bytes < 0:
+        _fail('INVALID_CONTRACT', 'payload size requires a nonnegative integer')
+    if not payload_bytes:
+        return 0, 0
+    nodes = min(_MAX_NODES, payload_bytes // 12 + 1)
+    # A primitive array has <=32 dimensions. Include a pointer-sized pair of
+    # shape/stride objects per dimension, in addition to the object shell.
+    # Fresh frozen-set tables have <8 slots per member at 16 bytes per slot;
+    # map keys and container pointers are separate entries in this sum.
+    shell = max(sys.getsizeof(frozenset()), sys.getsizeof({}),
+                sys.getsizeof(memoryview(b'')) + 64 * sys.getsizeof(0))
+    native = nodes * (shell + 128 + sys.getsizeof('\U0010ffff')) + 4 * payload_bytes
+    # _typed_shape: 256/node, <=64/container, <=16/entry, <=80/map
+    # entry, <=64/set entry; array/base64 bodies add at most 2*payload.
+    tree = nodes * (256 + 64 + 16 + 80 + 64) + 2 * payload_bytes
+    return native, tree
+
 _JSON_STRING_ESCAPE = re.compile(r'["\\\x00-\x1f]')
 
 def _string_size(value):
