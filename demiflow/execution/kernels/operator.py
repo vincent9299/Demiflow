@@ -535,6 +535,7 @@ class OperatorKernel:
         self._batch_deadline = None
         self._batch_ordinal = 0
         self._batch_membership = None
+        self._fixed_write_batch = spec.configuration.get('completion_barrier') == 'ordered_fixed_write'
         self._max_batch = int(spec.configuration.get("batch_size") or spec.configuration.get("max_batch") or spec.configuration.get("default_batch_size") or 256)
         self._groups: dict[str, list[dict[str, Any]]] = {}
         self._group_base: dict[str, dict[str, Any]] = {}
@@ -657,7 +658,7 @@ class OperatorKernel:
                                                   clock=self.observations.busy)
             from demiflow.execution.contracts.dataflow_kinds import NATIVE_BATCH_KINDS as KINDS
             from demiflow.execution.kernels.batch_membership import NativeBatchMembership
-            if self._spec.kind in KINDS:
+            if self._spec.kind in KINDS or self._fixed_write_batch:
                 self._batch_membership = NativeBatchMembership(self._services,self._occurrence,self._partition_id)
             if self._image is not None:
                 self._apply_image(self._image)
@@ -983,7 +984,7 @@ class OperatorKernel:
                 yield from self._emit(self._calls.submit(lambda slot: preserve_block(invoke_unary(self._spec, record,
                     instance=self._slot_instance(slot), services=self._services, schemas=self._schemas,
                     observe=self.observations.observe), record.block_partition), scope=self._call_scope, input=record))
-        elif kind in _BATCH_INSTANCE_KINDS:
+        elif kind in _BATCH_INSTANCE_KINDS or self._fixed_write_batch:
             yield from self._push_batch(record)
         elif kind in _STREAM_GROUP_KINDS:
             yield from self._emit(self._push_stream_group(record))
@@ -1095,12 +1096,14 @@ class OperatorKernel:
             yield from self._invoke_batch(batch)
 
     def _invoke_batch(self, batch):
+        ordinal = self._batch_ordinal
         if self._batch_membership is not None:
-            self._batch_membership.bind(self._batch_ordinal,batch)
+            self._batch_membership.bind(ordinal,batch)
         self._batch_ordinal += 1
         if self._calls is None:
             yield from self._emit(preserve_block(invoke_batch(self._spec, batch,
-                instance=self._slot_instance(0), services=self._services, schemas=self._schemas,
+                instance=None if self._fixed_write_batch else self._slot_instance(0),
+                services=self._services, schemas=self._schemas, ordinal=ordinal,
                 observe=self.observations.observe, observe_dead=self.observations.dead_batch), batch[0].block_partition))
         else:
             yield from self._emit(self._calls.submit(lambda slot: preserve_block(invoke_batch(self._spec, batch,
@@ -1214,7 +1217,7 @@ class OperatorKernel:
                 raise _err('INCOMPATIBLE_HISTORY', 'finite replay ended before the committed output frontier')
             self._finish_cursor = None
             return
-        if kind in _BATCH_INSTANCE_KINDS:
+        if kind in _BATCH_INSTANCE_KINDS or self._fixed_write_batch:
             if self._batch_membership is not None:
                 yield from self._drain_replay_batches()
                 if self._batch_membership.expected(self._batch_ordinal) is not None:
@@ -1240,6 +1243,9 @@ class OperatorKernel:
             # real EOI; this creates only the passive driver RPC proxy.
             instance = self._slot_instance(0)
             instance.finish(instance.native_call_ordinal)
+        if self._fixed_write_batch:
+            from demiflow.execution.outputs.write_operator import submit_write_batch
+            submit_write_batch(self._spec, (), services=self._services, ordinal=self._batch_ordinal, finish=True)
 
     @property
     def retained_resident_bytes(self) -> int:

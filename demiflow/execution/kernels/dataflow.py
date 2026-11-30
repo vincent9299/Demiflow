@@ -489,14 +489,20 @@ def invoke_batch(
     spec: KernelSpec,
     records: tuple[Record, ...],
     *,
-    instance: CallableInstance,
+    instance: CallableInstance | None,
     services: RuntimeServices,
     schemas=None,
     observe=None,
     observe_dead=None,
+    ordinal=None,
 ) -> Iterator[Record]:
     """K003: map_batches (format/zero-copy) and batch_map (max_batch) semantics."""
     _check_stop(services)
+    if spec.configuration.get('completion_barrier') == 'ordered_fixed_write':
+        from demiflow.execution.outputs.write_operator import submit_write_batch
+        submit_write_batch(spec, records, services=services, ordinal=ordinal)
+        yield from records
+        return
     kind = spec.kind
     cfg = spec.configuration
     from demiflow.execution.contracts.dataflow import MAX_RECORD_MATERIAL_REFS, validate_record_material_refs

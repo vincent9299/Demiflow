@@ -154,6 +154,7 @@ COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     _key('lance_key_source', 'capture', _text, 'the key-only source occurrence an exclude_keys node reads its left side from'),
     _key('payload_columns', 'capture', _sequence, 'the columns the excluded side originally selected'),
     _key('default_batch_size', 'capture', _count, 'map_batches batch size taken from the executor when none is declared; rows'),
+    _key('batch_size', 'capture', _count, 'fixed write batch size taken from the executor; rows'),
     _key('task_load_bytes', 'seal', _count, 'peak input buffer bytes for private task program loading'),
     _key('task_batch_rows', 'capture', _count, 'rows per task of a task-scoped kernel; from the executor, else 8192'),
     _key('task_group', 'capture', _text, 'the task group a kernel runs in; a kernel either starts one or joins its producer'),
@@ -173,7 +174,7 @@ COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     _key('integer_aggregate_blocks', 'budget', _flag, 'allow the sealed builtin reducer to combine exact integer rows'),
     _key('aggregate_batch_rows', 'capture', _count, 'largest integer fold block permitted by the captured input batch ceilings'),
     _key('terminal_memory', 'budget', _terminal_memory, 'terminal index and payload windows, or one bounded workspace; bytes'),
-    _key('completion_barrier', 'lowering', lambda value: value == 'authenticated_finite_input',
+    _key('completion_barrier', 'lowering', lambda value: value in ('authenticated_finite_input', 'ordered_fixed_write'),
          'the effect requires an authenticated complete finite input'),
     _key('target_kind', 'lowering', _text, 'the passive native target carrier'),
     _key('publication_workspace', 'budget', _publication, 'resident window of a native publication; bytes'),
@@ -313,7 +314,7 @@ def _admitted(node) -> frozenset | None:
     if kind == 'AggregateOp':
         keys |= {'aggregate_names', 'integer_aggregate_blocks', 'aggregate_batch_rows'}
     if kind == 'WriteOp':
-        keys |= {'completion_barrier', 'target_kind', 'publication_workspace'}
+        keys |= {'completion_barrier', 'target_kind', 'publication_workspace', 'batch_size'}
     if kind == 'RandomShuffleOp':
         keys |= {'shuffle_order_version'}
     if kind in TASK_KINDS:

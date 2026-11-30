@@ -656,12 +656,12 @@ class DataflowExecution:
             hosts=self._services.hosts, bounds=self._bounds, policy=live_policy,
             scope_id=runtime_scope_id(physical.plan_id, self._attempt()))
         self._checkpoint = DataflowCheckpointCoordinator(self._action, physical, store=self._store)
-        barriers = tuple(node for node in graph.nodes
-                         if node.kernel.configuration.get('completion_barrier') == 'authenticated_finite_input')
+        barriers = tuple(node for node in graph.nodes if 'completion_barrier' in node.kernel.configuration)
+        self._graph_write = None
         if barriers:
             from demiflow.execution.outputs.write_operator import GraphWriteService
-            writer = GraphWriteService(self, barriers, publication_bytes=publication_reservation.bytes)
-            self._services.journal_service.bind_graph_write(writer)
+            self._graph_write = GraphWriteService(self, barriers, publication_bytes=publication_reservation.bytes)
+            self._services.journal_service.bind_graph_write(self._graph_write)
         if graph.jobs:
             from .fit import FitDependencies
             self._fit = FitDependencies(action=self._action, services=self._services, graph=graph,
@@ -761,6 +761,8 @@ class DataflowExecution:
             queue_owned_recovery = queue_owned_recovery or self._stream_lance.can_recover_without_cut()
         self._restore_image = self._verified_completed_image or (self._checkpoint.recover(sinks=self._sinks)
             if self._action.replaying and not queue_owned_recovery else None)
+        if self._graph_write is not None:
+            self._graph_write.verify_recovery(self._restore_image)
         if self._restore_image is not None:
             from demiflow.execution.journal.dataflow_operator_observations import restore_operator_observations, restore_node_metrics
             restore_operator_observations(self, self._restore_image)
@@ -1376,6 +1378,8 @@ class DataflowExecution:
                 spec = next(x for x in self._physical.exchanges if x.edge_id == payload["edge_id"])
                 if payload["producer_partition"] not in lease.partition_ids:
                     raise DataflowError("FENCED", "EOI producer differs from allocation")
+                if self._graph_write is not None:
+                    self._graph_write.observe_eoi(spec, payload['producer_partition'])
                 for target, command in self._exchange.relay_edge_eoi(payload, spec, self._by_partition,
                         parking=self._durable_residency is not None):
                     self._idle.discard(target._allocation_id)

@@ -268,7 +268,10 @@ def compile_write(operation, *, program_ref, bounds):
     from .dataflow_budget import payload_workspace
 
     config = graph_write_configuration(operation)
-    config['completion_barrier'] = 'authenticated_finite_input'
+    batch = operation.commit_scope == 'batch'
+    config['completion_barrier'] = 'ordered_fixed_write' if batch else 'authenticated_finite_input'
+    if batch:
+        config['batch_size'] = 256
     resident = payload_workspace(bounds) + bounds.max_batch_bytes
     if config['target_kind'] == 'lance_schema_merge':
         from demiflow.lance.schema_merge import SCHEMA_MERGE_RSS
@@ -280,7 +283,8 @@ def compile_write(operation, *, program_ref, bounds):
     config[FIELD] = {'schema': PHASE_SCHEMA,
                      'resident_bytes': resident}
     return KernelSpec(kind='WriteOp', implementation_ref=program_ref, configuration=config,
-                      inputs=(_input_port('main', 'WriteOp'),), state='none', effect='journaled',
+                      inputs=(InputPort(name='main', requirement='incremental', ordering='global', schema_ref=None)
+                              if batch else _input_port('main', 'WriteOp'),), state='none', effect='journaled',
                       resource_role='cpu', profile=default_profile(operation, bounds=bounds),
                       output_bound_bytes=bounds.max_row_bytes, mergeable=False)
 
@@ -814,6 +818,9 @@ class _Capture:
                 if default_batch is not None:
                     kernel = replace(kernel, configuration={**dict(kernel.configuration),
                         'default_batch_size': int(default_batch)})
+            if kernel.configuration.get('completion_barrier') == 'ordered_fixed_write':
+                kernel = replace(kernel, configuration={**_plain(kernel.configuration),
+                    'batch_size': int(self.defaults.map_batch_size or kernel.configuration['batch_size'])})
             if kernel.kind == 'RandomShuffleOp' and kernel.configuration.get('num_blocks') is None:
                 partitions = self.defaults.partitions
                 if partitions is not None:
@@ -951,7 +958,7 @@ def has_required_completion(source, plan):
         if key in seen:
             continue
         seen.add(key)
-        if any(type(op) is ops.WriteOp for op in plan.operations):
+        if any(type(op) is ops.WriteOp and op.commit_scope == 'whole' for op in plan.operations):
             return True
         if type(source) is UnionSource:
             pending.extend((part.source, part.plan) for part in source.inputs)
@@ -965,8 +972,9 @@ def has_required_completion(source, plan):
 def _lower_request(request: ActionRequest) -> ActionRequest:
     """Zero-row take terminals become an explicit literal_empty zero-read plan."""
     if request.kind == "take" and request.arguments.get("limit") == 0:
-        if any(type(op) is ops.WriteOp for op in request.plan.operations):
-            last = max(index for index, op in enumerate(request.plan.operations) if type(op) is ops.WriteOp)
+        if any(type(op) is ops.WriteOp and op.commit_scope == 'whole' for op in request.plan.operations):
+            last = max(index for index, op in enumerate(request.plan.operations)
+                       if type(op) is ops.WriteOp and op.commit_scope == 'whole')
             return replace(request, plan=LogicalPlan(request.plan.operations[:last + 1]))
         if not has_required_completion(request.source, request.plan):
             return replace(request, source=ItemsSource(()), plan=LogicalPlan())
@@ -991,10 +999,9 @@ def capture_graph(request: ActionRequest, *, bounds: Bounds, inputs=None, on_com
         inputs = compile_inputs(request)
     capture = _Capture(request, bounds, inputs)
     producer = capture.capture_chain(request.source, request.plan, ())
-    barriers = tuple(node for node in capture.nodes
-                     if node.kernel.configuration.get('completion_barrier') == 'authenticated_finite_input')
+    barriers = tuple(node for node in capture.nodes if 'completion_barrier' in node.kernel.configuration)
     if len(barriers) > 1 or barriers and not any(type(op) is ops.WriteOp for op in request.plan.operations):
-        raise _error('UNSUPPORTED_CAPABILITY', 'Whole graph write requires one target on the consumed Dataset path')
+        raise _error('UNSUPPORTED_CAPABILITY', 'Graph write requires one target on the consumed Dataset path')
     captured_terminal = producer if _explain else capture.capture_terminal(producer)
     from .dataflow_configuration import report_configuration_stage
     def report_stage(stage):

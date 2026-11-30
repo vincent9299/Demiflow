@@ -6,7 +6,8 @@ from demiflow.execution.contracts.dataflow import ArtifactRef, NativeJournalComm
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import SourcePosition, UnresolvedCommit, document, identity
 
-_SCHEMA = 'demiflow.write.v1'
+WRITE_SCHEMA = 'demiflow.write.v1'
+_SCHEMA = WRITE_SCHEMA
 _FIELDS = {'schema', 'scope', 'work_id', 'partition', 'invocation', 'ordinal', 'manifest', 'eoi'}
 
 
@@ -14,27 +15,48 @@ def whole_work_id(plan_id, stage_id, partition):
     return identity(['demiflow.whole-write-work.v1', plan_id, stage_id, partition])
 
 
-def _invocation(occurrence, work_id):
-    return identity([_SCHEMA, occurrence, work_id, 0])
+def _invocation(occurrence, work_id, ordinal):
+    return identity([_SCHEMA, occurrence, work_id, ordinal])
+
+
+def write_scope_id(action, occurrence, work_id, ordinal):
+    return identity([_SCHEMA, action, occurrence, _invocation(occurrence, work_id, ordinal)])
+
+
+def submit_write_batch(spec, records, *, services, ordinal, finish=False):
+    from .write_batches import spool_batch
+
+    if type(ordinal) is not int or ordinal < 0 or spec.configuration['commit_scope'] != 'batch':
+        raise DataflowError('INVALID_CONTRACT', 'Graph write invocation differs from its fixed batch scope')
+    if (not records) != finish:
+        raise DataflowError('INVALID_CONTRACT', 'Only the admitted input finish may submit an empty batch')
+    manifest = spool_batch(records, services=services, finish=finish)
+    return _submit_write(spec, manifest, services=services, ordinal=ordinal, scope='batch')
 
 
 def submit_write(spec, manifest, *, services, ordinal):
     """Request publication after the kernel has authenticated its whole input."""
+    if ordinal != 0 or spec.configuration['commit_scope'] != 'whole':
+        raise DataflowError('INVALID_CONTRACT', 'Graph write invocation differs from its whole scope')
+    return _submit_write(spec, manifest, services=services, ordinal=ordinal, scope='whole')
+
+
+def _submit_write(spec, manifest, *, services, ordinal, scope):
     from demiflow.operator_llm.journal import request_key
 
     assignment = services.assignment
     lease = assignment.lease
     partition, = lease.partition_ids
     work = whole_work_id(assignment.plan_id, lease.stage_id, partition)
+    if scope == 'batch':
+        work = getattr(services.journal, 'active_work_id', None) or work
     occurrence = spec.configuration['occurrence_id']
-    invocation = _invocation(occurrence, work)
-    if ordinal != 0 or spec.configuration['commit_scope'] != 'whole':
-        raise DataflowError('INVALID_CONTRACT', 'Graph write invocation differs from its whole scope')
-    body = dict(schema=_SCHEMA, scope='whole', work_id=work, partition=partition,
-                invocation=invocation, ordinal=ordinal, manifest=asdict(manifest), eoi=True)
+    invocation = _invocation(occurrence, work, ordinal)
+    body = dict(schema=_SCHEMA, scope=scope, work_id=work, partition=partition,
+                invocation=invocation, ordinal=ordinal, manifest=asdict(manifest), eoi=scope == 'whole')
     raw = document(body, services.bounds.max_control_bytes)
     ref = services.store.put(iter((raw,)), max_bytes=len(raw), media_type='application/json')
-    operation = identity([_SCHEMA, assignment.action_id, occurrence, invocation])
+    operation = write_scope_id(assignment.action_id, occurrence, work, ordinal)
     reply = services.journal.native_request(NativeJournalCommand(operation, 'write',
         assignment.action_id, occurrence, request_key(body), ref, None, None, {}))
     value = thaw_json(reply.value)
@@ -56,6 +78,7 @@ class GraphWriteService:
                               max_resident_bytes=publication_bytes)
         self._lock = Lock()
         self._targets = {}
+        self._batches = {}
         graph = execution._graph
         physical = execution._physical
         for node in nodes:
@@ -65,6 +88,14 @@ class GraphWriteService:
                 raise DataflowError('INVALID_CONTRACT', 'Whole write requires one sealed input and one writer')
             edges = [spec for spec in physical.exchanges if spec.edge_id == incoming[0].edge_id]
             stage = hosts[0]
+            if node.kernel.configuration['commit_scope'] == 'batch':
+                if (len(edges) != 1 or edges[0].mode not in {'memory_incremental', 'durable_incremental'}
+                        or len(edges[0].producer_partitions) != 1 or incoming[0].producer in stage.occurrences):
+                    raise DataflowError('UNSUPPORTED_CAPABILITY', 'Batch graph write requires one ordered input stream')
+                from .write_batches import GraphWriteBatches
+                self._targets[node.occurrence_id] = (node, stage, edges[0], None)
+                self._batches[node.occurrence_id] = GraphWriteBatches(self, node, stage, edges[0])
+                continue
             if (len(edges) != 1 or edges[0].mode != 'finite_sealed'
                     or edges[0].consumer_partitions != stage.partitions
                     or edges[0].routing not in {'forward', 'rebalance'}
@@ -76,15 +107,21 @@ class GraphWriteService:
                 raise DataflowError('INVALID_CONTRACT', 'Whole write input has no sealed producer')
             self._targets[node.occurrence_id] = (node, stage, edges[0], predecessors[0])
 
-    def request(self, command, record, *, lease):
+    def request(self, command, record, *, lease, work_id=None):
         body = dict(record)
-        node, spec, producer_stage = self._authorized(command, body, lease)
+        node, spec, producer_stage = self._authorized(command, body, lease, work_id)
         with self._lock:
             self.run.check_stop()
             try:
                 manifest = ArtifactRef(**body['manifest'])
             except (TypeError, ValueError) as exc:
                 raise DataflowError('INVALID_CONTRACT', 'Graph write requires a finite manifest reference') from exc
+            if body['scope'] == 'batch':
+                self.execution._scheduler.admit_publication()
+                try:
+                    return self._batches[node.occurrence_id].request(command, body, manifest)
+                except UnresolvedCommit as exc:
+                    raise DataflowError('UNKNOWN_EFFECT', 'Original batch write effect cannot be established') from exc
             finite = self.execution._exchange.finite_seals.get(spec.channel_id)
             residency = self.execution._checkpoint.residency or {}
             completed = set(residency.get('completed_stages', ()))
@@ -96,23 +133,35 @@ class GraphWriteService:
             self.execution._scheduler.admit_publication()
             return self._commit(command, body, node, spec, manifest)
 
-    def _authorized(self, command, body, lease):
+    def _authorized(self, command, body, lease, work_id):
         target = self._targets.get(command.node_id)
         if (target is None or lease is None or command.value_ref is not None
                 or command.reservation is not None or command.options):
             raise DataflowError('FENCED', 'No sealed graph write authority for this request')
         node, stage, spec, producer_stage = target
         partition, = stage.partitions
-        work_id = whole_work_id(self.execution._physical.plan_id, stage.stage_id, partition)
-        invocation = _invocation(node.occurrence_id, work_id)
-        if (set(body) != _FIELDS or body['schema'] != _SCHEMA or body['scope'] != 'whole'
-                or type(body['ordinal']) is not int or body['ordinal'] != 0 or body['eoi'] is not True
+        ordinal = body.get('ordinal')
+        scope = node.kernel.configuration['commit_scope']
+        if scope == 'whole' or work_id is None:
+            work_id = whole_work_id(self.execution._physical.plan_id, stage.stage_id, partition)
+        if (set(body) != _FIELDS or body['schema'] != _SCHEMA or body['scope'] != scope
+                or type(ordinal) is not int or not 0 <= ordinal < self.run.limits['max_commits']
+                or scope == 'whole' and ordinal != 0 or body['eoi'] is not (scope == 'whole')
                 or body['partition'] != partition or body['work_id'] != work_id
-                or body['invocation'] != invocation or lease.stage_id != stage.stage_id
+                or body['invocation'] != _invocation(node.occurrence_id, work_id, ordinal)
+                or lease.stage_id != stage.stage_id
                 or lease.partition_ids != stage.partitions
-                or command.operation_id != identity([_SCHEMA, self.action.action_id, node.occurrence_id, invocation])):
-            raise DataflowError('FENCED', 'Graph write request differs from its sealed whole work')
+                or command.operation_id != write_scope_id(self.action.action_id, node.occurrence_id, work_id, ordinal)):
+            raise DataflowError('FENCED', 'Graph write request differs from its sealed work')
         return node, spec, producer_stage
+
+    def observe_eoi(self, edge, producer):
+        for batch in self._batches.values():
+            batch.observe_eoi(edge, producer)
+
+    def verify_recovery(self, image):
+        for batch in self._batches.values():
+            batch.verify_recovery(image)
 
     def _commit(self, command, body, node, spec, ref):
         from demiflow.data.datasink import FileWriteTarget
