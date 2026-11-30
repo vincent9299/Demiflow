@@ -1,6 +1,7 @@
 """Bounded invocation slots inside one kernel; no journal or scheduling authority."""
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor, wait
+from collections.abc import Iterator
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextvars import ContextVar
 import queue
 import threading
@@ -10,7 +11,105 @@ import time
 from ..contracts.dataflow_errors import DataflowError
 
 INVOCATION_SCOPE = ContextVar('dataflow_invocation_scope', default=None)
+_CALL_COMPLETION = ContextVar('dataflow_call_completion', default=None)
 _END = object()
+
+
+class _InvocationCompletion:
+    """One live permit, separate from the stable paid invocation identity.
+
+    Async tasks and real executor futures retain this owner independently of
+    their waiters. Completing the outer waiter never retires their permits.
+    """
+    def __init__(self, slots, permit, *, on_finished=None):
+        self._slots, self._permit = slots, permit
+        self._lock = threading.Lock()
+        self._holds = 0
+        self._finished = self._retired = False
+        self._iterator = None
+        self._on_finished = on_finished
+
+    def hold(self):
+        with self._lock:
+            if self._retired:
+                raise DataflowError('FENCED', 'Callback has already returned its execution permit')
+            self._holds += 1
+        returned = False
+
+        def release(*_):
+            nonlocal returned
+            with self._lock:
+                if returned:
+                    return
+                returned = True
+                self._holds -= 1
+            self._retire()
+        return release
+
+    def finish(self):
+        with self._lock:
+            self._finished = True
+        self._retire()
+
+    def _retire(self):
+        with self._lock:
+            if self._retired or not self._finished or self._holds:
+                return
+            self._retired = True
+        self._slots.finish(self._permit)
+        if self._on_finished is not None:
+            self._on_finished()
+
+    def returned(self, value):
+        if isinstance(value, Iterator):
+            self._iterator = _InvocationIterator(value, self)
+            return self._iterator
+        self.finish()
+        return value
+
+    def close(self):
+        if self._iterator is not None:
+            self._iterator.close()
+        else:
+            self.finish()
+
+
+class _InvocationIterator:
+    """Keep a callback's permit across yields until actual exhaustion/close."""
+    def __init__(self, value, completion):
+        self._value, self._completion = value, completion
+        self._closed = False
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        try:
+            return next(self._value)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        if self._closed:
+            return
+        close = getattr(self._value, 'close', None)
+        if close is not None:
+            close()
+        self._closed = True
+        self._completion.finish()
+
+
+def invoke_callback(instance, value):
+    """Report actual callback return before result conversion or backpressure."""
+    completion = _CALL_COMPLETION.get()
+    try:
+        result = instance(value)
+    except BaseException:
+        if completion is not None:
+            completion.finish()
+        raise
+    return completion.returned(result) if completion is not None else result
 
 
 class ConcurrentCalls:
@@ -23,7 +122,8 @@ class ConcurrentCalls:
     encoded bytes plus ``output_reserve`` for the one output it may hold. A call that does not fit
     waits for earlier calls to finish; the window always holds one call on its own.
     """
-    def __init__(self, count, *, check_stop, byte_limit=None, output_reserve=0, clock=None):
+    def __init__(self, count, *, check_stop, byte_limit=None, output_reserve=0, clock=None,
+                 execution_slots=None, occurrence_id=None, ordered=False):
         self.count = count
         # Optional node busy clock: busy while any invocation is in flight.
         # Membership changes only on the business thread (launch/poll/close).
@@ -33,6 +133,12 @@ class ConcurrentCalls:
         self.output_reserve = output_reserve
         self.bytes_in_flight = 0
         self._charges = {}
+        self.execution_slots = execution_slots
+        self.occurrence_id = occurrence_id
+        self.ordered = ordered
+        self._call_states = {}
+        self._call_lock = threading.RLock()
+        self._restoring = False
         # Attempt-local observations, changed only on the business thread.
         self.peak = 0
         self.byte_waits = 0
@@ -73,6 +179,9 @@ class ConcurrentCalls:
         yield from self.poll(max_records=1)
 
     def _launch(self, slot, compute, *, input, scope, emitted):
+        if self.execution_slots is not None:
+            self._queue_controlled(slot, compute, input=input, scope=scope, emitted=emitted)
+            return
         output = queue.Queue(maxsize=1)
         metadata = {'input': input, 'scope': scope, 'emitted': emitted}
         def send(value):
@@ -117,6 +226,117 @@ class ConcurrentCalls:
             self._charges[slot] = self._charge(input)
             self.bytes_in_flight += self._charges[slot]
 
+    def _queue_controlled(self, slot, compute, *, input, scope, emitted):
+        output, future = queue.Queue(maxsize=1), Future()
+        metadata = {'input': input, 'scope': scope, 'emitted': emitted}
+        with self._call_lock:
+            self._call_states[slot] = dict(compute=compute, started=False, scheduled=False,
+                                           generation=None, callback_finished=False)
+            if self.clock is not None and not self.jobs:
+                self.clock.begin()
+            self.jobs.append((slot, output, future, metadata))
+            self.peak = max(self.peak, len(self.jobs))
+            if self.byte_limit is not None:
+                self._charges[slot] = self._charge(input)
+                self.bytes_in_flight += self._charges[slot]
+        if not self._restoring:
+            self._activate_controlled()
+
+    def _activate_controlled(self):
+        if self.execution_slots is None or self.stop.is_set():
+            return
+        with self._call_lock:
+            generation = self.execution_slots.generation
+            for job in self.jobs:
+                state = self._call_states[job[0]]
+                if state['started']:
+                    continue
+                if not state['scheduled'] and state['generation'] != generation:
+                    state['scheduled'] = True
+                    self.pool.submit(copy_context().run, self._run_controlled, job)
+                    from ...resources.capacity import track_owned_thread
+                    for thread in tuple(self.pool._threads):
+                        track_owned_thread(thread)
+                if self.ordered:
+                    # First admission, not just delivery, follows input order.
+                    break
+
+    def _report_demand(self):
+        if self.execution_slots is None:
+            return
+        with self._call_lock:
+            states = tuple(self._call_states.values())
+            desired = sum(not state['callback_finished'] for state in states)
+            blocked = any(output.full() for _, output, _, _ in self.jobs)
+            waiting = any(not state['started'] and state['generation'] is not None for state in states)
+            reason = ('output_blocked' if blocked else 'share_wait' if waiting
+                      else 'ready' if desired else 'input_wait')
+        self.execution_slots.notify_demand(self.occurrence_id, reason, min(self.count, desired))
+
+    def _run_controlled(self, job):
+        slot, output, future, metadata = job
+        with self._call_lock:
+            state = self._call_states.get(slot)
+            if state is None:
+                return  # Queued executor attempt retired before it could start.
+            state['scheduled'] = False
+            if self.stop.is_set() or future.cancelled():
+                future.cancel()
+                return
+            generation = self.execution_slots.generation
+            try:
+                permit = self.execution_slots.try_begin(self.occurrence_id)
+            except BaseException as exc:
+                state['started'] = state['callback_finished'] = True
+                output.put(('error', exc))
+                future.set_exception(exc)
+                return
+            if permit is None:
+                state['generation'] = generation
+                return
+            state['started'] = True
+            future.set_running_or_notify_cancel()
+        def finished():
+            with self._call_lock:
+                state['callback_finished'] = True
+        completion = _InvocationCompletion(self.execution_slots, permit, on_finished=finished)
+        scope_token = INVOCATION_SCOPE.set(metadata['scope'])
+        completion_token = _CALL_COMPLETION.set(completion)
+        iterator = None
+        emitted = metadata['emitted']
+
+        def send(value):
+            while not self.stop.is_set():
+                try:
+                    output.put(value, timeout=.05)
+                    return
+                except queue.Full:
+                    pass
+
+        try:
+            iterator = iter(state['compute'](slot))
+            for index, record in enumerate(iterator):
+                if self.stop.is_set():
+                    break
+                self.check_stop()
+                if index >= emitted:
+                    send(('row', record))
+        except BaseException as exc:
+            send(('error', exc))
+        finally:
+            try:
+                close = getattr(iterator, 'close', None)
+                if close is not None:
+                    close()
+                completion.close()
+            except BaseException as exc:
+                send(('error', exc))
+            finally:
+                _CALL_COMPLETION.reset(completion_token)
+                INVOCATION_SCOPE.reset(scope_token)
+                send(_END)
+                future.set_result(None)
+
     def snapshot(self):
         # Only the business thread changes membership/delivery counters. Futures
         # may finish concurrently, but their unconsumed results stay in queues.
@@ -145,16 +365,26 @@ class ConcurrentCalls:
                 or sum(self._charge(item['input']) for item in images) > self.byte_limit):
             raise DataflowError('CORRUPT_ARTIFACT', 'pending call inputs exceed their sealed worker window')
         self.slots = deque(slots)
-        for item in images:
-            self._launch(item['slot'], lambda slot, input=item['input']: compute(slot, input),
-                         input=item['input'], scope=item['scope'], emitted=item['emitted'])
+        self._restoring = True
+        try:
+            for item in images:
+                self._launch(item['slot'], lambda slot, input=item['input']: compute(slot, input),
+                             input=item['input'], scope=item['scope'], emitted=item['emitted'])
+        finally:
+            self._restoring = False
+        self._activate_controlled()
 
     def poll(self, *, wait_for=False, max_records=1):
         emitted = 0
+        self._report_demand()
         while self.jobs and emitted < max_records:
             self.check_stop()
+            self._activate_controlled()
             available = False
-            for job in tuple(self.jobs):
+            jobs = tuple(self.jobs)
+            if self.execution_slots is not None and self.ordered:
+                jobs = jobs[:1]
+            for job in jobs:
                 slot, output, future, metadata = job
                 try:
                     value = output.get_nowait()
@@ -163,11 +393,13 @@ class ConcurrentCalls:
                 available = True
                 if value is _END:
                     self.jobs.remove(job)
+                    self._call_states.pop(slot, None)
                     if self.clock is not None and not self.jobs:
                         self.clock.end()
                     if self.byte_limit is not None:
                         self.bytes_in_flight -= self._charges.pop(slot)
                     self.slots.append(slot)
+                    self._report_demand()
                     # Refill released capacity before blocking on another call.
                     return
                 if value[0] == 'error':
@@ -196,7 +428,11 @@ class ConcurrentCalls:
 
     def close(self, *, timeout):
         self.stop.set()
-        futures = [future for _, _, future, _ in self.jobs]
+        with self._call_lock:
+            for slot, _, future, _ in self.jobs:
+                if slot in self._call_states and not self._call_states[slot]['started']:
+                    future.cancel()
+        futures = [future for _, _, future, _ in self.jobs if not future.cancelled()]
         self.pool.shutdown(wait=False, cancel_futures=True)
         _, pending = wait(futures, timeout=timeout) if futures else ((), ())
         if pending:
@@ -204,5 +440,6 @@ class ConcurrentCalls:
         if self.clock is not None and self.jobs:
             self.clock.end()
         self.jobs.clear()
+        self._call_states.clear()
         self._charges.clear()
         self.bytes_in_flight = 0

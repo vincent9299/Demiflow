@@ -632,9 +632,9 @@ class WorkerJournalClient:
         work_id, epoch = self._work_binding or (None, None)
         if self._work_binding is not None:
             from demiflow.execution.contracts.dataflow_codec import worker_rpc_id
-            from demiflow.execution.contracts.dataflow_kinds import REQUEST_SHARE_EVENTS
+            from demiflow.execution.contracts.dataflow_kinds import REQUEST_SHARE_EVENTS, EXECUTION_SHARE_EVENTS
 
-            if kind not in REQUEST_SHARE_EVENTS:
+            if kind not in REQUEST_SHARE_EVENTS | EXECUTION_SHARE_EVENTS:
                 if payload.get('operation_id', operation_id) != operation_id:
                     raise DataflowError('INVALID_CONTRACT', 'Worker journal inner operation differs from its payload')
                 payload = {**payload, 'operation_id': operation_id}
@@ -656,7 +656,7 @@ class WorkerJournalClient:
         wire_id = event.operation_id
         deadline_ms = self._bounds.timeout_ms
         with root._lock:
-            if self._work_closed and kind != 'request_share_return':
+            if self._work_closed and kind not in {'request_share_return', 'execution_share_return'}:
                 raise DataflowError('FENCED', 'Worker journal work view has closed')
             if root._action_id is not None:
                 from demiflow.execution.contracts.dataflow_kinds import (
@@ -669,7 +669,7 @@ class WorkerJournalClient:
                         and kind not in {'check_grant', 'read_configuration'}):
                     raise DataflowError('FENCED', 'Worker journal business needs an original work view')
                 if (self._work_binding is not None and self._work_binding != root._active_work
-                        and kind != 'request_share_return'):
+                        and kind not in {'request_share_return', 'execution_share_return'}):
                     raise DataflowError('FENCED', 'Worker journal work view is no longer active')
             if wire_id in root._pending:
                 raise DataflowError('INVALID_CONTRACT', 'Worker journal operation is already pending')
@@ -694,6 +694,8 @@ class WorkerJournalClient:
         if reply.status != "ok":
             raise DataflowError("UNKNOWN_EFFECT", "journal command did not complete")
         from demiflow.execution.contracts.dataflow import thaw_record_value
+        if kind in {'execution_share_return', 'execution_demand'} and reply.payload is None:
+            return None
         return thaw_record_value(reply.payload) if reply.payload is not None else {}
 
     def effect(self, command: EffectCommand) -> EffectReply:
@@ -766,6 +768,24 @@ class WorkerJournalClient:
                 raise DataflowError('FENCED', 'Worker request policy binding cannot be replaced')
             self._sealed_request_policy_refs = dict(policies)
             self._request_share_control = threading.Lock()
+
+    def execution_control(self, kind, command, *, occurrence_id=None):
+        """Send one physical execution-control operation from its original work view."""
+        from demiflow.execution.contracts.execution_shares import (
+            encode_execution_share_payload, decode_execution_share_reply,
+        )
+        from demiflow.execution.contracts.dataflow_kinds import EXECUTION_SHARE_EVENTS
+        if kind not in EXECUTION_SHARE_EVENTS:
+            raise DataflowError('INVALID_CONTRACT', 'Unknown execution control operation')
+        payload = {'occurrence_id': occurrence_id,
+                   'command': encode_execution_share_payload(command, bounds=self._bounds)}
+        sequence = getattr(command, 'operation_id', None) or str(command.revision)
+        reply = self._request(kind, sequence, payload)
+        if kind == 'execution_share_request':
+            return decode_execution_share_reply(reply, bounds=self._bounds)
+        if reply is not None:
+            raise DataflowError('INVALID_CONTRACT', 'Execution control expects an empty success')
+        return None
 
     def request_share_sender(self):
         """Project the original physical sender from an authorized work view."""

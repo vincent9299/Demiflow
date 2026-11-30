@@ -684,7 +684,11 @@ class OperatorKernel:
                 if not factory and not (self._task_rows and self._image is not None):
                     for slot in range(count):
                         self._create_instance(slot)
-                if self._concurrency > 1:
+                execution_slots = (getattr(self._services, 'execution_slots', None)
+                                   if self._spec.configuration.get('control_declaration_id') is not None else None)
+                if self._spec.configuration.get('control_declaration_id') is not None and execution_slots is None:
+                    raise _err('INVALID_CONTRACT', 'Controlled callback has no original execution-slot owner')
+                if self._concurrency > 1 or execution_slots is not None:
                     from demiflow.execution.kernels.concurrent_calls import ConcurrentCalls
                     byte_limit = None
                     minimum = self._spec.configuration.get('codec_min_bytes')
@@ -705,7 +709,9 @@ class OperatorKernel:
                         byte_limit = credit + (reserve or 0) + grant - minimum
                     self._calls = ConcurrentCalls(self._concurrency, check_stop=self._services.check_stop,
                                                   byte_limit=byte_limit, output_reserve=reserve or 0,
-                                                  clock=self.observations.busy)
+                                                  clock=self.observations.busy, execution_slots=execution_slots,
+                                                  occurrence_id=self._occurrence,
+                                                  ordered=self._spec.configuration.get('ordered_output', False))
             from demiflow.execution.contracts.dataflow_kinds import NATIVE_BATCH_KINDS as KINDS
             from demiflow.execution.kernels.batch_membership import NativeBatchMembership
             if self._spec.kind in KINDS or self._fixed_write_batch:
@@ -1080,6 +1086,11 @@ class OperatorKernel:
             return
         if kind in _RECORD_CALL_KINDS:
             if self._task_rows:
+                if self._calls is not None:
+                    # The old serial task path rotated its owner only after the
+                    # previous callback ended. A controlled one-slot queue must
+                    # preserve that boundary before advancing task provenance.
+                    yield from self._emit(self._calls.finish())
                 record = self._task_record(record)
             if self._calls is None:
                 yield from self._emit(preserve_block(invoke_unary(self._spec, record,
@@ -1089,7 +1100,9 @@ class OperatorKernel:
             else:
                 yield from self._emit(self._calls.submit(lambda slot: preserve_block(invoke_unary(self._spec, record,
                     instance=self._slot_instance(slot), services=self._services, schemas=self._schemas,
-                    observe=self.observations.observe), record.block_partition), scope=self._call_scope, input=record))
+                    observe=self.observations.observe,
+                    state_bytes=self._task_state_bytes if self._measured_task else None),
+                    record.block_partition), scope=self._call_scope, input=record))
         elif kind in _BATCH_INSTANCE_KINDS or self._fixed_write_batch:
             yield from self._push_batch(record)
         elif kind in _STREAM_GROUP_KINDS:

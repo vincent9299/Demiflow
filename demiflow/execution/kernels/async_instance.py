@@ -21,16 +21,27 @@ _CALLBACK_WORK = ContextVar('demiflow_callback_work', default=None)
 
 
 class _CallbackWork:
-    def __init__(self):
+    def __init__(self, completion=None):
         self.tasks = set()
+        self.completion = completion
 
 
 def _owned_task(loop, coroutine, *, context=None):
-    task = asyncio.Task(coroutine, loop=loop, context=context)
     owner = context.get(_CALLBACK_WORK) if context is not None else _CALLBACK_WORK.get()
+    release = None
+    try:
+        release = owner.completion.hold() if owner is not None and owner.completion is not None else None
+        task = asyncio.Task(coroutine, loop=loop, context=context)
+    except BaseException:
+        if release is not None:
+            release()
+        coroutine.close()
+        raise
     if owner is not None:
         owner.tasks.add(task)
         task.add_done_callback(owner.tasks.discard)
+        if release is not None:
+            task.add_done_callback(release)
     return task
 
 
@@ -48,16 +59,25 @@ class _AsyncWorkPool(concurrent.futures.ThreadPoolExecutor):
         self._active_lock = threading.Lock()
 
     def submit(self, fn, /, *args, **kwargs):
-        future = super().submit(copy_context().run, fn, *args, **kwargs)
+        owner = _CALLBACK_WORK.get()
+        release = owner.completion.hold() if owner is not None and owner.completion is not None else None
+        try:
+            future = super().submit(copy_context().run, fn, *args, **kwargs)
+        except BaseException:
+            if release is not None:
+                release()
+            raise
         from ...resources.capacity import track_owned_thread
         for thread in tuple(self._threads):
             track_owned_thread(thread)
         with self._active_lock:
-            self._active[future] = _CALLBACK_WORK.get()
+            self._active[future] = owner
         def done(completed):
             with self._active_lock:
                 self._active.pop(completed, None)
         future.add_done_callback(done)
+        if release is not None:
+            future.add_done_callback(release)
         return future
 
     def pending_for(self, owner):
@@ -144,6 +164,8 @@ class AsyncInstance:
                     self.thread.start()
                     from ...resources.capacity import track_owned_thread
                     track_owned_thread(self.thread)
+        from .concurrent_calls import _CALL_COMPLETION
+        completion = _CALL_COMPLETION.get() if not closing else None
         async def wait():
             task = asyncio.current_task()
             if not closing:
@@ -153,8 +175,8 @@ class AsyncInstance:
                     if inspect.iscoroutine(value):
                         value.close()
                     raise DataflowError("CANCELLED", "operator is stopping")
-                if callback_timeout is not None and not closing:
-                    return await self._timed_callback(value, callback_timeout)
+                if not closing and (callback_timeout is not None or completion is not None):
+                    return await self._timed_callback(value, callback_timeout, completion=completion)
                 return await value
             except asyncio.CancelledError as exc:
                 # asyncio's Future bridge otherwise replaces this with an empty
@@ -163,7 +185,14 @@ class AsyncInstance:
                 return _CancelledCall(exc)
             finally:
                 self._tasks.discard(task)
-        future = asyncio.run_coroutine_threadsafe(wait(), self.loop)
+        # The real Task, not the cancellable concurrent Future, owns this hold.
+        # The task factory takes it before scheduling any user coroutine.
+        token = _CALLBACK_WORK.set(_CallbackWork(completion)) if completion is not None else None
+        try:
+            future = asyncio.run_coroutine_threadsafe(wait(), self.loop)
+        finally:
+            if token is not None:
+                _CALLBACK_WORK.reset(token)
         deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
         try:
             while True:
@@ -192,10 +221,10 @@ class AsyncInstance:
                 future.cancel()
             raise
 
-    async def _timed_callback(self, value, timeout):
+    async def _timed_callback(self, value, timeout, *, completion=None):
         # A shared actor can be serving another occurrence concurrently. Own
         # only this invocation's tasks/to_thread work; never cancel all calls.
-        owner = _CallbackWork()
+        owner = _CallbackWork(completion)
         token = _CALLBACK_WORK.set(owner)
         cleanup = True
         try:
@@ -219,12 +248,12 @@ class AsyncInstance:
             return result
         finally:
             try:
-                if cleanup:
+                if cleanup or completion is not None:
                     deadline = time.monotonic() + self.timeout
                     # First drain the root call. It may be shielding an already
                     # admitted paid exchange on the fixed service-stop reason;
                     # cancelling descendants here would bypass that protocol.
-                    if not call.done() and not call.cancelling():
+                    if cleanup and not call.done() and not call.cancelling():
                         call.cancel(self._cancellation_reason())
                     while not call.done():
                         if time.monotonic() >= deadline:
@@ -233,12 +262,16 @@ class AsyncInstance:
                         await asyncio.wait((call,), timeout=.01)
                     while True:
                         pending = tuple(t for t in owner.tasks if not t.done())
-                        for task in pending:
-                            if not task.cancelling():
-                                task.cancel(self._cancellation_reason())
+                        if cleanup:
+                            for task in pending:
+                                if not task.cancelling():
+                                    task.cancel(self._cancellation_reason())
                         if not pending and not self._async_work.pending_for(owner):
                             break
                         if time.monotonic() >= deadline:
+                            for task in pending:
+                                if not task.cancelling():
+                                    task.cancel(self._cancellation_reason())
                             raise DataflowError('DEADLINE_EXCEEDED',
                                 'callback work did not drain within original execution deadline')
                         if pending:
@@ -283,10 +316,11 @@ class AsyncInstance:
                 await started.wait()
                 self.check_lifecycle()
             try:
-                if self.resident:
-                    Context().run(self.resolve, start_owner())
-                else:
-                    self.resolve(start_owner())
+                from .concurrent_calls import _CALL_COMPLETION
+                context = Context() if self.resident else copy_context()
+                context.run(_CALLBACK_WORK.set, None)
+                context.run(_CALL_COMPLETION.set, None)
+                context.run(self.resolve, start_owner())
             except BaseException:
                 if self._observe_lifecycle is not None:
                     self._observe_lifecycle('started', False)
@@ -319,11 +353,12 @@ class AsyncInstance:
         if asyncio.get_running_loop() is not self.loop:
             coroutine.close()
             raise DataflowError('INVALID_CONTRACT', 'Model service task has the wrong owner loop')
-        from .concurrent_calls import INVOCATION_SCOPE
+        from .concurrent_calls import INVOCATION_SCOPE, _CALL_COMPLETION
         from ..worker.row_scope import set_row_scope
         context = copy_context()
         context.run(_CALLBACK_WORK.set, None)
         context.run(INVOCATION_SCOPE.set, None)
+        context.run(_CALL_COMPLETION.set, None)
         context.run(set_row_scope, None)
         return self.loop.create_task(coroutine, context=context)
 

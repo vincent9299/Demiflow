@@ -85,6 +85,9 @@ class DataflowWorkerExecutor:
         self._instance_services = services
         self._instance_store = services.store
         self._instance_pool = OperatorInstancePool()
+        self._execution_slots = None
+        self._execution_ports = {}
+        self._execution_dirty = threading.Event()
         self._pool_close_failure = None
         self._mailbox = mailbox
         self.assignment: "WorkerAssignment | None" = None
@@ -246,6 +249,7 @@ class DataflowWorkerExecutor:
                     snapshots.setdefault(snapshot.source_id, snapshot)
                 self._instance_services = self._services = self._services.with_source_snapshots(snapshots)
                 self._prepare_factories(assignment, graph, physical)
+                self._prepare_execution_slots(assignment, graph)
             except BaseException:
                 self._cleanup_cache()
                 raise
@@ -257,6 +261,54 @@ class DataflowWorkerExecutor:
             self._input_specs = tuple(assignment.inputs)
             self._output_specs = tuple(assignment.outputs)
             self._state = "loaded"
+
+    def _prepare_execution_slots(self, assignment, graph):
+        from copy import copy
+        from demiflow.execution.contracts.execution_shares import ExecutionLimits
+        from demiflow.execution.worker.execution_slots import _ExecutionSlots
+
+        owned = {occurrence for stage in assignment.stages for occurrence in stage.occurrences}
+        configurations = {node.occurrence_id: node.kernel.configuration for node in graph.nodes
+                          if node.occurrence_id in owned
+                          and node.kernel.configuration.get('control_declaration_id') is not None}
+        if not configurations:
+            return
+        limits = {occurrence: ExecutionLimits(config['concurrency'],
+            config.get('node_concurrency'), config.get('concurrency_group'))
+            for occurrence, config in configurations.items()}
+        self._execution_slots = _ExecutionSlots(limits=limits,
+            declaration_ids={key: value['control_declaration_id'] for key, value in configurations.items()
+                             if value.get('node_concurrency') is not None
+                             or value.get('concurrency_group') is not None},
+            bounds=assignment.bounds, holder=(assignment.lease.allocation_id, assignment.lease.boot_id),
+            quota_epoch=assignment.attempt, wake=self._wake_execution_control)
+        services = copy(self._instance_services)
+        object.__setattr__(services, 'execution_slots', self._execution_slots)
+        self._instance_services = self._services = services
+
+    def _wake_execution_control(self):
+        self._execution_dirty.set()
+        with self._work_condition:
+            self._work_condition.notify_all()
+
+    def _pump_execution_control(self):
+        slots = self._execution_slots
+        if slots is None:
+            return
+        pending = slots.next_control()
+        if pending is None:
+            return
+        kind, occurrence, command, binding = pending
+        port = self._execution_ports.get((binding[0].work_id, binding[1]))
+        if port is None:
+            raise _dataflow_error('FENCED', 'Execution control lost its original work view')
+        result = port.execution_control(kind, command, occurrence_id=occurrence)
+        slots.accept_reply(pending, result)
+        self._prune_execution_ports()
+
+    def _prune_execution_ports(self):
+        live = self._execution_slots.retained_work_keys()
+        self._execution_ports = {key: value for key, value in self._execution_ports.items() if key in live}
 
     def _validate_assignment(self, assignment):
         if assignment.schema not in ("demiflow.dataflow_assignment.v3", "demiflow.dataflow_assignment.v4"):
@@ -575,6 +627,9 @@ class DataflowWorkerExecutor:
         journal = parent.journal.bind_work(work, assignment_epoch=epoch)
         store = self._instance_store.with_journal(journal)
         self._services = parent.with_work(work, assignment_epoch=epoch, journal=journal, store=store)
+        if self._execution_slots is not None:
+            self._execution_ports[(work.work_id, epoch)] = journal
+            self._execution_slots.bind_work(work, assignment_epoch=epoch)
         if restore_ref is not None:
             self._restore_work(restore_ref, work=work)
         self.start()
@@ -583,12 +638,21 @@ class DataflowWorkerExecutor:
     def _serve_work(self):
         try:
             while True:
+                slots = self._execution_slots
+                due = slots.next_wakeup() if slots is not None else None
                 with self._work_condition:
                     self._work_condition.wait_for(
-                        lambda: self._pending_work_command is not None or self._cancel_event.is_set())
+                        lambda: self._pending_work_command is not None or self._cancel_event.is_set()
+                                or self._execution_dirty.is_set(),
+                        timeout=None if due is None else max(0, due - time.monotonic()))
                     if self._cancel_event.is_set():
                         return
-                    kind, args, _ = self._pending_work_command
+                    pending = self._pending_work_command
+                    self._execution_dirty.clear()
+                if pending is None:
+                    self._pump_execution_control()
+                    continue
+                kind, args, _ = pending
                 if kind == 'assign_work':
                     work, epoch, restore_ref = args
                     self.start_work(work, assignment_epoch=epoch, restore_ref=restore_ref)
@@ -711,6 +775,9 @@ class DataflowWorkerExecutor:
         reply = store.release_closure(completion_ref, owner=runner._completion_owner)
         if type(reply) is not ArtifactReply or reply.present is not None or reply.charged_bytes != 0:
             raise _dataflow_error('UNKNOWN_EFFECT', 'Original work completion release is unconfirmed')
+        if self._execution_slots is not None:
+            self._execution_slots.close_work(binding[0], assignment_epoch=binding[1])
+            self._prune_execution_ports()
         self._services.journal.close_work()
         store.close()
         with self._control_lock:
@@ -909,6 +976,8 @@ class DataflowWorkerExecutor:
                 self._runner.wake()
             if self._state in ("starting", "started", "restored", "loaded"):
                 self._state = "draining"
+        if self._execution_slots is not None:
+            self._execution_slots.close_admission()
         for kernel in kernels:
             stop = getattr(kernel, 'request_stop', None)
             if stop is not None:
@@ -927,6 +996,8 @@ class DataflowWorkerExecutor:
             self._work_condition.notify_all()
             if hasattr(self, '_runner'):
                 self._runner.wake()
+        if self._execution_slots is not None:
+            self._execution_slots.close_admission()
         if starter is not None and starter is not threading.current_thread():
             starter.join(timeout=max(0, deadline - time.monotonic()))
             if starter.is_alive():

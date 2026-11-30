@@ -22,6 +22,7 @@ from demiflow.operators.arrow_batches import batch_to_rows as _batch_to_rows, ba
 from demiflow.operators.ordering import shuffle_key_bytes as _shuffle_key_bytes
 from demiflow.execution.contracts.record_codec import record_identity as _hash_id
 from demiflow.execution.contracts.dataflow import stage_resident_bytes
+from demiflow.execution.kernels.concurrent_calls import invoke_callback
 
 import json
 from collections.abc import Iterator, Mapping
@@ -186,7 +187,7 @@ def _invoke_scoped(instance, value, records, spec):
         delivery = ArtifactRef(**json.loads(records[0].source_position['queue_delivery_ref']))
     set_row_scope(RowScope(occurrence, delivery))
     try:
-        return instance(value)
+        return invoke_callback(instance, value)
     finally:
         set_row_scope(previous)
 
@@ -269,7 +270,7 @@ def invoke_unary(
         import time
         started = time.perf_counter_ns()
         try:
-            result = instance(row)
+            result = invoke_callback(instance, row)
         finally:
             if observe is not None:
                 observe(time.perf_counter_ns() - started)
@@ -281,7 +282,7 @@ def invoke_unary(
         result = map_row(result)
         yield output_record(record.record_id, position, result, sequence, services)
     elif kind == "FilterOp":
-        selected = instance(row)
+        selected = invoke_callback(instance, row)
         if state_bytes is not None:
             from demiflow.execution.contracts.record_codec import admit_workspace
             admit_workspace(state_bytes(), services.bounds, resident_bytes=stage_resident_bytes(getattr(services, 'assignment', None)), retained=input_bytes)
@@ -289,7 +290,7 @@ def invoke_unary(
             yield record
     elif kind == "FlatMapOp":
         occurrence = _occurrence(spec)
-        values = instance(row)
+        values = invoke_callback(instance, row)
         from demiflow.operators.arrow_batches import flat_map_iterator, flat_map_row
         iterator = flat_map_iterator(values)
         budget = _OutputBudget(spec, services)
@@ -552,7 +553,7 @@ def invoke_batch(
         if all(is_arrow_record(record) for record in records):
             table = _callback_table(records, services, zero_copy=cfg.get('zero_copy_batch', False))
             if table is not None:
-                yield from _mapped_arrow_output(instance(table), binding=binding, schemas=schemas,
+                yield from _mapped_arrow_output(invoke_callback(instance, table), binding=binding, schemas=schemas,
                     services=services, budget=budget, retained_bytes=table.get_total_buffer_size())
                 return
     retained = None
@@ -598,7 +599,7 @@ def invoke_batch(
                 input_bytes=input_bytes,
                 converted_bytes=extra,
             )
-        result = instance(batch)
+        result = invoke_callback(instance, batch)
         out_rows = _batch_to_rows(result, batch_format, on_schema=output_schema)
     elif kind in ("BatchMapOp", "AddColumnOp", "embedding", "EmbeddingMapOp", "RegisterDocumentsBatchOp", "SaveLanceOp"):
         if input_bytes > services.bounds.max_batch_bytes:
@@ -608,7 +609,7 @@ def invoke_batch(
             batch, extra = _rows_to_batch(rows, batch_format, services.bounds, schema=schema)
             if input_bytes + extra > services.bounds.max_batch_bytes:
                 raise _err("BUDGET_EXCEEDED", "add_column coexistence exceeds budget")
-            values = _batch_values(instance(batch))
+            values = _batch_values(invoke_callback(instance, batch))
             from demiflow.operators.relational import add_column_rows
             column = _cfg(spec, "column")
             out_rows = add_column_rows(rows, column, values, schema=schema, on_schema=output_schema)
