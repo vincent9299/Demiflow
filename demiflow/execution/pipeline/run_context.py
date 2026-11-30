@@ -26,6 +26,7 @@ _CURRENT = ContextVar("demiflow_run_context", default=None)
 _ACTION = ContextVar("demiflow_run_action", default=None)
 _PERSISTING_EFFECT = ContextVar("demiflow_persisting_admitted_effect", default=None)
 _REQUEST_SENDER_ORIGIN = 'request-share-sender-origin'
+_EXECUTION_CONTROL_ORIGIN = 'execution-control-origin'
 
 
 def current_run():
@@ -287,6 +288,12 @@ class RunContext:
         self._lease = None
         self._journal_connections = ExitStack()
         self._object_resource_lock = threading.RLock()
+        self._control_declarations = {}
+        self._execution_shares = None
+        self._execution_shares_bounds = None
+        self._execution_control_ready = False
+        self._execution_control_admitted = False
+        self._execution_control_retired = False
         self.started = None
         self._draining = False
         self._quarantined_workers = []
@@ -447,7 +454,84 @@ class RunContext:
                 })
                 self._request_sender_admitted = True
 
+    @property
+    def control_declarations(self):
+        """A detached read-only snapshot of this run's construction-token IDs."""
+        from types import MappingProxyType
+        with self._object_resource_lock:
+            return MappingProxyType(dict(self._control_declarations))
+
+    def commit_control_bindings(self, delta, *, bounds):
+        """Atomically retain a compiler increment, or ask 03 to lower again.
+
+        Only current in-memory construction tokens are stored here. A conflict
+        commits no member; neither tokens nor this map enter the run journal.
+        """
+        from demiflow.execution.contracts.dataflow import Bounds
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        from demiflow.execution.contracts.execution_shares import freeze_control_bindings
+        from demiflow.execution.contracts.recovery_contract import document
+        if type(bounds) is not Bounds:
+            raise DataflowError('INVALID_CONTRACT', 'Execution bindings require original Bounds')
+        delta = freeze_control_bindings(delta)
+        with self._object_resource_lock:
+            self.assert_execution_control_ready()
+            merged = dict(self._control_declarations)
+            reverse = {declaration: token for token, declaration in merged.items()}
+            for token, declaration in delta.items():
+                if (token in merged and merged[token] != declaration
+                        or declaration in reverse and reverse[declaration] != token):
+                    return False
+                merged[token], reverse[declaration] = declaration, token
+            if len(merged) > bounds.max_nodes:
+                raise DataflowError('BUDGET_EXCEEDED', 'Run execution bindings exceed the original node bound')
+            try:
+                document(merged, maximum=bounds.max_control_bytes)
+            except RecoveryContractError:
+                raise DataflowError('BUDGET_EXCEEDED', 'Run execution bindings exceed the control byte bound') from None
+            self._control_declarations = merged
+            return True
+
+    def assert_execution_control_ready(self):
+        """Require this entry's original synchronous resource recovery proof.
+
+        Neither a new attempt number nor absence of an admission marker proves
+        old holders absent. Only successful claim_execution(recover_resources)
+        and binding validation open this gate; 08 performs all physical checks.
+        """
+        with self._object_resource_lock:
+            if not self.active or not self._execution_control_ready:
+                raise RecoveryContractError('Execution control requires an active run with recovered original resources')
+            self.check_stop()
+
+    def record_execution_control_admission(self):
+        """Pin the fixed protocol origin before the first controlled work dispatch."""
+        with self._object_resource_lock:
+            self.assert_execution_control_ready()
+            if not self._execution_control_admitted:
+                self.journal.bind_source(self.fence, _EXECUTION_CONTROL_ORIGIN, {
+                    'schema': 'demiflow.execution-control-origin.v1', 'run_id': self.ref.run_id,
+                })
+                self._execution_control_admitted = True
+
+    def get_execution_shares(self, *, bounds):
+        """Borrow one run-owned 07 authority; 01 never counts or grants calls."""
+        from demiflow.execution.scheduler.execution_shares import ExecutionShareState
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        with self._object_resource_lock:
+            self.assert_execution_control_ready()
+            if self._execution_shares is None:
+                groups = {} if self.execution is None else self.execution.node_groups
+                state = ExecutionShareState(run_id=self.ref.run_id, fence=self.fence,
+                    quota_epoch=self.attempt, node_groups=groups, bounds=bounds)
+                self._execution_shares, self._execution_shares_bounds = state, bounds
+            elif self._execution_shares_bounds != bounds:
+                raise DataflowError('INVALID_CONTRACT', 'Run execution authority bounds changed')
+            return self._execution_shares
+
     def __enter__(self):
+        if self._execution_control_retired or self.active:
+            raise RecoveryContractError('A closed or already-entered RunContext cannot be reused')
         if current_run() is not None:
             raise RecoveryContractError("A driver cannot nest independent run contexts")
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -517,11 +601,21 @@ class RunContext:
             self.journal.clean_orphans(self.fence)
             self._bind_request_share_authority(bounds)
             self._bind_execution_executor()
+            origin = self.journal.source_binding(_EXECUTION_CONTROL_ORIGIN)
+            if origin is not None and origin != {
+                    'schema': 'demiflow.execution-control-origin.v1', 'run_id': self.ref.run_id}:
+                raise RecoveryContractError('Execution control admission binding differs from the original run')
+            self._execution_control_admitted = origin is not None
             self.active = True
             self.started = time.monotonic()
+            # claim_execution above synchronously retired original row-worker
+            # scopes through 08; preserved training jobs are separate owners.
+            self._execution_control_ready = True
             self._token = _CURRENT.set(self)
             return self
         except BaseException:
+            self._execution_control_ready = False
+            self._execution_control_retired = True
             try:
                 self._unbind_execution_executor()
             finally:
@@ -533,6 +627,9 @@ class RunContext:
             raise
 
     def __exit__(self, exc_type, exc, tb):
+        with self._object_resource_lock:
+            self._execution_control_ready = False
+            self._execution_control_retired = True
         failure = exc
         self._unbind_execution_executor()
         finish_worker_hosts = getattr(self, '_finish_worker_hosts', None)
