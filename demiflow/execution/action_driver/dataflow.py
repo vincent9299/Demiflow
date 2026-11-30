@@ -658,9 +658,11 @@ class DataflowExecution:
             constants_ref = resolve_execution_constants(
                 graph, action=self._action, store=self._store, policy=self._policy,
                 column_bindings=exclusion_read_bindings(graph, scan_columns))
+            from ..storage.segments import finite_spool_storage_bound
             physical = compile_physical_dataflow(
                 graph, tuple(snapshots), tuple(splits), policy=self._policy, hosts=self._services.hosts,
-                bounds=self._bounds, constants_ref=constants_ref)
+                bounds=self._bounds, constants_ref=constants_ref,
+                finite_spool_bound=finite_spool_storage_bound)
             from ..contracts.relational_region import JOIN_PROBE_SUFFIX, KEY_BATCH_ARROW_SUFFIX
             context = self._action.context
             if (any(s.stage_id.endswith((KEY_BATCH_ARROW_SUFFIX, JOIN_PROBE_SUFFIX)) for s in physical.stages)

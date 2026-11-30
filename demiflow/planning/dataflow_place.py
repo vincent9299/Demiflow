@@ -850,7 +850,7 @@ def _refine_source_partitions(
     return tuple(refined)
 
 
-def _bounded_resident_handoffs(graph, snapshots, stages, exchanges, bounds):
+def _bounded_resident_handoffs(graph, snapshots, stages, exchanges, bounds, finite_spool_bound):
     """Prove a small, fully consumed row chain can park around a resident owner.
 
     This optional whole-work layout does not replace incremental parking for
@@ -858,7 +858,7 @@ def _bounded_resident_handoffs(graph, snapshots, stages, exchanges, bounds):
     Its storage proof covers new spools, including the materialized terminal;
     existing objects and effect records still require the original run admission.
     """
-    if (len(graph.sources) != 1 or len(graph.terminals) != 1 or graph.jobs or graph.value_edges
+    if (finite_spool_bound is None or len(graph.sources) != 1 or len(graph.terminals) != 1 or graph.jobs or graph.value_edges
             or any('graph_route' in node.kernel.configuration or 'graph_result' in node.kernel.configuration
                    for node in graph.nodes)):
         return {}, 0
@@ -906,19 +906,18 @@ def _bounded_resident_handoffs(graph, snapshots, stages, exchanges, bounds):
     if not adjacent or any(edge.mode != _MEMORY_MODE or edge.routing not in {'forward', 'rebalance', 'hash'}
                            for edge in adjacent):
         return {}, 0
-    from demiflow.execution.storage.segments import finite_spool_storage_bound
-
-    required = {edge.edge_id: finite_spool_storage_bound(rows, len(edge.producer_partitions), bounds)
+    required = {edge.edge_id: finite_spool_bound(rows, len(edge.producer_partitions), bounds)
                 for edge in adjacent}
     # This chain has no layout-changing operation. The target has one forest
     # per real terminal partition, including empty partitions.
     target = next(item for item in stages if terminal.occurrence_id in item.occurrences)
-    terminal_bytes = (finite_spool_storage_bound(rows, len(target.partitions), bounds)
+    terminal_bytes = (finite_spool_bound(rows, len(target.partitions), bounds)
                       + (rows + 2 * len(target.partitions) + 1) * bounds.max_control_bytes)
     return required, terminal_bytes
 
 
-def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bounds, policy):
+def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bounds, policy,
+                              finite_spool_bound=None):
     """Choose new-plan transport; never reinterpret an already sealed exchange.
 
     Memory connectivity is a placement preference for ordinary Dataset plans.
@@ -968,7 +967,7 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
         complete_action = all(s.finite for s in snapshots) and all(
             kernel.kind in {'materialize', 'take_all'} for kernel in terminals)
         resident_spools, terminal_spool = _bounded_resident_handoffs(
-            graph, snapshots, stages, exchanges, bounds)
+            graph, snapshots, stages, exchanges, bounds, finite_spool_bound)
         def park(exchange, reason):
             producer = nodes[edges[exchange.edge_id].producer].kernel
             # A finite kernel emits its complete result inside finish(). An
@@ -1129,6 +1128,7 @@ def compile_physical_dataflow(
     hosts: tuple[HostDescriptor, ...],
     bounds: Bounds,
     constants_ref: ArtifactRef,
+    finite_spool_bound=None,
 ) -> PhysicalDataflow:
     """Select and seal one physical layout.
 
@@ -1138,8 +1138,12 @@ def compile_physical_dataflow(
     no layout fits at all does a second selection give the kernels that
     declared a floor that floor (and then any slack); their grant then counts
     actual bytes. If that also cannot fit, the original refusal stands.
+    ``finite_spool_bound`` is the driver's passive storage-bound capability,
+    taking routed rows, producer count and bounds. It performs no I/O or
+    allocation. Without it, optional finite residency is not provable.
     """
-    arguments = dict(policy=policy, hosts=hosts, bounds=bounds, constants_ref=constants_ref)
+    arguments = dict(policy=policy, hosts=hosts, bounds=bounds, constants_ref=constants_ref,
+                     finite_spool_bound=finite_spool_bound)
     selected = refused = None
     try:
         selected = _compile_physical(graph, snapshots, splits, **arguments, _measured_relational=False)
@@ -1173,6 +1177,7 @@ def compile_physical_dataflow(
 
 
 def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, constants_ref,
+                      finite_spool_bound=None,
                       _allow_specialized_relations=True, _measured_relational=False,
                       _source_width=None) -> PhysicalDataflow:
     _check_bounds(bounds)
@@ -1233,7 +1238,8 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
     graph_requested_exchanges = exchanges
     try:
         exchanges, residency = _select_budgeted_residency(
-            graph, snapshots, stages, exchanges, hosts=hosts, bounds=bounds, policy=policy)
+            graph, snapshots, stages, exchanges, hosts=hosts, bounds=bounds, policy=policy,
+            finite_spool_bound=finite_spool_bound)
     except DataflowError as exc:
         from ..execution.contracts.relational_region import (
             JOIN_PROBE_SUFFIX, KEY_BATCH_ARROW_SUFFIX, OFFSET_PREFIX, TYPED_JOIN_SUFFIX,
@@ -1245,7 +1251,8 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
         # A larger optional stage may not coexist with other mandatory
         # reservations. Retry only this fresh physical choice, before sealing.
         return _compile_physical(graph, snapshots, splits, policy=policy, hosts=hosts, bounds=bounds,
-                                 constants_ref=constants_ref, _allow_specialized_relations=False,
+                                 constants_ref=constants_ref, finite_spool_bound=finite_spool_bound,
+                                 _allow_specialized_relations=False,
                                  _measured_relational=_measured_relational, _source_width=_source_width)
     from .dataflow_graph_adapter import pack_graph_residency
     exchanges, residency = pack_graph_residency(graph, stages, exchanges, residency,

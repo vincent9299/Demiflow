@@ -195,6 +195,10 @@
     "planning/dataflow_compile.py",
     "planning/dataflow_configuration.py"
    ],
+   "binding_adapter": [
+    "execution/kernels/operator.py",
+    "execution/operator_bindings/work.py"
+   ],
    "bulk_key_hydration": [
     "execution/kernels/lance_keys.py"
    ],
@@ -213,6 +217,9 @@
    "callable_scope": [
     "execution/kernels/operator.py",
     "planning/dataflow_shared.py"
+   ],
+   "catch": [
+    "execution/compiler_support/dataflow_native.py"
    ],
    "codec_min_bytes": [
     "execution/contracts/dataflow.py",
@@ -298,11 +305,13 @@
    ],
    "graph_result": [
     "execution/action_driver/dataflow.py",
-    "execution/outputs/terminals.py"
+    "execution/outputs/terminals.py",
+    "planning/dataflow_place.py"
    ],
    "graph_route": [
     "execution/seal/plan.py",
     "planning/dataflow_graph_adapter.py",
+    "planning/dataflow_place.py",
     "planning/dataflow_single_worker.py",
     "planning/dataflow_thread_fusion.py"
    ],
@@ -370,7 +379,8 @@
    ],
    "material_output": [
     "execution/operator_bindings/work.py",
-    "planning/dataflow_configuration.py"
+    "planning/dataflow_configuration.py",
+    "planning/dataflow_place.py"
    ],
    "max_batch": [
     "execution/journal/dataflow_authority.py",
@@ -440,6 +450,9 @@
     "operators/relational_region.py",
     "planning/dataflow_place.py",
     "planning/dataflow_relational_regions.py"
+   ],
+   "ordered_output": [
+    "planning/dataflow_place.py"
    ],
    "output": [
     "execution/kernels/operator.py"
@@ -665,9 +678,6 @@
    "default_batch_size": [
     "planning/dataflow_compile.py"
    ],
-   "descending": [
-    "execution/kernels/relational.py"
-   ],
    "execution": [
     "execution/pipeline/run_context.py",
     "planning/dataflow_compile.py"
@@ -682,8 +692,7 @@
     "planning/dataflow_compile.py"
    ],
    "keys": [
-    "execution/kernels/operator.py",
-    "execution/kernels/relational.py"
+    "execution/kernels/operator.py"
    ],
    "lance_key_source": [
     "planning/dataflow_compile.py"
