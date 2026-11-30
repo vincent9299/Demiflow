@@ -99,6 +99,10 @@ def checkpoint_storage_bound(graph, stages, *, bounds, exchanges=(), residency=N
     publication = publication_storage_bound(graph, stages, bounds=bounds)
     if publication is None:
         return None
+    from demiflow.execution.worker.checkpoint_budget import fused_state_storage_bound
+    complete_state = fused_state_storage_bound(graph, stages[0], bounds=bounds, splits=splits)
+    if complete_state is None or complete_state > bounds.max_state_bytes:
+        return None
     kernels = [node for node in graph.nodes if node.kind not in ('source', 'terminal')]
     # Packing may add one header/newline per member and a fixed carrier prefix.
     # Count a prefix per member: the real pack has at least one, at most eight.

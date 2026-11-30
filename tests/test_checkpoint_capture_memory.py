@@ -33,6 +33,19 @@ def test_controlled_serial_drained_image_has_a_proved_bound_and_additional_worke
             bounds=physical.bounds, splits=physical.splits) is None
 
 
+def test_fused_checkpoint_counts_frontier_beside_the_full_original_image_limit(tmp_path):
+    from demiflow.execution.checkpoint.coordinator import checkpoint_storage_bound
+    from demiflow.execution.contracts.dataflow import thaw_json
+    with prepared(tmp_path, data.range(8).map(pure)) as (execution, _):
+        graph, physical = execution._graph, execution._physical
+        target = next(node for node in graph.nodes if node.kind == 'transform')
+        opaque = replace(target, kernel=replace(target.kernel,
+            configuration={**thaw_json(target.kernel.configuration), 'callable_scope': 'worker'}))
+        changed = replace(graph, nodes=tuple(opaque if node == target else node for node in graph.nodes))
+        assert checkpoint_storage_bound(changed, physical.stages, bounds=physical.bounds,
+            exchanges=physical.exchanges, splits=physical.splits, policy=physical.policy) is None
+
+
 def test_controlled_serial_sdk_keeps_business_running_during_actual_save(tmp_path, monkeypatch):
     from demiflow.execution.worker import snapshot
     from demiflow.execution.worker.frame_workspace import FrameWorkspace

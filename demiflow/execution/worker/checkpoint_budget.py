@@ -263,6 +263,29 @@ def _frozen_size(value):
     return metadata_bytes(value)
 
 
+def _fused_frontier_template(graph, stage, splits):
+    maximum = 2**63 - 1
+    return dict(schema='demiflow.worker-frontier.v5', nodes=list(stage.occurrences),
+        splits=[split.split_id for split in splits],
+        inputs=[[edge.edge_id, stage.partitions[0]] for edge in graph.edges],
+        finished_ports=[edge.edge_id for edge in graph.edges],
+        closed_inputs=[edge.edge_id for edge in graph.edges],
+        closed_outputs=[edge.edge_id for edge in graph.edges], durable_deliveries={}, emitted_eoi=[],
+        metrics={node.occurrence_id: dict(rows_input=maximum, rows_output=maximum) for node in graph.nodes},
+        event_sequence=maximum, consumed_deliveries={}, memory_frontiers={}, transport_tails={}, finite_reads={})
+
+
+def fused_state_storage_bound(graph, stage, *, bounds, splits):
+    """Complete original packed-image/frontier sum for one fully fused work."""
+    from demiflow.execution.kernels.operator import kernel_image_bound
+    from demiflow.execution.contracts.state_codec import _HEADER_BYTES, _MAGIC
+    if len(stage.partitions) != 1 or set(stage.occurrences) != {node.occurrence_id for node in graph.nodes}:
+        return None
+    images = sum(kernel_image_bound(node.kernel, bounds=bounds) + _HEADER_BYTES + len(_MAGIC) + 3
+                 for node in graph.nodes if node.kind not in {'source', 'terminal'})
+    return images + len(document(_fused_frontier_template(graph, stage, splits), bounds.max_state_bytes))
+
+
 @dataclass(frozen=True)
 class WorkSnapshotBound:
     """Original writers' byte ceilings for one sealed whole-work capture.
@@ -400,9 +423,11 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds):
             channels.append(checkpoint_channel_template(specs[edge.edge_id], leases=counts.get(edge.edge_id, 0)))
         frontier = dict(schema='demiflow.worker-frontier.v5', nodes=list(stage.occurrences),
             splits=[split.split_id for split in splits],
-            inputs=[[edge.consumer, edge.input_port] for edge in graph.edges if edge.consumer in stage.occurrences],
+            inputs=[[edge.edge_id, producer] for edge in graph.edges if edge.consumer in stage.occurrences
+                for producer in (specs[edge.edge_id].producer_partitions if edge.edge_id in cross else (partition,))],
             finished_ports=[edge.edge_id for edge in graph.edges],
-            closed_inputs=[edge.edge_id for edge in incoming], closed_outputs=[edge.edge_id for edge in outgoing],
+            closed_inputs=[edge.edge_id for edge in graph.edges if edge.consumer in stage.occurrences],
+            closed_outputs=[edge.edge_id for edge in graph.edges if edge.producer in stage.occurrences],
             durable_deliveries=durable, emitted_eoi=[edge.edge_id for edge in outgoing],
             metrics={node.occurrence_id: dict(rows_input=maximum, rows_output=maximum) for node in local_nodes},
             event_sequence=maximum, consumed_deliveries=consumed,
@@ -420,7 +445,9 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds):
         local_memory = _frozen_size(local)
         channel_memory = metadata_bytes(channels)
         forest = bounds.max_state_bytes  # Original capture_record_blocks hard retained ceiling.
-        ingress_memory = sum(value.body_bytes + value.metadata_bytes for value in window.ingress.values())
+        # The queue's original payload and GapCapture's closed thawed copy can
+        # coexist. They share physical body holds, not their metadata trees.
+        ingress_memory = sum(value.body_bytes + 2 * value.metadata_bytes for value in window.ingress.values())
         # GapCapture also retains the complete producer frontier. Each local
         # saved gap, pending recovery and prefix template is counted separately
         # above; one full original metadata ceiling bounds that fixed frontier.
@@ -510,11 +537,7 @@ def capture_memory_bound(graph, stage, *, bounds, splits):
     boundary = _frozen_size(local)
     # No actual channel ports exist inside this fused work. Include every
     # possible original completed occurrence/edge/split and int63 metric.
-    frontier = dict(schema='demiflow.worker-frontier.v5', nodes=list(stage.occurrences),
-        splits=[s.split_id for s in splits], inputs=[], finished_ports=[e.edge_id for e in graph.edges],
-        closed_inputs=[], closed_outputs=[], durable_deliveries={}, emitted_eoi=[],
-        metrics={n.occurrence_id: dict(rows_input=maximum, rows_output=maximum) for n in graph.nodes},
-        event_sequence=maximum, consumed_deliveries={}, memory_frontiers={}, transport_tails={}, finite_reads={})
+    frontier = _fused_frontier_template(graph, stage, splits)
     frontier_raw = len(document(frontier, bounds.max_state_bytes))
     # capture_record_blocks enforces this hard retained ceiling before copying
     # the forest; the current scratch body remains an original FD, not RAM.
