@@ -7,7 +7,6 @@ from contextlib import closing
 from dataclasses import asdict
 import os
 from pathlib import Path
-import re
 import sys
 import time
 
@@ -33,13 +32,11 @@ _PROBE_BOUNDS = Bounds(
 def observe_host(deployment_id):
     """Inspect the host running this entry. Provisioners use the same host projection."""
     from demiflow.execution.seal.program_identity import platform_identity
-    from demiflow.resources.process_observation import _read, visibility
+    from demiflow.resources.process_observation import machine_identity, visibility
     from demiflow.resources.process_unit import process_identity
 
     try:
-        machine = _read("/etc/machine-id", maximum=64).decode("ascii").strip()
-        if not re.fullmatch(r"[0-9a-f]{32}", machine) or machine == "0" * 32:
-            raise ValueError("Invalid Linux machine identity")
+        machine = machine_identity()
         process = process_identity(os.getpid())
         return HostObservation(
             deployment_id, identity(["demiflow-native-host-v1", machine]), visibility()["boot_id"],
