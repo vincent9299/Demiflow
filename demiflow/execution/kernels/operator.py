@@ -663,6 +663,27 @@ class OperatorKernel:
             self._cleanup_on_failure()
             raise
 
+    def _mark_recovery_restriction(self, reason):
+        self.recovery_restriction = reason
+        self._services.journal.restrict_recovery(self._occurrence)
+
+    def _operator_state_binding(self, slot):
+        from demiflow.execution.operator_bindings.work import OperatorStateBinding
+        from demiflow.execution.kernels.task_scope import snapshot_resident_function, restore_resident_function
+        from demiflow.execution.kernels.operator_state import snapshot_auto_state, restore_auto_state
+
+        assignment = self._services.assignment
+        owner = self._shared_actor.binding['state_owner'] if self._shared_actor is not None else self._occurrence
+        return OperatorStateBinding(
+            identity_parts=(assignment.run_id, assignment.action_id, owner, self._partition_id,
+                            slot if self._worker_scope else 0,
+                            (self._task_ordinal or 0) if self._task_rows and self._shared_actor is None else None),
+            parallelism=1 if self._worker_scope else self._concurrency,
+            mark_restriction=self._mark_recovery_restriction,
+            snapshot_function=snapshot_resident_function, restore_function=restore_resident_function,
+            snapshot_instance=snapshot_auto_state, restore_instance=restore_auto_state,
+        )
+
     def _create_instance(self, slot):
         from dataclasses import replace
         from demiflow.data.plan import CallableSpec
@@ -691,41 +712,10 @@ class OperatorKernel:
                 call_args=declaration.call_args, call_kwargs=declaration.call_kwargs, occurrence=self._occurrence)
             declaration = replace(declaration, target=target, call_args=args, call_kwargs=kwargs)
         instance = _resolve_instance(self._spec, self._services, declaration=declaration)
-        if self._spec.kind in {'prompt', 'embedding', 'agent', 'fetch', 'document'}:
-            from demiflow.execution.operator_bindings.dataflow_models import bind_model_services
-            instance = bind_model_services(instance, self._spec, services=self._services)
-        from demiflow.execution.native_queue.dataflow_acquisition_call import AcquisitionCall
-        from demiflow.execution.native_queue.dataflow_acquisition_call import ProducerCall
-        from demiflow.execution.operator_bindings.dataflow_search import NativeSearchCall
-        # A real native writer declaration already imported its canonical
-        # class while the sealed program was loaded. Merely recognizing an
-        # ordinary callable must not initialize Lance and its driver stack.
-        # Inspect only the known module table, never user class attributes.
-        import sys
-        stream_lance = sys.modules.get('demiflow.execution.native_queue.dataflow_stream_lance')
-        stream_lance_type = (vars(stream_lance).get('StreamLanceCall')
-                             if stream_lance is not None else None)
-        if any(type(instance) is native for native in
-               (AcquisitionCall, ProducerCall, NativeSearchCall, stream_lance_type)):
-            instance.bind(self._services, self._occurrence)
-        from demiflow.data.result_cache import CacheCall
-        if isinstance(instance, CacheCall):
-            restriction = instance.validate_runtime_state(1 if self._worker_scope else self._concurrency)
-            if restriction is not None:
-                self.recovery_restriction = restriction
-                self._services.journal.restrict_recovery(self._occurrence)
-            state_owner = (self._shared_actor.binding['state_owner']
-                           if self._shared_actor is not None else self._occurrence)
-            from demiflow.execution.kernels.task_scope import snapshot_resident_function, restore_resident_function
-            from demiflow.execution.kernels.operator_state import snapshot_auto_state, restore_auto_state
-            instance.bind_checkpoint_cache(_hash_id(['cache-state-owner-v1',
-                self._services.assignment.run_id, self._services.assignment.action_id,
-                state_owner, self._partition_id, slot if self._worker_scope else 0,
-                (self._task_ordinal or 0) if self._task_rows and self._shared_actor is None else None]),
-                snapshot_function=snapshot_resident_function, restore_function=restore_resident_function,
-                snapshot_instance=snapshot_auto_state, restore_instance=restore_auto_state)
-            from demiflow.execution.operator_bindings.dataflow_models import bind_cached_model_services
-            bind_cached_model_services(instance.fn, services=self._services, node_id=self._occurrence)
+        from demiflow.execution.operator_bindings.work import bind_work
+
+        instance = bind_work(instance, self._spec, occurrence=self._occurrence, services=self._services,
+                             state_binding=lambda: self._operator_state_binding(slot))
         import inspect
         owner = self._state_owner(instance)
         lifecycle = (None if inspect.isroutine(owner) or inspect.isclass(owner)
