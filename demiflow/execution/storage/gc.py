@@ -509,8 +509,10 @@ class _Trace:
                 for dependency in local_boundary_roots(raw, bounds=self.bounds):
                     self.add(dependency)
             elif media in (CHANNEL_COMPLETION_MEDIA, 'application/vnd.demiflow.channel_completion.v1',
-                           'application/vnd.demiflow.channel_completion.v2', STATE_MEDIA_TYPE,
-                           'application/vnd.demiflow.channel_state.v4'):
+                           'application/vnd.demiflow.channel_completion.v2',
+                           'application/vnd.demiflow.channel_completion.v3', STATE_MEDIA_TYPE,
+                           'application/vnd.demiflow.channel_state.v4',
+                           'application/vnd.demiflow.channel_state.v5'):
                 self.channel_evidence(self.read_control_material(store, ref), media_type=media)
             elif media == PACK_MEDIA:
                 self.check(ref.size_bytes)

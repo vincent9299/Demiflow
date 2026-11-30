@@ -599,25 +599,55 @@ class DataflowCheckpointCoordinator:
 
     def _prove_local_candidate(self, pending):
         from demiflow.execution.exchange.boundary_proof import prove_local_boundaries
-        from demiflow.execution.outputs.checkpoint_evidence import terminal_boundary_evidence
-        if pending.inherited or any(c.local_boundary_ref is None for c in pending.contributions.values()):
-            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Mixed local and completed boundaries require their exact delivery proof')
-        graph, terminals = self._boundary_graph(), {}
-        for value in pending.contributions.values():
+        from demiflow.execution.outputs.checkpoint_evidence import terminal_boundary_evidence, completed_terminal_evidence
+        graph, terminals, completed = self._boundary_graph(), {}, {}
+        contributions = (*pending.inherited, *pending.contributions.values())
+        for value in contributions:
+            if value.completion_ref is not None:
+                completion = self._read_boundary_completion(value)
+                completed[value.work_id] = completion
+                terminals.update(completed_terminal_evidence(completion, graph=graph,
+                    physical=self._physical, store=self._store, bounds=self._physical.bounds))
+                continue
+            if value.local_boundary_ref is None or value.work_id not in pending.local_boundaries:
+                raise DataflowError('UNSUPPORTED_CAPABILITY', 'Mixed candidate lacks an original local boundary or natural completion')
             terminals.update(terminal_boundary_evidence(pending.local_boundaries[value.work_id], value,
                 work=pending.request.work_specs[value.work_id], graph=graph, store=self._store, bounds=self._physical.bounds))
         return prove_local_boundaries(pending.local_boundaries, cut=pending.request, physical=self._physical,
             graph=graph, store=self._store, bounds=self._physical.bounds,
-            delivery_evidence=pending.captured_events, terminal_evidence=terminals)
+            delivery_evidence=pending.captured_events, terminal_evidence=terminals, completed_evidence=completed)
+
+    def _read_boundary_completion(self, contribution):
+        """Read material already authenticated by contribute_completion or the prior ACK."""
+        from demiflow.execution.contracts.dataflow_codec import decode_wire
+        from demiflow.execution.storage.reading import read_sealed_chunks
+        ref = contribution.completion_ref
+        value = decode_wire(b''.join(read_sealed_chunks(self._store, ref, media_type=ref.media_type,
+            max_bytes=self._physical.bounds.max_control_bytes)), type_name='WorkCompletion', bounds=self._physical.bounds)
+        context = self._action.context
+        if ((value.run_id, value.action_id, value.plan_id, value.plan_revision)
+                != (context.ref.run_id, self._action.action_id, self._physical.plan_id, self._physical.plan_revision)
+                or value.attempt > context.attempt
+                or (value.work_id, value.participant_id, value.allocation_id, value.boot_id, value.assignment_epoch)
+                != (contribution.work_id, contribution.participant_id, contribution.allocation_id,
+                    contribution.boot_id, contribution.assignment_epoch)
+                or (value.sources, value.buffers, value.effects, value.sinks)
+                != (contribution.sources, contribution.buffers, contribution.effects, contribution.sinks)):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Completed boundary differs from its original authenticated contribution')
+        return value
 
     def _verify_confirmed_boundaries(self, image):
         from demiflow.execution.exchange.boundary_proof import prove_confirmed_local_boundaries
-        from demiflow.execution.outputs.checkpoint_evidence import terminal_boundary_evidence
+        from demiflow.execution.outputs.checkpoint_evidence import terminal_boundary_evidence, completed_terminal_evidence
         from .local_capture import read_saved_boundary
         if not any(c.local_boundary_ref is not None for c in image.contributions):
             return
         graph, boundaries, digests, terminals = self._boundary_graph(), {}, {}, {}
         for value in image.contributions:
+            if value.completion_ref is not None:
+                terminals.update(completed_terminal_evidence(self._read_boundary_completion(value), graph=graph,
+                    physical=self._physical, store=self._store, bounds=self._physical.bounds))
+                continue
             work = image.cut.work_specs.get(value.work_id)
             if value.local_boundary_ref is None or work is None:
                 raise DataflowError('UNSUPPORTED_CAPABILITY', 'Mixed recovery boundaries require their exact original delivery proof')

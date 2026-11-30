@@ -38,3 +38,21 @@ def terminal_boundary_evidence(boundary, contribution, *, work, graph, store, bo
     if seen != set(contribution.sinks):
         raise DataflowError('FENCED', 'Saved sinks and captured terminal occurrences differ')
     return result
+
+
+def completed_terminal_evidence(completion, *, graph, physical, store, bounds):
+    """Verify the original completed work's manifests, without a live event."""
+    stage = next(stage for stage in physical.stages if stage.stage_id == completion.stage_id)
+    expected = {node.kernel.configuration.get('sink_id', node.kernel.kind)
+                for node in graph.nodes if node.occurrence_id in stage.occurrences
+                and node.occurrence_id in graph.terminals}
+    if expected != set(completion.sinks):
+        raise DataflowError('FENCED', 'Completed sinks differ from the original sealed terminal work')
+    result = {}
+    for sink_id, ref in completion.sinks.items():
+        manifest = read_sink_json(store, ref, max_bytes=bounds.max_control_bytes, media_type=MANIFEST_MEDIA)
+        combined = combine_prepared_sinks((ref,), sink_id=sink_id, store=store, bounds=bounds)
+        if manifest['partition_id'] != completion.partition_id:
+            raise DataflowError('FENCED', 'Completed terminal manifest belongs to another partition')
+        result[(completion.work_id, sink_id)] = ref, 0, combined['total_rows']
+    return result
