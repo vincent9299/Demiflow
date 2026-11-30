@@ -577,6 +577,17 @@ def validate_gap_capture_identity(*, cut_id, capture_id, work_id, assignment_epo
     _uint(assignment_epoch, positive=True)
 
 
+def decode_checkpoint_boundary_digests(value, *, bounds):
+    """Read a bounded work→digest map; the state/ACK owner proves its values."""
+    original = _Budget(bounds).copy(value)
+    if type(original) is not dict or len(original) > bounds.max_partitions:
+        _fail('boundary digests require a bounded original-work mapping')
+    for key, digest in original.items():
+        _digest(key)
+        _digest(digest)
+    return _freeze(original)
+
+
 def _decode_checkpoint_value(value, bounds, parser):
     budget = _Budget(bounds)
     original = budget.copy(value)

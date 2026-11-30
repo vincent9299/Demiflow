@@ -169,3 +169,65 @@ def test_terminal_nonzero_requires_the_original_publication_input_not_worker_sel
     assert prove(items, terminal={key: (ref, 0, 1)}).cut_id == items[4].cut_id
     with pytest.raises(DataflowError, match='verified publication input'):
         prove(items, terminal={key: (ref, 0, 2)})
+
+
+def saved_image(items):
+    from demiflow.execution.contracts.dataflow import CutContribution, RecoveryImage
+    bounds, store, graph, physical, cut, works, boundaries = items
+    contributions, refs, digests = [], [], {}
+    for work_id, value in boundaries.items():
+        work = cut.work_specs[work_id]
+        raw = contract.encode_local_boundary(value, bounds=bounds)
+        ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=contract.LOCAL_BOUNDARY_MEDIA)
+        refs.append(ref)
+        allocation, boot, epoch = cut.work_assignments[work_id]
+        contributions.append(CutContribution(cut.cut_id, compute_participant_id(work.stage_id, work.partition_id), boot,
+            (), {}, {}, (), (), {}, False, schema='demiflow.dataflow_cut_contribution.v5',
+            work_id=work_id, allocation_id=allocation, assignment_epoch=epoch, local_boundary_ref=ref))
+        digests[work_id] = contract.local_boundary_digest(**{key: value[key] for key in
+            ('cut_id', 'work_id', 'plan_revision', 'inputs', 'outputs', 'pending_inputs')}, state_digests={}, bounds=bounds)
+    image = RecoveryImage(sha('original-ACK'), cut, tuple(contributions), {}, (),
+        schema='demiflow.dataflow_recovery_image.v5', resume_work_ids=tuple(sorted(boundaries)), material_roots=tuple(refs))
+    return image, digests
+
+
+def prove_saved(items, image, digests):
+    from demiflow.execution.exchange.boundary_proof import prove_confirmed_local_boundaries
+    bounds, store, graph, physical, cut, works, boundaries = items
+    boundaries = {key: json.loads(contract.encode_local_boundary(value, bounds=bounds)) for key, value in boundaries.items()}
+    return prove_confirmed_local_boundaries(boundaries, image=image, physical=physical, graph=graph,
+        store=store, bounds=bounds, boundary_digests=digests, terminal_evidence={})
+
+
+def test_confirmed_boundary_uses_original_image_artifacts_without_recreating_worker_events(monkeypatch):
+    from demiflow.execution.contracts import checkpoint_control
+    items = fixture()
+    image, digests = saved_image(items)
+    monkeypatch.setattr(checkpoint_control, 'decode_checkpoint_captured',
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError('invented live event')))
+    proof = prove_saved(items, image, digests)
+    assert dict(proof.boundary_digests) == digests
+    wrong = dict(digests); wrong[items[-2]['c'].work_id] = sha('wrong-member-state-bytes')
+    with pytest.raises(DataflowError, match='another captured downstream'):
+        prove_saved(items, image, wrong)
+
+
+def test_confirmed_candidate_is_bound_to_actual_ack_bytes_and_still_rejects_ahead_consumer():
+    items = fixture()
+    image, digests = saved_image(items)
+    items[-1][items[-2]['p'].work_id]['outputs'] = []
+    with pytest.raises(DataflowError, match='original ACK contribution'):
+        prove_saved(items, image, digests)
+    # Even a shape-valid image is never a substitute for the cross-edge proof.
+    image, digests = saved_image(items)
+    with pytest.raises(DataflowError, match='ahead'):
+        prove_saved(items, image, digests)
+
+
+def test_confirmed_v4_or_mixed_completion_requires_its_original_delivery_projection():
+    items = fixture()
+    image, digests = saved_image(items)
+    old = replace(image.contributions[0], schema='demiflow.dataflow_cut_contribution.v4', local_boundary_ref=None)
+    image = replace(image, contributions=(old, *image.contributions[1:]))
+    with pytest.raises(DataflowError, match='all-v5'):
+        prove_saved(items, image, digests)

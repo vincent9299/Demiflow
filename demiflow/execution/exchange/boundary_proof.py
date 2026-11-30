@@ -11,7 +11,7 @@ import hashlib
 from types import MappingProxyType
 
 from ..contracts import local_boundary as contract
-from ..contracts.dataflow import ArtifactRef, CutRequest, DataflowGraph, PhysicalDataflow, WorkerEvent, thaw_json
+from ..contracts.dataflow import ArtifactRef, CutRequest, DataflowGraph, PhysicalDataflow, RecoveryImage, WorkerEvent, thaw_json
 from ..contracts.dataflow_codec import artifact_reference_from_fields, compute_whole_work_id
 from ..contracts.dataflow_errors import DataflowError
 from ..contracts.record_codec import RECORD_FRAMES_MEDIA_TYPE, iter_record_frames
@@ -123,6 +123,53 @@ def prove_local_boundaries(boundaries, *, cut, physical, graph, store, bounds,
     replay gaps require their original confirmed-image/program proof and are
     explicitly refused until that consumer is connected, never guessed here.
     """
+    return _prove_boundary_set(boundaries, cut=cut, physical=physical, graph=graph, store=store,
+        bounds=bounds, delivery_evidence=delivery_evidence, terminal_evidence=terminal_evidence)
+
+
+def prove_confirmed_local_boundaries(boundaries, *, image, physical, graph, store, bounds,
+                                    boundary_digests, terminal_evidence):
+    """Recheck an original ACK image without inventing retired Worker events.
+
+    13 must first verify the original ACK/carrier, typed closure and individual
+    kernel-member bytes, and recompute ``boundary_digests`` from those bytes.
+    Here the exact contributed boundary artifacts are read back and the same
+    cross-edge/material proof runs again. This path currently requires a full,
+    nonfinal all-v5 candidate; inherited v4 completions need their original
+    precise delivery-chain projection before they can join this proof.
+    """
+    if (type(image) is not RecoveryImage or image.schema != 'demiflow.dataflow_recovery_image.v5'
+            or image.cut.final or image.completed_work or any(
+                value.schema != 'demiflow.dataflow_cut_contribution.v5' or value.completion_ref is not None
+                for value in image.contributions)):
+        _fail('confirmed proof requires a nonfinal all-v5 original image', 'UNSUPPORTED_CAPABILITY')
+    digests = contract.decode_checkpoint_boundary_digests(boundary_digests, bounds=bounds)
+    contributions = {value.work_id: value for value in image.contributions}
+    if (not isinstance(boundaries, Mapping) or set(boundaries) != set(contributions)
+            or set(digests) != set(contributions)):
+        _fail('confirmed boundary and original contribution membership differ', 'FENCED')
+    for work_id, contribution in contributions.items():
+        ref = contribution.local_boundary_ref
+        if ref not in image.material_roots or ref.size_bytes > min(bounds.max_control_bytes, bounds.max_state_bytes):
+            _fail('confirmed boundary lacks its exact bounded original material root')
+        size, digest, chunks = 0, hashlib.sha256(), []
+        for chunk in store.read(ref, max_bytes=ref.size_bytes):
+            if type(chunk) is not bytes or size + len(chunk) > ref.size_bytes:
+                _fail('confirmed boundary read exceeds its original length')
+            size += len(chunk); digest.update(chunk); chunks.append(chunk)
+        if size != ref.size_bytes or digest.hexdigest() != ref.digest:
+            _fail('confirmed boundary bytes differ from the original ACK material')
+        raw = b''.join(chunks)
+        chunks.clear()
+        original = contract.decode_local_boundary(raw, bounds=bounds)
+        if original != contract.decode_local_boundary(boundaries[work_id], bounds=bounds):
+            _fail('provided boundary differs from the original ACK contribution', 'FENCED')
+    return _prove_boundary_set(boundaries, cut=image.cut, physical=physical, graph=graph, store=store,
+        bounds=bounds, boundary_digests=digests, terminal_evidence=terminal_evidence)
+
+
+def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, terminal_evidence,
+                        delivery_evidence=None, boundary_digests=None):
     from ..contracts.checkpoint_control import decode_checkpoint_captured
     if type(cut) is not CutRequest or type(physical) is not PhysicalDataflow or type(graph) is not DataflowGraph:
         _fail('proof requires the original sealed plan, graph and cut', 'INVALID_CONTRACT')
@@ -130,7 +177,8 @@ def prove_local_boundaries(boundaries, *, cut, physical, graph, store, bounds,
             or graph.dag_id != physical.dag_id):
         _fail('candidate differs from its original plan and work membership', 'FENCED')
     if (not isinstance(boundaries, Mapping) or set(boundaries) != set(cut.work_specs)
-            or not isinstance(delivery_evidence, Mapping) or set(delivery_evidence) != set(boundaries)
+            or (boundary_digests is None and (not isinstance(delivery_evidence, Mapping)
+                or set(delivery_evidence) != set(boundaries)))
             or not isinstance(terminal_evidence, Mapping)):
         _fail('candidate and authenticated capture membership differ', 'FENCED')
     if len(boundaries) > bounds.max_partitions:
@@ -141,7 +189,7 @@ def prove_local_boundaries(boundaries, *, cut, physical, graph, store, bounds,
     by_partition, parsed, captured = {}, {}, {}
     execution_identity = None
     for work_id, raw in boundaries.items():
-        work, event = cut.work_specs[work_id], delivery_evidence[work_id]
+        work = cut.work_specs[work_id]
         stage = stages.get(work.stage_id)
         if (stage is None or work.partition_id not in stage.partitions
                 or work_id != compute_whole_work_id(graph.action_id, cut.plan_revision, work.stage_id, work.partition_id)):
@@ -153,22 +201,26 @@ def prove_local_boundaries(boundaries, *, cut, physical, graph, store, bounds,
         if (value['work_id'] != work_id or value['cut_id'] != cut.cut_id
                 or value['plan_revision'] != cut.plan_revision):
             _fail('boundary is not a member of this original cut', 'FENCED')
-        if (type(event) is not WorkerEvent or event.work_id != work_id
-                or (event.allocation_id, event.boot_id, event.assignment_epoch) != cut.work_assignments[work_id]
-                or event.plan_revision != cut.plan_revision):
-            _fail('captured event differs from the original physical work', 'FENCED')
-        facts = decode_checkpoint_captured(event, bounds=bounds)
-        expected_capture = contract.checkpoint_capture_key(
-            contract.checkpoint_storage_key(graph.action_id, cut.cut_id), plan_revision=cut.plan_revision,
-            stage_id=work.stage_id, partition_id=work.partition_id)
-        if facts['cut_id'] != cut.cut_id or facts['capture_id'] != expected_capture:
-            _fail('captured event belongs to another cut or original capture purpose', 'FENCED')
-        event_identity = event.run_id, event.attempt, event.fence
-        if execution_identity is not None and execution_identity != event_identity:
-            _fail('candidate mixes different original execution authorities', 'FENCED')
-        execution_identity = event_identity
-        if facts['output_frontier'] != contract.decode_logical_output_frontier(_logical(value), bounds=bounds):
-            _fail('saved output differs from the actually captured logical frontier', 'FENCED')
+        if boundary_digests is not None:
+            facts = dict(boundary_digest=boundary_digests[work_id])
+        else:
+            event = delivery_evidence[work_id]
+            if (type(event) is not WorkerEvent or event.work_id != work_id
+                    or (event.allocation_id, event.boot_id, event.assignment_epoch) != cut.work_assignments[work_id]
+                    or event.plan_revision != cut.plan_revision):
+                _fail('captured event differs from the original physical work', 'FENCED')
+            facts = decode_checkpoint_captured(event, bounds=bounds)
+            expected_capture = contract.checkpoint_capture_key(
+                contract.checkpoint_storage_key(graph.action_id, cut.cut_id), plan_revision=cut.plan_revision,
+                stage_id=work.stage_id, partition_id=work.partition_id)
+            if facts['cut_id'] != cut.cut_id or facts['capture_id'] != expected_capture:
+                _fail('captured event belongs to another cut or original capture purpose', 'FENCED')
+            event_identity = event.run_id, event.attempt, event.fence
+            if execution_identity is not None and execution_identity != event_identity:
+                _fail('candidate mixes different original execution authorities', 'FENCED')
+            execution_identity = event_identity
+            if facts['output_frontier'] != contract.decode_logical_output_frontier(_logical(value), bounds=bounds):
+                _fail('saved output differs from the actually captured logical frontier', 'FENCED')
         parsed[work_id], captured[work_id] = value, facts
 
     def edge_stream(stream, work, *, output=False, occurrence=None, port=None):
