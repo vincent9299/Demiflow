@@ -246,6 +246,8 @@ class DriverJournalService:
             with self._journal.execution_guard(self._fence) as db:
                 db.execute("""CREATE TABLE IF NOT EXISTS runtime_worker_bindings (
                     allocation_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, document TEXT NOT NULL)""")
+                from demiflow.execution.journal.checkpoint_gc import migrate, require_unpaused
+                migrate(db)
                 previous = db.execute('SELECT revision, document FROM runtime_worker_bindings WHERE allocation_id=?',
                                       (lease.allocation_id,)).fetchone()
                 old = json.loads(previous[1]) if previous is not None else None
@@ -258,13 +260,16 @@ class DriverJournalService:
                             or (work is not None and assignment_epoch <= last['assignment_epoch'])):
                         raise DataflowError('FENCED', 'New work must advance the original released assignment epoch')
                 if old != binding:
+                    if old is None or old['work_id'] is None:
+                        require_unpaused(db, self._action.action_id)
                     if old is not None and old['work_id'] is not None:
                         closing = {**old, 'business_enabled': False}
                         if binding != closing or not old['business_enabled']:
                             raise DataflowError('FENCED', 'Original work must be released before changing its authorization')
                     revision = 1 if previous is None else previous[0] + 1
                     raw = json.dumps(binding, sort_keys=True, separators=(',', ':'))
-                    db.execute('INSERT OR REPLACE INTO runtime_worker_bindings VALUES (?,?,?)',
+                    db.execute('INSERT INTO runtime_worker_bindings(allocation_id,revision,document) VALUES (?,?,?) '
+                               'ON CONFLICT(allocation_id) DO UPDATE SET revision=excluded.revision,document=excluded.document',
                                (lease.allocation_id, revision, raw))
             self._leases[lease.allocation_id] = lease
             self._worker_occurrences[(lease.allocation_id, lease.boot_id)] = occurrences
@@ -355,6 +360,60 @@ class DriverJournalService:
             row = db.execute('SELECT revision,document FROM runtime_worker_bindings WHERE allocation_id=?',
                              (allocation_id,)).fetchone()
         return {**json.loads(row[1]), 'revision': row[0]} if row is not None else None
+
+    def checkpoint_storage_bindings(self, owners):
+        """Read exact original revisions for 03's bounded physical owner set."""
+        from demiflow.execution.contracts.dataflow import WorkerLease
+        from demiflow.execution.journal.checkpoint_gc import worker_binding
+        if not isinstance(owners, (tuple, list)) or len(owners) > self._bounds.max_partitions:
+            raise DataflowError('BUDGET_EXCEEDED', 'Storage participants exceed original worker bound')
+        result = []
+        with self._lock, self._journal._connection() as db:
+            if self._closed:
+                raise DataflowError('FENCED', 'Storage authority is closed')
+            for item in owners:
+                if type(item) is not tuple or len(item) != 3 or type(item[0]) is not WorkerLease:
+                    raise DataflowError('INVALID_CONTRACT', 'Storage participant needs its original lease and paired work')
+                lease, work, epoch = item
+                current = self._leases.get(lease.allocation_id)
+                if (current is None or replace(current, expires_at_ms=lease.expires_at_ms) != lease
+                        or (work is None) != (epoch is None)
+                        or epoch is not None and (type(epoch) is not int or not 0 < epoch < 2**63)):
+                    raise DataflowError('FENCED', 'Storage participant differs from its original physical lease')
+                row = worker_binding(db, lease.allocation_id)
+                if row is None:
+                    raise DataflowError('FENCED', 'Storage participant has no current work binding')
+                revision, value = row
+                if ((value['action_id'], value['fence'], value['boot_id'], value['work_id'], value['assignment_epoch'])
+                        != (self._action.action_id, self._fence, lease.boot_id, work, epoch)
+                        or value['program_loading']):
+                    raise DataflowError('FENCED', 'Storage participant changed before its read projection')
+                result.append((lease.allocation_id, lease.boot_id, work, epoch, revision))
+        if len({item[0] for item in result}) != len(result):
+            raise DataflowError('INVALID_CONTRACT', 'Storage participant cannot repeat an allocation')
+        return tuple(sorted(result))
+
+    def record_checkpoint_storage_event(self, event):
+        """Authenticate a real 14 observation without inventing a worker revision."""
+        from demiflow.execution.contracts.checkpoint_storage_control import decode_checkpoint_storage_event
+        _lease_matches(self._action, event)
+        _payload_bytes(event, self._bounds)
+        facts = decode_checkpoint_storage_event(event, bounds=self._bounds)
+        with self._lock:
+            if self._closed:
+                raise DataflowError('FENCED', 'Storage authority is closed')
+            lease = self._leases.get(event.allocation_id)
+            if lease is None or lease.boot_id != event.boot_id:
+                raise DataflowError('FENCED', 'Storage observation has another physical birth')
+            binding = self._journal.checkpoint_storage_participant(self._fence, self._action.action_id,
+                pause_id=facts['pause_id'], allocation_id=event.allocation_id, bounds=self._bounds)
+            if (event.boot_id, event.work_id, event.assignment_epoch) != binding[1:4]:
+                raise DataflowError('FENCED', 'Storage observation changed its frozen logical work')
+            method = (self._journal.record_checkpoint_storage_pause if event.kind == 'checkpoint_storage_quiesced'
+                      else self._journal.end_checkpoint_storage_pause)
+            method(self._fence, self._action.action_id, pause_id=facts['pause_id'], binding=binding,
+                   facts=facts, bounds=self._bounds)
+        return facts
 
     def _require_confirmed_worker_cleanup(self, allocation_id, *, scope=None):
         self._check_grant()

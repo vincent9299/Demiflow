@@ -315,6 +315,8 @@ class RunJournal:
             db.execute('ALTER TABLE runtime_sources ADD COLUMN checkpoint_cut_key TEXT')
         from demiflow.execution.journal.checkpoint_plans import migrate as migrate_checkpoint_plans
         migrate_checkpoint_plans(db)
+        from demiflow.execution.journal.checkpoint_gc import migrate as migrate_checkpoint_gc
+        migrate_checkpoint_gc(db)
         owner_columns = {r[1] for r in db.execute('PRAGMA table_info(artifact_owner)')}
         if 'direct' not in owner_columns:
             db.execute('ALTER TABLE artifact_owner ADD COLUMN direct INTEGER NOT NULL DEFAULT 1')
@@ -1522,6 +1524,8 @@ class RunJournal:
         if len(raw.encode()) + 128 > min(bounds.max_control_bytes, bounds.max_state_bytes):
             raise DataflowError('BUDGET_EXCEEDED', 'Checkpoint root leaves no space for its closed marker')
         with self.execution_guard(fence) as db:
+            from demiflow.execution.journal.checkpoint_gc import require_unpaused
+            require_unpaused(db, value['action_id'])
             configuration = json.loads(db.execute('SELECT document FROM runtime_identity').fetchone()[0])
             attempt, actual_fence = db.execute('SELECT attempt,fence FROM runtime_owner').fetchone()
             if ((value['run_id'], value['attempt'], value['fence']) != (configuration['run_id'], attempt, fence)
@@ -1552,6 +1556,24 @@ class RunJournal:
             db.execute('INSERT INTO runtime_sources(action_id,document,checkpoint_cut_key,checkpoint_plan_key) VALUES (?,?,?,?)',
                        (cut_key, raw, cut_key, plan_key))
         return cut_key
+
+    def begin_checkpoint_storage_pause(self, fence, action_id, *, pause_id, expected_revision,
+                                       confirmed_commit_id, bindings, bounds):
+        from demiflow.execution.journal.checkpoint_gc import begin
+        return begin(self, fence, action_id, pause_id=pause_id, expected_revision=expected_revision,
+                     confirmed_commit_id=confirmed_commit_id, bindings=bindings, bounds=bounds)
+
+    def record_checkpoint_storage_pause(self, fence, action_id, *, pause_id, binding, facts, bounds):
+        from demiflow.execution.journal.checkpoint_gc import record
+        return record(self, fence, action_id, pause_id=pause_id, binding=binding, facts=facts, bounds=bounds)
+
+    def checkpoint_storage_participant(self, fence, action_id, *, pause_id, allocation_id, bounds):
+        from demiflow.execution.journal.checkpoint_gc import participant
+        return participant(self, fence, action_id, pause_id=pause_id, allocation_id=allocation_id, bounds=bounds)
+
+    def end_checkpoint_storage_pause(self, fence, action_id, *, pause_id, binding, facts, bounds):
+        from demiflow.execution.journal.checkpoint_gc import end
+        return end(self, fence, action_id, pause_id=pause_id, binding=binding, facts=facts, bounds=bounds)
 
     def register_checkpoint_capture(self, fence, *, cut_key, capture_key, binding, bounds):
         """Register immutable original work ownership before sending a capture request."""
@@ -2005,6 +2027,8 @@ class RunJournal:
                 or type(size) is not int or size <= 0):
             raise RecoveryContractError('Invalid staging owner or size')
         with self.execution_guard(fence) as db:
+            from demiflow.execution.journal.checkpoint_gc import require_publication_open
+            require_publication_open(db, binding)
             origin, cut_key = self._staging_authority(db, fence, binding, checkpoint, program_scratch=True)
             self._check_staging_checkpoint(db, reservation_id, cut_key, checkpoint, binding)
             old = db.execute('SELECT store_id,device,inode,initial_bytes FROM runtime_dataflow_staging WHERE reservation_id=?', (reservation_id,)).fetchone()
@@ -2108,6 +2132,8 @@ class RunJournal:
         if any(type(v) is not int or not 0 < v < 2**63 for v in (size, ceiling)):
             raise RecoveryContractError('Invalid staging growth')
         with self.execution_guard(fence) as db:
+            from demiflow.execution.journal.checkpoint_gc import require_publication_open
+            require_publication_open(db, binding)
             origin, cut_key = self._staging_authority(db, fence, binding, checkpoint, program_scratch=True)
             self._check_staging_checkpoint(db, reservation_id, cut_key, checkpoint, binding)
             self._check_staging_worker(db, reservation_id, origin)
