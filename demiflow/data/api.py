@@ -25,10 +25,6 @@ from .sources import (
 def _select_executor(executor=None, *, workers=4, block_size=256):
     """Select the existing default host only at public assembly boundaries."""
     if executor is None:
-        from ..execution.pipeline.run_context import current_run
-        configured = getattr(current_run(), 'default_executor', None)
-        if configured is not None:
-            return configured
         from ..execution.executors.local import LocalDatasetExecutor
         executor = LocalDatasetExecutor(workers=workers, block_size=block_size)
     return executor
