@@ -6,13 +6,10 @@ import os
 from pathlib import Path
 import re
 import shutil
-import stat
-import sys
-import tempfile
 import uuid
 
 from ..errors import LanceWriteConflict
-from demiflow.execution.hosts.bounded_process import ProcessSlots, sample_directory_bytes, write_json_atomic
+from demiflow.execution.hosts.bounded_process import sample_directory_bytes, write_json_atomic
 from demiflow.execution.hosts.native_preparation import (
     PreparationExitUnknown, PreparationLimits, run_preparation,
 )
@@ -50,18 +47,8 @@ def _resource_options(cfg):
 
 
 def _index_slots(resources):
-    if not sys.platform.startswith('linux'):
-        raise ValueError('Managed Lance index preparation requires Linux process/lock support')
-    capacity = {'threads': resources.threads, 'rss': resources.max_rss_bytes}
-    group = hashlib.sha256(Path('/proc/self/cgroup').read_bytes() + json.dumps(capacity).encode()).hexdigest()[:16]
-    directory = Path(tempfile.gettempdir()) / f'demiflow-index-{os.getuid()}-{group}'
-    directory.mkdir(mode=0o700, exist_ok=True)
-    info = directory.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
-        raise PermissionError('Lance index slot directory is not owned by the current user')
-    slots = ProcessSlots(directory, resources, label='Lance index')
-    slots.initialize()
-    return slots
+    from .preparation import lance_slots
+    return lance_slots(resources)
 
 
 def _prepare_in_process(request, slots):

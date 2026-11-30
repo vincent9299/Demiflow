@@ -470,6 +470,11 @@ def unlink_unprotected_artifact(path):
     from demiflow.execution.contracts.recovery_contract import RecoveryContractError
     if any(p.is_symlink() for p in (path, *path.parents)):
         raise RecoveryContractError('Orphan path contains a symlink')
+    if path.is_dir():
+        from demiflow.execution.hosts.preparation_staging import reclaim_preparation_stage
+        reclaimed = reclaim_preparation_stage(path)
+        if reclaimed is not None:
+            return reclaimed
     if path.exists():
         path.unlink()
         return 1

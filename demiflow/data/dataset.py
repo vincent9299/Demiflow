@@ -2126,8 +2126,9 @@ class Dataset:
         from .datasink import FileWriteTarget
         from .plan import WriteOp
         from demiflow.execution.contracts.dataflow_errors import DataflowError
+        from demiflow.lance.model import LanceWriteSpec
 
-        if type(target) is not FileWriteTarget:
+        if type(target) not in (FileWriteTarget, LanceWriteSpec):
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Graph write requires a supported passive target declaration')
         if type(mode) is not str or mode not in {"create", "append", "overwrite", "merge"}:
             raise ValueError("unsupported Dataset.write mode")

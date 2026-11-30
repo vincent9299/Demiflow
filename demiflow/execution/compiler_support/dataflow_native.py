@@ -225,21 +225,32 @@ def collect_fixed_residency(operation, *, concurrency):
     return facts['reserved_bytes'] // actor.arguments['concurrency'] * concurrency
 
 
-def file_write_configuration(operation):
-    """Read the sealed whole-file capability without binding a native target."""
+def graph_write_configuration(operation):
+    """Read a sealed write capability without opening any target."""
     from demiflow.data.datasink import FileWriteTarget
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     from demiflow.execution.contracts.recovery_contract import document
     from demiflow.execution.outputs.sinks import describe_target
+    from demiflow.errors import InvalidLanceRequest
+    from demiflow.lance.model import LanceWriteSpec
 
     target = operation.target
-    if type(target) is not FileWriteTarget:
-        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Graph write requires a supported passive target declaration')
     options = {'mode': operation.mode, 'commit_scope': operation.commit_scope,
                'request_policy': operation.request_policy}
     capabilities = describe_target(target, mode=operation.mode, commit_scope=operation.commit_scope)
     if operation.request_policy is not None and not capabilities['controlled_attempts']:
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Write target cannot control its actual request attempts')
-    declaration = target.declaration()
+    if type(target) is FileWriteTarget:
+        declaration, kind = target.declaration(), 'file'
+    elif type(target) is LanceWriteSpec:
+        from demiflow.execution.seal.program_identity import describe
+        from demiflow.lance.schema_merge import validate_schema_merge_declaration
+        try:
+            validate_schema_merge_declaration(target)
+        except InvalidLanceRequest as exc:
+            raise DataflowError('UNSUPPORTED_CAPABILITY', str(exc)) from exc
+        declaration, kind = describe(target), 'lance_schema_merge'
+    else:
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Graph write requires a supported passive target declaration')
     document(declaration)
-    return {'target_kind': 'file', 'target': declaration, **options}
+    return {'target_kind': kind, 'target': declaration, **options}

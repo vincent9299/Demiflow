@@ -60,8 +60,8 @@ class PreparationExitUnknown(PreparationError):
     """The child may still hold its slot and be writing staged files."""
 
 
-def _start_preparation(worker, control, env, locks):
-    descriptors = [lock.fileno() for lock in locks]
+def _start_preparation(worker, control, env, locks, inherited_fds=()):
+    descriptors = [lock.fileno() for lock in locks] + list(inherited_fds)
     descriptors.extend(inherited_unit())
     return subprocess.Popen([sys.executable, '-B', '-m', worker, str(control)],
                             env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -84,15 +84,18 @@ def _note(path, report):
 
 
 def run_preparation(*, worker, job, request, slots, diagnostics,
-                    environment, staged_directory=None, max_staged_bytes=None):
+                    environment, staged_directory=None, max_staged_bytes=None,
+                    max_total_disk_bytes=None, check_stop=lambda: None,
+                    scratch_root=None, inherited_fds=()):
     """Hold the native slot through child exit and verify the bounded receipt."""
     options = slots.options
-    with slots.admit() as (number, locks):
-        directory = Path(tempfile.mkdtemp(prefix='demiflow-native-preparation-'))
+    with slots.admit(check_open=check_stop) as (number, locks):
+        directory = Path(tempfile.mkdtemp(prefix='demiflow-native-preparation-', dir=scratch_root))
         keep_scratch = False
         try:
             return _run_preparation(worker, job, request, options, diagnostics, environment,
-                                    staged_directory, max_staged_bytes, directory, number, locks)
+                                    staged_directory, max_staged_bytes, max_total_disk_bytes,
+                                    check_stop, directory, number, locks, inherited_fds)
         except PreparationExitUnknown:
             # The child itself owns the inherited lock until it really exits.
             # Its directory is also live until then.
@@ -104,7 +107,8 @@ def run_preparation(*, worker, job, request, slots, diagnostics,
 
 
 def _run_preparation(worker, job, request, options, diagnostics, environment,
-                     staged_directory, max_staged_bytes, directory, number, locks):
+                     staged_directory, max_staged_bytes, max_total_disk_bytes,
+                     check_stop, directory, number, locks, inherited_fds):
     import cloudpickle
     import psutil
 
@@ -146,16 +150,20 @@ def _run_preparation(worker, job, request, options, diagnostics, environment,
                 return 'scratch'
             if max_staged_bytes is not None and staged > max_staged_bytes:
                 return 'staged_bytes'
+            if max_total_disk_bytes is not None and scratch + staged > max_total_disk_bytes:
+                return 'total_disk_bytes'
             return None
 
         try:
-            process = _start_preparation(worker, control, env, locks)
+            check_stop()
+            process = _start_preparation(worker, control, env, locks, inherited_fds)
             log = PipeLog(process.stdout, diagnostic)
             report['pid'] = process.pid
             _note(diagnostic / 'result.json', report)
             owned = psutil.Process(process.pid)
             next_disk = lead
             while process.poll() is None:
+                check_stop()
                 log.drain()
                 try:
                     rss = owned.memory_info().rss
@@ -178,6 +186,7 @@ def _run_preparation(worker, job, request, options, diagnostics, environment,
                     break
                 time.sleep(max(0, min(.1, deadline - time.monotonic())))
             report['exit_code'] = process.wait()
+            check_stop()
             log.drain()
             outcome_file = directory / 'outcome.json'
             outcome = _read_result(outcome_file, FILE_BYTES) if outcome_file.exists() else {}
