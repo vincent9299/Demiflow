@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING
 from ..contracts.dataflow import (
     FIXED_SCAN_BATCHES, JOURNAL_EVENT_KINDS,
     ActionHandle, ActionRequest, ArtifactRef, Bounds, ControlReply, CutContribution,
-    CutRequest, DriverServices, ExecutionStatus, PhysicalDataflow, ReadyWork,
+    CutRequest, DriverServices, ExecutionStatus, PartitionWork, PhysicalDataflow, ReadyWork,
     RecoveryImage, RuntimePolicy, SealedExecution, TerminalResult, WorkerAssignment,
     WorkerEvent, WorkerLease,
 )
@@ -393,7 +393,7 @@ class DataflowExecution:
             from dataclasses import replace
             lease = replace(lease, grant_ref=staged)
         endpoint = make_host_endpoint(lease, services=self._services)
-        self._services.journal_service.register_worker(lease, stage.occurrences)
+        self._services.journal_service.register_worker(lease, stage.occurrences, business_enabled=False)
         try:
             from demiflow.execution.checkpoint.residency import participant_ids
             owns_image = self._restore_image is not None and any(
@@ -411,13 +411,28 @@ class DataflowExecution:
         return lease
 
     def _activate(self, lease: WorkerLease, stage) -> None:
+        from ..contracts.dataflow_codec import compute_whole_work_id
+
         endpoint = self._endpoints[lease.allocation_id]
-        endpoint.activate(self._assignment(lease, stage))
+        assignment = self._assignment(lease, stage)
+        journal = self._services.journal_service
+        journal.register_worker(lease, stage.occurrences, business_enabled=False, program_loading=True)
+        try:
+            endpoint.activate(assignment)
+        finally:
+            journal.register_worker(lease, stage.occurrences, business_enabled=False)
         # A successful activation receipt means the original leased worker is
         # resident. EOI is not an exit; only confirmed retirement removes it.
         self._active_worker_allocations.add(lease.allocation_id)
         self._peak_active_workers = max(self._peak_active_workers,
                                         len(self._active_worker_allocations))
+        partition, = lease.partition_ids
+        work = PartitionWork('demiflow.partition_work.v1',
+            compute_whole_work_id(assignment.action_id, assignment.plan_revision, stage.stage_id, partition),
+            stage.stage_id, partition, tuple(split.split_id for split in assignment.source_splits), ())
+        epoch = self._scheduler.assign_work(lease, work)
+        journal.register_worker(lease, stage.occurrences, work=work, assignment_epoch=epoch)
+        endpoint.assign_work(work, assignment_epoch=epoch)
         for partition in lease.partition_ids:
             self._by_partition[partition] = endpoint
 
@@ -1049,6 +1064,9 @@ class DataflowExecution:
         if event.boot_id != lease.boot_id:
             raise DataflowError("FENCED", "event boot_id differs from lease",
                                 context={"allocation_id": event.allocation_id})
+        endpoint = self._endpoints.get(event.allocation_id)
+        if endpoint is not None:
+            endpoint._check_event_identity(event)
 
     def pump(self, *, deadline_ms: int) -> ExecutionStatus:
         try:
@@ -1248,7 +1266,7 @@ class DataflowExecution:
         payload = _thaw_json(event.payload) if event.payload is not None else {}
         endpoint = self._endpoints[event.allocation_id]
         lease = self._scheduler.leases[event.allocation_id]
-        if event.kind == 'ready':
+        if event.kind in ('ready', 'work_started'):
             if set(payload) != {'worker_process_id', 'runner_thread_id'} or any(
                     type(value) is not int or not 0 < value < 2**63 for value in payload.values()):
                 raise DataflowError('INVALID_CONTRACT', 'worker identity observation must contain positive PID/TID')

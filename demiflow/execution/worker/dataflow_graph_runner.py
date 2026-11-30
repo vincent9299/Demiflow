@@ -743,8 +743,8 @@ class WorkerGraphRunner:
     def _run(self):
         try:
             import os
-            self._send('ready', {'worker_process_id': os.getpid(),
-                                 'runner_thread_id': threading.get_native_id()})
+            kind = 'work_started' if self.e._work_binding is not None else 'ready'
+            self._send(kind, {'worker_process_id': os.getpid(), 'runner_thread_id': threading.get_native_id()})
             while not self.e._cancel_event.is_set():
                 with self._condition:
                     generation = self._wake_generation

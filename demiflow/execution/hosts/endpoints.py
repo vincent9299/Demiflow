@@ -116,6 +116,8 @@ class _EndpointBase:
         self._business_batch = None
         self._business_bytes = 0
         self._activity_generation = 0
+        self._work_binding = None
+        self._work_started = False
 
     @property
     def worker_identity(self) -> tuple[str, str]:
@@ -188,6 +190,60 @@ class _EndpointBase:
                 or event.fence != assignment.fence or event.allocation_id != self._allocation_id
                 or event.boot_id != self._boot_id or event.plan_revision != assignment.plan_revision):
             raise DataflowError("FENCED", "Worker event differs from its allocation/attempt")
+        if (self._work_binding is not None or event.work_id is not None) and (
+                event.work_id, event.assignment_epoch) != self._work_binding:
+            raise DataflowError("FENCED", "Worker event differs from the dispatched work")
+
+    def assign_work(self, work, *, assignment_epoch):
+        assignment = self._assignment
+        if not self._activated or self._cleanup_completed or self._closed_flag:
+            raise DataflowError('FENCED', 'Work dispatch requires an active physical shell')
+        binding = (work.work_id, assignment_epoch)
+        if self._work_binding == binding and self._work_started:
+            return
+        if self._work_binding is not None:
+            raise DataflowError('FENCED', 'Physical shell already has an outstanding work binding')
+        if (work.stage_id != assignment.lease.stage_id
+                or (work.partition_id,) != assignment.lease.partition_ids
+                or work.source_split_ids != tuple(split.split_id for split in assignment.source_splits)):
+            raise DataflowError('FENCED', 'Work dispatch exceeds the original physical assignment')
+        wire = encode_wire(work, type_name='PartitionWork', bounds=assignment.bounds).decode()
+        self._work_binding = binding
+        self.send_business({'kind': 'assign_work', 'work': wire, 'assignment_epoch': assignment_epoch,
+            'run_id': assignment.run_id, 'attempt': assignment.attempt, 'fence': assignment.fence,
+            'allocation_id': self._allocation_id, 'boot_id': self._boot_id, 'scope_id': self._scope_id,
+            'plan_revision': assignment.plan_revision, 'controller_epoch': assignment.attempt})
+        self._await_work_start()
+
+    def _await_work_start(self):
+        from demiflow.execution.contracts.dataflow import JOURNAL_EVENT_KINDS, thaw_json
+        from demiflow.execution.contracts.dataflow_failures import restore_failure
+
+        deferred = []
+        limit = self._services.bounds.max_pending_events
+        deadline = time.monotonic() + self._services.policy.control_timeout_ms / 1000
+        try:
+            while not self._work_started:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise DataflowError('DEADLINE_EXCEEDED', 'No work_started from the assigned Worker')
+                self._deliver_pending_journal_replies()
+                for event in self.poll(max_events=limit, deadline_ms=min(50, max(1, int(remaining * 1000)))):
+                    self._check_event_identity(event)
+                    if event.kind in JOURNAL_EVENT_KINDS:
+                        self._early_event(event)
+                        continue
+                    if len(deferred) >= limit:
+                        raise DataflowError('BUDGET_EXCEEDED', 'Work startup events exceed the control window')
+                    deferred.append(event)
+                    if event.kind == 'failure':
+                        raise restore_failure(thaw_json(event.payload))
+                    if event.kind == 'work_started':
+                        self._work_started = True
+                if not self._work_started:
+                    time.sleep(min(.002, remaining))
+        finally:
+            self._events.extendleft(reversed(deferred))
 
     def _k3_envelope(self, kind: str, payload: dict) -> dict:
         from demiflow.execution.contracts.envelope import WORKER_PROTOCOL_VERSION
@@ -269,7 +325,7 @@ class _EndpointBase:
 
     def _early_event(self, event):
         self._check_event_identity(event)
-        if event.kind in ("ready", "data", "ack", "idle", "terminal", "eoi", "cut", "failure", "closed", "progress", "checkpoint_wait"):
+        if event.kind in ("ready", "work_started", "data", "ack", "idle", "terminal", "eoi", "cut", "failure", "closed", "progress", "checkpoint_wait"):
             if len(self._events) >= self._services.bounds.max_pending_events:
                 raise DataflowError("BUDGET_EXCEEDED", "activation event queue exceeds bound")
             self._events.append(event)

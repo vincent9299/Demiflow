@@ -85,7 +85,7 @@ JOURNAL_EVENT_KINDS = frozenset({
     "restrict_recovery", "queue", "native_request",
 })
 _EVENT_KINDS = JOURNAL_EVENT_KINDS | frozenset({
-    "ready", "progress", "cut", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait",
+    "ready", "work_started", "progress", "cut", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait",
 })
 _COMPLETIONS = frozenset({"source_exhausted", "terminal_satisfied", "cancelled", "incomplete"})
 _PRODUCER_STATUSES = frozenset({"succeeded", "failed", "cancelled", "unknown"})
@@ -1052,6 +1052,31 @@ class SealedExecution:
 
 
 @dataclass(frozen=True)
+class PartitionWork:
+    schema: Literal["demiflow.partition_work.v1"]
+    work_id: str
+    stage_id: str
+    partition_id: str
+    source_split_ids: tuple[str, ...]
+    input_refs: tuple[ArtifactRef, ...]
+    chunk: None = None
+
+    def __post_init__(self):
+        if self.schema != "demiflow.partition_work.v1" or self.chunk is not None:
+            raise _err("invalid whole partition work schema")
+        _sha256(self.work_id, "PartitionWork.work_id")
+        _ident(self.stage_id, "PartitionWork.stage_id")
+        _ident(self.partition_id, "PartitionWork.partition_id")
+        splits = _str_tuple(self.source_split_ids, "PartitionWork.source_split_ids")
+        for split in splits:
+            _ident(split, "PartitionWork.source_split_ids")
+        if len(splits) != len(set(splits)):
+            raise _err("PartitionWork.source_split_ids must be unique")
+        object.__setattr__(self, "source_split_ids", splits)
+        object.__setattr__(self, "input_refs", _ref_tuple(self.input_refs, "PartitionWork.input_refs"))
+
+
+@dataclass(frozen=True)
 class ReadyWork:
     stage_id: str
     partition_id: str
@@ -1258,8 +1283,8 @@ class EffectReply:
 
 @dataclass(frozen=True)
 class WorkerEvent:
-    schema: Literal["demiflow.dataflow_event.v3"]
-    kind: Literal["ready", "progress", "cut", "effect", "artifact", "reserve", "read_action", "read_configuration", "restrict_recovery", "check_grant", "queue", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait"]
+    schema: Literal["demiflow.dataflow_event.v3", "demiflow.dataflow_event.v4"]
+    kind: Literal["ready", "work_started", "progress", "cut", "effect", "artifact", "reserve", "read_action", "read_configuration", "restrict_recovery", "check_grant", "queue", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait"]
     operation_id: str
     run_id: str
     attempt: int
@@ -1271,10 +1296,16 @@ class WorkerEvent:
     controller_epoch: int
     payload_ref: ArtifactRef | None
     payload: Mapping[str, Json] | None
+    work_id: str | None = None
+    assignment_epoch: int | None = None
 
     def __post_init__(self):
-        if self.schema != "demiflow.dataflow_event.v3":
-            raise _err("WorkerEvent.schema must be demiflow.dataflow_event.v3")
+        if self.schema == "demiflow.dataflow_event.v4":
+            _sha256(self.work_id, "WorkerEvent.work_id")
+            _int(self.assignment_epoch, "WorkerEvent.assignment_epoch", minimum=1)
+        elif (self.schema != "demiflow.dataflow_event.v3" or self.work_id is not None
+                or self.assignment_epoch is not None or self.kind == "work_started"):
+            raise _err("WorkerEvent work identity differs from its schema")
         _enum(self.kind, "WorkerEvent.kind", _EVENT_KINDS)
         _sha256(self.operation_id, "WorkerEvent.operation_id")
         _ident(self.run_id, "WorkerEvent.run_id")
