@@ -305,6 +305,9 @@ class _FrozenRowSet(frozenset):
 
 def thaw_record_value(value):
     """Return ordinary business containers without changing list/tuple identity."""
+    from .buffer_layout import BufferRowRef
+    if type(value) is BufferRowRef:
+        return {key: thaw_record_value(value[key]) for key in value}
     kind = type(value)
     if (value is None or kind is str or kind is int or kind is float
             or kind is bool or kind is bytes):
@@ -367,6 +370,9 @@ def _record_value(value, label: str):
     validates every leaf and its byte/node budget before transport; this root
     check does not admit code objects or invoke serialization hooks.
     """
+    from .buffer_layout import BufferRowRef
+    if type(value) is BufferRowRef:
+        return value  # Exact internal validated layout; its owner stays live.
     if isinstance(value, _RuntimeMapping):
         return _row(value, label)
     if type(value) in (bool, int, float, str, bytes, list, tuple, set, frozenset,
@@ -779,6 +785,7 @@ class Record:
     schema_ref: ArtifactRef | None = None
     block_partition: BlockPartition | None = None
     material_refs: tuple[ArtifactRef, ...] = ()
+    _transport_hold: object | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self):
         _sha256(self.record_id, "Record.record_id")
@@ -1276,7 +1283,7 @@ class WorkerLease:
 
 @dataclass(frozen=True)
 class WorkerAssignment:
-    schema: Literal["demiflow.dataflow_assignment.v3", "demiflow.dataflow_assignment.v4"]
+    schema: Literal["demiflow.dataflow_assignment.v3", "demiflow.dataflow_assignment.v4", "demiflow.dataflow_assignment.v5"]
     run_id: str
     action_id: str
     attempt: int
@@ -1294,13 +1301,23 @@ class WorkerAssignment:
     native_limits: Mapping[str, Json] | None = None
 
     model_bindings: Mapping[str, Json] | None = None
+    exchange_shared_min_bytes: int = 1 << 20
+    chunk_policies: Mapping[str, Json] | None = None
 
     def __post_init__(self):
         if self.model_bindings is not None:
             object.__setattr__(self, "model_bindings", _json_map(self.model_bindings, "WorkerAssignment.model_bindings"))
         version = "v4" if self.model_bindings is not None else "v3"
-        if self.schema != "demiflow.dataflow_assignment." + version:
+        if self.schema != 'demiflow.dataflow_assignment.v5' and self.schema != "demiflow.dataflow_assignment." + version:
             raise _err("assignment model bindings differ from its schema")
+        _int(self.exchange_shared_min_bytes, 'WorkerAssignment.exchange_shared_min_bytes', minimum=1, maximum=2**63 - 1)
+        if self.schema != 'demiflow.dataflow_assignment.v5':
+            if self.exchange_shared_min_bytes != 1 << 20 or self.chunk_policies is not None:
+                raise _err('transport configuration requires explicit assignment v5')
+        if self.chunk_policies is not None:
+            object.__setattr__(self, 'chunk_policies', _json_map(self.chunk_policies, 'WorkerAssignment.chunk_policies'))
+            if self.chunk_policies:
+                raise _err('nonempty assignment chunk policies require D14 implementation')
         _ident(self.run_id, "WorkerAssignment.run_id")
         _ident(self.action_id, "WorkerAssignment.action_id")
         _int(self.attempt, "WorkerAssignment.attempt")
@@ -2079,8 +2096,10 @@ class DriverServices:
     job_gpu: int = 0
     # Borrowed from the run owner; private 07 state is never encoded or copied.
     execution_shares: object | None = None
+    exchange_shared_min_bytes: int = 1 << 20
 
     def __post_init__(self):
+        _int(self.exchange_shared_min_bytes, 'DriverServices.exchange_shared_min_bytes', minimum=1, maximum=2**63 - 1)
         if not isinstance(self.policy, RuntimePolicy):
             raise _err("DriverServices.policy must be a RuntimePolicy")
         if not isinstance(self.bounds, Bounds):
@@ -2762,7 +2781,7 @@ def validate_native_limits(value):
 
 
 def clone_record(record, **changes):
-    """Revalidate a copy; external replacement values keep normal DTO checks.
+    """Revalidate metadata; unchanged immutable bodies retain their owner.
 
     Only the original, bounded source-position document is thawed. Its tuples
     are frozen JSON arrays, unlike business payload tuples whose type matters.
@@ -2772,6 +2791,12 @@ def clone_record(record, **changes):
         raise DataflowError('INVALID_CONTRACT', 'clone_record requires a validated Record')
     if 'source_position' not in changes:
         changes['source_position'] = thaw_json(record.source_position)
+    if 'inline' not in changes and record.inline is not None:
+        # Validate the new shell through the normal constructor, then retain
+        # only this exact Record's already frozen body. No public bypass flag.
+        result = replace(record, inline=False, **changes)
+        object.__setattr__(result, 'inline', record.inline)
+        return result
     return replace(record, **changes)
 
 
@@ -2872,3 +2897,8 @@ REF_CARRIER = 'stored_typed_row.v1'
 MIN_TERMINAL_WORKSPACE = 8192
 
 MIN_TERMINAL_INDEX = 3072  # First block and its first forest root.
+
+# One neutral import surface for planning and execution consumers. The value
+# modules below contain no transport service, allocation or runtime authority.
+from .transport import TransportEndpoint, TransferBlock
+from .buffer_layout import BufferBlock, BufferRowRef, describe_buffer_block, restore_buffer_block

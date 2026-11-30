@@ -66,6 +66,9 @@ def aref(key: str | None = None) -> d.ArtifactRef:
 
 
 _WIRE_OVERRIDE = {
+    "TransportEndpoint": {"allocation_id": "allocation", "carriers": ("tcp",),
+                          "formats": ("record_frames",)},
+    "TransferBlock": {"artifact": aref()},
     "Record": {"inline": {}},
     "KernelSpec": {"effect": "pure"},
     "ValueEdge": {"kind": "fixed_dataset", "output_port": "dataset", "input_port": "train"},

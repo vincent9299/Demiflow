@@ -42,6 +42,7 @@ from .dataflow import thaw_json as _thaw_json, AggregateState, ArtifactCommand, 
 from .dataflow import JOURNAL_EVENT_KINDS, NATIVE_JOURNAL_OPERATIONS, WORKER_PROVIDERS, PartitionWork, RECOVERY_IMAGE_SCHEMA, WorkCompletion, canonical_recovery_roots
 from .dataflow_errors import DATAFLOW_ERROR_CODES, DataflowError
 from .dataflow_kinds import REQUEST_SHARE_EVENTS, EXECUTION_SHARE_EVENTS
+from .transport import TransportEndpoint, TransferBlock
 
 WIRE_SCHEMA = "demiflow.runtime_wire.v3"
 
@@ -148,6 +149,15 @@ def _dtos(name):
 
 
 _WIRE_TYPES = {
+    "TransportEndpoint": (TransportEndpoint, (
+        ("allocation_id", _ot()), ("controller_id", _ot()), ("boot_id", _t()),
+        ("host_id", _t()), ("process_key", _t()), ("sharing_domain", _ot()),
+        ("carriers", _STRS), ("formats", _STRS),
+    )),
+    "TransferBlock": (TransferBlock, (
+        ("schema", ("lit", "demiflow.transfer_block.v1")), ("block_id", _S),
+        ("row_count", _i()), ("encoded_bytes", _i()), ("artifact", _OR), ("peer", _OJM),
+    )),
     "ArtifactRef": (ArtifactRef, (
         ("digest", _S), ("size_bytes", _i()), ("store_id", _I), ("key", ("key",)), ("media_type", _t()),
     )),
@@ -601,6 +611,9 @@ _V4_FIELDS = {
 
 def _wire_fields(type_name, payload):
     original = _WIRE_TYPES[type_name][1]
+    if type_name == 'WorkerAssignment' and payload.get('schema') == 'demiflow.dataflow_assignment.v5':
+        return (('schema', ('lit', 'demiflow.dataflow_assignment.v5')), *original[1:],
+                ('model_bindings', _OJM), ('exchange_shared_min_bytes', _i(1)), ('chunk_policies', _OJM))
     if type_name == 'ResidencyPlan' and (payload.get('execution_progress') or payload.get('execution_group_progress')):
         return (*original, ('execution_progress', _JMM), ('execution_group_progress', _JMM))
     if type_name == 'PhysicalDataflow' and payload.get('schema') == 'demiflow.physical_dataflow.v5':
@@ -637,6 +650,9 @@ def _wire_fields(type_name, payload):
 
 
 def _frame_schema(type_name, payload):
+    if type_name in {'TransportEndpoint', 'TransferBlock'} or (type_name == 'WorkerAssignment'
+            and payload.get('schema') == 'demiflow.dataflow_assignment.v5'):
+        return 'demiflow.runtime_wire.v5'
     if (type_name == 'ResidencyPlan' and (payload.get('execution_progress') or payload.get('execution_group_progress'))
             or type_name == 'PhysicalDataflow' and payload.get('schema') == 'demiflow.physical_dataflow.v5'):
         return 'demiflow.runtime_wire.v5'
@@ -694,6 +710,25 @@ def _cross_record(p):
     has_inline = p["inline"] is not None
     if has_ref == has_inline:
         raise _err("Record payload must have exactly one of inline/payload_ref")
+
+
+def _cross_transportendpoint(payload):
+    from .transport import endpoint_from_document
+    endpoint_from_document(payload)
+
+
+def _cross_transferblock(payload):
+    TransferBlock(**dict(payload, artifact=None if payload['artifact'] is None
+                         else ArtifactRef(**payload['artifact'])))
+
+
+def _cross_transport_assignment(payload):
+    if payload.get('schema') == 'demiflow.dataflow_assignment.v5':
+        from .dataflow import _int
+        _int(payload['exchange_shared_min_bytes'], 'WorkerAssignment.exchange_shared_min_bytes',
+             minimum=1, maximum=2**63 - 1)
+        if payload['chunk_policies']:
+            raise _err('nonempty assignment chunk policies require D14 implementation')
 
 
 def _cross_sourcepoll(p):
@@ -810,6 +845,8 @@ def _cross_finitescope(p):
 
 
 def _cross_cutrequest(p):
+    from .transport import reject_runtime_transport
+    reject_runtime_transport(p)
     if len(p["participants"]) != len(set(p["participants"])):
         raise _err("CutRequest.participants must be unique")
     if p.get('schema') == 'demiflow.dataflow_cut_request.v4' and not p['participants'] and not p['final']:
@@ -817,6 +854,8 @@ def _cross_cutrequest(p):
 
 
 def _cross_recoveryimage(payload):
+    from .transport import reject_runtime_transport
+    reject_runtime_transport(payload)
     if payload.get('schema') != RECOVERY_IMAGE_SCHEMA:
         return
     material = tuple(ArtifactRef(**value) for value in payload['material_roots'])
@@ -828,6 +867,9 @@ def _cross_recoveryimage(payload):
 
 
 _CROSS_VALIDATORS = {
+    "WorkerAssignment": _cross_transport_assignment,
+    "TransportEndpoint": _cross_transportendpoint,
+    "TransferBlock": _cross_transferblock,
     "Record": _cross_record,
     "SourcePoll": _cross_sourcepoll,
     "WorkerEvent": _cross_workerevent,
@@ -949,6 +991,10 @@ def _project_field(value, spec):
 def _project_payload(value, type_name):
     if type_name == "Record" and value.material_refs:
         raise _err("material-bearing Record requires the versioned record document")
+    if type_name == 'Record':
+        from .buffer_layout import BufferRowRef
+        if type(value.inline) is BufferRowRef:
+            raise _err('native row views require an explicit buffer layout or record document')
     fields = _wire_fields(type_name, vars(value))
     payload = {}
     for name, spec in fields:
@@ -1266,12 +1312,15 @@ def _identity_project(value):
         return {
             field.name: _identity_project(getattr(value, field.name))
             for field in dataclasses.fields(value)
-            if not (isinstance(value, RuntimePolicy) and field.name in ("max_active_workers", "native_limits", "worker_mode")
+            if not (isinstance(value, Record) and field.name == '_transport_hold')
+            and not (isinstance(value, RuntimePolicy) and field.name in ("max_active_workers", "native_limits", "worker_mode")
                     and getattr(value, field.name) is None)
             and not (isinstance(value, StageSpec) and field.name == "kernel_memory_bytes"
                      and value.kernel_memory_bytes is None)
             and not (isinstance(value, WorkerAssignment) and field.name == "native_limits"
                      and value.native_limits is None)
+            and not (isinstance(value, WorkerAssignment) and field.name in {'exchange_shared_min_bytes', 'chunk_policies'}
+                     and value.schema != 'demiflow.dataflow_assignment.v5')
             and not (isinstance(value, (WorkerAssignment, RecoveryImage)) and field.name == "model_bindings"
                      and value.model_bindings is None)
             and not (isinstance(value, (PhysicalDataflow, DataflowGraph)) and field.name in {"jobs", "value_edges"}

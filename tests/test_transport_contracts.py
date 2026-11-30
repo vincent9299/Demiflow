@@ -1,0 +1,268 @@
+"""D11 native bytes, owner lifetimes and strict transport descriptions."""
+from dataclasses import replace
+import gc
+import weakref
+
+import numpy as np
+import pyarrow as pa
+import pytest
+
+from demiflow.execution.contracts.dataflow import (
+    ArtifactRef, BufferBlock, BufferRowRef, Record, TransferBlock, TransportEndpoint,
+    clone_record, describe_buffer_block, restore_buffer_block, thaw_json, thaw_record_value,
+)
+from demiflow.execution.contracts.dataflow_codec import encode_wire, decode_wire, validate_dataflow_record
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.buffer_layout import layout_bytes, validate_buffer_layout
+from demiflow.execution.contracts.transport import endpoint_document
+from demiflow.planning.dataflow_policy import resolve_runtime_policy
+
+
+@pytest.fixture
+def bounds():
+    return resolve_runtime_policy({}, {}, provider='local')[1]
+
+
+def endpoint(*, controller=False):
+    return TransportEndpoint(None if controller else 'allocation', 'action-reader' if controller else None,
+        'boot', 'host', 'process-start', 'local-domain',
+        ('local_ref', 'local_channel', 'shm', 'tcp'), ('records', 'record_frames', 'buffer_views'))
+
+
+def record(value, *, material_refs=()):
+    return Record('a' * 64, {'source': 's', 'position': 0}, None, value, 512, 0,
+                  material_refs=material_refs)
+
+
+class Owner:
+    def __init__(self, *values):
+        self.values = values
+
+
+def peer(block, *, format='buffer_views'):
+    layout = thaw_json(block.layout) if block is not None else None
+    body = sum(view.nbytes for view in block.buffers) if block is not None else 64
+    return dict(schema='demiflow.peer.v2', producer=endpoint_document(endpoint()),
+        key='1' * 32, format=format, bytes=body + (len(layout_bytes(layout)) if layout else 0),
+        body_bytes=body, sha256='2' * 64, layout=layout, offers=['shm', 'tcp'],
+        tcp={'host': '127.0.0.1', 'port': 12345, 'token': 'token'},
+        local={'path': '/tmp/demiflow-test.sock', 'token': 'token'}, max_batch_records=32)
+
+
+@pytest.mark.parametrize('controller', [False, True])
+def test_endpoints_roundtrip_preserves_distinct_controller_identity(bounds, controller):
+    item = endpoint(controller=controller)
+    restored = decode_wire(encode_wire(item, type_name='TransportEndpoint', bounds=bounds),
+                           type_name='TransportEndpoint', bounds=bounds)
+    assert restored == item
+    assert restored.identity == ('controller' if controller else 'worker',
+        'action-reader' if controller else 'allocation', 'boot', 'process-start')
+
+
+@pytest.mark.parametrize('mutation', [
+    {'controller_id': 'also-controller'}, {'allocation_id': None}, {'carriers': ('unknown',)},
+    {'carriers': ('tcp', 'tcp')}, {'sharing_domain': None}, {'process_key': ''},
+])
+def test_endpoint_validate_only_rejects_the_same_bad_capability_as_construction(bounds, mutation):
+    payload = endpoint_document(endpoint())
+    payload.update({key: list(value) if type(value) is tuple else value for key, value in mutation.items()})
+    with pytest.raises(DataflowError):
+        validate_dataflow_record(payload, type_name='TransportEndpoint', bounds=bounds)
+
+
+def test_native_array_crosses_layout_without_copy_and_child_view_owns_lifetime(bounds):
+    source = record({'array': np.arange(12, dtype=np.int32), 'label': 'original'})
+    block = describe_buffer_block((source,), bounds=bounds)
+    assert block is not None
+    owner = Owner(block.buffers)
+    alive = weakref.ref(owner)
+    rows = restore_buffer_block(block.layout, block.buffers, owner=owner, bounds=bounds)
+    array = rows[0].inline['array']
+    assert np.shares_memory(array, source.inline['array'])
+    assert not array.flags.writeable
+    child = array[1:4]
+    del rows, array, owner
+    gc.collect()
+    assert alive() is not None
+    np.testing.assert_array_equal(child, [1, 2, 3])
+    del child
+    gc.collect()
+    assert alive() is None
+
+
+def test_same_body_clone_preserves_array_identity_and_private_hold_never_enters_wire(bounds):
+    source = record({'array': np.arange(3)})
+    hold = Owner()
+    copied = clone_record(source, sequence=7, _transport_hold=hold)
+    assert copied.inline is source.inline
+    assert copied.inline['array'] is source.inline['array']
+    assert copied._transport_hold is hold
+    # Ordinary scalar Record wire remains unchanged; private state is omitted.
+    ordinary = clone_record(record({'answer': 4}), _transport_hold=hold)
+    raw = encode_wire(ordinary, type_name='Record', bounds=bounds)
+    assert b'transport_hold' not in raw
+    assert decode_wire(raw, type_name='Record', bounds=bounds)._transport_hold is None
+    external = np.arange(3)
+    replacement = clone_record(source, inline={'array': external})
+    external[:] = 9
+    np.testing.assert_array_equal(replacement.inline['array'], [0, 1, 2])
+
+
+def test_material_refs_survive_native_transport_and_public_value_detaches(bounds):
+    material = ArtifactRef('b' * 64, 3, 'run', 'b' * 64, 'application/octet-stream')
+    source = record({'array': np.arange(3)}, material_refs=(material,))
+    block = describe_buffer_block((source,), bounds=bounds)
+    restored = restore_buffer_block(block.layout, block.buffers, owner=Owner(block), bounds=bounds)[0]
+    assert restored.material_refs == (material,)
+    public = thaw_record_value(restored.inline)
+    assert public['array'].flags.writeable
+    assert not np.shares_memory(public['array'], restored.inline['array'])
+    with pytest.raises(DataflowError, match='versioned record document'):
+        encode_wire(restored, type_name='Record', bounds=bounds)
+
+
+def test_project_composes_names_without_reading_dropped_bytes_and_keeps_parent_charge(bounds, monkeypatch):
+    source = record({'large': b'x' * 2048, 'array': np.arange(5)})
+    block = describe_buffer_block((source,), bounds=bounds)
+    row = BufferRowRef(block, 0)
+    projected = row.project((('array', 'renamed'),)).project((('renamed', 'final'),))
+    assert projected.field_map == (('final', 'array'),)
+    monkeypatch.setattr(BufferRowRef, '__getitem__', lambda *args: pytest.fail('projection read body'))
+    narrowed = describe_buffer_block((clone_record(source, inline=projected),), bounds=bounds)
+    assert narrowed.resident_bytes == block.resident_bytes
+    assert len(narrowed.buffers) == 1
+    assert list(row.project(())) == []
+
+
+def test_layout_transfer_roundtrip_and_validate_only_check_same_closed_bytes(bounds):
+    block = describe_buffer_block((record({'array': np.arange(4)}),), bounds=bounds)
+    item = TransferBlock('demiflow.transfer_block.v1', 'f' * 64, 1, 512, None, peer(block))
+    raw = encode_wire(item, type_name='TransferBlock', bounds=bounds)
+    restored = decode_wire(raw, type_name='TransferBlock', bounds=bounds)
+    assert restored == item
+    assert b'owner' not in raw
+    payload = dict(schema=item.schema, block_id=item.block_id, row_count=1, encoded_bytes=512,
+                   artifact=None, peer=thaw_json(item.peer))
+    payload['peer']['body_bytes'] += 1
+    with pytest.raises(DataflowError, match='byte sizes'):
+        validate_dataflow_record(payload, type_name='TransferBlock', bounds=bounds)
+
+
+def test_recovery_codec_rejects_attempt_peer_descriptions(bounds):
+    from test_runtime_v3_c import make
+    block = describe_buffer_block((record({'array': np.arange(2)}),), bounds=bounds)
+    image = make('RecoveryImage', source_vector=(make('SourceCursor', offset={'peer': peer(block)}),))
+    with pytest.raises(DataflowError, match='recovery image'):
+        encode_wire(image, type_name='RecoveryImage', bounds=bounds)
+
+
+def test_assignment_v5_transports_threshold_explicitly_without_claiming_chunk_support(bounds):
+    from test_runtime_v3_c import make
+    assignment = make('WorkerAssignment', schema='demiflow.dataflow_assignment.v5',
+                      exchange_shared_min_bytes=2048)
+    raw = encode_wire(assignment, type_name='WorkerAssignment', bounds=bounds)
+    assert b'demiflow.runtime_wire.v5' in raw and b'"chunk_policies":null' in raw
+    assert decode_wire(raw, type_name='WorkerAssignment', bounds=bounds).exchange_shared_min_bytes == 2048
+    with pytest.raises(DataflowError, match='explicit assignment v5'):
+        make('WorkerAssignment', exchange_shared_min_bytes=2048)
+    with pytest.raises(DataflowError, match='D14'):
+        replace(assignment, chunk_policies={'domain': {}})
+    with pytest.raises(DataflowError, match='integer'):
+        replace(assignment, exchange_shared_min_bytes=True)
+    import json
+    payload = json.loads(raw)['payload']
+    payload['exchange_shared_min_bytes'] = 2**63
+    with pytest.raises(DataflowError, match='integer'):
+        validate_dataflow_record(payload, type_name='WorkerAssignment', bounds=bounds)
+
+
+@pytest.mark.parametrize('mutation', ['cycle', 'offset', 'stride', 'dtype', 'unknown', 'row', 'material'])
+def test_native_layout_rejects_unsafe_trees_and_ranges_before_views(bounds, mutation):
+    block = describe_buffer_block((record({'array': np.arange(5)}),), bounds=bounds)
+    layout = thaw_json(block.layout)
+    node = next(item for item in layout['values'] if item['kind'] == 'ndarray')
+    if mutation == 'cycle': layout['values'][-1]['fields'][0][1] = len(layout['values']) - 1
+    if mutation == 'offset': node['offset'] = 2**63 - 1
+    if mutation == 'stride': node['strides'][0] = -1
+    if mutation == 'dtype': node['dtype'] = '|O'
+    if mutation == 'unknown': node['callback'] = 'eval'
+    if mutation == 'row': layout['records'][0]['value_index'] = 0
+    if mutation == 'material': del layout['records'][0]['material_refs']
+    with pytest.raises(DataflowError):
+        restore_buffer_block(layout, block.buffers, owner=Owner(block), bounds=bounds)
+
+
+def test_plain_rows_and_unsupported_numpy_fall_back_without_mutating_records(bounds):
+    plain = record({'answer': 4})
+    assert describe_buffer_block((plain,), bounds=bounds) is None
+    temporal = record({'array': np.array([1], dtype='datetime64[ns]')})
+    assert describe_buffer_block((temporal,), bounds=bounds) is None
+    assert plain.inline['answer'] == 4
+
+
+def test_unbound_source_native_layout_cannot_be_published(bounds):
+    body = memoryview(b'original')
+    layout = dict(schema='demiflow.buffer_layout.v1', records=[{'value_index': 1}],
+        values=[dict(kind='bytes', buffer_index=0, offset=0, length=8),
+                dict(kind='mapping', fields=[['value', 0]])], buffers=[dict(length=8, alignment=1)])
+    block = BufferBlock(layout, (body,), Owner(body), 8)
+    assert BufferRowRef(block, 0)['value'] == b'original'
+    with pytest.raises(DataflowError, match='native record'):
+        TransferBlock('demiflow.transfer_block.v1', 'd' * 64, 1, 30, None, peer(block))
+    bound = describe_buffer_block((record(BufferRowRef(block, 0)),), bounds=bounds)
+    validate_buffer_layout(bound.layout, bound.buffers, bounds=bounds)
+
+
+def test_receiver_budget_rejects_native_size_without_decoding_body(bounds):
+    block = describe_buffer_block((record({'array': np.arange(100)}),), bounds=bounds)
+    with pytest.raises(DataflowError, match='resident bound'):
+        restore_buffer_block(block.layout, block.buffers, owner=Owner(block),
+                             bounds=replace(bounds, max_resident_bytes=32))
+
+
+def test_small_slice_charges_complete_parent_and_cyclic_layout_is_rejected(bounds):
+    body = memoryview(b'x' * 4096)[1:9]
+    layout = dict(schema='demiflow.buffer_layout.v1', records=[{'value_index': 1}],
+        values=[dict(kind='bytes', buffer_index=0, offset=0, length=8),
+                dict(kind='mapping', fields=[['value', 0]])], buffers=[dict(length=8, alignment=1)])
+    with pytest.raises(DataflowError, match='retained buffers'):
+        BufferBlock(layout, (body,), Owner(body), 8)
+    block = BufferBlock(layout, (body,), Owner(body), 4096)
+    assert block.resident_bytes == 4096
+    layout['values'].append(layout)
+    with pytest.raises(DataflowError, match='structural budget'):
+        validate_buffer_layout(layout, bounds=bounds, allow_unbound=True)
+
+
+def test_arrow_native_views_preserve_offsets_nulls_and_owner(bounds):
+    from demiflow.execution.contracts.record_schema import encode
+    array = pa.array([1, None, 3, 4], type=pa.int64()).slice(1, 2)
+    bodies = tuple(memoryview(buffer) for buffer in array.buffers())
+    # Arrow's buffers are logically immutable; make the transport view readonly.
+    bodies = tuple(view.toreadonly() for view in bodies)
+    metadata = thaw_json(describe_buffer_block((record({'dummy': b'x'}),), bounds=bounds).layout['records'][0])
+    metadata['value_index'] = 2
+    layout = dict(schema='demiflow.buffer_layout.v1', records=[metadata], values=[
+        dict(kind='arrow_array', type_schema=encode(pa.schema([('value', pa.int64())]), bounds=bounds),
+             length=2, offset=1, null_count=1, buffer_indices=[0, 1], children=[]),
+        dict(kind='arrow_element', array_index=0, row_index=1),
+        dict(kind='mapping', fields=[['number', 1]])],
+        buffers=[dict(length=view.nbytes, alignment=1) for view in bodies])
+    owner = Owner(array)
+    rows = restore_buffer_block(layout, bodies, owner=owner, bounds=bounds)
+    assert rows[0].inline['number'] == 3
+    from demiflow.execution.contracts.buffer_layout import _value
+    native = _value(rows[0].inline.block, 0)
+    assert native.to_pylist() == [None, 3]
+    assert native.buffers()[1].address == array.buffers()[1].address
+    invalid = thaw_json(layout)
+    invalid['values'][0]['null_count'] = 0
+    with pytest.raises(DataflowError, match='null count differs'):
+        restore_buffer_block(invalid, bodies, owner=owner, bounds=bounds)
+    alive = weakref.ref(owner)
+    del rows, owner
+    gc.collect()
+    assert alive() is not None
+    del native
+    gc.collect()
+    assert alive() is None

@@ -1,0 +1,563 @@
+"""Closed native-buffer layout and owner-preserving, read-only row views.
+
+This module describes existing immutable data. It never allocates shared
+memory, opens a descriptor, sends a message, or grants storage. Native arrays
+created here retain the caller's owner through Arrow's foreign-buffer base.
+"""
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+import json
+import math
+import struct
+from types import MappingProxyType
+
+from .dataflow_errors import DataflowError
+
+
+_SCHEMA = 'demiflow.buffer_layout.v1'
+_RECORD_FIELDS = frozenset({'record_id', 'source_position', 'sequence',
+    'encoded_bytes', 'schema_ref', 'block_partition', 'material_refs', 'value_index'})
+_NODE_FIELDS = {
+    'scalar': {'kind', 'value'}, 'mapping': {'kind', 'fields'},
+    'list': {'kind', 'items'}, 'tuple': {'kind', 'items'},
+    'bytes': {'kind', 'buffer_index', 'offset', 'length'},
+    'ndarray': {'kind', 'dtype', 'shape', 'strides', 'buffer_index', 'offset'},
+    'arrow_array': {'kind', 'type_schema', 'length', 'offset', 'null_count', 'buffer_indices', 'children'},
+    'arrow_element': {'kind', 'array_index', 'row_index'},
+}
+
+
+def _fail(message, *, budget=False):
+    raise DataflowError('BUDGET_EXCEEDED' if budget else 'INVALID_CONTRACT', message)
+
+
+def _int(value, label, *, maximum=2**63 - 1):
+    if type(value) is not int or not 0 <= value <= maximum:
+        _fail(label + ' must be a bounded nonnegative integer')
+    return value
+
+
+def _array(value, label):
+    if type(value) not in (tuple, list):
+        _fail(label + ' must be an array')
+    return value
+
+
+def _closed(value, fields, label):
+    if not isinstance(value, Mapping) or set(value) != fields:
+        _fail(label + ' has unexpected fields')
+
+
+def layout_bytes(layout):
+    """Canonical bounded metadata bytes; no native body is encoded here."""
+    from .dataflow import thaw_json
+    return json.dumps(thaw_json(layout), sort_keys=True, separators=(',', ':'),
+                      ensure_ascii=False, allow_nan=False).encode('utf8')
+
+
+def _layout_budget(layout, bounds):
+    from .dataflow import _freeze_json
+    from .dataflow_codec import _walk_budget
+    from .dataflow import thaw_json
+    maximum = bounds.max_control_bytes if bounds is not None else 1024 * 1024
+    depth = min(32, bounds.max_depth) if bounds is not None else 32
+    pending, count, text_bytes = [(layout, 0)], 0, 0
+    while pending:
+        item, level = pending.pop()
+        count += 1
+        if count > 65536 or level > depth:
+            _fail('buffer layout exceeds structural budget', budget=True)
+        if isinstance(item, Mapping):
+            if len(item) > 65536:
+                _fail('buffer layout exceeds structural budget', budget=True)
+            pending.extend((part, level + 1) for pair in item.items() for part in pair)
+        elif type(item) in (list, tuple):
+            if len(item) > 65536:
+                _fail('buffer layout exceeds structural budget', budget=True)
+            pending.extend((part, level + 1) for part in item)
+        elif type(item) is str:
+            if len(item) > maximum:
+                _fail('buffer layout exceeds metadata byte budget', budget=True)
+            text_bytes += len(item.encode('utf8'))
+            if text_bytes > maximum:
+                _fail('buffer layout exceeds metadata byte budget', budget=True)
+    frozen = _freeze_json(thaw_json(layout), 'buffer layout')
+    state = _walk_budget(thaw_json(frozen), depth)
+    if state[1] > maximum or len(layout_bytes(frozen)) > maximum:
+        _fail('buffer layout exceeds metadata byte budget', budget=True)
+    return frozen
+
+
+def _arrow_type(node, bounds):
+    import pyarrow as pa
+    from .record_schema import decode
+    if bounds is None:
+        from types import SimpleNamespace
+        bounds = SimpleNamespace(max_control_bytes=65536, max_batch_bytes=65536,
+                                 max_depth=32, max_nodes=65536)
+    schema = decode(node['type_schema'], bounds=bounds)
+    if len(schema) != 1 or schema.field(0).name != 'value':
+        _fail('native Arrow schema must describe one value field')
+    kind = schema.field(0).type
+    allowed = (pa.types.is_boolean(kind) or pa.types.is_integer(kind) or pa.types.is_floating(kind)
+        or pa.types.is_decimal(kind) or pa.types.is_temporal(kind) or pa.types.is_fixed_size_binary(kind)
+        or pa.types.is_binary(kind) or pa.types.is_string(kind) or pa.types.is_large_binary(kind)
+        or pa.types.is_large_string(kind) or pa.types.is_list(kind) or pa.types.is_large_list(kind)
+        or pa.types.is_struct(kind))
+    if not allowed:
+        _fail('unregistered native Arrow physical type')
+    return kind
+
+
+def validate_buffer_layout(layout, buffers=None, *, bounds=None, row_count=None, allow_unbound=False):
+    """Validate the complete closed tree and every byte/index range before use.
+
+With buffers present, offsets/null maps and Arrow children are validated too.
+Unbound source layouts are allowed only inside a process, before publication.
+"""
+    _closed(layout, {'schema', 'records', 'values', 'buffers'}, 'buffer layout')
+    if layout['schema'] != _SCHEMA:
+        _fail('unsupported native buffer schema')
+    _layout_budget(layout, bounds)
+    records, values, spans = (_array(layout[name], 'buffer layout.' + name)
+                              for name in ('records', 'values', 'buffers'))
+    if row_count is not None and len(records) != row_count:
+        _fail('native record count differs from transfer block')
+    if buffers is not None and (type(buffers) is not tuple or len(buffers) != len(spans)):
+        _fail('native buffer count differs from layout')
+    lengths = []
+    for index, span in enumerate(spans):
+        _closed(span, {'length', 'alignment'}, 'buffer span')
+        length, alignment = _int(span['length'], 'buffer length'), _int(span['alignment'], 'buffer alignment')
+        if not alignment or alignment & (alignment - 1) or alignment > 4096:
+            _fail('buffer alignment must be a supported power of two')
+        lengths.append(length)
+        if buffers is not None:
+            view = buffers[index]
+            if (type(view) is not memoryview or not view.contiguous or not view.readonly
+                    or view.nbytes != length):
+                _fail('native buffer must be a complete contiguous readonly byte span')
+            if length:
+                import pyarrow as pa
+                if pa.py_buffer(view).address % alignment:
+                    _fail('native buffer address violates declared alignment')
+    if bounds is not None and sum(lengths) > bounds.max_resident_bytes:
+        _fail('native buffers exceed the receiver resident bound', budget=True)
+    depths = []
+    def child(index, before):
+        _int(index, 'native child index')
+        if index >= before:
+            _fail('native nodes must only refer to completed nodes')
+        return index
+    def span(index, offset, length):
+        _int(index, 'native buffer index')
+        _int(offset, 'native offset')
+        _int(length, 'native length')
+        if index >= len(lengths) or offset > lengths[index] or length > lengths[index] - offset:
+            _fail('native view lies outside its backing buffer')
+    for index, node in enumerate(values):
+        if not isinstance(node, Mapping) or type(node.get('kind')) is not str or node['kind'] not in _NODE_FIELDS:
+            _fail('unsupported native value node')
+        kind = node['kind']
+        _closed(node, _NODE_FIELDS[kind], 'native ' + kind)
+        children = []
+        if kind == 'scalar':
+            from .record_codec import _decode_value, _encode_value
+            from .dataflow import thaw_json
+            raw = thaw_json(node['value'])
+            if (not isinstance(raw, dict) or raw.get('t') in {'map', 'list', 'tuple', 'set', 'frozenset', 'bytes', 'numpy_array'}
+                    or _encode_value(_decode_value(raw)) != raw):
+                _fail('native scalar must use the exact original scalar codec')
+        elif kind == 'mapping':
+            names = set()
+            for pair in _array(node['fields'], 'native mapping fields'):
+                if (type(pair) not in (tuple, list) or len(pair) != 2
+                        or type(pair[0]) is not str or pair[0] in names):
+                    _fail('native mapping field is malformed or duplicated')
+                names.add(pair[0])
+                children.append(child(pair[1], index))
+        elif kind in ('list', 'tuple'):
+            children = [child(item, index) for item in _array(node['items'], 'native items')]
+        elif kind == 'bytes':
+            span(node['buffer_index'], node['offset'], node['length'])
+        elif kind == 'ndarray':
+            import numpy as np
+            try:
+                dtype = np.dtype(node['dtype'])
+            except (TypeError, ValueError) as exc:
+                raise DataflowError('INVALID_CONTRACT', 'invalid native dtype') from exc
+            if (type(node['dtype']) is not str or dtype.str != node['dtype'] or dtype.hasobject
+                    or dtype.fields is not None or dtype.kind not in 'biufc' or dtype.itemsize <= 0):
+                _fail('unsupported native dtype')
+            shape, strides = _array(node['shape'], 'native shape'), _array(node['strides'], 'native strides')
+            if len(shape) != len(strides) or len(shape) > 32:
+                _fail('native shape/stride rank is invalid')
+            for amount in (*shape, *strides):
+                _int(amount, 'native shape/stride')
+            size = 0 if 0 in shape else dtype.itemsize + sum((n - 1) * stride for n, stride in zip(shape, strides))
+            if math.prod(shape) > 2**63 - 1 or size > 2**63 - 1:
+                _fail('native shape address arithmetic overflow')
+            span(node['buffer_index'], node['offset'], size)
+        elif kind == 'arrow_array':
+            kind_type = _arrow_type(node, bounds)
+            for name in ('length', 'offset', 'null_count'):
+                _int(node[name], 'Arrow ' + name)
+            if node['null_count'] > node['length'] or node['offset'] + node['length'] > 2**63 - 1:
+                _fail('Arrow length/null count is invalid')
+            indices = _array(node['buffer_indices'], 'Arrow buffers')
+            if len(indices) != kind_type.num_buffers:
+                _fail('Arrow buffer count differs from physical type')
+            for buf in indices:
+                if buf is not None:
+                    span(buf, 0, 0)
+            children = [child(item, index) for item in _array(node['children'], 'Arrow children')]
+            if len(children) != kind_type.num_fields:
+                _fail('Arrow child count differs from physical type')
+            for number, at in enumerate(children):
+                if values[at]['kind'] != 'arrow_array' or _arrow_type(values[at], bounds) != kind_type.field(number).type:
+                    _fail('Arrow child type differs from its field')
+            _validate_arrow_ranges(node, kind_type, values, lengths, buffers)
+        else:
+            at = child(node['array_index'], index)
+            if values[at]['kind'] != 'arrow_array':
+                _fail('Arrow element must name an Arrow array')
+            if _int(node['row_index'], 'Arrow row index') >= values[at]['length']:
+                _fail('Arrow element is outside its array')
+            children = [at]
+        depths.append(1 + max((depths[item] for item in children), default=0))
+        if depths[-1] > (min(32, bounds.max_depth) if bounds is not None else 32):
+            _fail('native value graph exceeds depth budget', budget=True)
+    for record in records:
+        unbound = allow_unbound and isinstance(record, Mapping) and set(record) == {'value_index'}
+        _closed(record, {'value_index'} if unbound else _RECORD_FIELDS, 'native record')
+        at = _int(record['value_index'], 'native row index')
+        if at >= len(values) or values[at]['kind'] != 'mapping':
+            _fail('native row must identify a mapping')
+        if not unbound:
+            _record_metadata(record)
+    return None
+
+
+def _validate_arrow_ranges(node, kind, values, lengths, buffers):
+    import pyarrow as pa
+    indices = node['buffer_indices']
+    total = node['offset'] + node['length']
+    def require(number, size):
+        at = indices[number]
+        if at is None:
+            if size:
+                _fail('Arrow buffer is missing')
+        elif lengths[at] < size:
+            _fail('Arrow buffer is shorter than its logical range')
+    if node['null_count'] or indices[0] is not None:
+        require(0, (total + 7) // 8)
+        if buffers is not None and indices[0] is not None:
+            bitmap = buffers[indices[0]].cast('B')
+            actual_nulls = sum(not (bitmap[position // 8] & (1 << (position % 8)))
+                               for position in range(node['offset'], total))
+            if actual_nulls != node['null_count']:
+                _fail('Arrow null count differs from its validity bitmap')
+    variable = (pa.types.is_binary(kind) or pa.types.is_string(kind) or pa.types.is_large_binary(kind)
+                or pa.types.is_large_string(kind) or pa.types.is_list(kind) or pa.types.is_large_list(kind))
+    if variable:
+        width = 8 if pa.types.is_large_binary(kind) or pa.types.is_large_string(kind) or pa.types.is_large_list(kind) else 4
+        require(1, (total + 1) * width)
+        if buffers is not None:
+            offsets = buffers[indices[1]].cast('B')
+            code, previous = '<q' if width == 8 else '<i', -1
+            capacity = (values[node['children'][0]]['length'] if node['children'] else
+                        (lengths[indices[2]] if indices[2] is not None else 0))
+            for position in range(node['offset'], total + 1):
+                value = struct.unpack_from(code, offsets, position * width)[0]
+                if not previous <= value <= capacity or value < 0:
+                    _fail('Arrow offsets are not a bounded monotone range')
+                previous = value
+    elif pa.types.is_struct(kind):
+        if any(values[at]['length'] < total for at in node['children']):
+            _fail('Arrow struct child is shorter than its parent')
+    elif pa.types.is_boolean(kind):
+        require(1, (total + 7) // 8)
+    else:
+        require(1, total * (kind.byte_width if pa.types.is_fixed_size_binary(kind) else kind.bit_width // 8))
+
+
+def _record_metadata(item):
+    from .dataflow import Record, BlockPartition, thaw_json
+    from .dataflow_codec import decode_artifact_reference
+    block = item['block_partition']
+    if block is not None:
+        from dataclasses import fields
+        _closed(block, {field.name for field in fields(BlockPartition)}, 'native block partition')
+        block = BlockPartition(**thaw_json(block))
+    return Record(record_id=item['record_id'], source_position=thaw_json(item['source_position']),
+        inline=False, payload_ref=None, encoded_bytes=item['encoded_bytes'], sequence=item['sequence'],
+        schema_ref=decode_artifact_reference(thaw_json(item['schema_ref'])), block_partition=block,
+        material_refs=tuple(decode_artifact_reference(thaw_json(ref))
+                            for ref in _array(item['material_refs'], 'native material refs')))
+
+
+def retained_buffer_bytes(buffers):
+    """Measure distinct complete backing spans, including retained parents."""
+    import numpy as np
+    import pyarrow as pa
+    spans = set()
+    for view in buffers:
+        parent = view
+        while True:
+            if type(parent) is memoryview:
+                parent = parent.obj
+            elif type(parent) is np.ndarray and parent.base is not None:
+                parent = parent.base
+            elif isinstance(parent, pa.Buffer) and parent.parent is not None:
+                parent = parent.parent
+            else:
+                break
+        try:
+            raw = pa.py_buffer(parent)
+        except (TypeError, ValueError, BufferError):
+            _fail('native backing must expose a complete contiguous buffer')
+        spans.add((raw.address, raw.address + raw.size))
+    total, end = 0, -1
+    for start, stop in sorted(spans):
+        total += max(0, stop - max(start, end))
+        end = max(stop, end)
+    return total
+
+
+@dataclass(frozen=True)
+class BufferBlock:
+    """In-process read-only buffers retaining their original backing owner."""
+
+    layout: Mapping
+    buffers: tuple[memoryview, ...]
+    owner: object
+    resident_bytes: int
+
+    def __post_init__(self):
+        from .dataflow import _freeze_json, thaw_json
+        _int(self.resident_bytes, 'BufferBlock.resident_bytes')
+        if self.owner is None:
+            _fail('native block requires its backing owner')
+        validate_buffer_layout(self.layout, self.buffers, allow_unbound=True)
+        if self.resident_bytes < retained_buffer_bytes(self.buffers):
+            _fail('native resident bytes omit retained buffers')
+        object.__setattr__(self, 'layout', _freeze_json(thaw_json(self.layout), 'BufferBlock.layout'))
+
+
+def _foreign(view, owner):
+    import pyarrow as pa
+    raw = pa.py_buffer(view)
+    return pa.foreign_buffer(raw.address, raw.size, base=owner)
+
+
+def _value(block, index):
+    node = block.layout['values'][index]
+    kind = node['kind']
+    if kind == 'scalar':
+        from .record_codec import _decode_value
+        from .dataflow import thaw_json
+        return _decode_value(thaw_json(node['value']))
+    if kind == 'mapping':
+        return MappingProxyType({key: _value(block, child) for key, child in node['fields']})
+    if kind in ('tuple', 'list'):
+        from .dataflow import _FrozenRowList
+        values = tuple(_value(block, child) for child in node['items'])
+        return _FrozenRowList(values) if kind == 'list' else values
+    if kind == 'bytes':
+        return bytes(block.buffers[node['buffer_index']][node['offset']:node['offset'] + node['length']])
+    if kind == 'ndarray':
+        import numpy as np
+        return np.ndarray(tuple(node['shape']), dtype=node['dtype'],
+            buffer=_foreign(block.buffers[node['buffer_index']], block.owner),
+            offset=node['offset'], strides=tuple(node['strides']))
+    if kind == 'arrow_array':
+        import pyarrow as pa
+        result = pa.Array.from_buffers(_arrow_type(node, None), node['length'],
+            [None if at is None else _foreign(block.buffers[at], block.owner) for at in node['buffer_indices']],
+            null_count=node['null_count'], offset=node['offset'],
+            children=[_value(block, child) for child in node['children']])
+        result.validate(full=True)
+        return result
+    return _value(block, node['array_index'])[node['row_index']].as_py()
+
+
+@dataclass(frozen=True)
+class BufferRowRef(Mapping):
+    """A mapping row whose projections keep the same native buffer owner."""
+
+    block: BufferBlock
+    row_index: int
+    field_map: tuple[tuple[str, str], ...] | None = None
+
+    def __post_init__(self):
+        if type(self.block) is not BufferBlock:
+            _fail('native row requires an exact validated BufferBlock')
+        if _int(self.row_index, 'BufferRowRef.row_index') >= len(self.block.layout['records']):
+            _fail('native row is outside its block')
+        original = {key for key, _ in self._fields()}
+        if self.field_map is not None:
+            if (type(self.field_map) is not tuple or len(self.field_map) > 65536
+                    or any(type(pair) is not tuple or len(pair) != 2 or any(type(v) is not str for v in pair)
+                           or pair[1] not in original for pair in self.field_map)
+                    or len({pair[0] for pair in self.field_map}) != len(self.field_map)):
+                _fail('native field projection must be unique and refer to original fields')
+            _layout_budget({'fields': self.field_map}, None)
+
+    def _fields(self):
+        row = self.block.layout['records'][self.row_index]['value_index']
+        return self.block.layout['values'][row]['fields']
+
+    def __iter__(self):
+        return (key for key, _ in (self.field_map if self.field_map is not None else self._fields()))
+
+    def __len__(self):
+        return len(self.field_map if self.field_map is not None else self._fields())
+
+    def __getitem__(self, key):
+        source = dict(self.field_map)[key] if self.field_map is not None else key
+        return _value(self.block, dict(self._fields())[source])
+
+    def project(self, fields):
+        """Compose current-name/new-name pairs directly onto original fields."""
+        if type(fields) is not tuple:
+            _fail('native projection must be a tuple')
+        current = dict(self.field_map) if self.field_map is not None else {key: key for key, _ in self._fields()}
+        output = []
+        for pair in fields:
+            if type(pair) is not tuple or len(pair) != 2 or any(type(value) is not str for value in pair):
+                _fail('native projection must contain name pairs')
+            source, target = pair
+            if source not in current:
+                raise KeyError(source)
+            output.append((target, current[source]))
+        return BufferRowRef(self.block, self.row_index, tuple(output))
+
+
+def restore_buffer_block(layout, buffers, *, owner, bounds):
+    """Restore validated rows without copying native bodies or losing owners."""
+    from .dataflow import clone_record
+    validate_buffer_layout(layout, buffers, bounds=bounds)
+    block = BufferBlock(layout, buffers, owner, retained_buffer_bytes(buffers))
+    return tuple(clone_record(_record_metadata(item), inline=BufferRowRef(block, index),
+                              _transport_hold=owner)
+                 for index, item in enumerate(block.layout['records']))
+
+
+class _Unsupported(Exception):
+    pass
+
+
+def describe_buffer_block(records: Sequence, *, bounds):
+    """Describe immutable record arrays/bytes, retaining complete parent spans.
+
+    Unsupported business types return None for the original record codec. Bad
+    native layouts and exceeded bounds remain errors, never silent fallbacks.
+    """
+    from .dataflow import Record, BufferRowRef as _Row, _FrozenRowList, thaw_json
+    from .dataflow_codec import encode_artifact_reference
+    from .record_codec import _encode_value
+    if type(records) not in (tuple, list) or any(type(record) is not Record for record in records):
+        _fail('native description requires a bounded sequence of Records')
+    values, buffers, spans, rows, owners = [], [], [], [], []
+    backing, inherited_backings, inherited_owners = {}, set(), {}
+    def add_buffer(value):
+        import pyarrow as pa
+        view = value if type(value) is memoryview else memoryview(value)
+        if not view.readonly or not view.contiguous:
+            raise _Unsupported()
+        view = view.cast('B')
+        raw = pa.py_buffer(view)
+        key = raw.address, raw.size
+        if key not in backing:
+            backing[key] = len(buffers)
+            buffers.append(view)
+            spans.append({'length': view.nbytes, 'alignment': 1})
+        return backing[key]
+    def add(node):
+        if len(values) >= 65536:
+            _fail('native value count exceeds structural budget', budget=True)
+        values.append(node)
+        return len(values) - 1
+    def copy_node(block, index, memo):
+        if index in memo:
+            return memo[index]
+        node = thaw_json(block.layout['values'][index])
+        if node['kind'] == 'mapping':
+            node['fields'] = [[key, copy_node(block, at, memo)] for key, at in node['fields']]
+        elif node['kind'] in ('tuple', 'list'):
+            node['items'] = [copy_node(block, at, memo) for at in node['items']]
+        elif node['kind'] in ('bytes', 'ndarray'):
+            node['buffer_index'] = add_buffer(block.buffers[node['buffer_index']])
+            inherited_backings.add(node['buffer_index'])
+        elif node['kind'] == 'arrow_array':
+            node['buffer_indices'] = [None if at is None else add_buffer(block.buffers[at]) for at in node['buffer_indices']]
+            inherited_backings.update(at for at in node['buffer_indices'] if at is not None)
+            node['children'] = [copy_node(block, at, memo) for at in node['children']]
+        elif node['kind'] == 'arrow_element':
+            node['array_index'] = copy_node(block, node['array_index'], memo)
+        memo[index] = add(node)
+        return memo[index]
+    def describe(value, depth=0):
+        if depth > min(32, bounds.max_depth):
+            _fail('native description exceeds depth budget', budget=True)
+        if type(value) is _Row:
+            owners.append(value.block)
+            inherited_owners[id(value.block.owner)] = max(
+                inherited_owners.get(id(value.block.owner), 0), value.block.resident_bytes)
+            memo, source = {}, dict(value._fields())
+            fields = value.field_map if value.field_map is not None else tuple((name, name) for name in source)
+            return add({'kind': 'mapping', 'fields': [[name, copy_node(value.block, source[original], memo)]
+                                                     for name, original in fields]})
+        if isinstance(value, Mapping):
+            return add({'kind': 'mapping', 'fields': [[key, describe(item, depth + 1)] for key, item in value.items()]})
+        if type(value) in (list, tuple, _FrozenRowList):
+            return add({'kind': 'tuple' if type(value) is tuple else 'list',
+                        'items': [describe(item, depth + 1) for item in value]})
+        if type(value) is bytes:
+            return add({'kind': 'bytes', 'buffer_index': add_buffer(value), 'offset': 0, 'length': len(value)})
+        from .array_values import numpy_value
+        if numpy_value(value) is not None:
+            import numpy as np
+            import pyarrow as pa
+            if type(value) is np.ndarray:
+                if value.dtype.kind not in 'biufc' or any(stride < 0 for stride in value.strides):
+                    raise _Unsupported()
+                parent = value
+                while getattr(parent, 'base', None) is not None:
+                    parent = parent.base
+                while type(parent) is memoryview:
+                    parent = parent.obj
+                at = add_buffer(parent)
+                offset = value.__array_interface__['data'][0] - pa.py_buffer(buffers[at]).address
+                return add({'kind': 'ndarray', 'dtype': value.dtype.str, 'shape': list(value.shape),
+                    'strides': list(value.strides), 'buffer_index': at, 'offset': offset})
+        if type(value) in (set, frozenset):
+            raise _Unsupported()
+        if type(value) is float and not math.isfinite(value):
+            raise _Unsupported()
+        node = _encode_value(value)
+        if node['t'] in ('set', 'frozenset'):
+            raise _Unsupported()
+        return add({'kind': 'scalar', 'value': node})
+    try:
+        for record in records:
+            if not isinstance(record.inline, Mapping):
+                return None
+            at = describe(record.inline)
+            partition = record.block_partition
+            rows.append({'record_id': record.record_id, 'source_position': thaw_json(record.source_position),
+                'sequence': record.sequence, 'encoded_bytes': record.encoded_bytes,
+                'schema_ref': encode_artifact_reference(record.schema_ref),
+                'block_partition': None if partition is None else dict(vars(partition)),
+                'material_refs': [encode_artifact_reference(ref) for ref in record.material_refs], 'value_index': at})
+    except _Unsupported:
+        return None
+    if not buffers:
+        return None
+    layout = {'schema': _SCHEMA, 'records': rows, 'values': values, 'buffers': spans}
+    validate_buffer_layout(layout, tuple(buffers), bounds=bounds)
+    resident = (retained_buffer_bytes(tuple(view for index, view in enumerate(buffers) if index not in inherited_backings))
+                + sum(inherited_owners.values()))
+    return BufferBlock(layout, tuple(buffers), (tuple(records), tuple(owners)), resident)
