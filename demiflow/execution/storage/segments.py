@@ -311,6 +311,10 @@ class RecordBlocks:
                     or payload + metadata > granted):
                 raise DataflowError('RESOURCE_INFEASIBLE', 'terminal payload and metadata exceed the original grant')
             self._metadata_limit = metadata
+        # Preserve the admitted description for independent capture writers;
+        # never infer a fresh allowance from a later worker's current state.
+        from types import MappingProxyType
+        self._capture_budget = None if budget is None else MappingProxyType(dict(budget))
         self.blocks = {}
         self._layouts = set()
         self.rows = self.bytes = 0

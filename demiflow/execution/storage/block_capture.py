@@ -1,0 +1,102 @@
+"""Immutable in-memory forest capture; writing remains with the original store.
+
+The caller serializes capture with business mutation and charges the retained
+capture until its actual saver has finished. This object is neither a durable
+checkpoint nor a new material pin. Original capture/journal ownership must keep
+its referenced objects alive while the saver uses them.
+"""
+from dataclasses import dataclass, asdict
+
+from demiflow.execution.contracts.dataflow import ArtifactRef, BlockPartition
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.record_codec import admit_workspace, metadata_bytes
+from .segments import RecordBlocks
+
+
+@dataclass(frozen=True)
+class FrozenForest:
+    tag: BlockPartition | None
+    # Immutable leaves: original ref, rows, bytes, height.
+    roots: tuple[tuple[ArtifactRef, int, int, int], ...]
+    rows: int
+    size: int
+    sealed: ArtifactRef | None
+
+
+@dataclass(frozen=True)
+class FrozenRecordBlocks:
+    partition_id: str
+    partitioned: bool
+    budget: tuple | None
+    columns: tuple[str, ...] | None
+    layouts: tuple[tuple[str, int], ...]
+    forests: tuple[FrozenForest, ...]
+    rows: int
+    size: int
+    retained_bytes: int
+
+
+def capture_record_blocks(blocks, *, bounds):
+    """Freeze sealed roots without flushing, reading or writing any material.
+
+    An unsealed scratch tail needs a later normal flush boundary. Capturing it
+    by flushing here would turn local capture into synchronous persistence.
+    """
+    if not isinstance(blocks, RecordBlocks) or blocks.bounds != bounds:
+        raise DataflowError('INVALID_CONTRACT', 'Block capture requires its original bounds and owner')
+    if blocks._tail is not None or blocks._tail_rows or blocks._tail_bytes or blocks._pending_resident:
+        raise DataflowError('CAPACITY_PENDING', 'Block capture awaits an ordinary sealed-tail boundary')
+    if len(blocks.blocks) > bounds.max_partitions:
+        raise DataflowError('BUDGET_EXCEEDED', 'Captured block count exceeds its original bound')
+    if blocks.columns is not None and any(type(name) is not str for name in blocks.columns):
+        raise DataflowError('INVALID_CONTRACT', 'Captured columns must be original string names')
+    # Admit the copy before allocating its trees. The conservative per-entry
+    # allowance includes new dataclasses, tuples and original typed ref values.
+    roots = sum(len(forest.roots) for _, forest in blocks.blocks.values())
+    if any(len(forest.roots) > bounds.max_depth + 1 for _, forest in blocks.blocks.values()):
+        raise DataflowError('BUDGET_EXCEEDED', 'Captured forest exceeds its original depth bound')
+    retained = (metadata_bytes([blocks.columns, tuple(blocks._layouts)])
+                + 1024 * len(blocks.blocks) + 2048 * roots + 512)
+    if retained > bounds.max_state_bytes:
+        raise DataflowError('BUDGET_EXCEEDED', 'Block capture exceeds its original state window')
+    blocks._index_call(admit_workspace, retained, bounds)
+    forests = tuple(FrozenForest(tag,
+        tuple((ArtifactRef(**entry['ref']), entry['rows'], entry['bytes'], entry['height'])
+              for entry in forest.roots), forest.rows, forest.bytes, forest._sealed)
+        for tag, forest in blocks.blocks.values())
+    if sum(f.rows for f in forests) != blocks.rows or sum(f.size for f in forests) != blocks.bytes:
+        raise DataflowError('INVALID_CONTRACT', 'Captured forest totals differ from their original blocks')
+    return FrozenRecordBlocks(blocks.partition_id, blocks.partitioned,
+        None if blocks._capture_budget is None else tuple(sorted(blocks._capture_budget.items())),
+        None if blocks.columns is None else tuple(blocks.columns), tuple(sorted(blocks._layouts)),
+        forests, blocks.rows, blocks.bytes, retained)
+
+
+def restore_record_blocks(capture, *, services, frame_call, blocks_type):
+    """Create an independent saver using an explicit original blocks class.
+
+    ``blocks_type`` is RecordBlocks or a trusted services-based subclass such
+    as 12's TerminalBlocks. No live runner, reader or mutable forest is read.
+    The supplied services are the original registered capture's store view.
+    """
+    if type(capture) is not FrozenRecordBlocks or not issubclass(blocks_type, RecordBlocks):
+        raise DataflowError('INVALID_CONTRACT', 'Block restore requires a frozen capture and explicit blocks type')
+    budget = None if capture.budget is None else dict(capture.budget)
+    if blocks_type is RecordBlocks:
+        result = blocks_type(services.store, services.bounds, capture.partition_id,
+            assignment=getattr(services, 'assignment', None), check_stop=getattr(services, 'check_stop', None),
+            partitioned=capture.partitioned, budget=budget, frame_call=frame_call)
+    else:
+        result = blocks_type(services, capture.partition_id, partitioned=capture.partitioned,
+                            budget=budget, frame_call=frame_call)
+    for source in capture.forests:
+        key = result._block(source.tag)
+        forest = result.blocks[key][1]
+        forest.roots = [dict(ref=asdict(ref), rows=rows, bytes=size, height=height)
+                        for ref, rows, size, height in source.roots]
+        forest.rows, forest.bytes, forest._sealed = source.rows, source.size, source.sealed
+    result._layouts = set(capture.layouts)
+    result.columns = None if capture.columns is None else list(capture.columns)
+    result.rows, result.bytes = capture.rows, capture.size
+    result._admit_metadata()
+    return result
