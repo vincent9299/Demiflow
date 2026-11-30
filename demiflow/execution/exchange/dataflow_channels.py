@@ -35,19 +35,37 @@ _ROUTINGS = frozenset({"forward", "hash", "rebalance", "broadcast", "target"})
 _SEGMENT_SCHEMA = "demiflow.segment.v3"
 _SEAL_SCHEMA = "demiflow.seal.v3"
 _STATE_SCHEMA = "demiflow.channel_state.v3"
-CHANNEL_COMPLETION_MEDIA = "application/vnd.demiflow.channel_completion.v1"
-_COMPLETION_SCHEMA = "demiflow.channel_completion.v1"
-_FRONTIER_KEYS = frozenset({"closed_inputs", "emitted_eoi", "durable_deliveries", "consumed_deliveries"})
+LEGACY_CHANNEL_COMPLETION_MEDIA = "application/vnd.demiflow.channel_completion.v1"
+CHANNEL_COMPLETION_MEDIA = "application/vnd.demiflow.channel_completion.v2"
+_LEGACY_COMPLETION_SCHEMA = "demiflow.channel_completion.v1"
+_COMPLETION_SCHEMA = "demiflow.channel_completion.v2"
+CHANNEL_STATE_MEDIA_V4 = "application/vnd.demiflow.channel_state.v4"
+_STATE_SCHEMA_V4 = "demiflow.channel_state.v4"
+_LEGACY_FRONTIER_KEYS = frozenset({"closed_inputs", "emitted_eoi", "durable_deliveries", "consumed_deliveries"})
+_FRONTIER_KEYS = _LEGACY_FRONTIER_KEYS | {"transport_tails"}
 _STATE_KEYS = frozenset({
     "schema", "channel_id", "edge_id", "mode", "routing", "route_epoch", "sequence_next",
     "routing_ordinal", "readers", "eoi", "tombstone", "buffer_bytes", "resident_bytes",
     "lease_bytes", "leases", "buffer_segment", "seal_ref",
 })
 _STATE_OPTIONAL_KEYS = frozenset({"completions", "stopped"})
-_DELIVERY_KEYS = frozenset({
+_LEGACY_DELIVERY_KEYS = frozenset({
     "delivery_id", "producer_partition", "target_partition", "edge_id", "record_id",
     "sequence", "route_epoch", "route_sequence", "ref",
 })
+
+_DELIVERY_KEYS = frozenset({'delivery_id', 'producer_partition', 'target_partition', 'edge_id',
+    'route_epoch', 'block', 'first_route_sequence', 'last_route_sequence'})
+
+
+def _durable_block(payload):
+    from demiflow.execution.contracts.transport import validate_transfer_payload
+    from demiflow.execution.contracts.record_codec import RECORD_FRAMES_MEDIA_TYPE
+    block = validate_transfer_payload(payload)
+    if block.artifact is None or block.artifact.media_type != RECORD_FRAMES_MEDIA_TYPE:
+        _fail('CORRUPT_ARTIFACT', 'durable delivery requires original record frames artifact')
+    return block
+
 
 
 def _fail(code, message):
@@ -505,12 +523,12 @@ def _snapshot_channel(state, spec, *, store, operation_id):
 def _frontier_projection(state, frontier):
     """Split one bounded runner frontier by its real physical channels."""
     if not isinstance(frontier, Mapping) or set(frontier) != _FRONTIER_KEYS:
-        _fail("INVALID_CONTRACT", "whole channel completion requires the four frontier fields")
+        _fail("INVALID_CONTRACT", "whole channel v2 completion requires all five frontier fields")
     from demiflow.execution.contracts.dataflow import thaw_json
 
     specs = {spec.edge_id: spec.channel_id for spec in state.specs}
     values = {channel_id: {"closed_inputs": [], "emitted_eoi": [],
-                           "durable_deliveries": {}, "consumed_deliveries": {}}
+                           "durable_deliveries": {}, "consumed_deliveries": {}, "transport_tails": {}}
               for channel_id in state.channel_ids()}
     for name in ("closed_inputs", "emitted_eoi"):
         edges = frontier[name]
@@ -536,6 +554,13 @@ def _frontier_projection(state, frontier):
             if type(channel_id) is not str or channel_id not in values:
                 _fail("INVALID_CONTRACT", "delivery frontier names an unowned channel")
             values[channel_id][name][delivery_id] = thaw_json(item)
+    tails = frontier['transport_tails']
+    if not isinstance(tails, Mapping) or set(tails) - specs.keys():
+        _fail('INVALID_CONTRACT', 'completion tails name an unowned edge')
+    for edge, targets in tails.items():
+        if not isinstance(targets, Mapping):
+            _fail('INVALID_CONTRACT', 'completion tails must carry bounded target ordinals')
+        values[specs[edge]]['transport_tails'][edge] = thaw_json(targets)
     return values
 
 
@@ -650,7 +675,15 @@ def _validate_completion_state(doc, spec, bounds):
         _fail("CORRUPT_ARTIFACT", "channel completion has an invalid tombstone")
 
 
-def _validate_frontier(fields, spec, doc, bounds):
+def _validate_frontier(fields, spec, doc, bounds, *, legacy=False):
+    if not legacy:
+        tails = fields.get('transport_tails')
+        if type(tails) is not dict or set(tails) - {spec.edge_id}:
+            _fail('CORRUPT_ARTIFACT', 'v2 completion lacks exact target tail facts')
+        targets = tails.get(spec.edge_id, {})
+        if (type(targets) is not dict or set(targets) - set(spec.consumer_partitions)
+                or any(not _bounded_integer(last) or last >= doc['routing_ordinal'] for last in targets.values())):
+            _fail('CORRUPT_ARTIFACT', 'completion target tail exceeds actual route frontier')
     for name in ("closed_inputs", "emitted_eoi"):
         if fields[name] not in ([], [spec.edge_id]):
             _fail("CORRUPT_ARTIFACT", "channel completion names another edge frontier")
@@ -666,7 +699,18 @@ def _validate_frontier(fields, spec, doc, bounds):
     if set(leases) != set(deliveries):
         _fail("CAPACITY_PENDING", "whole channel has an unproven or non-durable outstanding delivery")
     for delivery_id, payload in deliveries.items():
-        if (type(payload) is not dict or set(payload) != _DELIVERY_KEYS
+        if not legacy:
+            block = _durable_block(payload)
+            lease = leases[delivery_id]
+            if (payload['delivery_id'] != delivery_id or payload['edge_id'] != spec.edge_id
+                    or payload['producer_partition'] not in spec.producer_partitions
+                    or payload['target_partition'] != lease['reader_id']
+                    or payload['route_epoch'] != spec.route_epoch
+                    or block.row_count != lease['rows'] or block.encoded_bytes != lease['size_bytes']
+                    or payload['last_route_sequence'] is not None and payload['last_route_sequence'] >= doc['routing_ordinal']):
+                _fail('CORRUPT_ARTIFACT', 'completion block changed its original route/credit binding')
+            continue
+        if (type(payload) is not dict or set(payload) != _LEGACY_DELIVERY_KEYS
                 or payload["delivery_id"] != delivery_id or not _is_digest(delivery_id)
                 or not _is_digest(payload["record_id"]) or payload["edge_id"] != spec.edge_id
                 or payload["producer_partition"] not in spec.producer_partitions
@@ -766,6 +810,35 @@ def _verify_completion_deliveries(deliveries, state, spec, *, store, bounds, par
 
     credits = {lease["operation_id"]: lease["size_bytes"] for lease in state["leases"]}
     for delivery_id, payload in deliveries.items():
+        if 'block' in payload:
+            from demiflow.execution.contracts.record_codec import iter_record_frames
+            block = _durable_block(payload)
+            ref = block.artifact
+            if payload['producer_partition'] != partition:
+                _fail('CORRUPT_ARTIFACT', 'completion block has a different original producer')
+            observed_bytes = observed_rows = encoded = 0
+            digest = hashlib.sha256()
+            def chunks():
+                nonlocal observed_bytes
+                for piece in store.read(ref, max_bytes=ref.size_bytes):
+                    observed_bytes += len(piece)
+                    digest.update(piece)
+                    yield piece
+            for record in iter_record_frames(chunks(), bounds, max_bytes=ref.size_bytes, max_rows=block.row_count):
+                observed_rows += 1
+                encoded += record.encoded_bytes
+                # Per-row route ordinals are deliberately not invented from a
+                # block envelope: target rows may have holes in route sequence.
+                # Key-based/forward routes can still verify membership exactly.
+                if spec.routing != 'rebalance':
+                    targets = _route_targets(record, spec=spec, ordinal=payload['first_route_sequence'], window=spec.credit_bytes)
+                    if payload['target_partition'] not in targets:
+                        _fail('CORRUPT_ARTIFACT', 'completion block contains a foreign routed record')
+            if (observed_bytes != ref.size_bytes or digest.hexdigest() != ref.digest
+                    or observed_rows != block.row_count or encoded != block.encoded_bytes
+                    or encoded != credits[delivery_id]):
+                _fail('CORRUPT_ARTIFACT', 'completion block differs from actual artifact/credit facts')
+            continue
         ref = _ref_from_doc(payload["ref"])
         if payload["producer_partition"] != partition or ref.media_type != "application/x-demiflow-record-v3":
             _fail("CORRUPT_ARTIFACT", "completion delivery lacks its original producer and record ref")
@@ -801,22 +874,27 @@ def _completion_specs(completion, physical, bounds):
 def _channel_evidence_state(value, media_type):
     if type(value) is not dict:
         _fail("CORRUPT_ARTIFACT", "channel evidence must be an object")
-    if media_type == CHANNEL_COMPLETION_MEDIA:
-        if (set(value) != _FRONTIER_KEYS | {"schema", "work_id", "channel_state"}
-                or value["schema"] != _COMPLETION_SCHEMA or not _is_digest(value["work_id"])):
+    if media_type in (CHANNEL_COMPLETION_MEDIA, LEGACY_CHANNEL_COMPLETION_MEDIA):
+        schema = _COMPLETION_SCHEMA if media_type == CHANNEL_COMPLETION_MEDIA else _LEGACY_COMPLETION_SCHEMA
+        frontier_keys = _FRONTIER_KEYS if media_type == CHANNEL_COMPLETION_MEDIA else _LEGACY_FRONTIER_KEYS
+        if (set(value) != frontier_keys | {"schema", "work_id", "channel_state"}
+                or value["schema"] != schema or not _is_digest(value["work_id"])):
             _fail("CORRUPT_ARTIFACT", "artifact is not an unbound channel completion")
         state = value["channel_state"]
-    elif media_type == STATE_MEDIA_TYPE:
+    elif media_type in (STATE_MEDIA_TYPE, CHANNEL_STATE_MEDIA_V4):
         state_keys = _STATE_KEYS | {"cut_id", "plan_revision"}
-        if (set(value) - _STATE_OPTIONAL_KEYS not in (state_keys, state_keys | _FRONTIER_KEYS | {"work_id"})
+        frontier_keys = _FRONTIER_KEYS if media_type == CHANNEL_STATE_MEDIA_V4 else _LEGACY_FRONTIER_KEYS
+        permitted = (state_keys | frontier_keys | {'work_id'},) if media_type == CHANNEL_STATE_MEDIA_V4 else (state_keys, state_keys | frontier_keys | {'work_id'})
+        if (set(value) - _STATE_OPTIONAL_KEYS not in permitted
                 or not _is_digest(value["cut_id"]) or not _bounded_integer(value["plan_revision"])
                 or "work_id" in value and not _is_digest(value["work_id"])):
             _fail("CORRUPT_ARTIFACT", "artifact is not a recognized channel cut state")
         state = {key: value[key] for key in _STATE_KEYS | _STATE_OPTIONAL_KEYS if key in value}
     else:
         _fail("CORRUPT_ARTIFACT", "artifact media does not carry channel evidence")
-    if type(state) is not dict or set(state) - _STATE_OPTIONAL_KEYS != _STATE_KEYS or state["schema"] != _STATE_SCHEMA:
-        _fail("CORRUPT_ARTIFACT", "artifact has an invalid channel state")
+    expected_state_schema = _STATE_SCHEMA_V4 if media_type == CHANNEL_STATE_MEDIA_V4 else _STATE_SCHEMA
+    if type(state) is not dict or set(state) - _STATE_OPTIONAL_KEYS != _STATE_KEYS or state['schema'] != expected_state_schema:
+        _fail('CORRUPT_ARTIFACT', 'artifact has an invalid channel state version')
     return state
 
 
@@ -845,11 +923,13 @@ def channel_material_refs(value, *, media_type):
     deliveries = value.get("durable_deliveries", {})
     if type(deliveries) is not dict:
         _fail("CORRUPT_ARTIFACT", "channel evidence has an invalid durable delivery table")
+    legacy = media_type in (LEGACY_CHANNEL_COMPLETION_MEDIA, STATE_MEDIA_TYPE)
     for delivery, payload in deliveries.items():
-        if (type(payload) is not dict or not _is_digest(delivery) or set(payload) != _DELIVERY_KEYS
-                or payload["delivery_id"] != delivery):
-            _fail("CORRUPT_ARTIFACT", "channel evidence does not carry a typed delivery")
-        refs.append(_ref_from_doc(payload["ref"]))
+        if (type(payload) is not dict or not _is_digest(delivery)
+                or set(payload) != (_LEGACY_DELIVERY_KEYS if legacy else _DELIVERY_KEYS)
+                or payload['delivery_id'] != delivery):
+            _fail('CORRUPT_ARTIFACT', 'channel evidence does not carry its versioned typed delivery')
+        refs.append(_ref_from_doc(payload['ref']) if legacy else _durable_block(payload).artifact)
     return tuple(refs)
 
 
@@ -863,16 +943,18 @@ def read_completion_frontiers(completion, *, physical, store, bounds):
     buffer_bytes = lease_bytes = 0
     for channel_id, spec in specs.items():
         ref = _ref_from_doc(dict(completion.channels[channel_id]["state_ref"]))
-        doc = _read_verified_json(ref, store=store, media_type=CHANNEL_COMPLETION_MEDIA, max_bytes=remaining)
-        state = _channel_evidence_state(doc, CHANNEL_COMPLETION_MEDIA)
+        if ref.media_type not in (CHANNEL_COMPLETION_MEDIA, LEGACY_CHANNEL_COMPLETION_MEDIA):
+            _fail('CORRUPT_ARTIFACT', 'unsupported channel completion media')
+        doc = _read_verified_json(ref, store=store, media_type=ref.media_type, max_bytes=remaining)
+        state = _channel_evidence_state(doc, ref.media_type)
         if doc["work_id"] != completion.work_id:
             _fail("FENCED", "channel completion belongs to another work")
         _validate_completion_state(state, spec, bounds)
-        _validate_frontier(doc, spec, state, bounds)
+        _validate_frontier(doc, spec, state, bounds, legacy=ref.media_type == LEGACY_CHANNEL_COMPLETION_MEDIA)
         input_owned = partition in spec.consumer_partitions
         output_owned = partition in spec.producer_partitions
         if ((doc["closed_inputs"] or doc["consumed_deliveries"]) and not input_owned
-                or (doc["emitted_eoi"] or doc["durable_deliveries"]) and not output_owned):
+                or (doc["emitted_eoi"] or doc["durable_deliveries"] or doc.get('transport_tails')) and not output_owned):
             _fail("CORRUPT_ARTIFACT", "whole completion frontier has the wrong channel direction")
         if input_owned and not doc["closed_inputs"] and set(state["eoi"]) != set(spec.producer_partitions):
             _fail("CAPACITY_PENDING", "whole completion is missing authenticated input EOI or closure")
@@ -921,9 +1003,11 @@ def read_cut_output_stops(contribution, *, partition, physical, store, bounds, m
         ref = _ref_from_doc(dict(contribution.channels[spec.channel_id]))
         if ref not in material_roots:
             _fail("CORRUPT_ARTIFACT", "Original cut does not protect the stopped output evidence")
-        value = _read_verified_json(ref, store=store, media_type=STATE_MEDIA_TYPE, max_bytes=available)
-        state = _channel_evidence_state(value, STATE_MEDIA_TYPE)
-        _validate_completion_state(state, spec, bounds)
+        if ref.media_type not in (STATE_MEDIA_TYPE, CHANNEL_STATE_MEDIA_V4):
+            _fail('CORRUPT_ARTIFACT', 'unsupported channel state media')
+        value = _read_verified_json(ref, store=store, media_type=ref.media_type, max_bytes=available)
+        state = _channel_evidence_state(value, ref.media_type)
+        _validate_completion_state(dict(state, schema=_STATE_SCHEMA), spec, bounds)
         if (value["cut_id"], value["plan_revision"]) != (contribution.cut_id, physical.plan_revision):
             _fail("FENCED", "Stopped output channel differs from the original cut")
         if "stopped" in state:
@@ -955,10 +1039,12 @@ def bind_completion_channels(completion, *, cut, physical, store, bounds):
     refs = {}
     for channel_id, doc in docs.items():
         state = doc["channel_state"]
-        wrapper = {**state, **{name: doc[name] for name in _FRONTIER_KEYS}, "work_id": completion.work_id,
-                   "cut_id": cut.cut_id, "plan_revision": cut.plan_revision}
+        new = doc['schema'] == _COMPLETION_SCHEMA
+        wrapper = {**state, **{name: doc[name] for name in (_FRONTIER_KEYS if new else _LEGACY_FRONTIER_KEYS)}, 'work_id': completion.work_id,
+                   'cut_id': cut.cut_id, 'plan_revision': cut.plan_revision,
+                   'schema': _STATE_SCHEMA_V4 if new else _STATE_SCHEMA}
         raw = _completion_document(wrapper, remaining)
-        refs[channel_id] = _put_verified(store, raw, media_type=STATE_MEDIA_TYPE)
+        refs[channel_id] = _put_verified(store, raw, media_type=CHANNEL_STATE_MEDIA_V4 if new else STATE_MEDIA_TYPE)
         remaining -= len(raw)
     return refs
 
@@ -991,8 +1077,9 @@ def restore_channels(specs, refs, *, services):
             raise DataflowError("CORRUPT_ARTIFACT", "channel state document is not Json") from exc
         if document(doc) != raw:
             _fail("CORRUPT_ARTIFACT", "channel state document is not canonical")
-        if doc.get("schema") != _STATE_SCHEMA:
-            _fail("CORRUPT_ARTIFACT", "channel state document schema is unsupported")
+        expected_schema = _STATE_SCHEMA_V4 if refs[spec.channel_id].media_type == CHANNEL_STATE_MEDIA_V4 else _STATE_SCHEMA
+        if doc.get('schema') != expected_schema:
+            _fail('CORRUPT_ARTIFACT', 'channel state document schema is unsupported')
         if (doc["channel_id"] != spec.channel_id or doc["edge_id"] != spec.edge_id
                 or doc["mode"] != spec.mode or doc["routing"] != spec.routing):
             _fail("INVALID_CONTRACT", "saved channel state belongs to a different spec")

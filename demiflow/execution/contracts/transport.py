@@ -296,6 +296,27 @@ def validate_transfer_payload(payload, *, terminal=False):
     return block
 
 
+def validate_terminal_payload(payload):
+    """Normal TransferBlock or the original finite Arrow artifact branch."""
+    if isinstance(payload, Mapping) and 'block' in payload:
+        return validate_transfer_payload(payload, terminal=True)
+    from .dataflow import ArtifactRef, _sha256
+    from .record_codec import _validate_artifact_ref
+    fields = {'delivery_id', 'producer_partition', 'result_batch', 'rows', 'sequence', 'schema_ref'}
+    if not isinstance(payload, Mapping) or set(payload) != fields:
+        _fail('terminal has neither the common block nor original Arrow artifact fields')
+    _sha256(payload['delivery_id'], 'terminal delivery')
+    _text(payload['producer_partition'], 'terminal producer partition')
+    _integer(payload['rows'], 'Arrow terminal rows', minimum=1)
+    _integer(payload['sequence'], 'Arrow terminal first sequence')
+    for name in ('result_batch', 'schema_ref'):
+        value = payload[name]
+        if not isinstance(value, Mapping) or set(value) != {'digest','size_bytes','store_id','key','media_type'}:
+            _fail('Arrow terminal requires original typed artifact refs')
+        _validate_artifact_ref(ArtifactRef(**value), 'Arrow terminal ' + name)
+    return None
+
+
 def validate_transport_ack(payload):
     """Check original consumer/producer ACK shapes without settling an owner."""
     from .dataflow import _sha256, _ident
@@ -324,7 +345,11 @@ def validate_event_transport(kind, payload, *, work_id, assignment_epoch):
     from .dataflow import _sha256
     if not isinstance(payload, Mapping):
         return
-    if kind in {'data', 'terminal'} and 'block' in payload:
+    if kind == 'terminal':
+        if work_id is None or assignment_epoch is None:
+            _fail('terminal requires original work identity')
+        validate_terminal_payload(payload)
+    elif kind == 'data' and 'block' in payload:
         _sha256(work_id, 'transport event original work')
         _integer(assignment_epoch, 'transport event original assignment', minimum=1)
         validate_transfer_payload(payload, terminal=kind == 'terminal')
