@@ -109,8 +109,9 @@ def test_finished_write_allows_exact_repeat_but_rejects_new_ordinal(tmp_path, mo
     def no_target_call(*args, **kwargs):
         pytest.fail('A new ordinal after finish must never open the original target publication methods')
 
-    def try_new_ordinal(service, command, record, *, lease, work_id=None):
-        reply = original(service, command, record, lease=lease, work_id=work_id)
+    def try_new_ordinal(service, command, record, *, lease, work_id=None, partition_id=None):
+        reply = original(service, command, record, lease=lease, work_id=work_id,
+                         partition_id=partition_id)
         original_scope = stream_scope(service.run.journal, service.action.action_id, command.operation_id)
         if not original_scope['batch']['finish']:
             return reply
@@ -127,10 +128,12 @@ def test_finished_write_allows_exact_repeat_but_rejects_new_ordinal(tmp_path, mo
         with monkeypatch.context() as patch:
             for method in ('prepare', 'commit'):
                 patch.setattr(_BatchSink, method, no_target_call)
-            assert original(service, command, record, lease=lease, work_id=work_id) == reply
+            assert original(service, command, record, lease=lease, work_id=work_id,
+                            partition_id=partition_id) == reply
             patch.setattr(_BatchSink, 'inspect', no_target_call)
             with pytest.raises(DataflowError, match='completed batch writer') as denied:
-                original(service, later, body, lease=lease, work_id=work_id)
+                original(service, later, body, lease=lease, work_id=work_id,
+                         partition_id=partition_id)
         assert denied.value.code == 'FENCED'
         assert stream_scope(service.run.journal, service.action.action_id, operation) is None
         assert _commit_scopes(service.run) == scopes and lance.dataset(uri).version == head
