@@ -90,6 +90,61 @@ def test_zero_take_leaves_the_batch_target_untouched(tmp_path):
     assert not Path(uri).exists()
 
 
+@pytest.mark.parametrize('count', [0, 4])
+def test_finished_write_allows_exact_repeat_but_rejects_new_ordinal(tmp_path, monkeypatch, count):
+    from dataclasses import replace
+    from demiflow.execution.contracts.dataflow import thaw_json
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.execution.contracts.recovery_contract import document
+    from demiflow.execution.journal.dataflow_stage_facts import stream_scope
+    from demiflow.execution.outputs.lance_sink import _BatchSink
+    from demiflow.execution.outputs.write_operator import GraphWriteService, _invocation, write_scope_id
+    from demiflow.operator_llm.journal import request_key
+
+    uri = str(tmp_path / 'table.lance')
+    target = LanceWriteSpec(uri, mode='create', schema=_SCHEMA)
+    original = GraphWriteService.request
+    observed = []
+
+    def no_target_call(*args, **kwargs):
+        pytest.fail('A new ordinal after finish must never open the original target publication methods')
+
+    def try_new_ordinal(service, command, record, *, lease, work_id=None):
+        reply = original(service, command, record, lease=lease, work_id=work_id)
+        original_scope = stream_scope(service.run.journal, service.action.action_id, command.operation_id)
+        if not original_scope['batch']['finish']:
+            return reply
+        head = lance.dataset(uri).version
+        scopes = _commit_scopes(service.run)
+
+        body = thaw_json(record)
+        body['ordinal'] += 1
+        body['invocation'] = _invocation(command.node_id, body['work_id'], body['ordinal'])
+        operation = write_scope_id(service.action.action_id, command.node_id, body['work_id'], body['ordinal'])
+        raw = document(body, service.bounds.max_control_bytes)
+        ref = service.store.put(iter((raw,)), max_bytes=len(raw), media_type='application/json')
+        later = replace(command, operation_id=operation, request_key=request_key(body), request_ref=ref)
+        with monkeypatch.context() as patch:
+            for method in ('prepare', 'commit'):
+                patch.setattr(_BatchSink, method, no_target_call)
+            assert original(service, command, record, lease=lease, work_id=work_id) == reply
+            patch.setattr(_BatchSink, 'inspect', no_target_call)
+            with pytest.raises(DataflowError, match='completed batch writer') as denied:
+                original(service, later, body, lease=lease, work_id=work_id)
+        assert denied.value.code == 'FENCED'
+        assert stream_scope(service.run.journal, service.action.action_id, operation) is None
+        assert _commit_scopes(service.run) == scopes and lance.dataset(uri).version == head
+        observed.append((len(scopes), head, original_scope['no_effect'] is not None))
+        return reply
+
+    monkeypatch.setattr(GraphWriteService, 'request', try_new_ordinal)
+    with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 512 * 1024**2}) as run, data.local_execution(
+            workers=2, worker_mode='thread', batch_rows=2, memory_bytes=512 * 1024**2):
+        assert data.range(count).write(target, mode='create', commit_scope='batch').take_all(
+            max_rows=count + 1, max_bytes=65536) == [{'id': number} for number in range(count)]
+    assert observed == [(count // 2 + 1, max(1, count // 2), count != 0)]
+
+
 def _trace_row(row, *, path):
     with open(path, 'a') as trace:
         trace.write(str(row['id']) + '\n')

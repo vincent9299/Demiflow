@@ -119,6 +119,7 @@ class GraphWriteBatches:
 
     def _effect(self, body, batch):
         from .write_operator import write_scope_id
+        from demiflow.execution.journal.dataflow_stage_facts import stream_scope
         from demiflow.lance.storage import open_lance_dataset, require_compatible_schema
 
         ordinal = body['ordinal']
@@ -128,9 +129,15 @@ class GraphWriteBatches:
             fact = self.run.journal.latest_execution_commit(previous)
             if fact is None or fact['status'] != 'acked':
                 raise DataflowError('FENCED', 'Previous fixed write batch is unconfirmed')
+            prior_scope = stream_scope(self.run.journal, self.action.action_id, previous)
+            prior_batch = prior_scope.get('batch') if type(prior_scope) is dict else None
+            if type(prior_batch) is not dict or type(prior_batch.get('finish')) is not bool:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Previous ACK lacks its original batch declaration')
+            if prior_batch['finish']:
+                raise DataflowError('FENCED', 'A completed batch writer cannot admit another batch')
             native = fact['receipts'][self.node.occurrence_id]['data']['native']
             if native is None:
-                raise DataflowError('FENCED', 'A completed batch writer cannot admit another batch')
+                raise DataflowError('FENCED', 'Previous fixed write batch has no native target receipt')
             data = native['data']
             base = data.get('committed_version')
             if type(base) is not int or data.get('uri') != self.target.uri:
