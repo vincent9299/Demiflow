@@ -56,6 +56,10 @@ class WorkerGraphRunner:
         self._sealed_cut = None
         self._condition = threading.Condition()
         self._step_lock = threading.Lock()
+        self._storage_pause_id = None
+        self._storage_pause_ready = False
+        self._storage_pause_candidate = False
+        self._storage_run_exited = False
         self._wake_generation = 0
         self._activity_generation = 0
         self._thread = None
@@ -595,7 +599,7 @@ class WorkerGraphRunner:
         # business thread may call this registered entry, never an IO callback.
         with self._condition:
             work, epoch = self._work_binding
-            if (self.e._work_binding != self._work_binding or self._paused
+            if (self.e._work_binding != self._work_binding or self._paused or self._storage_pause_id is not None
                     or self._sealed_cut is not None or self._inputs_sealed or self._cut_controls
                     or self.e._cancel_event.is_set() or self._queue or self._replaying_checkpoint
                     or self._direct_context is None
@@ -921,7 +925,7 @@ class WorkerGraphRunner:
                 with self._condition:
                     generation = self._wake_generation
                 processed = self._step_ready()
-                reason = self._drained_reason
+                reason = self._drained_reason if self._storage_pause_id is None else None
                 if reason is not None:
                     try:
                         completion = self.capture_work_completion(reason=reason)
@@ -930,6 +934,9 @@ class WorkerGraphRunner:
                             # A command may arrive between step and capture.
                             # Process it in the old order unless this was an
                             # actually missing proof at the final frontier.
+                            if self._storage_pause_id is not None and exc.code == 'CAPACITY_PENDING':
+                                self._drained_reason = None
+                                continue
                             if exc.code != 'CAPACITY_PENDING' or self._whole_drained():
                                 raise
                             self._drained_reason = None
@@ -946,17 +953,93 @@ class WorkerGraphRunner:
                         # lock. Remember that wake instead of sleeping over it.
                         if (generation == self._wake_generation
                                 and not self.e._cancel_event.is_set()):
-                            self._condition.wait(.005)
+                            self._condition.wait(None if self._storage_pause_ready else .005)
         except BaseException as exc:
             if not self.e._cancel_event.is_set():
                 from demiflow.execution.contracts.dataflow_failures import failure_payload
                 self._send('failure', failure_payload(exc, builtin_base=True))
+        finally:
+            self._storage_run_exited = True
+            self.e._wake_storage()
+
+    def request_storage_pause(self, pause_id):
+        with self._condition:
+            if self._storage_pause_id not in (None, pause_id):
+                raise DataflowError('FENCED', 'Runner storage pause changed its original identity')
+            self._storage_pause_id = pause_id
+            self._storage_pause_ready = False
+            self._storage_pause_candidate = False
+        self.wake()
+
+    def resume_storage(self, pause_id):
+        with self._condition:
+            if self._storage_pause_id != pause_id:
+                raise DataflowError('FENCED', 'Runner storage resume differs from its original pause')
+            self._storage_pause_id = None
+            self._storage_pause_ready = False
+            self._storage_pause_candidate = False
+        self.wake()
+
+    def _suspend_storage_readers(self):
+        for reader in self.e._readers.values():
+            suspend = getattr(reader, 'suspend_storage', None)
+            if suspend is not None:
+                suspend()
+        self._finite_input.close()  # Original positions/immutable members survive.
+        if self._checkpoint_replay is not None:
+            self._checkpoint_replay.suspend_storage()
+
+    def prepare_storage_pause(self):
+        if self._storage_pause_ready:
+            return True
+        # The natural business loop may already have returned. The service
+        # can close its known suspended readers only after actual call exit,
+        # under the same step exclusion, without restarting any business.
+        if not self._storage_run_exited or not self._step_lock.acquire(blocking=False):
+            return False
+        try:
+            if self._active_finishes or any(kernel.pending_calls for kernel in self.e._kernels.values()):
+                return False
+            self._suspend_storage_readers()
+            self._storage_pause_ready = self._storage_pause_id is not None
+            return self._storage_pause_ready
+        finally:
+            self._step_lock.release()
+
+    def _drain_storage_pause(self, *, max_records, deadline_ms):
+        if self._storage_pause_ready:
+            return WorkerStep(processed=0, blocked=True, end_of_input=False, events=())
+        processed = 0
+        if ((self._sealed_cut is not None or self._paused and self._idle_sent)
+                and (self._active_finishes or any(kernel.pending_calls for kernel in self.e._kernels.values()))):
+            # A storage request does not reopen a previously sealed business
+            # frontier. Its driver can cancel this pause and resume the same
+            # physical lease if that frontier cannot yet drain.
+            return WorkerStep(processed=0, blocked=True, end_of_input=False, events=())
+        for (occurrence, _), kernel in self.e._kernels.items():
+            previous = self._enter_node(occurrence)
+            try:
+                for record in kernel.poll():
+                    self._output(occurrence, record)
+                    processed += 1
+            finally:
+                self._leave_node(previous)
+        # Existing finite folds may own a read stream across yields. Continue
+        # only these admitted iterators; do not start another fold/input read.
+        if self._active_finishes:
+            processed += self._advance_input_completions(max_records=max_records,
+                                                        deadline_ms=deadline_ms, drain_only=True)
+        if (not self._active_finishes and self._read_batch is None
+                and not any(kernel.pending_calls for kernel in self.e._kernels.values())):
+            self._suspend_storage_readers()
+            self._storage_pause_candidate = True
+        return WorkerStep(processed=processed, blocked=not bool(processed), end_of_input=False, events=())
 
     def _ready_peer_commands(self):
         """Metadata-only selection; never dequeue or read future payloads."""
         result, owner, size, limit = [], None, 0, MAX_PEER_BATCH
         with self._condition:
-            if self._sealed_cut is not None or self._cut_controls or self._replaying_checkpoint:
+            if self._storage_pause_id is not None or self._sealed_cut is not None or self._cut_controls or self._replaying_checkpoint:
                 return result
             for command in islice(self._queue, MAX_PEER_BATCH):
                 peer = command.get('block', {}).get('peer')
@@ -1158,7 +1241,14 @@ class WorkerGraphRunner:
             result = self._step_owned(max_records=max_records, deadline_ms=deadline_ms)
             from demiflow.execution.contracts.record_codec import admit_workspace
             self._frame_call(admit_workspace, 0, self.bounds)
-            return result
+        # The original business stack and its temporary workspace have exited.
+        # Merely setting the pause flag or cancelling a Future proves neither.
+        with self._condition:
+            if self._storage_pause_candidate and self._storage_pause_id is not None:
+                self._storage_pause_ready = True
+        if self._storage_pause_ready:
+            self.e._wake_storage()
+        return result
 
     @property
     def _source_overlap(self):
@@ -1178,6 +1268,8 @@ class WorkerGraphRunner:
     def _step_owned(self, *, max_records, deadline_ms):
         if max_records <= 0 or deadline_ms <= 0:
             raise DataflowError('INVALID_CONTRACT', 'step budgets must be positive')
+        if self._storage_pause_id is not None:
+            return self._drain_storage_pause(max_records=max_records, deadline_ms=deadline_ms)
         processed = int(self.e._capture_checkpoint_at_boundary(self))
         # Once idle was reported, freeze the observed output frontier until
         # receipt/resume. Native futures may complete, but their input remains
@@ -2182,7 +2274,7 @@ class WorkerGraphRunner:
         # output-budget/collision validation, before this original EOI appears.
         self._finish_node(occurrence)
 
-    def _advance_regions(self, *, max_records, deadline_ms):
+    def _advance_regions(self, *, max_records, deadline_ms, drain_only=False):
         processed = 0
         deadline = time.monotonic() + deadline_ms / 1000
         for region in self._relational_regions.values():
@@ -2192,6 +2284,8 @@ class WorkerGraphRunner:
             if any(not all((entry.edge_id, p) in self._finished_inputs
                            for p in self._exchange[entry.edge_id].producer_partitions)
                    for entry in region.plan.inputs):
+                continue
+            if drain_only and region.plan.region_id not in self._active_finishes:
                 continue
             kernel = region.root
             if kernel.finish_replayable and self._paused and (not self._park_requested or self._cut is not None):
@@ -2237,12 +2331,12 @@ class WorkerGraphRunner:
                     return processed
         return processed
 
-    def _advance_input_completions(self, *, max_records, deadline_ms):
+    def _advance_input_completions(self, *, max_records, deadline_ms, drain_only=False):
         self._park_finish_pending = False
-        processed = self._finite_input.step(max_records=max_records, deadline_ms=deadline_ms)
+        processed = 0 if drain_only else self._finite_input.step(max_records=max_records, deadline_ms=deadline_ms)
         if processed >= max_records:
             return processed
-        processed += self._advance_regions(max_records=max_records - processed, deadline_ms=deadline_ms)
+        processed += self._advance_regions(max_records=max_records - processed, deadline_ms=deadline_ms, drain_only=drain_only)
         if processed >= max_records:
             return processed
         outputs = processed
@@ -2261,6 +2355,8 @@ class WorkerGraphRunner:
                 if kernel is not None and kernel.pending_calls:
                     continue
                 for edge in edges:
+                    if drain_only and edge.edge_id not in self._active_finishes:
+                        continue
                     if edge.edge_id in self._finished_ports:
                         continue
                     producers = (self._exchange[edge.edge_id].producer_partitions
@@ -2522,6 +2618,8 @@ class WorkerGraphRunner:
 
     def capture_work_completion(self, *, reason):
         """Hold immutable evidence from this runner's naturally finished work."""
+        if self._storage_pause_id is not None:
+            raise DataflowError('CAPACITY_PENDING', 'Original storage pause precedes natural completion persistence')
         from demiflow.execution.contracts.dataflow import WORK_COMPLETION_MEDIA, WorkCompletion
         from demiflow.execution.contracts.dataflow_codec import compute_participant_id, encode_wire
         from demiflow.execution.contracts.recovery_contract import identity

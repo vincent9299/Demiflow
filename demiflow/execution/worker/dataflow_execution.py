@@ -90,6 +90,9 @@ class DataflowWorkerExecutor:
         self._execution_dirty = threading.Event()
         self._transport_dirty = threading.Event()
         self._checkpoint_dirty = threading.Event()
+        self._storage_dirty = threading.Event()
+        self._storage_pause = None
+        self._storage_last_resume = None
         self._checkpoint_command = None
         self._checkpoint_completion_waiter = None
         self._checkpoint_completed = None
@@ -162,6 +165,7 @@ class DataflowWorkerExecutor:
         self._work_source_splits = ()
         self._accepted_completion = None
         self._last_released = None
+        self._last_released_work = None
         self._last_work_receipts = {}
         self._last_delivery_acks = {}
         self._final_progress = []
@@ -712,6 +716,8 @@ class DataflowWorkerExecutor:
         """Occupy the original slot before constructing this work's private execution."""
         epoch = assignment_epoch
         with self._work_condition:
+            if self._storage_pause is not None:
+                return  # Keep the original pending work until actual resume.
             expected = ('assign_work', (work, epoch, restore_ref), None)
             if (threading.current_thread() is not self._work_start_thread
                     or self._cancel_event.is_set() or self._pending_work_command != expected
@@ -744,6 +750,117 @@ class DataflowWorkerExecutor:
         runner = getattr(self, '_runner', None)
         if runner is not None:
             runner.wake()
+
+    def _wake_storage(self):
+        self._storage_dirty.set()
+        with self._work_condition:
+            self._work_condition.notify_all()
+
+    def _receive_storage_control(self, value):
+        from demiflow.execution.contracts.checkpoint_storage_control import decode_checkpoint_storage_command
+        command = decode_checkpoint_storage_command(value, bounds=self._instance_services.bounds)
+        self._instance_store.set_checkpoint_storage_wakeup(self._wake_storage)
+        replay = None
+        with self._work_condition:
+            state = self._storage_pause
+            if command['kind'] == 'checkpoint_storage_pause':
+                if state is not None:
+                    if command != state['command']:
+                        raise _dataflow_error('FENCED', 'Storage pause changed its original physical command')
+                    replay = state['event']
+                else:
+                    if self._storage_last_resume is not None and command['pause_id'] == self._storage_last_resume[0]['pause_id']:
+                        raise _dataflow_error('FENCED', 'Retired storage pause cannot reopen')
+                    work, epoch = self._work_binding or (None, None)
+                    if (command['work_id'], command['assignment_epoch']) != (work.work_id if work else None, epoch):
+                        released = self._last_released
+                        if (released is None or self._last_released_work is None
+                                or (command['work_id'], command['assignment_epoch']) != released[0][:2]):
+                            raise _dataflow_error('FENCED', 'Storage pause differs from original current or last released work')
+                        # Physical cleanup only. Event keeps the actual old
+                        # binding so 15 can reject a changed worker revision.
+                        work, epoch = self._last_released_work, released[0][1]
+                    if self._closed or self._cancel_event.is_set():
+                        raise _dataflow_error('FENCED', 'Storage pause requires a live physical Worker')
+                    state = dict(command=command, binding=(work, epoch), resume=None,
+                                 gate_started=False, event=None)
+                    self._storage_pause = state
+                    runner = getattr(self, '_runner', None)
+                    if runner is not None:
+                        runner.request_storage_pause(command['pause_id'])
+            else:
+                if state is None:
+                    if self._storage_last_resume is None or command != self._storage_last_resume[0]:
+                        raise _dataflow_error('FENCED', 'Storage resume has no original pause')
+                    replay = self._storage_last_resume[1]
+                else:
+                    original = state['command']
+                    if (any(command[key] != original[key] for key in (
+                            'pause_id', 'work_id', 'assignment_epoch', 'expected_revision', 'confirmed_commit_id'))
+                            or command['deadline_ms'] > original['deadline_ms']
+                            or state['resume'] is not None and state['resume'] != command):
+                        raise _dataflow_error('FENCED', 'Storage resume changed original pause identity or allowance')
+                    state['resume'] = command
+            self._storage_dirty.set()
+            self._work_condition.notify_all()
+        if replay is not None:
+            self._mailbox.send(replay)
+
+    def _pump_storage_pause(self):
+        # Called only by the existing physical service thread. The socket/IO
+        # receiver merely records commands and remains free to carry RPCs.
+        with self._control_lock:
+            state = self._storage_pause
+            if state is None:
+                return
+            runner = getattr(self, '_runner', None)
+            resume = state['resume'] is not None
+            if not resume:
+                if state['event'] is not None:
+                    return
+                if runner is not None and not runner.prepare_storage_pause():
+                    return
+                if self._checkpoint_saver is not None and self._checkpoint_saver.busy:
+                    return
+        store, pause_id = self._instance_store, state['command']['pause_id']
+        # Even an early cancelled pause performs the original real gate
+        # transition. A pending pause has already closed new storage admission;
+        # resume restores that exact gate without inventing a quiesced event.
+        if not state['gate_started']:
+            state['gate_started'] = True
+            try:
+                facts = store.pause_checkpoint_storage(pause_id)
+            except Exception as error:
+                if getattr(error, 'code', None) != 'CAPACITY_PENDING':
+                    raise
+                if not resume:
+                    return
+            else:
+                if not resume:
+                    state['event'] = self._event('checkpoint_storage_quiesced', payload=facts,
+                                                work_binding=state['binding'])
+                    self._mailbox.send(state['event'])
+                    return
+        if resume:
+            facts = store.resume_checkpoint_storage(pause_id)
+            event = self._event('checkpoint_storage_resumed', payload=facts, work_binding=state['binding'])
+            with self._work_condition:
+                if runner is not None:
+                    runner.resume_storage(state['command']['pause_id'])
+                self._storage_last_resume = state['resume'], event
+                self._storage_pause = None
+                self._checkpoint_dirty.set()
+                self._work_condition.notify_all()
+            self._mailbox.send(event)
+        else:
+            try:
+                facts = store.pause_checkpoint_storage(pause_id)
+            except Exception as error:
+                if getattr(error, 'code', None) == 'CAPACITY_PENDING':
+                    return
+                raise
+            state['event'] = self._event('checkpoint_storage_quiesced', payload=facts, work_binding=state['binding'])
+            self._mailbox.send(state['event'])
 
     def _wake_checkpoint(self):
         self._checkpoint_dirty.set()
@@ -834,7 +951,7 @@ class DataflowWorkerExecutor:
         from demiflow.execution.contracts.dataflow import thaw_json
         with self._control_lock:
             accepted = self._checkpoint_command
-            if accepted is None or self._checkpoint_handle is not None:
+            if accepted is None or self._checkpoint_handle is not None or self._storage_pause is not None:
                 return False
             command, deadline = accepted
             if runner._work_binding != self._work_binding or runner._work_binding != (runner.services.work, command.assignment_epoch):
@@ -864,7 +981,11 @@ class DataflowWorkerExecutor:
         self._mailbox.send(event)
         self._checkpoint_submitted_generation = self._checkpoint_generation
         self._checkpoint_submitted_memory = self._checkpoint_memory_generation
-        self._checkpoint_saver.submit(handle)
+        with self._work_condition:
+            if self._storage_pause is None:
+                self._checkpoint_saver.submit(handle)
+            else:
+                self._checkpoint_waiting = 'storage'
         runner.captured_progress()
         return True
 
@@ -983,14 +1104,16 @@ class DataflowWorkerExecutor:
                 self._checkpoint_waiting = False
             with self._work_condition:
                 self._work_condition.notify_all()
-        if (self._checkpoint_waiting and not saver.busy and not self._cancel_event.is_set()
-                and (self._checkpoint_generation > self._checkpoint_submitted_generation
-                     or self._checkpoint_waiting == 'memory' and
-                     self._checkpoint_memory_generation > self._checkpoint_submitted_memory)):
-            self._checkpoint_waiting = False
-            self._checkpoint_submitted_generation = self._checkpoint_generation
-            self._checkpoint_submitted_memory = self._checkpoint_memory_generation
-            saver.submit(self._checkpoint_handle)
+        with self._work_condition:
+            if (self._checkpoint_waiting and not saver.busy and not self._cancel_event.is_set()
+                    and self._storage_pause is None
+                    and (self._checkpoint_waiting == 'storage' or self._checkpoint_generation > self._checkpoint_submitted_generation
+                         or self._checkpoint_waiting == 'memory' and
+                         self._checkpoint_memory_generation > self._checkpoint_submitted_memory)):
+                self._checkpoint_waiting = False
+                self._checkpoint_submitted_generation = self._checkpoint_generation
+                self._checkpoint_submitted_memory = self._checkpoint_memory_generation
+                saver.submit(self._checkpoint_handle)
         self._release_checkpoint_handle()
 
     def _serve_work(self):
@@ -1000,22 +1123,25 @@ class DataflowWorkerExecutor:
                 due = slots.next_wakeup() if slots is not None else None
                 with self._work_condition:
                     self._work_condition.wait_for(
-                        lambda: (self._pending_work_command is not None and not self._cancel_event.is_set()) or self._service_stop
+                        lambda: (self._pending_work_command is not None and not self._cancel_event.is_set()
+                                 and self._storage_pause is None) or self._service_stop
                                 or self._execution_dirty.is_set() or self._transport_dirty.is_set()
-                                or self._checkpoint_dirty.is_set(),
+                                or self._checkpoint_dirty.is_set() or self._storage_dirty.is_set(),
                         timeout=None if due is None else max(0, due - time.monotonic()))
                     cancelled = self._cancel_event.is_set()
                     pending = self._pending_work_command
                     self._execution_dirty.clear()
                     self._transport_dirty.clear()
                     self._checkpoint_dirty.clear()
+                    self._storage_dirty.clear()
                 self._drain_transport()
                 self._pump_checkpoint()
+                self._pump_storage_pause()
                 if self._service_stop:
                     return
                 if cancelled:
                     continue
-                if pending is None:
+                if pending is None or self._storage_pause is not None:
                     self._pump_execution_control()
                     continue
                 kind, args, _ = pending
@@ -1098,6 +1224,8 @@ class DataflowWorkerExecutor:
 
         accepted = (work_id, assignment_epoch, completion_ref)
         with self._work_condition:
+            if self._storage_pause is not None:
+                return  # Do not start cleanup storage I/O during a pause.
             binding = self._work_binding
             pending = self._pending_work_command
             if (threading.current_thread() is not self._work_start_thread or self._state != 'waiting_accept'
@@ -1191,6 +1319,7 @@ class DataflowWorkerExecutor:
             self._services = self._instance_services
             self._work_binding = self._accepted_completion = None
             self._last_released = (accepted, event)
+            self._last_released_work = binding[0]
             self._state = 'loaded'
         self._mailbox.send(event)
 
@@ -1219,6 +1348,8 @@ class DataflowWorkerExecutor:
         from demiflow.execution.contracts.transport import validate_transport_business_command
         validate_transport_business_command(command, bounds=self._instance_services.bounds)
         kind = command.get('kind')
+        if kind in ('checkpoint_storage_pause', 'checkpoint_storage_resume'):
+            return self._receive_storage_control(command)
         if kind == 'checkpoint_capture':
             return self._request_checkpoint_capture(command)
         if kind == 'checkpoint_frontier':

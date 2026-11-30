@@ -133,6 +133,12 @@ class CheckpointInputReplay:
                 self._iterator = None
                 self._position += 1
                 continue
+            if not any(start <= original_index < end for start, end in block['rows']):
+                # A storage pause closed the actual reader. Reopening verifies
+                # the same immutable material; already consumed rows never
+                # enter the kernel again. Each skipped row uses one step.
+                del record
+                return 1
             self._yielded_record = record
             self._yielded_bytes = retained_record_bytes(record, self._bounds)
             from demiflow.execution.contracts.record_codec import admit_workspace
@@ -150,6 +156,13 @@ class CheckpointInputReplay:
             return 1
         self.close()
         return 0
+
+    def suspend_storage(self):
+        """Exit the actual material read while preserving original consumed ranges."""
+        if self._iterator is not None:
+            self._iterator.close()
+            self._iterator = None
+        self._yielded_record, self._yielded_bytes = None, 0
 
     def close(self):
         if self._iterator is not None:

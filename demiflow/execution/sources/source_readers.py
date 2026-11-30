@@ -327,7 +327,17 @@ class ItemsReader(_BaseReader):
         self._rows = rows
         self._iterator = itertools.islice(rows, self._index, self._end)
 
+    def suspend_storage(self):
+        # Only this owner's known immutable artifact iterator is restartable.
+        # Keep the in-flight Record/cursor; closing is not acknowledgement.
+        if self._literal_rows is not None and not getattr(self, '_storage_suspended', False):
+            self._literal_rows.close()
+            self._storage_suspended = True
+
     def _advance(self) -> tuple[Any, dict[str, Any]] | None:
+        if getattr(self, '_storage_suspended', False):
+            self._setup(self._split)
+            self._storage_suspended = False
         if self._index >= self._end:
             return None
         try:
@@ -1111,7 +1121,18 @@ class SqlReader(_BaseReader):
             self._cursor.execute(self._plan.sql, params)
         self._columns = tuple(item[0] for item in self._cursor.description)
 
+    def suspend_storage(self):
+        if self._snapshot.replay == 'durable_spool' and self._spooled is not None:
+            close = getattr(self._spooled, 'close', None)
+            if close is not None:
+                close()
+            self._spooled = None
+            self._storage_suspended = True
+
     def _advance(self) -> tuple[Any, dict[str, Any]] | None:
+        if getattr(self, '_storage_suspended', False):
+            self._open_spool()
+            self._storage_suspended = False
         if self._spooled is not None:
             try:
                 row = next(self._spooled)
