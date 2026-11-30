@@ -555,6 +555,9 @@ class WorkerJournalClient:
         self._grant_doc = None
         self._request_policy_refs = None
         self._request_share_receiver = None
+        self._request_share_wakeup = None
+        self._latest_share_request = 0
+        self._seen_share_wakeup = 0
 
     def _grant(self):
         if self._grant_doc is None:
@@ -672,9 +675,19 @@ class WorkerJournalClient:
                 raise DataflowError('FENCED', 'Worker request share receiver cannot be replaced')
             self._request_share_receiver = receiver
 
+    def bind_request_share_wakeup(self, receiver):
+        """Install the sender's nonblocking signal for a waiting control operation."""
+        self.request_share_sender()
+        if not callable(receiver):
+            raise DataflowError('INVALID_CONTRACT', 'Worker request share wakeup receiver must be callable')
+        with self._lock:
+            if self._request_share_wakeup is not None:
+                raise DataflowError('FENCED', 'Worker request share wakeup receiver cannot be replaced')
+            self._request_share_wakeup = receiver
+
     def _request_share(self, kind, command, *, occurrence_id=None):
         from demiflow.execution.contracts.request_shares import (
-            encode_worker_request_share, worker_request_operation_id,
+            encode_worker_request_share, request_operation_sequence, worker_request_operation_id,
         )
 
         sender, epoch = self.request_share_sender()
@@ -685,6 +698,10 @@ class WorkerJournalClient:
         if not self._request_share_control.acquire(blocking=False):
             raise DataflowError('BUDGET_EXCEEDED', 'Worker request sender already has a pending control')
         try:
+            if kind == 'request_share_request':
+                sequence = request_operation_sequence(command.operation_id)
+                with self._lock:
+                    self._latest_share_request = max(self._latest_share_request, sequence)
             response = self._request(kind, outer_id, payload)
         finally:
             self._request_share_control.release()
@@ -714,21 +731,42 @@ class WorkerJournalClient:
         if self._request_share('request_share_return', command) is not None:
             raise DataflowError('INVALID_CONTRACT', 'Worker request share return carried an unexpected result')
 
+    def _verify_request_share_notice(self, message, quota_epoch):
+        grant = self._grant()
+        sender, epoch = self.request_share_sender()
+        if (message['sender_id'] != sender or quota_epoch != epoch
+                or any(message[name] != grant[name] for name in ('run_id', 'fence', 'scope_id'))
+                or (message['allocation_id'], message['boot_id']) != (self._lease.allocation_id, self._lease.boot_id)):
+            raise DataflowError('FENCED', 'Worker request share notice differs from its original allocation or scope')
+
     def receive_request_share_reclaim(self, message):
         from demiflow.execution.contracts.request_shares import decode_worker_request_share_reclaim
 
         reclaim = decode_worker_request_share_reclaim(message, bounds=self._bounds)
-        grant = self._grant()
-        sender, epoch = self.request_share_sender()
-        if (message['sender_id'] != sender or reclaim.quota_epoch != epoch
-                or any(message[name] != grant[name] for name in ('run_id', 'fence', 'scope_id'))
-                or (message['allocation_id'], message['boot_id']) != (self._lease.allocation_id, self._lease.boot_id)):
-            raise DataflowError('FENCED', 'Worker request share reclaim differs from its original allocation or scope')
+        self._verify_request_share_notice(message, reclaim.quota_epoch)
         with self._lock:
             receiver = self._request_share_receiver
         if receiver is None:
             raise DataflowError('FENCED', 'Worker request share reclaim has no original sender receiver')
         receiver(reclaim)
+
+    def receive_request_share_wakeup(self, message):
+        from demiflow.execution.contracts.request_shares import (
+            decode_worker_request_share_wakeup, request_operation_sequence,
+        )
+
+        wakeup = decode_worker_request_share_wakeup(message, bounds=self._bounds)
+        self._verify_request_share_notice(message, wakeup.quota_epoch)
+        sequence = request_operation_sequence(wakeup.operation_id)
+        with self._lock:
+            if sequence > self._latest_share_request:
+                raise DataflowError('FENCED', 'Worker request share wakeup has no original request')
+            if sequence < self._latest_share_request or sequence <= self._seen_share_wakeup:
+                return
+            self._seen_share_wakeup = sequence
+            receiver = self._request_share_wakeup
+        if receiver is not None:
+            receiver(wakeup.operation_id)
 
     def read_action(self, action_id: str) -> Mapping[str, object]:
         identifier(action_id)

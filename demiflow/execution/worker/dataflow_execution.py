@@ -435,6 +435,9 @@ class DataflowWorkerExecutor:
         if command.get('kind') == 'share_reclaim':
             self._services.journal.receive_request_share_reclaim(command)
             return
+        if command.get('kind') == 'request_share_wakeup':
+            self._services.journal.receive_request_share_wakeup(command)
+            return
         if command.get('kind') == 'renew_lease':
             assignment = self.assignment
             if any(command.get(key) != getattr(assignment, key) for key in ('run_id', 'attempt', 'fence')):

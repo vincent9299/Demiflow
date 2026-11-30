@@ -349,6 +349,14 @@ class DriverJournalService:
         self._check_grant()
         return self._request_shares.poll_reclaims(max_replies=max_replies, action_id=self._action.action_id)
 
+    def poll_request_share_notices(self, *, max_replies):
+        reclaims = self.poll_request_share_reclaims(max_replies=max_replies)
+        remaining = max_replies - len(reclaims)
+        if not remaining or self._request_shares is None or self._closed:
+            return reclaims
+        return reclaims + self._request_shares.poll_waiter_wakeups(
+            max_replies=remaining, action_id=self._action.action_id)
+
     def next_request_share_wakeup(self):
         if self._request_shares is None or self._closed:
             return None

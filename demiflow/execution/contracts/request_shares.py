@@ -400,6 +400,16 @@ class ShareWait:
             _integer(self.retry_after_ms)
 
 
+@dataclass(frozen=True)
+class RequestShareWakeup:
+    quota_epoch: int
+    operation_id: str
+
+    def __post_init__(self):
+        _integer(self.quota_epoch)
+        request_operation_sequence(self.operation_id)
+
+
 def _positive(item):
     _integer(item)
     return item
@@ -655,25 +665,50 @@ def decode_worker_request_share(kind, payload, *, bounds):
     return occurrence_id, command
 
 
-def encode_worker_request_share_reclaim(binding, reclaim, *, bounds):
+def _worker_request_notice(binding, quota_epoch, kind):
     if type(binding) is not RequestSenderBinding or binding.whole_scope is None:
-        raise _invalid('Worker request share reclaim needs its original whole scope')
-    if type(reclaim) is not RequestShareReclaim or reclaim.quota_epoch != binding.quota_epoch:
-        raise _invalid('Worker request share reclaim differs from original authority epoch')
-    payload = {'kind': 'share_reclaim', 'sender_id': binding.sender_id, 'run_id': binding.run_id,
-               'fence': binding.fence, 'scope_id': binding.whole_scope, 'allocation_id': binding.holder[0],
-               'boot_id': binding.holder[1], 'reclaim': encode_request_share_payload(reclaim, bounds=bounds)}
+        raise _invalid('Worker request share notice needs its original whole scope')
+    if quota_epoch != binding.quota_epoch:
+        raise _invalid('Worker request share notice differs from original authority epoch')
+    return {'kind': kind, 'sender_id': binding.sender_id, 'run_id': binding.run_id, 'fence': binding.fence,
+            'scope_id': binding.whole_scope, 'allocation_id': binding.holder[0], 'boot_id': binding.holder[1]}
+
+
+def encode_worker_request_share_reclaim(binding, reclaim, *, bounds):
+    if type(reclaim) is not RequestShareReclaim:
+        raise _invalid('Expected a Worker request share reclaim')
+    payload = _worker_request_notice(binding, reclaim.quota_epoch, 'share_reclaim')
+    payload['reclaim'] = encode_request_share_payload(reclaim, bounds=bounds)
     _bounded_document(payload, bounds)
     return payload
 
 
-def decode_worker_request_share_reclaim(payload, *, bounds):
-    if (not isinstance(payload, Mapping) or payload.keys() != {
-            'kind', 'sender_id', 'run_id', 'fence', 'scope_id', 'allocation_id', 'boot_id', 'reclaim'}
-            or payload['kind'] != 'share_reclaim'):
-        raise _invalid('Unknown or missing Worker request reclaim field')
-    for name in ('sender_id', 'run_id', 'fence', 'scope_id', 'allocation_id', 'boot_id'):
+_WORKER_REQUEST_NOTICE_IDENTITY = frozenset(('sender_id', 'run_id', 'fence', 'scope_id', 'allocation_id', 'boot_id'))
+
+
+def _check_worker_request_notice(payload, *, kind, fields, bounds):
+    if (not isinstance(payload, Mapping) or payload.keys() != _WORKER_REQUEST_NOTICE_IDENTITY | fields | {'kind'}
+            or payload['kind'] != kind):
+        raise _invalid('Unknown or missing Worker request share notice field')
+    for name in _WORKER_REQUEST_NOTICE_IDENTITY:
         _identifier(payload[name])
-    reclaim = decode_request_share_payload('share_reclaim', payload['reclaim'], bounds=bounds)
     _bounded_document(dict(payload), bounds)
-    return reclaim
+
+
+def decode_worker_request_share_reclaim(payload, *, bounds):
+    _check_worker_request_notice(payload, kind='share_reclaim', fields={'reclaim'}, bounds=bounds)
+    return decode_request_share_payload('share_reclaim', payload['reclaim'], bounds=bounds)
+
+
+def encode_worker_request_share_wakeup(binding, wakeup, *, bounds):
+    if type(wakeup) is not RequestShareWakeup:
+        raise _invalid('Expected a Worker request share wakeup')
+    payload = _worker_request_notice(binding, wakeup.quota_epoch, 'request_share_wakeup')
+    payload.update(quota_epoch=wakeup.quota_epoch, operation_id=wakeup.operation_id)
+    _bounded_document(payload, bounds)
+    return payload
+
+
+def decode_worker_request_share_wakeup(payload, *, bounds):
+    _check_worker_request_notice(payload, kind='request_share_wakeup', fields={'quota_epoch', 'operation_id'}, bounds=bounds)
+    return RequestShareWakeup(payload['quota_epoch'], payload['operation_id'])
