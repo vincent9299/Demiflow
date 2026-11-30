@@ -1305,7 +1305,8 @@ class DataflowExecution:
                 if event.kind in JOURNAL_EVENT_KINDS:
                     reply = self._services.journal_service.dispatch_reply(event)
                     self._endpoints[event.allocation_id].deliver_reply(reply)
-                elif event.kind in {'progress', 'work_finished', 'work_released'}:
+                elif (event.kind in {'progress', 'work_finished', 'work_released'}
+                      or (event.kind == 'eoi' and event.payload.get('scope') == 'worker')):
                     self._handle_event(event)
             except Exception as error:
                 if (event.kind == 'work_released' and isinstance(error, DataflowError)

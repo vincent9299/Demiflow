@@ -129,6 +129,9 @@ def test_rpc_after_failed_event_in_same_poll_still_receives_its_reply():
     driver = DataflowExecution.__new__(DataflowExecution)
     failed = SimpleNamespace(kind='failure', allocation_id='worker')
     rpc = SimpleNamespace(kind='artifact', allocation_id='worker')
+    worker_eoi = SimpleNamespace(kind='eoi', allocation_id='worker', payload={'scope': 'worker'})
+    edge_eoi = SimpleNamespace(kind='eoi', allocation_id='worker', payload={'scope': 'edge'})
+    finished = SimpleNamespace(kind='work_finished', allocation_id='worker')
     released = SimpleNamespace(kind='work_released', allocation_id='worker')
     returned = []
     release_attempts = []
@@ -137,23 +140,24 @@ def test_rpc_after_failed_event_in_same_poll_still_receives_its_reply():
     driver._services = SimpleNamespace(journal_service=SimpleNamespace(
         poll_replies=lambda **kwargs: (), dispatch_reply=lambda event: ('reply', event)))
     driver._endpoints = {'worker': SimpleNamespace(
-        poll=lambda **kwargs: [failed, released, rpc], deliver_reply=returned.append)}
+        poll=lambda **kwargs: [failed, worker_eoi, edge_eoi, finished, released, rpc],
+        deliver_reply=returned.append)}
     driver._validate_event = lambda event: None
     driver._update_checkpoint_wait_clock = lambda: None
 
     def fail(event):
         if event is failed:
             raise ValueError('stage failed')
-        assert event is released
         release_attempts.append(event)
-        if not returned:
+        if event is released and not returned:
             raise DataflowError('CAPACITY_PENDING', 'Original RPC remains owned', retryable=True)
 
     driver._handle_event = fail
     with pytest.raises(ValueError, match='stage failed'):
         driver._poll_control(time.monotonic() + 1)
     assert driver._settle_polled_controls() is None
-    assert list(driver._polled_events) == [released] and release_attempts == [released]
+    assert list(driver._polled_events) == [released]
+    assert release_attempts == [worker_eoi, finished, released]
     assert driver._settle_polled_controls() is None
-    assert release_attempts == [released, released]
+    assert release_attempts == [worker_eoi, finished, released, released]
     assert returned == [('reply', rpc)] and not driver._polled_events
