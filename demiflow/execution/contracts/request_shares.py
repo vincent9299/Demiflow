@@ -341,7 +341,7 @@ class RequestSenderBinding:
     policy_refs: tuple[str, ...]
     work_id: str | None = None
     assignment_epoch: int | None = None
-    whole_scope: str | None = None
+    scope_id: str | None = None
 
     def __post_init__(self):
         for name in ('run_id', 'fence', 'action_id', 'sender_id'):
@@ -354,10 +354,10 @@ class RequestSenderBinding:
         if self.work_id is not None:
             _identifier(self.work_id)
             _integer(self.assignment_epoch)
-        if self.whole_scope is not None:
-            if self.work_id is not None:
-                raise _invalid('A request sender cannot own both a whole scope and an independently assigned work')
-            _identifier(self.whole_scope)
+        if self.scope_id is not None:
+            _identifier(self.scope_id)
+            if self.work_id is None or len(self.work_id) != 64 or any(c not in '0123456789abcdef' for c in self.work_id):
+                raise _invalid('Worker request sender scope requires an authenticated work identity')
 
 
 @dataclass(frozen=True)
@@ -639,11 +639,6 @@ def worker_request_sender_id(*, run_id, quota_epoch, scope_id, allocation_id, bo
     return identity(['native-request-sender-v1', run_id, quota_epoch, scope_id, allocation_id, boot_id])
 
 
-def worker_request_operation_id(*, sender_id, kind, operation_id):
-    request_operation_sequence(operation_id)
-    return identity(['native-worker-request-control-v1', sender_id, kind, operation_id])
-
-
 def encode_worker_request_share(command, *, occurrence_id, bounds):
     if type(command) is RequestShareRequest:
         _identifier(occurrence_id)
@@ -666,12 +661,13 @@ def decode_worker_request_share(kind, payload, *, bounds):
 
 
 def _worker_request_notice(binding, quota_epoch, kind):
-    if type(binding) is not RequestSenderBinding or binding.whole_scope is None:
-        raise _invalid('Worker request share notice needs its original whole scope')
+    if type(binding) is not RequestSenderBinding or binding.scope_id is None or binding.work_id is None:
+        raise _invalid('Worker request share notice needs its original work and scope')
     if quota_epoch != binding.quota_epoch:
         raise _invalid('Worker request share notice differs from original authority epoch')
     return {'kind': kind, 'sender_id': binding.sender_id, 'run_id': binding.run_id, 'fence': binding.fence,
-            'scope_id': binding.whole_scope, 'allocation_id': binding.holder[0], 'boot_id': binding.holder[1]}
+            'scope_id': binding.scope_id, 'allocation_id': binding.holder[0], 'boot_id': binding.holder[1],
+            'work_id': binding.work_id, 'assignment_epoch': binding.assignment_epoch}
 
 
 def encode_worker_request_share_reclaim(binding, reclaim, *, bounds):
@@ -683,15 +679,20 @@ def encode_worker_request_share_reclaim(binding, reclaim, *, bounds):
     return payload
 
 
-_WORKER_REQUEST_NOTICE_IDENTITY = frozenset(('sender_id', 'run_id', 'fence', 'scope_id', 'allocation_id', 'boot_id'))
+_WORKER_REQUEST_NOTICE_IDENTITY = frozenset(('sender_id', 'run_id', 'fence', 'scope_id', 'allocation_id', 'boot_id', 'work_id'))
 
 
 def _check_worker_request_notice(payload, *, kind, fields, bounds):
-    if (not isinstance(payload, Mapping) or payload.keys() != _WORKER_REQUEST_NOTICE_IDENTITY | fields | {'kind'}
+    if (not isinstance(payload, Mapping)
+            or payload.keys() != _WORKER_REQUEST_NOTICE_IDENTITY | fields | {'kind', 'assignment_epoch'}
             or payload['kind'] != kind):
         raise _invalid('Unknown or missing Worker request share notice field')
     for name in _WORKER_REQUEST_NOTICE_IDENTITY:
         _identifier(payload[name])
+    work_id = payload['work_id']
+    if len(work_id) != 64 or any(c not in '0123456789abcdef' for c in work_id):
+        raise _invalid('Worker request share notice requires an authenticated work identity')
+    _integer(payload['assignment_epoch'])
     _bounded_document(dict(payload), bounds)
 
 

@@ -192,6 +192,12 @@ class _EndpointBase:
             raise DataflowError("FENCED", "Worker event differs from its allocation/attempt")
         if (self._work_binding is not None or event.work_id is not None) and (
                 event.work_id, event.assignment_epoch) != self._work_binding:
+            if event.work_id is None and event.kind in {'read_configuration', 'check_grant'}:
+                return
+            if (event.kind == 'request_share_return' and event.work_id is not None
+                    and self._work_binding is not None and event.assignment_epoch < self._work_binding[1]):
+                # The journal still checks the original live grant's work.
+                return
             raise DataflowError("FENCED", "Worker event differs from the dispatched work")
 
     def assign_work(self, work, *, assignment_epoch):

@@ -238,6 +238,8 @@ def test_old_work_can_return_exact_grant_but_cannot_acquire():
         state.register_sender(replace(a, holder=('a', 'wrong-boot')))
     with pytest.raises(DataflowError, match='exceeds the remaining'):
         returned(state, a, 2, first, idle=2)
+    with pytest.raises(DataflowError, match='differs from the work that received it'):
+        returned(state, current, 2, first, idle=1)
     returned(state, a, 2, first, idle=1)
     (second,) = lease(state, current, 3)
     assert second.grant_id != first.grant_id

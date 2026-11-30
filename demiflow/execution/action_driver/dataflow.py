@@ -437,8 +437,9 @@ class DataflowExecution:
 
             refs = sealed_request_policy_refs(self._graph, stage.occurrences)
             if refs:
-                self._services.journal_service.bind_worker_request_scope(lease, scope_id=self._scheduler.scope_id,
-                    plan_revision=self._physical.plan_revision, policy_refs=refs)
+                journal.bind_worker_request_scope(lease, scope_id=self._scheduler.scope_id,
+                    plan_revision=self._physical.plan_revision, policy_refs=refs,
+                    work_id=work.work_id, assignment_epoch=epoch)
         endpoint.assign_work(work, assignment_epoch=epoch)
         for partition in lease.partition_ids:
             self._by_partition[partition] = endpoint

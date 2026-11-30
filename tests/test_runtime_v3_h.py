@@ -205,6 +205,42 @@ def worker_client(replies=None, error=None, expires=None):
     return WORKER_SERVICES.WorkerJournalClient(transport=t, lease=lease, bounds=BIG), t, lease
 
 
+def test_worker_journal_old_view_cannot_send_or_consume_new_work_reply(monkeypatch):
+    _, transport, lease = worker_client()
+    root = WORKER_SERVICES.WorkerJournalClient(
+        transport=transport, lease=lease, bounds=BIG, action_id='action-1')
+    work = df.PartitionWork('demiflow.partition_work.v1', oid('original-work'), 'stage-1', 'p0', (), ())
+    operation = oid('same-effect-scope')
+    old = root.bind_work(work, assignment_epoch=1)
+    with pytest.raises(DataflowError, match='business needs an original work view'):
+        root.reserve(operation, {'requests': 1})
+    old.reserve(operation, {'requests': 1})
+    first = transport.requests[-1]
+    assert first.work_id == work.work_id and first.assignment_epoch == 1
+    assert first.operation_id != operation and first.payload['operation_id'] == operation
+    with pytest.raises(DataflowError, match='original requests drain'):
+        root.bind_work(work, assignment_epoch=2)
+
+    # Stand in for a later coordinator release to exercise immutable stale views.
+    assert not root._pending
+    root._active_work = None
+    current = root.bind_work(work, assignment_epoch=2)
+    with pytest.raises(DataflowError, match='work view is no longer active'):
+        old.reserve(operation, {'requests': 1})
+
+    def reply_from_old_work(event, *, deadline_ms):
+        assert event.assignment_epoch == 2 and event.work_id == current.active_work_id
+        assert event.payload['operation_id'] == operation and event.operation_id != first.operation_id
+        assert tuple(root._pending) == (event.operation_id,)
+        return ControlReply(operation_id=first.operation_id, status='ok', payload={},
+                            payload_ref=None, error_code=None)
+
+    monkeypatch.setattr(transport, 'request', reply_from_old_work)
+    with pytest.raises(DataflowError, match='reply operation_id does not match'):
+        current.reserve(operation, {'requests': 1})
+    assert not root._pending
+
+
 class FakeConnection:
     def __init__(self):
         self.out = []
