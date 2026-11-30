@@ -850,6 +850,74 @@ def _refine_source_partitions(
     return tuple(refined)
 
 
+def _bounded_resident_handoffs(graph, snapshots, stages, exchanges, bounds):
+    """Prove a small, fully consumed row chain can park around a resident owner.
+
+    This optional whole-work layout does not replace incremental parking for
+    unknown streams, bounded collectors, branches, or unverified row counts.
+    Its storage proof covers new spools, including the materialized terminal;
+    existing objects and effect records still require the original run admission.
+    """
+    if (len(graph.sources) != 1 or len(graph.terminals) != 1 or graph.jobs or graph.value_edges
+            or any('graph_route' in node.kernel.configuration or 'graph_result' in node.kernel.configuration
+                   for node in graph.nodes)):
+        return {}, 0
+    nodes = _node_map(graph)
+    consumers, producers, _ = _adjacency(graph)
+    terminal = nodes[graph.terminals[0]]
+    if terminal.kernel.kind != 'materialize':
+        return {}, 0
+    snapshot = next((item for item in snapshots if item.source_id == graph.sources[0]), None)
+    # These two identities come from actual immutable source membership.
+    # Materialized row_count can instead be a caller hint, so it is not proof.
+    if (snapshot is None or not snapshot.finite or snapshot.replay != 'seek'
+            or snapshot.kind not in {'items', 'range'}):
+        return {}, 0
+    rows = snapshot.immutable_identity.get('count')
+    if type(rows) is not int or not 0 <= rows <= bounds.max_output_rows:
+        return {}, 0
+    resident = []
+    for occurrence in _topo_order(graph):
+        node = nodes[occurrence]
+        if (len(producers[occurrence]) != (0 if occurrence in graph.sources else 1)
+                or len(consumers[occurrence]) != (0 if occurrence in graph.terminals else 1)):
+            return {}, 0
+        if occurrence in graph.sources or occurrence in graph.terminals:
+            continue
+        if not _independent_row_work(node):
+            return {}, 0
+        facts = node.kernel.configuration['execution_contract']
+        if facts['output_cardinality'] not in {'one', 'at_most_one'} or node.kernel.configuration.get('material_output'):
+            return {}, 0
+        if facts['instance_scope'] == 'instance':
+            resident.append(occurrence)
+        elif node.kernel.effect != 'pure':
+            return {}, 0
+    # No downstream callback or early collector delays a failure until after
+    # all paid work. The only resident owner feeds the full materialization.
+    if len(resident) != 1 or consumers[resident[0]][0].consumer != terminal.occurrence_id:
+        return {}, 0
+    stage = next(item for item in stages if resident[0] in item.occurrences)
+    if len(stage.partitions) <= stage.replica_target:
+        return {}, 0
+    members = set(stage.partitions)
+    adjacent = [edge for edge in exchanges if members.intersection(edge.producer_partitions)
+                or members.intersection(edge.consumer_partitions)]
+    if not adjacent or any(edge.mode != _MEMORY_MODE or edge.routing not in {'forward', 'rebalance', 'hash'}
+                           for edge in adjacent):
+        return {}, 0
+    from demiflow.execution.storage.segments import finite_spool_storage_bound
+
+    required = {edge.edge_id: finite_spool_storage_bound(rows, len(edge.producer_partitions), bounds)
+                for edge in adjacent}
+    # This chain has no layout-changing operation. The target has one forest
+    # per real terminal partition, including empty partitions.
+    target = next(item for item in stages if terminal.occurrence_id in item.occurrences)
+    terminal_bytes = (finite_spool_storage_bound(rows, len(target.partitions), bounds)
+                      + (rows + 2 * len(target.partitions) + 1) * bounds.max_control_bytes)
+    return required, terminal_bytes
+
+
 def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bounds, policy):
     """Choose new-plan transport; never reinterpret an already sealed exchange.
 
@@ -899,6 +967,8 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
         terminals = (nodes[occ].kernel for occ in graph.terminals)
         complete_action = all(s.finite for s in snapshots) and all(
             kernel.kind in {'materialize', 'take_all'} for kernel in terminals)
+        resident_spools, terminal_spool = _bounded_resident_handoffs(
+            graph, snapshots, stages, exchanges, bounds)
         def park(exchange, reason):
             producer = nodes[edges[exchange.edge_id].producer].kernel
             # A finite kernel emits its complete result inside finish(). An
@@ -939,8 +1009,22 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
                 raise failure
             current = _share_exchange_storage(tuple(park(e, reason) if e in parked else e
                                                     for e in current), bounds)
+            selected = current
+            # Change both sides together only after the original placement has
+            # selected them for parking. Unknown or insufficient storage keeps
+            # the existing incremental layout, without weakening its limits.
+            if resident_spools and all(edge.mode == 'durable_incremental' for edge in current
+                                       if edge.edge_id in resident_spools):
+                proposal = tuple(replace(edge, mode='finite_sealed', scope_id='scope-' + edge.edge_id,
+                    storage_bytes=resident_spools[edge.edge_id],
+                    credit_bytes=min(edge.credit_bytes, resident_spools[edge.edge_id]),
+                    reason=f'finite_sealed:{reason}{_PARKED_TAG}bounded_resident_whole;' + edge.reason)
+                    if edge.edge_id in resident_spools else edge for edge in current)
+                total = terminal_spool + sum(edge.storage_bytes for edge in proposal if edge.mode in _DURABLE_MODES)
+                if total <= bounds.max_spill_bytes:
+                    selected = proposal
             try:
-                return current, solve_residency(stages, current, hosts=hosts, bounds=bounds,
+                return selected, solve_residency(stages, selected, hosts=hosts, bounds=bounds,
                                                 max_active_workers=policy.max_active_workers,
                                                 max_cpu_millis=cpu_ceiling, publication_workspace_bytes=publication,
                                                 publication_reservation=reservation)

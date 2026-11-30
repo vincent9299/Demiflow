@@ -21,10 +21,11 @@ from test_unified_operator_execution import _kernel
 
 _ROWS = 64
 
-def _prompt(*, items=_ROWS, **kwargs):
-    return data.from_items([{'item': str(i)} for i in range(items)]).map_prompt_async(
-        'enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'item'}, output='answer',
-        concurrency=1, max_requests=items, options={'trust_env': False}, **kwargs)
+def _prompt(*, items=_ROWS, source=None, input_column='item', options=None, **kwargs):
+    rows = source if source is not None else data.from_items([{'item': str(i)} for i in range(items)])
+    return rows.map_prompt_async(
+        'enrich', config=parse_prompt_pack(PACK), inputs={'payload': input_column}, output='answer',
+        concurrency=1, max_requests=items, options={'trust_env': False, **(options or {})}, **kwargs)
 
 
 def test_native_prompt_residency_is_a_passive_bound_ability(native_server, monkeypatch):
@@ -159,7 +160,7 @@ def test_public_prompt_detaches_authenticated_work_before_physical_close(tmp_pat
     assert len({event[1] for event in events}) == 1
 
 
-def test_native_prompt_reuses_two_actual_owners_across_eight_logical_partitions(
+def test_bounded_materialization_reuses_two_actual_owners_across_eight_logical_partitions(
         tmp_path, native_server, monkeypatch):
     from demiflow.execution.operator_bindings import dataflow_model_journal
     from demiflow.execution.operator_bindings.dataflow_model_factory import PromptFactory
@@ -199,13 +200,20 @@ def test_native_prompt_reuses_two_actual_owners_across_eight_logical_partitions(
     monkeypatch.setattr(PromptActor, 'aclose', closed)
     monkeypatch.setattr(dataflow_model_journal, 'bind_prompt_adapter', bound)
     monkeypatch.setattr(dataflow_model_journal, 'detach_prompt_work', detached)
-    # Each pair of actual provider sends must overlap across physical owners.
-    native_server.barrier = Barrier(2)
+    # Prove two owners really send concurrently. Repeating this barrier on
+    # every row would make a valid checkpoint pause deadlock the test server.
+    native_server.barrier = Barrier(2, action=lambda: setattr(native_server, 'barrier', None))
     config = ExecutionConfig(workers=2, partitions=8, worker_mode='thread', memory_bytes=512 * 1024**2)
-    with RunContext.start(tmp_path / 'run', execution=config, limits={'memory_bytes': config.memory_bytes}) as run:
-        rows = _prompt().take_all(max_rows=_ROWS, max_bytes=65536)
-        assert sorted(rows, key=lambda row: int(row['item'])) == [
-            {'item': str(i), 'answer': 'ok'} for i in range(_ROWS)
+    # Whole-spool reuse needs a trustworthy source count and explicit finite
+    # codec bounds. A collector's output cap cannot prove those input facts.
+    limits = {'memory_bytes': config.memory_bytes, 'max_row_bytes': 65536,
+              'max_control_bytes': 8 * 1024**2, 'max_scratch_bytes': 16 * 1024**3}
+    with RunContext.start(tmp_path / 'run', execution=config, limits=limits) as run:
+        result = _prompt(source=data.range(_ROWS), input_column='id',
+            options={'max_response_bytes': 65536, 'max_event_bytes': 65536}).materialize()
+        rows = result.take_all(max_rows=_ROWS, max_bytes=65536)
+        assert sorted(rows, key=lambda row: row['id']) == [
+            {'id': i, 'answer': 'ok'} for i in range(_ROWS)
         ]
         sealed = load_sealed_plan(run.directory, 'action-1')
         prompt = next(node for node in sealed['graph'].nodes if node.kernel.kind == 'prompt')
@@ -213,12 +221,49 @@ def test_native_prompt_reuses_two_actual_owners_across_eight_logical_partitions(
         stage = next(stage for stage in physical.stages if prompt.occurrence_id in stage.occurrences)
         assert len(stage.partitions) == 8 and stage.replica_target == stage.replica_max == 2
         assert all(len(group) == 1 for group in physical.residency.simultaneous_groups)
+        assert all(edge.mode == 'finite_sealed' for edge in physical.exchanges)
         with run.journal._connection() as db:
             assert db.execute("SELECT consumed FROM runtime_budgets WHERE name='requests'").fetchone() == (_ROWS,)
             assert db.execute('SELECT count(*) FROM calls WHERE response_json IS NOT NULL').fetchone() == (_ROWS,)
     assert len(native_server) == _ROWS
+    assert native_server.barrier is None
     assert len(factories) == len(starts) == len(closes) == 2
     assert set(factories) == set(starts) == set(closes)
     assert len(bindings) == len(detaches) == 8
     assert len({work for _, _, work in bindings}) == 8 and len({boot for _, boot, _ in bindings}) == 2
     assert set(detaches) == set(factories)
+
+
+@pytest.mark.parametrize('case', ['row_cap', 'byte_cap', 'unknown_count', 'small_disk', 'downstream_callback'])
+def test_unproven_whole_residency_keeps_original_incremental_parking(tmp_path, native_server, monkeypatch, case):
+    from demiflow.planning import dataflow_place
+
+    class Planned(Exception):
+        pass
+
+    select = dataflow_place._select_budgeted_residency
+    plans = []
+
+    def stop_after_plan(*args, **kwargs):
+        edges, residency = select(*args, **kwargs)
+        plans.append((edges, residency))
+        assert not any('bounded_resident_whole;' in edge.reason for edge in edges)
+        assert any(edge.mode == 'durable_incremental' for edge in edges)
+        raise Planned()
+
+    monkeypatch.setattr(dataflow_place, '_select_budgeted_residency', stop_after_plan)
+    config = ExecutionConfig(workers=2, partitions=8, worker_mode='thread', memory_bytes=512 * 1024**2)
+    limits = {'memory_bytes': config.memory_bytes, 'max_row_bytes': 65536,
+              'max_control_bytes': 8 * 1024**2,
+              'max_scratch_bytes': (4 if case == 'small_disk' else 16) * 1024**3}
+    with pytest.raises(Planned), RunContext.start(tmp_path / 'run', execution=config, limits=limits):
+        source = data.from_items([{'id': i} for i in range(_ROWS)]) if case == 'unknown_count' else data.range(_ROWS)
+        rows = _prompt(source=source, input_column='id',
+            options={'max_response_bytes': 65536, 'max_event_bytes': 65536})
+        if case == 'downstream_callback':
+            rows = rows.select_columns(['answer'])
+        if case in {'row_cap', 'byte_cap'}:
+            rows.take_all(max_rows=_ROWS - (case == 'row_cap'), max_bytes=1 if case == 'byte_cap' else 65536)
+        else:
+            rows.materialize()
+    assert len(plans) == 1 and not native_server
