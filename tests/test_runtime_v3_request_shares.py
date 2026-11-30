@@ -1,7 +1,9 @@
 """Run request shares use the same authority across actions and real worker exits."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import replace
+from threading import Event
 import time
 
 import pytest
@@ -302,7 +304,7 @@ def test_original_driver_services_use_one_run_share_owner_across_actions(tmp_pat
             second.complete({'done': True})
 
 
-def test_real_local_process_retirement_releases_exact_sender_shares(local_env):
+def test_real_local_process_retirement_releases_exact_sender_shares(local_env, monkeypatch):
     run, pool, unit, provider, resources, manager = local_env
     state = authority(run=run)
     _, bounds = resolve_runtime_policy({}, run.limits, provider='local')
@@ -330,7 +332,32 @@ def test_real_local_process_retirement_releases_exact_sender_shares(local_env):
                       {'scope_id': 'scope-1', 'desired_workers': [], 'retirements': [release]})
         reconcile(manager, run)
         assert child.poll() is not None and resources.read_allocation('scope-1', 'a')['cleanup'] == 'CONFIRMED'
-        control.retire_worker(worker_lease(a))
+        register, forget = state.register_sender, control._forget_worker
+        registration, retirement = Event(), Event()
+
+        def pause_registration(binding):
+            registration.set()
+            assert retirement.wait(2)
+            register(binding)
+
+        def observe_concurrent_retirement(lease):
+            # Authentication and registration must finish under the same
+            # lease lock before retirement can remove the registered birth.
+            synchronized = control._lock.locked()
+            retirement.set()
+            assert synchronized
+            return forget(lease)
+
+        monkeypatch.setattr(state, 'register_sender', pause_registration)
+        monkeypatch.setattr(control, '_forget_worker', observe_concurrent_retirement)
+        with ThreadPoolExecutor(max_workers=2) as calls:
+            late_binding = calls.submit(control.bind_request_sender, a)
+            assert registration.wait(2)
+            retirement_call = calls.submit(control.retire_worker, worker_lease(a))
+            late_binding.result(timeout=3)
+            retirement_call.result(timeout=3)
+        with pytest.raises(DataflowError, match='no current worker birth'):
+            control.request_share(a, request(state, a, 2))
         (after_exit,) = control.request_share(b, request(state, b, 3))
         assert after_exit.grant_id != original.grant_id
     finally:

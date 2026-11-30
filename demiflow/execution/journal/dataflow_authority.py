@@ -213,18 +213,21 @@ class DriverJournalService:
         lease = self._leases.get(binding.holder[0])
         if lease is None or lease.boot_id != binding.holder[1] or (admit and lease.expires_at_ms <= _now_ms()):
             raise DataflowError('FENCED', 'Request sender has no current worker birth')
-        self._check_grant()
         return self._request_shares
 
     def bind_request_sender(self, binding):
         """Register an in-process sender binding from the already authenticated work authority."""
-        self._request_share_worker(binding, admit=True).register_sender(binding)
+        self._check_grant()
+        with self._lock:
+            self._request_share_worker(binding, admit=True).register_sender(binding)
 
     def request_share(self, binding, command):
         from demiflow.execution.contracts.request_shares import RequestShareReturn
 
-        return self._request_share_worker(binding, admit=type(command) is not RequestShareReturn
-                                          ).dispatch_authenticated(binding, command)
+        self._check_grant()
+        with self._lock:
+            shares = self._request_share_worker(binding, admit=type(command) is not RequestShareReturn)
+            return shares.dispatch_authenticated(binding, command)
 
     def poll_request_share_reclaims(self, *, max_replies):
         if self._request_shares is None or self._closed:
