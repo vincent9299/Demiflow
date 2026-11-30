@@ -955,9 +955,17 @@ class WorkerGraphRunner:
                                 and not self.e._cancel_event.is_set()):
                             self._condition.wait(None if self._storage_pause_ready else .005)
         except BaseException as exc:
-            if not self.e._cancel_event.is_set():
-                from demiflow.execution.contracts.dataflow_failures import failure_payload
-                self._send('failure', failure_payload(exc, builtin_base=True))
+            try:
+                if not self.e._cancel_event.is_set():
+                    from demiflow.execution.contracts.dataflow_failures import failure_payload
+                    self._send('failure', failure_payload(exc, builtin_base=True))
+            finally:
+                # The data-only failure already owns the public diagnostic.
+                # Dead traceback frames must not keep borrowed input alive
+                # through exception/Future cycles after the callback exited.
+                # clear_frames leaves still-executing child frames untouched.
+                import traceback
+                traceback.clear_frames(exc.__traceback__)
         finally:
             self._storage_run_exited = True
             self.e._wake_storage()
