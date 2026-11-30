@@ -1,0 +1,103 @@
+"""Worker frontier v5's closed metadata and explicit durable reference roles.
+
+This validates shape only. Worker and checkpoint owners still prove membership,
+processing/EOI and original delivery identity against the sealed graph.
+"""
+from .dataflow import ArtifactRef
+from .dataflow_errors import DataflowError
+from .recovery_contract import document, identifier
+from .transport import validate_transfer_payload
+
+WORKER_FRONTIER_V5 = 'demiflow.worker-frontier.v5'
+_FIELDS = frozenset({'schema', 'nodes', 'splits', 'inputs', 'finished_ports',
+    'closed_inputs', 'closed_outputs', 'durable_deliveries', 'emitted_eoi',
+    'metrics', 'event_sequence', 'consumed_deliveries', 'memory_frontiers',
+    'transport_tails', 'finite_reads'})
+
+
+def _bad(message):
+    raise DataflowError('INVALID_CONTRACT', 'Worker frontier: ' + message)
+
+
+def _integer(value):
+    if type(value) is not int or not 0 <= value < 2**63:
+        _bad('counter must be a nonnegative int63')
+
+
+def _ids(values):
+    if type(values) is not list:
+        _bad('identity list must be an array')
+    for value in values:
+        identifier(value)
+    if values != sorted(set(values)):
+        _bad('identity list must be sorted and unique')
+
+
+def _mapping(value):
+    if type(value) is not dict:
+        _bad('expected a closed metadata map')
+    for key in value:
+        identifier(key)
+
+
+def _counters(value):
+    _mapping(value)
+    for row in value.values():
+        _mapping(row)
+        for entry in row.values():
+            _integer(entry)
+
+
+def worker_frontier_roots(value, *, bounds):
+    """Validate v5 and return only declared block and finite-input ArtifactRefs.
+
+    Unknown fields, live peers and reference-shaped business dictionaries do
+    not create material ownership. Every nested item shares the original
+    state-byte and structural bounds; no store or user callback is accessed.
+    """
+    from .dataflow_codec import _walk_budget
+    document(value, bounds.max_state_bytes)
+    _walk_budget(value, bounds.max_depth)
+    if (type(value) is not dict or value.get('schema') != WORKER_FRONTIER_V5
+            or set(value) not in (_FIELDS, _FIELDS | {'fixed_key_batches'})):
+        _bad('unknown fields or schema')
+    if 'fixed_key_batches' in value and value['fixed_key_batches'] is not True:
+        _bad('fixed-key marker must be explicit true')
+    for name in ('nodes', 'splits', 'finished_ports', 'closed_inputs', 'closed_outputs', 'emitted_eoi'):
+        _ids(value[name])
+    inputs = value['inputs']
+    if type(inputs) is not list or any(type(pair) is not list or len(pair) != 2 for pair in inputs):
+        _bad('input pairs must be an array of pairs')
+    for pair in inputs:
+        for entry in pair:
+            identifier(entry)
+    if inputs != [list(pair) for pair in sorted(set(tuple(pair) for pair in inputs))]:
+        _bad('input pairs must be sorted and unique')
+    _integer(value['event_sequence'])
+    _counters(value['metrics'])
+    if any(set(row) != {'rows_input', 'rows_output'} for row in value['metrics'].values()):
+        _bad('v5 metric fields changed without a new schema')
+    for name in ('memory_frontiers', 'transport_tails'):
+        _counters(value[name])
+    _mapping(value['consumed_deliveries'])
+    for channel in value['consumed_deliveries'].values():
+        identifier(channel)
+    refs = {}
+    _mapping(value['durable_deliveries'])
+    for delivery, payload in value['durable_deliveries'].items():
+        block = validate_transfer_payload(payload)
+        if payload['delivery_id'] != delivery or block.artifact is None or block.peer is not None:
+            _bad('durable delivery requires its original reliable artifact')
+        refs[block.artifact] = None
+    _mapping(value['finite_reads'])
+    for state in value['finite_reads'].values():
+        if type(state) is not dict or set(state) != {'seal_ref', 'positions'}:
+            _bad('finite input frontier fields changed')
+        if type(state['seal_ref']) is not dict or set(state['seal_ref']) != {
+                'store_id', 'key', 'digest', 'size_bytes', 'media_type'}:
+            _bad('finite input must retain its original typed seal reference')
+        refs[ArtifactRef(**state['seal_ref'])] = None
+        _mapping(state['positions'])
+        for position in state['positions'].values():
+            _integer(position)
+    return tuple(refs)

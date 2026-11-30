@@ -352,8 +352,11 @@ def restore_node_metrics(execution, image):
     for (ref, partition), assigned in frontiers.items():
         frontier = json.loads(b''.join(execution._store.read(ref,
             max_bytes=execution._bounds.max_state_bytes)))
-        if type(frontier) is not dict or frontier.get('schema') != 'demiflow.worker-frontier.v3':
+        if type(frontier) is not dict or frontier.get('schema') not in ('demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5'):
             raise DataflowError('INCOMPATIBLE_HISTORY', 'unknown worker completion frontier')
+        if frontier['schema'] == 'demiflow.worker-frontier.v5':
+            from demiflow.execution.contracts.worker_frontier import worker_frontier_roots
+            worker_frontier_roots(frontier, bounds=execution._bounds)
         metrics = frontier.get('metrics', {})
         if type(metrics) is not dict or metrics and set(metrics) != assigned:
             raise DataflowError('FENCED', 'restored metric ownership differs from assigned stages')

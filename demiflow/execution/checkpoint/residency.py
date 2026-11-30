@@ -124,7 +124,11 @@ def frontier(contribution, partition, store, bounds, *, image=None, physical=Non
     ref = contribution.operator_states.get(identity(['worker-frontier', partition]))
     if ref is None or (image is not None and ref not in image.material_roots):
         raise DataflowError('CORRUPT_ARTIFACT', 'parked worker lacks its actual frontier')
-    return json.loads(b''.join(store.read(ref, max_bytes=bounds.max_state_bytes)))
+    value = json.loads(b''.join(store.read(ref, max_bytes=bounds.max_state_bytes)))
+    if value.get('schema') == 'demiflow.worker-frontier.v5':
+        from ..contracts.worker_frontier import worker_frontier_roots
+        worker_frontier_roots(value, bounds=bounds)
+    return value
 
 
 def _validate_completed_projection(physical, image, cut, commit_id, archived, active, phase_complete):
@@ -153,7 +157,16 @@ def residency_material_roots(residency):
     try:
         refs = [artifact_from_json(value) for value in residency['finite_seals'].values()]
         if residency['schema'] in SCHEMAS:
-            refs.extend(artifact_from_json(entry['payload']['ref']) for entry in residency['deliveries'].values())
+            for entry in residency['deliveries'].values():
+                payload = entry['payload']
+                if 'block' in payload:
+                    from ..contracts.transport import validate_transfer_payload
+                    block = validate_transfer_payload(payload)
+                    if block.artifact is None or block.peer is not None:
+                        raise DataflowError('INVALID_CONTRACT', 'Residency requires durable delivery bodies')
+                    refs.append(block.artifact)
+                else:
+                    refs.append(artifact_from_json(payload['ref']))
         return tuple(refs)
     except (TypeError, KeyError, AttributeError) as exc:
         raise DataflowError('INVALID_CONTRACT', 'Residency does not carry typed material roots') from exc
@@ -260,10 +273,17 @@ def validate_durable_residency(physical, cut, contributions, residency, *,
                 or payload.get('producer_partition') not in edge.producer_partitions
                 or payload.get('target_partition') not in edge.consumer_partitions
                 or payload.get('route_epoch') != edge.route_epoch
-                or type(payload.get('route_sequence')) is not int or payload['route_sequence'] < 0
                 or 'peer' in payload or type(entry['consumed']) is not bool):
             reject('parked delivery differs from sealed route')
-        _artifact_from_json(payload['ref'])
+        if 'block' in payload:
+            from demiflow.execution.contracts.transport import validate_transfer_payload
+            block = validate_transfer_payload(payload)
+            if block.artifact is None or block.peer is not None:
+                reject('parked block has no reliable original artifact')
+        else:
+            if type(payload.get('route_sequence')) is not int or payload['route_sequence'] < 0:
+                reject('parked delivery has no original route ordinal')
+            _artifact_from_json(payload['ref'])
         producer = payload['producer_partition']
         pid = compute_participant_id(owners[producer].stage_id, producer)
         origin = origins.get((entry['producer_cut'], pid))

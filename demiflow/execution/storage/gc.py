@@ -463,6 +463,7 @@ class _Trace:
 
     def walk(self, *, roots=None):
         from ..exchange.dataflow_channels import CHANNEL_COMPLETION_MEDIA
+        from ..contracts.record_codec import RECORD_FRAMES_MEDIA_TYPE, iter_record_frames
 
         if roots is None:
             self.roots()
@@ -479,7 +480,8 @@ class _Trace:
             from demiflow.execution.storage.streams import iter_kernel_images
             if media == WORK_COMPLETION_MEDIA:
                 self.work_completion(self.read_control_material(store, ref))
-            elif media in (CHANNEL_COMPLETION_MEDIA, STATE_MEDIA_TYPE):
+            elif media in (CHANNEL_COMPLETION_MEDIA, 'application/vnd.demiflow.channel_completion.v1',
+                           'application/vnd.demiflow.channel_completion.v2', STATE_MEDIA_TYPE):
                 self.channel_evidence(self.read_control_material(store, ref), media_type=media)
             elif media == PACK_MEDIA:
                 self.check(ref.size_bytes)
@@ -490,6 +492,21 @@ class _Trace:
                 # A protected opaque leaf may be large; authenticate incrementally.
                 for chunk in store.read(ref, max_bytes=max(1, ref.size_bytes)):
                     self.check(len(chunk))
+            elif media == RECORD_FRAMES_MEDIA_TYPE:
+                def chunks():
+                    for chunk in store.read(ref, max_bytes=max(1, ref.size_bytes)):
+                        self.check(len(chunk))
+                        yield chunk
+                for record in iter_record_frames(chunks(), self.bounds,
+                        max_bytes=ref.size_bytes, max_rows=ref.size_bytes,
+                        resident_bytes=self.bounds.max_resident_bytes // 4):
+                    if record.payload_ref is not None:
+                        self.add(record.payload_ref)
+                    for material in record.material_refs:
+                        if material.store_id != ref.store_id:
+                            raise UnprovenGC('Record material is outside the original artifact store')
+                        self.add(material)
+                    del record
             elif media in _LINES:
                 sidecar = False
                 pending = b''
@@ -527,11 +544,17 @@ class _Trace:
                 self.check(len(raw))
                 decoded = self.decode(raw)
                 if media == 'application/json':
-                    schemas = {'demiflow.worker-frontier.v3', 'demiflow.runtime_wire.v3'}
+                    schemas = {'demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5',
+                               'demiflow.runtime_wire.v3'}
                     if not (type(decoded) is dict and (decoded.get('schema') in schemas
                             or set(decoded) == {'ref','count','bytes'})):
                         raise UnprovenGC('Unknown generic JSON artifact carrier')
-                self.value(decoded, store_id=ref.store_id)
+                if type(decoded) is dict and decoded.get('schema') == 'demiflow.worker-frontier.v5':
+                    from ..contracts.worker_frontier import worker_frontier_roots
+                    for member in worker_frontier_roots(decoded, bounds=self.bounds):
+                        self.add(member)
+                else:
+                    self.value(decoded, store_id=ref.store_id)
             else:
                 raise UnprovenGC('Unknown artifact carrier: ' + media)
         if not self._typed_roots:
