@@ -155,7 +155,7 @@ def test_real_fetch_waits_for_other_workers_physical_response_close(tmp_path, mo
 @pytest.mark.parametrize('worker_mode', ['thread', 'process'])
 def test_each_real_redirect_and_retry_uses_the_same_sender_rate(tmp_path, monkeypatch, worker_mode):
     monkeypatch.setenv('DF_TEST_FETCH_KEY', 'ordinary-test-credential')
-    requests = []
+    requests, actual_sends = [], []
 
     def handle(handler):
         request = handler.path
@@ -170,8 +170,14 @@ def test_each_real_redirect_and_retry_uses_the_same_sender_rate(tmp_path, monkey
         if len(requests) == 4:
             handler.wfile.write(b'data')
 
-    interval = .12
+    interval = .25
     read = WorkerJournalClient.read_configuration
+    send = httpx.AsyncClient.send
+
+    async def observe_send(self, request, **kwargs):
+        if request.url.path in ('/redirect', '/download'):
+            actual_sends.append(time.monotonic())
+        return await send(self, request, **kwargs)
 
     def observe_configuration(self):
         value = read(self)
@@ -182,6 +188,7 @@ def test_each_real_redirect_and_retry_uses_the_same_sender_rate(tmp_path, monkey
         return value
 
     monkeypatch.setattr(WorkerJournalClient, 'read_configuration', observe_configuration)
+    monkeypatch.setattr(httpx.AsyncClient, 'send', observe_send)
     with _origin(handle) as url:
         execution = _execution(url, worker_mode=worker_mode)
         execution = replace(execution, request_policies={**execution.request_policies,
@@ -195,7 +202,12 @@ def test_each_real_redirect_and_retry_uses_the_same_sender_rate(tmp_path, monkey
                 policy=_policy(max_attempts=2, redirects=1, backoff_initial_s=.001),
                 concurrency=1, request_policy='shared').take_all(max_rows=1, max_bytes=65536)
             assert [path for path, _, _ in requests] == ['/redirect', '/download', '/redirect', '/download']
-            assert all(b[1] - a[1] >= interval - .025 for a, b in zip(requests, requests[1:]))
+            if worker_mode == 'thread':
+                assert len(actual_sends) == 4
+                assert all(after - before >= interval - .005 for before, after in zip(actual_sends, actual_sends[1:]))
+            # A separate process cannot use this in-process observation;
+            # the loopback origin sees real arrival after socket scheduling.
+            assert requests[-1][1] - requests[0][1] >= 3 * interval - .12
             assert {auth for _, _, auth in requests} == {'Bearer ordinary-test-credential'}
             assert rows[0]['result']['status'] == 'ok'
             assert run.journal.budget_consumed('requests') == 4
