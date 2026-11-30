@@ -50,9 +50,11 @@ class HostedDataflowWorker:
         self._ray_host = str(config.get('host_id', '')).startswith('ray-')
         self._resource_directory = (str(Path(config['cache']) / launch_spec['allocation_id'])
                                     if self._ray_host else None)
+        peer_bind_host = "127.0.0.1"
         if self._ray_host:
             import ray
             import os
+            peer_bind_host = ray.util.get_node_ip_address()
             if not ray.get_runtime_context().get_accelerator_ids().get('GPU'):
                 # Ray may leave visibility unset for a zero-GPU actor. Narrow
                 # this owned shell before any business import or activation.
@@ -84,7 +86,8 @@ class HostedDataflowWorker:
                     raise DataflowError("BUDGET_EXCEEDED", "worker control outbox exceeded its budget")
                 self._control_outbox.append(envelope)
 
-        self._runtime = WorkerRuntime(launch_spec, control=control, manifest_loader=manifest_loader)
+        self._runtime = WorkerRuntime(launch_spec, control=control, manifest_loader=manifest_loader,
+                                      peer_bind_host=peer_bind_host)
         self._runtime.register()
 
 

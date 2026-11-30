@@ -105,7 +105,8 @@ def test_offline_worker_cannot_supply_an_unverified_port():
 
 def test_prompt_observation_replay_and_new_boot_do_not_duplicate_accounting():
     from types import SimpleNamespace
-    from demiflow.execution.journal.dataflow_usage import empty_usage, observe_prompt_usage, publish_prompt_usage
+    from demiflow.execution.executors.observations import record_prompt_usage
+    from demiflow.execution.journal.dataflow_usage import empty_usage, observe_prompt_usage, prompt_usage_delta
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     execution, executor = SimpleNamespace(), SimpleNamespace()
     counts = {**empty_usage(), 'provider_requests_started': 2}
@@ -113,12 +114,12 @@ def test_prompt_observation_replay_and_new_boot_do_not_duplicate_accounting():
     first = SimpleNamespace(boot_id='first')
     for _ in range(2):
         observe_prompt_usage(execution, first, payload)
-        publish_prompt_usage(executor, execution)
+        record_prompt_usage(executor, prompt_usage_delta(execution))
     assert executor._dataflow_prompt_usage['provider_requests_started'] == 2
     payload['prompt_usage'] = {**counts, 'provider_requests_started': 1}
     with pytest.raises(DataflowError, match='backwards'):
         observe_prompt_usage(execution, first, payload)
     observe_prompt_usage(execution, SimpleNamespace(boot_id='second'), payload)
-    publish_prompt_usage(executor, execution)
+    record_prompt_usage(executor, prompt_usage_delta(execution))
     assert executor._dataflow_prompt_usage['provider_requests_started'] == 3
     assert len(execution._prompt_usage_slots) == 1

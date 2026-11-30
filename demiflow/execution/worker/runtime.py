@@ -89,7 +89,7 @@ def _decode_v3_assignment(config):
     return decode_wire(raw, type_name="WorkerAssignment", bounds=bounds)
 
 
-def _build_v3_executor(config, *, control):
+def _build_v3_executor(config, *, control, peer_bind_host):
     """Assemble the unified v3 executor from a sealed launch payload (H027/B001/B002)."""
     from .dataflow_execution import DataflowWorkerExecutor
     assignment = _decode_v3_assignment(config)
@@ -106,7 +106,8 @@ def _build_v3_executor(config, *, control):
     # run-local parent. No worker removes another worker's files.
     owned_cache = Path(owned_cache) if owned_cache is not None else cache / assignment.lease.allocation_id
     try:
-        services = make_runtime_services(assignment, transport=transport, cache=cache)
+        services = make_runtime_services(assignment, transport=transport, cache=cache,
+                                         peer_bind_host=peer_bind_host)
     except BaseException:
         import shutil
         shutil.rmtree(owned_cache, ignore_errors=True)
@@ -128,7 +129,7 @@ def validate_worker_launch(launch_spec):
 
 
 class WorkerRuntime:
-    def __init__(self, launch_spec, *, control=None, manifest_loader=None):
+    def __init__(self, launch_spec, *, control=None, manifest_loader=None, peer_bind_host="127.0.0.1"):
         validate_worker_launch(launch_spec)
         self.directory = Path(launch_spec["directory"]).absolute()
         self.run_id = launch_spec["run_id"]
@@ -144,6 +145,7 @@ class WorkerRuntime:
         self.assignment = None
         self.authority = None
         self._control = control
+        self._peer_bind_host = peer_bind_host
         self._manifest_loader = manifest_loader
         self._restored = {}
         self._admit_open = False
@@ -257,7 +259,8 @@ class WorkerRuntime:
 
     def _v3_ensure_executor(self):
         if self._v3_executor is None:
-            self._v3_executor = _build_v3_executor(self._v3_config or {}, control=self._control)
+            self._v3_executor = _build_v3_executor(self._v3_config or {}, control=self._control,
+                                                   peer_bind_host=self._peer_bind_host)
         return self._v3_executor
 
     def _verify(self, ref):
@@ -497,7 +500,7 @@ def _bind_prediction_program(program, binding, configuration):
                    load_private=load_private if program.load_private is not None else None)
 
 def make_runtime_services(assignment: WorkerAssignment, *, transport: "ControlTransport",
-                          cache: Path) -> RuntimeServices:
+                          cache: Path, peer_bind_host: str = "127.0.0.1") -> RuntimeServices:
     if not isinstance(assignment, WorkerAssignment):
         raise DataflowError("INVALID_CONTRACT", "assignment must be a WorkerAssignment")
     bounds = assignment.bounds
@@ -532,7 +535,8 @@ def make_runtime_services(assignment: WorkerAssignment, *, transport: "ControlTr
             from demiflow.execution.hosts.datafusion import query_region_offsets
         return RuntimeServices(store=store, journal=journal, bounds=bounds, assignment=assignment,
                                clock_ms=lambda: int(time.time() * 1000), check_stop=check_stop,
-                               constants=constants, programs=programs, query_region_offsets=query_region_offsets)
+                               constants=constants, programs=programs, query_region_offsets=query_region_offsets,
+                               peer_bind_host=peer_bind_host)
     except BaseException as failure:
         try:
             store.close()
