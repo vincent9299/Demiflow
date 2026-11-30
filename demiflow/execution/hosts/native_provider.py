@@ -102,7 +102,8 @@ class NativeWorkerProvider:
             )
             if report.get('boot_id') != lease.boot_id or report.get('allocation_id') != allocation:
                 raise ResourceError('FENCED', 'native launch observation differs from original grant', allocation_id=allocation)
-            return {key: value for key, value in report.items() if key not in ('physical_identity', 'worker_boot_id')}
+            return {key: value for key, value in report.items()
+                    if key not in ('physical_identity', 'worker_boot_id', 'transport_facts')}
         # A lost response can be reconciled on the original boot. Opening a
         # fresh control channel never grants authority to create new work.
         if session.closed:

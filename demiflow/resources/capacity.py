@@ -457,14 +457,15 @@ class LocalCapacityPool(AllocationRecords):
                 raise ResourceError('INVALID_SPEC', 'transport producer requires an original live allocation')
             origin = record.get('origin') or {}
             visible = visibility()
+            birth, _ = transport_process_identity(reader.process_key)
+            same_process = all(record['identity'].get(name) == value for name, value in birth.items())
             if ({name: origin.get(name) for name in visible} != visible
-                    or entry['sharing_domain'] != transport_sharing_domain()
+                    or not same_process and entry['sharing_domain'] != transport_sharing_domain()
                     or not _live(record['identity']['pid'], record['identity']['start'])
                     or not transport_process_alive(reader.process_key)):
                 raise ResourceError('CLEANUP_UNCONFIRMED', 'transport pair births or visibility are unconfirmed')
             if entry['identity'][0] == 'worker':
                 receiver = self._read(reader.allocation_id)
-                birth, _ = transport_process_identity(reader.process_key)
                 if (receiver is None or receiver['state'] != 'BOUND'
                         or receiver.get('identity') is None
                         or any(receiver['identity'].get(name) != value for name, value in birth.items())):
@@ -579,17 +580,17 @@ class LocalCapacityPool(AllocationRecords):
         finally:
             os.close(fd)
 
-    def record(self, allocation_id):
+    def record(self, allocation_id, *, deadline=None):
         identifier(allocation_id)
-        fd = self._lock()
+        fd = self._lock(deadline=deadline)
         try:
             return self._read(allocation_id)
         finally:
             os.close(fd)
 
-    def reservation_view(self, allocation_id):
+    def reservation_view(self, allocation_id, *, deadline=None):
         identifier(allocation_id)
-        fd = self._lock()
+        fd = self._lock(deadline=deadline)
         try:
             record = self._read(allocation_id)
             return None if record is None else self._view(record)

@@ -96,8 +96,15 @@ class _ThreadUnit:
             except TimeoutError:
                 if not self._close_future.done():
                     return False
+                self.cleanup_error = self._close_future.exception()
+                self._close_future = None
+                return False
             except BaseException as exc:
                 self.cleanup_error = exc
+                self._close_future = None
+                return False
+            else:
+                self.cleanup_error = None
         if not self._stop_sent and self.thread.is_alive():
             try:
                 self.commands.put_nowait(None)
@@ -224,9 +231,12 @@ class ThreadHostEndpoint(_EndpointBase):
         result = future.result()
         self._accept_final_observations(result)
         if 'error' in result:
+            if cleanup:
+                self._cleanup_future = None
             from demiflow.execution.contracts.dataflow_failures import restore_failure
             raise restore_failure(result['error'])
         if kind in ('Drain', 'Quiesce', 'Cancel'):
+            self._record_transport_close(result.get('receipt'))
             self._cleanup_completed = True
         return result.get('receipt')
 

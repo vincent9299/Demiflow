@@ -131,11 +131,12 @@ def transport_process_alive(key):
     return _live(identity['pid'], identity['start'])
 
 
-def transport_sharing_domain():
+def transport_sharing_domain(*, pid=None):
     """Return a candidate domain; an actual FD/seal probe is still required."""
     visible = visibility()
-    facts = (machine_identity(), visible['boot_id'], visible['pid_namespace'],
-             os.readlink('/proc/self/ns/mnt'))
+    process = 'self' if pid is None else str(pid)
+    facts = (machine_identity(), visible['boot_id'], os.readlink('/proc/' + process + '/ns/pid'),
+             os.readlink('/proc/' + process + '/ns/mnt'))
     return 'linux-shm-' + hashlib.sha256('\0'.join(facts).encode()).hexdigest()
 
 

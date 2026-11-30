@@ -342,6 +342,7 @@ def _challenge_answer(nonce, operation_id, payload):
 
 _RESOURCE_OPERATIONS = frozenset((
     "describe_host", "describe_and_normalize", "ensure_present", "inspect", "ensure_absent", "finish_attempt",
+    "transport_reader",
 ))
 _WORKER_CONTROL_OPERATIONS = frozenset(("worker_send", "worker_pull"))
 
@@ -547,6 +548,13 @@ class HostSession:
 
     def inspect(self, scope_id, allocation_id, *, deadline):
         return self._resource("inspect", {"scope_id": scope_id, "allocation_id": allocation_id}, deadline)
+
+    def transport_reader(self, scope_id, allocation_id, worker_boot_id, reader, *,
+                         reader_scope_id, cleanup_evidence=None, deadline):
+        from demiflow.execution.contracts.transport import endpoint_document
+        return self._resource('transport_reader', {'scope_id': scope_id, 'allocation_id': allocation_id,
+            'worker_boot_id': worker_boot_id, 'reader': endpoint_document(reader),
+            'reader_scope_id': reader_scope_id, 'cleanup_evidence': cleanup_evidence}, deadline)
 
     def ensure_absent(self, scope_id, allocation_id, *, worker_boot_id, provider_uid, operation_id, deadline):
         return self._resource("ensure_absent", {

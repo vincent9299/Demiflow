@@ -99,6 +99,14 @@ class HostedDataflowWorker:
             result['accelerator_binding'] = worker_device_binding()
         return result
 
+    def transport_facts(self):
+        """Observe this original actor process without exposing Ray handles to the Worker."""
+        import os
+        from demiflow.execution.hosts.transport_identity import observed_transport_facts
+        from demiflow.resources.process_unit import process_identity
+        return {'allocation_id': self._runtime.allocation_id, 'boot_id': self._boot_id,
+                'facts': observed_transport_facts(process_identity(os.getpid()))}
+
     def activate(self, assignment: "WorkerAssignment") -> None:
         self._runtime.activate_assignment(assignment)
         self._activated = True
@@ -222,12 +230,12 @@ class HostedDataflowWorker:
         with self._lock:
             if self._closed:
                 return
-            self._closed = True
         self._cancel_event.set()
+        self._mailbox.cancel_pending()
+        with self._allocation_context():
+            self._runtime.close()
         self._mailbox.close()
-        try:
-            with self._allocation_context():
-                self._runtime.close()
-        finally:
+        with self._lock:
+            self._closed = True
             self._control_outbox.clear()
             self._resource_envelope = None

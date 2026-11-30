@@ -20,6 +20,7 @@ from demiflow.execution.contracts.dataflow_codec import encode_wire, decode_wire
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.dataflow import ArtifactRef
 from demiflow.execution.hosts.worker_bootstrap import LocalControlConnector
+from demiflow.execution.hosts.transport_identity import control_transport_endpoint
 
 if TYPE_CHECKING:
     from demiflow.execution.contracts.dataflow import Bounds, ControlReply, CutRequest, DriverServices, WorkerAssignment, WorkerEvent, WorkerLease
@@ -146,6 +147,7 @@ class _EndpointBase:
         self._pending_work_send = None
         self._transport_endpoint = None
         self._transport_readers = {}
+        self._transport_close_receipt = None
 
     @property
     def worker_identity(self) -> tuple[str, str]:
@@ -153,6 +155,60 @@ class _EndpointBase:
 
     def _transport_rpc(self, command, *, deadline):
         raise NotImplementedError('the actual host control transport must acknowledge installation')
+
+    def _transport_birth(self, *, deadline):
+        from demiflow.execution.hosts.transport_identity import observed_transport_facts
+        pool = getattr(self._provider, 'pool', None)
+        if pool is None:
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'host has no observed transport birth adapter')
+        record = pool.record(self._allocation_id, deadline=deadline)
+        if record is None or record['state'] != 'BOUND' or record.get('identity') is None:
+            raise DataflowError('FENCED', 'transport endpoint has no original bound physical allocation')
+        return observed_transport_facts(record['identity'])
+
+    def _retain_transport_reader(self, reader, *, reader_scope_id, deadline):
+        pool = getattr(self._provider, 'pool', None)
+        if pool is None:
+            return None
+        pool.bind_transport_reader(self._allocation_id, reader, deadline=deadline)
+        return pool.record(self._allocation_id, deadline=deadline)['identity']
+
+    def _release_transport_reader(self, reader, *, cleanup_evidence, deadline):
+        self._provider.pool.release_transport_reader(self._allocation_id, reader,
+            cleanup_evidence=cleanup_evidence, deadline=deadline)
+
+    def bind_transport_reader(self, reader, *, reader_endpoint=None, reader_peer=None, deadline_ms):
+        from .transport_control import bind_reader
+        return bind_reader(self, reader, reader_endpoint=reader_endpoint,
+                           reader_peer=reader_peer, deadline_ms=deadline_ms)
+
+    def retire_transport_readers(self, *, deadline_ms, readers=None):
+        from .transport_control import retire_readers
+        return retire_readers(self, deadline_ms=deadline_ms, readers=readers)
+
+    def _record_transport_close(self, receipt):
+        if self._transport_endpoint is not None:
+            if type(receipt) is not dict or not receipt:
+                raise DataflowError('UNKNOWN_EFFECT', 'Physical cleanup has no original completion receipt')
+            from demiflow.execution.contracts.recovery_contract import identity
+            self._transport_close_receipt = identity(['physical-transport-close-v1',
+                self._transport_endpoint.identity, self._assignment.attempt, receipt])
+
+    def transport_endpoint(self, *, deadline_ms):
+        """Observe and install this actual instance before publishing any peer locator."""
+        from demiflow.execution.contracts.transport import TransportEndpoint
+        if self._transport_endpoint is not None:
+            return self._transport_endpoint
+        if type(deadline_ms) is not int or deadline_ms <= 0:
+            raise DataflowError('DEADLINE_EXCEEDED', 'transport birth has no remaining deadline')
+        deadline = time.monotonic() + deadline_ms / 1000
+        facts = self._transport_birth(deadline=deadline)
+        endpoint = TransportEndpoint(self._allocation_id, None, self._boot_id,
+                                     self._lease.host_id, **facts)
+        remaining = int((deadline - time.monotonic()) * 1000)
+        self.bind_transport(endpoint, None, shared_allowed=False, deadline_ms=remaining)
+        self._transport_endpoint = endpoint
+        return endpoint
 
     def _transport_command(self, command, *, deadline_ms):
         """Use the original authenticated connection and a single absolute deadline."""
@@ -300,6 +356,16 @@ class _EndpointBase:
                 # The original authority checks the exact held grant, including
                 # while the physical shell is between work assignments.
                 return
+            if event.kind == 'ack' and event.work_id is not None and event.payload is not None:
+                from demiflow.execution.contracts.transport import validate_transport_ack
+                if event.payload.get('phase') in ('consumer', 'producer_released'):
+                    validate_transport_ack(event.payload)
+                    return  # 11 rechecks the exact original delivery owner.
+            if (event.kind == 'artifact' and event.work_id is not None and event.payload is not None
+                    and event.payload.get('checkpoint_id') is not None):
+                from demiflow.execution.contracts.dataflow_codec import decode_artifact_command, _thaw_json
+                decode_artifact_command(_thaw_json(event.payload), work_wire=True)
+                return  # 15 authenticates the original registered capture in its transaction.
             raise DataflowError("FENCED", "Worker event differs from the dispatched work")
 
     def assign_work(self, work, *, assignment_epoch, restore_ref=None):
@@ -443,6 +509,8 @@ class _EndpointBase:
         if command.get('kind') == 'assign_work':
             self.flush_business()
         command = self._activity_command(command)
+        from demiflow.execution.contracts.transport import validate_transport_business_command
+        validate_transport_business_command(command)
         raw = document({"type": "dataflow_command", "command": command})
         if getattr(self, '_business_batch', None) is None:
             self._activity_generation = command.get('activity_generation', getattr(self, '_activity_generation', 0))
@@ -481,6 +549,17 @@ class _EndpointBase:
                                   'call_concurrency', 'prompt_usage', 'model_observations')):
                 raise DataflowError('INVALID_CONTRACT', 'cleanup only carries actual worker progress')
             self._early_event(event)
+        transport = result.get('final_transport_acks', [])
+        document(transport, self._services.bounds.max_control_bytes)
+        if type(transport) is not list or len(transport) > self._services.bounds.max_pending_events:
+            raise DataflowError('BUDGET_EXCEEDED', 'Final transport receipts exceed their original window')
+        from demiflow.execution.contracts.transport import validate_transport_ack
+        for item in transport:
+            event = _event_from_dict(item, bounds=self._services.bounds)
+            if event.kind != 'ack':
+                raise DataflowError('INVALID_CONTRACT', 'Final transport receipts must be original acknowledgements')
+            validate_transport_ack(event.payload)
+            self._early_event(event)
 
     def take_cleanup_observations(self):
         # Preserve unrelated events: cleanup does not manufacture their ACKs.
@@ -488,7 +567,8 @@ class _EndpointBase:
         observed = []
         while self._events:
             event = self._events.popleft()
-            (observed if event.kind == 'progress' else remaining).append(event)
+            (observed if event.kind == 'progress' or event.kind == 'ack'
+                and event.payload.get('phase') in ('consumer', 'producer_released') else remaining).append(event)
         self._events = remaining
         return tuple(observed)
 
@@ -701,6 +781,7 @@ class LocalHostEndpoint(_EndpointBase):
                     from demiflow.execution.contracts.dataflow_failures import restore_failure
                     raise restore_failure(response["error"])
                 if kind in ("Drain", "Quiesce", "Cancel"):
+                    self._record_transport_close(response['receipt'])
                     self._cleanup_completed = True
                 return response["receipt"]
             if not messages:
@@ -729,6 +810,35 @@ class LocalHostEndpoint(_EndpointBase):
 
 class NativeHostEndpoint(LocalHostEndpoint):
     """Use the same process Worker through an authenticated host session."""
+
+    def _retain_transport_reader(self, reader, *, reader_scope_id, deadline):
+        prepared, session = self._provider._allocation(self._allocation_id)
+        result = session.transport_reader(prepared.scope_id, self._allocation_id, self._boot_id,
+            reader, reader_scope_id=reader_scope_id, deadline=deadline)
+        if type(result) is not dict or set(result) != {'physical_identity'} or result['physical_identity'] is None:
+            raise DataflowError('UNKNOWN_EFFECT', 'Original remote reader retention is unconfirmed')
+        return result['physical_identity']
+
+    def _release_transport_reader(self, reader, *, cleanup_evidence, deadline):
+        prepared, session = self._provider._allocation(self._allocation_id)
+        state = self._transport_readers[reader.identity]
+        remote = state['reader_endpoint']
+        result = session.transport_reader(prepared.scope_id, self._allocation_id, self._boot_id,
+            reader, reader_scope_id=remote._scope_id if remote is not None else None,
+            cleanup_evidence=cleanup_evidence, deadline=deadline)
+        if result != {'physical_identity': state['physical']}:
+            raise DataflowError('UNKNOWN_EFFECT', 'Original remote reader release is unconfirmed')
+
+    def _transport_birth(self, *, deadline):
+        from demiflow.execution.hosts.transport_identity import validate_observed_transport_facts
+        prepared, session = self._provider._allocation(self._allocation_id)
+        report = session.inspect(prepared.scope_id, self._allocation_id, deadline=deadline)
+        if (report.get('phase') != 'RUNNING' or report.get('observation') != 'FRESH'
+                or report.get('worker_boot_id') != self._boot_id
+                or report.get('physical_identity') is None):
+            raise DataflowError('FENCED', 'native transport birth differs from its original live Worker')
+        return validate_observed_transport_facts(report.get('transport_facts'),
+                                                 physical=report['physical_identity'])
 
     def prepare(self, assignment: "WorkerAssignment", *, recovery_image=None) -> None:
         from demiflow.execution.hosts.native_provider import allocation_binding_name
@@ -927,6 +1037,18 @@ class RayHostEndpoint(_EndpointBase):
         except (RayActorError, GetTimeoutError) as error:
             raise DataflowError('UNKNOWN_EFFECT', 'Ray transport installation is not confirmed') from error
 
+    def _transport_birth(self, *, deadline):
+        from demiflow.execution.hosts.transport_identity import validate_observed_transport_facts
+        try:
+            facts = ray.get(self._connector._actor(self._allocation_id).transport_facts.remote(),
+                            timeout=max(.001, deadline - time.monotonic()))
+        except (RayActorError, GetTimeoutError) as error:
+            raise DataflowError('UNKNOWN_EFFECT', 'Ray transport birth is not confirmed') from error
+        if type(facts) is not dict or set(facts) != {'allocation_id', 'boot_id', 'facts'} or (
+                facts['allocation_id'], facts['boot_id']) != self.worker_identity:
+            raise DataflowError('FENCED', 'Ray transport birth belongs to another original actor')
+        return validate_observed_transport_facts(facts['facts'])
+
     def _pull_ready(self, *, limit, wait_s=0.0, start=True):
         """One bounded, non-retried mailbox read shared by pump and K3.
 
@@ -1034,6 +1156,7 @@ class RayHostEndpoint(_EndpointBase):
             from demiflow.execution.contracts.dataflow_failures import restore_failure
             raise restore_failure(result["error"])
         if kind in ("Drain", "Quiesce", "Cancel"):
+            self._record_transport_close(result.get('receipt'))
             self._cleanup_completed = True
         return result.get("receipt")
 

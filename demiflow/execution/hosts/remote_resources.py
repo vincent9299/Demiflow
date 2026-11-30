@@ -504,7 +504,11 @@ class RemoteResources:
         observation = provider._observation(scope, allocation, phase, freshness, identity=found["identity"],
             evidence_ref=found["evidence_ref"], effective=record["effective"])
         observation["boot_id"] = record["worker_boot"]
-        return {**observation, "physical_identity": found["identity"], "worker_boot_id": record["worker_boot"]}
+        result = {**observation, "physical_identity": found["identity"], "worker_boot_id": record["worker_boot"]}
+        if phase == 'RUNNING' and freshness == 'FRESH' and found['identity'] is not None:
+            from demiflow.execution.hosts.transport_identity import observed_transport_facts
+            result['transport_facts'] = observed_transport_facts(found['identity'])
+        return result
 
     def _launch_context(self, context, grant):
         if self.connector is None:
@@ -568,10 +572,39 @@ class RemoteResources:
             allocation = _identifier(body["allocation_id"])
             _, record = self._record(scope, allocation)
             return self._observe(provider, scope, allocation, record)
+        if operation == 'transport_reader':
+            return self._transport_reader(provider, scope, body, deadline=deadline)
         _fields(body, ("scope_id", "allocation_id", "worker_boot_id", "provider_uid", "operation_id"))
         return self._absent(provider, scope, _identifier(body["allocation_id"]),
                             _identifier(body["worker_boot_id"]), body["provider_uid"],
                             _identifier(body["operation_id"]), deadline)
+
+    def _transport_reader(self, provider, scope, body, *, deadline):
+        from demiflow.execution.contracts.transport import endpoint_from_document
+        _fields(body, ('scope_id', 'allocation_id', 'worker_boot_id', 'reader',
+                       'reader_scope_id', 'cleanup_evidence'))
+        allocation, boot = _identifier(body['allocation_id']), _identifier(body['worker_boot_id'])
+        _, original = self._record(scope, allocation)
+        if original is None or original['worker_boot'] != boot:
+            raise DataflowError('FENCED', 'Transport retention names another original Worker')
+        reader = endpoint_from_document(body['reader'])
+        if reader.host_id != self.observed.host_id:
+            raise DataflowError('FENCED', 'Shared reader is outside the original host')
+        if reader.allocation_id is not None:
+            reader_scope = _identifier(body['reader_scope_id'])
+            _, bound = self._record(reader_scope, reader.allocation_id)
+            if bound is None or bound['worker_boot'] != reader.boot_id:
+                raise DataflowError('FENCED', 'Transport reader names another original Worker')
+        elif body['reader_scope_id'] is not None:
+            raise DataflowError('FENCED', 'Controller reader cannot claim a Worker scope')
+        if body['cleanup_evidence'] is None:
+            if self.recovery_only:
+                raise DataflowError('FENCED', 'Recovery session cannot install a new reader')
+            provider.pool.bind_transport_reader(allocation, reader, deadline=deadline)
+        else:
+            provider.pool.release_transport_reader(allocation, reader,
+                cleanup_evidence=body['cleanup_evidence'], deadline=deadline)
+        return {'physical_identity': provider.pool.record(allocation, deadline=deadline)['identity']}
 
     def _worker_socket(self, scope, allocation, worker_boot, deadline):
         self.check_binding()
