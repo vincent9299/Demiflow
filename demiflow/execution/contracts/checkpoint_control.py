@@ -42,7 +42,9 @@ def validate_checkpoint_event_shape(kind, payload, *, work_id, assignment_epoch)
     _digest(payload['boundary_digest'])
     if kind == 'checkpoint_captured':
         if (not isinstance(payload['output_frontier'], Mapping)
-                or set(payload['output_frontier']) != {'work_id', 'outputs'}):
+                or (set(payload['output_frontier']) != {'work_id', 'outputs'}
+                    and (set(payload['output_frontier']) != {'schema', 'work_id', 'outputs', 'prefix'}
+                         or payload['output_frontier']['schema'] != 'demiflow.logical_output_frontier.v2'))):
             raise DataflowError('INVALID_CONTRACT', 'Captured output frontier has an unknown shape')
         if payload['output_frontier']['work_id'] != work_id:
             raise DataflowError('FENCED', 'Captured frontier belongs to another work')

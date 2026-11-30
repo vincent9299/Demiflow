@@ -18,6 +18,9 @@ from .recovery_contract import MAX_DOCUMENT_BYTES, RecoveryContractError, docume
 
 LOCAL_BOUNDARY_SCHEMA = 'demiflow.local_boundary.v1'
 LOCAL_BOUNDARY_MEDIA = 'application/x-demiflow-local-boundary-v1'
+LOCAL_BOUNDARY_SCHEMA_V2 = 'demiflow.local_boundary.v2'
+LOCAL_BOUNDARY_MEDIA_V2 = 'application/x-demiflow-local-boundary-v2'
+LOGICAL_FRONTIER_SCHEMA_V2 = 'demiflow.logical_output_frontier.v2'
 _MAX_INT = 2**63 - 1
 _REF_KEYS = {'store_id', 'key', 'digest', 'size_bytes', 'media_type'}
 _CURSOR_KEYS = {'split_id', 'offset', 'next_sequence', 'end_of_input', 'lease_ref', 'pending_refs'}
@@ -549,6 +552,67 @@ def _output(value, budget, work_id, *, check_id=True, logical=False):
     return result
 
 
+def _prefix(value, budget):
+    _fields(value, ('inputs', 'outputs', 'output_positions'))
+    result = {}
+    for name in ('inputs', 'outputs'):
+        items = []
+        for item in budget.items(value[name]):
+            _fields(item, ('stream', 'through_route', 'rows'))
+            stream = _stream(item['stream'])
+            through, rows = _uint(item['through_route']), _uint(item['rows'])
+            if stream['kind'] != 'edge' or rows > through or bool(rows) != bool(through):
+                _fail('prefix must name actual previously confirmed routed members')
+            items.append(dict(stream=stream, through_route=through, rows=rows))
+        result[name] = _sorted_unique(items, lambda item: checkpoint_stream_id(item['stream']))
+    positions = []
+    for item in budget.items(value['output_positions']):
+        _fields(item, ('occurrence_id', 'partition_id', 'output_port', 'end_output'))
+        for name in ('occurrence_id', 'partition_id', 'output_port'):
+            _id(item[name])
+        _uint(item['end_output'])
+        positions.append(item)
+    result['output_positions'] = _sorted_unique(positions,
+        lambda item: tuple(item[name] for name in ('occurrence_id', 'partition_id', 'output_port')))
+    return result
+
+
+def decode_checkpoint_prefix(value, *, bounds):
+    """Decode a rolling certificate; only 11/13 can prove its original ACK source.
+
+    ``rows`` is the actual target member count. ``through_route`` is an
+    exclusive route coordinate and never implies a contiguous row count.
+    """
+    budget = _Budget(bounds)
+    original = budget.copy(value)
+    parsed = _prefix(original, budget)
+    if parsed != original:
+        _fail('prefix is not in canonical original-stream order')
+    return _freeze(parsed)
+
+
+def _prefix_outputs(prefix, outputs):
+    positions = {tuple(item[name] for name in ('occurrence_id', 'partition_id', 'output_port')):
+                 item['end_output'] for item in prefix['output_positions']}
+    streams = {checkpoint_stream_id(item['stream']): item for item in prefix['outputs']}
+    grouped = {}
+    for output in outputs:
+        key = tuple(output[name] for name in ('occurrence_id', 'partition_id', 'output_port'))
+        grouped.setdefault(key, []).append(output)
+        for entry in output['blocks']:
+            old = streams.get(checkpoint_stream_id(entry['stream']))
+            if old is not None and entry['block']['first_route_sequence'] < old['through_route']:
+                _fail('new output block overlaps its confirmed prefix')
+    if not positions.keys() <= grouped.keys():
+        _fail('prefix output position has no current logical output')
+    for key, values in grouped.items():
+        end = positions.get(key, 0)
+        for output in sorted(values, key=lambda item: (item['start_output'], item['end_output'])):
+            if output['start_output'] != end:
+                _fail('logical output does not continue its confirmed original position')
+            end = output['end_output']
+
+
 def decode_logical_output_frontier(value, *, bounds):
     """Validate captured logical output identities without claiming material durability.
 
@@ -558,13 +622,18 @@ def decode_logical_output_frontier(value, *, bounds):
     """
     budget = _Budget(bounds)
     original = budget.copy(value)
-    _fields(original, ('work_id', 'outputs'))
+    versioned = original.get('schema') == LOGICAL_FRONTIER_SCHEMA_V2
+    _fields(original, ('schema', 'work_id', 'outputs', 'prefix') if versioned else ('work_id', 'outputs'))
+    prefix = _prefix(original['prefix'], budget) if versioned else None
     work_id = _digest(original['work_id'])
     outputs = _sorted_unique([
         _output(item, budget, work_id, logical=True)
         for item in budget.items(original['outputs'])
     ], lambda item: item['output_id'])
     result = dict(work_id=work_id, outputs=outputs)
+    if versioned:
+        _prefix_outputs(prefix, outputs)
+        result.update(schema=LOGICAL_FRONTIER_SCHEMA_V2, prefix=prefix)
     if result != original:
         _fail('output frontier is not in its unique canonical order/range form')
     return _freeze(result)
@@ -714,9 +783,11 @@ def _gap(value, budget):
 
 
 def _boundary(value, budget):
-    _fields(value, _BOUNDARY_KEYS)
-    if value['schema'] != LOCAL_BOUNDARY_SCHEMA:
+    versioned = value.get('schema') == LOCAL_BOUNDARY_SCHEMA_V2
+    _fields(value, _BOUNDARY_KEYS | ({'prefix'} if versioned else set()))
+    if value['schema'] not in (LOCAL_BOUNDARY_SCHEMA, LOCAL_BOUNDARY_SCHEMA_V2):
         _fail('unsupported boundary schema')
+    prefix = _prefix(value['prefix'], budget) if versioned else None
     _digest(value['cut_id'])
     work_id = _digest(value['work_id'])
     _uint(value['plan_revision'])
@@ -726,6 +797,15 @@ def _boundary(value, budget):
     outputs = _sorted_unique([_output(item, budget, work_id) for item in budget.items(value['outputs'])], lambda item: item['output_id'])
     gaps = _sorted_unique([_gap(item, budget) for item in budget.items(value['gaps'])],
                           lambda item: (checkpoint_stream_id(item['stream']), item['downstream_boundary'], document(item['coverage'])))
+    if versioned:
+        _prefix_outputs(prefix, outputs)
+        prefix_inputs = {checkpoint_stream_id(item['stream']): item for item in prefix['inputs']}
+        actual_inputs = {checkpoint_stream_id(item['stream']): item for item in inputs if item['stream']['kind'] == 'edge'}
+        if not prefix_inputs.keys() <= actual_inputs.keys():
+            _fail('prefix input has no original current stream')
+        for key, item in actual_inputs.items():
+            if item['coverage']['through_route'] != prefix_inputs.get(key, {}).get('through_route', 0):
+                _fail('input compressed range differs from its explicit confirmed prefix')
     by_input = {item['input_id']: item for item in inputs}
     for item in inputs:
         if not set(item['state_ids']) <= set(states):
@@ -769,7 +849,8 @@ def _boundary(value, budget):
                     and old['downstream_boundary'] == item['downstream_boundary']
                     and _intersects(old['coverage'], item['coverage'])):
                 _fail('gap ranges overlap; coalesce identical material before encoding')
-    return {**value, 'inputs': inputs, 'outputs': outputs, 'pending_inputs': pending, 'gaps': gaps, 'state_ids': states}
+    return {**value, 'inputs': inputs, 'outputs': outputs, 'pending_inputs': pending, 'gaps': gaps, 'state_ids': states,
+            **({'prefix': prefix} if versioned else {})}
 
 
 def decode_local_boundary(value, *, bounds):
@@ -846,7 +927,7 @@ def local_boundary_roots(value, *, bounds):
     return tuple(found[key] for key in sorted(found))
 
 
-def local_boundary_digest(*, cut_id, work_id, plan_revision, inputs, outputs, pending_inputs, state_digests, bounds):
+def local_boundary_digest(*, cut_id, work_id, plan_revision, inputs, outputs, pending_inputs, state_digests, bounds, prefix=None):
     """Correlate the fixed logical input/output/state triple, excluding saved locations and later gaps.
 
     State digests name original member bytes, not a whole pack. The digest is
@@ -892,6 +973,9 @@ def local_boundary_digest(*, cut_id, work_id, plan_revision, inputs, outputs, pe
              _sorted_unique(fixed_inputs, lambda item: item['input_id']),
              _sorted_unique(fixed_outputs, lambda item: item['output_id']),
              _sorted_unique(fixed_pending, lambda item: item['input_id']), states]
+    if prefix is not None:
+        value[0] = 'checkpoint-local-boundary-v2'
+        value.append(_prefix(budget.copy(prefix), budget))
     budget.raw(value)
     return identity(value)
 

@@ -459,3 +459,58 @@ def test_durable_completed_member_keeps_the_original_completion_media():
     proof['ref']['media_type'] = 'application/json'
     with pytest.raises(DataflowError, match='WorkCompletion media'):
         contract.decode_checkpoint_capture_binding(value, bounds=BOUNDS)
+
+
+def prefix(*, inputs=(), outputs=(), positions=()):
+    return dict(inputs=list(inputs), outputs=list(outputs), output_positions=list(positions))
+
+
+def test_v2_prefix_is_explicit_closed_and_part_of_boundary_digest():
+    item = input_(covered=dict(kind='edge', through_route=3, blocks=[]))
+    old = dict(stream=edge(), through_route=3, rows=2)
+    cert = prefix(inputs=[old])
+    value = boundary(schema=contract.LOCAL_BOUNDARY_SCHEMA_V2, prefix=cert, inputs=[item], state_ids=['kernel'])
+    parsed = contract.decode_local_boundary(canonical(value), bounds=BOUNDS)
+    assert parsed['prefix']['inputs'][0]['rows'] == 2  # Sparse [0,2], not three rows.
+    args = dict(cut_id=CUT, work_id=WORK, plan_revision=2, inputs=[item], outputs=[], pending_inputs=[],
+                state_digests={'kernel': '9' * 64}, bounds=BOUNDS)
+    legacy = contract.local_boundary_digest(**args)
+    assert contract.local_boundary_digest(**args, prefix=cert) != legacy
+    assert contract.local_boundary_digest(**args, prefix=None) == legacy
+    bad = deepcopy(value); bad['prefix']['inputs'][0]['through_route'] = 4
+    with pytest.raises(DataflowError, match='explicit confirmed prefix'):
+        contract.encode_local_boundary(bad, bounds=BOUNDS)
+    bad = deepcopy(value); bad['schema'] = contract.LOCAL_BOUNDARY_SCHEMA
+    with pytest.raises(DataflowError, match='unexpected or missing'):
+        contract.encode_local_boundary(bad, bounds=BOUNDS)
+    assert contract.local_boundary_roots(canonical(value), bounds=BOUNDS) == ()
+
+
+def test_v2_output_window_continues_prior_position_including_zero_new_rows():
+    item = input_(covered=dict(kind='edge', through_route=3, blocks=[]))
+    output = zero_output(item)
+    output.update(start_output=5, end_output=5)
+    output['output_id'] = contract.checkpoint_output_id(output, work_id=WORK, bounds=BOUNDS)
+    cert = prefix(inputs=[dict(stream=edge(), through_route=3, rows=2)],
+        positions=[dict(occurrence_id='filter', partition_id='downstream', output_port='main', end_output=5)])
+    value = boundary(schema=contract.LOCAL_BOUNDARY_SCHEMA_V2, prefix=cert, inputs=[item],
+                     outputs=[output], state_ids=['kernel'])
+    value = canonical(value)
+    logical = deepcopy(value['outputs']); logical[0].pop('data_ref')
+    frontier = dict(schema=contract.LOGICAL_FRONTIER_SCHEMA_V2, work_id=WORK, outputs=logical, prefix=value['prefix'])
+    frozen = contract.decode_logical_output_frontier(frontier, bounds=BOUNDS)
+    assert frozen['outputs'][0]['start_output'] == 5
+    bad = deepcopy(frontier); bad['prefix']['output_positions'][0]['end_output'] = 4
+    with pytest.raises(DataflowError, match='confirmed original position'):
+        contract.decode_logical_output_frontier(bad, bounds=BOUNDS)
+    bad = deepcopy(frontier); bad.pop('schema')
+    with pytest.raises(DataflowError, match='unexpected or missing'):
+        contract.decode_logical_output_frontier(bad, bounds=BOUNDS)
+
+
+def test_v2_prefix_cannot_overlap_new_output_block_or_claim_non_edge_source():
+    cert = prefix(outputs=[dict(stream=edge(), through_route=3, rows=2)])
+    assert contract.decode_checkpoint_prefix(cert, bounds=BOUNDS)['outputs'][0]['rows'] == 2
+    cert['outputs'][0]['stream'] = source()
+    with pytest.raises(DataflowError, match='previously confirmed routed'):
+        contract.decode_checkpoint_prefix(cert, bounds=BOUNDS)
