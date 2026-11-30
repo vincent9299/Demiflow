@@ -77,11 +77,15 @@ class DataflowWorkerExecutor:
     """Hold one physical Worker and execute one authorized logical work at a time."""
 
     def __init__(self, *, services: "RuntimeServices", mailbox: "WorkerControlMailbox") -> None:
+        from demiflow.execution.kernels.operator import OperatorInstancePool
+
         if services is None or mailbox is None:
             raise _dataflow_error("INVALID_CONTRACT", "services and mailbox are required")
         self._services = services
         self._instance_services = services
         self._instance_store = services.store
+        self._instance_pool = OperatorInstancePool()
+        self._pool_close_failure = None
         self._mailbox = mailbox
         self.assignment: "WorkerAssignment | None" = None
         self._state = "constructed"
@@ -400,7 +404,8 @@ class DataflowWorkerExecutor:
             for split in self.source_splits:
                 split_by_source.setdefault(split.source_id, []).append(split)
             from demiflow.execution.kernels.shared import shared_actors
-            shared = shared_actors(self._kernel_specs, self._services.programs, assignment, graph=self._graph)
+            shared = shared_actors(self._kernel_specs, self._services.programs, assignment,
+                                   graph=self._graph, work=work)
             if self._restored_states:
                 for group in set(shared.values()):
                     if not set(group.binding['members']) <= set(self._restored_states):
@@ -415,7 +420,7 @@ class DataflowWorkerExecutor:
                 for partition in partitions:
                     self._check_finite_stop()
                     kernel = make_kernel(spec, services=services, partition_id=partition,
-                                         finite_services=finite)
+                                         finite_services=finite, instance_pool=self._instance_pool if work is not None else None)
                     if occ in shared:
                         kernel._shared_actor = shared[occ]
                     with self._control_lock:
@@ -691,7 +696,7 @@ class DataflowWorkerExecutor:
         kernels = tuple(self._kernels.items())
         for key, kernel in kernels:
             with source_run_scope(self._source_run):
-                kernel.close()
+                kernel.close(cancel=False, deadline=deadline)
                 aclose = getattr(kernel, 'aclose', None)
                 if aclose is not None:
                     aclose()
@@ -917,8 +922,11 @@ class DataflowWorkerExecutor:
 
     # ---- B010 close ----
     def close(self) -> None:
+        deadline = time.monotonic() + self._timeout_ms / 1000
         with self._control_lock:
             if self._closed:
+                if self._pool_close_failure is not None:
+                    raise self._pool_close_failure
                 return
             starter = self._work_start_thread
             self._cancel_event.set()
@@ -926,7 +934,7 @@ class DataflowWorkerExecutor:
             if hasattr(self, '_runner'):
                 self._runner.wake()
         if starter is not None and starter is not threading.current_thread():
-            starter.join(timeout=self._timeout_ms / 1000)
+            starter.join(timeout=max(0, deadline - time.monotonic()))
             if starter.is_alive():
                 phase = 'service' if hasattr(self, '_runner') else 'startup'
                 raise _dataflow_error('DEADLINE_EXCEEDED', f'Work {phase} still owns its original resources')
@@ -958,6 +966,11 @@ class DataflowWorkerExecutor:
                         aclose()
             except BaseException as exc:
                 errors.append(exc)
+        try:
+            self._instance_pool.close(deadline=deadline)
+        except BaseException as exc:
+            self._pool_close_failure = exc
+            errors.append(exc)
         # Shared owner close occurs at its last borrower; collect all final
         # observations only after every kernel has released its lifecycle.
         try:

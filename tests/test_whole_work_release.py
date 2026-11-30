@@ -98,7 +98,8 @@ def test_work_release_waits_for_actual_ack_and_preserves_the_physical_instance(t
         closures = []
         binding = {key: command[key] for key in ('work_id', 'assignment_epoch')}
 
-        def close_kernel():
+        def close_kernel(*, cancel, deadline):
+            assert not cancel and deadline > 0
             kernel_started.set()
             assert continue_close.wait(4)
             closures.append('kernel')
