@@ -14,7 +14,7 @@ import pytest
 
 from demiflow import data
 from demiflow.execution.action_driver import dataflow as driver
-from demiflow.execution.contracts.dataflow_codec import compute_graph_digest, worker_rpc_id
+from demiflow.execution.contracts.dataflow_codec import _thaw_json, compute_graph_digest, worker_rpc_id
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import identity as operation_identity
 from demiflow.execution.contracts.request_quota_keys import RequestQuotaKeys
@@ -31,7 +31,7 @@ from demiflow.execution.worker.runtime import WorkerJournalClient
 
 def _with_one_policy(compiled):
     nodes = tuple(replace(node, kernel=replace(node.kernel,
-        configuration={**node.kernel.configuration, 'request_policy_ref': 'http-policy'}))
+        configuration={**_thaw_json(node.kernel.configuration), 'request_policy_ref': 'http-policy'}))
         if node.kind == 'transform' else node for node in compiled.graph.nodes)
     graph = replace(compiled.graph, nodes=nodes)
     return replace(compiled, graph=replace(graph, dag_id=compute_graph_digest(graph)))
@@ -66,6 +66,64 @@ def _scope_request(client, scope, identity, sequence):
 def _return(client, grant, seq, *, concurrency=0, rate=False):
     return client.return_quota_shares(RequestShareReturn(grant.sender_id, grant.quota_epoch, str(seq),
                                                         grant.grant_id, concurrency, rate))
+
+
+def test_original_worker_control_returns_a_grant_while_the_physical_worker_is_idle(tmp_path, monkeypatch, controls):
+    from concurrent.futures import ThreadPoolExecutor
+
+    controls = replace(controls, workers=1, partitions=1, request_resources={
+        'service': replace(controls.request_resources['service'], limit=QuotaLimit(1))})
+    push = WorkerGraphRunner._push_node
+    accept_released = driver.DataflowExecution._accept_work_released
+    held = {}
+    returned = []
+    identity = RequestIdentity('http-policy', None, None, 'service', None)
+
+    with RunContext.start(tmp_path / 'run', execution=controls, limits={
+            'timeout_s': 25, 'cancel_grace_s': 3, 'max_row_bytes': 8192, 'max_batch_bytes': 65536}) as run:
+        keys = RequestQuotaKeys(run.ref.run_id, controls.request_bindings)
+
+        def exercise(runner, occurrence, input_port, record):
+            client = runner.services.journal
+            if client._request_policy_refs and occurrence in client._request_policy_refs and not held:
+                client.bind_request_share_receiver(lambda _: None)
+                grant, = client.request_quota_shares(occurrence, _scope_request(client, keys, identity, 1))
+                held[client.active_work_id] = (client, grant)
+            return push(runner, occurrence, input_port, record)
+
+        def deliver_late_return(execution, event):
+            accept_released(execution, event)
+            if event.work_id not in held or returned:
+                return
+            old, grant = held[event.work_id]
+            endpoint = execution._endpoints[event.allocation_id]
+            authority = execution._services.journal_service
+            assert endpoint.logical_worker_identity == ((event.allocation_id, event.boot_id), None)
+            assert old._work_closed and authority._worker_binding(event.allocation_id)['work_id'] is None
+            with ThreadPoolExecutor(max_workers=1) as sender:
+                result = sender.submit(_return, old, grant, 2, concurrency=1)
+                deadline = time.monotonic() + 5
+                while not result.done() and time.monotonic() < deadline:
+                    for out in endpoint.poll(max_events=4, deadline_ms=100):
+                        if out.kind != 'request_share_return':
+                            execution._polled_events.append(out)
+                            continue
+                        assert (out.work_id, out.assignment_epoch) == (event.work_id, event.assignment_epoch)
+                        execution._validate_event(out)
+                        assert authority.submit(out)
+                    for reply in authority.poll_worker_replies(max_replies=4,
+                            allocation_id=event.allocation_id, boot_id=event.boot_id):
+                        endpoint.deliver_reply(reply.reply)
+                        authority.acknowledge_reply(reply)
+                    time.sleep(.001)
+                result.result(timeout=1)
+            returned.append(grant.grant_id)
+
+        monkeypatch.setattr(WorkerGraphRunner, '_push_node', exercise)
+        monkeypatch.setattr(driver.DataflowExecution, '_accept_work_released', deliver_late_return)
+        rows = data.range(8).map(lambda row: row).take_all(max_rows=8, max_bytes=64 << 10)
+        assert sorted(row['id'] for row in rows) == list(range(8))
+        assert len(returned) == 1
 
 
 def test_two_actual_local_workers_share_rate_and_report_authentic_reclaim(tmp_path, monkeypatch, controls):
