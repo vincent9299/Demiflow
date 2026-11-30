@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import asdict
 import os
 from pathlib import Path
@@ -16,8 +16,9 @@ from demiflow.execution.contracts.envelope import WORKER_PROTOCOL_VERSION
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, identity
 from demiflow.execution.hosts.remote_session import (
     HostObservation, HostRunIdentity, MAX_FRAME_BYTES, MAX_OPERATION_MS, MAX_PROBE_BYTES,
-    _ERROR_MESSAGES, _FramedPipes, _challenge_answer, _check_challenge, _check_frame,
-    _check_identity, _fields, _frame, _identifier, _peer_deadline, _remaining, _same_run,
+    _ERROR_MESSAGES, _FramedPipes, _RESOURCE_OPERATIONS, _challenge_answer, _check_challenge,
+    _check_frame, _check_identity, _fields, _frame, _identifier, _peer_deadline, _remaining,
+    _resource_operation_id, _same_run,
 )
 from demiflow.resources.contracts import ResourceError
 
@@ -72,75 +73,123 @@ def _reply_error(pipes, request, code, deadline):
     pipes.send(_frame("error", request["session"], request["operation_id"], {"code": code}), deadline)
 
 
-def serve_host_session(input_fd, output_fd, *, deployment_id, artifact_root, store_id):
+def _default_resources(roots, run, observed):
+    from demiflow.execution.hosts.remote_resources import RemoteResources
+    from demiflow.execution.hosts.worker_bootstrap import LocalControlConnector
+
+    return RemoteResources(roots, run, observed, connector=LocalControlConnector())
+
+
+def serve_host_session(input_fd, output_fd, *, deployment_id, artifact_root=None, store_id=None,
+                       run_roots=None, resource_factory=_default_resources):
     """Serve this connection. A fresh SSH process owns only its own session."""
     _identifier(deployment_id)
-    _identifier(store_id)
-    if not artifact_root.is_absolute():
-        raise DataflowError("INVALID_CONTRACT", "Remote artifact root must be configured as an absolute path")
+    if run_roots is None:
+        _identifier(store_id)
+        if artifact_root is None or not artifact_root.is_absolute():
+            raise DataflowError("INVALID_CONTRACT", "Remote artifact root must be configured as an absolute path")
     pipes = _FramedPipes(input_fd, output_fd)
     outer = time.monotonic() + MAX_OPERATION_MS / 1000
     request = pipes.receive(outer)
     if request is None:
         return
     _check_frame(request)
-    try:
-        if request["kind"] != "hello":
-            raise DataflowError("INTERNAL_PROTOCOL", "Remote host handshake is required")
-        body = request["body"]
-        _fields(body, ("run", "expected", "remaining_ms"))
-        outer = _peer_deadline(body, outer)
-        _fields(body["run"], HostRunIdentity.__dataclass_fields__)
-        run = asdict(HostRunIdentity(**body["run"]))
-        nonce = request["session"]
-        operation_id = identity(["remote-host-hello-v1", nonce, run])
-        if request["operation_id"] != operation_id:
-            raise DataflowError("FENCED", "Remote host handshake correlation differs")
-        observed = observe_host(deployment_id)
-        _check_identity(body["expected"], observed)
-        pipes.send(_frame("hello_ok", nonce, operation_id, {"run": run, "observed": asdict(observed)}), outer)
-    except DataflowError as exc:
-        _reply_error(pipes, request, exc.code, outer)
-        return
+    with ExitStack() as owned:
+        try:
+            if request["kind"] != "hello":
+                raise DataflowError("INTERNAL_PROTOCOL", "Remote host handshake is required")
+            body = request["body"]
+            _fields(body, ("run", "expected", "remaining_ms"))
+            outer = _peer_deadline(body, outer)
+            _fields(body["run"], HostRunIdentity.__dataclass_fields__)
+            run = asdict(HostRunIdentity(**body["run"]))
+            nonce = request["session"]
+            operation_id = identity(["remote-host-hello-v1", nonce, run])
+            if request["operation_id"] != operation_id:
+                raise DataflowError("FENCED", "Remote host handshake correlation differs")
+            observed = observe_host(deployment_id)
+            _check_identity(body["expected"], observed)
+            resources = None
+            if run_roots is not None:
+                resources = owned.enter_context(resource_factory(run_roots, run, observed).opened(outer))
+                artifact_root, store_id = resources.artifact_root, resources.store_id
+            pipes.send(_frame("hello_ok", nonce, operation_id, {"run": run, "observed": asdict(observed)}), outer)
+        except DataflowError as exc:
+            _reply_error(pipes, request, exc.code, outer)
+            return
+        _serve_requests(pipes, nonce, run, observed, resources, artifact_root, store_id)
 
+
+def _serve_requests(pipes, nonce, run, observed, resources, artifact_root, store_id):
     while True:
         outer = time.monotonic() + MAX_OPERATION_MS / 1000
         request = pipes.receive(outer)
         if request is None:
             return
         _check_frame(request)
+        operation, body = request["kind"], request["body"]
+        if request["session"] != nonce:
+            _reply_error(pipes, request, "FENCED", outer)
+            return
         try:
-            if request["session"] != nonce:
-                raise DataflowError("FENCED", "Remote host probe changed its session")
-            if request["kind"] != "read_artifact":
-                raise DataflowError("INTERNAL_PROTOCOL", "Remote host accepts only artifact probes")
-            body = request["body"]
-            _fields(body, ("run", "artifact", "remaining_ms"))
-            outer = _peer_deadline(body, outer)
-            if not _same_run(body["run"], run):
-                raise DataflowError("FENCED", "Remote host probe changed its run identity")
-            operation_id = identity(["remote-host-read-v1", run, body["artifact"]])
-            if request["operation_id"] != operation_id:
-                raise DataflowError("FENCED", "Remote host probe correlation differs")
-            answer = _artifact_answer(artifact_root, store_id, body["artifact"], nonce, operation_id, outer)
-            pipes.send(_frame("read_artifact_ok", nonce, operation_id, {"run": run, "answer": answer}), outer)
+            if operation in _RESOURCE_OPERATIONS:
+                if resources is None:
+                    raise DataflowError("UNSUPPORTED_CAPABILITY", "This host entry has no admitted resource domain")
+                _fields(body, ("run", "resource", "remaining_ms"))
+                outer = _peer_deadline(body, outer)
+                operation_id = _resource_operation_id(operation, run, body["resource"])
+                if request["operation_id"] != operation_id or not _same_run(body["run"], run):
+                    raise DataflowError("FENCED", "Remote resource request differs from the session binding")
+                result = resources.invoke(operation, body["resource"], bounds=_PROBE_BOUNDS, deadline=outer)
+                reply = {"run": run, "host_id": observed.host_id, "host_boot": observed.boot_id, "result": result}
+            elif operation == "read_artifact":
+                _fields(body, ("run", "artifact", "remaining_ms"))
+                outer = _peer_deadline(body, outer)
+                operation_id = identity(["remote-host-read-v1", run, body["artifact"]])
+                if request["operation_id"] != operation_id or not _same_run(body["run"], run):
+                    raise DataflowError("FENCED", "Remote artifact request differs from the session binding")
+                if resources is not None:
+                    resources.check_binding()
+                answer = _artifact_answer(artifact_root, store_id, body["artifact"], nonce, operation_id, outer)
+                reply = {"run": run, "answer": answer}
+            else:
+                raise DataflowError("INTERNAL_PROTOCOL", "Unknown remote host operation")
+            pipes.send(_frame(operation + "_ok", nonce, operation_id, reply), outer)
+        except ResourceError as exc:
+            code = {"INVALID_SPEC": "INVALID_CONTRACT", "UNSUPPORTED_CAPABILITY": "UNSUPPORTED_CAPABILITY",
+                    "UNSATISFIABLE_CONSTRAINT": "RESOURCE_INFEASIBLE",
+                    "ARTIFACT_MISMATCH": "FENCED"}.get(exc.code, "UNKNOWN_EFFECT")
+            _reply_error(pipes, request, code, outer)
         except DataflowError as exc:
             _reply_error(pipes, request, exc.code, outer)
-            if exc.code not in ("CORRUPT_ARTIFACT", "RESOURCE_INFEASIBLE"):
+            if operation not in _RESOURCE_OPERATIONS and exc.code not in ("CORRUPT_ARTIFACT", "RESOURCE_INFEASIBLE"):
                 return
 
 
-def main():
+def main(*, resource_factory=_default_resources):
     # Deployment-owned arguments to the preinstalled command. The OpenSSH
     # client's command and all protocol frames carry no path or argv overrides.
     parser = argparse.ArgumentParser()
     parser.add_argument("--deployment-id", required=True)
-    parser.add_argument("--artifact-root", required=True, type=Path)
-    parser.add_argument("--store-id", required=True)
+    parser.add_argument("--artifact-root", type=Path)
+    parser.add_argument("--store-id")
+    parser.add_argument("--shared-root", type=Path)
+    parser.add_argument("--run-bindings-root", type=Path)
     args = parser.parse_args()
+    bound = args.shared_root is not None and args.run_bindings_root is not None
+    direct = args.artifact_root is not None and args.store_id is not None
+    if (bound and (args.artifact_root is not None or args.store_id is not None)
+            or direct and (args.shared_root is not None or args.run_bindings_root is not None)
+            or not (bound or direct)):
+        parser.error("Configure either the deployment run roots or one read-only artifact domain")
     try:
+        roots = None
+        if bound:
+            from demiflow.execution.hosts.remote_resources import RemoteRunRoots
+            roots = RemoteRunRoots(args.shared_root, args.run_bindings_root)
         serve_host_session(sys.stdin.fileno(), sys.stdout.fileno(), deployment_id=args.deployment_id,
-                            artifact_root=args.artifact_root, store_id=args.store_id)
+                            artifact_root=args.artifact_root, store_id=args.store_id,
+                            run_roots=roots, resource_factory=resource_factory)
     except DataflowError as exc:
         print("Native host control closed: " + exc.code, file=sys.stderr)
         return 1

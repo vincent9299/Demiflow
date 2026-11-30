@@ -42,6 +42,9 @@ _ERROR_MESSAGES = {
     "FENCED": "Remote host control identity differs from the original binding",
     "INTERNAL_PROTOCOL": "Remote host did not produce a valid control frame",
     "RESOURCE_INFEASIBLE": "Remote host identity or artifact domain is unavailable",
+    "INVALID_CONTRACT": "Remote host resource request does not satisfy its contract",
+    "UNSUPPORTED_CAPABILITY": "Remote host resource capability is unsupported",
+    "UNKNOWN_EFFECT": "Remote host resource outcome remains unknown",
 }
 
 
@@ -301,6 +304,13 @@ def _challenge_answer(nonce, operation_id, payload):
         + bytes.fromhex(nonce) + bytes.fromhex(operation_id) + payload).hexdigest()
 
 
+_RESOURCE_OPERATIONS = frozenset(("describe_and_normalize", "ensure_present", "inspect", "ensure_absent"))
+
+
+def _resource_operation_id(operation, run, body):
+    return identity(["remote-host-resource-v1", operation, run, body])
+
+
 class HostSession:
     """Authenticated control only. Closing this process says nothing about remote allocations."""
 
@@ -341,7 +351,8 @@ class HostSession:
                     code = response["body"]["code"]
                     if type(code) is not str or code not in _ERROR_MESSAGES:
                         raise DataflowError("INTERNAL_PROTOCOL", "Unknown remote host control error")
-                    if code in ("CORRUPT_ARTIFACT", "RESOURCE_INFEASIBLE") and kind == "read_artifact":
+                    if kind in _RESOURCE_OPERATIONS or (
+                            code in ("CORRUPT_ARTIFACT", "RESOURCE_INFEASIBLE") and kind == "read_artifact"):
                         # A completed negative read probe preserves framing and the session.
                         return response
                     raise DataflowError(code, _ERROR_MESSAGES[code])
@@ -399,6 +410,47 @@ class HostSession:
         return ArtifactReadProof(observed.host_id, observed.boot_id, challenge.store_id,
                                  challenge.digest, challenge.size_bytes, operation_id)
 
+    def _resource(self, operation, body, deadline):
+        run = asdict(self._run)
+        correlation = _resource_operation_id(operation, run, body)
+        reply = self._exchange(operation, correlation, {"run": run, "resource": body}, deadline)
+        result = reply["body"]
+        if reply["kind"] == "error":
+            code = result["code"]
+            raise DataflowError(code, _ERROR_MESSAGES[code])
+        observed = self.observation
+        try:
+            _fields(result, ("run", "host_id", "host_boot", "result"))
+            if (not _same_run(result["run"], run) or result["host_id"] != observed.host_id
+                    or result["host_boot"] != observed.boot_id):
+                raise DataflowError("FENCED", "Remote resource reply differs from its original host binding")
+            if type(result["result"]) is not dict:
+                raise DataflowError("INTERNAL_PROTOCOL", "Native resource result must be a document")
+            return result["result"]
+        except DataflowError:
+            self.close()
+            raise
+
+    def describe_and_normalize(self, scope_id, request, *, deadline):
+        return self._resource("describe_and_normalize", {"scope_id": scope_id, "request": request}, deadline)
+
+    def ensure_present(self, scope_id, request, *, spec_hash, worker_boot_id, grant_ref,
+                       operation_id, launch_context=None, deadline):
+        return self._resource("ensure_present", {
+            "scope_id": scope_id, "request": request, "spec_hash": spec_hash,
+            "worker_boot_id": worker_boot_id, "grant_ref": asdict(grant_ref),
+            "operation_id": operation_id, "launch_context": launch_context,
+        }, deadline)
+
+    def inspect(self, scope_id, allocation_id, *, deadline):
+        return self._resource("inspect", {"scope_id": scope_id, "allocation_id": allocation_id}, deadline)
+
+    def ensure_absent(self, scope_id, allocation_id, *, worker_boot_id, provider_uid, operation_id, deadline):
+        return self._resource("ensure_absent", {
+            "scope_id": scope_id, "allocation_id": allocation_id, "worker_boot_id": worker_boot_id,
+            "provider_uid": provider_uid, "operation_id": operation_id,
+        }, deadline)
+
     def reconnect(self, *, deadline: float) -> HostSession:
         """Open a fresh channel under the observed boot. No request is replayed."""
         if not self._calls.acquire(timeout=min(_remaining(deadline), MAX_OPERATION_MS / 1000)):
@@ -428,17 +480,21 @@ def _same_run(value, expected):
 
 
 def _close_process(process):
-    for pipe in (process.stdin, process.stdout):
-        if pipe is not None:
-            pipe.close()
-    # Only the owned SSH client is stopped here. Cleanup gets its own small
-    # bound after an expired operation so a failed frame cannot leak clients.
+    if process.stdin is not None:
+        process.stdin.close()
+    # Give the owned client a small window to forward EOF to its manager.
     try:
+        process.wait(timeout=0.075)
+    except subprocess.TimeoutExpired:
         if process.poll() is None:
             process.kill()
-        process.wait(timeout=0.25)
-    except subprocess.TimeoutExpired:
-        pass
+        try:
+            process.wait(timeout=0.25)
+        except subprocess.TimeoutExpired:
+            pass
+    finally:
+        if process.stdout is not None:
+            process.stdout.close()
 
 
 def _open(host, run, deadline, boot):
