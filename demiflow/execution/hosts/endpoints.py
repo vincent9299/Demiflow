@@ -117,6 +117,10 @@ class _EndpointBase:
         self._business_bytes = 0
         self._activity_generation = 0
 
+    @property
+    def worker_identity(self) -> tuple[str, str]:
+        return self._allocation_id, self._boot_id
+
     def _build_launch(self, assignment: "WorkerAssignment") -> tuple[dict, dict, dict]:
         run = self._services.action.context
         lease = self._lease

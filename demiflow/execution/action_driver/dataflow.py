@@ -1308,7 +1308,12 @@ class DataflowExecution:
                     self._idle.discard(target._allocation_id)
             self._idle.discard(event.allocation_id)
         elif event.kind == "ack":
-            self._exchange.acknowledge(payload["delivery_id"], endpoint)
+            if 'phase' not in payload:
+                self._exchange.acknowledge(payload['delivery_id'], endpoint)
+            elif set(payload) == {'delivery_id', 'phase'} and payload['phase'] == 'producer_released':
+                self._exchange.confirm_release(payload['delivery_id'], endpoint)
+            else:
+                raise DataflowError('INVALID_CONTRACT', 'unknown Worker acknowledgement phase')
         elif event.kind == "eoi":
             if payload["scope"] == "input_satisfied":
                 spec = next((x for x in self._physical.exchanges if x.edge_id == payload["edge_id"]), None)
