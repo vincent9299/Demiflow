@@ -299,7 +299,8 @@ def read_kernel_image(store, ref, bounds, *, occurrence, partition, admit=None):
         raise DataflowError('INCOMPATIBLE_HISTORY', 'kernel pack has no matching occurrence/partition')
     from demiflow.execution.contracts import state_codec
     image = state_codec.loads(selected, max_bytes=bounds.max_state_bytes, occurrence=occurrence)
-    if (type(image) is not dict or image.get('schema_version') != 'demiflow-kernel-image-v3'
+    if (type(image) is not dict or image.get('schema_version') not in (
+            'demiflow-kernel-image-v3', 'demiflow-kernel-image-pure-drained-v1')
             or image.get('occurrence_id') != occurrence or image.get('partition_id') != partition):
         raise DataflowError('INCOMPATIBLE_HISTORY', 'kernel pack header differs from original image identity')
     return selected

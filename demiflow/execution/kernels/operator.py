@@ -38,13 +38,32 @@ from demiflow.execution.contracts.record_codec import input_row_bytes as _input_
 from demiflow.execution.contracts.record_codec import canonical_record_json as _canonical, record_identity as _hash_id
 
 IMAGE_VERSION = "demiflow-kernel-image-v3"
+PURE_IMAGE_VERSION = 'demiflow-kernel-image-pure-drained-v1'
 IMAGE_MEDIA_TYPE = "application/x-demiflow-kernel-image-v3"
+_PURE_IMAGE_BOUND = 8192  # Closed identity fields plus at most seven int63 counters.
 _SPOOL_OWNER = "kernel-spool"
 # Kinds whose kernel constructs and owns a callable instance, and those among
 # them whose instance is called with a batch (roles of the kind table).
 _INSTANCE_KINDS = kinds_with("instance")
 _BATCH_INSTANCE_KINDS = kinds_with("batch_instance")
 _RECORD_CALL_KINDS = record_call_kinds()
+
+
+def _pure_image_spec(spec):
+    """Sealed ownership/batch facts, never a kind-name or user-code guess."""
+    facts, config = spec.configuration.get('execution_contract'), spec.configuration
+    return (spec.state == 'none' and spec.effect == 'pure' and isinstance(facts, Mapping)
+        and facts.get('state_ownership') == 'none' and facts.get('snapshot_mode') == 'none'
+        and facts.get('batch_membership') == 'row' and facts.get('instance_scope') == 'work'
+        and len(spec.inputs) == 1 and spec.inputs[0].requirement == 'incremental'
+        and config.get('concurrency') in (None, 1) and config.get('node_concurrency') is None
+        and config.get('concurrency_group') is None and config.get('callable_scope') != 'worker'
+        and config.get('execution') != 'thread')
+
+
+def kernel_image_bound(spec: KernelSpec, *, bounds) -> int:
+    """The actual format limit, without constructing or inspecting a callable."""
+    return min(_PURE_IMAGE_BOUND, bounds.max_state_bytes) if _pure_image_spec(spec) else bounds.max_state_bytes
 
 
 def _segment_rows(services: RuntimeServices) -> int:
@@ -1552,6 +1571,30 @@ class OperatorKernel:
         self._require_started()
         if not self.checkpoint_ready:
             raise _err('INVALID_CONTRACT', 'Checkpoint requires drained non-native invocations')
+        if _pure_image_spec(self._spec):
+            if (self._ports or self._batch or self._groups or self._group_base or self._calls is not None
+                    or self._worker_scope or self._shared_actor is not None or self._finish_cursor is not None
+                    or self.aggregate_state is not None or self._recovery_rows is not None
+                    or self._batch_deadline is not None or self._timer_deadline is not None):
+                raise _err('CAPACITY_PENDING', 'Pure image requires its actual drained state')
+            image = {'schema_version': PURE_IMAGE_VERSION, 'kind': self._spec.kind,
+                'occurrence_id': self._occurrence, 'partition_id': self._partition_id,
+                'config_digest': _hash_id([_canonical(self._spec.configuration)]),
+                'output_cursor': self._emitted, 'batch_ordinal': self._batch_ordinal,
+                'call_ordinal': self._instance.native_call_ordinal if isinstance(self._instance, AsyncInstance) else 0}
+            counts = [image['output_cursor'], image['batch_ordinal'], image['call_ordinal']]
+            if self._task_rows:
+                image['task'] = {'batch_rows': self._task_rows, 'input_frontier': self._task_frontier,
+                                 'ordinal': self._task_ordinal, 'origin': self._task_origin}
+                counts.extend((self._task_rows, self._task_frontier))
+                if self._task_ordinal is not None:
+                    counts.append(self._task_ordinal)
+            if (any(type(count) is not int or not 0 <= count < 2**63 for count in counts)
+                    or any(type(image[name]) is not str or len(image[name]) > 256
+                           for name in ('kind', 'occurrence_id', 'partition_id'))):
+                raise _err('BUDGET_EXCEEDED', 'Pure image exceeds its fixed identity/counter format')
+            return state_codec.dumps(image, max_bytes=kernel_image_bound(self._spec, bounds=self._services.bounds),
+                                     occurrence=self._occurrence)
         if self._measured_task:
             self._task_state_bytes(copy=True)
         worker_states = [self._snapshot_state(instance) if instance is not None else None for instance in self._instances] if self._worker_scope else None
@@ -1692,6 +1735,17 @@ class OperatorKernel:
             self._admit_task_workspace(self._task_state_bytes() + raw_workspace(data))
         image = state_codec.loads(data, max_bytes=limit, occurrence=self._occurrence)
         del data
+        if image.get('schema_version') == PURE_IMAGE_VERSION:
+            expected = {'schema_version', 'kind', 'occurrence_id', 'partition_id', 'config_digest',
+                        'output_cursor', 'batch_ordinal', 'call_ordinal'} | ({'task'} if self._task_rows else set())
+            if (not _pure_image_spec(self._spec) or set(image) != expected
+                    or any(type(image[name]) is not int or not 0 <= image[name] < 2**63
+                           for name in ('output_cursor', 'batch_ordinal', 'call_ordinal'))):
+                raise _err('INCOMPATIBLE_HISTORY', 'Pure image differs from its sealed drained format')
+            image = {**image, 'schema_version': IMAGE_VERSION, 'state': None, 'ports': {},
+                     'batch': [], 'batch_remaining_ms': None, 'groups': {}, 'group_base': {},
+                     'timer_deadline': None, 'worker_states': None, 'worker_calls': None,
+                     'call_slots': None, 'inflight_calls': [], 'aggregate_state': None}
         if image.get("schema_version") != IMAGE_VERSION:
             raise _err("INCOMPATIBLE_HISTORY", "kernel image schema mismatch")
         if image.get("kind") != self._spec.kind or image.get("occurrence_id") != self._occurrence:

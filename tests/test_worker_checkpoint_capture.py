@@ -116,3 +116,37 @@ def test_spool_capture_keeps_typed_pending_without_flushing_live_port(tmp_path):
     restored = _SpoolPort('input', services, segment_rows=8)
     restored.restore(captured)
     assert [item.record_id for item in restored.records()] == [record.record_id]
+
+
+def test_pure_kernel_format_bound_and_restored_counter_match_actual_bytes():
+    from dataclasses import replace
+    from demiflow import data
+    from demiflow.planning.dataflow_compile import lower_action
+    from demiflow.execution.contracts import state_codec
+    from demiflow.execution.contracts.dataflow import thaw_json
+    from demiflow.execution.kernels.operator import OperatorKernel, kernel_image_bound, PURE_IMAGE_VERSION
+    from test_dataflow_compile_inputs import _request, BOUNDS
+    from test_runtime_v3_k import services, program, rec
+
+    def identity_row(value):
+        return value
+    graph = lower_action(_request(data.range(3).map(identity_row)), bounds=BOUNDS).graph
+    node = next(node for node in graph.nodes if node.kind == 'transform')
+    svc = services(programs={node.kernel.configuration['program']: program(identity_row)})
+    kernel = OperatorKernel(node.kernel, services=svc, partition_id='p0')
+    kernel.start()
+    list(kernel.push('main', rec({'id': 1})))
+    raw = kernel._snapshot_bytes()
+    assert state_codec.loads(raw, max_bytes=svc.bounds.max_state_bytes)['schema_version'] == PURE_IMAGE_VERSION
+    assert len(raw) <= kernel_image_bound(node.kernel, bounds=svc.bounds) < svc.bounds.max_state_bytes
+    ref = svc.store.put(iter((raw,)), max_bytes=len(raw), media_type='application/x-demiflow-kernel-image-v3')
+    restored = OperatorKernel(node.kernel, services=svc, partition_id='p0')
+    restored.restore(ref)
+    restored.start()
+    assert restored._emitted == kernel._emitted and restored._task_frontier == kernel._task_frontier
+    config = thaw_json(node.kernel.configuration)
+    config['concurrency'] = 2
+    asynchronous = replace(node.kernel, configuration=config)
+    assert kernel_image_bound(asynchronous, bounds=svc.bounds) == svc.bounds.max_state_bytes
+    kernel.close()
+    restored.close()
