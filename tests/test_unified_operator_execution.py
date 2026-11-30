@@ -133,7 +133,8 @@ def test_cached_and_paid_model_declarations_keep_independent_owners(tmp_path):
     model = _kernel(fixtures.rows().map_prompt('enrich', config=fixtures.pack,
                                              inputs={'payload': 'item'}, output='answer'))
     assert model.effect == 'replayable_external'
-    assert model.configuration['execution_contract']['row_local'] is False
+    assert model.configuration['execution_contract']['row_local'] is True
+    assert model.configuration['execution_contract']['instance_scope'] == 'instance'
     assert model.configuration['execution_contract']['replay_equivalence'] == 'unproven'
 
 
