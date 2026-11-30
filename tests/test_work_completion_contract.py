@@ -108,3 +108,40 @@ def test_completion_contribution_binds_original_evidence_to_one_cut():
                        type_name='CutContribution', bounds=make_bounds()) == contribution
     with pytest.raises(DataflowError, match='resumable operator state'):
         replace(contribution, operator_states={'operator': ref})
+
+
+def test_coordinator_fences_live_contributions_by_frozen_work_and_original_owner():
+    from test_runtime_v3_h import driver_env
+    from test_runtime_v3_d import make_graph, make_physical
+    from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
+
+    with driver_env('work-cut-ownership') as env:
+        physical = make_physical(env.action.action_id, make_graph(env.action.action_id), env.store)
+        works = {partition: PartitionWork('demiflow.partition_work.v1',
+            compute_whole_work_id(env.action.action_id, physical.plan_revision, 'stage-0', partition),
+            'stage-0', partition, (), ()) for partition in ('p0', 'p1')}
+        specs = {work.work_id: work for work in works.values()}
+        owners = {work.work_id: ('alloc-' + partition, 'boot-' + partition, 3)
+                  for partition, work in works.items()}
+        coord = DataflowCheckpointCoordinator(env.action, physical, store=env.store)
+        try:
+            cut = coord.begin(final=False, work_specs=specs, work_assignments=owners,
+                              completed_work={}, chunk_frontiers={}, handoff_completions={})
+            work = works['p0']
+            value = CutContribution(cut.cut_id, compute_participant_id('stage-0', 'p0'),
+                'boot-p0', (), {}, {}, (), (), {}, False,
+                schema='demiflow.dataflow_cut_contribution.v4', work_id=work.work_id,
+                allocation_id='alloc-p0', assignment_epoch=3)
+            # An original physical boot alone cannot replace logical ownership.
+            for fields in ({'allocation_id': 'other'}, {'boot_id': 'other'},
+                           {'assignment_epoch': 4}, {'work_id': works['p1'].work_id}):
+                with pytest.raises(DataflowError) as error:
+                    coord.contribute(replace(value, **fields))
+                assert error.value.code == 'FENCED'
+            with pytest.raises(DataflowError, match='finality'):
+                coord.contribute(replace(value, final=True))
+            coord.contribute(value)
+            coord.contribute(value)
+            assert tuple(coord._pending[cut.cut_id].contributions.values()) == (value,)
+        finally:
+            coord.close()

@@ -220,7 +220,15 @@ class DataflowCheckpointCoordinator:
                    for s in self._physical.splits)
 
     # -- D002 -------------------------------------------------------------
-    def begin(self, *, final: bool, participants=None, residency=None) -> CutRequest:
+    def begin(self, *, final: bool, participants=None, residency=None,
+              work_specs=None, work_assignments=None, completed_work=None,
+              chunk_frontiers=None, handoff_completions=None) -> CutRequest:
+        """Freeze a candidate's actual work membership and original owner triples.
+
+        Current callers supply every work map, including empty whole-work maps.
+        Omitting all five maps reads the historical participant-only contract;
+        it never infers a work or authorizes a completion from an old snapshot.
+        """
         with self._lock:
             self._check_open()
             if type(final) is not bool:
@@ -238,10 +246,22 @@ class DataflowCheckpointCoordinator:
             sequence = self._sequence + 1
             cut_id = identity(["dataflow-cut-v3", self._action.action_id,
                                self._physical.plan_revision, self._route_epoch, sequence])
+            work_fields = {}
+            maps = (work_specs, work_assignments, completed_work, chunk_frontiers, handoff_completions)
+            if any(value is not None for value in maps):
+                if any(value is None for value in maps):
+                    raise DataflowError('INVALID_CONTRACT', 'Cut requires all logical work maps')
+                if completed_work:
+                    raise DataflowError('INVALID_CONTRACT', 'Completed work must enter through contribute_completion')
+                work_fields = dict(schema='demiflow.dataflow_cut_request.v4',
+                    work_specs=work_specs, work_assignments=work_assignments,
+                    chunk_frontiers=chunk_frontiers, handoff_completions=handoff_completions)
             request = CutRequest(cut_id=cut_id, sequence=sequence,
                                  plan_revision=self._physical.plan_revision,
                                  route_epoch=self._route_epoch,
-                                 participants=selected, final=final)
+                                 participants=selected, final=final, **work_fields)
+            if work_fields:
+                self._validate_work_membership(request)
             pending = _PendingCut(request)
             if residency is not None:
                 document(residency, self._physical.bounds.max_state_bytes)
@@ -252,6 +272,25 @@ class DataflowCheckpointCoordinator:
             self._pending[cut_id] = pending
             self._sequence = sequence
             return request
+
+    def _validate_work_membership(self, request):
+        from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
+        stages = {stage.stage_id: stage for stage in self._physical.stages}
+        splits = {}
+        for split in self._physical.splits:
+            splits.setdefault(split.source_id, []).append(split)
+        for work in request.work_specs.values():
+            stage = stages.get(work.stage_id)
+            if (stage is None or work.partition_id not in stage.partitions
+                    or work.work_id != compute_whole_work_id(self._action.action_id,
+                        request.plan_revision, work.stage_id, work.partition_id)
+                    or work.input_refs):
+                raise DataflowError('FENCED', 'Cut work differs from its sealed whole partition')
+            expected = {split.split_id for occurrence in stage.occurrences
+                for index, split in enumerate(splits.get(occurrence, ()))
+                if stage.partitions[index % len(stage.partitions)] == work.partition_id}
+            if set(work.source_split_ids) != expected:
+                raise DataflowError('FENCED', 'Cut work sources differ from its sealed split assignment')
 
     # -- D003 -------------------------------------------------------------
     def contribute(self, contribution: CutContribution) -> None:
@@ -264,6 +303,10 @@ class DataflowCheckpointCoordinator:
                 raise DataflowError("INVALID_CONTRACT", "Contribution for an unknown or aborted cut")
             if contribution.participant_id not in pending.request.participants:
                 raise DataflowError("INVALID_CONTRACT", "Contribution from a non-participant")
+            if contribution.final != pending.request.final:
+                raise DataflowError('INVALID_CONTRACT', 'Contribution finality differs from its cut')
+            if pending.request.work_specs is not None:
+                self._validate_contribution_owner(pending.request, contribution)
             if type(contribution.boot_id) is not str or not contribution.boot_id:
                 raise DataflowError("FENCED", "Contribution must carry the current boot identity")
             prior_boot = pending.boots.get(contribution.participant_id)
@@ -281,6 +324,20 @@ class DataflowCheckpointCoordinator:
             pending.contributions[contribution.participant_id] = contribution
             pending.digests[contribution.participant_id] = digest
             pending.boots[contribution.participant_id] = contribution.boot_id
+
+    def _validate_contribution_owner(self, request, contribution):
+        from demiflow.execution.contracts.dataflow_codec import compute_participant_id
+        work = request.work_specs.get(contribution.work_id)
+        owner = request.work_assignments.get(contribution.work_id)
+        if (contribution.schema != 'demiflow.dataflow_cut_contribution.v4'
+                or work is None or owner != (contribution.allocation_id,
+                    contribution.boot_id, contribution.assignment_epoch)
+                or contribution.participant_id != compute_participant_id(work.stage_id, work.partition_id)):
+            raise DataflowError('FENCED', 'Contribution differs from frozen work ownership')
+        if {cursor.split_id for cursor in contribution.sources} != set(work.source_split_ids):
+            raise DataflowError('FENCED', 'Contribution sources differ from its assigned work')
+        if contribution.completion_ref is not None:
+            raise DataflowError('INVALID_CONTRACT', 'Completion requires contribute_completion validation')
 
     def _validate_contribution_bounds(self, contribution: CutContribution) -> None:
         refs = 0
