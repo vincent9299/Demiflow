@@ -336,6 +336,30 @@ def test_scalar_only_group_one_needs_no_fixed_progress_reservation():
     assert not authority._reserved
 
 
+def test_waiting_consumer_reclaims_other_declaration_on_the_same_physical_holder():
+    authority = state(groups={'group': 2})
+    register(authority, declarations=(('a', 1, None, 'group'), ('b', 1, None, 'group'),
+                                      ('c', 1, None, 'group')),
+             progress={'a': 1, 'b': 1, 'c': 1}, groups={'group': 2})
+    owner = binding(authority, declarations=('a', 'b', 'c'))
+    cohort = execution_cohort_id(('stage',))
+    assert authority.reserve_progress('action', (cohort,))
+    active_generator = request(authority, owner, 1, 1, 'a')
+    idle_scalar = request(authority, owner, 2, 1, 'b')
+    # B returned locally, but its last observed demand can still be ready while
+    # the business thread is waiting for C. No new B traffic is needed to reclaim.
+    assert request(authority, owner, 3, 1, 'c') == ShareWait('capacity')
+    notices = authority.take_notices(action_id='action', max_notices=32)
+    assert idle_scalar.grant_id in {notice.grant_id for _, _, notice in notices
+                                   if type(notice) is ExecutionShareReclaim}
+    assert authority._grants[active_generator.grant_id].remaining == 1
+    # The worker can return B's disabled idle slot. A's true generator callback
+    # has not ended and its slot must continue counting throughout the handoff.
+    returned(authority, owner, 4, idle_scalar)
+    assert request(authority, owner, 5, 1, 'c').slots == 1
+    assert authority._grants[active_generator.grant_id].remaining == 1
+
+
 def test_idle_return_cannot_be_immediately_reacquired_ahead_of_an_existing_waiter():
     authority = state()
     register(authority)

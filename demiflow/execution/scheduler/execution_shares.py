@@ -562,7 +562,7 @@ class ExecutionShareState:
     def _ask_competitors_to_return(self, holder_key, declaration_id):
         limits = self._declarations[declaration_id]
         for held in self._grants.values():
-            if held.grant.holder == holder_key:
+            if held.grant.holder == holder_key and held.grant.declaration_id == declaration_id:
                 continue
             other = self._declarations[held.grant.declaration_id]
             if (held.grant.declaration_id == declaration_id
