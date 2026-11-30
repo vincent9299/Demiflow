@@ -547,7 +547,7 @@ class Dataset:
         from demiflow.execution.compiler_support.capabilities import require_action
         require_action('async_map', dict(checkpoint=checkpoint,
             checkpoint_operator=checkpoint_operator, checkpoint_lease_s=checkpoint_lease_s))
-        from demiflow.execution.contracts.execution_shares import ExecutionLimits
+        from .plan import _validate_execution_limits
         import inspect
         owner = fn.__self__ if inspect.ismethod(fn) else fn
         policy_attrs = ("label", "concurrency", "queue_depth", "catch",
@@ -570,7 +570,7 @@ class Dataset:
             ctch = tuple(catch) if catch is not None else ()
             lbl = label
             hto = hard_timeout
-        ExecutionLimits(conc, node_concurrency, concurrency_group)
+        _validate_execution_limits(conc, node_concurrency, concurrency_group)
         from .flow_contract import normalize_stream_parameters
         policy = normalize_stream_parameters(dict(concurrency=conc, queue_depth=depth,
             hard_timeout=hto, execution=execution), effective=False)
@@ -625,8 +625,8 @@ class Dataset:
         from demiflow.execution.compiler_support.capabilities import require_action
         require_action('batch_map', dict(checkpoint=checkpoint,
             checkpoint_operator=checkpoint_operator, checkpoint_lease_s=checkpoint_lease_s))
-        from demiflow.execution.contracts.execution_shares import ExecutionLimits
-        ExecutionLimits(concurrency, node_concurrency, concurrency_group)
+        from .plan import _validate_execution_limits
+        _validate_execution_limits(concurrency, node_concurrency, concurrency_group)
         from .flow_contract import normalize_stream_parameters
         policy = normalize_stream_parameters(dict(max_batch=max_batch, flush_interval=flush_interval,
             concurrency=concurrency, queue_depth=queue_depth, hard_timeout=hard_timeout), batch=True, effective=False)

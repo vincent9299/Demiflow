@@ -72,11 +72,20 @@ class LogicalOp:
     """Marker base for typed logical operations."""
 
 
+def _validate_execution_limits(replica, node, group):
+    """Validate SDK declaration scalars before legacy stream coercions.
+
+    The logical declaration layer uses the neutral value contract only; it
+    neither creates nor obtains a live execution authority.
+    """
+    from demiflow.execution.contracts.execution_shares import ExecutionLimits
+    return ExecutionLimits(replica, node, group)
+
+
 def _initialize_execution_control(operation):
     """Validate one passive declaration and retain its construction-only token."""
     options = getattr(operation, 'stream_options', None) or operation
-    from demiflow.execution.contracts.execution_shares import ExecutionLimits
-    limits = ExecutionLimits(getattr(options, 'concurrency', 1),
+    limits = _validate_execution_limits(getattr(options, 'concurrency', 1),
                              getattr(options, 'node_concurrency', None),
                              getattr(options, 'concurrency_group', None))
     if limits.node is not None or limits.group is not None:
@@ -102,8 +111,7 @@ class MapStreamOptions:
     concurrency_group: str | None = None
 
     def __post_init__(self):
-        from demiflow.execution.contracts.execution_shares import ExecutionLimits
-        ExecutionLimits(self.concurrency, self.node_concurrency, self.concurrency_group)
+        _validate_execution_limits(self.concurrency, self.node_concurrency, self.concurrency_group)
         for name in ("concurrency", "queue_depth"):
             value = getattr(self, name)
             if name == "queue_depth" and value is None:

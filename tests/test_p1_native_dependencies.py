@@ -138,9 +138,11 @@ def assert_native_boundary(source, expected):
 def test_retained_native_classes_only_have_original_construction_and_uses():
     fixture = json.loads(FIXTURE.read_text())
     assert fixture['native_baseline'] == '568d55c90b696ad6b76fc34bb080b9f5aa2a408a'
-    # The only approved expression change is the already-reviewed pure
-    # preflight rename in save_lance; constructor/instance arguments are exact.
-    assert fixture['approved_native_delta'] == 'save_lance: make_native_operation -> validate_native_operation'
+    # Pure preflight rename plus D12's common call limits. Native constructor
+    # arguments and instance uses remain exact, including lookup forwarding.
+    assert fixture['approved_native_delta'] == (
+        'save_lance: make_native_operation -> validate_native_operation; '
+        'lookup_lance: forward node_concurrency and concurrency_group to map_async')
     assert_native_boundary((ROOT / 'demiflow/data/dataset.py').read_text(), fixture['native_uses'])
 
 
@@ -168,6 +170,20 @@ def test_guard_rejects_changed_native_constructor_options():
     constructor = next(node for node in ast.walk(tree) if isinstance(node, ast.Call)
                        and isinstance(node.func, ast.Name) and node.func.id == 'QueueProducer')
     next(keyword for keyword in constructor.keywords if keyword.arg == 'queue_depth').value = ast.Constant(999)
+    with pytest.raises(AssertionError, match='constructor/instance use changed'):
+        assert_native_boundary(ast.unparse(tree), expected)
+
+
+@pytest.mark.parametrize('keyword', ['node_concurrency', 'concurrency_group'])
+def test_guard_rejects_lost_lookup_execution_control_forwarding(keyword):
+    source = (ROOT / 'demiflow/data/dataset.py').read_text()
+    expected = json.loads(FIXTURE.read_text())['native_uses']
+    tree = ast.parse(source)
+    method = next(node for node in ast.walk(tree)
+                  if isinstance(node, ast.FunctionDef) and node.name == 'lookup_lance')
+    call = next(node for node in ast.walk(method) if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute) and node.func.attr == 'map_async')
+    call.keywords = [entry for entry in call.keywords if entry.arg != keyword]
     with pytest.raises(AssertionError, match='constructor/instance use changed'):
         assert_native_boundary(ast.unparse(tree), expected)
 

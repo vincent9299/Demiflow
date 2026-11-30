@@ -1,6 +1,6 @@
 {
   "native_baseline": "568d55c90b696ad6b76fc34bb080b9f5aa2a408a",
-  "approved_native_delta": "save_lance: make_native_operation -> validate_native_operation",
+  "approved_native_delta": "save_lance: make_native_operation -> validate_native_operation; lookup_lance: forward node_concurrency and concurrency_group to map_async",
   "native_uses": {
     "imports": [
       [
@@ -81,7 +81,7 @@
     "lookup_lance": [
       [
         [],
-        "return self.map_async(LanceLookup(source, on, columns, output, max_matches, max_bytes), concurrency=1, queue_depth=1, label='lookup_' + output)"
+        "return self.map_async(LanceLookup(source, on, columns, output, max_matches, max_bytes), concurrency=1, queue_depth=1, label='lookup_' + output, node_concurrency=node_concurrency, concurrency_group=concurrency_group)"
       ]
     ],
     "admit_rows": [
