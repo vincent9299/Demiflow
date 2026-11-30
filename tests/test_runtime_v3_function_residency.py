@@ -374,7 +374,8 @@ def test_nested_external_state_snapshot_cannot_claim_legacy_task_recovery():
         inputs=[InputPort('input','incremental')],state='nonrecoverable'),services=svc,partition_id='p0')
     kernel.start()
     try:
-        ref=kernel.snapshot()
+        raw=kernel.snapshot()
+        ref=svc.store.put(iter((raw,)),max_bytes=len(raw),media_type='application/x-demiflow-kernel-image-v3')
         image=state_codec.loads(b''.join(svc.store.read(ref,max_bytes=ref.size_bytes)),max_bytes=svc.bounds.max_state_bytes)
         assert image['state']['mode']=='nonrecoverable' and restrictions
     finally:

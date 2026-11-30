@@ -860,7 +860,8 @@ def test_k020():
     kernel.start()
     list(kernel.push("input", rec({"v": 1})))
     list(kernel.push("input", rec({"v": 2})))  # partial batch (max_batch=4 not reached)
-    ref = kernel.snapshot()
+    raw = kernel.snapshot()
+    ref = svc.store.put(iter((raw,)), max_bytes=len(raw), media_type='application/x-demiflow-kernel-image-v3')
     assert ref is not None
     from demiflow.execution.contracts import state_codec
     image = state_codec.loads(b"".join(svc.store.read(ref, max_bytes=ref.size_bytes)), max_bytes=ref.size_bytes)
@@ -879,7 +880,8 @@ def test_k021():
     kernel = OperatorKernel(s, services=svc, partition_id="p0")
     kernel.start()
     list(kernel.push("input", rec({"v": 1})))
-    ref = kernel.snapshot()
+    raw = kernel.snapshot()
+    ref = svc.store.put(iter((raw,)), max_bytes=len(raw), media_type='application/x-demiflow-kernel-image-v3')
 
     restored = OperatorKernel(s, services=svc, partition_id="p0")
     restored.restore(ref)

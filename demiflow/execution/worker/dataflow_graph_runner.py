@@ -2379,7 +2379,8 @@ class WorkerGraphRunner:
         for reader in self.e._readers.values():
             reader.acknowledge_output()
         from demiflow.execution.kernels.image_pack import snapshot_kernel_images
-        states = snapshot_kernel_images(self.e._kernels, store=self.services.store, bounds=self.bounds)
+        images = {key[0]: kernel.snapshot() for key, kernel in self.e._kernels.items()}
+        states = snapshot_kernel_images(images, store=self.services.store, bounds=self.bounds, partition_id=self.partition)
         from demiflow.execution.contracts.recovery_contract import identity
         for spec in self.e._output_specs:
             if spec.mode == 'finite_sealed':

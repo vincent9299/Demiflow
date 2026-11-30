@@ -181,7 +181,8 @@ def test_finite_cursor_component_rejects_invalid_recovery_and_keeps_exact_suffix
     for i in range(4):list(kernel.push('input',rec({'i':i},sequence=i)))
     finishing=iter(kernel.finish('input'))
     assert rows_of([next(finishing)])==[{'i':0}]
-    ref=kernel.snapshot()
+    raw=kernel.snapshot()
+    ref=svc.store.put(iter((raw,)),max_bytes=len(raw),media_type=IMAGE_MEDIA_TYPE)
     image=state_codec.loads(b''.join(svc.store.read(ref,max_bytes=ref.size_bytes)),max_bytes=svc.bounds.max_state_bytes)
     assert image['finish_cursor']=={'port':'input','emitted':1}
     finishing.close()

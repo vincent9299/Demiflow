@@ -1404,7 +1404,7 @@ def test_private_task_loads_large_program_with_small_checkpoint(env, opaque):
             assert kernel._instance is None
         for i in range(3):
             observed.extend(rows_of(kernel.push("input", rec({"i": i}, sequence=i))))
-            assert kernel.snapshot().size_bytes <= bounds.max_state_bytes
+            assert len(kernel.snapshot()) <= bounds.max_state_bytes
     finally:
         kernel.close()
     assert observed == [{"count": n, "size": len(lookup)} for n in (1, 2, 1)]

@@ -4,7 +4,7 @@ OperatorKernel owns the resolved compute instance, per-input-port fronts, bounde
 batch/spool buffers, the output confirmation cursor and the lifecycle. It never
 executes in ``__init__``; ``start`` constructs the instance once, ``push``/``finish``
 delegate to the unique compute function for the kind, ``snapshot``/``restore``
-persist a recovery image (never a live DataFusion session or instance object), and
+capture/restore a recovery image (never a live DataFusion session or instance object), and
 ``close`` releases every owner idempotently while preserving the business error.
 
 Finite-complete ports spool records to bounded durable segments so external
@@ -56,7 +56,7 @@ def _pure_image_spec(spec):
         and facts.get('state_ownership') == 'none' and facts.get('snapshot_mode') == 'none'
         and facts.get('batch_membership') == 'row' and facts.get('instance_scope') == 'work'
         and len(spec.inputs) == 1 and spec.inputs[0].requirement == 'incremental'
-        and config.get('concurrency') in (None, 1) and config.get('node_concurrency') is None
+        and (config.get('concurrency') is None or type(config.get('concurrency')) is int and config['concurrency'] == 1) and config.get('node_concurrency') is None
         and config.get('concurrency_group') is None and config.get('callable_scope') != 'worker'
         and config.get('execution') != 'thread')
 
@@ -1537,35 +1537,13 @@ class OperatorKernel:
                 self.observations.release_output()
 
     # -- K020 snapshot ------------------------------------------------------
-    def snapshot(self) -> ArtifactRef | None:
-        raw = self._snapshot_bytes()
-        return self._services.store.put(iter([raw]), max_bytes=len(raw), media_type=IMAGE_MEDIA_TYPE)
+    def snapshot(self) -> bytes:
+        """Fix semantic state at the caller's safe point; perform no storage I/O.
 
-    def _pack_snapshot_ready(self):
-        """Only fixed pure metadata can be encoded twice without user hooks."""
-        if (self._spec.kind not in {'MapOp', 'FlatMapOp', 'BoundMapOp', 'FilterOp', 'AddColumnOp'}
-                or self._spec.state != 'none' or self._spec.effect != 'pure'
-                or self._ports or self._batch or self._groups or self._group_base
-                or self._calls is not None or self._worker_scope or self._finish_cursor is not None
-                or self.aggregate_state is not None or self._recovery_rows is not None
-                or isinstance(self._instance, AsyncInstance) and self._instance.loop is not None
-                or self._batch_deadline is not None or self._timer_deadline is not None):
-            return False
-        # These platform counters and bounded miss labels give the encoder a
-        # conservative fixed workspace. Decline packing before constructing an
-        # image if its metadata lies outside that envelope; ordinary snapshot
-        # still applies its original contract.
-        observed = self.observations.snapshot()
-        counts = [self._emitted, self._batch_ordinal, self._task_rows or 0,
-                  self._task_frontier, self._task_ordinal or 0,
-                  self._instance.native_call_ordinal if isinstance(self._instance, AsyncInstance) else 0]
-        counts.extend(observed[k] for k in ('count', 'total_ns', 'min_ns', 'max_ns'))
-        counts.extend(observed['miss'].values())
-        return (type(self._occurrence) is str and 1 <= len(self._occurrence) <= 64
-                and type(self._partition_id) is str and 1 <= len(self._partition_id) <= 128
-                and all(type(n) is int and 0 <= n < 2**64 for n in counts)
-                and len(observed['miss']) <= 33
-                and all(type(k) is str and len(k) <= 128 for k in observed['miss']))
+        The Worker owns the returned immutable bytes. Persistence may outlive
+        this work and must never invoke the live kernel a second time.
+        """
+        return self._snapshot_bytes()
 
     def _snapshot_bytes(self):
         self._require_started()
