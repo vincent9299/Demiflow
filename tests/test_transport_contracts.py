@@ -176,6 +176,58 @@ def test_assignment_v5_transports_threshold_explicitly_without_claiming_chunk_su
         validate_dataflow_record(payload, type_name='WorkerAssignment', bounds=bounds)
 
 
+def test_transport_binding_cannot_turn_self_install_into_reader_or_work_authority():
+    from demiflow.execution.contracts.transport import decode_transport_binding
+    command = dict(kind='bind_transport', operation_id='a' * 64, producer=endpoint_document(endpoint()),
+                   receiver=None, shared_allowed=False, routes=[])
+    assert decode_transport_binding(command)[2:] == (None, False, ())
+    with pytest.raises(DataflowError, match='initialization'):
+        decode_transport_binding(dict(command, shared_allowed=True))
+    route = dict(edge_id='b' * 64, route_epoch=1, target_partition='p0', producer_work_id='c' * 64,
+                 producer_assignment_epoch=1, receiver_work_id='d' * 64, receiver_assignment_epoch=2)
+    command.update(receiver=endpoint_document(endpoint(controller=True)), routes=[route])
+    with pytest.raises(DataflowError, match='controller reader'):
+        decode_transport_binding(command)
+
+
+def test_block_route_holes_and_consumed_prefix_are_not_contiguous_route_ordinals():
+    from demiflow.execution.contracts.transport import validate_transfer_payload, transfer_document, validate_transport_ack
+    material = ArtifactRef('b' * 64, 32, 'run', 'b' * 64, 'application/octet-stream')
+    block = TransferBlock('demiflow.transfer_block.v1', 'c' * 64, 2, 32, material, None)
+    payload = dict(delivery_id='d' * 64, producer_partition='p', target_partition='q', edge_id='e' * 64,
+                   route_epoch=3, block=transfer_document(block), first_route_sequence=0, last_route_sequence=2)
+    assert validate_transfer_payload(payload).row_count == 2
+    with pytest.raises(DataflowError, match='contiguous'):
+        validate_transfer_payload(dict(payload, edge_id=None, target_partition=None), terminal=True)
+    ack = dict(phase='consumer', delivery_id='d' * 64, producer_partition='p', consumed_rows=1,
+               admitted=False, released=False)
+    validate_transport_ack(ack)
+    with pytest.raises(DataflowError, match='requires admission'):
+        validate_transport_ack(dict(ack, released=True))
+    with pytest.raises(DataflowError, match='unexpected fields'):
+        validate_transport_ack(dict(ack, current_work='fake'))
+
+
+@pytest.mark.parametrize('kind', ['prepare_transport_probe', 'check_transport_probe',
+                                  'finish_transport_probe', 'retire_transport_peer'])
+def test_probe_commands_only_describe_the_original_instance_operation(kind):
+    from demiflow.execution.contracts.transport import decode_transport_instance_command
+    producer, reader = endpoint_document(endpoint()), endpoint_document(endpoint(controller=True))
+    descriptor = dict(schema='demiflow.transport_probe.v1', operation_id='b' * 64,
+        producer=producer, reader=reader, key='c' * 32, bytes=32, sha256='d' * 64,
+        local={'path': '/tmp/bounded-probe.sock', 'token': 'token'})
+    params = {'prepare_transport_probe': dict(reader=reader, deadline_ms=50),
+              'check_transport_probe': dict(producer=producer, descriptor=descriptor, deadline_ms=50),
+              'finish_transport_probe': dict(probe_operation_id='b' * 64, deadline_ms=50),
+              'retire_transport_peer': dict(peer=reader)}
+    command = dict(kind=kind, operation_id='a' * 64, **params[kind])
+    operation, method, kwargs = decode_transport_instance_command(command)
+    assert operation == 'a' * 64 and method in {'prepare_shared_probe', 'check_shared_probe', 'finish_shared_probe', 'retire_peer'}
+    assert kwargs
+    with pytest.raises(DataflowError, match='unexpected fields'):
+        decode_transport_instance_command(dict(command, grant_shared=True))
+
+
 @pytest.mark.parametrize('mutation', ['cycle', 'offset', 'stride', 'dtype', 'unknown', 'row', 'material'])
 def test_native_layout_rejects_unsafe_trees_and_ranges_before_views(bounds, mutation):
     block = describe_buffer_block((record({'array': np.arange(5)}),), bounds=bounds)

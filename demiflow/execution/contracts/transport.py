@@ -206,3 +206,164 @@ class TransferBlock:
         if self.peer is not None:
             validate_peer_locator(self.peer, row_count=self.row_count)
             object.__setattr__(self, 'peer', _json_map(thaw_json(self.peer), 'TransferBlock.peer'))
+
+
+def transfer_document(block):
+    """Project the one registered transfer DTO for a business control payload."""
+    from .dataflow_codec import _project_payload
+    if type(block) is not TransferBlock:
+        _fail('block must be an exact TransferBlock')
+    return _project_payload(block, 'TransferBlock')
+
+
+def transfer_from_document(value):
+    """Decode a nested transfer using the same closed wire field registry."""
+    from .dataflow import thaw_json
+    from .dataflow_codec import _validate_payload, _construct_payload
+    document = thaw_json(value)
+    _validate_payload(document, 'TransferBlock')
+    return _construct_payload(document, 'TransferBlock')
+
+
+def decode_transport_binding(command):
+    """Validate an authenticated bind command; it does not grant that binding."""
+    from .dataflow import _ident, _sha256, _json_map, thaw_json
+    fields = {'kind', 'operation_id', 'producer', 'receiver', 'shared_allowed', 'routes'}
+    if not isinstance(command, Mapping) or set(command) != fields or command['kind'] != 'bind_transport':
+        _fail('bind_transport command has unexpected fields')
+    _sha256(command['operation_id'], 'transport binding operation')
+    producer = endpoint_from_document(command['producer'])
+    receiver = None if command['receiver'] is None else endpoint_from_document(command['receiver'])
+    if type(command['shared_allowed']) is not bool or type(command['routes']) not in (list, tuple):
+        _fail('transport binding has invalid shared flag/routes')
+    if receiver is None and (command['shared_allowed'] or command['routes']):
+        _fail('endpoint initialization cannot grant a peer or route')
+    if len(command['routes']) > 65536:
+        raise DataflowError('BUDGET_EXCEEDED', 'transport route metadata exceeds structural bound')
+    routes, seen = [], set()
+    route_fields = {'edge_id', 'route_epoch', 'target_partition', 'producer_work_id',
+        'producer_assignment_epoch', 'receiver_work_id', 'receiver_assignment_epoch'}
+    for route in command['routes']:
+        if not isinstance(route, Mapping) or set(route) != route_fields:
+            _fail('transport route has unexpected fields')
+        for field in ('edge_id', 'producer_work_id', 'receiver_work_id'):
+            _sha256(route[field], 'transport route.' + field)
+        for field in ('producer_assignment_epoch', 'receiver_assignment_epoch'):
+            _integer(route[field], 'transport route.' + field, minimum=1)
+        _integer(route['route_epoch'], 'transport route epoch')
+        _ident(route['target_partition'], 'transport target partition')
+        key = tuple(route[field] for field in ('producer_work_id', 'producer_assignment_epoch',
+                    'edge_id', 'target_partition', 'route_epoch'))
+        if key in seen:
+            _fail('transport binding repeats a logical route')
+        seen.add(key)
+        if receiver.controller_id is not None:
+            _fail('controller reader cannot receive worker business routes')
+        routes.append(_json_map(thaw_json(route), 'transport route'))
+    return command['operation_id'], producer, receiver, command['shared_allowed'], tuple(routes)
+
+
+def validate_transfer_payload(payload, *, terminal=False):
+    """Check a normal block envelope; owners and monotone ranges stay in 11."""
+    from .dataflow import _sha256, _ident
+    fields = {'delivery_id', 'producer_partition', 'target_partition', 'edge_id',
+              'route_epoch', 'block', 'first_route_sequence', 'last_route_sequence'}
+    if not isinstance(payload, Mapping) or set(payload) != fields:
+        _fail('transfer payload has unexpected fields')
+    _sha256(payload['delivery_id'], 'delivery identity')
+    _ident(payload['producer_partition'], 'producer partition')
+    if terminal:
+        if payload['edge_id'] is not None or payload['target_partition'] is not None:
+            _fail('terminal block cannot claim a routed edge')
+    else:
+        _sha256(payload['edge_id'], 'delivery edge')
+        _ident(payload['target_partition'], 'target partition')
+    _integer(payload['route_epoch'], 'delivery route epoch')
+    block = payload['block'] if type(payload['block']) is TransferBlock else transfer_from_document(payload['block'])
+    first, last = payload['first_route_sequence'], payload['last_route_sequence']
+    if block.row_count:
+        _integer(first, 'first route sequence')
+        _integer(last, 'last route sequence')
+        if last < first or block.row_count > last - first + 1:
+            _fail('transfer row count exceeds its original routing interval')
+        if terminal and block.row_count != last - first + 1:
+            _fail('terminal row interval must be contiguous')
+    elif first is not None or last is not None:
+        _fail('empty transfer cannot invent a routing interval')
+    return block
+
+
+def validate_transport_ack(payload):
+    """Check original consumer/producer ACK shapes without settling an owner."""
+    from .dataflow import _sha256, _ident
+    if not isinstance(payload, Mapping):
+        _fail('transport acknowledgement must be a mapping')
+    phase = payload.get('phase')
+    expected = {'phase', 'delivery_id', 'producer_partition'}
+    if phase == 'consumer':
+        expected |= {'consumed_rows', 'admitted', 'released'}
+    elif phase != 'producer_released':
+        _fail('unknown transport acknowledgement phase')
+    if set(payload) != expected:
+        _fail('transport acknowledgement has unexpected fields')
+    _sha256(payload['delivery_id'], 'acknowledgement delivery')
+    _ident(payload['producer_partition'], 'acknowledgement producer partition')
+    if phase == 'consumer':
+        _integer(payload['consumed_rows'], 'acknowledgement consumed rows')
+        if type(payload['admitted']) is not bool or type(payload['released']) is not bool:
+            _fail('acknowledgement flags must be bool')
+        if payload['released'] and not payload['admitted']:
+            _fail('released acknowledgement requires admission')
+
+
+def validate_probe_descriptor(value):
+    """Check one temporary, candidate-authorized FD probe description."""
+    from .dataflow import _sha256
+    fields = {'schema', 'operation_id', 'producer', 'reader', 'key', 'local', 'bytes', 'sha256'}
+    if not isinstance(value, Mapping) or set(value) != fields or value['schema'] != 'demiflow.transport_probe.v1':
+        _fail('transport probe has unexpected fields')
+    _sha256(value['operation_id'], 'probe operation')
+    _sha256(value['sha256'], 'probe checksum')
+    producer, reader = endpoint_from_document(value['producer']), endpoint_from_document(value['reader'])
+    if type(value['key']) is not str or re.fullmatch('[0-9a-f]{32}', value['key']) is None:
+        _fail('transport probe key is invalid')
+    if type(value['bytes']) is not int or value['bytes'] != 32:
+        _fail('transport probe must be the bounded original 32-byte nonce')
+    if not isinstance(value['local'], Mapping) or set(value['local']) != {'path', 'token'}:
+        _fail('transport probe address has unexpected fields')
+    _text(value['local']['path'], 'probe Unix path', maximum=107)
+    _text(value['local']['token'], 'probe token')
+    return producer, reader
+
+
+def decode_transport_instance_command(command):
+    """Decode the four instance-only probe/retirement operations for 09/08."""
+    from .dataflow import _sha256
+    fields = {'prepare_transport_probe': {'reader', 'deadline_ms'},
+              'check_transport_probe': {'producer', 'descriptor', 'deadline_ms'},
+              'finish_transport_probe': {'probe_operation_id', 'deadline_ms'},
+              'retire_transport_peer': {'peer'}}
+    if (not isinstance(command, Mapping) or type(command.get('kind')) is not str
+            or command['kind'] not in fields):
+        _fail('unknown transport instance command')
+    kind = command['kind']
+    if set(command) != {'kind', 'operation_id'} | fields[kind]:
+        _fail('transport instance command has unexpected fields')
+    operation = _sha256(command['operation_id'], 'transport instance operation')
+    if 'deadline_ms' in command:
+        _integer(command['deadline_ms'], 'transport instance deadline', minimum=1)
+    if kind == 'prepare_transport_probe':
+        return operation, 'prepare_shared_probe', dict(reader=endpoint_from_document(command['reader']),
+            operation_id=operation, deadline_ms=command['deadline_ms'])
+    if kind == 'check_transport_probe':
+        producer = endpoint_from_document(command['producer'])
+        declared, _ = validate_probe_descriptor(command['descriptor'])
+        if declared != producer:
+            _fail('transport probe producer differs from its command')
+        return operation, 'check_shared_probe', dict(producer=producer,
+            descriptor=command['descriptor'], deadline_ms=command['deadline_ms'])
+    if kind == 'finish_transport_probe':
+        _sha256(command['probe_operation_id'], 'original transport probe operation')
+        return operation, 'finish_shared_probe', dict(operation_id=command['probe_operation_id'],
+                                                     deadline_ms=command['deadline_ms'])
+    return operation, 'retire_peer', dict(identity=endpoint_from_document(command['peer']).identity)
