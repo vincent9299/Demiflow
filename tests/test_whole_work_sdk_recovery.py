@@ -11,6 +11,66 @@ class InterruptedAfterAcknowledgement(Exception):
     pass
 
 
+def _uneven_work(row):
+    import time
+    if row['id'] >= 16:
+        time.sleep(.03)
+    return row
+
+
+def test_partial_completed_work_is_inherited_without_dispatch_on_resume(tmp_path, monkeypatch):
+    from test_runtime_v3_public_budgets import _require_separate_stages
+    from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
+    _require_separate_stages(monkeypatch)
+    accept = DataflowExecution._accept_work_completion
+    finish = DataflowExecution._finish_publication
+    prepare = DataflowExecution._prepare_launch
+    acknowledged = []
+    activated = []
+
+    def cut_after_completion(execution, event):
+        accept(execution, event)
+        execution.request_checkpoint()
+
+    def crash_after_partial_ack(execution, image):
+        members = sum(len(stage.partitions) for stage in execution._physical.stages)
+        if not acknowledged and 0 < len(image.completed_work) < members:
+            assert not image.cut.final
+            acknowledged.append(image)
+            raise InterruptedAfterAcknowledgement()
+        return finish(execution, image)
+
+    def pipeline():
+        return data.range(32).map(_uneven_work, execution='inline')
+
+    with pytest.raises(InterruptedAfterAcknowledgement):
+        with RunContext.start(tmp_path / 'run', limits={'checkpoint_interval_ms': 60000}) as run, \
+                data.local_execution(partitions=2, workers=8):
+            ref = run.ref
+            with monkeypatch.context() as patch:
+                patch.setattr(DataflowExecution, '_accept_work_completion', cut_after_completion)
+                patch.setattr(DataflowExecution, '_finish_publication', crash_after_partial_ack)
+                pipeline().take_all(max_rows=100, max_bytes=1024**2)
+    assert acknowledged
+
+    def prepare_unfinished(execution, lease, stage):
+        for partition in lease.partition_ids:
+            key = compute_whole_work_id(execution._action.action_id,
+                execution._physical.plan_revision, stage.stage_id, partition)
+            assert key not in acknowledged[0].completed_work
+            activated.append(key)
+        return prepare(execution, lease, stage)
+
+    with RunContext.resume(ref) as run, data.local_execution(partitions=2, workers=8):
+        before = run.journal.execution_commits('action-1')
+        with monkeypatch.context() as patch:
+            patch.setattr(DataflowExecution, '_prepare_launch', prepare_unfinished)
+            rows = pipeline().take_all(max_rows=100, max_bytes=1024**2)
+        assert sorted(row['id'] for row in rows) == list(range(32))
+        assert activated
+        assert run.journal.execution_commits('action-1')[:len(before)] == before
+
+
 def test_all_finished_nonfinal_ack_resumes_by_publishing_without_workers(tmp_path, monkeypatch):
     begin = DataflowCheckpointCoordinator.begin
     finish = DataflowExecution._finish_publication
