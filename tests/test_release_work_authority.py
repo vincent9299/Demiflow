@@ -116,6 +116,7 @@ def test_release_requires_the_exact_producer_and_handoff_without_remaining_mater
         released = service._worker_binding(lease.allocation_id)
         assert released['revision'] == revision + 1
         assert released['work_id'] is None and released['assignment_epoch'] is None
+        assert released['partition_id'] is None
         assert released['business_enabled'] is False
         assert released['last_released'] == {'work_id': work.work_id, 'assignment_epoch': 3, 'completion_ref': asdict(ref)}
         assert service._leases[lease.allocation_id] == lease
@@ -172,6 +173,7 @@ def test_pending_rpc_and_unread_reply_prevent_release_and_late_rpc_cannot_reopen
         service.register_worker(lease, ('occurrence',), work=next_work, assignment_epoch=4)
         active = service._worker_binding(lease.allocation_id)
         assert active['work_id'] == next_work.work_id and active['assignment_epoch'] == 4
+        assert active['partition_id'] == next_work.partition_id
         assert service._leases[lease.allocation_id] == longer
         _release(service, lease, work, ref)
         assert service._worker_binding(lease.allocation_id) == active

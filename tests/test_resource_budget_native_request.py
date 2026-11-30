@@ -77,7 +77,7 @@ def engine(run, policy):
     grant = document({'run_id': run.ref.run_id, 'attempt': run.attempt, 'fence': run.fence,
                       'scope_id': SCHEDULER_SCOPE, 'controller_epoch': run.attempt})
     ref = store.put(iter([grant]), max_bytes=len(grant), media_type='application/json')
-    lease = WorkerLease('worker-1', 'boot-1', 'stage-1', ('p0',), 'host-1', 'ep-1',
+    lease = WorkerLease(f'worker-{run.attempt}', f'boot-{run.attempt}', 'stage-1', ('p0',), 'host-1', 'ep-1',
                         ref, int(time.time() * 1000) + bounds.timeout_ms)
     authority.register_worker(lease, (NODE,))
     mailbox = ControlMailbox(bounds=bounds, check_stop=run.check_stop)
@@ -207,7 +207,7 @@ def test_real_redirect_body_and_denied_send_share_the_original_budget(tmp_path):
             raise IntentionalInterruption
 
 
-def test_control_closure_replay_and_sender_replacement(tmp_path):
+def test_control_closure_replay_and_sender_birth_cannot_be_replaced(tmp_path):
     policy = FetchPolicy(max_object_bytes=128*1024, max_attempts=2, redirects=2)
     with pytest.raises(IntentionalInterruption):
         with RunContext.start(tmp_path / 'run') as run, engine(run, policy) as setup:
@@ -243,10 +243,12 @@ def test_control_closure_replay_and_sender_replacement(tmp_path):
             with pytest.raises(DataflowError, match='stale'):
                 client.native_request(start)
             replaced = replace(lease, boot_id='different-boot')
+            with pytest.raises(DataflowError, match='changed the original physical worker lease'):
+                authority.register_worker(replaced, (NODE,))
+            replaced = replace(replaced, allocation_id='different-worker')
             authority.register_worker(replaced, (NODE,))
             replacement = WorkerJournalClient(transport=transport, lease=replaced, bounds=bounds)
-            with pytest.raises(DataflowError, match='no live worker authority'):
-                client.native_request(grant)
+            assert client.native_request(grant).value['grant_no'] == 1
             with pytest.raises(DataflowError, match='owned by another sender'):
                 replacement.native_request(command(scope, 4, 'finish', attempt=1, used_bytes=0))
             assert run.journal.budget_consumed('requests') == 1
