@@ -1561,7 +1561,6 @@ class RuntimeServices:
 
     # Installed by the worker host. SQL and all relational semantics belong
     # to the operator; this one port supervises the process under the grant.
-    query_region_offsets: Callable[..., list[tuple[int | None, ...]] | bytearray] | None = None
 
     # Installed by the worker once it has loaded and verified this assignment's
     # sealed plan: its pinned source snapshots by source_id. A reader takes its

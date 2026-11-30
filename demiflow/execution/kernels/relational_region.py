@@ -7,7 +7,7 @@ of a wide row. Public Record/transport and original ACK formats are unchanged.
 
 from .join_spool import bind_spool
 from demiflow.operators.join_spool import JoinChain, PARTITIONS
-from demiflow.operators.relational_region import RegionSpool, RowReference, offset_query, matching_references
+from demiflow.operators.relational_region import RegionSpool, RowReference, select_offsets, matching_references
 from demiflow.execution.kernels.dataflow import _check_stop, _err, _output_record, RECORD_DOMAIN, _OutputBudget
 from demiflow.execution.contracts.record_codec import record_identity as _hash_id
 from demiflow.execution.storage.streams import materialize_row as materialize_row
@@ -15,6 +15,8 @@ from demiflow.execution.storage.streams import materialize_row as materialize_ro
 
 class RelationalRegionRuntime:
     def __init__(self, plan, *, kernels, services, edges):
+        if plan.sql_offsets:
+            raise _err('INCOMPATIBLE_HISTORY', 'sealed region requires retired SQL matching')
         self.plan, self.kernels, self.services = plan, kernels, services
         self.internal = {}
         for edge in edges:
@@ -26,8 +28,8 @@ class RelationalRegionRuntime:
                              partition_builds=0, intermediate_key_rebuilds=0,
                              sort_runs=0, sort_window_bytes=0, sort_run_bytes=0,
                              sort_frame_bytes=0, sort_read_chunk_bytes=0, sort_fan_in_limit=0)
-        if plan.sql_offsets:
-            self.counters.update(offset_sql_queries=0, offset_sql_inputs=0, offset_sql_pairs=0)
+        if plan.native_offsets:
+            self.counters.update(native_offset_regions=0, native_offset_inputs=0, native_offset_pairs=0)
         self.completed = None
         self.on_complete_member = None
         self.on_input_member = None
@@ -109,8 +111,8 @@ class RelationalRegionRuntime:
                         membership.finish()
                         read_leaf(left, probe_filter=membership)
                         del membership
-                native = offset_query(arena, relations, configurations, occurrences=self.plan.occurrences,
-                    query=self.services.query_region_offsets, check_stop=self.services.check_stop, counters=self.counters) if self.plan.sql_offsets else None
+                native = select_offsets(arena, relations, configurations, occurrences=self.plan.occurrences,
+                    check_stop=self.services.check_stop, counters=self.counters) if self.plan.native_offsets else None
                 intermediates = {}
                 for index, occurrence in enumerate(self.plan.occurrences):
                     spec = specs[index]

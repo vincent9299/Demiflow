@@ -2,7 +2,7 @@
 from dataclasses import replace
 
 from ..execution.contracts.relational_region import (
-    MAX_JOIN_DEPTH, SQL_CHILD_RSS, describe_region, region_key_fields, region_resident_bytes,
+    MAX_JOIN_DEPTH, describe_region, region_key_fields, region_resident_bytes,
 )
 from ..resources.contracts import ResourceProfile
 
@@ -56,13 +56,11 @@ def fuse_relational_regions(graph, stages, *, policy, bounds, hosts, snapshots=(
         resident = region_resident_bytes(plan, bounds)
         control = max(1, min(bounds.max_control_bytes, bounds.max_resident_bytes // 8))
         cpu = max(s.profile.requests['cpu_millis'] for s in selected)
-        # Choose the native variant only for provably fixed typed leaves with
-        # no callable between them and the region. A sealed legacy region or
-        # a smaller provider grant keeps its original bounded hash algorithm.
+        # The offset path has its own reservation and only fixed typed leaves.
+        # Other regions use the ordinary bounded hash traversal.
         edges = {e.edge_id:e for e in graph.edges}
-        if (fixed_lance and all(fixed_source(edges[i.edge_id].producer) for i in plan.inputs)
-                and (policy.native_limits or {}).get('max_rss_bytes', SQL_CHILD_RSS) >= SQL_CHILD_RSS):
-            native = describe_region(graph, members, sql_offsets=True)
+        if fixed_lance and all(fixed_source(edges[i.edge_id].producer) for i in plan.inputs):
+            native = describe_region(graph, members, native_offsets=True)
             if native is not None:
                 requested = region_resident_bytes(native, bounds)
                 cpu_needed = max(cpu, 1000)
@@ -265,15 +263,14 @@ def place_key_exclusion(graph, snapshots, splits, stages, *, policy, bounds, hos
 
 
 def place_typed_join(graph, snapshots, splits, stages, *, policy, bounds, hosts):
-    """Choose original typed SQL from fixed source declarations, never source I/O."""
-    import base64
-    import pyarrow as pa
-    from ..execution.contracts.relational_region import TYPED_JOIN_SUFFIX, SQL_CHILD_RSS, SQL_PARENT_WINDOW
+    """Choose the bounded typed join from fixed source declarations."""
+    from ..execution.contracts.record_schema import KEY, decode
+    from ..execution.contracts.relational_region import TYPED_JOIN_SUFFIX, TYPED_JOIN_WINDOW
+    from ..operators.typed_join import supports_typed_join_key
 
     if (not policy.fusion or graph.jobs or len(graph.sources) != 2 or len(graph.terminals) != 1
             or len(splits) != 2 or {s.source_id for s in splits} != set(graph.sources)
-            or any(s.locator.get('global_query') for s in splits)
-            or (policy.native_limits or {}).get('max_rss_bytes', SQL_CHILD_RSS) < SQL_CHILD_RSS):
+            or any(s.locator.get('global_query') for s in splits)):
         return stages
     nodes = {n.occurrence_id: n for n in graph.nodes}
     joins = [n for n in graph.nodes if n.kernel.kind == 'join']
@@ -289,11 +286,11 @@ def place_typed_join(graph, snapshots, splits, stages, *, policy, bounds, hosts)
         return stages
     schemas = {}
     for source in snapshots:
-        value = source.immutable_identity.get('declared_arrow_schema')
-        if (source.kind not in ('file', 'lance') or value is None or len(value) > bounds.max_control_bytes * 2
+        value = source.immutable_identity.get(KEY)
+        if (source.kind not in ('file', 'lance') or value is None
                 or source.kind == 'file' and source.immutable_identity.get('format') != 'csv'):
             return stages
-        schema = pa.ipc.read_schema(pa.BufferReader(base64.b64decode(value, validate=True)))
+        schema = decode(value, bounds=bounds)
         if len(schema.names) != len(set(schema.names)):
             return stages
         schemas[source.source_id] = {field.name: field.type for field in schema}
@@ -314,19 +311,13 @@ def place_typed_join(graph, snapshots, splits, stages, *, policy, bounds, hosts)
     left, right = columns(parents['left']), columns(parents['right'])
     cfg = join.kernel.configuration
     lk, rk = tuple(cfg['on']), tuple(cfg.get('right_on') or cfg['on'])
-    def supported(dtype):
-        if (pa.types.is_null(dtype) or pa.types.is_string(dtype) or pa.types.is_large_string(dtype)
-                or pa.types.is_integer(dtype) or pa.types.is_floating(dtype) or pa.types.is_boolean(dtype)):
-            return True
-        if pa.types.is_list(dtype) or pa.types.is_large_list(dtype) or pa.types.is_fixed_size_list(dtype):
-            return supported(dtype.value_type)
-        return pa.types.is_struct(dtype) and all(supported(field.type) for field in dtype)
     if (left is None or right is None or len(lk) != len(rk) or not lk
-            or any(k not in left or r not in right or left[k] != right[r] or not supported(left[k]) for k, r in zip(lk, rk))
+            or any(k not in left or r not in right or left[k] != right[r] or not supports_typed_join_key(left[k])
+                   for k, r in zip(lk, rk))
             or any(len(s.partitions) != 1 or s.replica_target != 1 or s.profile.limits or s.profile.requirements
                    or set(s.profile.requests) - {'cpu_millis', 'memory_bytes'} for s in stages)):
         return stages
-    resident = sum(s.resident_bytes for s in stages) + SQL_CHILD_RSS + SQL_PARENT_WINDOW
+    resident = sum(s.resident_bytes for s in stages) + TYPED_JOIN_WINDOW
     cpu = max(1000, *(s.profile.requests['cpu_millis'] for s in stages))
     control = min(bounds.max_control_bytes, bounds.max_resident_bytes // 8)
     if resident + control > bounds.max_resident_bytes or not any(

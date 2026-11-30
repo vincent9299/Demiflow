@@ -5,7 +5,6 @@ from dataclasses import dataclass
 import struct
 from demiflow.operators.join_spool import JoinSpool, SPOOL_HEADER, RECORD_ID_BYTES, NO_OFFSET
 from demiflow.operators.relational import hash_join_pairs, merge_join_rows
-from demiflow.operators.relational_sql import offset_join_query
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.record_codec import row_bytes as _row_bytes
 
@@ -91,9 +90,10 @@ class RegionSpool(JoinSpool):
         self.counters['intermediate_reference_bytes'] += len(raw)
         return RowReference(offset, fields)
 
-def offset_query(arena, relations, configurations, *, occurrences, query, check_stop, counters):
-    """Read only retained keys/offsets. Never run an unbounded join or sort."""
-    from demiflow.execution.contracts.relational_region import SQL_CHILD_RSS, SQL_PARENT_WINDOW
+def select_offsets(arena, relations, configurations, *, occurrences, check_stop, counters):
+    """Match existing key tokens and offsets in stable partition and input order."""
+    from demiflow.execution.contracts.relational_region import OFFSET_WINDOW
+
     first, second = occurrences
     a, b, c = relations[(first, 'left')], relations[(first, 'right')], relations[(second, 'right')]
     kinds = tuple(configuration.get('how', 'inner') for configuration in configurations)
@@ -104,36 +104,46 @@ def offset_query(arena, relations, configurations, *, occurrences, query, check_
     for ai, bi, ci in zip(a, b, c):
         middle = ai.count * max(bi.count, int(kinds[0] == 'left'))
         upper += middle + middle * max(ci.count, int(kinds[1] == 'left'))
-    if not 0 < upper <= SQL_PARENT_WINDOW // 2048:
+    if not 0 < upper <= OFFSET_WINDOW // 2048:
         return None
-    tables, leaf_refs, retained = {}, {}, 0
-    for name, chains in (('akeys', a), ('bkeys', b), ('ckeys', c)):
-        table = []
+    probes, build, leaf_refs, retained = [], [{}, {}], {}, 0
+    for side, chains in enumerate((a, b, c)):
         for chain in chains:
             index_bytes = 0
             for offset, header in arena.entries(chain):
+                check_stop()
                 size = header[2]
                 # Same-partition traversal order as the bounded hash path.
                 # A hash partition that would split must keep its own order.
-                if size and name != 'akeys':
+                if size and side:
                     index_bytes += 512 + size
                     if index_bytes > arena.index_limit:
                         return None
-                # Bound retained header/reference, hash-table entry, encoded
-                # key and the host's simultaneous serialization copy.
+                # Bound headers, keys, indexes, and the retained offset lists.
                 retained += 768 + 4 * size
-                if retained > SQL_PARENT_WINDOW // 8:
+                if retained > OFFSET_WINDOW // 8:
                     return None
-                table.append((arena.key(offset, header) if size else None, offset))
+                key = arena.key(offset, header) if size else None
                 leaf_refs[offset] = RowReference(offset, header)
-        tables[name] = table
-    if query is None:
-        raise DataflowError('UNSUPPORTED_CAPABILITY', 'sealed native offset query needs its worker host')
-    pairs = query(offset_join_query(*kinds, upper), tables=tables,
-        max_pairs=upper, rss_bytes=SQL_CHILD_RSS, check_stop=check_stop)
-    counters['offset_sql_queries'] += 1
-    counters['offset_sql_inputs'] += sum(len(table) for table in tables.values())
-    counters['offset_sql_pairs'] += len(pairs)
+                if not side:
+                    probes.append((key, offset))
+                elif key is not None:
+                    build[side - 1].setdefault(key, []).append(offset)
+
+    pairs = []
+    for key, left in probes:
+        check_stop()
+        middle = build[0].get(key) or ((None,) if kinds[0] == 'left' else ())
+        last = build[1].get(key) or ((None,) if kinds[1] == 'left' else ())
+        for right in middle:
+            check_stop()
+            pairs.append((0, left, right, None))
+            for third in last:
+                check_stop()
+                pairs.append((1, left, right, third))
+    counters['native_offset_regions'] += 1
+    counters['native_offset_inputs'] += len(leaf_refs)
+    counters['native_offset_pairs'] += len(pairs)
     return pairs, leaf_refs
 
 def matching_references(arena, left, right, configuration, native, intermediates, index):
@@ -141,9 +151,8 @@ def matching_references(arena, left, right, configuration, native, intermediates
         for lpart, rpart in zip(left, right):
             yield from hash_join_pairs(arena, lpart, rpart, how=configuration.get('how', 'inner'))
         return
-    # Both SQL joins share one process and one bounded response. First
-    # validate *every* logical intermediate under its original node's row
-    # and output constraints, even when the final join discards that row.
+    # Validate every logical intermediate under its original row and output
+    # constraints, including rows the final join later discards.
     pairs, leaf_refs = native
     for phase, ao, bo, co in pairs:
         if phase != index:
