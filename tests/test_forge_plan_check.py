@@ -11,11 +11,13 @@ from demiflow.forge.runs.plan import check_plan, check_plans, registered_pairs
 
 ENTRY = 'flows/generate.py:run'
 PARAMS = 'configs/generate.json'
-GUARD = '    data.require(output_table["uri"].startswith("data/"), "Answers must be written under data/")\n'
+# A platform-owned location check the static rules cannot recognize (DF-08 lists startswith("data/") as one they do):
+# only resolving the plan, with the output bound to an absolute path, shows that it never holds.
+GUARD = '    data.require(output_table["uri"].split("/")[0] == "data", "Answers must be written under data/")\n'
 
 
-def _project(tmp_path, *, guarded):
-    root = tmp_path / 'proj'
+def _project(tmp_path, *, guarded, name='proj'):
+    root = tmp_path / name
     initialize_project(root, name='plan-check')
     for name in ('flows', 'configs', 'data'):
         (root / name).mkdir()
@@ -57,6 +59,27 @@ def test_plan_check_passes_without_the_platform_owned_check(tmp_path):
     report = json.loads(CliRunner().invoke(cli_main, ['forge', 'check', '--root', str(root), '--json']).output)
     assert report['status'] == 'passed' and report['execution_plan']['status'] == 'passed'
     assert not (root / 'data' / 'gen.lance').exists()  # resolving the plan writes nothing
+
+
+def test_workbench_preview_runs_the_same_plan_step_and_reports_the_same_error(tmp_path):
+    import sys
+
+    import pytest
+
+    from demiflow.forge.schema import ForgeError
+    from demiflow.workbench.graph.preview import preview
+
+    root = _project(tmp_path, guarded=True)
+    finding, = check_plan(root, ENTRY, PARAMS)['diagnostics']
+    assert finding['status'] == 'invalid'
+    with pytest.raises(ForgeError) as caught:
+        preview(root, entry=ENTRY, params=PARAMS, python=sys.executable)
+    assert 'Answers must be written under data/' in str(caught.value) and str(caught.value) in finding['detail']
+    fixed = _project(tmp_path, guarded=False, name='fixed')
+    assert check_plan(fixed, ENTRY, PARAMS)['status'] == 'passed'
+    value = preview(fixed, entry=ENTRY, params=PARAMS, python=sys.executable)
+    assert value['kind'] == 'write_lance' and value['basis']['params_sha256']
+    assert not (fixed / 'data' / 'gen.lance').exists()
 
 
 def test_declared_dependencies_need_the_project_python(tmp_path):
