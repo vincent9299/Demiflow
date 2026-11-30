@@ -237,6 +237,9 @@ class DataflowCheckpointCoordinator:
         """Freeze a candidate's actual work membership and original owner triples.
 
         Current callers supply every work map, including empty whole-work maps.
+        Confirmed work comes only from the immediate prior ACK and keeps its
+        original contribution. An empty active set can only publish a final
+        cut whose entire work set was already confirmed.
         Omitting all five maps reads the historical participant-only contract;
         it never infers a work or authorizes a completion from an old snapshot.
         """
@@ -250,10 +253,8 @@ class DataflowCheckpointCoordinator:
             if len(self._pending) >= _MAX_PENDING_CUTS:
                 raise DataflowError("BUDGET_EXCEEDED", "Too many pending cuts")
             selected = self._participants if participants is None else tuple(participants)
-            if not selected or len(set(selected)) != len(selected) or not set(selected) <= set(self._participants):
+            if len(set(selected)) != len(selected) or not set(selected) <= set(self._participants):
                 raise DataflowError("INVALID_CONTRACT", "invalid active cut participant set")
-            if selected != self._participants and residency is None:
-                raise DataflowError("INVALID_CONTRACT", "partial participants require a residency proof")
             sequence = self._sequence + 1
             cut_id = identity(["dataflow-cut-v3", self._action.action_id,
                                self._physical.plan_revision, self._route_epoch, sequence])
@@ -272,6 +273,10 @@ class DataflowCheckpointCoordinator:
                 cut_id = _whole_cut_id(self._action.context.ref.run_id,
                     self._action.action_id, self._action.context.attempt, self._fence,
                     self._physical.plan_revision, self._route_epoch, sequence)
+            elif not selected:
+                raise DataflowError("INVALID_CONTRACT", "invalid active cut participant set")
+            elif selected != self._participants and residency is None:
+                raise DataflowError("INVALID_CONTRACT", "partial participants require a residency proof")
             request = CutRequest(cut_id=cut_id, sequence=sequence,
                                  plan_revision=self._physical.plan_revision,
                                  route_epoch=self._route_epoch,
@@ -279,12 +284,15 @@ class DataflowCheckpointCoordinator:
             if work_fields:
                 self._validate_work_membership(request)
             pending = _PendingCut(request)
+            if work_fields:
+                pending.inherited = self._inherit_whole_participants(request, residency)
             if residency is not None:
                 document(residency, self._physical.bounds.max_state_bytes)
                 import copy
                 pending.residency = copy.deepcopy(residency)
-                pending.inherited = tuple(c for c in self._last_image.contributions
-                    if c.participant_id not in selected) if self._last_image is not None else ()
+                if not work_fields and self._last_image is not None:
+                    pending.inherited = tuple(c for c in self._last_image.contributions
+                                              if c.participant_id not in selected)
             self._pending[cut_id] = pending
             self._sequence = sequence
             for work_id, ref in (completed_work or {}).items():
@@ -293,6 +301,34 @@ class DataflowCheckpointCoordinator:
                     raise DataflowError('FENCED', 'Completed map key differs from its original evidence')
                 self.contribute_completion(cut_id, ref)
             return request
+
+    def _inherit_whole_participants(self, request, residency):
+        from demiflow.execution.checkpoint.residency import FINITE_SCHEMA, SCHEMAS, member_partitions, participant_ids
+
+        prior = self._last_image
+        previous, completed_work = (), {}
+        if prior is not None and prior.schema == RECOVERY_IMAGE_SCHEMA:
+            previous, completed_work = prior.contributions, prior.completed_work
+        confirmed = {c.participant_id for c in previous if c.work_id in completed_work}
+        active = set(request.participants)
+        all_participants = set(self._participants)
+        if active & confirmed:
+            raise DataflowError('INVALID_CONTRACT', 'Previously confirmed work cannot join a new active cut')
+        if not active and (not request.final or residency is not None or confirmed != all_participants):
+            raise DataflowError('INVALID_CONTRACT', 'Empty final cut requires all work previously confirmed')
+        if residency is None:
+            if active != all_participants - confirmed:
+                raise DataflowError('INVALID_CONTRACT', 'Whole cut omitted work without prior ACKed completion')
+            return tuple(c for c in previous if c.participant_id in confirmed)
+        if type(residency) is not dict or residency.get('schema') not in (FINITE_SCHEMA, *SCHEMAS):
+            raise DataflowError('INVALID_CONTRACT', 'Whole cut has invalid phase residency')
+        try:
+            phase = set(participant_ids(self._physical, member_partitions(self._physical, residency, 'active')))
+        except (AttributeError, KeyError, TypeError) as exc:
+            raise DataflowError('INVALID_CONTRACT', 'Whole cut has invalid phase membership') from exc
+        if active != phase - confirmed:
+            raise DataflowError('INVALID_CONTRACT', 'Whole cut omitted active phase work without prior ACKed completion')
+        return tuple(c for c in previous if c.participant_id not in active)
 
     def _validate_work_membership(self, request):
         from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id

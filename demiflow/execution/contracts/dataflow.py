@@ -1280,6 +1280,8 @@ class CutRequest:
             return
         if self.schema != 'demiflow.dataflow_cut_request.v4' or any(not isinstance(value, _RuntimeMapping) for value in extras):
             raise _err('Current cut requires explicit work membership maps')
+        if not self.participants and not self.final:
+            raise _err('An empty logical-work cut must be final')
         if self.chunk_frontiers or self.handoff_completions:
             raise _err('This cut supports whole work only')
         if set(self.work_specs) != set(self.work_assignments):

@@ -377,3 +377,133 @@ def test_whole_final_requires_authenticated_work_completion_and_prepared_fault_r
             assert [fact['status'] for fact in env.ctx.journal.execution_commits(env.action.action_id)] == ['acked']
         finally:
             reopened.close()
+
+
+@pytest.mark.parametrize('phase_kind', [None, 'finite', 'durable'])
+def test_current_whole_cut_omits_only_work_completed_by_previous_ack(phase_kind):
+    from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
+    from demiflow.execution.checkpoint.residency import DURABLE_SCHEMA, durable_metadata, finite_metadata
+    from test_runtime_v3_d import SINK_ID, make_adapter, make_graph, make_physical
+    from test_runtime_v3_h import driver_env
+
+    with driver_env('whole-current-membership') as env:
+        physical = make_physical(env.action.action_id, make_graph(env.action.action_id), env.store)
+        stage = physical.stages[0]
+        works = [_work_for(env.action, physical, replace(stage, partitions=(part,)))
+                 for part in stage.partitions]
+        residency = None
+        if phase_kind == 'finite':
+            residency = finite_metadata(active_stages=(stage.stage_id,), completed_stages=(),
+                phase_done=False, satisfied_splits=(), finite_seals={})
+        elif phase_kind == 'durable':
+            residency = durable_metadata(physical, schema=DURABLE_SCHEMA, epoch=0,
+                active_stages=(stage.stage_id,), active_partitions=stage.partitions,
+                visited=set(), completed=set(), phase_done=False, finite_seals={},
+                satisfied_splits=(), deliveries={}, edge_eoi=(), satisfied_inputs=(), bounds=physical.bounds)
+        coord = DataflowCheckpointCoordinator(env.action, physical, store=env.store)
+        sinks = {SINK_ID: make_adapter(env.action, physical, env.store)}
+        finished, running = works
+        ref = _actual_completion(env, physical, finished)
+
+        def begin(selected, *, complete=None):
+            ids = tuple(compute_participant_id(work.stage_id, work.partition_id) for work in selected)
+            return coord.begin(final=False, participants=ids, residency=residency,
+                work_specs={work.work_id: work for work in selected},
+                work_assignments={work.work_id: ('allocation', 'boot', 3) for work in selected},
+                completed_work=complete or {}, chunk_frontiers={}, handoff_completions={})
+
+        def ordinary(cut):
+            return CutContribution(cut.cut_id, compute_participant_id(running.stage_id, running.partition_id),
+                'boot', (), {}, {}, (), (), {}, False, schema='demiflow.dataflow_cut_contribution.v4',
+                work_id=running.work_id, allocation_id='allocation', assignment_epoch=3)
+
+        try:
+            with pytest.raises(DataflowError, match='omitted .*work'):
+                begin([running])
+            first = begin(works, complete={finished.work_id: ref})
+            coord.contribute(ordinary(first))
+            previous = coord.commit(first.cut_id, sinks=sinks)
+            assert dict(previous.completed_work) == {finished.work_id: ref}
+
+            with pytest.raises(DataflowError, match='cannot join'):
+                begin(works)
+            with pytest.raises(DataflowError, match='all work previously confirmed'):
+                coord.begin(final=True, participants=(), work_specs={}, work_assignments={},
+                    completed_work={}, chunk_frontiers={}, handoff_completions={})
+
+            second = begin([running])
+            coord.contribute(ordinary(second))
+            current = coord.commit(second.cut_id, sinks=sinks)
+            assert tuple(current.cut.work_specs) == current.resume_work_ids == (running.work_id,)
+            assert dict(current.completed_work) == {finished.work_id: ref}
+            carried = next(value for value in current.contributions if value.work_id == finished.work_id)
+            original = next(value for value in previous.contributions if value.work_id == finished.work_id)
+            assert carried == original and carried.cut_id == first.cut_id
+            assert coord.recover(sinks=sinks) == current
+        finally:
+            coord.close()
+
+
+def test_zero_active_final_recut_uses_original_work_after_attempt_changes(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
+    from demiflow.execution.pipeline.run_context import RunAction, RunContext
+    from demiflow.execution.storage.objects import RunArtifactStore
+    from demiflow.execution.storage.staging import DriverArtifactPort
+    from test_runtime_v3_d import SINK_ID, make_adapter, make_graph, make_physical, prepare_partition
+
+    declaration = {'kind': 'test'}
+
+    def active(ctx):
+        action = RunAction(ctx, 'action-1', declaration)
+        bounds = make_bounds()
+        store = RunArtifactStore(root=ctx.directory / '.dataflow-store', store_id='store-1',
+            journal=DriverArtifactPort(action, bounds=bounds), bounds=bounds)
+        return SimpleNamespace(ctx=ctx, action=action, store=store)
+
+    with pytest.raises(KeyboardInterrupt), RunContext.start(tmp_path / 'run') as run:
+        ref = run.ref
+        env = active(run)
+        run.journal.bind_execution_action(run.fence, env.action.action_id, declaration)
+        physical = make_physical(env.action.action_id, make_graph(env.action.action_id), env.store, partitions=('p0',))
+        work = _work_for(env.action, physical, physical.stages[0])
+        output = prepare_partition(env.action, physical, env.store, 'p0', [{'x': 7}])
+        done = _actual_completion(env, physical, work, sinks={SINK_ID: output})
+        coordinator = DataflowCheckpointCoordinator(env.action, physical, store=env.store)
+        try:
+            cut = _whole_cut(coordinator, work, finished=done)
+            previous = coordinator.commit(cut.cut_id, sinks={SINK_ID: make_adapter(env.action, physical, env.store)})
+        finally:
+            coordinator.close()
+        original_attempt = run.attempt
+        raise KeyboardInterrupt
+
+    with RunContext.resume(ref) as run:
+        assert run.attempt > original_attempt
+        env = active(run)
+        sinks = {SINK_ID: make_adapter(env.action, physical, env.store)}
+        coordinator = DataflowCheckpointCoordinator(env.action, physical, store=env.store)
+        try:
+            assert coordinator.recover(sinks=sinks) == previous
+
+            def no_new_owner(*args, **kwargs):
+                pytest.fail('Previously ACKed completion must not enter a new owner contribution')
+
+            monkeypatch.setattr(DataflowCheckpointCoordinator, '_read_completion', no_new_owner)
+            empty = coordinator.begin(final=True, participants=(), work_specs={}, work_assignments={},
+                completed_work={}, chunk_frontiers={}, handoff_completions={})
+            assert not empty.participants and not empty.work_assignments
+            assert decode_wire(encode_wire(empty, type_name='CutRequest', bounds=physical.bounds),
+                               type_name='CutRequest', bounds=physical.bounds) == empty
+            with pytest.raises(DataflowError, match='must be final'):
+                replace(empty, final=False)
+            image = coordinator.commit(empty.cut_id, sinks=sinks)
+            assert image.cut.final and not image.resume_work_ids
+            assert dict(image.completed_work) == {work.work_id: done}
+            assert image.contributions == previous.contributions
+            fact = run.journal.execution_commit(image.commit_id)
+            assert fact['status'] == 'acked' and fact['prepared']['sinks'][SINK_ID]['rows'] == 1
+            assert coordinator.recover(sinks=sinks) == image
+        finally:
+            coordinator.close()
+        run.journal.complete_execution_action(run.fence, env.action.action_id, {'done': True})

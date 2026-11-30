@@ -792,6 +792,8 @@ def _cross_finitescope(p):
 def _cross_cutrequest(p):
     if len(p["participants"]) != len(set(p["participants"])):
         raise _err("CutRequest.participants must be unique")
+    if p.get('schema') == 'demiflow.dataflow_cut_request.v4' and not p['participants'] and not p['final']:
+        raise _err('An empty logical-work cut must be final')
 
 
 def _cross_recoveryimage(payload):

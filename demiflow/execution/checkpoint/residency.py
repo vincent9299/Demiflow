@@ -47,7 +47,7 @@ def validate_recovered_residency(physical, cut, contributions, residency, *,
         reject('invalid active/completed residency stages')
     active_ids = set(participants_for(physical, active))
     carried_ids = set(participants_for(physical, completed))
-    if (set(cut.participants) != active_ids
+    if (not _matches_active_phase(cut, contributions, active_ids, image)
             or {c.participant_id for c in contributions} != active_ids | carried_ids
             or len(contributions) != len(active_ids | carried_ids)):
         reject('residency participant set differs from actual stages')
@@ -138,6 +138,14 @@ def _validate_completed_projection(physical, image, cut, commit_id, archived, ac
         raise DataflowError('CORRUPT_ARTIFACT', 'Residency claims work without corresponding natural completion')
 
 
+def _matches_active_phase(cut, contributions, phase_participants, image):
+    inherited_completed = set()
+    if image is not None:
+        inherited_completed = {item.participant_id for item in contributions
+                                if item.cut_id != cut.cut_id and item.work_id in image.completed_work}
+    return set(cut.participants) == phase_participants - inherited_completed
+
+
 def residency_material_roots(residency):
     from demiflow.execution.contracts.checkpoint import artifact_from_json
     if residency is None:
@@ -193,7 +201,7 @@ def validate_durable_residency(physical, cut, contributions, residency, *,
         reject('invalid parked generation/completion frontier')
     if partitioned and active not in [set(parts) for _, parts in partition_phases(physical)]:
         reject('active partition wave differs from sealed replica concurrency')
-    if set(cut.participants) != set(participant_ids(physical, active)):
+    if not _matches_active_phase(cut, contributions, set(participant_ids(physical, active)), image):
         reject('active parked cut participants differ')
     expected = set(participant_ids(physical, active | visited))
     if {c.participant_id for c in contributions} != expected or len(contributions) != len(expected):
