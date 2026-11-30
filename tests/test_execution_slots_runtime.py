@@ -445,3 +445,93 @@ def test_real_journal_execution_return_preserves_empty_ack_after_original_work_c
     assert event.operation_id == worker_rpc_id(run_id='run', action_id='action', attempt=3,
         fence='fence', allocation_id=HOLDER[0], boot_id=HOLDER[1], work_id=binding[0],
         assignment_epoch=binding[1], kind=event.kind, payload=thaw_record_value(event.payload))
+
+
+def notice_binding(work, epoch):
+    from demiflow.execution.contracts.execution_shares import WorkerBinding
+    return WorkerBinding('run', 3, 'fence', 'action', *HOLDER, work.work_id, epoch, (OCCURRENCE,))
+
+
+def notice_worker(owner, work, epoch):
+    from demiflow.execution.worker.dataflow_execution import DataflowWorkerExecutor
+    from test_runtime_v3_k import services
+    worker = DataflowWorkerExecutor(services=services(bounds=bounds()), mailbox=SimpleNamespace())
+    worker.assignment = SimpleNamespace(run_id='run', attempt=3, fence='fence', action_id='action',
+        lease=SimpleNamespace(allocation_id=HOLDER[0], boot_id=HOLDER[1]))
+    worker._execution_slots = owner
+    worker._work_binding = (work, epoch)
+    return worker
+
+
+@pytest.mark.parametrize('field', ['run_id', 'attempt', 'fence', 'action_id', 'allocation_id', 'boot_id'])
+def test_worker_notice_checks_every_original_physical_identity_before_waking(field):
+    from demiflow.execution.contracts.execution_shares import encode_worker_execution_share_notice
+    owner, work = slots(shared=True)
+    worker = notice_worker(owner, work, 11)
+    owner.try_begin(OCCURRENCE)
+    pending = request(owner)
+    owner.accept_reply(pending, ShareWait('capacity'))
+    notice = encode_worker_execution_share_notice(notice_binding(work, 11), OCCURRENCE,
+        ExecutionShareWakeup(3, pending[2].operation_id), bounds=bounds())
+    bad = {**notice, field: 4 if field == 'attempt' else 'different'}
+    with pytest.raises(DataflowError, match='physical Worker|epoch'):
+        worker.receive(bad)
+    assert request(owner) is None
+    worker.receive(notice)
+    assert int(request(owner)[2].operation_id) > int(pending[2].operation_id)
+
+
+def test_wire_old_work_wakeup_cannot_retry_new_work_wait():
+    from demiflow.execution.contracts.execution_shares import encode_worker_execution_share_notice
+    owner, first = slots(shared=True)
+    worker = notice_worker(owner, first, 11)
+    owner.try_begin(OCCURRENCE)
+    old = request(owner)
+    owner.accept_reply(old, ShareWait('capacity'))
+    old_notice = encode_worker_execution_share_notice(notice_binding(first, 11), OCCURRENCE,
+        ExecutionShareWakeup(3, old[2].operation_id), bounds=bounds())
+    owner.close_work(first, assignment_epoch=11)
+    second = SimpleNamespace(work_id='c' * 64)
+    owner.bind_work(second, assignment_epoch=12)
+    worker._work_binding = (second, 12)
+    owner.try_begin(OCCURRENCE)
+    current = request(owner)
+    owner.accept_reply(current, ShareWait('capacity'))
+    generation = owner.generation
+    worker.receive(old_notice)
+    assert owner.generation == generation and request(owner) is None
+    notice = encode_worker_execution_share_notice(notice_binding(second, 12), OCCURRENCE,
+        ExecutionShareWakeup(3, current[2].operation_id), bounds=bounds())
+    worker.receive(notice)
+    assert int(request(owner)[2].operation_id) > int(current[2].operation_id)
+
+
+def test_wire_reclaim_keeps_initial_work_and_occurrence_after_physical_reuse():
+    from demiflow.execution.contracts.execution_shares import encode_worker_execution_share_notice
+    owner, first = slots(shared=True)
+    worker = notice_worker(owner, first, 11)
+    owner.try_begin(OCCURRENCE)
+    value = grant(owner, request(owner))
+    owner.close_work(first, assignment_epoch=11)
+    second = SimpleNamespace(work_id='c' * 64)
+    owner.bind_work(second, assignment_epoch=12)
+    worker._work_binding = (second, 12)
+    permit = owner.try_begin(OCCURRENCE)
+    reclaim = ExecutionShareReclaim(3, value.grant_id)
+    incorrect = encode_worker_execution_share_notice(notice_binding(second, 12), OCCURRENCE,
+                                                      reclaim, bounds=bounds())
+    with pytest.raises(DataflowError, match='original grant owner'):
+        worker.receive(incorrect)
+    notice = encode_worker_execution_share_notice(notice_binding(first, 11), OCCURRENCE,
+                                                   reclaim, bounds=bounds())
+    for occurrence in (None, 'd' * 64):
+        with pytest.raises(DataflowError, match='original grant owner'):
+            worker.receive({**notice, 'occurrence_id': occurrence})
+    worker.receive(notice)
+    assert owner._grants[value.grant_id].disabled and owner._active[OCCURRENCE] == 1
+    assert owner.next_control() is None
+    owner.finish(permit)
+    pending = owner.next_control()
+    assert pending[0] == 'execution_share_return' and pending[3] == (first, 11)
+    owner.accept_reply(pending, None)
+    worker.receive(notice)  # Retired retransmission cannot remove other capacity.

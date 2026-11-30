@@ -844,6 +844,9 @@ class DataflowWorkerExecutor:
 
     def receive(self, command):
         kind = command.get('kind')
+        if kind == 'execution_share_wakeup' or (kind == 'share_reclaim' and 'command' in command):
+            self._receive_execution_share_notice(command)
+            return
         if kind == 'share_reclaim':
             self._instance_services.journal.receive_request_share_reclaim(command)
             return
@@ -894,6 +897,31 @@ class DataflowWorkerExecutor:
             if runner is None:
                 raise _dataflow_error('FENCED', 'Business input before work startup')
         runner.receive(command)
+
+    def _receive_execution_share_notice(self, command):
+        from demiflow.execution.contracts.execution_shares import (
+            decode_worker_execution_share_notice, ExecutionShareReclaim,
+        )
+
+        binding, occurrence, notice = decode_worker_execution_share_notice(
+            command, bounds=self._instance_services.bounds)
+        with self._control_lock:
+            assignment = self.assignment
+            if (assignment is None or any(getattr(binding, name) != getattr(assignment, name)
+                    for name in ('run_id', 'attempt', 'fence', 'action_id'))
+                    or (binding.allocation_id, binding.boot_id)
+                    != (assignment.lease.allocation_id, assignment.lease.boot_id)):
+                raise _dataflow_error('FENCED', 'Execution notice belongs to another physical Worker')
+            slots = self._execution_slots
+            if slots is None:
+                raise _dataflow_error('FENCED', 'Execution notice has no sealed local slot owner')
+        # Reclaim can name an earlier work which originally acquired a grant.
+        # Wakeup can only retry the exact WAIT in the manager's current work.
+        work_key = (binding.work_id, binding.assignment_epoch)
+        if type(notice) is ExecutionShareReclaim:
+            slots.receive_reclaim(notice, work_key=work_key, occurrence_id=occurrence)
+        else:
+            slots.receive_wakeup(notice, work_key=work_key, occurrence_id=occurrence)
 
     def step(self, *, max_records, deadline_ms):
         # Control may cancel while a business call runs; never hold its lock
