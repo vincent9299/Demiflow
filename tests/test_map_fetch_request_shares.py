@@ -250,3 +250,33 @@ def test_unconfirmed_http_close_never_returns_the_concurrent_share(tmp_path, mon
             assert db.execute('SELECT finalized,disk_closed FROM runtime_raw_attempts').fetchone() == (0, 1)
         assert run.journal.budget_consumed('requests') == 1
         assert not run.request_shares._senders  # Only the confirmed Worker retirement released the slot.
+
+
+def test_physical_worker_config_read_stays_available_without_work_request_bindings(tmp_path, monkeypatch):
+    monkeypatch.setenv('DF_TEST_FETCH_KEY', 'ordinary-test-credential')
+    configuration_reads = []
+    original_read = WorkerJournalClient.read_configuration
+
+    def observe_work_read(self):
+        active = original_read(self)
+        if 'request_bindings' in active:
+            assert self.active_work_id is not None
+            physical = original_read(self._root)
+            configuration_reads.append((physical, active))
+        return active
+
+    monkeypatch.setattr(WorkerJournalClient, 'read_configuration', observe_work_read)
+
+    def handle(handler):
+        handler.send_response(200)
+        handler.send_header('Content-Length', '4')
+        handler.end_headers()
+        handler.wfile.write(b'data')
+
+    with _origin(handle) as url, RunContext.start(tmp_path / 'run', execution=_execution(url)) as run:
+        rows = data.from_items([{'request': url + '/data'}]).map_fetch(
+            policy=_policy(), concurrency=1, request_policy='shared').take_all(max_rows=1, max_bytes=65536)
+        assert rows[0]['result']['status'] == 'ok'
+        (physical, active), = configuration_reads
+        assert physical == {'run_id': run.ref.run_id, 'limits': active['limits']}
+        assert set(active['request_bindings']['policies']) == {'shared'}
