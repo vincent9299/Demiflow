@@ -45,8 +45,10 @@ def query(execution, **changes):
     return checkpoint_work_windows(execution._graph, p.stages, **args)
 
 
-def test_real_unfused_scalar_plan_has_independent_business_and_ingress(tmp_path):
-    with prepared(tmp_path, data.range(16).map(identity_row)) as execution:
+@pytest.mark.parametrize('controlled', [False, True])
+def test_real_unfused_scalar_plan_has_independent_business_and_ingress(tmp_path, controlled):
+    options = dict(concurrency=1, node_concurrency=1) if controlled else {}
+    with prepared(tmp_path, data.range(16).map(identity_row, **options)) as execution:
         p = execution._physical
         assert len(p.stages) > 1
         assert p.checkpoint_storage_bytes is not None and p.checkpoint_storage_bytes > 0

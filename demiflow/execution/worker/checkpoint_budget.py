@@ -150,7 +150,8 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds)
             if spec.kind not in {'take_all', 'count', 'materialize', 'iter_rows', 'iter_batches'}:
                 return None
         elif (spec.kind not in _SCALAR_KINDS or spec.state != 'none' or spec.effect != 'pure'
-              or spec.configuration.get('streaming_map')
+              or (spec.configuration.get('streaming_map')
+                  and spec.configuration.get('row_result') != 'mapping')
               or spec.configuration.get('material_output')
               or spec.configuration.get('fixed_worker_min_bytes') is not None
               or spec.configuration.get('batch_size') not in (None, 1)
