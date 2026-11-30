@@ -34,7 +34,7 @@ from itertools import islice
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from demiflow.execution.contracts.dataflow import Bounds, CutContribution, CutRequest, ExchangeSpec, KernelSpec, LoadedProgram, Record, RecoveryImage, RuntimeServices, SourceCursor, SourcePoll, WorkerAssignment, WorkerControlMailbox, WorkerEvent, WorkerStep
+    from demiflow.execution.contracts.dataflow import Bounds, CutContribution, CutRequest, ExchangeSpec, KernelSpec, LoadedProgram, Record, RuntimeServices, SourceCursor, SourcePoll, WorkerAssignment, WorkerControlMailbox, WorkerEvent, WorkerStep
 
 _STATES = ("constructed", "loaded", "restored", "starting", "started", "draining", "cancelled", "closed")
 _EVENT_SCHEMA = "demiflow.dataflow_event.v3"
@@ -74,7 +74,7 @@ def _operation_id(*parts):
 
 
 class DataflowWorkerExecutor:
-    """Worker-side execution context for one assignment (C07)."""
+    """Hold one physical Worker and execute one authorized logical work at a time."""
 
     def __init__(self, *, services: "RuntimeServices", mailbox: "WorkerControlMailbox") -> None:
         if services is None or mailbox is None:
@@ -96,7 +96,7 @@ class DataflowWorkerExecutor:
         self._graph = None
         self._physical = None
         self._sealed = None
-        self._restore_image: "RecoveryImage | None" = None
+        self._restore_contribution = None
         self._restored_cursors: dict = {}
         self._restored_states: dict = {}
         self._pending_cuts: deque = deque()
@@ -118,9 +118,15 @@ class DataflowWorkerExecutor:
         self._event_sequence = 0
         self._work_binding = None
         self._work_start_thread = None
+        self._pending_work_command = None
+        self._work_restore_ref = None
+        self._highest_work_epoch = 0
+        self._work_started_event = None
+        self._work_source_splits = ()
         self._accepted_completion = None
         self._last_released = None
         self._last_work_receipts = {}
+        self._last_delivery_acks = {}
         self._final_progress = []
         bounds = services.bounds
         self._max_pending = max(1, int(bounds.max_pending_events))
@@ -146,10 +152,12 @@ class DataflowWorkerExecutor:
         }
 
     def _next_operation_id(self, kind):
-        self._event_sequence += 1
+        with self._control_lock:
+            self._event_sequence += 1
+            sequence = self._event_sequence
         assignment = self.assignment
         return _operation_id(assignment.action_id, assignment.lease.allocation_id,
-                             assignment.lease.boot_id, kind, self._event_sequence)
+                             assignment.lease.boot_id, kind, sequence)
 
     def _event(self, kind, *, payload=None, payload_ref=None, operation_id=None, work_binding=None):
         from demiflow.execution.contracts import dataflow as df
@@ -177,12 +185,20 @@ class DataflowWorkerExecutor:
     def _participant_ids(self):
         from demiflow.execution.contracts.dataflow_codec import compute_participant_id
         assignment = self.assignment
+        if self._work_binding is not None:
+            work, _ = self._work_binding
+            return (compute_participant_id(work.stage_id, work.partition_id),)
         ids = []
         for stage in assignment.stages:
             for partition in assignment.lease.partition_ids:
                 if partition in stage.partitions:
                     ids.append(compute_participant_id(stage.stage_id, partition))
         return tuple(dict.fromkeys(ids))
+
+    @property
+    def source_splits(self):
+        """Return the splits for the active work, or the original unbound stage."""
+        return self._work_source_splits if self._work_binding is not None else self.assignment.source_splits
 
     def _check_grant(self):
         self._services.journal.check_grant()
@@ -230,7 +246,7 @@ class DataflowWorkerExecutor:
                 snapshots = {}
                 for snapshot in physical.sources:
                     snapshots.setdefault(snapshot.source_id, snapshot)
-                self._services = self._services.with_source_snapshots(snapshots)
+                self._instance_services = self._services = self._services.with_source_snapshots(snapshots)
                 self._prepare_factories(assignment, graph, physical)
             except BaseException:
                 self._cleanup_cache()
@@ -292,10 +308,25 @@ class DataflowWorkerExecutor:
             raise _dataflow_error("INVALID_CONTRACT", "no assigned occurrences found in graph")
         self._node_specs = node_specs
         self._kernel_specs = {occ: node.kernel for occ, node in node_specs.items()}
-        self._split_by_source = {}
-        for split in assignment.source_splits:
-            self._split_by_source.setdefault(split.source_id, []).append(split)
         self._snapshot_by_source = {snap.source_id: snap for snap in physical.sources}
+
+    def _source_splits_for_work(self, work):
+        assignment = self.assignment
+        stage = next((stage for stage in assignment.stages if stage.stage_id == work.stage_id), None)
+        if stage is None or work.partition_id not in stage.partitions:
+            raise _dataflow_error('FENCED', 'Work partition differs from the sealed stage')
+        permitted = {split.split_id: split for split in assignment.source_splits}
+        wanted = set()
+        for source in set(stage.occurrences).intersection(self._graph.sources):
+            splits = (split for split in self._physical.splits if split.source_id == source)
+            for index, split in enumerate(splits):
+                if stage.partitions[index % len(stage.partitions)] == work.partition_id:
+                    if permitted.get(split.split_id) != split:
+                        raise _dataflow_error('FENCED', 'Work source split exceeds the original physical declaration')
+                    wanted.add(split.split_id)
+        if len(wanted) != len(work.source_split_ids) or set(work.source_split_ids) != wanted:
+            raise _dataflow_error('FENCED', 'Source splits differ from the original logical partition')
+        return tuple(permitted[key] for key in work.source_split_ids)
 
     @staticmethod
     def _measured_services(spec, services):
@@ -310,43 +341,35 @@ class DataflowWorkerExecutor:
         self._cache = None
 
     # ---- B003 restore ----
-    def restore(self, image: "RecoveryImage | None") -> None:
-        from demiflow.execution.exchange.dataflow_channels import restore_channels
+    def restore(self, image=None) -> None:
+        """Mark physical readiness. A work consumes its certified restore reference."""
         with self._control_lock:
-            if self._state != "loaded":
+            if self._state != 'loaded':
                 raise _dataflow_error("INVALID_CONTRACT", "restore requires a loaded executor",
                                       context={"state": self._state})
-            if image is None:
-                self._state = "restored"
-                return
-            participants = set(self._participant_ids())
-            cursors, states = {}, {}
-            channel_refs = {}
-            for contribution in image.contributions:
-                if contribution.participant_id not in participants:
-                    continue
-                for cursor in contribution.sources:
-                    cursors[cursor.split_id] = cursor
-                for occ, ref in contribution.operator_states.items():
-                    if ref is None:
-                        raise _dataflow_error("INVALID_CONTRACT", "missing operator state ref",
-                                              context={"occurrence_id": occ})
-                    states[occ] = ref
-                for channel_id, ref in contribution.channels.items():
-                    if ref is None:
-                        raise _dataflow_error("INVALID_CONTRACT", "missing buffer/channel ref",
-                                              context={"channel_id": channel_id})
-                    from demiflow.execution.contracts.dataflow import ArtifactRef
-                    channel_refs[channel_id] = ArtifactRef(**dict(ref))
-                for ref in contribution.buffers:
-                    if ref is None:
-                        raise _dataflow_error("INVALID_CONTRACT", "missing buffer ref cannot restore")
-            specs = self._input_specs + self._output_specs
-            self._channels = restore_channels(specs, channel_refs, services=self._services)
-            self._restored_cursors = cursors
-            self._restored_states = states
-            self._restore_image = image
-            self._state = "restored"
+            if image is not None:
+                raise _dataflow_error('INCOMPATIBLE_HISTORY', 'Whole action recovery requires a logical work reference')
+            self._state = 'restored'
+
+    def _restore_work(self, ref, *, work):
+        from demiflow.execution.contracts.dataflow import ArtifactRef
+        from demiflow.execution.contracts.dataflow_codec import compute_participant_id, decode_wire
+        from demiflow.execution.exchange.dataflow_channels import restore_channels
+
+        services = self._services
+        raw = b''.join(services.store.read(ref, max_bytes=services.bounds.max_control_bytes))
+        contribution = decode_wire(raw, type_name='CutContribution', bounds=services.bounds)
+        if (contribution.schema != 'demiflow.dataflow_cut_contribution.v4'
+                or contribution.work_id != work.work_id or contribution.completion_ref is not None
+                or contribution.chunk is not None
+                or contribution.participant_id != compute_participant_id(work.stage_id, work.partition_id)
+                or {cursor.split_id for cursor in contribution.sources} != set(work.source_split_ids)):
+            raise _dataflow_error('FENCED', 'Restore evidence differs from the original logical work')
+        channel_refs = {key: ArtifactRef(**dict(value)) for key, value in contribution.channels.items()}
+        self._channels = restore_channels(self._input_specs + self._output_specs, channel_refs, services=services)
+        self._restored_cursors = {cursor.split_id: cursor for cursor in contribution.sources}
+        self._restored_states = dict(contribution.operator_states)
+        self._restore_contribution = contribution
 
     # ---- B004 start ----
     def start(self) -> None:
@@ -356,7 +379,8 @@ class DataflowWorkerExecutor:
         from demiflow.execution.exchange.dataflow_channels import open_channels
         from demiflow.execution.kernels.dataflow import make_kernel
         with self._control_lock:
-            if self._state not in ("loaded", "restored"):
+            if (self._state not in ("loaded", "restored") and not
+                    (self._state == "starting" and threading.current_thread() is self._work_start_thread)):
                 raise _dataflow_error("FENCED", "business input requires activation",
                                       context={"state": self._state})
             self._state = "starting"
@@ -370,6 +394,11 @@ class DataflowWorkerExecutor:
         self._source_run = source_run_view(self._services, limits=facts['limits'])
         with source_run_scope(self._source_run):
             assignment = self.assignment
+            work = self._services.work
+            partitions = (work.partition_id,) if work is not None else assignment.lease.partition_ids
+            split_by_source = {}
+            for split in self.source_splits:
+                split_by_source.setdefault(split.source_id, []).append(split)
             from demiflow.execution.kernels.shared import shared_actors
             shared = shared_actors(self._kernel_specs, self._services.programs, assignment, graph=self._graph)
             if self._restored_states:
@@ -383,7 +412,7 @@ class DataflowWorkerExecutor:
                 if spec.uses_measured_workspace(self._physical.bounds):
                     services = self._measured_services(spec, services)
                     finite = self._measured_services(spec, finite)
-                for partition in assignment.lease.partition_ids:
+                for partition in partitions:
                     self._check_finite_stop()
                     kernel = make_kernel(spec, services=services, partition_id=partition,
                                          finite_services=finite)
@@ -410,7 +439,7 @@ class DataflowWorkerExecutor:
                 region_plan = interpret_region(self._graph, stage)
                 if region_plan is None:
                     continue
-                partition = assignment.lease.partition_ids[0]
+                partition = partitions[0]
                 members = {occ: self._kernels[(occ, partition)] for occ in region_plan.occurrences}
                 region = RelationalRegionRuntime(region_plan, kernels=members,
                     services=self._finite_services, edges=self._graph.edges)
@@ -421,7 +450,7 @@ class DataflowWorkerExecutor:
                 for group in set(shared.values()):
                     if group.restored != set(group.binding['members']):
                         raise _dataflow_error('INCOMPATIBLE_HISTORY', 'Shared actor state was not fully restored')
-            for source_id, splits in self._split_by_source.items():
+            for source_id, splits in split_by_source.items():
                 snapshot = self._snapshot_by_source.get(source_id)
                 if snapshot is None:
                     raise _dataflow_error("SOURCE_CHANGED", "no snapshot for assigned source",
@@ -454,64 +483,143 @@ class DataflowWorkerExecutor:
             # The business thread and its async/thread calls copy this context.
             self._runner.start()
 
+    def start_work_service(self):
+        """Start the one command service for this physically assigned instance."""
+        from demiflow.resources.capacity import track_owned_thread
+
+        with self._work_condition:
+            if self._work_start_thread is not None:
+                if not self._work_start_thread.is_alive():
+                    raise _dataflow_error('FENCED', 'The original Worker service has already exited')
+                return
+            if self._state not in ('loaded', 'restored') or self._cancel_event.is_set():
+                raise _dataflow_error('FENCED', 'The work service requires an activated instance')
+            self._work_start_thread = threading.Thread(target=copy_context().run,
+                args=(self._serve_work,), name='dataflow-work-service', daemon=True)
+            self._work_start_thread.start()
+            track_owned_thread(self._work_start_thread)
+
     def _start_work(self, command):
+        from demiflow.execution.contracts.dataflow import ArtifactRef
         from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id, decode_wire
 
         identity = self._identity()
-        if (set(command) != {'kind', 'work', 'assignment_epoch', *identity}
+        headers = {'kind', 'work', 'assignment_epoch', 'restore_ref', *identity}
+        if (set(command) != headers
                 or any(command[key] != value or type(command[key]) is not type(value)
                        for key, value in identity.items())):
             raise _dataflow_error('FENCED', 'Work dispatch differs from its physical worker identity')
         epoch = command['assignment_epoch']
         if type(epoch) is not int or not 0 < epoch < 2**63 or type(command['work']) is not str:
             raise _dataflow_error('INVALID_CONTRACT', 'Work dispatch requires a bounded epoch and wire value')
-        work = decode_wire(command['work'].encode(), type_name='PartitionWork', bounds=self._services.bounds)
+        work = decode_wire(command['work'].encode(), type_name='PartitionWork', bounds=self._instance_services.bounds)
         assignment = self.assignment
         expected = compute_whole_work_id(assignment.action_id, assignment.plan_revision,
                                          assignment.lease.stage_id, work.partition_id)
         if (work.work_id != expected or work.stage_id != assignment.lease.stage_id
-                or (work.partition_id,) != assignment.lease.partition_ids
-                or work.source_split_ids != tuple(split.split_id for split in assignment.source_splits)
+                or work.partition_id not in assignment.lease.partition_ids
                 or work.input_refs):
             raise _dataflow_error('FENCED', 'Work dispatch exceeds its sealed whole-partition assignment')
+        restore = command.get('restore_ref')
+        if restore is not None:
+            if type(restore) is not dict:
+                raise _dataflow_error('INVALID_CONTRACT', 'Work restore requires a typed artifact reference')
+            try:
+                restore = ArtifactRef(**restore)
+            except (TypeError, ValueError) as exc:
+                raise _dataflow_error('INVALID_CONTRACT', 'Invalid work restore reference') from exc
+            if restore.media_type != 'application/x-demiflow-cut-contribution-v4':
+                raise _dataflow_error('INVALID_CONTRACT', 'Work restore must name a v4 cut contribution')
+            if restore.size_bytes > self._instance_services.bounds.max_control_bytes:
+                raise _dataflow_error('BUDGET_EXCEEDED', 'Work restore exceeds the sealed control bound')
         binding = (work, epoch)
-        with self._control_lock:
-            if self._work_binding == binding and not self._cancel_event.is_set():
-                return  # A retransmission never creates another business thread.
-            if self._cancel_event.is_set() or (self._last_released is not None
-                    and work.work_id == self._last_released[0][0]):
-                raise _dataflow_error('FENCED', 'A stopped or completed work cannot be started again')
-            if self._work_binding is not None or self._state not in ('loaded', 'restored'):
-                raise _dataflow_error('FENCED', 'Worker has no vacant slot for this work')
-            journal = self._services.journal.bind_work(work, assignment_epoch=epoch)
-            store = self._instance_store.with_journal(journal)
-            self._services = self._services.with_journal(journal, store=store)
-            self._work_binding = binding
-            self._work_start_thread = threading.Thread(target=copy_context().run,
-                args=(self._serve_work,), name='dataflow-work-service', daemon=True)
-            self._work_start_thread.start()
-            from demiflow.resources.capacity import track_owned_thread
-            track_owned_thread(self._work_start_thread)
+        request = ('assign_work', (work, epoch, restore), None)
+        with self._work_condition:
+            if self._cancel_event.is_set() or self._work_start_thread is None or self._state == 'failed':
+                raise _dataflow_error('FENCED', 'Physical Worker cannot admit the work command')
+            pending = self._pending_work_command
+            if self._work_binding is not None and epoch == self._work_binding[1]:
+                if (binding, restore) != (self._work_binding, self._work_restore_ref):
+                    raise _dataflow_error('INVALID_CONTRACT', 'Work dispatch changed at the original epoch')
+                replay = self._work_started_event
+            else:
+                if pending is not None and pending[0] == 'assign_work' and pending[1][1] == epoch:
+                    if request != pending:
+                        raise _dataflow_error('INVALID_CONTRACT', 'Pending work dispatch changed at the original epoch')
+                    return
+                if epoch <= self._highest_work_epoch or (self._last_released is not None
+                        and work.work_id == self._last_released[0][0]):
+                    raise _dataflow_error('FENCED', 'Original work is already assigned or released')
+                if pending is not None or self._work_binding is not None or self._state not in ('loaded', 'restored'):
+                    raise _dataflow_error('CAPACITY_PENDING', 'Worker has no vacant slot for this work', retryable=True)
+                self._pending_work_command = request
+                self._work_condition.notify_all()
+                return
+        if replay is not None:
+            self._mailbox.send(replay)
+
+    def start_work(self, work, *, assignment_epoch, restore_ref=None):
+        """Occupy the original slot before constructing this work's private execution."""
+        epoch = assignment_epoch
+        with self._work_condition:
+            expected = ('assign_work', (work, epoch, restore_ref), None)
+            if (threading.current_thread() is not self._work_start_thread
+                    or self._cancel_event.is_set() or self._pending_work_command != expected
+                    or self._work_binding is not None or self._state not in ('loaded', 'restored')):
+                raise _dataflow_error('FENCED', 'Work startup lost its original pending command')
+            self._work_binding = (work, epoch)
+            self._work_restore_ref = restore_ref
+            self._highest_work_epoch = epoch
+            self._pending_work_command = None
+            self._state = 'starting'
+        parent = self._instance_services
+        self._work_source_splits = self._source_splits_for_work(work)
+        journal = parent.journal.bind_work(work, assignment_epoch=epoch)
+        store = self._instance_store.with_journal(journal)
+        self._services = parent.with_work(work, assignment_epoch=epoch, journal=journal, store=store)
+        if restore_ref is not None:
+            self._restore_work(restore_ref, work=work)
+        self.start()
+        self.run()
 
     def _serve_work(self):
-        binding = self._work_binding
         try:
-            self.start()
-            if self._cancel_event.is_set():
-                return
-            self.run()
-            with self._work_condition:
-                self._work_condition.wait_for(
-                    lambda: self._accepted_completion is not None or self._cancel_event.is_set())
-                if self._cancel_event.is_set():
-                    return
-                (work_id, epoch, completion_ref), _ = self._accepted_completion
-            self.finish_work(work_id, assignment_epoch=epoch, completion_ref=completion_ref)
+            while True:
+                with self._work_condition:
+                    self._work_condition.wait_for(
+                        lambda: self._pending_work_command is not None or self._cancel_event.is_set())
+                    if self._cancel_event.is_set():
+                        return
+                    kind, args, _ = self._pending_work_command
+                if kind == 'assign_work':
+                    work, epoch, restore_ref = args
+                    self.start_work(work, assignment_epoch=epoch, restore_ref=restore_ref)
+                else:
+                    work_id, epoch, completion_ref = args
+                    self.finish_work(work_id, assignment_epoch=epoch, completion_ref=completion_ref)
         except BaseException as error:
+            with self._work_condition:
+                binding = self._work_binding
+                self._state = 'failed'
             if not self._cancel_event.is_set():
                 from demiflow.execution.contracts.dataflow_failures import failure_payload
                 self._mailbox.send(self._event('failure', payload=failure_payload(error, builtin_base=True),
                                               work_binding=binding))
+
+    def _publish_work_started(self, event):
+        with self._work_condition:
+            if (self._cancel_event.is_set() or self._state != 'started' or self._work_binding is None
+                    or (event.work_id, event.assignment_epoch)
+                    != (self._work_binding[0].work_id, self._work_binding[1])):
+                raise _dataflow_error('FENCED', 'Runner startup lost its original work binding')
+            self._work_started_event = event
+        self._mailbox.send(event)
+
+    def _mark_work_finished(self, binding):
+        with self._work_condition:
+            if self._cancel_event.is_set() or self._state != 'started' or binding != self._work_binding:
+                raise _dataflow_error('FENCED', 'Natural completion lost its original work binding')
+            self._state = 'waiting_accept'
 
     def _accept_work_completion(self, command):
         from demiflow.execution.contracts.dataflow import ArtifactRef, WORK_COMPLETION_MEDIA
@@ -543,8 +651,13 @@ class DataflowWorkerExecutor:
                     raise _dataflow_error('CAPACITY_PENDING', 'Worker has no retained completion yet')
                 if ref != pending:
                     raise _dataflow_error('INVALID_CONTRACT', 'Completion acceptance changed the original reference')
-                if self._accepted_completion is None:
-                    self._accepted_completion = (accepted, time.monotonic() + self._timeout_ms / 1000)
+                if self._accepted_completion is not None:
+                    return
+                if self._state != 'waiting_accept':
+                    raise _dataflow_error('CAPACITY_PENDING', 'Worker has not published the completed work')
+                if self._pending_work_command is None:
+                    self._pending_work_command = ('work_completion_accepted', accepted,
+                                                  time.monotonic() + self._timeout_ms / 1000)
                     self._work_condition.notify_all()
                 return
         self._mailbox.send(replay)
@@ -556,13 +669,16 @@ class DataflowWorkerExecutor:
         from demiflow.execution.exchange.dataflow_channels import close_channels
 
         accepted = (work_id, assignment_epoch, completion_ref)
-        with self._control_lock:
+        with self._work_condition:
             binding = self._work_binding
-            if (threading.current_thread() is not self._work_start_thread or self._state != 'started'
+            pending = self._pending_work_command
+            if (threading.current_thread() is not self._work_start_thread or self._state != 'waiting_accept'
                     or binding is None or (binding[0].work_id, binding[1]) != accepted[:2]
-                    or self._accepted_completion is None or self._accepted_completion[0] != accepted):
+                    or pending is None or pending[:2] != ('work_completion_accepted', accepted)):
                 raise _dataflow_error('FENCED', 'Work release has no original accepted service binding')
-            deadline = self._accepted_completion[1]
+            deadline = pending[2]
+            self._pending_work_command = None
+            self._accepted_completion = (accepted, deadline)
             runner = self._runner
             self._state = 'releasing'
             self._admit_open = False
@@ -609,16 +725,26 @@ class DataflowWorkerExecutor:
                 assignment_epoch, completion_ref.digest])
             event = self._event('work_released', payload={'completion_ref': artifact_reference_fields(completion_ref)},
                                 operation_id=operation_id, work_binding=binding)
-            self._last_work_receipts = {cut: self._receipts.get(cut) for cut in self._snapshot_contributions}
-            room = max(0, self._max_pending - len(self._last_work_receipts))
-            self._last_work_receipts.update(islice(reversed(self._receipts.items()), room))
+            owner = (work_id, assignment_epoch)
+            outstanding = {cut: value for cut, value in self._last_work_receipts.items() if value[1] is None}
+            outstanding.update((cut, (owner, None)) for cut in self._snapshot_contributions)
+            if len(outstanding) > self._max_pending:
+                raise _dataflow_error('CAPACITY_PENDING', 'Original cut receipts still occupy the Worker')
+            room = self._max_pending - len(outstanding)
+            history = ((cut, (owner, commit)) for cut, commit in reversed(self._receipts.items()))
+            outstanding.update(islice(history, room))
+            self._last_work_receipts = outstanding
+            self._last_delivery_acks = runner._settled_delivery_acks
             self._snapshot_contributions.clear()
             self._pending_cuts.clear()
             self._receipts.clear()
             self._released_cuts.clear()
             self._restored_cursors.clear()
             self._restored_states.clear()
-            self._restore_image = None
+            self._restore_contribution = None
+            self._work_source_splits = ()
+            self._work_restore_ref = None
+            self._work_started_event = None
             self._effect_refs.clear()
             self._prepared_sinks.clear()
             self._relational_regions.clear()
@@ -654,10 +780,10 @@ class DataflowWorkerExecutor:
     def receive(self, command):
         kind = command.get('kind')
         if kind == 'share_reclaim':
-            self._services.journal.receive_request_share_reclaim(command)
+            self._instance_services.journal.receive_request_share_reclaim(command)
             return
         if kind == 'request_share_wakeup':
-            self._services.journal.receive_request_share_wakeup(command)
+            self._instance_services.journal.receive_request_share_wakeup(command)
             return
         if kind == 'assign_work':
             self._start_work(command)
@@ -669,25 +795,37 @@ class DataflowWorkerExecutor:
             assignment = self.assignment
             if any(command.get(key) != getattr(assignment, key) for key in ('run_id', 'attempt', 'fence')):
                 raise _dataflow_error('FENCED', 'Lease renewal belongs to another run/attempt')
-            self._services.journal.renew_lease(command)
+            self._instance_services.journal.renew_lease(command)
             return
         with self._control_lock:
             runner = getattr(self, '_runner', None)
+            work, epoch = self._work_binding or (None, None)
+            supplied = (command.get('work_id'), command.get('assignment_epoch'))
             if kind == 'receipt':
                 cut_id, commit_id = command.get('cut_id'), command.get('commit_id')
                 if type(cut_id) is not str or not cut_id or type(commit_id) is not str or not commit_id:
                     raise _dataflow_error('INVALID_CONTRACT', 'Receipt requires the original cut and commit')
                 if cut_id in self._last_work_receipts:
-                    previous = self._last_work_receipts[cut_id]
+                    owner, previous = self._last_work_receipts[cut_id]
+                    if supplied != owner or type(supplied[1]) is not int:
+                        raise _dataflow_error('FENCED', 'Late receipt differs from its original work')
                     if previous is not None and previous != commit_id:
                         raise _dataflow_error('INVALID_CONTRACT', 'Conflicting receipt for a released work')
-                    self._last_work_receipts[cut_id] = commit_id
+                    self._last_work_receipts[cut_id] = (owner, commit_id)
                     return
                 if cut_id not in self._snapshot_contributions and cut_id not in self._released_cuts:
                     raise _dataflow_error('FENCED', 'Receipt does not name an original worker contribution')
-                if runner is not None and runner._pending_completion_ref is not None:
-                    self.accept_receipt(commit_id, cut_id=cut_id)
-                    return
+            expected = (work.work_id, epoch) if work is not None else (None, None)
+            if (kind == 'ack' and self._last_released is not None and type(supplied[1]) is int
+                    and supplied == self._last_released[0][:2]
+                    and type(command.get('delivery_id')) is str
+                    and command.get('phase') in self._last_delivery_acks.get(command['delivery_id'], ())):
+                return
+            if supplied != expected or (work is not None and type(supplied[1]) is not int):
+                raise _dataflow_error('FENCED', 'Business command differs from the assigned work')
+            if kind == 'receipt' and runner is not None and runner._pending_completion_ref is not None:
+                self.accept_receipt(commit_id, cut_id=cut_id)
+                return
             if runner is None:
                 raise _dataflow_error('FENCED', 'Business input before work startup')
         runner.receive(command)
@@ -710,9 +848,19 @@ class DataflowWorkerExecutor:
     def request_cut(self, request):
         if request.plan_revision != self.assignment.plan_revision:
             raise _dataflow_error("FENCED", "cut revision differs from assignment")
-        if not set(self._participant_ids()).issubset(request.participants):
-            raise _dataflow_error("INVALID_CONTRACT", "cut excludes current participant")
-        self._runner.receive({"kind": "cut", "request": request})
+        with self._control_lock:
+            if not set(self._participant_ids()).issubset(request.participants):
+                raise _dataflow_error("FENCED", "Cut excludes the current work participant")
+            if self._work_binding is not None:
+                work, epoch = self._work_binding
+                lease = self.assignment.lease
+                if (request.work_specs is None or request.work_specs.get(work.work_id) != work
+                        or request.work_assignments.get(work.work_id) != (lease.allocation_id, lease.boot_id, epoch)):
+                    raise _dataflow_error('FENCED', 'Cut differs from the original work binding')
+            runner = getattr(self, '_runner', None)
+            if runner is None:
+                raise _dataflow_error('FENCED', 'Cut requires an active work runner')
+        runner.receive({"kind": "cut", "request": request})
 
     # ---- B007 snapshot ----
     def snapshot(self, request):
@@ -755,6 +903,8 @@ class DataflowWorkerExecutor:
             kernels = tuple(self._kernels.values())
             self._admit_open = False
             self._cancel_event.set()
+            if self._pending_work_command is not None and self._pending_work_command[0] == 'assign_work':
+                self._pending_work_command = None
             self._work_condition.notify_all()
             if hasattr(self, "_runner"):
                 self._runner.wake()

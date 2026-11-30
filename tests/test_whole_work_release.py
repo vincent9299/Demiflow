@@ -72,6 +72,8 @@ def _worker(run, store, port):
     runner._queue = deque()
     runner._inputs_sealed = True
     runner._credits, runner._credit_payloads = {}, {}
+    runner._settled_delivery_acks = {}
+    runner._work_binding = executor._work_binding
     runner._pending_completion_ref, runner._completion_owner = ref, owner
     runner._thread = threading.Thread(target=lambda: None)
     runner._thread.start()
@@ -82,8 +84,7 @@ def _worker(run, store, port):
     executor._relational_regions = {}
     executor._source_run = None
     executor._finite_services = executor._services
-    executor.start = lambda: setattr(executor, '_state', 'started')
-    executor.run = lambda: None
+    executor._state = 'waiting_accept'
     executor._work_start_thread = threading.Thread(target=executor._serve_work)
     command = {'kind': 'work_completion_accepted', 'work_id': work.work_id,
                'assignment_epoch': completion_value.assignment_epoch, 'completion_ref': asdict(ref)}
@@ -95,6 +96,7 @@ def test_work_release_waits_for_actual_ack_and_preserves_the_physical_instance(t
         executor, view, journal, mailbox, owner, ref, spec, command = _worker(run, store, port)
         kernel_started, continue_close = threading.Event(), threading.Event()
         closures = []
+        binding = {key: command[key] for key in ('work_id', 'assignment_epoch')}
 
         def close_kernel():
             kernel_started.set()
@@ -118,15 +120,14 @@ def test_work_release_waits_for_actual_ack_and_preserves_the_physical_instance(t
             executor.receive(command)
             assert not kernel_started.wait(.05)
             assert not mailbox.events
-            executor.receive({'kind': 'ack', 'delivery_id': delivery})
+            executor.receive({'kind': 'ack', 'delivery_id': delivery, **binding})
             assert kernel_started.wait(2)
             executor.receive(command)
-            executor.receive({'kind': 'receipt', 'cut_id': 'original-cut', 'commit_id': 'commit'})
+            executor.receive({'kind': 'receipt', 'cut_id': 'original-cut', 'commit_id': 'commit', **binding})
             assert not mailbox.events
         finally:
             continue_close.set()
-            executor._work_start_thread.join(5)
-        assert not executor._work_start_thread.is_alive()
+        assert mailbox.ready.wait(5) and executor._work_start_thread.is_alive()
         assert closures == ['kernel', 'reader'] and not executor._cancel_event.is_set()
         assert executor._services.store is store and not store._writer_closed and view._writer_closed
         assert journal._root._active_work is None and journal._work_closed
@@ -140,10 +141,13 @@ def test_work_release_waits_for_actual_ack_and_preserves_the_physical_instance(t
         assert decode_wire(encode_wire(released, type_name='WorkerEvent', bounds=store._bounds),
                            type_name='WorkerEvent', bounds=store._bounds) == released
         executor.receive(command)
-        executor.receive({'kind': 'receipt', 'cut_id': 'original-cut', 'commit_id': 'commit'})
+        executor.receive({'kind': 'receipt', 'cut_id': 'original-cut', 'commit_id': 'commit', **binding})
         assert mailbox.events == [released, released]
         with pytest.raises(DataflowError, match='Conflicting receipt'):
-            executor.receive({'kind': 'receipt', 'cut_id': 'original-cut', 'commit_id': 'changed'})
+            executor.receive({'kind': 'receipt', 'cut_id': 'original-cut', 'commit_id': 'changed', **binding})
+        executor.receive({'kind': 'ack', 'delivery_id': delivery, **binding})
+        with pytest.raises(DataflowError, match='differs from the assigned work'):
+            executor.receive({'kind': 'ack', 'delivery_id': identity('unknown'), **binding})
         executor.close()
         executor.close()
         assert mailbox.closed == 1 and closures == ['kernel', 'reader']
@@ -171,7 +175,11 @@ def test_cancel_wakes_work_service_waiting_for_acceptance(tmp_path):
     with store_fixture(tmp_path) as (run, store, port):
         executor, _, _, mailbox, _, _, _, _ = _worker(run, store, port)
         ready = threading.Event()
-        executor.run = ready.set
+        wait = executor._work_condition.wait_for
+        def observed(predicate):
+            ready.set()
+            return wait(predicate)
+        executor._work_condition.wait_for = observed
         executor._work_start_thread.start()
         assert ready.wait(2)
         executor.cancel('test cancellation', deadline_ms=500)
@@ -223,7 +231,8 @@ def test_committed_park_custody_releases_local_credit_before_the_next_resident_w
                 producer=producer, completion=completion, frontier={delivery: payload})
             assert mailbox.ready.wait(3)
         finally:
-            executor._work_start_thread.join(3)
+            if not mailbox.events:
+                executor.cancel('unfinished test', deadline_ms=500)
         assert [event.kind for event in mailbox.events] == ['work_released']
         original = exchange.parked_snapshot()[delivery]
         assert not original['consumed'] and original['consumer_cut'] is None
@@ -262,8 +271,10 @@ def test_closed_consumer_processes_its_real_inflight_delivery_before_the_ordered
         runner._send = lambda kind, payload: producer_feedback.append((kind, payload))
         exchange = DeliveryExchange()
         received_by_producer = []
-        producer = SimpleNamespace(send_business=received_by_producer.append)
-        consumer = SimpleNamespace(send_business=runner.receive)
+        producer = SimpleNamespace(send_business=received_by_producer.append,
+            logical_worker_identity=(('producer-alloc', 'producer-boot'), ('producer-work', 1)))
+        consumer = SimpleNamespace(send_business=runner.receive,
+            logical_worker_identity=(('consumer-alloc', 'consumer-boot'), ('consumer-work', 2)))
         by_partition = {'producer': producer, 'consumer': consumer}
 
         exchange.record_input_satisfied(spec.edge_id, 'consumer')
@@ -284,7 +295,8 @@ def test_closed_consumer_processes_its_real_inflight_delivery_before_the_ordered
         runner._receive_delivery(runner._queue.popleft())
         assert producer_feedback == [('ack', {'delivery_id': delivery_id, 'producer_partition': 'producer'})]
         exchange.acknowledge(delivery_id, consumer)
-        assert received_by_producer == [{'kind': 'ack', 'delivery_id': delivery_id}]
+        assert received_by_producer == [{'kind': 'ack', 'delivery_id': delivery_id,
+                                         'work_id': 'producer-work', 'assignment_epoch': 1}]
         tail = runner._queue.popleft()
         runner._input_drained(tail['edge_id'], tail['producer_partition'])
         assert runner._closed_inputs_drained() and runner._finished_inputs == set()

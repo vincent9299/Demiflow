@@ -437,8 +437,9 @@ def test_b013(tmp_path):
         item = env.make(load=False)
         runtime = WorkerRuntime(_launch(item, tmp_path))
         try:
-            checksums = runtime._restore([{'sha256': 'a' * 64}])
-            assert checksums == ['a' * 64]
+            with pytest.raises(DataflowError, match='Physical restore cannot open business recovery'):
+                runtime._restore([{'sha256': 'a' * 64}])
+            assert runtime._restore([]) == []
             assert runtime._v3_executor._state == 'restored' and not runtime._v3_executor._readers
         finally:
             runtime.close()
@@ -453,9 +454,11 @@ def test_b014(tmp_path):
             with pytest.raises(ProtocolError) as error:
                 runtime._activate({'grant_ref': 'wrong-grant'}, int(time.time() * 1000))
             assert error.value.code == 'GRANT_REVOKED' and runtime._v3_executor is None
-            _activate(runtime, item)
-            assert runtime.state == 'ACTIVATED' and runtime._v3_executor._state == 'started'
-            assert runtime.authority is None and runtime._v3_executor._runner._thread is None
+            runtime.activate_assignment(item.assignment)
+            executor = runtime._v3_executor
+            assert runtime.state == 'ACTIVATED' and executor._state == 'restored'
+            assert runtime.authority is None and executor._work_start_thread.is_alive()
+            assert not hasattr(executor, '_runner') and not executor._readers and not executor._kernels
         finally:
             runtime.close()
 

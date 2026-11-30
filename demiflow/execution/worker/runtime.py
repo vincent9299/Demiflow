@@ -237,6 +237,8 @@ class WorkerRuntime:
         if kind == "Assign":
             self.plan_revision = apply_assignment(self.plan_revision, payload["assignment"])
             self.assignment = payload["assignment"]
+            if self._v3:
+                self._v3_ensure_executor().start_work_service()
             return {"kind": "Assigned", "plan_revision": self.plan_revision}
         if kind == "CheckpointRequest":
             if self._v3:
@@ -281,20 +283,10 @@ class WorkerRuntime:
         if self._v3:
             config = self._v3_config or {}
             from ..contracts.dataflow_errors import DataflowError
-            if len(set(config) & {'recovery_image', 'recovery_image_wire', 'recovery_image_ref'}) > 1:
-                raise DataflowError('INVALID_CONTRACT', 'worker recovery needs exactly one image carrier')
-            executor = self._v3_ensure_executor()
-            image = config.get("recovery_image")
-            if "recovery_image_ref" in config:
-                image = _decode_v3_ref(config['recovery_image_ref'], type_name='RecoveryImage',
-                    media_type='application/x-demiflow-recovery-image-v3',
-                    store=executor._services.store, bounds=executor._services.bounds)
-            elif config.get("recovery_image_wire") is not None:
-                from ..contracts.dataflow_codec import decode_wire
-                image = decode_wire(config["recovery_image_wire"].encode(),
-                    type_name="RecoveryImage", bounds=executor._services.bounds)
-            executor.restore(image)
-            return [ref["sha256"] for ref in state_refs]
+            if state_refs or set(config) & {'recovery_image', 'recovery_image_wire', 'recovery_image_ref'}:
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'Physical restore cannot open business recovery material')
+            self._v3_ensure_executor().restore()
+            return []
         from demiflow.execution.storage.state_artifacts import StateArtifacts
         artifacts = StateArtifacts(_ReadContext(self.directory, self._limits))
         checksums = []
@@ -418,11 +410,7 @@ class WorkerRuntime:
         executor = self._v3_executor
         if executor is None:
             raise DataflowError("FENCED", "worker executor is not assigned")
-        commit_id = receipt.get("commit_id")
-        cut_id = receipt.get("cut_id")
-        if type(commit_id) is not str or type(cut_id) is not str:
-            raise DataflowError("INVALID_CONTRACT", "commit receipt needs commit_id and cut_id")
-        executor.accept_receipt(commit_id, cut_id=cut_id)
+        executor.receive(dict(receipt, kind='receipt'))
 
     def receive(self, command):
         if self.assignment is None or self.state != 'ACTIVATED':
@@ -602,7 +590,7 @@ class WorkerJournalClient:
         if (self._root is not self or self._action_id is None or type(work) is not PartitionWork
                 or type(assignment_epoch) is not int or not 0 < assignment_epoch < 2**63
                 or work.stage_id != self._lease.stage_id
-                or (work.partition_id,) != self._lease.partition_ids):
+                or work.partition_id not in self._lease.partition_ids):
             raise DataflowError('FENCED', 'Journal work exceeds its physical lease')
         binding = (work.work_id, assignment_epoch)
         with self._lock:

@@ -34,12 +34,17 @@ class WorkerGraphRunner:
     _join_probe = None
     _busy_owner = None
     _busy_groups = {}  # Read-only default; __init__ binds the instance mapping.
+    _work_binding = None
 
     def __init__(self, executor):
         self.e = executor
         self.services = executor._services
         self.bounds = self.services.bounds
-        self.partition = executor.assignment.lease.partition_ids[0]
+        self._work_binding = executor._work_binding
+        work = self.services.work
+        self.partition = work.partition_id if work is not None else executor.assignment.lease.partition_ids[0]
+        self._source_splits = executor.source_splits
+        self._restore_contribution = executor._restore_contribution
         self._queue = deque()
         # At most the sole driver's receipt and sealed-frontier recut can be pending.
         # Keep these bounded control messages reachable even when the next
@@ -50,7 +55,7 @@ class WorkerGraphRunner:
         self._wake_generation = 0
         self._activity_generation = 0
         self._thread = None
-        self._paused = bool(executor.assignment.source_splits)
+        self._paused = bool(self._source_splits)
         self._source_credit = None
         self._unconfirmed_rows = 0
         self._unconfirmed_bytes = 0
@@ -85,6 +90,7 @@ class WorkerGraphRunner:
         self._emitted_eoi = set()
         self._credits = {}
         self._credit_payloads = {}
+        self._settled_delivery_acks = {}
         self._parked_custody = {}
         self._consumed_deliveries = {}
         self._drained_reason = None
@@ -194,7 +200,7 @@ class WorkerGraphRunner:
             if shape is None:
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'join probe differs from its sealed graph')
             left, right, join = shape
-            splits = {split.source_id:split.split_id for split in executor.assignment.source_splits}
+            splits = {split.source_id: split.split_id for split in self._source_splits}
             if {left, right} != set(splits):
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'join probe differs from its original source splits')
             field, = executor._node_specs[join].kernel.configuration['on']
@@ -225,38 +231,34 @@ class WorkerGraphRunner:
                     self._direct_collection = (source.occurrence_id, maximum)
 
     def _restore_terminal(self):
-        image = self.e._restore_image
-        if image is None or self._terminal_spec is None:
+        contribution = self._restore_contribution
+        if self._terminal_spec is None or contribution is None:
             return
         from demiflow.execution.contracts.dataflow_codec import decode_sink_reference as _artifact_from_json
-        for contribution in image.contributions:
-            if contribution.participant_id not in self.e._participant_ids():
-                continue
-            ref = contribution.sinks.get(self._terminal_spec.configuration.get('sink_id', self._terminal_spec.kind))
-            if ref is None:
-                continue
-            blocks = self._terminal_blocks
-            if blocks._workspace_limit is not None:
-                from demiflow.execution.contracts.record_codec import decode_metadata
-                raw = self._frame_call(read_document, ref, self.services.store, self.bounds,
-                                       _maximum=self.bounds.max_control_bytes)
-                manifest = self._frame_call(decode_metadata, raw, self.bounds)
-                del raw
-            else:
-                manifest = json.loads(b"".join(self.services.store.read(ref, max_bytes=self.bounds.max_control_bytes)))
-            with blocks.hold_metadata(manifest):
-                non_mapping_values = _manifest_non_mapping_values(manifest)
-                blocks.restore(manifest)
-                self._terminal_rows, self._terminal_bytes = manifest["rows"], manifest["bytes"]
-                blocks.retain_columns(manifest['columns'])
-                self._terminal_columns = manifest["columns"]
-                self._terminal_non_mapping_values = non_mapping_values
-                from demiflow.execution.storage.record_schema import RecordSchemas
-                self._terminal_schema_ref = (_artifact_from_json(manifest['schema_ref'])
-                                            if manifest.get('schema_ref') is not None else None)
-                RecordSchemas(self.services).read(self._terminal_schema_ref)
-            del manifest
-            self._restored_terminal = True
+        ref = contribution.sinks.get(self._terminal_spec.configuration.get('sink_id', self._terminal_spec.kind))
+        if ref is None:
+            return
+        blocks = self._terminal_blocks
+        if blocks._workspace_limit is not None:
+            from demiflow.execution.contracts.record_codec import decode_metadata
+            raw = self._frame_call(read_document, ref, self.services.store, self.bounds,
+                                   _maximum=self.bounds.max_control_bytes)
+            manifest = self._frame_call(decode_metadata, raw, self.bounds)
+            del raw
+        else:
+            manifest = json.loads(b"".join(self.services.store.read(ref, max_bytes=self.bounds.max_control_bytes)))
+        with blocks.hold_metadata(manifest):
+            non_mapping_values = _manifest_non_mapping_values(manifest)
+            blocks.restore(manifest)
+            self._terminal_rows, self._terminal_bytes = manifest["rows"], manifest["bytes"]
+            blocks.retain_columns(manifest['columns'])
+            self._terminal_columns = manifest["columns"]
+            self._terminal_non_mapping_values = non_mapping_values
+            from demiflow.execution.storage.record_schema import RecordSchemas
+            self._terminal_schema_ref = (_artifact_from_json(manifest['schema_ref'])
+                                        if manifest.get('schema_ref') is not None else None)
+            RecordSchemas(self.services).read(self._terminal_schema_ref)
+        self._restored_terminal = True
 
     def _set_terminal_columns(self, values, *, row=None, sort=False, schema=False):
         blocks = self._terminal_blocks
@@ -313,7 +315,7 @@ class WorkerGraphRunner:
         """
         owners = self.e._node_specs
         memo = {}
-        sources = {split.source_id for split in self.e.assignment.source_splits}
+        sources = {split.source_id for split in self._source_splits}
         for source in sources:
             pending = [(source, False)]
             while pending:
@@ -412,7 +414,7 @@ class WorkerGraphRunner:
                 self._set_terminal_columns(schema, sort=True, schema=True)
         from demiflow.execution.contracts.recovery_contract import identity
         frontier_ref = self.e._restored_states.get(identity(['worker-frontier', self.partition]))
-        if self.e._restore_image is not None:
+        if self._restore_contribution is not None:
             if frontier_ref is None:
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'partial recovery lacks worker completion frontier')
             frontier = json.loads(b''.join(self.services.store.read(frontier_ref,
@@ -461,7 +463,8 @@ class WorkerGraphRunner:
                 if set(metrics) != set(self._metrics):
                     raise DataflowError('FENCED', 'restored metric ownership differs')
                 self._metrics = metrics
-            self.e._event_sequence = max(self.e._event_sequence, frontier.get('event_sequence', 0))
+            with self.e._control_lock:
+                self.e._event_sequence = max(self.e._event_sequence, frontier.get('event_sequence', 0))
             self._consumed_deliveries = self._restore_consumed_deliveries(frontier.get('consumed_deliveries', {}))
             memory = frontier.get('memory_frontiers', {})
             if type(memory) is not dict:
@@ -529,7 +532,8 @@ class WorkerGraphRunner:
             self._condition.notify_all()
 
     def _send(self, kind, payload=None, ref=None):
-        self.e._mailbox.send(self.e._event(kind, payload=payload, payload_ref=ref))
+        self.e._mailbox.send(self.e._event(kind, payload=payload, payload_ref=ref,
+                                          work_binding=self._work_binding or (None, None)))
 
     def _restore_consumed_deliveries(self, value):
         if type(value) is list:
@@ -553,7 +557,8 @@ class WorkerGraphRunner:
         # and the host envelope; the full event still goes through the wire codec.
         limit = min(self.bounds.max_control_bytes, MAX_DOCUMENT_BYTES)
         if len(raw) <= limit // 4:
-            event = self.e._event('cut', payload={'contribution': raw.decode('utf-8')})
+            event = self.e._event('cut', payload={'contribution': raw.decode('utf-8')},
+                                  work_binding=self._work_binding or (None, None))
             try:
                 encoded = encode_wire(event, type_name='WorkerEvent', bounds=self.bounds)
             except DataflowError as exc:
@@ -665,11 +670,13 @@ class WorkerGraphRunner:
 
     def _acknowledge_delivery(self, command):
         delivery = command['delivery_id']
+        phase = command.get('phase')
         entry = self._credits.get(delivery)
         if entry is None:
+            if phase in self._settled_delivery_acks.get(delivery, ()):
+                return
             raise DataflowError('INVALID_CONTRACT', 'ack does not name an outstanding delivery')
         lease, key = entry
-        phase = command.get('phase')
         if phase == 'input_admitted':
             if key is None:
                 raise DataflowError('INVALID_CONTRACT', 'peer admission requires an original sender buffer')
@@ -688,6 +695,9 @@ class WorkerGraphRunner:
             self.e._channels.release(lease)
         self._credits.pop(delivery)
         self._credit_payloads.pop(delivery, None)
+        self._settled_delivery_acks[delivery] = (phase, 'input_admitted') if phase == 'release_body' else (phase,)
+        if len(self._settled_delivery_acks) > self.bounds.max_pending_events:
+            del self._settled_delivery_acks[next(iter(self._settled_delivery_acks))]
         if phase == 'release_body':
             self._send('ack', {'delivery_id': delivery, 'phase': 'producer_released'})
 
@@ -698,7 +708,7 @@ class WorkerGraphRunner:
                        for key in ('work_id', 'delivery_id', 'cut_id', 'commit_id'))
                 or type(command['assignment_epoch']) is not int or type(command['ref']) is not dict):
             raise DataflowError('INVALID_CONTRACT', 'Invalid committed durable custody command')
-        work, epoch = self.e._work_binding or (None, None)
+        work, epoch = self._work_binding or (None, None)
         if (work is None or (work.work_id, epoch) != (command['work_id'], command['assignment_epoch'])
                 or self._pending_completion_ref is None):
             raise DataflowError('FENCED', 'Committed custody belongs to another original producer')
@@ -825,8 +835,12 @@ class WorkerGraphRunner:
     def _run(self):
         try:
             import os
-            kind = 'work_started' if self.e._work_binding is not None else 'ready'
-            self._send(kind, {'worker_process_id': os.getpid(), 'runner_thread_id': threading.get_native_id()})
+            identity = {'worker_process_id': os.getpid(), 'runner_thread_id': threading.get_native_id()}
+            if self._work_binding is None:
+                self._send('ready', identity)
+            else:
+                self.e._publish_work_started(self.e._event('work_started', payload=identity,
+                                                            work_binding=self._work_binding))
             while not self.e._cancel_event.is_set():
                 with self._condition:
                     generation = self._wake_generation
@@ -845,6 +859,7 @@ class WorkerGraphRunner:
                             self._drained_reason = None
                         continue
                     if not self.e._cancel_event.is_set():
+                        self.e._mark_work_finished(self._work_binding)
                         self._send('work_finished', ref=completion)
                     return
                 if not processed:
@@ -1135,7 +1150,7 @@ class WorkerGraphRunner:
                     self._paused = True
                     self._flush_metrics()
                     break
-                source = next(s.source_id for s in self.e.assignment.source_splits if s.split_id == split_id)
+                source = next(s.source_id for s in self._source_splits if s.split_id == split_id)
                 if self._park_mode and not self._park_can_output(source):
                     self._paused = True
                     break
@@ -1159,7 +1174,7 @@ class WorkerGraphRunner:
                             raise DataflowError('BUDGET_EXCEEDED', 'source row exceeds checkpoint_unconfirmed_bytes')
                         self._unconfirmed_rows += 1
                         self._unconfirmed_bytes += poll.record.encoded_bytes
-                        source = next(s.source_id for s in self.e.assignment.source_splits if s.split_id == split_id)
+                        source = next(s.source_id for s in self._source_splits if s.split_id == split_id)
                         self._output(source, poll.record)
                 finally:
                     self._leave_node(previous)
@@ -1172,13 +1187,13 @@ class WorkerGraphRunner:
                         self._flush_metrics()
                     processed += 1
                 elif poll.status == 'eoi':
-                    source = next(s.source_id for s in self.e.assignment.source_splits if s.split_id == split_id)
+                    source = next(s.source_id for s in self._source_splits if s.split_id == split_id)
                     self._finish_source_split(split_id, source)
                     processed += 1
                 break
             # A partition can own no splits, e.g. more partitions than source blocks.
             for occ, node in self.e._node_specs.items():
-                if node.kind == 'source' and not any(s.source_id == occ for s in self.e.assignment.source_splits):
+                if node.kind == 'source' and not any(s.source_id == occ for s in self._source_splits):
                     self._finish_node(occ)
         if (self._sealed_cut is None and not (self._paused and self._idle_sent)
                 and (command is None or command['kind'] not in ('cut', 'receipt'))):
@@ -1198,7 +1213,7 @@ class WorkerGraphRunner:
                      and all(k.checkpoint_ready for k in self.e._kernels.values())
                      and (not self._park_mode or not any(k.pending_calls for k in self.e._kernels.values())))
             notify_done = (done and quiet and not self._done_sent
-                           and (getattr(self.e, '_work_binding', None) is None or self._closed_inputs_drained())
+                           and (self._work_binding is None or self._closed_inputs_drained())
                            and not any(k.pending_calls for k in self.e._kernels.values()))
             notify_idle = quiet and (self._paused or done) and not self._idle_sent
             # Reserve this frontier before publishing. A pause/resume/input
@@ -1222,7 +1237,7 @@ class WorkerGraphRunner:
             from demiflow.execution.contracts.checkpoint import cursor_json as _cursor_json
             self._send('eoi', {'scope': 'worker', 'cursors': [_cursor_json(r.snapshot())
                                                            for r in self.e._readers.values()],
-                'pruned_splits': [s.split_id for s in self.e.assignment.source_splits
+                'pruned_splits': [s.split_id for s in self._source_splits
                     if s.split_id in self._finished_splits and not self.e._readers[s.split_id]._eoi]})
         if notify_idle:
             self._flush_metrics()
@@ -1231,7 +1246,7 @@ class WorkerGraphRunner:
         if snapshot_request is not None and self._cut is snapshot_request:
             self._send_cut(snapshot_request)
             self._cut = None
-        if getattr(self.e, '_work_binding', None) is not None:
+        if self._work_binding is not None:
             with self._condition:
                 self._drained_reason = (self._completion_reason()
                     if done and self._done_sent and self._whole_drained() else None)
@@ -1264,7 +1279,7 @@ class WorkerGraphRunner:
 
     def _finish_source_split(self, split_id, source):
         self._finished_splits.add(split_id)
-        if all(s.split_id in self._finished_splits for s in self.e.assignment.source_splits
+        if all(s.split_id in self._finished_splits for s in self._source_splits
                if s.source_id == source):
             self._finish_node(source)
 
@@ -1686,7 +1701,7 @@ class WorkerGraphRunner:
             self.e._channels.mark_output_stopped(self._exchange[edge_id].channel_id, self.partition)
             self._reported_output_stops.add(edge_id)
         if all(e.edge_id in self._closed_outputs for e in self._outgoing[producer]):
-            for split in self.e.assignment.source_splits:
+            for split in self._source_splits:
                 if split.source_id == producer:
                     self._finished_splits.add(split.split_id)
             self._finish_node(producer)
@@ -2059,7 +2074,7 @@ class WorkerGraphRunner:
         from demiflow.execution.contracts.dataflow_codec import compute_participant_id, encode_wire
         from demiflow.execution.contracts.recovery_contract import identity
 
-        binding = self.e._work_binding
+        binding = self._work_binding
         if binding is None or binding[0].chunk is not None or self._thread is not threading.current_thread():
             raise DataflowError('FENCED', 'Completion needs the assigned whole business work')
         if reason not in ('source_exhausted', 'terminal_satisfied') or reason != self._drained_reason:
@@ -2114,7 +2129,7 @@ class WorkerGraphRunner:
     def snapshot(self, request):
         binding_fields = {}
         if request.schema == 'demiflow.dataflow_cut_request.v4':
-            binding = self.e._work_binding
+            binding = self._work_binding
             if binding is None:
                 raise DataflowError('FENCED', 'A work cut requires the original runner binding')
             work, epoch = binding

@@ -442,9 +442,11 @@ def validate_borrowed_entry(services, entry):
             or entry['rows'] > entry['total_rows']):
         _fail('invalid borrowed finite input descriptor')
     spec = next((x for x in services.assignment.inputs if x.edge_id == entry['edge_id']), None)
+    work = getattr(services, 'work', None)
+    partitions = (work.partition_id,) if work is not None else services.assignment.lease.partition_ids
     if (spec is None or spec.mode != 'finite_sealed'
             or entry['producer'] not in spec.producer_partitions
-            or entry['target'] not in services.assignment.lease.partition_ids
+            or entry['target'] not in partitions
             or entry['target'] not in spec.consumer_partitions):
         raise DataflowError('FENCED', 'borrowed finite input differs from assignment')
     if entry['total_bytes'] > min(spec.storage_bytes, services.bounds.max_spill_bytes):

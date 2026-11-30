@@ -28,6 +28,7 @@ def _finished_runner():
     runner._done_sent = False
     runner._finished = {'terminal'}
     runner._finished_splits = set()
+    runner._source_splits = ()
     runner._consumed_deliveries = set()
     runner._source_rows_since_cut = 0
     runner._cut_credit = {}

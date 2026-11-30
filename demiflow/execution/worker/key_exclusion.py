@@ -16,7 +16,7 @@ class FixedKeyExclusion:
         if not shape or set(shape) != set(executor._node_specs):
             raise DataflowError('INCOMPATIBLE_HISTORY', 'fixed key stage differs from the sealed graph')
         left, right, _, exclude, _ = shape
-        splits = {s.source_id: s.split_id for s in executor.assignment.source_splits}
+        splits = {s.source_id: s.split_id for s in executor.source_splits}
         if len(splits) != 2 or set(splits) != {left, right}:
             raise DataflowError('INCOMPATIBLE_HISTORY', 'fixed key stage requires its original splits')
         spec = executor._node_specs[exclude].kernel
@@ -90,7 +90,7 @@ class FixedKeyExclusion:
             return 1
         table = self.payload.read_table(positions.column('row_id').to_numpy())
         start = 0
-        source_split = next(s for s in runner.e.assignment.source_splits
+        source_split = next(s for s in runner._source_splits
                             if s.split_id == self.splits[self.left])
         producer = runner.e._node_specs[self.exclude]
         for batch in table.to_batches():
