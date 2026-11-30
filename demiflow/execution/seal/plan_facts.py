@@ -231,13 +231,10 @@ def operation_facts(operation):
     elif kind == "block_order":
         arguments.update(seed=operation.seed)
     elif kind == "aggregate":
-        from demiflow.data.aggregate import Count, _zero_int
+        from demiflow.data.aggregate import is_builtin_row_count
 
         aggregates = operation.aggregates
-        count = aggregates[0]
-        row_count = (len(aggregates) == 1 and type(count) is Count and count.get_target_column() is None
-                     and not count.ignore_nulls and count._zero_factory is _zero_int
-                     and not any(hasattr(Count, name) for name in vars(count)))
+        row_count = len(aggregates) == 1 and is_builtin_row_count(aggregates[0])
         arguments.update(names=list(operation.names), row_count=row_count)
     elif kind == "model_map":
         from demiflow.operator_llm.flow_contract import model_map_options

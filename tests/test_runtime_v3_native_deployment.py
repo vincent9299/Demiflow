@@ -60,11 +60,11 @@ def _managed_host(tmp_path):
 
 
 def _first_action():
-    return data.range(2).take_all(max_rows=2, max_bytes=8192)
+    return data.range(2).take_all(max_rows=2, max_bytes=256 << 10)
 
 
 def _second_action():
-    return data.range(32).take_all(max_rows=32, max_bytes=8192)
+    return data.range(32).take_all(max_rows=32, max_bytes=256 << 10)
 
 
 def test_native_host_deployment_drives_two_actions_through_one_managed_host(tmp_path, monkeypatch):
@@ -93,13 +93,14 @@ def test_native_host_deployment_drives_two_actions_through_one_managed_host(tmp_
     with native_worker_deployments([deployment]), RunContext.start(
             deployment.shared_root / 'run', limits=_RUN_LIMITS, worker_host_ref=deployment.reference
     ) as run, data.local_execution(workers=2, partitions=1, worker_mode='process', memory_bytes=256 << 20):
-        rows = data.range(4).map(lambda row: {'id': row['id'] + 3, 'pid': os.getpid()}
-                                 ).take_all(max_rows=4, max_bytes=8192)
+        rows = data.range(4).map(
+            lambda row: {'id': row['id'] + 3, 'pid': os.getpid()},
+        ).take_all(max_rows=4, max_bytes=256 << 10)
         assert [row['id'] for row in rows] == [3, 4, 5, 6]
         assert all(row['pid'] != os.getpid() for row in rows)
         shuffled = data.range(32).repartition(2, shuffle=True).map(
             lambda row: {'id': row['id'], 'pid': os.getpid()},
-        ).take_all(max_rows=32, max_bytes=8192)
+        ).take_all(max_rows=32, max_bytes=256 << 10)
         assert sorted(row['id'] for row in shuffled) == list(range(32))
         assert all(row['pid'] != os.getpid() for row in shuffled)
         for action_id in ('action-1', 'action-2'):

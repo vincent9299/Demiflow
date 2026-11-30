@@ -168,6 +168,7 @@ COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     _key('call_input_min_bytes', 'budget', _count, 'in-flight input the kernel minimum reserves for concurrent per-record calls; bytes'),
     _key('call_output_min_bytes', 'budget', _count, 'output each admitted concurrent per-record call reserves in its byte window; bytes'),
     _key('publication_min_bytes', 'budget', _count, 'smallest supported native publication workspace; bytes'),
+    _key('aggregate_names', 'lowering', _sequence, 'output column names of the sealed aggregate declaration'),
     _key('integer_aggregate_blocks', 'budget', _flag, 'allow the sealed builtin reducer to combine exact integer rows'),
     _key('aggregate_batch_rows', 'capture', _count, 'largest integer fold block permitted by the captured input batch ceilings'),
     _key('terminal_memory', 'budget', _terminal_memory, 'terminal index and payload windows, or one bounded workspace; bytes'),
