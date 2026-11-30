@@ -417,7 +417,7 @@ class WorkerRuntime:
             raise DataflowError("FENCED", "business command before physical assignment")
         if command.get('kind') == 'assign_work':
             self.admit_business_input(now_ms=int(time.time() * 1000))
-        self._v3_ensure_executor().receive(command)
+        return self._v3_ensure_executor().receive(command)
 
     def request_cut(self, request):
         if self._v3_executor is None:
@@ -440,9 +440,22 @@ class WorkerRuntime:
     def handle_socket_command(self, message, *, bounds, send):
         from demiflow.execution.contracts.dataflow_codec import decode_wire
         executor = getattr(self, '_v3_executor', None)
+        response_to = message.get('operation_id')
         try:
             if message.get("type") == "dataflow_command":
-                self.receive(message["command"])
+                command = message["command"]
+                transport_binding = command.get('kind') == 'bind_transport'
+                transport_probe = command.get('kind') in ('prepare_transport_probe',
+                    'check_transport_probe', 'finish_transport_probe', 'retire_transport_peer')
+                if transport_binding or transport_probe:
+                    # This receipt confirms installation, not queue admission.
+                    # The original inner operation owns both success and error.
+                    response_to = command.get('operation_id')
+                value = self.receive(command)
+                if transport_binding:
+                    send({'response_to': response_to, 'transport_bound': True})
+                elif transport_probe:
+                    send({'response_to': response_to, 'transport_probe': value})
                 return False
             if message.get("type") == "cut_request":
                 request = decode_wire(message["wire"].encode(), type_name="CutRequest", bounds=bounds)
@@ -460,10 +473,10 @@ class WorkerRuntime:
                 return True
         except (ProtocolError, DataflowError) as exc:
             error = exc.to_dict() if isinstance(exc, ProtocolError) else {"code": exc.code, "message": str(exc)}
-            send({"response_to": message.get("operation_id"), "error": error, **self._final_observations(message, executor)})
+            send({"response_to": response_to, "error": error, **self._final_observations(message, executor)})
         except BaseException as exc:
             from demiflow.execution.contracts.dataflow_failures import failure_payload
-            send({"response_to": message.get("operation_id"), "error": failure_payload(exc, builtin_base=True),
+            send({"response_to": response_to, "error": failure_payload(exc, builtin_base=True),
                   **self._final_observations(message, executor)})
         return False
 
