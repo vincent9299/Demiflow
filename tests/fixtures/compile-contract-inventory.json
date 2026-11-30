@@ -359,7 +359,8 @@
     "execution/operator_bindings/dataflow_prompt_service.py"
    ],
    "material_output": [
-    "execution/operator_bindings/work.py"
+    "execution/operator_bindings/work.py",
+    "planning/dataflow_configuration.py"
    ],
    "max_batch": [
     "execution/journal/dataflow_authority.py",
@@ -488,6 +489,7 @@
    ],
    "request_policy_ref": [
     "execution/contracts/request_shares.py",
+    "execution/operator_bindings/work.py",
     "execution/seal/plan.py"
    ],
    "resource_budget": [
@@ -711,6 +713,9 @@
    ],
    "reducer_program": [
     "planning/dataflow_compile.py"
+   ],
+   "request_policy_ref": [
+    "execution/compiler_support/dataflow_native.py"
    ],
    "row_result": [
     "planning/dataflow_compile.py"

@@ -148,6 +148,7 @@ PREDICTION_KEYS = {key.name: key for key in (
 COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     *PREDICTION_KEYS.values(),
     _key('resource_budget', 'lowering', _mapping, 'sealed cumulative sender admission'),
+    _key('request_policy_ref', 'lowering', _text, 'declared request policy of the authenticated sender occurrence'),
     _key('material_output', 'lowering', _true, 'trusted adapter emits the common material sidecar'),
     _key('occurrence_id', 'capture', _text, 'the occurrence this kernel was captured as; equals the node identity'),
     _key('execution_contract', 'lowering', _mapping, 'sealed operator execution capabilities'),
@@ -315,6 +316,8 @@ def _admitted(node) -> frozenset | None:
         keys |= STREAM_KEYS
     if _has_field(kind, 'callable'):
         keys |= VARIANT_KEYS
+    if kind == 'AsyncMapOp' and node.kernel.configuration.get('material_output') is True:
+        keys |= {'resource_budget', 'material_output', 'request_policy_ref'}
     if kind == 'MapBatchesOp':
         keys |= {'default_batch_size', *PREDICTION_KEYS}
     if kind == 'SortOp':

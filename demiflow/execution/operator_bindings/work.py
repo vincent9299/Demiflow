@@ -35,7 +35,7 @@ def bind_work(instance, spec: KernelSpec, *, occurrence: str, services: RuntimeS
         from demiflow.execution.contracts.dataflow_errors import DataflowError
         if type(instance) is not FetchCall or not spec.configuration.get('material_output'):
             raise DataflowError('FENCED', 'Sealed budget has no matching bound sender adapter')
-        instance.bind(services, occurrence, budget)
+        instance.bind(services, occurrence, budget, request_policy_ref=spec.configuration.get('request_policy_ref'))
 
     # A sealed legacy writer has already loaded its implementation. Binding an
     # ordinary callable should leave the publication stack unloaded.

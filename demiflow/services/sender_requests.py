@@ -1,0 +1,316 @@
+"""The trusted sender's local use and retirement of driver-owned request shares."""
+
+import asyncio
+from dataclasses import dataclass
+import threading
+import time
+from typing import Callable
+
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.request_quota_keys import RequestQuotaKeys
+from demiflow.execution.contracts.request_shares import (
+    QuotaGrant, RequestShareRequest, RequestShareReturn, ShareWait,
+)
+
+
+@dataclass(frozen=True)
+class SenderRequestAccess:
+    check_active: Callable[[], None]
+    acquire: Callable[[RequestShareRequest], tuple[QuotaGrant, ...] | ShareWait]
+    release: Callable[[RequestShareReturn], None]
+
+
+@dataclass
+class _Share:
+    grant: QuotaGrant
+    release: Callable[[RequestShareReturn], None]
+    active: int = 0
+    next_start: float = 0
+    stopped: bool = False
+    retired_rate: bool = False
+
+
+@dataclass
+class _Demand:
+    operation_id: str
+    waiter: asyncio.Event
+    retry_at: float | None = None
+    notified: bool = False
+
+
+@dataclass(frozen=True, eq=False)
+class _Permit:
+    owner: object
+    sequence: int
+
+
+class SenderRequestControl:
+    def __init__(self, journal, run_id, bindings, bounds):
+        self.keys = RequestQuotaKeys(run_id, bindings)
+        self._sender, self._epoch = journal.request_share_sender()
+        self._bound = bounds.max_pending_events
+        self._grant_bound = len(self.keys.limits)
+        self._lock = threading.Lock()
+        self._shares = {}
+        self._waiters = {}
+        self._loops = {}
+        self._early_reclaims = set()
+        self._permit_owner = object()
+        self._permits = {}
+        self._permit_sequence = 0
+        self._highest_grant_id = self._sequence = 0
+        self._demand = self._job = self._failed = None
+        self._return_scheduled = False
+        journal.bind_request_share_receiver(self.reclaim)
+        journal.bind_request_share_wakeup(self.wakeup)
+
+    def attach(self):
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            self._loops[loop] = self._loops.get(loop, 0) + 1
+            self._queue_returns()
+
+    async def detach(self):
+        loop = asyncio.get_running_loop()
+        while True:
+            with self._lock:
+                if self._loops[loop] > 1:
+                    self._loops[loop] -= 1
+                    return
+                job = self._job
+                if len(self._loops) == 1:
+                    for share in self._shares.values():
+                        share.stopped = True
+                    if job is None and self._failed is None:
+                        job = self._start_return()
+                if job is None or job.get_loop() is not loop:
+                    del self._loops[loop]
+                    self._queue_returns()
+                    return
+            await asyncio.shield(job)
+
+    def _next(self):
+        self._sequence += 1
+        return str(self._sequence)
+
+    def _notify(self):
+        for event, loop in self._waiters.items():
+            loop.call_soon_threadsafe(event.set)
+
+    def _check(self):
+        if self._failed is not None:
+            raise DataflowError('UNKNOWN_EFFECT', 'Request sender authority was not confirmed') from self._failed
+
+    def reclaim(self, notice):
+        with self._lock:
+            for share in self._shares.values():
+                if share.grant.grant_id == notice.grant_id:
+                    # Stop the entire coupled grant. Rate never depends on an
+                    # HTTP close, while an active concurrent slot still does.
+                    share.stopped = True
+                    self._queue_returns()
+                    self._notify()
+                    return
+            if int(notice.grant_id) > self._highest_grant_id:
+                if len(self._early_reclaims) >= self._grant_bound:
+                    self._failed = DataflowError('BUDGET_EXCEEDED', 'Too many unmatched request reclaims')
+                    self._notify()
+                else:
+                    self._early_reclaims.add(notice.grant_id)
+
+    def wakeup(self, operation_id):
+        with self._lock:
+            if self._demand is not None and self._demand.operation_id == operation_id:
+                self._demand.notified = True
+                self._notify()
+
+    def _returnable(self):
+        for share in self._shares.values():
+            if not share.stopped:
+                continue
+            concurrency = 0 if share.active else share.grant.concurrency or 0
+            rate = share.grant.rate_shares is not None and not share.retired_rate
+            if concurrency or rate:
+                return share, concurrency, rate
+        return None
+
+    def _queue_returns(self):
+        if (self._failed is None and self._job is None and not self._return_scheduled
+                and self._loops and self._returnable() is not None):
+            loop = next(iter(self._loops))
+            self._return_scheduled = True
+            loop.call_soon_threadsafe(self._return_shares)
+
+    def _return_shares(self):
+        with self._lock:
+            self._return_scheduled = False
+            if asyncio.get_running_loop() not in self._loops:
+                self._queue_returns()
+                return
+            if self._failed is None and self._job is None:
+                self._start_return()
+
+    def _start_return(self):
+        pending = self._returnable()
+        if pending is None:
+            return None
+        share, concurrency, rate = pending
+        grant = share.grant
+        command = RequestShareReturn(self._sender, self._epoch, self._next(), grant.grant_id,
+                                     concurrency, rate)
+        self._job = asyncio.create_task(self._complete_return(share, command))
+        return self._job
+
+    async def _complete_return(self, share, command):
+        try:
+            await asyncio.to_thread(share.release, command)
+            with self._lock:
+                share.retired_rate |= command.return_rate
+                if command.idle_concurrency or share.grant.concurrency is None:
+                    del self._shares[share.grant.quota_key]
+        except (Exception, asyncio.CancelledError) as exc:
+            with self._lock:
+                self._failed = exc
+        finally:
+            self._job_done()
+
+    def _job_done(self):
+        with self._lock:
+            self._job = None
+            self._queue_returns()
+            self._notify()
+
+    def _availability(self, limits, now):
+        missing = busy = False
+        ready_at = now
+        for key in limits:
+            share = self._shares.get(key)
+            if share is None:
+                missing = True
+            elif share.stopped or share.grant.concurrency is not None and share.active >= share.grant.concurrency:
+                busy = True
+            else:
+                ready_at = max(ready_at, share.next_start)
+        return missing, busy, ready_at
+
+    async def _request_shares(self, access, command, limits, demand):
+        try:
+            reply = await asyncio.to_thread(access.acquire, command)
+            with self._lock:
+                if isinstance(reply, ShareWait):
+                    if reply.retry_after_ms is not None:
+                        demand.retry_at = time.monotonic() + reply.retry_after_ms / 1000
+                    return
+                if len(reply) != len(limits) or set(limits) != {grant.quota_key for grant in reply}:
+                    raise DataflowError('FENCED', 'Request share reply differs from its exact quota keys')
+                self._demand = None
+                for grant in reply:
+                    limit = limits[grant.quota_key]
+                    if ((grant.concurrency is not None) != (limit.concurrency is not None)
+                            or grant.concurrency not in (None, 1)
+                            or (grant.rate_shares is not None) != (limit.rate is not None)
+                            or limit.rate is not None and (grant.rate_shares > limit.rate.starts
+                                                          or grant.period_s != limit.rate.period_s)):
+                        raise DataflowError('FENCED', 'Request share reply differs from its granted dimensions')
+                    existing = self._shares.get(grant.quota_key)
+                    if existing is not None:
+                        if existing.grant != grant:
+                            raise DataflowError('FENCED', 'Request share changed an existing grant')
+                        continue
+                    self._highest_grant_id = max(self._highest_grant_id, int(grant.grant_id))
+                    stopped = grant.grant_id in self._early_reclaims
+                    self._early_reclaims.discard(grant.grant_id)
+                    self._shares[grant.quota_key] = _Share(grant, access.release, stopped=stopped)
+        except (Exception, asyncio.CancelledError) as exc:
+            with self._lock:
+                self._failed = exc
+        finally:
+            self._job_done()
+
+    async def wait_ready(self, access, route, deadline):
+        identity, limits = route
+        event = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            if len(self._waiters) >= self._bound:
+                raise DataflowError('BUDGET_EXCEEDED', 'Too many pending local request senders')
+            self._waiters[event] = loop
+        try:
+            while True:
+                access.check_active()
+                with self._lock:
+                    self._check()
+                    now = time.monotonic()
+                    if now >= deadline:
+                        raise TimeoutError('Request quota deadline expired')
+                    missing, busy, ready_at = self._availability(limits, now)
+                    if not (missing or busy or ready_at > now):
+                        return
+                    wake_at = min(deadline, ready_at) if not (missing or busy) else deadline
+                    demand = self._demand
+                    if missing and self._job is None and not self._return_scheduled:
+                        if (demand is None or demand.waiter not in self._waiters
+                                or demand.waiter is event and (demand.notified
+                                    or demand.retry_at is not None and demand.retry_at <= now)):
+                            command = RequestShareRequest(
+                                self._sender, self._epoch, self._next(), identity,
+                                1 if any(limit.concurrency is not None for limit in limits.values()) else None,
+                                {key: limit.rate.starts for key, limit in limits.items() if limit.rate is not None})
+                            self._demand = _Demand(command.operation_id, event)
+                            self._job = asyncio.create_task(self._request_shares(
+                                access, command, limits, self._demand))
+                        elif demand.waiter is event and demand.retry_at is not None:
+                            wake_at = min(wake_at, demand.retry_at)
+                    event.clear()
+                try:
+                    async with asyncio.timeout_at(wake_at):
+                        await event.wait()
+                except TimeoutError:
+                    continue
+        finally:
+            with self._lock:
+                del self._waiters[event]
+                self._notify()
+
+    def try_start(self, access, route, deadline):
+        _, limits = route
+        access.check_active()
+        with self._lock:
+            self._check()
+            now = time.monotonic()
+            if now >= deadline:
+                raise TimeoutError('Request quota deadline expired')
+            missing, busy, ready_at = self._availability(limits, now)
+            if missing or busy or ready_at > now:
+                return None
+            if len(self._permits) >= self._bound:
+                raise DataflowError('BUDGET_EXCEEDED', 'Too many unclosed local HTTP permits')
+            concurrent_shares = []
+            for key in limits:
+                share = self._shares[key]
+                grant = share.grant
+                if grant.concurrency is not None:
+                    share.active += 1
+                    concurrent_shares.append(share)
+                if grant.rate_shares is not None:
+                    share.next_start = now + grant.period_s / grant.rate_shares
+            self._permit_sequence += 1
+            permit = _Permit(self._permit_owner, self._permit_sequence)
+            self._permits[permit.sequence] = (permit, tuple(concurrent_shares))
+            return permit
+
+    def local_closed(self, permit):
+        with self._lock:
+            if (type(permit) is not _Permit or permit.owner is not self._permit_owner
+                    or not 0 < permit.sequence <= self._permit_sequence):
+                raise DataflowError('FENCED', 'HTTP close has no original sender permit')
+            owned = self._permits.get(permit.sequence)
+            if owned is None:
+                return
+            if owned[0] is not permit:
+                raise DataflowError('FENCED', 'HTTP close differs from the started permit')
+            del self._permits[permit.sequence]
+            for share in owned[1]:
+                share.active -= 1
+            self._queue_returns()
+            self._notify()

@@ -36,6 +36,7 @@ class _Sender:
 @dataclass
 class _Held:
     grant: QuotaGrant
+    binding: RequestSenderBinding
     concurrency: int
     rate: int
     may_yield_at: float | None
@@ -121,6 +122,11 @@ class RequestShareState:
                 raise _fenced('Cannot install stale or changed request sender work')
             if previous != binding:
                 self._clear_waiting(sender)
+                for key, held in sender.grants.items():
+                    if held.concurrency:
+                        self._mark_reclaim(self._quotas[key], binding.sender_id, held, 'concurrency')
+                    if held.rate:
+                        self._mark_reclaim(self._quotas[key], binding.sender_id, held, 'rate')
             sender.binding = binding
             sender.active = True
 
@@ -133,10 +139,10 @@ class RequestShareState:
             raise _fenced('Old work or lost sender cannot acquire request shares')
         return sender
 
-    def _receipt(self, sender, command):
+    def _receipt(self, sender, binding, command):
         sequence = request_operation_sequence(command.operation_id)
         payload = encode_request_share_payload(command, bounds=self._bounds)
-        digest = identity([type(command).__name__, payload])
+        digest = identity([type(command).__name__, binding.action_id, binding.work_id, binding.assignment_epoch, payload])
         if sequence < sender.last_sequence:
             raise _fenced('Request share control sequence is stale')
         if sequence == sender.last_sequence:
@@ -334,7 +340,7 @@ class RequestShareState:
                     message = RequestShareReclaim(self.quota_epoch, held.grant.grant_id, tuple(held.pending))
                     encode_request_share_payload(message, bounds=self._bounds)
                     held.pending.clear()
-                    results.append((sender.binding, message))
+                    results.append((held.binding, message))
                     if len(results) >= min(max_replies, self._bounds.max_pending_events):
                         return tuple(results)
         return tuple(results)
@@ -380,7 +386,7 @@ class RequestShareState:
             sender = self._sender(binding, current_work=True)
             if self._recovering:
                 raise DataflowError('UNKNOWN_EFFECT', 'Previous request senders lack original exit evidence')
-            sequence, digest, replay = self._receipt(sender, command)
+            sequence, digest, replay = self._receipt(sender, binding, command)
             if replay:
                 return sender.last_reply
             now = self._clock()
@@ -391,7 +397,7 @@ class RequestShareState:
             for key, limit in matching.items():
                 held = sender.grants.get(key)
                 if held is not None:
-                    if held.available:
+                    if held.binding == binding and held.available:
                         result[key] = held.grant
                     else:
                         waiting.append(key)
@@ -416,7 +422,7 @@ class RequestShareState:
             for key in new:
                 grant = result[key]
                 may_yield = now + grant.period_s / grant.rate_shares if grant.rate_shares is not None else None
-                held = _Held(grant, grant.concurrency or 0, grant.rate_shares or 0, may_yield)
+                held = _Held(grant, binding, grant.concurrency or 0, grant.rate_shares or 0, may_yield)
                 self._quotas[key].holders[binding.sender_id] = sender.grants[key] = held
             self._next_grant += len(new)
             return self._save_receipt(sender, sequence, digest, reply)
@@ -424,13 +430,16 @@ class RequestShareState:
     def _return(self, binding, command):
         with self._lock:
             sender = self._sender(binding, current_work=False)
-            sequence, digest, replay = self._receipt(sender, command)
+            sequence, digest, replay = self._receipt(sender, binding, command)
             if replay:
                 return sender.last_reply
             held = next((value for value in sender.grants.values()
                          if value.grant.grant_id == command.grant_id), None)
             if held is None:
                 raise _fenced('Returned request share has no original live grant')
+            if (held.binding.action_id, held.binding.work_id, held.binding.assignment_epoch) != (
+                    binding.action_id, binding.work_id, binding.assignment_epoch):
+                raise _fenced('Returned request share differs from the work that received it')
             if (command.idle_concurrency > held.concurrency or (command.return_rate and not held.rate)):
                 raise DataflowError('INVALID_CONTRACT', 'Request return exceeds the remaining original shares')
             quota = self._quotas[held.grant.quota_key]

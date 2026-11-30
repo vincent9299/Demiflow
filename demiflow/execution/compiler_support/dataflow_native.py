@@ -83,7 +83,7 @@ def cache_runtime_state(callable_spec):
 
 def _ordinary_fetch_declaration(operation):
     from sys import modules
-    fetch = modules.get('demiflow.execution.operator_bindings.dataflow_fetch')
+    fetch = modules.get('demiflow.collect.fetch_declaration')
     callable_spec = getattr(operation, 'callable', None)
     if fetch is not None and getattr(callable_spec, 'target', None) is fetch.FetchFactory:
         from demiflow.execution.contracts.dataflow_errors import DataflowError
@@ -103,8 +103,10 @@ def native_variant(operation, declaration, *, bounds=None) -> NativeVariant | No
     """Recognise a service declaration and compute the configuration it adds."""
     fetch = _ordinary_fetch_declaration(operation)
     if fetch is not None:
-        return NativeVariant('resource_material_output',
-                             {'resource_budget': fetch.budget_projection(bounds), 'material_output': True})
+        configuration = {'resource_budget': fetch.budget_projection(bounds), 'material_output': True}
+        if fetch.request_policy_ref is not None:
+            configuration['request_policy_ref'] = fetch.request_policy_ref
+        return NativeVariant('resource_material_output', configuration)
     if declaration is None:
         return None
     name, configuration = None, {}

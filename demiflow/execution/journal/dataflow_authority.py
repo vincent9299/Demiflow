@@ -20,7 +20,7 @@ import json
 from demiflow.execution.storage.staging import apply_artifact_command
 from demiflow.execution.contracts.dataflow_codec import artifact_reference_from_fields, decode_artifact_reference as _ref_from_json, encode_artifact_reference as _ref_to_json, validate_control_payload as _payload_bytes, decode_effect_command as _effect_command, decode_artifact_command as _artifact_command, decode_queue_command as _queue_command, decode_native_command as _native_command
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import queue
 import socket
 import threading
@@ -261,6 +261,12 @@ class DriverJournalService:
             return db.execute("SELECT cleanup, scope_id, document FROM resource_allocations WHERE allocation_id=?",
                               (allocation_id,)).fetchone()
 
+    def _worker_binding(self, allocation_id):
+        with self._journal._connection() as db:
+            row = db.execute('SELECT document FROM runtime_worker_bindings WHERE allocation_id=?',
+                             (allocation_id,)).fetchone()
+        return json.loads(row[0]) if row is not None else None
+
     def _require_confirmed_worker_cleanup(self, allocation_id, *, scope=None):
         self._check_grant()
         row = self._worker_allocation(allocation_id)
@@ -269,7 +275,7 @@ class DriverJournalService:
         if scope is not None:
             observation = json.loads(row[2])
             evidence = observation.get('evidence_ref')
-            if (row[1] != scope.binding.whole_scope or observation.get('provider_uid') != scope.provider_uid
+            if (row[1] != scope.binding.scope_id or observation.get('provider_uid') != scope.provider_uid
                     or observation.get('boot_id') not in (None, scope.binding.holder[1])
                     or not evidence or evidence.startswith('never-spawned:')):
                 raise DataflowError('FENCED', 'Worker cleanup has no proof of the original sender birth and scope')
@@ -298,7 +304,7 @@ class DriverJournalService:
         if self._request_shares is None:
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'This run has no request share authority')
         if (self._closed or type(binding) is not RequestSenderBinding or binding.action_id != self._action.action_id
-                or (binding.work_id is None and binding.whole_scope is None)):
+                or binding.work_id is None):
             raise DataflowError('FENCED', 'Request sender has no current action or work binding')
         lease = self._leases.get(binding.holder[0])
         if lease is None or lease.boot_id != binding.holder[1] or (admit and lease.expires_at_ms <= _now_ms()):
@@ -313,8 +319,8 @@ class DriverJournalService:
             self._action.context.record_request_sender_admission()
             shares.register_sender(binding)
 
-    def bind_worker_request_scope(self, lease, *, scope_id, plan_revision, policy_refs):
-        """Bind policy occurrences only after the driver's original K3 Assign receipt."""
+    def bind_worker_request_scope(self, lease, *, scope_id, plan_revision, policy_refs, work_id, assignment_epoch):
+        """Bind sealed policies to the registered logical work before dispatch."""
         from demiflow.execution.contracts.request_shares import RequestSenderBinding, worker_request_sender_id
 
         self._check_grant()
@@ -323,7 +329,8 @@ class DriverJournalService:
         sender = worker_request_sender_id(run_id=run.ref.run_id, quota_epoch=run.attempt,
                                            scope_id=scope_id, allocation_id=owner[0], boot_id=owner[1])
         binding = RequestSenderBinding(run.ref.run_id, run.attempt, run.fence, self._action.action_id,
-                                       sender, owner, tuple(sorted(set(policy_refs.values()))), whole_scope=scope_id)
+                                       sender, owner, tuple(sorted(set(policy_refs.values()))),
+                                       work_id=work_id, assignment_epoch=assignment_epoch, scope_id=scope_id)
         # Local process observations carry the immutable provider identity.
         # Its already-confirmed K3 registration binds that identity to the
         # Worker boot, which some providers also report in the allocation.
@@ -335,43 +342,53 @@ class DriverJournalService:
             raise DataflowError('FENCED', 'Worker request scope has no original live provider identity')
         with self._lock:
             shares = self._request_share_worker(binding, admit=True)
+            registered = self._worker_binding(owner[0])
             if (self._leases.get(owner[0]) != lease or not policy_refs
                     or not policy_refs.keys() <= self._worker_occurrences.get(owner, frozenset())):
                 raise DataflowError('FENCED', 'Worker request policies differ from its original assigned occurrences')
+            if (registered is None or not registered['business_enabled']
+                    or (registered['work_id'], registered['assignment_epoch']) != (work_id, assignment_epoch)
+                    or (registered['action_id'], registered['boot_id'], registered['fence'])
+                    != (binding.action_id, owner[1], binding.fence)):
+                raise DataflowError('FENCED', 'Worker request policy has no original registered logical work')
             expected = _WorkerRequestScope(binding, plan_revision, dict(policy_refs), provider_uid)
             existing = self._worker_request_scopes.get(owner)
-            if existing is not None:
-                if existing != expected:
-                    raise DataflowError('FENCED', 'Worker request scope changed after activation')
+            if existing == expected:
                 return
+            if existing is not None and (existing.provider_uid != provider_uid or existing.plan_revision != plan_revision
+                    or existing.binding.scope_id != scope_id or existing.binding.assignment_epoch >= assignment_epoch):
+                raise DataflowError('FENCED', 'Worker request scope changed outside the original work transition')
             self._action.context.record_request_sender_admission()
             shares.register_sender(binding)
             self._worker_request_scopes[owner] = expected
 
     def _worker_request_scope(self, event):
         scope = self._worker_request_scopes.get((event.allocation_id, event.boot_id))
-        if (scope is None or event.scope_id != scope.binding.whole_scope or event.plan_revision != scope.plan_revision
+        if (scope is None or event.work_id is None or event.scope_id != scope.binding.scope_id
+                or event.plan_revision != scope.plan_revision
                 or event.controller_epoch != scope.binding.quota_epoch):
-            raise DataflowError('FENCED', 'Worker request control has no original assigned whole scope')
+            raise DataflowError('FENCED', 'Worker request control has no original assigned work')
+        if ((event.work_id, event.assignment_epoch) != (scope.binding.work_id, scope.binding.assignment_epoch)
+                and (event.kind != 'request_share_return' or event.assignment_epoch >= scope.binding.assignment_epoch)):
+            raise DataflowError('FENCED', 'Worker request control differs from its assigned work')
         return scope
 
     def _dispatch_worker_request_share(self, event, payload):
         from demiflow.execution.contracts.request_shares import (
-            RequestShareRequest, decode_worker_request_share, encode_request_share_reply, worker_request_operation_id,
+            RequestShareRequest, decode_worker_request_share, encode_request_share_reply,
         )
 
         occurrence, command = decode_worker_request_share(event.kind, payload, bounds=self._bounds)
         with self._lock:
             scope = self._worker_request_scope(event)
             binding = scope.binding
-            if event.operation_id != worker_request_operation_id(sender_id=binding.sender_id,
-                                                                 kind=event.kind, operation_id=command.operation_id):
-                raise DataflowError('FENCED', 'Worker request control operation differs from its original sender')
             admit = type(command) is RequestShareRequest
             if admit:
                 if scope.policy_refs.get(occurrence) != command.identity.policy_ref:
                     raise DataflowError('FENCED', 'Worker request policy differs from its sealed occurrence')
                 self._check_model_admission()
+            elif (event.work_id, event.assignment_epoch) != (binding.work_id, binding.assignment_epoch):
+                binding = replace(binding, work_id=event.work_id, assignment_epoch=event.assignment_epoch)
             shares = self._request_share_worker(binding, admit=admit)
             reply = shares.dispatch_authenticated(binding, command)
         return {'result': encode_request_share_reply(reply, bounds=self._bounds) if admit else None}
@@ -404,7 +421,15 @@ class DriverJournalService:
         return self._request_shares.next_wakeup(action_id=self._action.action_id)
 
     def fence_request_share_sender(self, binding):
-        if self._request_shares is not None:
+        if self._request_shares is None:
+            return
+        with self._lock:
+            scope = self._worker_request_scopes.get(binding.holder)
+            if scope is not None:
+                if (scope.binding.sender_id != binding.sender_id or scope.binding.scope_id != binding.scope_id
+                        or scope.binding.quota_epoch != binding.quota_epoch or scope.binding.fence != binding.fence):
+                    raise DataflowError('FENCED', 'Lost request control differs from its original physical sender')
+                binding = scope.binding
             self._request_shares.fence_sender(binding)
 
     def discard_prepared_worker(self, lease):
@@ -462,6 +487,10 @@ class DriverJournalService:
         _payload_bytes(event, self._bounds)
         if event.kind not in JOURNAL_EVENT_KINDS:
             raise DataflowError("INVALID_CONTRACT", "event kind is not a journal command")
+        if event.work_id is not None or event.kind in REQUEST_SHARE_EVENTS:
+            from demiflow.execution.contracts.dataflow import thaw_record_value
+
+            self._authorize_worker_rpc(event, thaw_record_value(event.payload) if event.payload is not None else {})
         with self._lock:
             if self._closed:
                 return False
@@ -602,6 +631,45 @@ class DriverJournalService:
                                 payload_ref=None, error_code=getattr(exc, 'code', 'UNKNOWN_EFFECT'))
 
     # -- validation + fixed dispatch (H002) ---------------------------------
+    def _authorize_worker_rpc(self, event, payload):
+        lease = self._leases.get(event.allocation_id)
+        if (lease is None or lease.boot_id != event.boot_id
+                or (event.kind != 'request_share_return' and lease.expires_at_ms <= _now_ms())):
+            raise DataflowError('FENCED', 'Command has no live worker authority')
+        self._check_grant()
+        binding = self._worker_binding(event.allocation_id)
+        if (binding is None or binding['boot_id'] != event.boot_id or binding['fence'] != event.fence
+                or binding['action_id'] != self._action.action_id):
+            raise DataflowError('FENCED', 'Worker has no current original authorization')
+        if event.work_id is None:
+            if event.kind in REQUEST_SHARE_EVENTS:
+                raise DataflowError('FENCED', 'Worker request control has no original assigned work')
+            if (binding['work_id'] is not None or not binding['business_enabled']) and event.kind not in {
+                    'read_configuration', 'check_grant'}:
+                raise DataflowError('FENCED', 'Physical program loading cannot admit business journal commands')
+            return lease
+        current = (binding['work_id'], binding['assignment_epoch'])
+        source = (event.work_id, event.assignment_epoch)
+        if not binding['business_enabled'] or source != current:
+            if event.kind != 'request_share_return':
+                raise DataflowError('FENCED', 'Journal command differs from the authorized logical work')
+            self._worker_request_scope(event)
+        if event.controller_epoch != self._action.context.attempt or event.payload is None:
+            raise DataflowError('FENCED', 'Worker journal RPC has no original owner epoch or inline payload')
+        if event.kind not in REQUEST_SHARE_EVENTS:
+            try:
+                identifier(payload.get('operation_id'))
+            except RecoveryContractError:
+                raise DataflowError('INVALID_CONTRACT', 'Worker journal RPC requires its inner operation ID') from None
+        from demiflow.execution.contracts.dataflow_codec import worker_rpc_id
+
+        expected = worker_rpc_id(run_id=event.run_id, action_id=self._action.action_id,
+            attempt=event.attempt, fence=event.fence, allocation_id=event.allocation_id, boot_id=event.boot_id,
+            work_id=event.work_id, assignment_epoch=event.assignment_epoch, kind=event.kind, payload=payload)
+        if event.operation_id != expected:
+            raise DataflowError('FENCED', 'Worker journal RPC identity differs from its work or payload')
+        return lease
+
     def dispatch(self, event: WorkerEvent) -> ControlReply:
         if self._closed:
             raise DataflowError('FENCED', 'Journal service is closed')
@@ -612,26 +680,8 @@ class DriverJournalService:
         from demiflow.execution.contracts.dataflow import thaw_record_value
         payload = thaw_record_value(event.payload) if event.payload is not None else {}
         try:
-            lease = self._leases.get(event.allocation_id)
-            if (lease is None or lease.boot_id != event.boot_id
-                    or (event.kind != 'request_share_return' and lease.expires_at_ms <= _now_ms())):
-                raise DataflowError('FENCED', 'Command has no live worker authority')
-            self._check_grant()
-            with self._journal._connection() as db:
-                bound = db.execute('SELECT document FROM runtime_worker_bindings WHERE allocation_id=?',
-                                   (event.allocation_id,)).fetchone()
-            binding = json.loads(bound[0]) if bound else None
-            if binding is None or binding['boot_id'] != event.boot_id or binding['fence'] != event.fence:
-                raise DataflowError('FENCED', 'Worker has no current original authorization')
-            if binding['work_id'] is not None:
-                if ((event.work_id, event.assignment_epoch) !=
-                        (binding['work_id'], binding['assignment_epoch'])):
-                    raise DataflowError('FENCED', 'Journal command differs from the authorized logical work')
-            elif event.work_id is not None or event.assignment_epoch is not None:
-                raise DataflowError('FENCED', 'Journal command has no authorized logical work')
-            elif not binding['business_enabled']:
-                if event.kind not in {'read_configuration', 'check_grant'}:
-                    raise DataflowError('FENCED', 'Physical program loading cannot admit business journal commands')
+            lease = self._authorize_worker_rpc(event, payload)
+            inner_id = event.operation_id if event.work_id is None else payload.get('operation_id')
             if event.kind in REQUEST_SHARE_EVENTS:
                 value = self._dispatch_worker_request_share(event, payload)
             elif event.kind == "effect":
@@ -639,8 +689,8 @@ class DriverJournalService:
                 value = {"operation_id": reply.operation_id, "status": reply.status,
                          "result_ref": _ref_to_json(reply.result_ref), "receipt_ref": _ref_to_json(reply.receipt_ref)}
             elif event.kind == "reserve":
-                self.reserve(event.operation_id, payload.get("amounts", {}), lease=None)
-                value = {"operation_id": event.operation_id}
+                self.reserve(inner_id, payload.get("amounts", {}), lease=None)
+                value = {"operation_id": inner_id}
             elif event.kind == "artifact":
                 reply = self.artifact(_artifact_command(payload), lease=None)
                 value = {"operation_id": reply.operation_id, "present": reply.present, "charged_bytes": reply.charged_bytes}
@@ -654,13 +704,13 @@ class DriverJournalService:
                          "native_fact_ref": _ref_to_json(reply.native_fact_ref), "retry_after_ms": reply.retry_after_ms}
             elif event.kind == "native_request":
                 command = _native_command(payload)
-                if command.operation_id != event.operation_id:
+                if command.operation_id != inner_id:
                     raise DataflowError('INVALID_CONTRACT', 'Native command operation_id differs from its event')
                 if command.node_id not in self._worker_occurrences.get((lease.allocation_id, lease.boot_id), ()):
                     raise DataflowError('FENCED', 'Worker does not own the native request occurrence')
                 if command.operation == 'reserve':
                     reply = self._native_reserve_reply(event, command, lease=lease)
-                elif command.operation == 'resource_budget':
+                elif command.operation in {'resource_budget', 'write'}:
                     reply = self.native_request(command, lease=lease, event=event)
                 else:
                     reply = self.native_request(command, lease=lease)
@@ -671,10 +721,10 @@ class DriverJournalService:
             elif event.kind == "restrict_recovery":
                 value = self._restrict_recovery(payload.get("occurrence_id"))
             elif event.kind == "read_configuration":
-                value = self._read_configuration()
+                value = self._read_configuration(event)
             else:
                 self._check_grant()
-                value = {"operation_id": event.operation_id}
+                value = {"operation_id": inner_id}
         except DataflowError as exc:
             from demiflow.execution.contracts.dataflow_failures import failure_payload
             return ControlReply(operation_id=event.operation_id, status="error", payload=failure_payload(exc),
@@ -807,13 +857,19 @@ class DriverJournalService:
             if event is None:
                 raise DataflowError('FENCED', 'Resource budget requires an authenticated worker event')
             _lease_matches(self._action, event)
+            from demiflow.execution.contracts.dataflow import thaw_record_value
+
+            payload = thaw_record_value(event.payload) if event.payload is not None else {}
+            if (event.kind != 'native_request' or _native_command(payload) != command
+                    or (event.work_id is None and event.operation_id != command.operation_id)):
+                raise DataflowError('FENCED', 'Resource budget differs from the original authenticated command')
+            self._authorize_worker_rpc(event, payload)
             with self._lock:
                 authority = self._resource_budget
                 if (authority is None or self._closed or lease is None
                         or len(lease.partition_ids) != 1 or event.scope_id != authority.scope_id
                         or event.plan_revision != authority.plan_revision
                         or event.controller_epoch != self._action.context.attempt
-                        or event.kind != 'native_request' or event.operation_id != command.operation_id
                         or (event.allocation_id, event.boot_id) != (lease.allocation_id, lease.boot_id)
                         or self._leases.get(lease.allocation_id) != lease or lease.expires_at_ms <= _now_ms()
                         or command.node_id not in self._worker_occurrences.get((lease.allocation_id, lease.boot_id), ())):
@@ -832,6 +888,8 @@ class DriverJournalService:
         if command.operation == 'write':
             if self._graph_write is None:
                 raise DataflowError('FENCED', 'Action declares no graph writer')
+            if event is not None and event.work_id is not None and request.get('scope') == 'batch':
+                return self._graph_write.request(command, request, lease=lease, work_id=event.work_id)
             return self._graph_write.request(command, request, lease=lease)
         if command.operation == 'stream_lance':
             service = self._stream_lance
@@ -914,11 +972,21 @@ class DriverJournalService:
             self._action.action_id + '-state-recovery-restriction', fact)
         return {'occurrence_id': occurrence_id, 'recovery': 'attempt_only'}
 
-    def _read_configuration(self):
+    def _read_configuration(self, event=None):
         identity_doc = self._journal.recovery_identity()
         if identity_doc is None:
             raise DataflowError("UNKNOWN_EFFECT", "sealed configuration is unavailable")
         result = {"limits": identity_doc["limits"], "run_id": identity_doc["run_id"]}
+        if self._request_shares is not None and event is not None and event.work_id is not None:
+            with self._lock:
+                if (event.allocation_id, event.boot_id) in self._worker_request_scopes:
+                    scope = self._worker_request_scope(event)
+                    from demiflow.execution.contracts.request_shares import project_request_bindings, request_control_value
+
+                    result['request_bindings'] = request_control_value(project_request_bindings(
+                        self._request_shares.bindings, scope.binding.policy_refs))
+            if 'request_bindings' in result:
+                document(result, self._bounds.max_control_bytes)
         if self._native is not None and hasattr(self._native, 'binding'):
             from dataclasses import asdict
             result['queue_binding'] = asdict(self._native.binding)

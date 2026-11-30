@@ -306,6 +306,59 @@ class RequestBindings:
         object.__setattr__(self, 'member_pools', index)
 
 
+def project_request_bindings(bindings, policy_refs):
+    """Project selectable resources and quota facts needed by this Worker."""
+    from dataclasses import replace
+    from .recovery_contract import identity
+
+    declarations = bindings.resources
+    targets = {name for name, item in declarations.items() if item.kind == 'target'}
+    all_rules = {}
+    for policy in bindings.policies.values():
+        for rule in policy.quotas.values():
+            canonical = tuple(sorted((role, declarations[name].quota_identity) for role, name in rule.selector.items()))
+            all_rules[canonical] = rule.limit
+    policies = {}
+    selected = set()
+    required = set(targets)
+    assigned_rules = set()
+    for ref in policy_refs:
+        policy = bindings.policies[ref]
+        declared = (*policy.accounts, *policy.egresses, *policy.services)
+        senders = set()
+        for name in declared:
+            resource = declarations[name]
+            senders.update(resource.members if resource.kind == 'pool' else (name,))
+        selected.update(senders)
+        actual = senders | targets
+        actual.update(pool for name in tuple(actual) for pool in bindings.member_pools.get(name, ()))
+        names = {(declarations[name].kind, declarations[name].quota_identity): name for name in sorted(actual)}
+        rules = {}
+        for canonical, limit in all_rules.items():
+            if canonical not in assigned_rules and all(item in names for item in canonical):
+                selector = {role: names[role, value] for role, value in canonical}
+                rules[identity(['worker-request-rule', selector])] = QuotaRule(selector, limit)
+                assigned_rules.add(canonical)
+        policies[ref] = replace(policy, quotas=rules)
+        required.update((*declared, *actual))
+        required.update(name for pair in policy.allowed_pairs or () for name in pair)
+    pending = list(required)
+    while pending:
+        name = pending.pop()
+        resource = bindings.resources[name]
+        linked = set((*resource.members, *bindings.member_pools.get(name, ())))
+        linked.update(ref for pair in resource.allowed_pairs or () for ref in pair)
+        pending.extend(linked - required)
+        required.update(linked)
+    resources = {}
+    for name in sorted(required):
+        resource = bindings.resources[name]
+        if name not in selected and resource.kind in ('account', 'egress'):
+            resource = replace(resource, credential_ref=None, proxy=None)
+        resources[name] = resource
+    return RequestBindings(policies, resources, request_pool_membership(resources))
+
+
 @dataclass(frozen=True)
 class RequestIdentity:
     policy_ref: str
@@ -341,7 +394,7 @@ class RequestSenderBinding:
     policy_refs: tuple[str, ...]
     work_id: str | None = None
     assignment_epoch: int | None = None
-    whole_scope: str | None = None
+    scope_id: str | None = None
 
     def __post_init__(self):
         for name in ('run_id', 'fence', 'action_id', 'sender_id'):
@@ -354,10 +407,10 @@ class RequestSenderBinding:
         if self.work_id is not None:
             _identifier(self.work_id)
             _integer(self.assignment_epoch)
-        if self.whole_scope is not None:
-            if self.work_id is not None:
-                raise _invalid('A request sender cannot own both a whole scope and an independently assigned work')
-            _identifier(self.whole_scope)
+        if self.scope_id is not None:
+            _identifier(self.scope_id)
+            if self.work_id is None or len(self.work_id) != 64 or any(c not in '0123456789abcdef' for c in self.work_id):
+                raise _invalid('Worker request sender scope requires an authenticated work identity')
 
 
 @dataclass(frozen=True)
@@ -639,11 +692,6 @@ def worker_request_sender_id(*, run_id, quota_epoch, scope_id, allocation_id, bo
     return identity(['native-request-sender-v1', run_id, quota_epoch, scope_id, allocation_id, boot_id])
 
 
-def worker_request_operation_id(*, sender_id, kind, operation_id):
-    request_operation_sequence(operation_id)
-    return identity(['native-worker-request-control-v1', sender_id, kind, operation_id])
-
-
 def encode_worker_request_share(command, *, occurrence_id, bounds):
     if type(command) is RequestShareRequest:
         _identifier(occurrence_id)
@@ -666,12 +714,13 @@ def decode_worker_request_share(kind, payload, *, bounds):
 
 
 def _worker_request_notice(binding, quota_epoch, kind):
-    if type(binding) is not RequestSenderBinding or binding.whole_scope is None:
-        raise _invalid('Worker request share notice needs its original whole scope')
+    if type(binding) is not RequestSenderBinding or binding.scope_id is None or binding.work_id is None:
+        raise _invalid('Worker request share notice needs its original work and scope')
     if quota_epoch != binding.quota_epoch:
         raise _invalid('Worker request share notice differs from original authority epoch')
     return {'kind': kind, 'sender_id': binding.sender_id, 'run_id': binding.run_id, 'fence': binding.fence,
-            'scope_id': binding.whole_scope, 'allocation_id': binding.holder[0], 'boot_id': binding.holder[1]}
+            'scope_id': binding.scope_id, 'allocation_id': binding.holder[0], 'boot_id': binding.holder[1],
+            'work_id': binding.work_id, 'assignment_epoch': binding.assignment_epoch}
 
 
 def encode_worker_request_share_reclaim(binding, reclaim, *, bounds):
@@ -683,15 +732,20 @@ def encode_worker_request_share_reclaim(binding, reclaim, *, bounds):
     return payload
 
 
-_WORKER_REQUEST_NOTICE_IDENTITY = frozenset(('sender_id', 'run_id', 'fence', 'scope_id', 'allocation_id', 'boot_id'))
+_WORKER_REQUEST_NOTICE_IDENTITY = frozenset(('sender_id', 'run_id', 'fence', 'scope_id', 'allocation_id', 'boot_id', 'work_id'))
 
 
 def _check_worker_request_notice(payload, *, kind, fields, bounds):
-    if (not isinstance(payload, Mapping) or payload.keys() != _WORKER_REQUEST_NOTICE_IDENTITY | fields | {'kind'}
+    if (not isinstance(payload, Mapping)
+            or payload.keys() != _WORKER_REQUEST_NOTICE_IDENTITY | fields | {'kind', 'assignment_epoch'}
             or payload['kind'] != kind):
         raise _invalid('Unknown or missing Worker request share notice field')
     for name in _WORKER_REQUEST_NOTICE_IDENTITY:
         _identifier(payload[name])
+    work_id = payload['work_id']
+    if len(work_id) != 64 or any(c not in '0123456789abcdef' for c in work_id):
+        raise _invalid('Worker request share notice requires an authenticated work identity')
+    _integer(payload['assignment_epoch'])
     _bounded_document(dict(payload), bounds)
 
 
