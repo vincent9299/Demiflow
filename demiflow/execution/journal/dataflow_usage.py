@@ -32,15 +32,9 @@ def observe_prompt_usage(execution, event, payload):
     slots[key] = (event.boot_id, dict(usage))
 
 
-def publish_prompt_usage(executor, execution):
+def prompt_usage_delta(execution):
+    """Take the as-yet unpublished part of the observed counters."""
     current = getattr(execution, '_observed_prompt_usage', empty_usage())
     previous = getattr(execution, '_published_prompt_usage', empty_usage())
-    if not hasattr(executor, '_dataflow_prompt_usage'):
-        executor._dataflow_prompt_usage = empty_usage()
-    for key in current:
-        executor._dataflow_prompt_usage[key] += current[key] - previous[key]
     execution._published_prompt_usage = dict(current)
-
-
-def executor_prompt_usage(executor):
-    return dict(getattr(executor, '_dataflow_prompt_usage', empty_usage()))
+    return {key: current[key] - previous[key] for key in current}

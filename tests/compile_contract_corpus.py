@@ -705,6 +705,7 @@ def lower_case(name, context):
     """Build and lower one direct case; returns (compiled, bounds, source, plan) or raises the refusal."""
     from demiflow.execution.pipeline import checked
     from demiflow.execution.contracts.dataflow import ActionRequest
+    from demiflow.execution.executors.dataflow_api import action_execution_inputs
     from demiflow.planning.dataflow_compile import lower_action
     token = None
     try:
@@ -718,7 +719,7 @@ def lower_case(name, context):
         executor = EXECUTORS[built['executor']]() if built.get('executor') is not None else None
         request = ActionRequest(kind=built['kind'], source=source, plan=plan, arguments=built['arguments'],
                                 sink=built.get('sink'), programs=tuple(built.get('programs', ())), provider='local',
-                                action=action, executor=executor)
+                                action=action, execution=action_execution_inputs(executor))
         if built.get('report'):
             token = checked._CURRENT.set(report_for(source, plan, action_id, terminal=built.get('report_terminal', True)))
         return lower_action(request, bounds=limits), limits, source, plan
