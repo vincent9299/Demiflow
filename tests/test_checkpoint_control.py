@@ -39,6 +39,27 @@ def test_capture_keeps_original_cut_and_detaches_outer_command():
     validate_checkpoint_capture_owner(decoded, assignment=assignment, work=work, assignment_epoch=3)
 
 
+def test_capture_ack_prefix_has_closed_owner_fields_and_bounded_coordinates():
+    from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_receipt
+    command, _, work, bounds = case()
+    receipt = dict(kind='receipt', cut_id='a' * 64, capture_id=command['capture_id'],
+        work_id=work.work_id, assignment_epoch=3, commit_id='b' * 64,
+        next_prefix=dict(inputs=[], outputs=[], output_positions=[]))
+    decoded = decode_checkpoint_receipt(receipt, bounds=bounds)
+    receipt['next_prefix']['outputs'].append({'forged': True})
+    assert decoded['next_prefix']['outputs'] == ()
+    from demiflow.execution.contracts.dataflow import thaw_json
+    valid = thaw_json(decoded)
+    for invalid in ({**valid, 'extra_authority': True},
+                    {key: value for key, value in valid.items() if key != 'next_prefix'},
+                    {**valid, 'assignment_epoch': True},
+                    {**valid, 'next_prefix': dict(inputs=[], outputs=[], output_positions=[{
+                        'occurrence_id': 'terminal', 'partition_id': 'partition',
+                        'output_port': 'main', 'end_output': -1}])}):
+        with pytest.raises(DataflowError):
+            decode_checkpoint_receipt(invalid, bounds=bounds)
+
+
 @pytest.mark.parametrize('change', [
     {'deadline_ms': True}, {'deadline_ms': 0}, {'deadline_ms': 2**63},
     {'work_id': 'f' * 64}, {'assignment_epoch': 4},

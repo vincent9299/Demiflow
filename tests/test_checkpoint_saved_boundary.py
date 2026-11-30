@@ -86,11 +86,19 @@ def test_original_ack_and_recovery_recheck_saved_boundary_and_terminal_manifest(
         coordinator.observe_captured(captured)
         coordinator.contribute_saved(registration.capture_id, value, event=saved)
         sink = make_adapter(service._action, coordinator._physical, store)
+        with pytest.raises(DataflowError, match='original confirmed boundary'):
+            coordinator.confirmed_prefix(None, value.work_id)
         image = coordinator.commit(value.cut_id, sinks={SINK_ID: sink})
         assert service._journal.execution_commit(image.commit_id)['status'] == 'acked'
         assert value.local_boundary_ref in image.material_roots
         assert image.resume_work_ids == (value.work_id,)
-        assert coordinator.recover(sinks={SINK_ID: sink}) == image
+        prefix = coordinator.confirmed_prefix(image, value.work_id)
+        assert sum(item['end_output'] for item in prefix['output_positions']) == len(rows)
+        with pytest.raises(DataflowError, match='original confirmed boundary'):
+            coordinator.confirmed_prefix(replace(image), value.work_id)
+        recovered = coordinator.recover(sinks={SINK_ID: sink})
+        assert recovered == image
+        assert coordinator.confirmed_prefix(recovered, value.work_id) == prefix
 
 
 def test_actual_natural_completion_can_finish_unused_capture_but_not_replace_fixed_boundary(tmp_path):

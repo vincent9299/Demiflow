@@ -165,7 +165,7 @@ class DataflowCheckpointCoordinator:
     __slots__ = ("_action", "_physical", "_store", "_commit", "_artifacts",
                  "_participants", "_route_epoch", "_lock", "_eoi_lock", "_sequence",
                  "_pending", "_last_acked_sequence", "_source_eoi", "_operator_complete", "_closed",
-                 "_fence", "_owner_key", "residency", "native_queue_state", "_last_image", "__weakref__")
+                 "_fence", "_owner_key", "residency", "native_queue_state", "_last_image", "_last_boundary_proof", "__weakref__")
 
     def __init__(self, action: RunAction, physical: PhysicalDataflow, *, store) -> None:
         if not isinstance(action, RunAction):
@@ -213,6 +213,7 @@ class DataflowCheckpointCoordinator:
         self.residency = None
         self.native_queue_state = None
         self._last_image = None
+        self._last_boundary_proof = None
 
     # -- internal helpers -------------------------------------------------
     def _check_open(self) -> None:
@@ -252,6 +253,22 @@ class DataflowCheckpointCoordinator:
 
     def satisfied_splits(self):
         return tuple(sorted(self._operator_complete))
+
+    def confirmed_prefix(self, image, work_id):
+        """Project one work only from this coordinator's actual current ACK.
+
+        The process-local proof is installed after publication, or rebuilt by
+        recovery from the original ACK and its current material closure.
+        """
+        with self._lock:
+            self._check_open()
+            proof = self._last_boundary_proof
+            if (image is not self._last_image or proof is None
+                    or (proof.cut_id, proof.action_id, proof.sequence)
+                    != (image.cut.cut_id, self._action.action_id, image.cut.sequence)
+                    or work_id not in proof.next_prefixes):
+                raise DataflowError('FENCED', 'Checkpoint prefix has no original confirmed boundary')
+            return proof.next_prefixes[work_id]
 
     def update_residency(self, cut: CutRequest, residency) -> None:
         import copy
@@ -593,7 +610,7 @@ class DataflowCheckpointCoordinator:
             self._validate_contribution_owner(capture.request, contribution)
             if contribution.local_boundary_ref is not None:
                 from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_saved
-                from .local_capture import read_saved_boundary
+                from demiflow.execution.exchange.local_capture import read_saved_boundary
                 if event is None or decode_checkpoint_saved(event, bounds=self._physical.bounds) != contribution:
                     raise DataflowError('FENCED', 'Local contribution requires its actual saved event')
                 original, registered = self._capture_event(event)
@@ -634,7 +651,8 @@ class DataflowCheckpointCoordinator:
                 work=pending.request.work_specs[value.work_id], graph=graph, store=self._store, bounds=self._physical.bounds))
         return prove_local_boundaries(pending.local_boundaries, cut=pending.request, physical=self._physical,
             graph=graph, store=self._store, bounds=self._physical.bounds,
-            delivery_evidence=pending.captured_events, terminal_evidence=terminals, completed_evidence=completed)
+            delivery_evidence=pending.captured_events, terminal_evidence=terminals, completed_evidence=completed,
+            prior_proof=self._last_boundary_proof)
 
     def _read_boundary_completion(self, contribution):
         """Read material already authenticated by contribute_completion or the prior ACK."""
@@ -658,7 +676,7 @@ class DataflowCheckpointCoordinator:
     def _verify_confirmed_boundaries(self, image):
         from demiflow.execution.exchange.boundary_proof import prove_confirmed_local_boundaries
         from demiflow.execution.outputs.checkpoint_evidence import terminal_boundary_evidence, completed_terminal_evidence
-        from .local_capture import read_saved_boundary
+        from demiflow.execution.exchange.local_capture import read_saved_boundary
         if not any(c.local_boundary_ref is not None for c in image.contributions):
             return
         graph, boundaries, digests, terminals = self._boundary_graph(), {}, {}, {}
@@ -951,8 +969,8 @@ class DataflowCheckpointCoordinator:
             current_work = request.work_specs is not None
             if current_work:
                 self._validate_whole_candidate(pending, fresh)
-            if any(c.local_boundary_ref is not None for c in contributions):
-                self._prove_local_candidate(pending)
+            boundary_proof = (self._prove_local_candidate(pending)
+                if any(c.local_boundary_ref is not None for c in contributions) else None)
             # State images are external artifacts, but moving them out of the
             # carrier must not multiply the original whole-cut state ceiling.
             # Packed images and shared-owner aliases count their physical bytes
@@ -1075,6 +1093,7 @@ class DataflowCheckpointCoordinator:
             self.residency = pending.residency
             self.native_queue_state = native_queue_state
             self._last_image = image
+            self._last_boundary_proof = boundary_proof
             return image
 
     def _adopt_recovery_generation(self, image, expected_previous):
@@ -1275,7 +1294,7 @@ class DataflowCheckpointCoordinator:
             if carrier.get('schema') == _WHOLE_CUT_STATE_SCHEMA:
                 image, residency, native_state = self._read_whole_image(fact, carrier, sinks)
                 self._verify_whole_material(image)
-                self._verify_confirmed_boundaries(image)
+                boundary_proof = self._verify_confirmed_boundaries(image)
                 self._validate_whole_residency(image, residency, recovering=True)
                 self._verify_model_bindings(thaw_json(image.model_bindings), image.contributions)
                 if self._merge_source_vector(image.contributions) != image.source_vector:
@@ -1285,7 +1304,7 @@ class DataflowCheckpointCoordinator:
                 generation = journal.recovery_generation(self._action.action_id)
                 self._adopt_recovery_generation(image, generation['confirmed_commit_id'] if generation else None)
                 self._retire_recovered_candidate_holds(image, carrier)
-                return self._accept_recovered_image(image, residency, native_state)
+                return self._accept_recovered_image(image, residency, native_state, boundary_proof=boundary_proof)
             if carrier.get("schema") != _CUT_STATE_SCHEMA:
                 raise DataflowError("INCOMPATIBLE_HISTORY", "Unsupported cut state schema")
             cut = _cut_from_json(carrier["cut"])
@@ -1362,7 +1381,7 @@ class DataflowCheckpointCoordinator:
             if reply.present is not None or reply.charged_bytes != 0:
                 raise DataflowError('UNKNOWN_EFFECT', 'Original recovered cut hold cleanup is not confirmed')
 
-    def _accept_recovered_image(self, image, residency, native_state):
+    def _accept_recovered_image(self, image, residency, native_state, *, boundary_proof=None):
         ack_source_claims(image, action=self._action)
         self.residency = residency
         self.native_queue_state = native_state
@@ -1372,6 +1391,7 @@ class DataflowCheckpointCoordinator:
         self._sequence = max(self._sequence, image.cut.sequence)
         self._last_acked_sequence = image.cut.sequence
         self._last_image = image
+        self._last_boundary_proof = boundary_proof
         return image
 
     def _recover_historical(self, sinks) -> RecoveryImage:

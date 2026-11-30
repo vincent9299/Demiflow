@@ -137,6 +137,26 @@ def decode_checkpoint_completed(event, *, bounds):
     return ref
 
 
+def decode_checkpoint_receipt(value, *, bounds):
+    """Closed original ACK command with the exact proved next prefix.
+
+    This codec authenticates no publication. 13 supplies the prefix only after
+    the original ACK; 09 still checks the command's current capture and owner.
+    """
+    from .local_boundary import decode_checkpoint_prefix
+    _fields(value, {'kind', 'cut_id', 'capture_id', 'work_id', 'assignment_epoch',
+                    'commit_id', 'next_prefix'})
+    if value['kind'] != 'receipt':
+        raise DataflowError('INVALID_CONTRACT', 'Checkpoint ACK requires the original receipt command')
+    for name in ('cut_id', 'capture_id', 'work_id', 'commit_id'):
+        _digest(value[name])
+    _uint(value['assignment_epoch'], positive=True)
+    prefix = decode_checkpoint_prefix(value['next_prefix'], bounds=bounds)
+    from .recovery_contract import document
+    document(value, bounds.max_control_bytes)
+    return _freeze({**value, 'next_prefix': prefix})
+
+
 def decode_checkpoint_frontier_command(value, *, bounds):
     """Route a producer frontier to an already registered receiver capture.
 
