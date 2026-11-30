@@ -235,25 +235,57 @@ class DriverJournalService:
         with self._lock:
             if len(self._leases) >= self._bounds.max_partitions and lease.allocation_id not in self._leases:
                 raise DataflowError('BUDGET_EXCEEDED', 'Worker authority table exceeds bound')
+            current = self._leases.get(lease.allocation_id)
+            if (current is not None and current.expires_at_ms > lease.expires_at_ms
+                    and replace(current, expires_at_ms=lease.expires_at_ms) == lease):
+                lease = current
             with self._journal.execution_guard(self._fence) as db:
                 db.execute("""CREATE TABLE IF NOT EXISTS runtime_worker_bindings (
                     allocation_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, document TEXT NOT NULL)""")
                 previous = db.execute('SELECT revision, document FROM runtime_worker_bindings WHERE allocation_id=?',
                                       (lease.allocation_id,)).fetchone()
-                raw = json.dumps(binding, sort_keys=True, separators=(',', ':'))
-                if previous is None or previous[1] != raw:
-                    old = json.loads(previous[1]) if previous is not None else None
+                old = json.loads(previous[1]) if previous is not None else None
+                last = old.get('last_released') if old is not None else None
+                if last is not None:
+                    binding['last_released'] = last
+                    if any(binding[key] != old[key] for key in ('action_id', 'boot_id', 'fence')):
+                        raise DataflowError('FENCED', 'Released work belongs to another physical worker binding')
+                    if ((work is None and (business_enabled or program_loading))
+                            or (work is not None and assignment_epoch <= last['assignment_epoch'])):
+                        raise DataflowError('FENCED', 'New work must advance the original released assignment epoch')
+                if old != binding:
                     if old is not None and old['work_id'] is not None:
                         closing = {**old, 'business_enabled': False}
                         if binding != closing or not old['business_enabled']:
                             raise DataflowError('FENCED', 'Original work must be released before changing its authorization')
                     revision = 1 if previous is None else previous[0] + 1
+                    raw = json.dumps(binding, sort_keys=True, separators=(',', ':'))
                     db.execute('INSERT OR REPLACE INTO runtime_worker_bindings VALUES (?,?,?)',
                                (lease.allocation_id, revision, raw))
             self._leases[lease.allocation_id] = lease
             self._worker_occurrences[(lease.allocation_id, lease.boot_id)] = frozenset(occurrences)
         if self._native is not None and hasattr(self._native, 'register_worker'):
             self._native.register_worker(lease, occurrences)
+
+    def release_work(self, lease, *, work_id, assignment_epoch, completion_ref) -> None:
+        """Revoke one released logical work without retiring its physical worker."""
+        from demiflow.execution.contracts.dataflow import ArtifactRef, WorkerLease, WORK_COMPLETION_MEDIA
+
+        if (type(lease) is not WorkerLease or type(work_id) is not str or len(work_id) != 64
+                or any(char not in '0123456789abcdef' for char in work_id)
+                or type(assignment_epoch) is not int or not 0 < assignment_epoch < 2**63
+                or type(completion_ref) is not ArtifactRef or completion_ref.media_type != WORK_COMPLETION_MEDIA):
+            raise DataflowError('INVALID_CONTRACT', 'Work release requires its exact whole completion reference')
+        owner = (lease.allocation_id, lease.boot_id, work_id, assignment_epoch)
+        with self._lock:
+            current = self._leases.get(lease.allocation_id)
+            if self._closed or current is None or replace(current, expires_at_ms=lease.expires_at_ms) != lease:
+                raise DataflowError('FENCED', 'Work release has no original physical worker authority')
+            pending = any((event.allocation_id, event.boot_id, event.work_id, event.assignment_epoch) == owner
+                          for event in self._pending_payloads.values())
+            self._journal.release_work_binding(self._fence, run_id=self._action.context.ref.run_id,
+                action_id=self._action.action_id, allocation_id=lease.allocation_id, boot_id=lease.boot_id,
+                work_id=work_id, assignment_epoch=assignment_epoch, completion_ref=completion_ref, pending=pending)
 
     def retire_worker(self, lease):
         """Forget only active authority after original-provider confirmed exit."""
@@ -469,13 +501,13 @@ class DriverJournalService:
 
     def renew_worker(self, lease):
         self._check_grant()
-        old = self._leases.get(lease.allocation_id)
-        from dataclasses import replace
-        if (old is None or old.expires_at_ms <= _now_ms()
-                or lease.expires_at_ms <= old.expires_at_ms
-                or replace(lease, expires_at_ms=old.expires_at_ms) != old):
-            raise DataflowError('FENCED', 'Cannot renew expired or different worker authority')
-        self._leases[lease.allocation_id] = lease
+        with self._lock:
+            old = self._leases.get(lease.allocation_id)
+            if (old is None or old.expires_at_ms <= _now_ms()
+                    or lease.expires_at_ms <= old.expires_at_ms
+                    or replace(lease, expires_at_ms=old.expires_at_ms) != old):
+                raise DataflowError('FENCED', 'Cannot renew expired or different worker authority')
+            self._leases[lease.allocation_id] = lease
 
     # -- admission / completion (H066-H068) ---------------------------------
     def submit(self, event: WorkerEvent) -> bool:
@@ -485,13 +517,16 @@ class DriverJournalService:
         _payload_bytes(event, self._bounds)
         if event.kind not in JOURNAL_EVENT_KINDS:
             raise DataflowError("INVALID_CONTRACT", "event kind is not a journal command")
+        payload = None
         if event.work_id is not None or event.kind in REQUEST_SHARE_EVENTS or event.kind == 'artifact':
             from demiflow.execution.contracts.dataflow import thaw_record_value
 
-            self._authorize_worker_rpc(event, thaw_record_value(event.payload) if event.payload is not None else {})
+            payload = thaw_record_value(event.payload) if event.payload is not None else {}
         with self._lock:
             if self._closed:
                 return False
+            if payload is not None:
+                self._authorize_worker_rpc(event, payload)
             if event.kind in REQUEST_SHARE_EVENTS:
                 self._worker_request_scope(event)
             prior = self._pending_payloads.get(event.operation_id)

@@ -323,6 +323,9 @@ class RunJournal:
           CREATE INDEX IF NOT EXISTS runtime_artifacts_reference_commit ON runtime_artifacts(reference_commit_id);
           CREATE INDEX IF NOT EXISTS artifact_owner_operation ON artifact_owner(operation_id);
           CREATE INDEX IF NOT EXISTS artifact_owner_owner ON artifact_owner(owner);
+          CREATE INDEX IF NOT EXISTS artifact_owner_worker_origin ON artifact_owner(worker_origin) WHERE worker_origin IS NOT NULL;
+          CREATE INDEX IF NOT EXISTS artifact_staging_worker_origin ON runtime_dataflow_staging(worker_origin, reservation_id) WHERE worker_origin IS NOT NULL;
+          CREATE INDEX IF NOT EXISTS artifact_closure_worker_origin ON runtime_artifact_closures(worker_origin, status) WHERE worker_origin IS NOT NULL;
           CREATE TRIGGER IF NOT EXISTS runtime_artifact_added AFTER INSERT ON runtime_artifacts BEGIN
             UPDATE runtime_storage SET items=items+1,bytes=bytes+NEW.bytes,object_bytes=object_bytes+CASE WHEN NEW.path LIKE 'materializations/@objects-%' THEN NEW.bytes ELSE 0 END WHERE singleton=1;
           END;
@@ -929,6 +932,73 @@ class RunJournal:
             return identifier(ref.digest), identifier(ref.store_id), identifier(ref.key)
         except (AttributeError, RecoveryContractError):
             raise RecoveryContractError('Invalid artifact reference identity')
+
+    def release_work_binding(self, fence, *, run_id, action_id, allocation_id, boot_id,
+                             work_id, assignment_epoch, completion_ref, pending):
+        """Clear the original work after control and material ownership have drained."""
+        from dataclasses import asdict
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        from demiflow.execution.contracts.recovery_contract import document, identity
+
+        completion = asdict(completion_ref)
+        released = {'work_id': work_id, 'assignment_epoch': assignment_epoch, 'completion_ref': completion}
+        with self.execution_guard(fence) as db:
+            row = db.execute('SELECT revision,document FROM runtime_worker_bindings WHERE allocation_id=?',
+                             (allocation_id,)).fetchone()
+            binding = json.loads(row[1]) if row is not None else None
+            if (binding is None or (binding['action_id'], binding['boot_id'], binding['fence'])
+                    != (action_id, boot_id, fence)):
+                raise DataflowError('FENCED', 'Work release differs from its original worker birth')
+            prior = binding.get('last_released')
+            if prior is not None and (prior['work_id'], prior['assignment_epoch']) == (work_id, assignment_epoch):
+                if prior != released:
+                    raise DataflowError('FENCED', 'Released work completion reference changed')
+                return
+            if (binding['work_id'], binding['assignment_epoch']) != (work_id, assignment_epoch):
+                raise DataflowError('FENCED', 'Work release differs from its current original assignment')
+            if binding['business_enabled'] or binding['program_loading']:
+                raise DataflowError('FENCED', 'Work must enter material cleanup before release')
+            if pending:
+                raise DataflowError('CAPACITY_PENDING', 'Work still owns an original journal RPC', retryable=True)
+
+            origin = json.dumps((allocation_id, boot_id, work_id, assignment_epoch), separators=(',', ':'))
+            owner = identity(['work-completion-owner-v1', run_id, action_id, allocation_id, boot_id,
+                              work_id, assignment_epoch])
+            root = document(completion).decode()
+            producer_operation = identity(['retain_closure', completion, owner, None])
+            release_operation = identity(['release_closure', completion, owner, None])
+            producer = db.execute(
+                'SELECT members_digest,member_count FROM runtime_artifact_closures '
+                "WHERE operation_id=? AND root_document=? AND owner=? AND worker_origin=? "
+                "AND status='released' AND release_operation_id=? "
+                'AND NOT EXISTS (SELECT 1 FROM runtime_artifact_closure_members WHERE operation_id=?)',
+                (producer_operation, root, owner, origin, release_operation, producer_operation)).fetchone()
+            if producer is None:
+                raise DataflowError('FENCED', 'Work has no exact released producer completion closure')
+            digest, store_id, key = self._artifact_ref_key(completion_ref)
+            if not db.execute(
+                    'SELECT 1 FROM runtime_artifact_closures c WHERE c.store_id=? AND c.digest=? AND c.key=? '
+                    "AND c.root_document=? AND c.worker_origin IS NULL AND c.status='complete' "
+                    'AND c.members_digest=? AND c.member_count=? AND c.member_count > 0 '
+                    'AND (SELECT count(*) FROM runtime_artifact_closure_members WHERE operation_id=c.operation_id) '
+                    '= c.member_count',
+                    (store_id, digest, key, root, *producer)).fetchone():
+                raise DataflowError('FENCED', 'Work completion has no live driver handoff')
+            if db.execute(
+                    'SELECT 1 FROM runtime_dataflow_staging s WHERE s.worker_origin=? AND NOT EXISTS '
+                    '(SELECT 1 FROM runtime_dataflow_settlements d WHERE d.reservation_id=s.reservation_id)',
+                    (origin,)).fetchone():
+                raise DataflowError('CAPACITY_PENDING', 'Work still owns unsettled artifact staging', retryable=True)
+            if db.execute('SELECT 1 FROM artifact_owner WHERE worker_origin=? AND direct=1', (origin,)).fetchone():
+                raise DataflowError('CAPACITY_PENDING', 'Work still owns a direct artifact pin', retryable=True)
+            if db.execute("SELECT 1 FROM runtime_artifact_closures WHERE worker_origin=? AND status!='released'",
+                          (origin,)).fetchone():
+                raise DataflowError('CAPACITY_PENDING', 'Work still owns an artifact closure', retryable=True)
+
+            binding.update(work_id=None, assignment_epoch=None, last_released=released)
+            raw = json.dumps(binding, sort_keys=True, separators=(',', ':'))
+            db.execute('UPDATE runtime_worker_bindings SET revision=?,document=? WHERE allocation_id=?',
+                       (row[0] + 1, raw, allocation_id))
 
     @staticmethod
     def _artifact_worker_origin(db, binding, *, cleanup=False, program_scratch=False):
