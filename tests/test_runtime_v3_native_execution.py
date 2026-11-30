@@ -141,19 +141,26 @@ def test_prompt_partial_checkpoint_resume_does_not_resend(tmp_path, native_serve
             'enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'item'},
             output='answer', concurrency=1, max_requests=8,
             options={'max_response_bytes': 65536, 'max_event_bytes': 65536})
-    pump = DataflowExecution.pump
-    def interrupt(execution, **kwargs):
-        result = pump(execution, **kwargs)
-        if execution._restore_image is not None and not execution._restore_image.cut.final:
+    resume = DataflowExecution._resume_workers
+    advance = DataflowExecution._advance_after_publication
+    def keep_paused(execution, *, publishing=False):
+        # Exercise a known cut, with the next paid request still unadmitted.
+        if not publishing:
+            resume(execution)
+    def interrupt(execution, image):
+        if not image.cut.final:
             raise Interrupted()
-        return result
+        return advance(execution, image)
     with pytest.raises(Interrupted):
         with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 2}) as run, data.local_execution():
             ref = run.ref
             with monkeypatch.context() as patch:
-                patch.setattr(DataflowExecution, 'pump', interrupt)
+                patch.setattr(DataflowExecution, '_resume_workers', keep_paused)
+                patch.setattr(DataflowExecution, '_advance_after_publication', interrupt)
                 pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert 0 < len(native_server) < 8
+    with run.journal._connection() as db:
+        assert db.execute('SELECT count(*) FROM calls WHERE response_json IS NULL').fetchone() == (0,)
     with RunContext.resume(ref) as run, data.local_execution():
         assert pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'item': str(i), 'answer': 'ok'} for i in range(8)]
         with run.journal._connection() as db:
