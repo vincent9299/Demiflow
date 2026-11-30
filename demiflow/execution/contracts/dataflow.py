@@ -952,6 +952,7 @@ class ResidencyPlan:
     consumer_reserved_slots: int
     required_spill_bytes: int
     execution_progress: Mapping[str, Mapping[str, int]] = field(default_factory=dict)
+    execution_group_progress: Mapping[str, Mapping[str, int]] = field(default_factory=dict)
 
     def __post_init__(self):
         groups = _tuple(self.simultaneous_groups, "ResidencyPlan.simultaneous_groups", lambda v, l: _str_tuple(v, l))
@@ -960,6 +961,7 @@ class ResidencyPlan:
         _int(self.consumer_reserved_slots, "ResidencyPlan.consumer_reserved_slots")
         _int(self.required_spill_bytes, "ResidencyPlan.required_spill_bytes")
         object.__setattr__(self, 'execution_progress', freeze_execution_progress(self.execution_progress))
+        object.__setattr__(self, 'execution_group_progress', freeze_execution_progress(self.execution_group_progress))
 
 
 @dataclass(frozen=True)
@@ -1014,7 +1016,8 @@ class PhysicalDataflow:
         object.__setattr__(self, "exchanges", _tuple(self.exchanges, "PhysicalDataflow.exchanges", lambda v, l: _is_exchange(v, l)))
         if not isinstance(self.residency, ResidencyPlan):
             raise _err("PhysicalDataflow.residency must be a ResidencyPlan")
-        if self.residency.execution_progress and self.schema != 'demiflow.physical_dataflow.v5':
+        if ((self.residency.execution_progress or self.residency.execution_group_progress)
+                and self.schema != 'demiflow.physical_dataflow.v5'):
             raise _err('Execution progress requires the current physical schema')
         object.__setattr__(self, "scopes", _tuple(self.scopes, "PhysicalDataflow.scopes", lambda v, l: _is_scope(v, l)))
         object.__setattr__(self, "sources", _tuple(self.sources, "PhysicalDataflow.sources", lambda v, l: _is_snapshot(v, l)))

@@ -601,8 +601,8 @@ _V4_FIELDS = {
 
 def _wire_fields(type_name, payload):
     original = _WIRE_TYPES[type_name][1]
-    if type_name == 'ResidencyPlan' and payload.get('execution_progress'):
-        return (*original, ('execution_progress', _JMM))
+    if type_name == 'ResidencyPlan' and (payload.get('execution_progress') or payload.get('execution_group_progress')):
+        return (*original, ('execution_progress', _JMM), ('execution_group_progress', _JMM))
     if type_name == 'PhysicalDataflow' and payload.get('schema') == 'demiflow.physical_dataflow.v5':
         return (('schema', ('lit', 'demiflow.physical_dataflow.v5')), *original[1:],
                 ('jobs', _dtos('FitJobStage')), ('value_edges', _dtos('ValueEdge')), ('chunk_policies', _JM))
@@ -637,7 +637,7 @@ def _wire_fields(type_name, payload):
 
 
 def _frame_schema(type_name, payload):
-    if (type_name == 'ResidencyPlan' and payload.get('execution_progress')
+    if (type_name == 'ResidencyPlan' and (payload.get('execution_progress') or payload.get('execution_group_progress'))
             or type_name == 'PhysicalDataflow' and payload.get('schema') == 'demiflow.physical_dataflow.v5'):
         return 'demiflow.runtime_wire.v5'
     if (type_name == 'ReadyWork' and 'work' in payload
@@ -1278,8 +1278,8 @@ def _identity_project(value):
                      and not value.jobs and value.schema != 'demiflow.physical_dataflow.v5')
             and not (isinstance(value, PhysicalDataflow) and field.name == 'chunk_policies'
                      and value.schema != 'demiflow.physical_dataflow.v5')
-            and not (isinstance(value, ResidencyPlan) and field.name == 'execution_progress'
-                     and not value.execution_progress)
+            and not (isinstance(value, ResidencyPlan) and field.name in {'execution_progress', 'execution_group_progress'}
+                     and not value.execution_progress and not value.execution_group_progress)
             and not (isinstance(value, Record) and field.name == "block_partition"
                      and value.block_partition is None)
         }

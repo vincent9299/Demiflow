@@ -11,7 +11,7 @@ from types import MappingProxyType
 from typing import Protocol
 
 from .dataflow_errors import DataflowError
-from .recovery_contract import RecoveryContractError, document, identifier
+from .recovery_contract import RecoveryContractError, document, identifier, identity
 from .request_shares import ShareWait
 
 _MAX_INT = 2**63 - 1
@@ -188,6 +188,17 @@ class ExecutionShareReclaim:
         object.__setattr__(self, 'dimensions', ('concurrency',))
 
 
+@dataclass(frozen=True)
+class ExecutionShareWakeup:
+    """Retry the original waiting control operation; this notice grants nothing."""
+    quota_epoch: int
+    operation_id: str
+
+    def __post_init__(self):
+        _integer(self.quota_epoch)
+        _sequence(self.operation_id)
+
+
 class ExecutionSlots(Protocol):
     """Worker-owned local admission over existing replica and granted shared slots."""
 
@@ -243,9 +254,20 @@ def freeze_execution_progress(value):
     return MappingProxyType(result)
 
 
+def execution_cohort_id(stage_ids):
+    """Name one original residency cohort by its unordered sealed stage members."""
+    if type(stage_ids) not in (tuple, list) or not 0 < len(stage_ids) <= _MAX_MEMBERS:
+        raise _invalid('cohort needs a bounded nonempty stage list')
+    if any(type(stage) is not str or re.fullmatch(r'[A-Za-z0-9_.:\-]{1,128}', stage) is None
+           for stage in stage_ids) or len(set(stage_ids)) != len(stage_ids):
+        raise _invalid('cohort stages must be valid and unique')
+    return identity(['execution-cohort-v1', sorted(stage_ids)])
+
+
 _COMMANDS = {'execution_share_request': ExecutionShareRequest,
              'execution_share_return': ExecutionShareReturn,
-             'execution_demand': ExecutionDemand, 'share_reclaim': ExecutionShareReclaim}
+             'execution_demand': ExecutionDemand, 'share_reclaim': ExecutionShareReclaim,
+             'execution_share_wakeup': ExecutionShareWakeup}
 
 
 def _plain(value):

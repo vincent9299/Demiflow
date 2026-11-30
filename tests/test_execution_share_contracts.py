@@ -9,9 +9,9 @@ from demiflow.execution.contracts.dataflow_codec import compute_physical_digest,
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.execution_shares import (
     ExecutionDemand, ExecutionGrant, ExecutionLimits, ExecutionShareReclaim,
-    ExecutionShareRequest, ExecutionShareReturn, WorkerBinding,
+    ExecutionShareRequest, ExecutionShareReturn, ExecutionShareWakeup, WorkerBinding,
     decode_execution_share_payload, decode_execution_share_reply,
-    encode_execution_share_payload, encode_execution_share_reply,
+    encode_execution_share_payload, encode_execution_share_reply, execution_cohort_id,
 )
 from demiflow.execution.contracts.request_shares import ShareWait
 from test_runtime_v3_c import bounds, make, sha
@@ -44,6 +44,7 @@ def test_compilation_borrows_frozen_ids_and_preserves_alias_replay():
     ('execution_share_return', ExecutionShareReturn('1', 1, '2', 3)),
     ('execution_demand', ExecutionDemand(3, 'node', 4, 'output_blocked', 0)),
     ('share_reclaim', ExecutionShareReclaim(3, '1')),
+    ('execution_share_wakeup', ExecutionShareWakeup(3, '1')),
 ])
 def test_execution_control_is_closed_and_byte_bounded(kind, value):
     payload = encode_execution_share_payload(value, bounds=bounds())
@@ -107,6 +108,27 @@ def test_execution_progress_changes_plan_identity_without_reinterpreting_old_pla
         replace(old, residency=progress)
     with pytest.raises(DataflowError, match='D14'):
         replace(current, chunk_policies={'domain': {'fake': True}})
+
+
+def test_group_progress_preserves_alternative_scalar_consumers():
+    # A generator and either scalar B or C need two shared slots, not three.
+    # This is a proof carrier; 04 must prove the frontier and 07 owns admission.
+    key = execution_cohort_id(('generator', 'scalar-b', 'scalar-c'))
+    assert key == execution_cohort_id(('scalar-c', 'generator', 'scalar-b'))
+    for invalid in ((), ('stage', 'stage'), (True,)):
+        with pytest.raises(DataflowError):
+            execution_cohort_id(invalid)
+    old = make('PhysicalDataflow')
+    proof = replace(old.residency,
+                    execution_progress={key: {'a': 1, 'b': 1, 'c': 1}},
+                    execution_group_progress={key: {'group': 2}})
+    value = replace(old, schema='demiflow.physical_dataflow.v5', residency=proof)
+    raw = encode_wire(value, type_name='PhysicalDataflow', bounds=bounds())
+    restored = decode_wire(raw, type_name='PhysicalDataflow', bounds=bounds())
+    assert restored.residency.execution_group_progress[key]['group'] == 2
+    assert sum(restored.residency.execution_progress[key].values()) == 3
+    assert compute_physical_digest(value) != compute_physical_digest(replace(value,
+        residency=replace(proof, execution_group_progress={key: {'group': 3}})))
 
 
 def test_old_request_return_and_new_execution_events_keep_distinct_shapes():
