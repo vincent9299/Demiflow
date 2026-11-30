@@ -137,3 +137,56 @@ def test_post_publication_pause_only_targets_live_work():
     execution._pause_active_workers()
     assert execution._idle == {'old'}
     assert sent == [('live', {'kind': 'pause'})]
+
+
+def test_one_worker_recovers_after_acknowledged_producer_stop_without_restarting_it(tmp_path, monkeypatch):
+    from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
+    from demiflow.execution.storage.state_artifacts import StateArtifacts
+    from test_runtime_v3_public_budgets import _require_separate_stages
+
+    _require_separate_stages(monkeypatch)
+    retire, prepare = DataflowExecution._retire_phase, DataflowExecution._prepare_launch
+    original = {}
+    activated = []
+
+    def pipeline():
+        return data.range(1000).limit(2).map(lambda row: row).take_all(max_rows=16, max_bytes=65536)
+
+    def interrupt_after_stopped_wave(execution, image):
+        for _, partition in execution._exchange._output_stops:
+            stage = next(item for item in execution._physical.stages if partition in item.partitions)
+            work_id = compute_whole_work_id(execution._action.action_id, execution._physical.plan_revision,
+                                            stage.stage_id, partition)
+            if work_id in image.completed_work:
+                assert execution._action.context.journal.execution_commit(image.commit_id)['status'] == 'acked'
+                original.update(work=work_id, ref=image.completed_work[work_id], commit_id=image.commit_id)
+                raise InterruptedAfterAcknowledgement()
+        return retire(execution, image)
+
+    def prepare_unfinished(execution, lease, stage):
+        for partition in lease.partition_ids:
+            work_id = compute_whole_work_id(execution._action.action_id, execution._physical.plan_revision,
+                                            stage.stage_id, partition)
+            assert work_id != original['work']
+            activated.append(work_id)
+        return prepare(execution, lease, stage)
+
+    limits = {'timeout_s': 65, 'checkpoint_rows': 4, 'checkpoint_unconfirmed_rows': 4,
+              'checkpoint_interval_ms': 60000}
+    with pytest.raises(InterruptedAfterAcknowledgement):
+        with RunContext.start(tmp_path / 'run', limits=limits) as run, \
+                data.local_execution(workers=1, worker_mode='thread'):
+            ref = run.ref
+            with monkeypatch.context() as patch:
+                patch.setattr(DataflowExecution, '_retire_phase', interrupt_after_stopped_wave)
+                pipeline()
+
+    with RunContext.resume(ref) as run, data.local_execution(workers=1, worker_mode='thread'):
+        before = run.journal.execution_commits('action-1')
+        assert before[-1]['commit_id'] == original['commit_id']
+        monkeypatch.setattr(DataflowExecution, '_prepare_launch', prepare_unfinished)
+        assert pipeline() == [{'id': 0}, {'id': 1}]
+        facts = run.journal.execution_commits('action-1')
+        assert activated and facts[:len(before)] == before and facts[-1]['status'] == 'acked'
+        saved = StateArtifacts(run).read(facts[-1]['prepared']['state']['dataflow-cut-v3'])['image']['payload']
+        assert saved['cut']['final'] and saved['completed_work'][original['work']]['digest'] == original['ref'].digest

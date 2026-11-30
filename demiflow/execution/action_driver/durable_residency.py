@@ -11,7 +11,7 @@ from demiflow.execution.scheduler.residency import partition_phases, choose_dura
 
 
 class DurableResidency:
-    def __init__(self, physical, graph, exchange, *, bounds, prior, image):
+    def __init__(self, physical, graph, exchange, *, bounds, prior, image, restore_outputs=None):
         self._bounds = bounds
         self._physical = physical
         self._sources = frozenset(graph.sources)
@@ -37,6 +37,7 @@ class DurableResidency:
             active = member_partitions(physical, prior, 'active')
             self.visited = member_partitions(physical, prior, 'visited') | active
             self.completed = member_partitions(physical, prior, 'completed')
+            self.completed.update(self._confirmed_partitions(image))
             if prior['phase_complete']:
                 candidate = self.completed | active
                 if candidate == self.all_partitions:
@@ -46,13 +47,28 @@ class DurableResidency:
                     self.epoch = image.cut.sequence
                     self.active_index = next(i for i, g in enumerate(self.partition_groups)
                                              if set(g) == active)
+                    if restore_outputs is not None:
+                        restore_outputs()
                     return
                 self.completed = candidate
             self.epoch = image.cut.sequence
+        if restore_outputs is not None:
+            restore_outputs()
         self.active_index = choose_durable_phase(self._physical, self.groups, self.partition_groups,
             completed=self.completed, value_inputs=self._value_inputs, sources=self._sources,
             finite_seals=self._exchange.finite_seals, edge_eoi=self._exchange.edge_eoi,
             waiting_for=self._parked_work_ready)
+
+    def _confirmed_partitions(self, image):
+        confirmed = getattr(image, 'completed_work', {})
+        if not confirmed:
+            return set()
+        from demiflow.execution.contracts.dataflow_codec import compute_participant_id
+
+        owners = {compute_participant_id(stage.stage_id, p): p for stage in self._physical.stages
+                  for p in stage.partitions}
+        return {owners[item.participant_id] for item in image.contributions
+                if item.completion_ref is not None and confirmed.get(item.work_id) == item.completion_ref}
 
     def _parked_work_ready(self, partitions):
         return self._exchange.parked_work_ready(partitions, self._physical.exchanges)
@@ -83,7 +99,8 @@ class DurableResidency:
         from demiflow.execution.checkpoint.residency import durable_metadata
         return durable_metadata(self._physical, schema=self.schema, epoch=self.epoch,
             active_stages=self.groups[self.active_index], active_partitions=self.partition_groups[self.active_index],
-            visited=self.visited, completed=self.completed, phase_done=phase_done,
+            visited=self.visited, completed=self.completed - set(self.partition_groups[self.active_index]),
+            phase_done=phase_done,
             finite_seals=self._exchange.finite_seals, satisfied_splits=satisfied_splits,
             deliveries=self._exchange.parked_snapshot(), edge_eoi=self._exchange.edge_eoi,
             satisfied_inputs=self._exchange.satisfied_inputs, bounds=self._bounds)
@@ -91,6 +108,7 @@ class DurableResidency:
 
     def committed(self, image, phase_done, *, residency):
         self.visited.update(self.partition_groups[self.active_index])
+        self.completed.update(self._confirmed_partitions(image))
         if phase_done:
             self.completed.update(self.partition_groups[self.active_index])
         self._exchange.committed_parked(deliveries=residency['deliveries'], completed_producers=self.completed)

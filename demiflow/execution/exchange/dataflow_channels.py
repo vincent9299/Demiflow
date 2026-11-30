@@ -43,6 +43,7 @@ _STATE_KEYS = frozenset({
     "routing_ordinal", "readers", "eoi", "tombstone", "buffer_bytes", "resident_bytes",
     "lease_bytes", "leases", "buffer_segment", "seal_ref",
 })
+_STATE_OPTIONAL_KEYS = frozenset({"completions", "stopped"})
 _DELIVERY_KEYS = frozenset({
     "delivery_id", "producer_partition", "target_partition", "edge_id", "record_id",
     "sequence", "route_epoch", "route_sequence", "ref",
@@ -579,7 +580,7 @@ def _read_verified_json(ref, *, store, media_type, max_bytes):
 
 
 def _validate_completion_state(doc, spec, bounds):
-    if (type(doc) is not dict or set(doc) - {"completions"} != _STATE_KEYS or doc["schema"] != _STATE_SCHEMA
+    if (type(doc) is not dict or set(doc) - _STATE_OPTIONAL_KEYS != _STATE_KEYS or doc["schema"] != _STATE_SCHEMA
             or (doc["channel_id"], doc["edge_id"], doc["mode"], doc["routing"])
             != (spec.channel_id, spec.edge_id, spec.mode, spec.routing)):
         _fail("CORRUPT_ARTIFACT", "saved completion belongs to a different channel spec")
@@ -595,6 +596,10 @@ def _validate_completion_state(doc, spec, bounds):
     if (type(eoi) is not list or any(type(part) is not str for part in eoi)
             or eoi != sorted(set(eoi)) or set(eoi) - set(spec.producer_partitions)):
         _fail("CORRUPT_ARTIFACT", "channel completion contains foreign EOI members")
+    if "stopped" in doc:
+        stops = doc["stopped"]
+        if type(stops) is not list or len(stops) != 1 or stops[0] not in spec.producer_partitions:
+            _fail("CORRUPT_ARTIFACT", "channel completion contains a foreign stopped producer")
     readers = doc["readers"]
     if type(readers) is not dict or set(readers) != set(spec.consumer_partitions):
         _fail("CORRUPT_ARTIFACT", "channel completion differs from the sealed reader set")
@@ -786,14 +791,14 @@ def _channel_evidence_state(value, media_type):
         state = value["channel_state"]
     elif media_type == STATE_MEDIA_TYPE:
         state_keys = _STATE_KEYS | {"cut_id", "plan_revision"}
-        if (set(value) - {"completions"} not in (state_keys, state_keys | _FRONTIER_KEYS | {"work_id"})
+        if (set(value) - _STATE_OPTIONAL_KEYS not in (state_keys, state_keys | _FRONTIER_KEYS | {"work_id"})
                 or not _is_digest(value["cut_id"]) or not _bounded_integer(value["plan_revision"])
                 or "work_id" in value and not _is_digest(value["work_id"])):
             _fail("CORRUPT_ARTIFACT", "artifact is not a recognized channel cut state")
-        state = {key: value[key] for key in _STATE_KEYS | {"completions"} if key in value}
+        state = {key: value[key] for key in _STATE_KEYS | _STATE_OPTIONAL_KEYS if key in value}
     else:
         _fail("CORRUPT_ARTIFACT", "artifact media does not carry channel evidence")
-    if type(state) is not dict or set(state) - {"completions"} != _STATE_KEYS or state["schema"] != _STATE_SCHEMA:
+    if type(state) is not dict or set(state) - _STATE_OPTIONAL_KEYS != _STATE_KEYS or state["schema"] != _STATE_SCHEMA:
         _fail("CORRUPT_ARTIFACT", "artifact has an invalid channel state")
     return state
 
@@ -856,6 +861,11 @@ def read_completion_frontiers(completion, *, physical, store, bounds):
             _fail("CAPACITY_PENDING", "whole completion is missing authenticated input EOI or closure")
         if output_owned and completion.completion_reason == "source_exhausted" and not doc["emitted_eoi"]:
             _fail("CAPACITY_PENDING", "whole completion is missing its original output EOI")
+        stopped = state.get("stopped", [])
+        if (stopped and (not output_owned or stopped != [partition] or doc["emitted_eoi"]
+                         or completion.completion_reason != "terminal_satisfied")
+                or output_owned and not doc["emitted_eoi"] and not stopped):
+            _fail("CORRUPT_ARTIFACT", "whole completion lacks its original output tail")
         finite = channel_producer_completions(state)
         if bool(finite) != (spec.mode == "finite_sealed" and output_owned and bool(doc["emitted_eoi"])):
             _fail("CORRUPT_ARTIFACT", "finite output EOI and its original producer evidence must agree")
@@ -882,6 +892,29 @@ def read_completion_frontiers(completion, *, physical, store, bounds):
     if docs and observed_totals != {(buffer_bytes, lease_bytes)}:
         _fail("CORRUPT_ARTIFACT", "whole completion does not conserve the shared channel ledger")
     return docs
+
+
+def read_cut_output_stops(contribution, *, partition, physical, store, bounds, material_roots):
+    """Read verified stopped output tails from this original ordinary cut owner."""
+    stopped = []
+    available = min(bounds.max_control_bytes, bounds.max_state_bytes)
+    for spec in physical.exchanges:
+        if partition not in spec.producer_partitions or spec.channel_id not in contribution.channels:
+            continue
+        ref = _ref_from_doc(dict(contribution.channels[spec.channel_id]))
+        if ref not in material_roots:
+            _fail("CORRUPT_ARTIFACT", "Original cut does not protect the stopped output evidence")
+        value = _read_verified_json(ref, store=store, media_type=STATE_MEDIA_TYPE, max_bytes=available)
+        state = _channel_evidence_state(value, STATE_MEDIA_TYPE)
+        _validate_completion_state(state, spec, bounds)
+        if (value["cut_id"], value["plan_revision"]) != (contribution.cut_id, physical.plan_revision):
+            _fail("FENCED", "Stopped output channel differs from the original cut")
+        if "stopped" in state:
+            if state["stopped"] != [partition]:
+                _fail("FENCED", "Stopped output differs from the original producer")
+            stopped.append(spec.channel_id)
+        available -= ref.size_bytes
+    return tuple(stopped)
 
 
 def bind_completion_channels(completion, *, cut, physical, store, bounds):

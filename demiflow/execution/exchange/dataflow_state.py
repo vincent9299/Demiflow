@@ -142,6 +142,7 @@ class ChannelSetState:
                 "tombstone": None,
                 "published": {},
                 "completions": {},
+                "stopped": set(),
             }
             # One credit window per connection; the byte window is clamped to
             # the shared resident budget so a default row count can never
@@ -372,6 +373,14 @@ class ChannelSetState:
         with self._lock:
             return tuple(sorted(self._channel(channel_id)["eoi"]))
 
+    def mark_output_stopped(self, channel_id, partition_id):
+        """Record the original producer's stopped tail independently from EOF."""
+        with self._lock:
+            channel = self._channel(channel_id)
+            if partition_id not in channel["spec"].producer_partitions:
+                raise DataflowError("FENCED", "Stopped output belongs to another producer")
+            channel["stopped"].add(partition_id)
+
     def register_completion(self, channel_id, completion):
         with self._lock:
             channel = self._channel(channel_id)
@@ -431,6 +440,7 @@ class ChannelSetState:
                 reader["bytes_left"] = saved["bytes_left"]
                 reader["tombstone"] = saved["tombstone"]
             channel["eoi"] = {partition: True for partition in doc["eoi"]}
+            channel["stopped"] = set(doc.get("stopped", ()))
             channel["tombstone"] = doc["tombstone"]
             for lease_doc in doc["leases"]:
                 lease = CreditLease(operation_id=lease_doc["operation_id"],
@@ -464,6 +474,7 @@ class ChannelSetState:
                 "routing_ordinal": ordinal,
                 "readers": readers,
                 "eoi": sorted(channel["eoi"]),
+                **({"stopped": sorted(channel["stopped"])} if channel["stopped"] else {}),
                 "tombstone": channel["tombstone"],
                 "buffer_bytes": channel["buffer_bytes"],
                 "resident_bytes": self._resident_bytes,

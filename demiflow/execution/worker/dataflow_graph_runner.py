@@ -1683,6 +1683,7 @@ class WorkerGraphRunner:
             # closed edge can never receive another output from this runner.
             self._send('eoi', {'scope': 'output_stopped', 'edge_id': edge_id,
                                'producer_partition': self.partition})
+            self.e._channels.mark_output_stopped(self._exchange[edge_id].channel_id, self.partition)
             self._reported_output_stops.add(edge_id)
         if all(e.edge_id in self._closed_outputs for e in self._outgoing[producer]):
             for split in self.e.assignment.source_splits:

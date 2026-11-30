@@ -928,7 +928,8 @@ class DataflowExecution:
         # promise phased residency then leave an unstarted participant forever
         # pending. Check before native acquisition or any business activation.
         self._configure_phases()
-        self._restore_completed_channels()
+        if self._durable_residency is None:
+            self._restore_completed_channels()
         if self._acquisition is not None:
             self._acquisition.start(recovery_image=self._restore_image,
                                     residency=self._checkpoint.residency,
@@ -968,7 +969,8 @@ class DataflowExecution:
             if prior is not None:
                 self._exchange.restore_finite(prior['finite_seals'])
             self._durable_residency = DurableResidency(self._physical, self._graph, self._exchange,
-                bounds=self._bounds, prior=prior, image=self._restore_image)
+                bounds=self._bounds, prior=prior, image=self._restore_image,
+                restore_outputs=self._restore_completed_channels)
             self._phases = self._durable_residency.groups
         else:
             # A prepend cannot consume its live input until its finite prefix
@@ -1084,6 +1086,8 @@ class DataflowExecution:
                     if target is not None:
                         target.send_business({'kind': 'edge_eoi', 'edge_id': edge_id,
                                               'producer_partition': producer})
+            for target, command in self._exchange.replay_stopped_outputs(self._by_partition, self._physical.exchanges):
+                target.send_business(command)
         for spec in self._physical.exchanges:
             seal = self._exchange.finite_seals.get(spec.channel_id)
             if seal is not None:
@@ -1117,7 +1121,7 @@ class DataflowExecution:
         from ..storage.staging import recover_staging
         recover_staging(self._request.action, bounds=self._bounds)
         if self._durable_residency is not None:
-            self._durable_residency.committed(image, set(self._endpoints) <= self._done,
+            self._durable_residency.committed(image, self._checkpoint.residency['phase_complete'],
                                               residency=self._checkpoint.residency)
         else:
             self._completed_stages.update(self._phases[phase_index])
@@ -1684,13 +1688,19 @@ class DataflowExecution:
 
     def _restore_completed_channels(self):
         """Restore acknowledged output facts without constructing completed kernels."""
-        from demiflow.execution.contracts.dataflow_codec import decode_wire
-        from demiflow.execution.exchange.dataflow_channels import read_completion_frontiers, channel_producer_completions
+        from demiflow.execution.checkpoint.residency import frontier as read_worker_frontier
+        from demiflow.execution.contracts.dataflow import RECOVERY_IMAGE_SCHEMA
+        from demiflow.execution.contracts.dataflow_codec import compute_participant_id, decode_wire
+        from demiflow.execution.exchange.dataflow_channels import (
+            channel_producer_completions, read_completion_frontiers, read_cut_output_stops,
+        )
         image = self._restore_image
-        if image is None or not image.completed_work:
+        if image is None or image.schema != RECOVERY_IMAGE_SCHEMA:
             return
         remaining = self._bounds.max_state_bytes
         specs = {item.channel_id: item for item in self._physical.exchanges}
+        edges = {item.edge_id: item for item in specs.values()}
+        stopped = set()
         for ref in image.completed_work.values():
             remaining -= ref.size_bytes
             if remaining < 0:
@@ -1716,6 +1726,26 @@ class DataflowExecution:
                     self._exchange.finite_seals[channel_id] = restored
                 for producer in channel_producer_completions(frontier['channel_state']):
                     self._exchange.record_finite_completion(spec, producer, store=self._store)
+                if frontier['channel_state'].get('stopped'):
+                    stopped.add((channel_id, completed.partition_id))
+        owners = {compute_participant_id(stage.stage_id, p): p for stage in self._physical.stages
+                  for p in stage.partitions}
+        roots = set(image.material_roots)
+        for contribution in image.contributions:
+            if contribution.completion_ref is not None:
+                continue
+            partition = owners[contribution.participant_id]
+            frontier = read_worker_frontier(contribution, partition, self._store,
+                self._bounds, image=image, physical=self._physical)
+            for edge_id in frontier.get('closed_inputs', ()):
+                spec = edges.get(edge_id)
+                if spec is not None and partition in spec.consumer_partitions:
+                    self._exchange.record_input_satisfied(edge_id, partition)
+            for channel_id in read_cut_output_stops(contribution, partition=partition, physical=self._physical,
+                    store=self._store, bounds=self._bounds, material_roots=roots):
+                stopped.add((channel_id, partition))
+        for channel_id, partition in sorted(stopped):
+            self._exchange.record_output_stopped(specs[channel_id], partition)
 
     def _pause_active_workers(self):
         self._idle = self._completed_allocations()
@@ -1947,8 +1977,11 @@ class DataflowExecution:
                     store=self._store, bounds=self._bounds,
                     transform_occurrences=frozenset(n.occurrence_id for n in self._graph.nodes if n.kind == 'transform'),
                     prove_frontier=self._exchange.prove_frontier)
+                completed_ids.update(item.work_id for item in self._contributions.values()
+                                     if item.completion_ref is not None)
                 self._checkpoint.update_residency(self._cut,
-                    durable.metadata(all_workers <= self._done, self._checkpoint.satisfied_splits()))
+                    durable.metadata(self._phase_work_assignments.keys() <= completed_ids,
+                                     self._checkpoint.satisfied_splits()))
             from demiflow.execution.native_queue.dataflow_queue import NativeProducerService
             if isinstance(self._acquisition, NativeProducerService):
                 # A parked physical owner is not the end of the native input

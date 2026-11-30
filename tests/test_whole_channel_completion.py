@@ -204,6 +204,7 @@ def test_early_closure_survives_wrapping_without_inventing_eoi(tmp_path):
         outbound = _channel('outgoing', 'p1', 'p2', mode='memory_incremental')
         physical = _physical(store, (), inbound, outbound)
         state = exchange.open_channels(physical.exchanges, services=_services(store))
+        state.mark_output_stopped(outbound.channel_id, 'p1')
         completion, _ = _snapshot(state, physical, store, _frontier(closed=(inbound.edge_id,)),
                                   reason='terminal_satisfied')
         refs = exchange.bind_completion_channels(completion, cut=_cut(completion), physical=physical,
@@ -270,3 +271,64 @@ def test_original_finite_producer_fact_survives_whole_completion_and_cut(tmp_pat
         value = replace(value, channels={'finite': {'kind': 'whole_frontier', 'state_ref': asdict(bad)}})
         with pytest.raises(DataflowError, match='original range'):
             exchange.read_completion_frontiers(value, physical=physical, store=store, bounds=physical.bounds)
+
+
+def test_stopped_output_needs_explicit_original_proof_in_both_recovery_carriers(tmp_path):
+    with store_fixture(tmp_path) as (_, store, _):
+        outbound = _channel('stopped', 'p1', 'p2')
+        physical = _physical(store, (), outbound)
+        state = exchange.open_channels((outbound,), services=_services(store))
+        incomplete, _ = _snapshot(state, physical, store, _frontier(), reason='terminal_satisfied')
+        with pytest.raises(DataflowError, match='original output tail'):
+            exchange.read_completion_frontiers(incomplete, physical=physical, store=store, bounds=physical.bounds)
+
+        state.mark_output_stopped(outbound.channel_id, 'p1')
+        value, _ = _snapshot(state, physical, store, _frontier(), reason='terminal_satisfied')
+        docs = exchange.read_completion_frontiers(value, physical=physical, store=store, bounds=physical.bounds)
+        assert docs['stopped']['channel_state']['stopped'] == ['p1']
+        assert not docs['stopped']['emitted_eoi']
+        cut = _cut(value)
+        ordinary = exchange.snapshot_channels(state, cut=cut, store=store)
+        contribution = SimpleNamespace(cut_id=cut.cut_id, channels={name: asdict(ref) for name, ref in ordinary.items()})
+        assert exchange.read_cut_output_stops(contribution, partition='p1', physical=physical,
+            store=store, bounds=physical.bounds, material_roots=set(ordinary.values())) == ('stopped',)
+        with pytest.raises(DataflowError, match='original cut'):
+            exchange.read_cut_output_stops(SimpleNamespace(cut_id=identity('other cut'), channels=contribution.channels),
+                partition='p1', physical=physical, store=store, bounds=physical.bounds,
+                material_roots=set(ordinary.values()))
+
+
+def test_restored_durable_wave_uses_acknowledged_completion_and_stop_before_choosing(tmp_path):
+    from demiflow.execution.contracts.dataflow import WORK_COMPLETION_MEDIA
+    from demiflow.execution.contracts.dataflow_codec import encode_wire
+    from demiflow.execution.action_driver.durable_residency import DurableResidency
+    from demiflow.execution.checkpoint.residency import DURABLE_SCHEMA
+    from demiflow.execution.exchange.deliveries import DeliveryExchange
+
+    with store_fixture(tmp_path) as (_, store, _):
+        spec = _channel('tail', 'p1', 'p2')
+        physical = _physical(store, (), spec)
+        state = exchange.open_channels((spec,), services=_services(store))
+        state.mark_output_stopped(spec.channel_id, 'p1')
+        value, _ = _snapshot(state, physical, store, _frontier(), reason='terminal_satisfied')
+        wire = encode_wire(value, type_name='WorkCompletion', bounds=store._bounds)
+        root = store.put(iter((wire,)), max_bytes=len(wire), media_type=WORK_COMPLETION_MEDIA)
+        typed = SimpleNamespace(participant_id=value.participant_id, work_id=value.work_id, completion_ref=root)
+        image = SimpleNamespace(cut=_cut(value), completed_work={value.work_id: root}, contributions=(typed,))
+        prior = {'schema': DURABLE_SCHEMA, 'active_stages': [value.stage_id], 'visited_stages': [],
+                 'completed_stages': [], 'phase_complete': False, 'deliveries': {}, 'edge_eoi': [],
+                 'satisfied_inputs': [(spec.edge_id, 'p2')]}
+        ledger = DeliveryExchange()
+        graph = SimpleNamespace(sources=physical.stages[0].occurrences)
+
+        def restore_original_output():
+            assert ledger.consumers_satisfied(spec.edge_id, ('p2',))
+            docs = exchange.read_completion_frontiers(value, physical=physical, store=store, bounds=physical.bounds)
+            for producer in docs[spec.channel_id]['channel_state']['stopped']:
+                ledger.record_output_stopped(spec, producer)
+
+        restored = DurableResidency(physical, graph, ledger, bounds=store._bounds, prior=prior, image=image,
+                                    restore_outputs=restore_original_output)
+        assert restored.completed == {'p1'}
+        assert restored.partition_groups[restored.active_index] == ('p2',)
+        assert restored.final(True)

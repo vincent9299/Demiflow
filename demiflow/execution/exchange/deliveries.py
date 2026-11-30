@@ -366,7 +366,11 @@ class DeliveryExchange:
                 target = by_partition.get(partition)
                 if target is not None:
                     target.send_business({'kind': 'edge_eoi', 'edge_id': edge_id, 'producer_partition': producer})
+        for target, command in self.replay_stopped_outputs(by_partition, exchanges):
+            target.send_business(command)
+
+    def replay_stopped_outputs(self, by_partition, exchanges):
+        """Replay the original stopping proofs to current live consumers."""
         for edge_id, producer in sorted(self._output_stops):
             spec = next(x for x in exchanges if x.edge_id == edge_id)
-            for target, command in self._relay_stopped_members(spec, producer, by_partition):
-                target.send_business(command)
+            yield from self._relay_stopped_members(spec, producer, by_partition)
