@@ -8,6 +8,7 @@ from demiflow.execution.contracts.dataflow import PAYLOAD_FIELDS
 from demiflow.execution.compiler_support.payload_limits import stream_limits
 from contextlib import contextmanager, ExitStack
 from contextvars import ContextVar, copy_context
+from dataclasses import replace
 from pathlib import Path
 import fcntl
 import os
@@ -365,7 +366,10 @@ class RunContext:
                         if stored is not None else ExecutionConfig())
             if requested is not None and requested.durable_value() != original.durable_value():
                 raise RecoveryContractError('Execution configuration changed on resume')
-            self.execution = requested if requested is not None else original
+            self.execution = original if requested is None else replace(original,
+                diagnostics=requested.diagnostics, diagnostics_root=requested.diagnostics_root,
+                diagnostic_buffer_bytes=requested.diagnostic_buffer_bytes,
+                exchange_shared_min_bytes=requested.exchange_shared_min_bytes)
         else:
             self.execution = requested
             configuration['execution'] = requested.durable_value()

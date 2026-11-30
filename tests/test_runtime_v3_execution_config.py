@@ -144,7 +144,9 @@ def test_confirmed_output_replays_with_changed_diagnostics_and_missing_sender_hi
             reference, execution=replace(cfg, partitions=2)):
         pytest.fail('different compute identity was admitted')
     assert original.journal.execution_status()['attempt'] == 1
-    updated = replace(cfg, diagnostics=(('callback_timing', 0.5),), diagnostic_buffer_bytes=1024,
+    target = replace(cfg.request_resources['target'], limit=QuotaLimit(1, RateLimit(1, 30.0)))
+    updated = replace(cfg, request_resources={'target': target},
+                      diagnostics=(('callback_timing', 0.5),), diagnostic_buffer_bytes=1024,
                       diagnostics_root=tmp_path / 'diagnostics', exchange_shared_min_bytes=2 << 20)
     with RunContext.resume(reference, execution=updated) as resumed:
         assert resumed.attempt == 2 and resumed.request_shares is not state
