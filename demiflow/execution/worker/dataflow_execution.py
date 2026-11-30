@@ -29,6 +29,7 @@ import tempfile
 import threading
 import time
 from collections import deque
+from itertools import islice
 
 from typing import TYPE_CHECKING
 
@@ -79,6 +80,7 @@ class DataflowWorkerExecutor:
         if services is None or mailbox is None:
             raise _dataflow_error("INVALID_CONTRACT", "services and mailbox are required")
         self._services = services
+        self._instance_services = services
         self._instance_store = services.store
         self._mailbox = mailbox
         self.assignment: "WorkerAssignment | None" = None
@@ -107,6 +109,7 @@ class DataflowWorkerExecutor:
         self._cancel_reason: str | None = None
         self._cancel_event = threading.Event()
         self._control_lock = threading.RLock()
+        self._work_condition = threading.Condition(self._control_lock)
         self._business_active = False
         self._admit_open = False
         self._closed = False
@@ -115,6 +118,10 @@ class DataflowWorkerExecutor:
         self._event_sequence = 0
         self._work_binding = None
         self._work_start_thread = None
+        self._accepted_completion = None
+        self._last_released = None
+        self._last_work_receipts = {}
+        self._final_progress = []
         bounds = services.bounds
         self._max_pending = max(1, int(bounds.max_pending_events))
         self._max_inflight = max(1, int(bounds.max_pending_events))
@@ -144,10 +151,10 @@ class DataflowWorkerExecutor:
         return _operation_id(assignment.action_id, assignment.lease.allocation_id,
                              assignment.lease.boot_id, kind, self._event_sequence)
 
-    def _event(self, kind, *, payload=None, payload_ref=None, operation_id=None):
+    def _event(self, kind, *, payload=None, payload_ref=None, operation_id=None, work_binding=None):
         from demiflow.execution.contracts import dataflow as df
         ident = self._identity()
-        work, epoch = self._work_binding or (None, None)
+        work, epoch = (self._work_binding if work_binding is None else work_binding) or (None, None)
         return df.WorkerEvent(
             schema="demiflow.dataflow_event.v4" if work is not None else _EVENT_SCHEMA, kind=kind,
             operation_id=operation_id or self._next_operation_id(kind),
@@ -471,6 +478,9 @@ class DataflowWorkerExecutor:
         with self._control_lock:
             if self._work_binding == binding and not self._cancel_event.is_set():
                 return  # A retransmission never creates another business thread.
+            if self._cancel_event.is_set() or (self._last_released is not None
+                    and work.work_id == self._last_released[0][0]):
+                raise _dataflow_error('FENCED', 'A stopped or completed work cannot be started again')
             if self._work_binding is not None or self._state not in ('loaded', 'restored'):
                 raise _dataflow_error('FENCED', 'Worker has no vacant slot for this work')
             journal = self._services.journal.bind_work(work, assignment_epoch=epoch)
@@ -478,20 +488,168 @@ class DataflowWorkerExecutor:
             self._services = self._services.with_journal(journal, store=store)
             self._work_binding = binding
             self._work_start_thread = threading.Thread(target=copy_context().run,
-                args=(self._run_assigned_work,), name='dataflow-work-start', daemon=True)
+                args=(self._serve_work,), name='dataflow-work-service', daemon=True)
             self._work_start_thread.start()
             from demiflow.resources.capacity import track_owned_thread
             track_owned_thread(self._work_start_thread)
 
-    def _run_assigned_work(self):
+    def _serve_work(self):
+        binding = self._work_binding
         try:
             self.start()
-            if not self._cancel_event.is_set():
-                self.run()
+            if self._cancel_event.is_set():
+                return
+            self.run()
+            with self._work_condition:
+                self._work_condition.wait_for(
+                    lambda: self._accepted_completion is not None or self._cancel_event.is_set())
+                if self._cancel_event.is_set():
+                    return
+                (work_id, epoch, completion_ref), _ = self._accepted_completion
+            self.finish_work(work_id, assignment_epoch=epoch, completion_ref=completion_ref)
         except BaseException as error:
             if not self._cancel_event.is_set():
                 from demiflow.execution.contracts.dataflow_failures import failure_payload
-                self._mailbox.send(self._event('failure', payload=failure_payload(error, builtin_base=True)))
+                self._mailbox.send(self._event('failure', payload=failure_payload(error, builtin_base=True),
+                                              work_binding=binding))
+
+    def _accept_work_completion(self, command):
+        from demiflow.execution.contracts.dataflow import ArtifactRef, WORK_COMPLETION_MEDIA
+
+        if (set(command) != {'kind', 'work_id', 'assignment_epoch', 'completion_ref'}
+                or type(command['work_id']) is not str or type(command['assignment_epoch']) is not int
+                or not 0 < command['assignment_epoch'] < 2**63
+                or type(command['completion_ref']) is not dict):
+            raise _dataflow_error('INVALID_CONTRACT', 'Work completion acceptance has an unexpected shape')
+        try:
+            ref = ArtifactRef(**command['completion_ref'])
+        except (TypeError, ValueError) as exc:
+            raise _dataflow_error('INVALID_CONTRACT', 'Invalid accepted completion reference') from exc
+        if ref.media_type != WORK_COMPLETION_MEDIA:
+            raise _dataflow_error('INVALID_CONTRACT', 'Acceptance does not name a whole work completion')
+        accepted = (command['work_id'], command['assignment_epoch'], ref)
+        with self._work_condition:
+            if self._last_released is not None and accepted[:2] == self._last_released[0][:2]:
+                if accepted != self._last_released[0]:
+                    raise _dataflow_error('INVALID_CONTRACT', 'Released work acceptance changed the original reference')
+                replay = self._last_released[1]
+            else:
+                work, epoch = self._work_binding or (None, None)
+                if (self._cancel_event.is_set() or work is None
+                        or accepted[:2] != (work.work_id, epoch)):
+                    raise _dataflow_error('FENCED', 'Completion acceptance has no current original binding')
+                pending = getattr(getattr(self, '_runner', None), '_pending_completion_ref', None)
+                if pending is None:
+                    raise _dataflow_error('CAPACITY_PENDING', 'Worker has no retained completion yet')
+                if ref != pending:
+                    raise _dataflow_error('INVALID_CONTRACT', 'Completion acceptance changed the original reference')
+                if self._accepted_completion is None:
+                    self._accepted_completion = (accepted, time.monotonic() + self._timeout_ms / 1000)
+                    self._work_condition.notify_all()
+                return
+        self._mailbox.send(replay)
+
+    def finish_work(self, work_id, *, assignment_epoch, completion_ref):
+        from demiflow.execution.contracts.dataflow import ArtifactReply
+        from demiflow.execution.contracts.dataflow_codec import artifact_reference_fields
+        from demiflow.execution.contracts.recovery_contract import identity
+        from demiflow.execution.exchange.dataflow_channels import close_channels
+
+        accepted = (work_id, assignment_epoch, completion_ref)
+        with self._control_lock:
+            binding = self._work_binding
+            if (threading.current_thread() is not self._work_start_thread or self._state != 'started'
+                    or binding is None or (binding[0].work_id, binding[1]) != accepted[:2]
+                    or self._accepted_completion is None or self._accepted_completion[0] != accepted):
+                raise _dataflow_error('FENCED', 'Work release has no original accepted service binding')
+            deadline = self._accepted_completion[1]
+            runner = self._runner
+            self._state = 'releasing'
+            self._admit_open = False
+        runner.await_work_release(deadline=deadline)
+        if self._cancel_event.is_set():
+            raise _dataflow_error('CANCELLED', 'Original work was cancelled before cleanup')
+        for receipt in runner.take_completion_receipts():
+            self.accept_receipt(receipt['commit_id'], cut_id=receipt['cut_id'])
+        store = self._services.store
+        kernels = tuple(self._kernels.items())
+        for key, kernel in kernels:
+            with source_run_scope(self._source_run):
+                kernel.close()
+                aclose = getattr(kernel, 'aclose', None)
+                if aclose is not None:
+                    aclose()
+            del self._kernels[key]
+        self._final_progress = self._closed_kernel_progress(kernels, runner)
+        for split_id, reader in tuple(self._readers.items()):
+            with source_run_scope(self._source_run):
+                reader.close()
+            del self._readers[split_id]
+        runner.close(cancel=False)
+        if self._channels.outstanding_leases():
+            raise _dataflow_error('CAPACITY_PENDING', 'Original channel still owns delivery credit')
+        remaining_ms = int((deadline - time.monotonic()) * 1000)
+        if remaining_ms <= 0:
+            raise _dataflow_error('DEADLINE_EXCEEDED', 'Work cleanup exceeded its original deadline')
+        close_channels(self._channels, reason='work finished', deadline_ms=remaining_ms)
+        if self._channels.resident_bytes:
+            raise _dataflow_error('CAPACITY_PENDING', 'Original channel still owns buffer resources')
+        reply = store.release_closure(completion_ref, owner=runner._completion_owner)
+        if type(reply) is not ArtifactReply or reply.present is not None or reply.charged_bytes != 0:
+            raise _dataflow_error('UNKNOWN_EFFECT', 'Original work completion release is unconfirmed')
+        self._services.journal.close_work()
+        store.close()
+        with self._control_lock:
+            if self._cancel_event.is_set():
+                raise _dataflow_error('CANCELLED', 'Original work was cancelled during release')
+            if time.monotonic() >= deadline:
+                raise _dataflow_error('DEADLINE_EXCEEDED', 'Work release exceeded its original deadline')
+            operation_id = identity(['work-released-v1', self.assignment.run_id, self.assignment.action_id,
+                self.assignment.lease.allocation_id, self.assignment.lease.boot_id, work_id,
+                assignment_epoch, completion_ref.digest])
+            event = self._event('work_released', payload={'completion_ref': artifact_reference_fields(completion_ref)},
+                                operation_id=operation_id, work_binding=binding)
+            self._last_work_receipts = {cut: self._receipts.get(cut) for cut in self._snapshot_contributions}
+            room = max(0, self._max_pending - len(self._last_work_receipts))
+            self._last_work_receipts.update(islice(reversed(self._receipts.items()), room))
+            self._snapshot_contributions.clear()
+            self._pending_cuts.clear()
+            self._receipts.clear()
+            self._released_cuts.clear()
+            self._restored_cursors.clear()
+            self._restored_states.clear()
+            self._restore_image = None
+            self._effect_refs.clear()
+            self._prepared_sinks.clear()
+            self._relational_regions.clear()
+            self._channels = None
+            del self._runner, self._source_run, self._finite_services
+            self._services = self._instance_services
+            self._work_binding = self._accepted_completion = None
+            self._last_released = (accepted, event)
+            self._state = 'loaded'
+        self._mailbox.send(event)
+
+    def _closed_kernel_progress(self, kernels, runner):
+        if runner is None:
+            return []
+        from demiflow.execution.contracts.dataflow_codec import encode_wire
+
+        progress = []
+        size = 2
+        for key, _ in kernels:
+            payload = runner._metrics_payload(key[0])
+            if not any(payload.get(field) is not None for field in (
+                    'actor_lifecycle', 'callback_observations', 'output_handoff',
+                    'call_concurrency', 'prompt_usage', 'model_observations')):
+                continue
+            raw = encode_wire(self._event('progress', payload=payload),
+                              type_name='WorkerEvent', bounds=self.assignment.bounds)
+            size += len(raw) + 1
+            if size > self.assignment.bounds.max_control_bytes:
+                raise _dataflow_error('BUDGET_EXCEEDED', 'final worker observations exceed control budget')
+            progress.append(json.loads(raw)['payload'])
+        return progress
 
     def receive(self, command):
         kind = command.get('kind')
@@ -504,15 +662,35 @@ class DataflowWorkerExecutor:
         if kind == 'assign_work':
             self._start_work(command)
             return
+        if kind == 'work_completion_accepted':
+            self._accept_work_completion(command)
+            return
         if kind == 'renew_lease':
             assignment = self.assignment
             if any(command.get(key) != getattr(assignment, key) for key in ('run_id', 'attempt', 'fence')):
                 raise _dataflow_error('FENCED', 'Lease renewal belongs to another run/attempt')
             self._services.journal.renew_lease(command)
             return
-        if not hasattr(self, '_runner'):
-            raise _dataflow_error('FENCED', 'Business input before work startup')
-        self._runner.receive(command)
+        with self._control_lock:
+            runner = getattr(self, '_runner', None)
+            if kind == 'receipt':
+                cut_id, commit_id = command.get('cut_id'), command.get('commit_id')
+                if type(cut_id) is not str or not cut_id or type(commit_id) is not str or not commit_id:
+                    raise _dataflow_error('INVALID_CONTRACT', 'Receipt requires the original cut and commit')
+                if cut_id in self._last_work_receipts:
+                    previous = self._last_work_receipts[cut_id]
+                    if previous is not None and previous != commit_id:
+                        raise _dataflow_error('INVALID_CONTRACT', 'Conflicting receipt for a released work')
+                    self._last_work_receipts[cut_id] = commit_id
+                    return
+                if cut_id not in self._snapshot_contributions and cut_id not in self._released_cuts:
+                    raise _dataflow_error('FENCED', 'Receipt does not name an original worker contribution')
+                if runner is not None and runner._pending_completion_ref is not None:
+                    self.accept_receipt(commit_id, cut_id=cut_id)
+                    return
+            if runner is None:
+                raise _dataflow_error('FENCED', 'Business input before work startup')
+        runner.receive(command)
 
     def step(self, *, max_records, deadline_ms):
         # Control may cancel while a business call runs; never hold its lock
@@ -577,6 +755,7 @@ class DataflowWorkerExecutor:
             kernels = tuple(self._kernels.values())
             self._admit_open = False
             self._cancel_event.set()
+            self._work_condition.notify_all()
             if hasattr(self, "_runner"):
                 self._runner.wake()
             if self._state in ("starting", "started", "restored", "loaded"):
@@ -588,12 +767,19 @@ class DataflowWorkerExecutor:
 
     # ---- B010 close ----
     def close(self) -> None:
-        starter = self._work_start_thread
-        if starter is not None and starter is not threading.current_thread():
+        with self._control_lock:
+            if self._closed:
+                return
+            starter = self._work_start_thread
             self._cancel_event.set()
+            self._work_condition.notify_all()
+            if hasattr(self, '_runner'):
+                self._runner.wake()
+        if starter is not None and starter is not threading.current_thread():
             starter.join(timeout=self._timeout_ms / 1000)
             if starter.is_alive():
-                raise _dataflow_error('DEADLINE_EXCEEDED', 'Work startup still owns its original resources')
+                phase = 'service' if hasattr(self, '_runner') else 'startup'
+                raise _dataflow_error('DEADLINE_EXCEEDED', f'Work {phase} still owns its original resources')
         if hasattr(self, "_runner"):
             self._runner.close()
         from demiflow.execution.exchange.dataflow_channels import close_channels
@@ -612,8 +798,6 @@ class DataflowWorkerExecutor:
                                deadline_ms=self._timeout_ms)
             except BaseException as exc:
                 errors.append(exc)
-        self._final_progress = []
-        final_bytes = 2
         for key, kernel in list(self._kernels.items()):
             try:
                 pass
@@ -626,30 +810,12 @@ class DataflowWorkerExecutor:
                 errors.append(exc)
         # Shared owner close occurs at its last borrower; collect all final
         # observations only after every kernel has released its lifecycle.
-        for key, kernel in list(self._kernels.items()):
-            # The normal mailbox is closed during teardown. Carry only
-            # bounded, actual callback/handoff/hook outcomes in the original
-            # Drain response. Plain functions have no actor lifecycle, but
-            # their final failed invocation and prior misses are still facts.
-            try:
-                runner = getattr(self, '_runner', None)
-                if runner is not None:
-                    payload = runner._metrics_payload(key[0])
-                    if any(payload.get(field) is not None for field in (
-                            'actor_lifecycle', 'callback_observations', 'output_handoff',
-                            'call_concurrency', 'prompt_usage', 'model_observations')):
-                        from demiflow.execution.contracts.dataflow_codec import encode_wire
-                        import json
-                        raw = encode_wire(self._event('progress', payload=payload),
-                            type_name='WorkerEvent', bounds=self.assignment.bounds)
-                        # Wire envelopes overestimate each payload's bytes;
-                        # count once instead of reserializing the growing list.
-                        final_bytes += len(raw) + 1
-                        if final_bytes > self.assignment.bounds.max_control_bytes:
-                            raise _dataflow_error('BUDGET_EXCEEDED', 'final worker observations exceed control budget')
-                        self._final_progress.append(json.loads(raw)['payload'])
-            except BaseException as exc:
-                errors.append(exc)  # Continue physical cleanup; preserve the first error.
+        try:
+            final = self._closed_kernel_progress(tuple(self._kernels.items()), getattr(self, '_runner', None))
+            if final:
+                self._final_progress = final
+        except BaseException as exc:
+            errors.append(exc)
         for split_id, reader in list(self._readers.items()):
             try:
                 pass

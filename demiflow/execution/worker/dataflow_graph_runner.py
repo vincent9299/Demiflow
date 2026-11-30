@@ -2061,7 +2061,33 @@ class WorkerGraphRunner:
         self._cut_credit[request.cut_id] = (self._unconfirmed_rows, self._unconfirmed_bytes)
         return result
 
+    def await_work_release(self, *, deadline):
+        """Wait for the original natural exit and durable ACKs under one deadline."""
+        thread = self._thread
+        if thread is None or thread is threading.current_thread() or self._pending_completion_ref is None:
+            raise DataflowError('FENCED', 'Work release needs its original completed runner')
+        thread.join(timeout=max(0, deadline - time.monotonic()))
+        if thread.is_alive():
+            raise DataflowError('DEADLINE_EXCEEDED', 'Original business thread has not naturally exited')
+        with self._condition:
+            while self._credits or self._credit_payloads:
+                if self.e._cancel_event.is_set():
+                    raise DataflowError('CANCELLED', 'Work release interrupted with original delivery owners')
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise DataflowError('CAPACITY_PENDING', 'Original durable deliveries still need acknowledgement')
+                self._condition.wait(remaining)
+
+    def take_completion_receipts(self):
+        """Drain receipts for an original contribution after the business loop exits."""
+        with self._condition:
+            receipts = tuple(command for command in self._cut_controls if command['kind'] == 'receipt')
+            self._cut_controls.clear()
+            return receipts
+
     def close(self, *, cancel=True):
+        if getattr(self, '_closed_locally', False):
+            return
         if cancel:
             self.e._cancel_event.set()
             from demiflow.services.request_limits import cooperative_stop_error
@@ -2088,3 +2114,4 @@ class WorkerGraphRunner:
         self._terminal_blocks.close()
         for stream in self._finite.values():
             stream.close()
+        self._closed_locally = True

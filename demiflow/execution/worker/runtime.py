@@ -550,6 +550,7 @@ class WorkerJournalClient:
                  work_binding=None, owner=None):
         self._root = self if owner is None else owner
         self._work_binding = work_binding
+        self._work_closed = False
         if owner is not None:
             import re
 
@@ -612,6 +613,19 @@ class WorkerJournalClient:
             self._active_work = binding
             return view
 
+    def close_work(self):
+        """Retire this exact local work authority after its original RPCs drain."""
+        root = self._root
+        with root._lock:
+            if self._work_closed:
+                return
+            if self._work_binding is None or self._work_binding != root._active_work:
+                raise DataflowError('FENCED', 'Journal close differs from the original work')
+            if any(binding == self._work_binding for binding, _ in root._pending.values()):
+                raise DataflowError('CAPACITY_PENDING', 'Original work journal RPCs have not drained')
+            root._active_work = None
+            self._work_closed = True
+
     def _grant(self):
         if self._root is not self:
             return self._root._grant()
@@ -652,6 +666,8 @@ class WorkerJournalClient:
         wire_id = event.operation_id
         deadline_ms = self._bounds.timeout_ms
         with root._lock:
+            if self._work_closed:
+                raise DataflowError('FENCED', 'Worker journal work view has closed')
             if root._action_id is not None:
                 from demiflow.execution.contracts.dataflow_kinds import (
                     PROGRAM_SCRATCH_CLEANUP_KINDS, PROGRAM_SCRATCH_WRITE_KINDS,
@@ -712,6 +728,10 @@ class WorkerJournalClient:
                            scope_proposal=thaw_record_value(command.scope_proposal),
                            transfer_operation_id=command.transfer_operation_id, checkpoint_id=command.checkpoint_id)
         value = self._request("artifact", command.operation_id, payload)
+        if command.kind == 'release_closure' and (
+                value.keys() != {'operation_id', 'present', 'charged_bytes'}
+                or value['operation_id'] != command.operation_id):
+            raise DataflowError('UNKNOWN_EFFECT', 'Artifact closure release does not match its original operation')
         return ArtifactReply(operation_id=value["operation_id"], present=value.get("present"),
                              charged_bytes=value.get("charged_bytes", 0))
 
