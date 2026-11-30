@@ -1118,7 +1118,8 @@ class DriverJournalService:
                     raise DataflowError('FENCED', 'Resource budget has no authenticated work partition')
                 if command.options['step'] in {'open', 'start', 'extend'}:
                     self._check_model_admission()
-                result = authority.apply(command, authorized, partition_id=partition)
+                result = authority.apply(command, authorized, partition_id=partition,
+                    work_id=event.work_id, assignment_epoch=event.assignment_epoch)
             return NativeJournalReply(operation_id=command.operation_id, value=result, value_ref=None)
         if command.operation in {'reserve', 'reserve_http_retry'}:
             self._check_model_admission()

@@ -220,7 +220,11 @@ class RawBudget:
 
 @dataclass(frozen=True)
 class ResourceBudgetDeclaration:
-    """The immutable bounded projection installed by trusted driver assembly."""
+    """The immutable bounded projection installed by trusted driver assembly.
+
+    A zero object bound explicitly grants no persistent staging. Network
+    request/byte accounting still uses the same original cumulative ledger.
+    """
     declaration_digest: str
     max_object_bytes: int
     max_transfer_bytes: int
@@ -232,7 +236,8 @@ class ResourceBudgetDeclaration:
         if (type(self.declaration_digest) is not str or len(self.declaration_digest) != 64
                 or any(digit not in '0123456789abcdef' for digit in self.declaration_digest)
                 or type(self.max_object_bytes) is not int or type(self.max_transfer_bytes) is not int
-                or not 0 < self.max_object_bytes <= self.max_transfer_bytes < 2**63
+                or not 0 <= self.max_object_bytes <= self.max_transfer_bytes < 2**63
+                or self.max_transfer_bytes == 0
                 or type(self.max_attempts) is not int or not 1 <= self.max_attempts <= 8
                 or type(self.redirects) is not int or not 0 <= self.redirects <= 16
                 or type(self.total_timeout_s) not in (int, float)
@@ -266,16 +271,24 @@ class ResourceBudgetAuthority:
                 if column not in existing:
                     db.execute('ALTER TABLE runtime_raw_scopes ADD COLUMN ' + column + ' ' + kind)
 
-    def apply(self, command, lease, *, partition_id):
+    def apply(self, command, lease, *, partition_id, work_id=None, assignment_epoch=None):
         declaration = self._declarations.get(command.node_id)
         if declaration is None or partition_id not in lease.partition_ids:
             raise DataflowError('FENCED', 'Occurrence has no sealed resource budget capability')
         options = command.options
         if options['step'] == 'open' and options['declaration_digest'] != declaration.declaration_digest:
             raise DataflowError('FENCED', 'Resource budget declaration differs from the sealed occurrence')
-        owner = identity(['resource-budget-owner-v1', self._run.ref.run_id, self._run.attempt,
+        if ((work_id is None) != (assignment_epoch is None)
+                or work_id is not None and (type(work_id) is not str or len(work_id) != 64
+                    or any(c not in '0123456789abcdef' for c in work_id)
+                    or type(assignment_epoch) is not int or not 0 < assignment_epoch < 2**63)):
+            raise DataflowError('FENCED', 'Resource budget requires its original work and assignment epoch')
+        owner_fields = ['resource-budget-owner-v1', self._run.ref.run_id, self._run.attempt,
                           self._run.fence, command.action_id, lease.allocation_id, lease.boot_id,
-                          lease.stage_id, partition_id])
+                          lease.stage_id, partition_id]
+        if work_id is not None:
+            owner_fields.extend((work_id, assignment_epoch))
+        owner = identity(owner_fields)
         fingerprint = identity([command.operation_id, dict(options)])
         try:
             with self._run.journal.execution_guard(self._run.fence) as db:
@@ -321,6 +334,8 @@ class ResourceBudgetAuthority:
         if step == 'totals':
             return budget.totals()
         if step == 'release_storage':
+            if declaration.max_object_bytes == 0:
+                raise DataflowError('INVALID_CONTRACT', 'This resource capability grants no persistent staging')
             staged = db.execute('SELECT owner,disk_bytes,disk_closed FROM runtime_raw_attempts WHERE scope_id=? AND attempt=?',
                                 (scope, options['attempt'])).fetchone()
             if (staged is None or staged[0] != budget.owner
@@ -343,8 +358,16 @@ class ResourceBudgetAuthority:
                                lease_expires - int(1000 * time.time()))
             if remaining_ms <= 0:
                 raise DataflowError('FENCED', 'Resource budget sender deadline has expired')
-            return {'attempt': number, 'remaining_ms': remaining_ms,
-                    'stage_id': self._stage_id(budget, number), 'storage_bytes': declaration.max_object_bytes}
+            reply = {'attempt': number, 'remaining_ms': remaining_ms,
+                     'storage_bytes': declaration.max_object_bytes}
+            if declaration.max_object_bytes:
+                reply['stage_id'] = self._stage_id(budget, number)
+            else:
+                # This attempt never owned a file; no synthetic close or
+                # release receipt can manufacture disk capacity.
+                db.execute('UPDATE runtime_raw_attempts SET disk_closed=1 WHERE scope_id=? AND attempt=?',
+                           (scope, number))
+            return reply
         if attempt is None or attempt[0] != options['attempt'] or attempt[5] != budget.owner:
             raise DataflowError('FENCED', 'Resource budget attempt has no current sender')
         if attempt[4]:

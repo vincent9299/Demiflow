@@ -62,7 +62,7 @@ class Transport:
 
 
 @contextmanager
-def engine(run, policy):
+def engine(run, policy, *, declaration=None):
     _, bounds = resolve_runtime_policy({}, run.limits, provider='local')
     run.journal.bind_execution_action(run.fence, ACTION, {'kind': 'native-transfer-fixture'})
     action = RunAction(run, ACTION, {'kind': 'native-transfer-fixture'})
@@ -70,7 +70,7 @@ def engine(run, policy):
     store = RunArtifactStore(root=run.directory / '.dataflow-store', store_id='native-store',
                              journal=port, bounds=bounds)
     authority = DriverJournalService(action, store=store, bounds=bounds)
-    declaration = ResourceBudgetDeclaration(identity(policy.declaration()), policy.max_object_bytes,
+    declaration = declaration or ResourceBudgetDeclaration(identity(policy.declaration()), policy.max_object_bytes,
                                             2 * 1024**2, policy.max_attempts, policy.redirects,
                                             policy.total_timeout_s)
     authority.bind_resource_budget_declarations({NODE: declaration}, scope_id=SCHEDULER_SCOPE, plan_revision=0)
