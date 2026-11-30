@@ -118,6 +118,15 @@ class ManagedProcessUnit:
         identifier(allocation_id)
         return self.root / scope_id / allocation_id
 
+    def persist_provider_binding(self, value, *, scope_id=None, allocation_id=None):
+        """Save host ownership coordinates beside the original process evidence."""
+        if scope_id is None and allocation_id is None:
+            path = self.root / "controller.json"
+        else:
+            path = self.directory(scope_id, allocation_id) / "remote-binding.json"
+        document(value, 8192)
+        _save(path, value)
+
     def evidence_ref(self, scope_id, allocation_id, record):
         from .evidence import evidence_reference
         return evidence_reference(self.root, scope_id, allocation_id, record)
@@ -153,7 +162,7 @@ class ManagedProcessUnit:
 
     def spawn(self, scope_id, allocation_id, spec_hash, argv, *, env=None,
               envelope=None, bootstrap_timeout_s=30, log_path=None,
-              extra_env=None, extra_pass_fds=()):
+              extra_env=None, extra_pass_fds=(), deadline=None):
         if type(argv) not in (tuple, list) or not argv or any(type(a) is not str for a in argv):
             raise ResourceError("INVALID_SPEC", "argv must be a nonempty string list")
         if not 0 < bootstrap_timeout_s <= MAX_BOOTSTRAP_S:
@@ -181,6 +190,10 @@ class ManagedProcessUnit:
                 raise ResourceError("OUTCOME_UNKNOWN", "unit lock is still owned; discover before creating",
                                     allocation_id=allocation_id) from None
             os.fsync(unit_fd)
+            if deadline is not None:
+                bootstrap_timeout_s = min(bootstrap_timeout_s, deadline - time.monotonic())
+                if bootstrap_timeout_s <= 0:
+                    raise ResourceError("LAUNCH_FAILED", "Managed process launch deadline elapsed before spawn")
             child_env = dict(os.environ if env is None else env)
             child_env[UNIT_ENV] = str(unit_fd)
             child_env[OWNER_ENV] = str(os.getpid())
@@ -196,6 +209,8 @@ class ManagedProcessUnit:
             if log_path is not None:
                 stdout = open(log_path, "ab")
             try:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise ResourceError("LAUNCH_FAILED", "Managed process launch deadline elapsed before spawn")
                 process = subprocess.Popen(
                     list(argv), env=child_env, stdin=subprocess.DEVNULL,
                     stdout=stdout, stderr=subprocess.STDOUT,
@@ -248,7 +263,7 @@ class ManagedProcessUnit:
         return {"phase": "RUNNING", "observation": "STALE_UNKNOWN", "identity": identity,
                 "evidence_ref": self.evidence_ref(scope_id, allocation_id, 'process.json')}
 
-    def stop(self, scope_id, allocation_id, *, terminate_deadline_ms, process=None):
+    def stop(self, scope_id, allocation_id, *, terminate_deadline_ms, process=None, strict_deadline=False):
         directory = self.directory(scope_id, allocation_id)
         record = self._read_record(directory / "process.json")
         if record is None:
@@ -274,7 +289,8 @@ class ManagedProcessUnit:
             # Reap our own child after signalling; a zombie with a matching birth
             # identity is not a live host, but leaving it unreaped leaks a PID.
             try:
-                process.wait(timeout=2)
+                wait = min(2, max(0, deadline - time.monotonic())) if strict_deadline else 2
+                process.wait(timeout=wait)
             except subprocess.TimeoutExpired:
                 pass
         stopped = unit_stopped(directory / "unit.lock", identity["unit"])

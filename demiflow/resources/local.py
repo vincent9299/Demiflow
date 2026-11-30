@@ -263,7 +263,7 @@ class LocalResourceProvider:
             return None
         return {"device_ids": [d["device_id"] for d in view["devices"]]}
 
-    def ensure_present(self, allocation_id, immutable_spec):
+    def ensure_present(self, allocation_id, immutable_spec, *, deadline=None):
         identifier(allocation_id)
         scope_id = immutable_spec["scope_id"]
         normalized = self.describe_and_normalize(
@@ -347,6 +347,7 @@ class LocalResourceProvider:
                 request["launch"]["argv"], envelope=envelope,
                 log_path=self.unit.directory(scope_id, allocation_id) / "host.log",
                 extra_env=payload.get("extra_env"), extra_pass_fds=payload.get("extra_pass_fds", ()),
+                **({"deadline": deadline} if deadline is not None else {}),
             )
         except ResourceError as exc:
             if self._control is not None:
@@ -423,9 +424,9 @@ class LocalResourceProvider:
             logging.getLogger(__name__).warning('Confirmed Local unit control socket close failed: %s',
                 allocation_id, exc_info=True)
 
-    def ensure_absent(self, exact_identity, terminate_deadline_ms):
+    def ensure_absent(self, exact_identity, terminate_deadline_ms, *, strict_deadline=False):
         try:
-            return self._retire(exact_identity, terminate_deadline_ms)
+            return self._retire(exact_identity, terminate_deadline_ms, strict_deadline=strict_deadline)
         except (OSError, ResourceError):
             # The unit's own files could not settle it: its lock is gone, or another
             # run's observation released the record between two ledger calls. A
@@ -435,7 +436,7 @@ class LocalResourceProvider:
                 raise
             return accepted
 
-    def _retire(self, exact_identity, terminate_deadline_ms):
+    def _retire(self, exact_identity, terminate_deadline_ms, *, strict_deadline=False):
         scope_id = exact_identity["scope_id"]
         allocation_id = exact_identity["allocation_id"]
         identifier(scope_id)
@@ -457,7 +458,8 @@ class LocalResourceProvider:
             return {"allocation_id": allocation_id, "cleanup": "CONFIRMED",
                     "evidence_ref": "never-spawned:" + allocation_id, "observed_at_ms": _now_ms()}
         evidence = self.unit.stop(scope_id, allocation_id, terminate_deadline_ms=terminate_deadline_ms,
-                                  process=process)
+                                  process=process,
+                                  **({"strict_deadline": True} if strict_deadline else {}))
         if evidence["confirmed"]:
             prior = self.pool.reservation_view(allocation_id)
             if prior is None or prior['state'] != 'RELEASED':
