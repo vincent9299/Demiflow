@@ -97,6 +97,24 @@ def decode_checkpoint_gap_saved(event, *, bounds):
     return _freeze(value)
 
 
+def decode_checkpoint_frontier_command(value, *, bounds):
+    """Route a producer frontier to an already registered receiver capture.
+
+    Outer work/epoch identify the receiver's original handle. The inner work
+    belongs to the original producer; no inference equates these two owners.
+    """
+    from .local_boundary import decode_logical_output_frontier
+    value = _Budget(bounds, durable=False).copy(value)
+    _fields(value, {'kind', 'cut_id', 'capture_id', 'work_id', 'assignment_epoch', 'output_frontier'})
+    if value['kind'] != 'checkpoint_frontier':
+        raise DataflowError('INVALID_CONTRACT', 'Unknown checkpoint frontier command')
+    for name in ('cut_id', 'capture_id', 'work_id'):
+        _digest(value[name])
+    _uint(value['assignment_epoch'], positive=True)
+    value['output_frontier'] = decode_logical_output_frontier(value['output_frontier'], bounds=bounds)
+    return _freeze(value)
+
+
 @dataclass(frozen=True)
 class CheckpointCaptureCommand:
     """One decoded request, with its immutable work, purpose and finite deadline.

@@ -133,3 +133,16 @@ def test_saved_event_checks_actual_contribution_against_original_physical_owner(
                 replace(saved, assignment_epoch=4)):
         with pytest.raises(DataflowError, match='FENCED'):
             decode_checkpoint_saved(bad, bounds=bounds)
+
+
+def test_gap_frontier_command_keeps_producer_and_receiver_identity_separate():
+    from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_frontier_command
+    value = dict(kind='checkpoint_frontier', cut_id='a' * 64, capture_id='b' * 64,
+        work_id='c' * 64, assignment_epoch=2, output_frontier={'work_id': 'd' * 64, 'outputs': []})
+    decoded = decode_checkpoint_frontier_command(value, bounds=make_bounds())
+    assert decoded['work_id'] == 'c' * 64 and decoded['output_frontier']['work_id'] == 'd' * 64
+    value['output_frontier']['work_id'] = 'e' * 64
+    assert decoded['output_frontier']['work_id'] == 'd' * 64
+    for changes in ({'assignment_epoch': 0}, {'kind': 'resume'}, {'deadline_ms': 5000}, {'cut_id': 'bad'}):
+        with pytest.raises(DataflowError):
+            decode_checkpoint_frontier_command({**value, **changes}, bounds=make_bounds())
