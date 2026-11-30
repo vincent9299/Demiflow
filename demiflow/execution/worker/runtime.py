@@ -402,7 +402,11 @@ class WorkerRuntime:
         if message.get('kind') not in ('Drain', 'Quiesce', 'Cancel'):
             return {}
         events = getattr(executor, '_final_progress', ())
-        return {'final_progress': list(events)} if events else {}
+        result = {'final_progress': list(events)} if events else {}
+        acknowledgements = getattr(executor, '_final_transport_acks', ())
+        if acknowledgements:
+            result['final_transport_acks'] = list(acknowledgements)
+        return result
 
     def deliver_receipt(self, receipt: dict) -> None:
         if receipt.get("boot_id") not in (None, self.boot_id):

@@ -107,6 +107,38 @@ class ControlMailbox:
             self._condition.notify_all()
             return tuple(batch)
 
+    def take_transport_acks(self, *, max_bytes: int) -> tuple[dict, ...]:
+        """Transfer only unsent cleanup ACKs into the original close receipt.
+
+        The IO pump uses the same lock, so an ACK belongs either to that pump
+        or to this bounded receipt, never both. A refused handoff leaves the
+        outbox untouched for a later drain/close retry.
+        """
+        import json
+        from demiflow.execution.contracts.dataflow_codec import encode_wire
+
+        if type(max_bytes) is not int:
+            raise DataflowError('BUDGET_EXCEEDED', 'Final transport receipt has no metadata room')
+        maximum = min(max_bytes, self._bounds.max_control_bytes)
+        with self._condition:
+            if self._closed:
+                raise DataflowError('UNKNOWN_EFFECT', 'Cleanup mailbox closed before ACK handoff')
+            values, retained, size = [], deque(), 2
+            for event in self._outbox:
+                if (event.kind != 'ack' or event.payload is None
+                        or event.payload.get('phase') not in ('consumer', 'producer_released')):
+                    retained.append(event)
+                    continue
+                value = json.loads(encode_wire(event, type_name='WorkerEvent', bounds=self._bounds))['payload']
+                size += len(json.dumps(value, sort_keys=True, separators=(',', ':'),
+                                       ensure_ascii=False).encode()) + bool(values)
+                if size > maximum:
+                    raise DataflowError('BUDGET_EXCEEDED', 'Final transport ACKs exceed close receipt bound')
+                values.append(value)
+            self._outbox = retained
+            self._condition.notify_all()
+            return tuple(values)
+
     def deliver(self, reply: "ControlReply") -> None:
         digest = _wire_digest(reply, "ControlReply", self._bounds)
         with self._condition:

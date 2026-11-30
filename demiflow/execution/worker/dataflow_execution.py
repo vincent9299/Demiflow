@@ -142,6 +142,7 @@ class DataflowWorkerExecutor:
         self._last_work_receipts = {}
         self._last_delivery_acks = {}
         self._final_progress = []
+        self._final_transport_acks = ()
         bounds = services.bounds
         self._max_pending = max(1, int(bounds.max_pending_events))
         self._max_inflight = max(1, int(bounds.max_pending_events))
@@ -1302,6 +1303,11 @@ class DataflowWorkerExecutor:
             # A real late view can still release through this mailbox/store.
             # Do not turn a failed first Drain into a successful second Drain.
             raise BaseExceptionGroup("worker cleanup failed", errors)
+        retained = len(_canonical({'final_progress': self._final_progress,
+                                   'final_transport_acks': self._final_transport_acks}).encode('utf-8'))
+        final_acks = self._mailbox.take_transport_acks(
+            max_bytes=self._instance_services.bounds.max_control_bytes - retained - 1024)
+        self._final_transport_acks += final_acks
         self._cleanup_cache()
         close_store = getattr(self._services.store, 'close', None)
         if close_store is not None:

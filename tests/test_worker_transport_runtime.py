@@ -167,6 +167,35 @@ def test_decoder_can_release_independent_frames_before_input_admission():
     assert executor.events[-1].payload['released'] is True
 
 
+def test_final_ack_handoff_is_bounded_and_shares_ownership_with_original_io_drain():
+    from dataclasses import replace
+    from demiflow.planning.dataflow_policy import resolve_runtime_policy
+    from demiflow.execution.worker.mailbox import ControlMailbox
+
+    bounds = resolve_runtime_policy({}, {}, provider='local')[1]
+    executor = _Executor()
+    executor._mailbox = mailbox = ControlMailbox(bounds=bounds, check_stop=lambda: None)
+    manager = WorkerTransport(executor, _Peer())
+    manager.send_ack(('a' * 64, 1), {'phase': 'producer_released',
+        'delivery_id': 'd' * 64, 'producer_partition': 'partition'})
+    ack = mailbox._outbox[0]
+    other = replace(ack, kind='ack', operation_id='e' * 64,
+                    payload={'delivery_id': 'legacy', 'producer_partition': 'partition'})
+    mailbox.send(other)
+    with pytest.raises(DataflowError, match='exceed close receipt bound'):
+        mailbox.take_transport_acks(max_bytes=2)
+    assert tuple(mailbox._outbox) == (ack, other)
+    # The IO pump wins this ACK; the close receipt must not copy it again.
+    assert mailbox.drain(max_events=1) == (ack,)
+    assert mailbox.take_transport_acks(max_bytes=-1) == ()
+    mailbox.send(ack)
+    taken = mailbox.take_transport_acks(max_bytes=bounds.max_control_bytes)
+    assert len(taken) == 1 and taken[0]['operation_id'] == ack.operation_id
+    assert taken[0]['work_id'] == 'a' * 64 and taken[0]['assignment_epoch'] == 1
+    assert mailbox.drain(max_events=8) == (other,)
+    assert mailbox.take_transport_acks(max_bytes=bounds.max_control_bytes) == ()
+
+
 def test_legacy_recovery_requires_each_target_tail_before_reopening_business():
     spec = SimpleNamespace(edge_id='edge', channel_id='channel', mode='memory_incremental',
                            producer_partitions=('p',), consumer_partitions=('left', 'right'))
@@ -360,6 +389,7 @@ def test_physical_close_retries_real_held_view_without_closing_notification_port
     from demiflow.planning.dataflow_policy import resolve_runtime_policy
     from demiflow.execution.exchange.dataflow_transport import PeerBuffers, read_peer
     from demiflow.execution.worker.dataflow_execution import DataflowWorkerExecutor
+    from demiflow.execution.worker.mailbox import ControlMailbox
 
     bounds = resolve_runtime_policy({}, {}, provider='local')[1]
     endpoints = [TransportEndpoint(name, None, 'boot-' + name, 'host', 'same-process', None,
@@ -369,9 +399,25 @@ def test_physical_close_retries_real_held_view_without_closing_notification_port
     receiver.bind_peer(endpoints[0], shared_allowed=True)
     closed, released = [], []
     store = SimpleNamespace(close=lambda: closed.append('store'))
-    mailbox = SimpleNamespace(close=lambda: closed.append('mailbox'))
+    mailbox = ControlMailbox(bounds=bounds, check_stop=lambda: None)
+    original_close = mailbox.close
+    def close_mailbox():
+        closed.append('mailbox')
+        original_close()
+    mailbox.close = close_mailbox
     executor = DataflowWorkerExecutor(services=SimpleNamespace(bounds=bounds, store=store), mailbox=mailbox)
     executor._peer = receiver
+    executor.assignment = SimpleNamespace(run_id='run', action_id='action', attempt=1, fence='fence',
+        lease=SimpleNamespace(allocation_id=endpoints[1].allocation_id, boot_id=endpoints[1].boot_id),
+        plan_revision=0, plan_id='f' * 64)
+    executor._transport = manager = WorkerTransport(executor, receiver)
+    release = manager.consumer({'delivery_id': 'd' * 64, 'producer_partition': 'close-a'},
+                               owner=('b' * 64, 1), rows=1)
+    release.admit(1)
+    assert mailbox.drain(max_events=1)[0].payload['released'] is False
+    def release_original():
+        released.append(True)
+        release.release()
     value = {'array': np.arange(16)}
     source = Record('a' * 64, {'source': 's', 'position': 0}, None, value,
                     row_bytes(value, max_bytes=bounds.max_row_bytes), 0)
@@ -379,7 +425,7 @@ def test_physical_close_retries_real_held_view_without_closing_notification_port
     locator = producer.put(native, format='buffer_views', row_count=1,
         encoded_bytes=source.encoded_bytes, carriers=('local_channel',), deadline_ms=2000)
     borrowed = read_peer(locator, bounds=bounds, receiver=endpoints[1], transport=receiver,
-                         deadline_ms=2000, on_released=lambda: released.append(True))
+                         deadline_ms=2000, on_released=release_original)
     body = borrowed.body
     rows = restore_buffer_block(body.layout, body.buffers, owner=body.owner, bounds=bounds)
     child = rows[0].inline['array'][2:5]
@@ -396,6 +442,13 @@ def test_physical_close_retries_real_held_view_without_closing_notification_port
         executor.close()
         assert executor._closed is True and released == [True]
         assert closed == ['store', 'mailbox']
+        runtime = WorkerRuntime.__new__(WorkerRuntime)
+        receipt = runtime._final_observations({'kind': 'Drain'}, executor)
+        assert len(receipt['final_transport_acks']) == 1
+        final_ack = receipt['final_transport_acks'][0]
+        assert (final_ack['work_id'], final_ack['assignment_epoch']) == ('b' * 64, 1)
+        assert final_ack['payload']['released'] is True
+        assert mailbox.drain(max_events=8) == ()
         executor.close()
         assert closed == ['store', 'mailbox']
     finally:
