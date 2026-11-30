@@ -10,7 +10,7 @@ import time
 
 from demiflow.execution.contracts.dataflow import HostDescriptor
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-from demiflow.execution.contracts.recovery_contract import document, identifier
+from demiflow.execution.contracts.recovery_contract import document, identifier, identity as digest_identity
 from demiflow.execution.hosts.remote_session import (
     CHALLENGE_MEDIA_TYPE, HostRunIdentity, RemoteHostRef, open_host_session,
 )
@@ -51,6 +51,9 @@ class NativeWorkerDeployment:
                 or len({host.reference.host_id for host in self.hosts}) != len(self.hosts)):
             raise ValueError('Native Worker deployment requires distinct admitted hosts')
 
+    def _origin_name(self, host_id):
+        return 'native-host-origin-' + digest_identity([self.reference, host_id])
+
     def _bind_run(self, run, identity, store_id):
         from demiflow.execution.storage.objects import _no_symlink
 
@@ -58,17 +61,38 @@ class NativeWorkerDeployment:
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'native Worker run directory is outside the shared deployment root')
         _no_symlink(self.bindings_root)
         relative = run.directory.relative_to(self.shared_root).as_posix()
-        binding = document({'run': asdict(identity), 'relative_run': relative, 'store_id': store_id}, 2048)
+        binding = {'run': asdict(identity), 'relative_run': relative, 'store_id': store_id}
+        if run._native_host_admission == 'journal-origin-v1':
+            binding['unstarted_hosts'] = sorted(host.reference.host_id for host in self.hosts
+                if run.journal.source_binding(self._origin_name(host.reference.host_id)) is None)
+        raw = document(binding, 8192)
         target = self.bindings_root / (identity.run_id + '.json')
         with tempfile.NamedTemporaryFile(dir=self.bindings_root, prefix='.run-', delete=False) as stream:
             temporary = Path(stream.name)
             try:
-                stream.write(binding)
+                stream.write(raw)
                 stream.flush()
                 os.fsync(stream.fileno())
                 temporary.replace(target)
+                directory = os.open(self.bindings_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
             finally:
                 temporary.unlink(missing_ok=True)
+        run._unstarted_native_hosts = frozenset(binding.get('unstarted_hosts', ()))
+
+    def authorize_host_launch(self, run, host_id, *, store_id):
+        if host_id not in run._unstarted_native_hosts:
+            return
+        name = self._origin_name(host_id)
+        # Record the original host before revoking admission without an old
+        # controller. The remote knows it can receive a launch only afterwards.
+        if run.journal.source_binding(name) is None:
+            run.journal.bind_source(run.fence, name, {'schema': 'demiflow.native-host-origin.v1',
+                'deployment': self.reference, 'host_id': host_id, 'first_attempt': run.attempt})
+        self._bind_run(run, HostRunIdentity(run.ref.run_id, run.attempt, run.fence), store_id)
 
     def open_run(self, run, *, store, policy, bounds):
         identity = HostRunIdentity(run.ref.run_id, run.attempt, run.fence)

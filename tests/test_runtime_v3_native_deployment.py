@@ -150,6 +150,8 @@ def crash_after_cut(execution, image):
 with native_worker_deployments([deployment]), RunContext.start(
         deployment.shared_root / 'run', limits=_RUN_LIMITS, worker_host_ref=deployment.reference
 ) as run, data.local_execution(workers=1, partitions=1, batch_rows=1, worker_mode='process', memory_bytes=256 << 20):
+    if fault == 'before-first-action':
+        os._exit(73)
     assert _first_action() == [{'id': 0}, {'id': 1}]
     if fault in ('before-send', 'birth'):
         NativeWorkerProvider.reconcile_claim = crash_after_birth
@@ -160,8 +162,7 @@ raise AssertionError('the Driver did not reach the injected crash window')
 '''
 
 
-@pytest.mark.parametrize('fault', ('before-send', 'birth', 'confirmed-cut'))
-def test_driver_exit_reconciles_original_allocation_before_action_recovery(tmp_path, monkeypatch, fault):
+def _stop_driver(tmp_path, fault):
     project = Path(__file__).resolve().parents[1]
     child = subprocess.run(
         [sys.executable, '-B', '-c', _CRASH_WITH_ORIGINAL_WORKER, str(tmp_path), fault],
@@ -169,6 +170,31 @@ def test_driver_exit_reconciles_original_allocation_before_action_recovery(tmp_p
         capture_output=True, text=True, timeout=45,
     )
     assert child.returncode == 73, child.stdout + child.stderr
+
+
+def test_original_run_can_resume_before_its_first_native_host_contact(tmp_path, monkeypatch):
+    _stop_driver(tmp_path, 'before-first-action')
+    deployment, open_local_carrier, children = _managed_host(tmp_path)
+    monkeypatch.setattr(remote_session, '_start_transport', open_local_carrier)
+    directory = deployment.shared_root / 'run'
+    journal = RunJournal(directory)
+    run_id = journal.recovery_identity()['run_id']
+    assert not list(deployment.bindings_root.iterdir())
+
+    with native_worker_deployments([deployment]), RunContext.resume(RunRef(str(directory), run_id)) as run, (
+        data.local_execution(workers=1, partitions=1, batch_rows=1, worker_mode='process', memory_bytes=256 << 20)
+    ):
+        assert run.attempt == 2
+        assert _first_action() == [{'id': 0}, {'id': 1}]
+        published = json.loads((deployment.bindings_root / (run_id + '.json')).read_text())
+        assert published['run']['attempt'] == 2 and published['unstarted_hosts'] == []
+    assert len(children) == 1 and children[0].poll() is not None
+    assert journal.execution_status()['status'] == 'succeeded'
+
+
+@pytest.mark.parametrize('fault', ('before-send', 'birth', 'confirmed-cut'))
+def test_driver_exit_reconciles_original_allocation_before_action_recovery(tmp_path, monkeypatch, fault):
+    _stop_driver(tmp_path, fault)
     worker = json.loads((tmp_path / 'scope.json').read_text())
     deployment, open_local_carrier, children = _managed_host(tmp_path)
     monkeypatch.setattr(remote_session, '_start_transport', open_local_carrier)

@@ -375,9 +375,11 @@ class RunContext:
                     unconfirmed_window='target')
                 if self.worker_host_ref is not None:
                     configuration['worker_host_ref'] = self.worker_host_ref
+                    configuration['native_host_admission'] = 'journal-origin-v1'
             if self.worker_host_ref is not None:
                 from demiflow.execution.hosts.native_deployment import resolve_native_deployment
                 self._native_worker_deployment = resolve_native_deployment(self.worker_host_ref)
+                self._native_host_admission = configuration.get('native_host_admission')
             self.ref = RunRef(str(self.directory), configuration["run_id"])
             if self.resuming and self.ref.run_id != self.expected_run_id:
                 raise RecoveryContractError("RunRef identity does not match its directory")

@@ -487,6 +487,7 @@ class NativeHostEndpoint(LocalHostEndpoint):
         super().prepare(assignment, recovery_image=recovery_image)
         run = self._services.action.context
         deployment, host, host_boot = self._connector.original_host(self._lease.host_id)
+        run._native_worker_deployment.authorize_host_launch(run, host, store_id=self._services.store.store_id)
         run.journal.bind_source(run.fence, allocation_binding_name(self._allocation_id), {
             'schema': 'demiflow.native-allocation-binding.v1',
             'deployment': deployment, 'host_id': host, 'host_boot': host_boot,

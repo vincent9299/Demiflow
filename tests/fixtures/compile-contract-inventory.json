@@ -369,6 +369,9 @@
     "operators/relational.py",
     "planning/dataflow_relational_regions.py"
    ],
+   "native_host_admission": [
+    "execution/pipeline/run_context.py"
+   ],
    "native_key": [
     "execution/native_queue/dataflow_fetch.py",
     "execution/operator_bindings/dataflow_search.py",
@@ -636,6 +639,9 @@
    ],
    "managed_http_devices": [
     "planning/dataflow_models.py"
+   ],
+   "native_host_admission": [
+    "execution/pipeline/run_context.py"
    ],
    "native_key": [
     "execution/compiler_support/dataflow_native.py"

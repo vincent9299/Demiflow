@@ -98,7 +98,7 @@ def test_every_key_a_reader_asks_for_is_explained():
     # (the run record, a sink declaration) and the inner mapping of graph_result.
     assert unexplained == {'limits', 'limits_explicit', 'run_id', 'started_at',     # run record
                            'unconfirmed_window',                                    # run record
-                           'stream_protocol', 'worker_host_ref',                     # run recovery format and placement
+                           'stream_protocol', 'worker_host_ref', 'native_host_admission',  # run format and placement
                            'partition_id', 'sink_id',                                # sink declaration
                            'ancestor', 'targets'}                                    # inside graph_result
     assert set(schema.READ_WITHOUT_WRITER) <= read and not set(schema.READ_WITHOUT_WRITER) & written
