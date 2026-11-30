@@ -28,7 +28,8 @@ def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: 
             policy = replace(policy, worker_mode=physical.policy.worker_mode)
         resources, job_resources, job_gpu = driver_resources(action, policy, store=store, bounds=bounds)
         hosts = driver_hosts(action, policy, store, bounds, provider=resources.provider)
-        journal_service = DriverJournalService(action, store=store, bounds=bounds)
+        journal_service = DriverJournalService(action, store=store, bounds=bounds,
+                                               request_shares=getattr(run, 'request_shares', None))
         return DriverServices(action=action, journal_service=journal_service, store=store,
                               resources=resources, policy=policy, bounds=bounds, hosts=hosts,
                               clock_ms=lambda: int(time.time() * 1000), job_resources=job_resources, job_gpu=job_gpu)
