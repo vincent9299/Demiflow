@@ -615,6 +615,33 @@ def json_metadata_memory_bound(encoded_bytes):
     return nodes * (256 + 32 + key_header) + 4 * encoded_bytes
 
 
+def metadata_structure_bound(value):
+    """Resident ceiling for a closed template, without Python alias discounts.
+
+    Unlike metadata_bytes (a live owner's measurement), every leaf occurrence
+    counts independently. Reusing one maximum int/string/ref while constructing
+    a passive template must not imply aliases in a later decoded snapshot.
+    Dict/proxy tables and list/tuple slots cover the original frozen and parsed
+    containers; only closed primitive platform metadata is accepted here.
+    """
+    from types import MappingProxyType
+    count = 0
+    def visit(item, depth):
+        nonlocal count
+        count += 1
+        if count > 262144 or depth > 32:
+            _fail('BUDGET_EXCEEDED', 'metadata bound exceeds its closed structural window')
+        if type(item) in (dict, MappingProxyType):
+            return 256 + 64 * len(item) + sum(visit(key, depth + 1) + visit(child, depth + 1)
+                                             for key, child in item.items())
+        if type(item) in (tuple, list):
+            return 128 + 16 * len(item) + sum(visit(child, depth + 1) for child in item)
+        if type(item) in (str, bytes, int, float, bool, type(None)):
+            return sys.getsizeof(item)
+        _fail('INVALID_CONTRACT', 'metadata bound requires a closed platform template')
+    return visit(value, 0)
+
+
 def frozen_payload_memory_bound(payload_bytes):
     """Return (native, typed-tree) bounds for an independently frozen row.
 

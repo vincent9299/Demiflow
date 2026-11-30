@@ -84,7 +84,7 @@ def frozen_row_layout_bound(payload_bytes, *, record_metadata, backing_bytes, bo
     and distinct frozen backing owners. Payload text is counted separately:
     scalar encodings and mapping keys are retained from the original payload.
     """
-    from .record_codec import metadata_bytes, _MAX_NODES
+    from .record_codec import metadata_structure_bound as metadata_bytes, _MAX_NODES
     for value in (payload_bytes, backing_bytes):
         if type(value) is not int or value < 0:
             _fail('frozen row layout bound requires nonnegative byte limits')

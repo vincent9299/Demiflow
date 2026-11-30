@@ -29,6 +29,7 @@ def checkpoint_transfer_metadata_bound(*, spec, store_id, layout_bytes=0, layout
     never read and a visible row does not define its backing size.
     """
     from ..contracts.recovery_contract import document
+    from ..contracts.record_codec import metadata_structure_bound
     maximum = 2**63 - 1
     ref = dict(store_id=store_id, key='f' * 64, digest='f' * 64,
         size_bytes=maximum, media_type=RECORD_FRAMES_MEDIA_TYPE)
@@ -50,7 +51,7 @@ def checkpoint_transfer_metadata_bound(*, spec, store_id, layout_bytes=0, layout
             row_count=1, encoded_bytes=maximum, artifact=artifact, peer=locator))
     durable, memory = payload(ref, None), payload(None, peer)
     return (max(len(document(durable)), len(document(memory)) + layout_bytes),
-            max(metadata_bytes(durable), metadata_bytes(memory) + layout_memory) + 256)
+            max(metadata_structure_bound(durable), metadata_structure_bound(memory) + layout_memory) + 256)
 
 
 def checkpoint_gap_template(stream, *, blocks, reference):

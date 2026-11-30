@@ -89,3 +89,18 @@ def test_native_owner_bound_covers_descriptors_and_complete_frozen_backing():
     limit = frozen_row_layout_bound(64, record_metadata=metadata,
                                     backing_bytes=1024**2, bounds=b)
     assert limit.backing_bytes == 1024**2
+
+
+def test_passive_metadata_template_never_discounts_repeated_leaf_identity():
+    maximum = 2**63 - 1
+    reference = {'digest': 'f' * 64, 'size_bytes': maximum}
+    template = {'shape': [maximum] * 32, 'strides': [maximum] * 32,
+                'references': [reference] * 8}
+    # A later decode does not promise the template's shared int/ref objects.
+    decoded = json.loads(json.dumps(template))
+    from demiflow.execution.contracts.dataflow import _freeze_json
+    frozen = _freeze_json(decoded, 'original decoded metadata')
+    bound = codec.metadata_structure_bound(template)
+    assert codec.metadata_bytes(template) < codec.metadata_bytes(decoded)
+    assert codec.metadata_bytes(decoded) <= bound
+    assert codec.metadata_bytes(frozen) <= bound

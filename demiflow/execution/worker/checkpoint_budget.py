@@ -7,9 +7,8 @@ No live reader, kernel, writer, or resource authority is constructed here.
 """
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-import sys
 
-from demiflow.execution.contracts.record_codec import metadata_bytes
+from demiflow.execution.contracts.record_codec import metadata_structure_bound as metadata_bytes
 from demiflow.execution.contracts.recovery_contract import document
 
 
@@ -261,11 +260,7 @@ def _frozen_size(value):
     # snapshot._freeze replaces maps with MappingProxyType and lists with
     # tuples. Count every immutable leaf occurrence, including repeated IDs:
     # aliasing can only reduce the actual original metadata_bytes charge.
-    if type(value) is dict:
-        return 256 + 64 * len(value) + sum(_frozen_size(k) + _frozen_size(v) for k, v in value.items())
-    if type(value) in (list, tuple):
-        return sys.getsizeof(tuple(value)) + sum(_frozen_size(v) for v in value)
-    return sys.getsizeof(value)
+    return metadata_bytes(value)
 
 
 @dataclass(frozen=True)

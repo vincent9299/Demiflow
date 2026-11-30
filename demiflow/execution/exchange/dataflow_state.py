@@ -33,7 +33,7 @@ def checkpoint_channel_template(spec, *, leases):
         sequence_next=maximum, routing_ordinal=maximum,
         readers={reader: dict(cursor=maximum, rows_left=maximum, bytes_left=maximum,
                              tombstone=False) for reader in spec.consumer_partitions},
-        eoi=list(spec.producer_partitions), stopped=list(spec.consumer_partitions),
+        eoi=list(spec.producer_partitions), stopped=list(spec.producer_partitions),
         tombstone=False, buffer_bytes=0, resident_bytes=maximum, lease_bytes=maximum,
         leases=[dict(operation_id=f'{index:064x}', reader_id=max(spec.consumer_partitions, key=len),
                      rows=maximum, size_bytes=maximum) for index in range(leases)],
