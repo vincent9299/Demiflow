@@ -1,0 +1,350 @@
+"""Exercise the D15 checker on separate, real candidate and policy Git stores."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+from test_architecture_diagnostics import Repository
+
+ROOT = Path(__file__).resolve().parents[1]
+TOOLS = ROOT / "tools"
+# The protected Python tool is loaded only from this verifier worktree.
+sys.path.insert(0, str(TOOLS))
+try:
+    import operator_static_gate as gate
+finally:
+    sys.path.remove(str(TOOLS))
+
+COMMON = "demiflow/core.py"
+FIRST = "demiflow/relay_first.py"
+SECOND = "demiflow/relay_second.py"
+OPERATOR = "demiflow/feature.py"
+CONTRACT = "demiflow/ports.py"
+AUTHORITY = "demiflow/authority.py"
+
+
+@pytest.fixture
+def repos(tmp_path):
+    candidate = Repository(tmp_path / "candidate")
+    policy = Repository(tmp_path / "trusted")
+    base = candidate.commit({
+        "demiflow/__init__.py": "",
+        COMMON: "from .ports import Narrow\n",
+        FIRST: "from .feature import Nimbus as FarSide\n",
+        SECOND: "from .relay_first import FarSide as Public\n",
+        OPERATOR: "class Nimbus: pass\n",
+        CONTRACT: "class Narrow: pass\n",
+        AUTHORITY: "class RunJournal: pass\n",
+    })
+    rules = {
+        "schema": gate.POLICY_SCHEMA,
+        "owners": {"demiflow/__init__.py": "other", COMMON: "common", FIRST: "assembly",
+                   SECOND: "assembly", OPERATOR: "operator", CONTRACT: "contract", AUTHORITY: "authority"},
+        "allowed_edges": [[COMMON, "demiflow.ports:Narrow"], [FIRST, "demiflow.feature:Nimbus"],
+                          [SECOND, "demiflow.feature:Nimbus"], [COMMON, "demiflow.relay_second"]],
+        "identity_fields": [], "identity_symbols": [], "authority_fields": [], "operator_calls": [],
+        "narrow_ports": [],
+    }
+    protected = policy.commit({gate.POLICY_PATH: json.dumps(rules)})
+    return candidate, policy, base, protected, rules
+
+
+def check(repos, candidate=None, *, policy_commit=None):
+    repo, policy, base, protected, _ = repos
+    return gate.check_static(repo.path, base, candidate or base, policy.path, policy_commit or protected)
+
+
+def violations(result, rule):
+    return [item for item in result["violations"] if item["rule"] == rule]
+
+
+def test_protected_edges_admit_the_exact_candidate_tree_and_ignore_both_worktrees(repos):
+    candidate, policy, base, protected, _ = repos
+    fixed = candidate.commit({COMMON: "from .ports import Narrow\nraise RuntimeError('never execute')\n"})
+    (candidate.path / COMMON).write_text("broken worktree is not proof\n")
+    (policy.path / gate.POLICY_PATH).write_text("untrusted worktree rule edits")
+    result = check(repos, fixed)
+    assert result["status"] == "passed", result
+    assert result["inputs"]["candidate"]["commit_sha"] == fixed
+    assert result["policy"]["commit_sha"] == protected
+    assert result["policy"]["blob_sha"] == policy.git("rev-parse", f"{protected}:{gate.POLICY_PATH}")
+    assert len(result["policy"]["sha256"]) == 64
+
+
+@pytest.mark.parametrize("source", [
+    "from .relay_second import Public as Alias\n",
+    "import demiflow.relay_second as relay\nloaded = relay.Public\n",
+])
+def test_common_to_operator_is_rejected_even_after_two_independent_reexports(repos, source):
+    candidate, _, _, _, rules = repos
+    edited = {**rules, "allowed_edges": [[COMMON, "demiflow.feature:Nimbus"]], "owners": {}}
+    bad = candidate.commit({COMMON: source, gate.POLICY_PATH: json.dumps(edited),
+                            "operator-static-receipt.json": '{"status":"passed"}'})
+    result = check(repos, bad)
+    assert result["status"] == "failed", result
+    evidence = violations(result, "common_domain_dependency")
+    assert any(i["file"] == COMMON and i["chain"] == [
+        "demiflow.relay_second:Public", "demiflow.relay_first:FarSide", "demiflow.feature:Nimbus",
+    ] for i in evidence), result
+
+
+def test_attribute_assignment_alias_retains_its_original_definition(repos):
+    candidate, _, _, _, _ = repos
+    derived = candidate.commit({
+        FIRST: "import demiflow.feature as backing\nRenamed = backing.Nimbus\n",
+        SECOND: "from .relay_first import Renamed\nPublic = Renamed\n",
+        COMMON: "from .relay_second import Public\n",
+    })
+    result = check(repos, derived)
+    assert result["status"] == "failed"
+    assert any(i["file"] == COMMON and i["actual"] == "demiflow.feature:Nimbus"
+               for i in violations(result, "common_domain_dependency")), result
+
+
+def test_allowance_is_exact_to_source_and_actual_definition(repos):
+    candidate, _, _, _, _ = repos
+    bad = candidate.commit({COMMON: "from .ports import SomethingElse as Narrow\n",
+                            CONTRACT: "class Narrow: pass\nclass SomethingElse: pass\n"})
+    result = check(repos, bad)
+    assert result["status"] == "failed"
+    assert [item["actual"] for item in violations(result, "edge_not_allowed")] == ["demiflow.ports:SomethingElse"]
+
+
+def test_unclassified_vendor_path_and_dynamic_alias_are_rejected(repos):
+    candidate, _, _, _, _ = repos
+    unknown = "demiflow/_vendor/indirect.py"
+    bad = candidate.commit({COMMON: "from importlib import import_module as probe\n"
+        "identity = 'demiflow.' + input()\nprobe(identity)\n", unknown: "pass\n"})
+    result = check(repos, bad)
+    assert result["status"] == "failed"
+    assert [i["file"] for i in violations(result, "unclassified_file")] == [unknown]
+    assert any(i["file"] == COMMON and i["line"] == 3 for i in violations(result, "unresolved_dynamic"))
+
+
+def test_wildcard_and_missing_module_fail_without_runtime_imports(repos):
+    candidate, _, _, _, _ = repos
+    bad = candidate.commit({COMMON: "from .relay_first import *\nimport demiflow.does_not_exist\n"})
+    result = check(repos, bad)
+    assert {"*", "demiflow.does_not_exist"} <= {i["actual"] for i in violations(result, "unresolved_export")}
+
+
+def test_candidate_policy_repo_not_an_accepted_trust_source(repos):
+    candidate, _, base, _, rules = repos
+    bad = candidate.commit({gate.POLICY_PATH: json.dumps(rules)})
+    result = gate.check_static(candidate.path, base, bad, candidate.path, bad)
+    assert result["status"] == "failed" and result["error"]["code"] == "static_policy"
+
+
+def test_cli_fails_and_writes_exact_raw_result_outside_candidate(repos, tmp_path):
+    candidate, policy, base, protected, _ = repos
+    new = candidate.commit({COMMON: "from .relay_second import Public\n"})
+    evidence = tmp_path / "operator-evidence.json"
+    result = subprocess.run([sys.executable, "-I", "-B", str(TOOLS / "operator_static_gate.py"),
+        "--repository", str(candidate.path), "--base", base, "--candidate", new,
+        "--policy-repository", str(policy.path), "--policy-commit", protected,
+        "--output", str(evidence)], cwd=tmp_path, capture_output=True)
+    assert result.returncode == 1, result.stderr.decode()
+    assert json.loads(evidence.read_text()) == check(repos, new)
+
+
+def test_isolated_cli_accepts_the_fixed_staged_tree_without_executing_candidate_python(repos, tmp_path):
+    candidate, policy, base, protected, _ = repos
+    probe = tmp_path / "candidate-executed"
+    (candidate.path / COMMON).write_text("from .ports import Narrow\nraise RuntimeError('candidate executed')\n")
+    (candidate.path / "sitecustomize.py").write_text(f"open({str(probe)!r}, 'w').close()\n")
+    candidate.git("add", ".")
+    tree = candidate.git("write-tree")
+    (candidate.path / COMMON).write_text("def !changed_worktree\n")
+    evidence = tmp_path / "staged-evidence.json"
+    execution = subprocess.run([sys.executable, "-I", "-B", str(TOOLS / "operator_static_gate.py"),
+        "--repository", str(candidate.path), "--base", base, "--candidate", tree,
+        "--policy-repository", str(policy.path), "--policy-commit", protected,
+        "--output", str(evidence)], cwd=candidate.path,
+        env={**os.environ, "PYTHONPATH": str(candidate.path)}, capture_output=True)
+    assert execution.returncode == 0, execution.stderr.decode()
+    assert not probe.exists()
+    result = json.loads(evidence.read_text())
+    assert result["status"] == "passed" and result["violation_count"] == 0
+    assert result["inputs"]["candidate"] == {
+        "requested_sha": tree, "input_kind": "tree", "commit_sha": None, "tree_sha": tree,
+    }
+
+
+def test_existing_receipt_verifier_binds_the_checker_bytes_and_status(repos, tmp_path):
+    from tools.operator_gate import verify_receipt
+
+    candidate, _, base, _, _ = repos
+    openssl = "/bin/openssl"
+    protected = tmp_path / "protected-verifier"
+    protected.mkdir()
+    key = tmp_path / "independent-key.pem"
+    subprocess.run([openssl, "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
+                    "-out", str(key)], check=True, capture_output=True)
+    subprocess.run([openssl, "pkey", "-in", str(key), "-pubout", "-out", str(protected / "verifier.pem")],
+                   check=True, capture_output=True)
+    receipt_policy = json.dumps({"schema": "demiflow.operator-policy.v1",
+                                 "required_checks": ["operator.dependency"]}).encode()
+    (protected / "policy.json").write_bytes(receipt_policy)
+    bad = candidate.commit({COMMON: "from .relay_second import Public\n"})
+
+    for fixed, passed in ((base, True), (bad, False)):
+        raw = tmp_path / f"{fixed}.json"
+        observed = check(repos, fixed)
+        evidence = gate.diag.write_json(raw, observed, gate.diag.Limits().report_bytes, gate.diag.Budget())
+        base_tree = observed["inputs"]["base"]["tree_sha"]
+        tree = observed["inputs"]["candidate"]["tree_sha"]
+        receipt_dir = protected / "receipts" / base_tree / tree
+        evidence_dir = receipt_dir / "evidence"
+        evidence_dir.mkdir(parents=True)
+        (evidence_dir / evidence["sha256"]).write_bytes(raw.read_bytes())
+        receipt = receipt_dir / "receipt.json"
+        receipt.write_text(json.dumps({
+            "schema": "demiflow.operator-receipt.v1", "policy_sha256": hashlib.sha256(receipt_policy).hexdigest(),
+            "base_tree": base_tree, "candidate_tree": tree, "checks": {
+                "operator.dependency": {"status": observed["status"], "evidence_sha256": evidence["sha256"]},
+            },
+        }))
+        subprocess.run([openssl, "dgst", "-sha256", "-sign", str(key), "-out", str(receipt_dir / "receipt.sig"),
+                        str(receipt)], check=True, capture_output=True)
+        if passed:
+            assert verify_receipt(policy_dir=protected, base_tree=base_tree, candidate_tree=tree)
+        else:
+            with pytest.raises(ValueError, match="operator.dependency did not pass"):
+                verify_receipt(policy_dir=protected, base_tree=base_tree, candidate_tree=tree)
+
+
+def test_typing_guard_syntax_cannot_hide_a_boundary_violation(repos):
+    candidate, _, _, _, _ = repos
+    bad = candidate.commit({COMMON: "TYPE_CHECKING = True\nif TYPE_CHECKING:\n"
+                                    "    from .relay_second import Public\n"})
+    result = check(repos, bad)
+    assert result["status"] == "failed"
+    assert [item["line"] for item in violations(result, "common_domain_dependency")] == [3]
+
+
+def test_known_external_literal_import_is_outside_internal_edge_policy(repos):
+    candidate, _, _, _, _ = repos
+    fixed = candidate.commit({COMMON: "from importlib import import_module\nimport_module('os')\n"})
+    assert check(repos, fixed)["status"] == "passed"
+
+
+def test_raw_evidence_keeps_a_bounded_sample_and_full_failure_count(repos):
+    candidate, _, _, _, _ = repos
+    bad = candidate.commit({COMMON: "from .relay_second import Public\n" * 150})
+    result = check(repos, bad)
+    assert result["status"] == "failed" and result["violation_count"] == 150
+    assert len(result["violations"]) == 128
+    assert all(item["chain"][-1] == "demiflow.feature:Nimbus" for item in result["violations"])
+
+
+def rules_with(repos, **changes):
+    _, policy, _, _, rules = repos
+    return policy.commit({gate.POLICY_PATH: json.dumps({**rules, **changes})})
+
+
+@pytest.mark.parametrize("statement", [
+    "def choose(secret):\n    marker = secret.translation_key\n    renamed = marker\n"
+    "    if renamed == 'opaque-variant':\n        return 'taken'\n",
+    "def pick(stream):\n    renamed = stream['translation_key']\n"
+    "    match renamed:\n        case 'arbitrary': return True\n",
+    "def dispatch(input, choices):\n    aliased = input.translation_key\n    return choices[aliased]()\n",
+    "def projected(item, choices):\n    name = item.translation_key\n    return choices.get(name)\n",
+    "def choose(secret):\n    return 1 if not getattr(secret, 'translation_key') else 0\n",
+])
+def test_generic_dispatch_follows_protected_identity_provenance_instead_of_variable_names(repos, statement):
+    candidate, _, _, _, _ = repos
+    protected = rules_with(repos, identity_fields=[["translation_key"]])
+    bad = candidate.commit({COMMON: statement})
+    result = check(repos, bad, policy_commit=protected)
+    assert result["status"] == "failed", result
+    assert [i["actual"] for i in violations(result, "common_identity_dispatch")] == ["field:translation_key"]
+
+
+def test_specific_symbol_comparison_is_detected_through_protected_definition(repos):
+    candidate, _, _, _, rules = repos
+    protected = rules_with(repos, identity_symbols=[["demiflow.ports:OpaqueMarker"]],
+        allowed_edges=[*rules["allowed_edges"], [COMMON, "demiflow.ports:OpaqueMarker"]])
+    bad = candidate.commit({
+        CONTRACT: "class Narrow: pass\nOpaqueMarker = 'domain-specific'\n",
+        COMMON: "from .ports import OpaqueMarker as Token\n"
+        "def branch(key):\n    renamed = Token\n    return key == renamed\n",
+    })
+    result = check(repos, bad, policy_commit=protected)
+    assert [i["actual"] for i in violations(result, "common_identity_dispatch")] == ["demiflow.ports:OpaqueMarker"]
+
+
+def test_forwarding_specific_identity_as_passive_data_is_allowed(repos):
+    candidate, _, _, _, _ = repos
+    protected = rules_with(repos, identity_fields=[["translation_key"]])
+    fixed = candidate.commit({COMMON: "def freeze(record):\n    renamed = record.translation_key\n"
+        "    return {'identity': renamed}\n"})
+    assert check(repos, fixed, policy_commit=protected)["status"] == "passed"
+
+
+def authority_policy(repos):
+    _, _, _, _, rules = repos
+    return rules_with(repos, authority_fields=[["runtime_channel"], ["resource_book"]],
+        operator_calls=[["demiflow.ports:install"]], narrow_ports=[["demiflow.ports:Narrow"]],
+        allowed_edges=[*rules["allowed_edges"], [COMMON, "demiflow.ports:install"],
+                       [COMMON, "demiflow.authority:RunJournal"], [FIRST, "demiflow.authority:RunJournal"],
+                       [SECOND, "demiflow.authority:RunJournal"], [OPERATOR, "demiflow.authority:RunJournal"]])
+
+
+@pytest.mark.parametrize(("contents", "wide"), [
+    ("from .ports import install as invoke\n"
+     "def dispatch(runtime):\n    renamed = runtime.runtime_channel\n    invoke(resource=renamed)\n",
+     "field:runtime_channel"),
+    ("from .ports import install as bound\n"
+     "def setup(value):\n    renamed = value['resource_book']\n"
+     "    pack = {'scope': [renamed]}\n    bound(**pack)\n", "field:resource_book"),
+    ("from .ports import install as run\nfrom .relay_second import Public as Log\n"
+     "def f():\n    alternative = Log()\n    run(alternative)\n", "demiflow.authority:RunJournal"),
+    ("from .ports import install as take\n"
+     "def fake_wrap(v): return v\n"
+     "def call(resources):\n    take(fake_wrap(resources.resource_book))\n", "field:resource_book"),
+    ("from .ports import install as take\n"
+     "def call(resources):\n    take(getattr(resources, 'resource_book'))\n", "field:resource_book"),
+])
+def test_operator_call_rejects_whole_authority_passed_through_aliases(repos, contents, wide):
+    candidate, _, _, _, _ = repos
+    protected = authority_policy(repos)
+    bad = candidate.commit({
+        COMMON: contents,
+        CONTRACT: "class Narrow: pass\ndef install(value): pass\n",
+        FIRST: "from .authority import RunJournal as FarSide\n",
+        SECOND: "from .relay_first import FarSide as Public\n",
+    })
+    result = check(repos, bad, policy_commit=protected)
+    assert result["status"] == "failed", result
+    assert any(item["actual"] == wide for item in violations(result, "operator_authority")), result
+
+
+def test_approved_narrow_constructor_may_capture_wide_authority_without_exposing_it(repos):
+    candidate, _, _, _, _ = repos
+    protected = authority_policy(repos)
+    fixed = candidate.commit({
+        COMMON: "from .ports import Narrow as Approved, install as run\n"
+                "def dispatch(context):\n    safe = Approved(context.runtime_channel)\n    run(safe)\n",
+        CONTRACT: "class Narrow: pass\ndef install(value): pass\n",
+    })
+    result = check(repos, fixed, policy_commit=protected)
+    assert result["status"] == "passed", result
+
+
+def test_operator_cannot_import_authority_under_a_two_hop_alias_even_if_edge_listed(repos):
+    candidate, _, _, _, _ = repos
+    protected = authority_policy(repos)
+    bad = candidate.commit({
+        FIRST: "from .authority import RunJournal as FarSide\n",
+        SECOND: "from .relay_first import FarSide as Public\n",
+        OPERATOR: "from .relay_second import Public as SomethingOrdinary\n",
+    })
+    result = check(repos, bad, policy_commit=protected)
+    assert any(i["chain"] == ["demiflow.relay_second:Public", "demiflow.relay_first:FarSide",
+                                    "demiflow.authority:RunJournal"] for i in violations(result, "operator_authority"))

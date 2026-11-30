@@ -218,7 +218,7 @@ def fixed_inputs(repository, base, candidate, budget, inputs=None):
     return inputs
 
 
-def modules_at(repository, identity, budget):
+def modules_at(repository, identity, budget, *, include_vendor=False):
     with GitReader(repository, ['ls-tree', '-r', '-z', '-l', identity['tree_sha'], '--', 'demiflow'], budget) as reader:
         raw = reader.output(budget.limits.metadata_bytes)
     entries = raw.split(b'\0')
@@ -235,7 +235,7 @@ def modules_at(repository, identity, budget):
         mode, kind, oid, size = meta.decode('ascii').split()
         if mode not in ('100644', '100755') or kind != 'blob' or not size.isdigit():
             raise DiagnosticError('source_mode', f'Python source is not a regular Git blob: {path} ({mode}/{kind})')
-        if '_vendor' in path.split('/'):
+        if not include_vendor and '_vendor' in path.split('/'):
             excluded += 1
             continue
         count = int(size)
@@ -257,10 +257,10 @@ def modules_at(repository, identity, budget):
                                           'metadata_entries': len(entries)-1, 'metadata_bytes': len(raw)}
 
 
-def resolve(name, modules):
+def resolve(name, modules, *, include_vendor=False):
     if name != 'demiflow' and not name.startswith('demiflow.'):
         return None
-    if '_vendor' in name.split('.'):
+    if not include_vendor and '_vendor' in name.split('.'):
         return None
     while name:
         if name in modules:
@@ -278,11 +278,20 @@ def relative_name(module, level, package):
     return '.'.join(parts[:len(parts)-level+1] + ([module] if module else []))
 
 
-def scan_source(meta, raw, modules, rows, budget):
+def source_ast(meta, raw):
     try:
-        tree = ast.parse(raw, filename=meta['path'])
+        return ast.parse(raw, filename=meta['path'])
     except (SyntaxError, ValueError, RecursionError) as exc:
         raise DiagnosticError('syntax', f"{meta['path']}: {exc}") from exc
+
+
+def scan_source(meta, raw, modules, rows, budget, *, tree=None, include_vendor=False):
+    if tree is None:
+        tree = source_ast(meta, raw)
+
+    def target_for(name):
+        return resolve(name, modules, include_vendor=include_vendor)
+
     package = meta['module'] if meta['is_package'] else meta['module'].rpartition('.')[0]
     stack = [(tree, 'top')]
 
@@ -296,14 +305,14 @@ def scan_source(meta, raw, modules, rows, budget):
         node, kind = stack.pop()
         if isinstance(node, ast.Import):
             for alias in node.names:
-                target = resolve(alias.name, modules)
+                target = target_for(alias.name)
                 if target:
                     add('static', node, kind, dst=target, names=[], name=alias.name, raw=alias.name)
         elif isinstance(node, ast.ImportFrom):
             origin = relative_name(node.module, node.level, package)
             for alias in node.names:
                 full = origin+'.'+alias.name
-                target = full if full in modules else resolve(origin, modules)
+                target = full if full in modules else target_for(origin)
                 if target:
                     add('static', node, kind, dst=target,
                         names=[] if full in modules else [alias.name], name=alias.name, raw=full if full in modules else origin)
@@ -322,13 +331,13 @@ def scan_source(meta, raw, modules, rows, budget):
                             add('unresolved_dynamic', node, kind, called=called, reason='computed relative package')
                             target_package = ''
                         name = relative_name(name.lstrip('.'), len(name)-len(name.lstrip('.')), target_package) if target_package else ''
-                    add('literal_dynamic', node, kind, called=called, raw=argument.value, dst=resolve(name, modules))
+                    add('literal_dynamic', node, kind, called=called, raw=argument.value, dst=target_for(name))
                 else:
                     add('unresolved_dynamic', node, kind, called=called, reason='nonliteral or absent first argument')
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
             match = SYMBOL.fullmatch(node.value)
             if match:
-                add('symbols', node, kind, raw=node.value, dst=resolve(match[1], modules),
+                add('symbols', node, kind, raw=node.value, dst=target_for(match[1]),
                     names=[match[2]] if match[2] else [])
         if isinstance(node, ast.If) and (
                 isinstance(node.test, ast.Name) and node.test.id == 'TYPE_CHECKING' or

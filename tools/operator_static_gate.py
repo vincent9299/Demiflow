@@ -1,0 +1,562 @@
+"""D15 static checks using a separate protected Git policy and immutable source objects.
+
+The checker interprets a closed subset of source AST and never imports the
+analyzed Python tree. Its output is raw evidence for the protected verifier.
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+from collections import defaultdict
+from dataclasses import dataclass, field
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import re
+import sys
+
+# Resolve the scanner next to this protected program even under Python -I.
+_DIAG_SPEC = importlib.util.spec_from_file_location(
+    "_demiflow_protected_architecture_diagnostics", Path(__file__).resolve().with_name("architecture_diagnostics.py"))
+diag = importlib.util.module_from_spec(_DIAG_SPEC)
+sys.modules[_DIAG_SPEC.name] = diag
+_DIAG_SPEC.loader.exec_module(diag)
+
+POLICY_PATH = "operator-static-policy.json"
+POLICY_SCHEMA = "demiflow.operator-static-policy.v1"
+EVIDENCE_SCHEMA = "demiflow.operator-static-evidence.v1"
+_ROLES = {"common", "operator", "contract", "assembly", "authority", "domain", "other"}
+_DIRECTORY_FILE = re.compile(r"demiflow/(?:[A-Za-z_][A-Za-z_0-9]*/)*[A-Za-z_][A-Za-z_0-9]*\.py\Z")
+_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z_0-9]*\Z")
+_REFERENCE = re.compile(r"demiflow(?:\.[A-Za-z_][A-Za-z_0-9]*)*(?::[A-Za-z_][A-Za-z_0-9.]*)?\Z")
+_DYNAMIC = {"importlib:import_module", "builtins:__import__"}
+_MAX_TRACE = 32
+_MAX_EVIDENCE_ITEMS = 128
+
+
+def _policy_error(message):
+    raise diag.DiagnosticError("static_policy", message)
+
+
+def _fields(value, keys, message):
+    if type(value) is not dict or set(value) != set(keys):
+        _policy_error(message)
+
+
+def _unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        _policy_error("Duplicate protected policy key")
+    return result
+
+
+def _bounded_entries(value, patterns):
+    if type(value) is not list or len(value) > 20000:
+        _policy_error("Invalid protected policy list")
+    entries = set()
+    for entry in value:
+        if (type(entry) is not list or len(entry) != len(patterns)
+                or any(type(item) is not str or not pattern.fullmatch(item)
+                       for item, pattern in zip(entry, patterns))):
+            _policy_error("Invalid protected policy entry")
+        entries.add(tuple(entry))
+    if len(entries) != len(value):
+        _policy_error("Duplicate protected policy entry")
+    return entries
+
+
+def _metadata(repo, args, budget):
+    with diag.GitReader(repo, args, budget) as reader:
+        return reader.output(budget.limits.metadata_bytes)
+
+
+def _git_common_dir(repo, budget):
+    value = _metadata(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"], budget)
+    return Path(value.decode().strip()).resolve(strict=True)
+
+
+def _protected_policy(repository, commit, budget, record):
+    identity = diag.fixed_inputs(repository, commit, commit, budget)["base"]
+    record.update(identity)
+    raw_path = _metadata(repository, ["ls-tree", "-z", "-l", identity["tree_sha"], "--", POLICY_PATH], budget)
+    entries = list(filter(None, raw_path.split(b"\0")))
+    if len(entries) != 1:
+        _policy_error("Missing fixed protected static policy")
+    meta, raw_name = entries[0].split(b"\t", 1)
+    mode, kind, oid, _ = meta.decode("ascii").split()
+    if mode not in ("100644", "100755") or kind != "blob" or raw_name.decode() != POLICY_PATH:
+        _policy_error("Protected static policy must be a regular Git blob")
+    with diag.GitReader(repository, ["cat-file", "--batch"], budget) as reader:
+        observed, raw = reader.object(oid, min(1 << 20, budget.limits.blob_bytes))
+    if observed != "blob":
+        _policy_error("Protected static policy object differs")
+    record.update(blob_sha=oid, sha256=hashlib.sha256(raw).hexdigest())
+    policy = json.loads(raw, object_pairs_hook=_unique_object)
+    _fields(policy, ("schema", "owners", "allowed_edges", "identity_fields", "identity_symbols",
+                     "authority_fields", "operator_calls", "narrow_ports"), "Protected static policy has unexpected fields")
+    if policy["schema"] != POLICY_SCHEMA or type(policy["owners"]) is not dict:
+        _policy_error("Unknown static policy schema or missing owner map")
+    owners = policy["owners"]
+    if not 0 < len(owners) <= budget.limits.modules or any(
+            not _DIRECTORY_FILE.fullmatch(path) or type(role) is not str or role not in _ROLES
+            for path, role in owners.items()):
+        _policy_error("Protected owners must identify exact source paths and known roles")
+    edges = _bounded_entries(policy["allowed_edges"], (_DIRECTORY_FILE, _REFERENCE))
+    if any(path not in owners for path, _ in edges):
+        _policy_error("An allowed edge source lacks an owner")
+    return {"owners": owners, "edges": edges,
+            "identity_fields": {key for key, in _bounded_entries(policy["identity_fields"], (_IDENTIFIER,))},
+            "identity_symbols": {key for key, in _bounded_entries(policy["identity_symbols"], (_REFERENCE,))},
+            "authority_fields": {key for key, in _bounded_entries(policy["authority_fields"], (_IDENTIFIER,))},
+            "operator_calls": {key for key, in _bounded_entries(policy["operator_calls"], (_REFERENCE,))},
+            "narrow_ports": {key for key, in _bounded_entries(policy["narrow_ports"], (_REFERENCE,))}}
+
+
+@dataclass(frozen=True, order=True)
+class Ref:
+    module: str
+    symbol: str = ""
+
+    @property
+    def text(self):
+        return self.module + (":" + self.symbol if self.symbol else "")
+
+    def attribute(self, name, modules):
+        module = self.module + "." + name
+        if not self.symbol and module in modules:
+            return Ref(module)
+        return Ref(self.module, ".".join(filter(None, (self.symbol, name))))
+
+
+def _internal(name):
+    return name == "demiflow" or name.startswith("demiflow.")
+
+
+def _from_ref(origin, symbol, modules):
+    module = origin + "." + symbol
+    return Ref(module) if module in modules else Ref(origin, symbol)
+
+
+@dataclass
+class Scope:
+    parent: Scope | None = None
+    bindings: dict = field(default_factory=lambda: defaultdict(list))
+    nodes: list = field(default_factory=list)
+
+    def lookup(self, name):
+        if name in self.bindings:
+            return self, self.bindings[name]
+        if self.parent is not None:
+            return self.parent.lookup(name)
+        return self, []
+
+
+def _scopes(tree, package, modules, budget):
+    root = Scope()
+    scopes = [root]
+    remaining = [(tree, root)]
+    while remaining:
+        node, scope = remaining.pop()
+        budget.check()
+        scope.nodes.append(node)
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                name = alias.asname or alias.name.split(".")[0]
+                scope.bindings[name].append(Ref(alias.name if alias.asname else name))
+        elif isinstance(node, ast.ImportFrom):
+            origin = diag.relative_name(node.module, node.level, package)
+            for alias in node.names:
+                if alias.name != "*":
+                    scope.bindings[alias.asname or alias.name].append(_from_ref(origin, alias.name, modules))
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+            for target in node.targets if isinstance(node, ast.Assign) else (node.target,):
+                if isinstance(target, ast.Name):
+                    scope.bindings[target.id].append(node.value)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+            if hasattr(node, "name"):
+                scope.bindings[node.name].append(None)
+            inner = Scope(scope)
+            scopes.append(inner)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                arguments = node.args
+                for arg in (*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs,
+                            arguments.vararg, arguments.kwarg):
+                    if arg is not None:
+                        inner.bindings[arg.arg].append(arg.annotation)
+            body = node.body if isinstance(node.body, list) else [node.body]
+            body_nodes = set(body)
+            remaining.extend((child, inner) for child in reversed(body))
+            remaining.extend((child, scope) for child in ast.iter_child_nodes(node) if child not in body_nodes)
+        else:
+            remaining.extend((child, scope) for child in reversed(list(ast.iter_child_nodes(node))))
+    return scopes
+
+
+def _literal_import(node, package):
+    first = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "name"), None)
+    if not isinstance(first, ast.Constant) or type(first.value) is not str:
+        return None
+    name = first.value
+    if not name.startswith("."):
+        return name
+    selected = node.args[1] if len(node.args) > 1 else next(
+        (kw.value for kw in node.keywords if kw.arg == "package"), None)
+    if isinstance(selected, ast.Constant) and type(selected.value) is str:
+        package = selected.value
+    elif selected is not None and not (isinstance(selected, ast.Name) and selected.id == "__package__"):
+        return None
+    return diag.relative_name(name.lstrip("."), len(name) - len(name.lstrip(".")), package) or None
+
+
+def _expression(expr, scope, modules, package, budget, visited=frozenset()):
+    budget.check()
+    if isinstance(expr, Ref):
+        return {expr}
+    if len(visited) >= _MAX_TRACE:
+        raise diag.DiagnosticError("static_trace", "Static alias following exceeds its bound")
+    if isinstance(expr, ast.Name):
+        hold, aliases = scope.lookup(expr.id)
+        key = (id(hold), expr.id)
+        if key in visited:
+            return set()
+        if not aliases and expr.id in ("__import__", "getattr", "isinstance", "issubclass"):
+            return {Ref("builtins", expr.id)}
+        return {ref for value in aliases for ref in _expression(value, hold, modules, package, budget, visited | {key})}
+    if isinstance(expr, ast.Attribute):
+        return {ref.attribute(expr.attr, modules) for ref in
+                _expression(expr.value, scope, modules, package, budget, visited)}
+    if isinstance(expr, ast.Call):
+        called = _expression(expr.func, scope, modules, package, budget, visited)
+        if any(ref.text in _DYNAMIC for ref in called):
+            name = _literal_import(expr, package)
+            return {Ref(name)} if name else set()
+        if (Ref("builtins", "getattr") in called and len(expr.args) == 2
+                and isinstance(expr.args[1], ast.Constant) and type(expr.args[1].value) is str):
+            return {ref.attribute(expr.args[1].value, modules) for ref in
+                    _expression(expr.args[0], scope, modules, package, budget, visited)}
+    return set()
+
+
+def _trace(ref, modules, exports, budget):
+    pending = [(ref, ())]
+    while pending:
+        candidate, path = pending.pop()
+        budget.check()
+        if candidate in path or len(path) >= _MAX_TRACE:
+            yield None, (*path, candidate)
+            continue
+        path = (*path, candidate)
+        symbol, _, remainder = candidate.symbol.partition(".")
+        known = exports.get(candidate.module, {})
+        if candidate.module not in modules or symbol and symbol not in known:
+            yield None, path
+            continue
+        aliases = known.get(symbol, ())
+        if not aliases:
+            yield candidate, path
+        else:
+            for alias in reversed(aliases):
+                for attribute in remainder.split(".") if remainder else ():
+                    alias = alias.attribute(attribute, modules)
+                pending.append((alias, path))
+
+
+class Findings:
+    def __init__(self, budget):
+        self.budget = budget
+        self.items = {}
+
+    def add(self, rule, path, line, actual, expected, chain=()):
+        key = (rule, path, line, actual, tuple(chain))
+        if key not in self.items:
+            self.budget.admit("rows", len(self.items) + 1)
+            self.items[key] = {"rule": rule, "file": path, "line": line, "actual": actual,
+                               "expected": expected, "chain": list(chain)}
+
+    def ordered(self):
+        selected = []
+        size = 0
+        for key in sorted(self.items)[:_MAX_EVIDENCE_ITEMS]:
+            row = self.items[key]
+            bounded = {**row, "actual": _evidence_text(row["actual"]), "expected": _evidence_text(row["expected"]),
+                       "chain": [_evidence_text(step) for step in row["chain"]]}
+            size += len(json.dumps(bounded).encode("utf-8"))
+            if size > self.budget.limits.report_bytes // 4:
+                break
+            selected.append(bounded)
+        return selected
+
+
+def _evidence_text(value):
+    if len(value) <= 256:
+        return value
+    digest = hashlib.sha256(value.encode("utf-8", "replace")).hexdigest()
+    return f"{value[:192]}… (sha256={digest})"
+
+
+def _check_edge(source, line, ref, modules, exports, policy, findings, budget):
+    for target, trace in _trace(ref, modules, exports, budget):
+        chain = tuple(item.text for item in trace)
+        if target is None:
+            findings.add("unresolved_export", source, line, ref.text,
+                         "resolvable original runtime definition", chain)
+            continue
+        destination = modules[target.module]["path"]
+        if destination == source:
+            continue
+        caller = policy["owners"].get(source)
+        owner = policy["owners"].get(destination)
+        if caller == "common" and owner in ("operator", "domain"):
+            findings.add("common_domain_dependency", source, line, target.text,
+                         "common runtime depends on contracts rather than a specific domain", chain)
+        elif caller == "operator" and owner == "authority":
+            findings.add("operator_authority", source, line, target.text,
+                         "operator receives only its narrow capability port", chain)
+        elif (source, target.text) not in policy["edges"]:
+            findings.add("edge_not_allowed", source, line, target.text,
+                         "exact source and original target in protected allowed edges", chain)
+
+
+def _provenance(expressions, scope, modules, package, field_names, budget, *, narrow_ports=None):
+    """Follow local aliases and literal carriers at the point being used."""
+    pending = [(expr, scope) for expr in expressions]
+    seen, fields, refs = set(), set(), set()
+    while pending:
+        budget.check()
+        expr, current = pending.pop()
+        key = (id(expr), id(current))
+        if key in seen:
+            continue
+        seen.add(key)
+        budget.admit("rows", len(seen))
+        if isinstance(expr, ast.Name):
+            holder, aliases = current.lookup(expr.id)
+            pending.extend((value, holder) for value in aliases)
+        elif isinstance(expr, ast.Attribute):
+            if expr.attr in field_names:
+                fields.add(expr.attr)
+            refs.update(_expression(expr, current, modules, package, budget))
+        elif isinstance(expr, ast.Subscript):
+            if isinstance(expr.slice, ast.Constant) and type(expr.slice.value) is str and expr.slice.value in field_names:
+                fields.add(expr.slice.value)
+        elif isinstance(expr, ast.Dict):
+            pending.extend((value, current) for value in (*expr.keys, *expr.values))
+        elif isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
+            pending.extend((value, current) for value in expr.elts)
+        elif isinstance(expr, ast.Starred):
+            pending.append((expr.value, current))
+        elif isinstance(expr, ast.Call):
+            constructors = _expression(expr.func, current, modules, package, budget)
+            refs.update(constructors)
+            refs.update(_expression(expr, current, modules, package, budget))
+            if (Ref("builtins", "getattr") in constructors and len(expr.args) >= 2
+                    and isinstance(expr.args[1], ast.Constant) and type(expr.args[1].value) is str
+                    and expr.args[1].value in field_names):
+                fields.add(expr.args[1].value)
+            # Only an exact, protected narrow wrapper can intentionally capture a
+            # wider authority without carrying it across the operator call.
+            if narrow_ports is not None and (not constructors or
+                    any(ref.text not in narrow_ports for ref in constructors)):
+                pending.extend((value, current) for value in (*expr.args, *(kw.value for kw in expr.keywords)))
+        elif isinstance(expr, Ref):
+            refs.add(expr)
+    return fields, refs
+
+
+def _predicate_inputs(expr):
+    if isinstance(expr, (ast.Name, ast.Attribute, ast.Call, ast.Subscript)):
+        yield expr
+    elif isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+        yield from _predicate_inputs(expr.operand)
+    elif isinstance(expr, ast.BoolOp):
+        for value in expr.values:
+            yield from _predicate_inputs(value)
+
+
+def _branch_inputs(node, called):
+    if isinstance(node, ast.Compare):
+        return [node.left, *node.comparators]
+    if isinstance(node, ast.Match):
+        parts = [node.subject]
+        for case in node.cases:
+            for pattern in ast.walk(case.pattern):
+                if isinstance(pattern, ast.MatchValue):
+                    parts.append(pattern.value)
+                elif isinstance(pattern, ast.MatchClass):
+                    parts.append(pattern.cls)
+        return parts
+    if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
+        return [node.slice]
+    if isinstance(node, (ast.If, ast.IfExp, ast.While)):
+        return list(_predicate_inputs(node.test))
+    if isinstance(node, ast.Call):
+        if any(ref.text in ("builtins:isinstance", "builtins:issubclass") for ref in called):
+            return node.args
+        if isinstance(node.func, ast.Attribute) and node.func.attr in ("get", "pop", "setdefault"):
+            return node.args[:1]
+    return []
+
+
+def _behavior_facts(meta, node, scope, called, modules, package, policy, behavior, budget):
+    path = meta["path"]
+    role = policy["owners"].get(path)
+    if role == "common":
+        parts = _branch_inputs(node, called)
+        if parts:
+            fields, refs = _provenance(parts, scope, modules, package, policy["identity_fields"], budget)
+            if fields or refs:
+                behavior.append(("identity", path, node.lineno, fields, refs, ()))
+    if (role in ("common", "assembly") and policy["operator_calls"]
+            and isinstance(node, ast.Call) and any(_internal(ref.module) for ref in called)):
+        fields, refs = _provenance([*node.args, *(kw.value for kw in node.keywords)], scope,
+                                   modules, package, policy["authority_fields"], budget,
+                                   narrow_ports=policy["narrow_ports"])
+        if fields or refs:
+            behavior.append(("authority", path, node.lineno, fields, refs, called))
+
+
+def _definition_targets(refs, modules, exports, budget):
+    for ref in sorted(refs):
+        if _internal(ref.module):
+            yield from ((target, tuple(step.text for step in chain))
+                        for target, chain in _trace(ref, modules, exports, budget) if target is not None)
+
+
+def _check_behavior(behavior, modules, exports, policy, findings, budget):
+    for kind, path, line, fields, refs, called in behavior:
+        budget.check()
+        if kind == "identity":
+            expected = "generic control dispatches on common capabilities, not concrete domain identity"
+            for name in sorted(fields):
+                findings.add("common_identity_dispatch", path, line, "field:" + name, expected)
+            for target, chain in _definition_targets(refs, modules, exports, budget):
+                if target.text in policy["identity_symbols"]:
+                    findings.add("common_identity_dispatch", path, line, target.text, expected, chain)
+        elif any(target.text in policy["operator_calls"] for target, _ in
+                 _definition_targets(called, modules, exports, budget)):
+            expected = "operator call receives only its narrow capability port"
+            for name in sorted(fields):
+                findings.add("operator_authority", path, line, "field:" + name, expected)
+            for target, chain in _definition_targets(refs, modules, exports, budget):
+                if policy["owners"].get(modules[target.module]["path"]) == "authority":
+                    findings.add("operator_authority", path, line, target.text, expected, chain)
+
+
+def _collect_module(meta, tree, modules, budget, rows, exports, uses, behavior, policy, findings):
+    module = meta["module"]
+    path = meta["path"]
+    package = module if meta["is_package"] else module.rpartition(".")[0]
+    scopes = _scopes(tree, package, modules, budget)
+    root = scopes[0]
+    exports[module] = {name: sorted({origin for value in bindings for origin in
+                                    _expression(value, root, modules, package, budget)})
+                       for name, bindings in root.bindings.items()}
+    prefixes = {node.value for scope in scopes for node in scope.nodes if isinstance(node, ast.Attribute)}
+    for scope in scopes:
+        for node in scope.nodes:
+            budget.check()
+            if isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names):
+                findings.add("unresolved_export", path, node.lineno, "*", "explicit runtime import identities")
+            if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load) and node not in prefixes:
+                for ref in _expression(node, scope, modules, package, budget):
+                    if _internal(ref.module):
+                        uses.append((path, node.lineno, ref))
+            called = ()
+            if isinstance(node, ast.Call):
+                called = _expression(node.func, scope, modules, package, budget)
+                if any(ref.text in _DYNAMIC for ref in called):
+                    name = _literal_import(node, package)
+                    if name is None:
+                        findings.add("unresolved_dynamic", path, node.lineno, "computed importer",
+                                     "literal runtime import with a resolvable identity")
+                    elif _internal(name):
+                        uses.append((path, node.lineno, Ref(name)))
+                if Ref("builtins", "getattr") in called and node.args:
+                    receiver = _expression(node.args[0], scope, modules, package, budget)
+                    if any(_internal(ref.module) for ref in receiver):
+                        actual = _expression(node, scope, modules, package, budget)
+                        if not actual:
+                            findings.add("unresolved_dynamic", path, node.lineno, "computed internal attribute",
+                                         "literal reference to an exact runtime definition")
+                        else:
+                            uses.extend((path, node.lineno, ref) for ref in actual if _internal(ref.module))
+            _behavior_facts(meta, node, scope, called, modules, package, policy, behavior, budget)
+            budget.admit("rows", len(uses) + len(behavior) + sum(map(len, rows.values())))
+
+
+def _scan(repository, fixed, policy, findings, budget):
+    modules, counts = diag.modules_at(repository, fixed, budget, include_vendor=True)
+    rows = {kind: [] for kind in ("static", "literal_dynamic", "symbols", "unresolved_dynamic")}
+    exports, uses, behavior = {}, [], []
+    with diag.GitReader(repository, ["cat-file", "--batch"], budget) as reader:
+        for meta in modules.values():
+            if meta["path"] not in policy["owners"]:
+                findings.add("unclassified_file", meta["path"], 1, "no protected owner",
+                             "exact source ownership in the protected policy")
+            kind, raw = reader.object(meta["oid"], budget.limits.blob_bytes)
+            if kind != "blob" or len(raw) != meta["bytes"]:
+                raise diag.DiagnosticError("git_protocol", "Source object does not match fixed tree")
+            tree = diag.source_ast(meta, raw)
+            diag.scan_source(meta, raw, modules, rows, budget, tree=tree, include_vendor=True)
+            _collect_module(meta, tree, modules, budget, rows, exports, uses, behavior, policy, findings)
+    for category in ("static", "literal_dynamic", "symbols", "unresolved_dynamic"):
+        for row in rows[category]:
+            # A guard spelled TYPE_CHECKING can be rebound by candidate source.
+            # Scan these declared dependencies conservatively as well.
+            if category == "unresolved_dynamic":
+                findings.add("unresolved_dynamic", row["path"], row["line"], row["reason"],
+                             "literal runtime import with a resolvable identity")
+            else:
+                if category == "symbols":
+                    name, _, symbol = row["raw"].partition(":")
+                else:
+                    name = row["raw"] if _internal(row["raw"]) else row["dst"] or row["raw"]
+                    symbol = next(iter(row.get("names", ())), "")
+                if _internal(name) and symbol != "*":
+                    _check_edge(row["path"], row["line"], Ref(name, symbol), modules, exports, policy, findings, budget)
+    for path, line, ref in uses:
+        _check_edge(path, line, ref, modules, exports, policy, findings, budget)
+    _check_behavior(behavior, modules, exports, policy, findings, budget)
+    return {**counts, "modules": len(modules)}
+
+
+def check_static(repository, base, candidate, policy_repository, policy_commit, *, limits=diag.Limits()):
+    """Return unsigned raw evidence for the independent D15 check publisher."""
+    budget = diag.Budget(limits)
+    result = {"schema": EVIDENCE_SCHEMA, "status": "failed", "inputs": {},
+              "policy": {}, "scan": {}, "violations": []}
+    findings = Findings(budget)
+    try:
+        repo, trusted = Path(repository), Path(policy_repository)
+        diag.fixed_inputs(repo, base, candidate, budget, result["inputs"])
+        if _git_common_dir(repo, budget) == _git_common_dir(trusted, budget):
+            _policy_error("Protected policy must come from a separate Git repository")
+        policy = _protected_policy(trusted, policy_commit, budget, result["policy"])
+        result["scan"] = _scan(repo, result["inputs"]["candidate"], policy, findings, budget)
+        result["status"] = "failed" if findings.items else "passed"
+    except (diag.DiagnosticError, OSError, ValueError, RecursionError) as exc:
+        result["error"] = diag.error_record(exc)
+    result["violation_count"] = len(findings.items)
+    result["violations"] = findings.ordered()
+    return result
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repository", required=True, type=Path)
+    parser.add_argument("--base", required=True)
+    parser.add_argument("--candidate", required=True)
+    parser.add_argument("--policy-repository", required=True, type=Path)
+    parser.add_argument("--policy-commit", required=True)
+    parser.add_argument("--output", required=True, type=Path)
+    args = parser.parse_args(argv)
+    if args.output.resolve().is_relative_to(args.repository.resolve()):
+        parser.error("Raw evidence output must be outside the candidate repository")
+    result = check_static(args.repository, args.base, args.candidate, args.policy_repository, args.policy_commit)
+    diag.write_json(args.output, result, diag.Limits().report_bytes, diag.Budget())
+    return 0 if result["status"] == "passed" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
