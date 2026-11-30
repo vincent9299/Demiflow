@@ -53,9 +53,10 @@ def inspection_run(directory):
 def runtime(tmp_path, *, kind='take_all'):
     with inspection_run(tmp_path/'run') as run:
         source, plan = ItemsSource(items=({'x': 1}, {'x': 2})), LogicalPlan()
-        declaration = API.declare_action_v3(source, plan, kind=kind, arguments={}, sink_declaration=None)
+        arguments = {'max_rows': 128, 'max_bytes': 1 << 20} if kind == 'take_all' else {}
+        declaration = API.declare_action_v3(source, plan, kind=kind, arguments=arguments, sink_declaration=None)
         with run.action(declaration) as action:
-            request = dto.ActionRequest(kind, source, plan, {}, None, (), 'local', action)
+            request = dto.ActionRequest(kind, source, plan, arguments, None, (), 'local', action)
             policy, bounds = resolve_runtime_policy({}, run.limits, provider='local')
             services = make_driver_services(action, policy=policy, bounds=bounds)
             execution = E.DataflowExecution(request, services=services)
@@ -68,12 +69,8 @@ def runtime(tmp_path, *, kind='take_all'):
 class ResourceObservations:
     """Provider observations only; production scheduler constructs all grants."""
     def __init__(self, *, phase='RUNNING', cleanup='CONFIRMED'):
-        class Conn:
-            def __enter__(self): return self
-            def __exit__(self, *args): pass
-            def execute(self, sql): return self
-            def fetchone(self): return (1, 'fence-1')
-        self.state = NS(journal=NS(recovery_identity=lambda: {'run_id': 'run-1'}, _connection=Conn))
+        self.state = NS(resource_owner=lambda: ('run-1', 1, 'fence-1'))
+        self.provider = NS()
         self.phase, self.cleanup = phase, cleanup
         self.allocations, self.applied = {}, []
         self.boots = {}
@@ -93,6 +90,26 @@ class ResourceObservations:
 
     def reconcile_once(self, *args): pass
     def get(self, *args, **kwargs): return {'allocations': list(self.allocations.values())}
+
+
+def test_resource_authority_leaves_with_the_original_run_owner(tmp_path):
+    from demiflow.execution.hosts.run_state import RunResourceState
+    from demiflow.execution.journal.run_journal import RunJournal
+    from demiflow.resources.contracts import ResourceError
+
+    directory = tmp_path / 'run'
+    original = RunJournal(directory)
+    with pytest.raises(ResourceError) as failure:
+        RunResourceState(original).resource_owner()
+    assert failure.value.code == 'FENCED'
+    assert not original.path.exists()
+
+    with RunContext.start(directory) as run:
+        state = RunResourceState(run.journal)
+        assert state.resource_owner() == (run.ref.run_id, run.attempt, run.fence)
+    with pytest.raises(ResourceError) as failure:
+        state.resource_owner()
+    assert failure.value.code == 'FENCED'
 
 
 def make_physical(*, duplicate=False):
@@ -325,7 +342,7 @@ def test_e016(tmp_path, monkeypatch):
     def execute(request, **kwargs): calls.append(request.provider); return native(request, **kwargs)
     monkeypatch.setattr(API, 'execute_action', execute)
     with RunContext.start(tmp_path/'run'):
-        assert data.from_items([{'x':1}, {'x':2}]).count() == 2
+        assert data.from_items([{'x':1}, {'x':2}]).count().take_all(max_rows=1, max_bytes=1 << 20) == [{'count': 2}]
     assert calls == ['local']
 
 

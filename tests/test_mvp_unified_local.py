@@ -62,7 +62,7 @@ def test_workbench_unified_take_and_count_read_back_committed_handle(tmp_path):
     with RunContext.start(tmp_path / "run", limits=LIMITS):
         with data.local_execution(workers=1, partitions=1):
             handle = data.from_items(_items(10)).map_async(double, concurrency=1).materialize()
-            assert handle.count() == 10
+            assert handle.count().take_all(max_rows=1, max_bytes=1 << 20) == [{'count': 10}]
             # take is bounded sampling: at most 3 committed rows, order not guaranteed.
             sampled = handle.take(3)
             assert len(sampled) <= 3 and all(row in expected for row in sampled)

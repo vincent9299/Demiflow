@@ -91,6 +91,13 @@ class RunResourceState:
     def cleanup_only(self):
         return self.cleanup_scope is not None
 
+    def resource_owner(self) -> tuple[str, int, str]:
+        """Project the original journal owner used to build resource intents."""
+        try:
+            return self.journal.resource_owner()
+        except ExecutionConflict as error:
+            raise ResourceError('FENCED', str(error)) from error
+
     def _check_cleanup_scope(self, scope_id):
         if self.cleanup_only and scope_id != self.cleanup_scope:
             raise ResourceError('FENCED', 'cleanup is restricted to its original resource scope')

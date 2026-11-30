@@ -98,7 +98,7 @@ def test_pipeline_reuses_launcher_scope_and_bad_return_cannot_succeed(tmp_path):
     class Program:
         def run(self, ctx):
             assert current_run().ref == reference
-            assert data.range(3).materialize().count() == 3
+            assert data.range(3).materialize().count().take_all(max_rows=1, max_bytes=1 << 20) == [{'count': 3}]
             return 'invalid program return'
     pipeline = Pipeline('fixture', 'fixture', Program(), PipelineExecution('portable'), resource_root=tmp_path)
     try:

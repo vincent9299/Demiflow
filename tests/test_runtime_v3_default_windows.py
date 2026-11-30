@@ -24,7 +24,8 @@ def _request(executor):
     api = DataAPI(executor)
     ds = api.from_items([{'n':1}]).filter(lambda row:False).map(MustNotConstruct,
         concurrency=3, callable_scope='worker', execution='thread')
-    return make_action_request(executor, ds._source, ds._plan, kind='take_all', arguments={})
+    return make_action_request(executor, ds._source, ds._plan, kind='take_all',
+                               arguments={'max_rows': 1_000_000, 'max_bytes': 1 << 30})
 
 
 def test_default_profile_windows_fit_without_constructing_actor(tmp_path):
