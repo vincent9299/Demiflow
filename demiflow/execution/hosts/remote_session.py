@@ -340,7 +340,9 @@ def _challenge_answer(nonce, operation_id, payload):
         + bytes.fromhex(nonce) + bytes.fromhex(operation_id) + payload).hexdigest()
 
 
-_RESOURCE_OPERATIONS = frozenset(("describe_host", "describe_and_normalize", "ensure_present", "inspect", "ensure_absent"))
+_RESOURCE_OPERATIONS = frozenset((
+    "describe_host", "describe_and_normalize", "ensure_present", "inspect", "ensure_absent", "finish_attempt",
+))
 _WORKER_CONTROL_OPERATIONS = frozenset(("worker_send", "worker_pull"))
 
 
@@ -504,6 +506,18 @@ class HostSession:
         except DataflowError:
             self.close()
             raise
+
+    def finish_attempt(self, *, deadline):
+        result = self._resource("finish_attempt", {}, deadline)
+        try:
+            _fields(result, ("closure", "retired"))
+            if (not _valid(_DIGEST, result["closure"]) or type(result["retired"]) is not int
+                    or result["retired"] < 0):
+                raise DataflowError("INTERNAL_PROTOCOL", "Native host returned invalid attempt closure")
+        except DataflowError:
+            self.close()
+            raise
+        return result
 
     def describe_host(self, *, deadline):
         result = self._resource("describe_host", {}, deadline)
