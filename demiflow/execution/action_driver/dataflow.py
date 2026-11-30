@@ -480,6 +480,9 @@ class DataflowExecution:
 
     def _bind_live_transport(self, *, deadline):
         """Install only the sealed routes of the currently assigned work."""
+        self._exchange.bind_admission(self._physical, self._graph,
+            tuple(self._works[endpoint._work_binding[0]] for endpoint in self._endpoints.values()
+                  if endpoint._work_binding is not None))
         def remaining():
             value = int((deadline - time.monotonic()) * 1000)
             if value <= 0:
@@ -1428,33 +1431,48 @@ class DataflowExecution:
         # A destructive endpoint poll transfers ownership to the driver. Keep
         # unread RPCs through backpressure and a sibling failure in this batch.
         events = self._polled_events
-        if not events:
-            from demiflow.execution.contracts.dataflow_kinds import REQUEST_SHARE_EVENTS
-
-            for allocation_id, endpoint in self._endpoints.items():
-                remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
-                try:
-                    spoofed = False
-                    for event in endpoint.poll(max_events=max_events, deadline_ms=remaining_ms):
-                        if event.kind in REQUEST_SHARE_EVENTS | EXECUTION_SHARE_EVENTS and event.allocation_id != allocation_id:
-                            spoofed = True
-                        else:
-                            events.append(event)
-                    if spoofed:
-                        raise DataflowError('FENCED', 'Worker request shares came from a different allocation connection')
-                except Exception:
-                    if not draining:
-                        raise
-                if time.monotonic() >= deadline:
-                    break
+        from demiflow.execution.contracts.dataflow_kinds import REQUEST_SHARE_EVENTS
+        # Retrying a full data lane must not suppress polling the other
+        # original connections that carry its consumer/release receipts.
+        # Keep the same per-endpoint event window as an ordinary poll batch;
+        # deferred data never creates an unbounded driver queue.
+        queued = {}
+        for event in events:
+            queued[event.allocation_id] = queued.get(event.allocation_id, 0) + 1
+        for allocation_id, endpoint in self._endpoints.items():
+            room = max_events - queued.get(allocation_id, 0)
+            if room <= 0:
+                continue
+            remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+            try:
+                spoofed = False
+                for event in endpoint.poll(max_events=room, deadline_ms=remaining_ms):
+                    if event.kind in REQUEST_SHARE_EVENTS | EXECUTION_SHARE_EVENTS and event.allocation_id != allocation_id:
+                        spoofed = True
+                    else:
+                        events.append(event)
+                if spoofed:
+                    raise DataflowError('FENCED', 'Worker request shares came from a different allocation connection')
+            except Exception:
+                if not draining:
+                    raise
+            if time.monotonic() >= deadline:
+                break
         self._pending_events = len(events)
         from demiflow.execution.hosts.endpoints import batch_business_commands
         from contextlib import nullcontext
         commands = nullcontext() if draining else batch_business_commands(self._endpoints.values())
         self._update_checkpoint_wait_clock()
         with commands:
+            blocked = set()
+            ordered = {'data', 'terminal', 'eoi', 'idle', 'work_finished', 'work_released',
+                       'cut', 'checkpoint_captured', 'checkpoint_saved', 'checkpoint_gap_saved'}
             for _ in range(len(events)):
                 event = events.popleft()
+                owner = event.allocation_id, getattr(event, 'work_id', None), getattr(event, 'assignment_epoch', None)
+                if owner in blocked and event.kind in ordered:
+                    events.append(event)
+                    continue
                 try:
                     self._validate_event(event)
                     if event.kind in EXECUTION_SHARE_EVENTS:
@@ -1466,8 +1484,10 @@ class DataflowExecution:
                     else:
                         self._handle_event(event)
                 except DataflowError as exc:
-                    if event.kind == 'work_released' and exc.code == 'CAPACITY_PENDING' and exc.retryable:
+                    if event.kind in {'data', 'terminal', 'work_released'} and exc.code == 'CAPACITY_PENDING' and exc.retryable:
                         events.append(event)
+                        if event.kind in {'data', 'terminal'}:
+                            blocked.add(owner)
                     elif not draining:
                         raise
                 except BaseException:
