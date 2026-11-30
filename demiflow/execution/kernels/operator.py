@@ -363,11 +363,22 @@ class _SpoolPort:
         self._pending_bytes = self._empty_bytes
 
     def snapshot(self) -> dict[str, Any]:
-        # Persist each bounded pending segment, keeping the recovery image a
-        # small set of original artifact references even with multiple ports.
-        self._flush()
+        # Existing fragments are immutable; reconstruct their typed Records
+        # under the original memory bound so the state codec/GC sees ordinary
+        # material dependencies. A capture must never flush the live spool.
+        pending = []
+        if self._pending:
+            from demiflow.execution.contracts.record_codec import admit_workspace, metadata_bytes, resident_limit
+            resident = resident_limit(self._services.bounds,
+                stage_resident_bytes(getattr(self._services, 'assignment', None)))
+            retained = metadata_bytes((self._refs, self._borrowed, self._pending))
+            admit_workspace(retained + 3 * self._pending_bytes, self._services.bounds,
+                            resident_bytes=resident)
+            raw = b''.join(state_codec.record_list_chunks(self._pending))
+            state_codec.admit_spool_image(raw, max(0, resident - retained - len(raw)))
+            pending = state_codec.loads(raw, max_bytes=self._services.bounds.max_batch_bytes)
         return {
-            "refs": list(self._refs), "pending": list(self._pending),
+            "refs": list(self._refs), "pending": pending,
             "eoi": self._eoi, "count": self._count, "bytes": self._bytes,
             **({'borrowed':[{'position':x['position'],'input':dict(x['input'])}
                             for x in self._borrowed]} if self._borrowed else {}),

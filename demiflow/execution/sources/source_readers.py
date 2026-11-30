@@ -8,7 +8,7 @@ service port and never ACKs on close.
 """
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from demiflow.execution.contracts.dataflow import stage_resident_bytes
 
 import gzip
@@ -27,6 +27,55 @@ from demiflow.execution.contracts.dataflow import thaw_record_value
 from demiflow.execution.contracts.recovery_contract import identity
 
 _RECORD_MEDIA_TYPE = "application/vnd.demiflow.record.v3"
+
+
+@dataclass(frozen=True)
+class SourceCapture:
+    """One reader boundary; pending records are not durable cursors yet.
+
+    Only immutable values and their native backing owners survive here. The
+    reader, iterator, source service and live work are deliberately not held.
+    """
+    source_id: str
+    cursor: SourceCursor
+    pending_records: tuple[Record, ...]
+    resident_bytes: int
+    retained_bytes: int
+
+
+def capture_source_state(reader, *, bounds) -> SourceCapture:
+    """Called under the original work advance lock; never flush or write."""
+    if not isinstance(reader, _BaseReader):
+        raise DataflowError('INVALID_CONTRACT', 'Source does not provide a stable capture adapter')
+    reader._check_open()
+    cursor = SourceCursor(reader._split.split_id, reader._offset, reader._next_sequence,
+                          reader._eoi, reader._lease_ref, tuple(reader._pending))
+    pending = () if reader._pending_record is None else (reader._pending_record,)
+    if pending and pending[0].sequence + 1 != cursor.next_sequence:
+        raise DataflowError('INVALID_CONTRACT', 'Source pending record differs from its read boundary')
+    from demiflow.execution.contracts.record_codec import metadata_bytes, retained_record_bytes, resident_limit
+    resident = resident_limit(bounds, stage_resident_bytes(getattr(reader._services, 'assignment', None)))
+    retained = metadata_bytes((reader._snapshot.source_id, reader._offset, cursor.pending_refs, cursor.lease_ref))
+    retained += sum(retained_record_bytes(record, bounds) for record in pending)
+    if retained > resident or len(cursor.pending_refs) > bounds.max_pending_events:
+        raise DataflowError('BUDGET_EXCEEDED', 'Source capture exceeds its original retained budget')
+    return SourceCapture(reader._snapshot.source_id, cursor, pending, resident, retained)
+
+
+def persist_source_state(capture: SourceCapture, *, store, bounds):
+    """Save only a fixed source value through its registered candidate view."""
+    if type(capture) is not SourceCapture:
+        raise DataflowError('INVALID_CONTRACT', 'Source persistence requires an original capture')
+    from demiflow.execution.contracts.record_codec import frame_parts
+    pending = list(capture.cursor.pending_refs)
+    for record in capture.pending_records:
+        size, chunks = frame_parts(record, bounds, resident_bytes=capture.resident_bytes,
+                                   retained=capture.retained_bytes, newline=False)
+        pending.append(store.put(chunks, max_bytes=size,
+                                 media_type='application/vnd.demiflow.source-pending.v3'))
+    cursor = replace(capture.cursor, offset=thaw_record_value(capture.cursor.offset),
+                     pending_refs=tuple(pending))
+    return cursor, None, ()
 
 
 def _load_row(ref: ArtifactRef, store: Any, max_bytes: int) -> Any:
@@ -192,23 +241,14 @@ class _BaseReader:
             if ref.media_type != "application/vnd.demiflow.source-pending.v3")
 
     def snapshot(self) -> SourceCursor:
-        self._check_open()
-        if self._pending_record is not None:
-            from demiflow.execution.contracts.record_codec import frame_parts
-            record = self._pending_record
-            if getattr(self, '_literal_rows', None) is not None:
-                size, chunks = self._literal_frame_call(frame_parts, record, self._services.bounds, newline=False)
-            else:
-                size, chunks = frame_parts(record, self._services.bounds, resident_bytes=stage_resident_bytes(getattr(self._services, 'assignment', None)), newline=False)
-            ref = self._services.store.put(chunks, max_bytes=size,
-                media_type="application/vnd.demiflow.source-pending.v3")
-            self._pending = (ref,)
+        capture = capture_source_state(self, bounds=self._services.bounds)
+        cursor, _, _ = persist_source_state(capture, store=self._services.store, bounds=self._services.bounds)
+        if capture.pending_records:
+            # This synchronous compatibility wrapper still owns the reader's
+            # advance boundary. The background persistence API never writes it.
+            self._pending = cursor.pending_refs
             self._pending_record = None
-        return SourceCursor(
-            split_id=self._split.split_id, offset=dict(self._offset),
-            next_sequence=self._next_sequence, end_of_input=self._eoi,
-            lease_ref=self._lease_ref, pending_refs=self._pending,
-        )
+        return cursor
 
     def close(self) -> None:
         if self._closed:
