@@ -1380,13 +1380,18 @@ class RunJournal:
         names = ('gc_id','store_id','digest','bytes','charge_id','device','inode','status')
         return [dict(zip(names, row)) for row in rows]
 
-    def prepare_dataflow_gc(self, fence, *, store_id, digest, size, charge_id, inode):
+    def prepare_dataflow_gc(self, fence, *, store_id, digest, size, charge_id, inode, checkpoint=None):
         from demiflow.execution.contracts.recovery_contract import identity, RecoveryContractError
         from demiflow.execution.storage.lease import exclusive_here
         if not exclusive_here(self.directory / '.dataflow-store'):
             raise RecoveryContractError('GC requires the original exclusive physical lease')
         gc_id = identity(['dataflow-published-gc-v1', store_id, digest, charge_id])
         with self.execution_guard(fence) as db:
+            if checkpoint is not None:
+                from demiflow.execution.journal.checkpoint_gc import require_ready, require_retired_object
+                action_id, pause_id, bounds = checkpoint
+                purpose = require_ready(db, fence, action_id, pause_id, bounds)
+                require_retired_object(db, purpose, store_id=store_id, digest=digest, charge_id=charge_id)
             obj = db.execute('SELECT bytes,charge_id FROM runtime_dataflow_objects WHERE store_id=? AND digest=?', (store_id,digest)).fetchone()
             if obj != (size, charge_id):
                 raise RecoveryContractError('GC does not own this object allocation')
@@ -2017,7 +2022,8 @@ class RunJournal:
                 '(SELECT 1 FROM runtime_dataflow_settlements WHERE reservation_id=?)',
                 (reservation_id, reservation_id)).fetchone() is not None
 
-    def begin_dataflow_staging(self, fence, reservation_id, store_id, inode, size, *, ceiling, binding=None, checkpoint=None):
+    def begin_dataflow_staging(self, fence, reservation_id, store_id, inode, size, *, ceiling, binding=None, checkpoint=None,
+                              driver_action_id=None):
         """Atomically bind byte admission to an already locked physical owner."""
         from demiflow.execution.contracts.recovery_contract import identifier, RecoveryContractError
         identifier(reservation_id)
@@ -2028,7 +2034,7 @@ class RunJournal:
             raise RecoveryContractError('Invalid staging owner or size')
         with self.execution_guard(fence) as db:
             from demiflow.execution.journal.checkpoint_gc import require_publication_open
-            require_publication_open(db, binding)
+            require_publication_open(db, binding, driver_action_id=driver_action_id)
             origin, cut_key = self._staging_authority(db, fence, binding, checkpoint, program_scratch=True)
             self._check_staging_checkpoint(db, reservation_id, cut_key, checkpoint, binding)
             old = db.execute('SELECT store_id,device,inode,initial_bytes FROM runtime_dataflow_staging WHERE reservation_id=?', (reservation_id,)).fetchone()
@@ -2121,7 +2127,8 @@ class RunJournal:
                 ' ORDER BY s.reservation_id LIMIT ?', params).fetchall()
         return [(r, s, d, i, json.loads(p) if p else None) for r, s, d, i, p in rows]
 
-    def grow_dataflow_staging(self, fence, reservation_id, size, *, ceiling, binding=None, checkpoint=None):
+    def grow_dataflow_staging(self, fence, reservation_id, size, *, ceiling, binding=None, checkpoint=None,
+                             driver_action_id=None):
         """Admit an increase before writing, in the same fenced byte ledger.
 
         Retransmission and stale smaller requests do not charge twice. A settled
@@ -2133,7 +2140,7 @@ class RunJournal:
             raise RecoveryContractError('Invalid staging growth')
         with self.execution_guard(fence) as db:
             from demiflow.execution.journal.checkpoint_gc import require_publication_open
-            require_publication_open(db, binding)
+            require_publication_open(db, binding, driver_action_id=driver_action_id)
             origin, cut_key = self._staging_authority(db, fence, binding, checkpoint, program_scratch=True)
             self._check_staging_checkpoint(db, reservation_id, cut_key, checkpoint, binding)
             self._check_staging_worker(db, reservation_id, origin)

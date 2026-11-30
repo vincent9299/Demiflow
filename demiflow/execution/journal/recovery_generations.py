@@ -196,13 +196,15 @@ def validate_prepared(journal, fence, commit_id, prepared):
         _associated(db, fact['action_id'], commit_id, image, (*material, *evidence))
 
 
-def _retire_roles(db, action_id, commit_id):
+def _retire_roles(db, action_id, commit_id, *, revision, successor):
     rows = db.execute('SELECT operation_id,owner FROM runtime_artifact_closures '
                      'WHERE recovery_action_id=? AND recovery_commit_id=?', (action_id, commit_id)).fetchall()
     if len(rows) > _MAX_ROOTS:
         raise RecoveryContractError('Previous recovery roles exceed their bound')
     owners = set()
     for op, owner in rows:
+        from .checkpoint_gc import mark_retired_members
+        mark_retired_members(db, op, action_id=action_id, revision=revision, commit_id=successor)
         db.execute('DELETE FROM runtime_artifact_closure_members WHERE operation_id=?', (op,))
         db.execute("UPDATE runtime_artifact_closures SET status='released',release_operation_id=? WHERE operation_id=?",
                    (identity(['recovery-role-retire-v1', op]), op))
@@ -315,7 +317,7 @@ def advance(journal, fence, action_id, expected_previous, confirmed_commit_id):
                           (confirmed_commit_id, revision, action_id)).rowcount:
             raise RecoveryContractError('Recovery generation lacks its original bound action')
         if expected_previous is not None:
-            _retire_roles(db, action_id, expected_previous)
+            _retire_roles(db, action_id, expected_previous, revision=revision, successor=confirmed_commit_id)
             _retire_state(db, expected_previous)
     return dict(action_id=action_id, previous_commit_id=expected_previous,
                 confirmed_commit_id=confirmed_commit_id, revision=revision)

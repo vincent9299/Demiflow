@@ -306,7 +306,8 @@ def apply_artifact_command(action: "RunAction", command: ArtifactCommand, *, bou
                     if binding is not None and binding[2] is None else None)
         inode = inspect_held_owner(owner, original_program_owner=original)
         charged = journal.begin_dataflow_staging(fence, command.operation_id, command.owner,
-            inode, command.size_bytes, ceiling=bounds.max_spill_bytes, binding=binding, checkpoint=checkpoint)
+            inode, command.size_bytes, ceiling=bounds.max_spill_bytes, binding=binding, checkpoint=checkpoint,
+            driver_action_id=action.action_id if binding is None else None)
         return ArtifactReply(command.operation_id, None, charged)
     if command.kind == 'prepare_staging':
         # owner is the original reservation; ref is the exact upcoming object.
@@ -318,7 +319,8 @@ def apply_artifact_command(action: "RunAction", command: ArtifactCommand, *, bou
         if command.ref is not None or command.size_bytes <= 0:
             raise DataflowError('INVALID_CONTRACT', 'Growth requires a positive staging size without a ref')
         charged = journal.grow_dataflow_staging(fence, command.owner, command.size_bytes,
-                                                ceiling=bounds.max_spill_bytes, binding=binding, checkpoint=checkpoint)
+            ceiling=bounds.max_spill_bytes, binding=binding, checkpoint=checkpoint,
+            driver_action_id=action.action_id if binding is None else None)
         return ArtifactReply(operation_id=command.operation_id, present=None, charged_bytes=charged)
     if command.kind in {'settle_staging', 'release_staging'}:
         ref = command.ref

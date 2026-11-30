@@ -1,8 +1,9 @@
-"""Quiescent published-object reclamation, decided by the original RunJournal.
+"""Published-object reclamation, decided by the original RunJournal.
 
 This never retires a historical cut. Unknown carriers, live physical leases or
 an incomplete bounded trace leave both bytes and quota alone. It is deliberately
-not a collector for active actions between cuts.
+not an unrestricted collector for active actions. A generation-bound pause can
+reclaim only retired checkpoint allocations under the same physical protocol.
 """
 from contextlib import contextmanager
 import hashlib
@@ -106,7 +107,7 @@ def _reconcile(journal, fence, item, *, deadline=None):
 
 
 @contextmanager
-def _exclusive(journal, fence):
+def _exclusive(journal, fence, *, checkpoint=None):
     protocol = journal.dataflow_gc_protocol()
     if protocol is None or not protocol[2]:
         raise UnprovenGC('Store predates physical object lease protocol')
@@ -116,8 +117,14 @@ def _exclusive(journal, fence):
             journal.directory / '.dataflow-store', journal_identity(protocol)):
         with journal.execution_guard(fence):
             pass
-        from demiflow.execution.journal.run_reader import require_gc_resource_cleanup
-        require_gc_resource_cleanup(journal)
+        if checkpoint is None:
+            from demiflow.execution.journal.run_reader import require_gc_resource_cleanup
+            require_gc_resource_cleanup(journal)
+        else:
+            from demiflow.execution.journal.checkpoint_gc import require_ready
+            action_id, pause_id, bounds = checkpoint
+            with journal.execution_guard(fence) as db:
+                require_ready(db, fence, action_id, pause_id, bounds, staging=False)
         yield
 
 
@@ -650,7 +657,22 @@ def collect_published_orphans(action, *, bounds, max_objects=64):
     return _collect(journal, fence, bounds=bounds, max_objects=max_objects, deadline=deadline)
 
 
-def _collect(journal, fence, *, bounds, max_objects=64, deadline=None):
+def collect_retired_checkpoint_material(action, *, pause_id, bounds, max_objects=64):
+    """Collect only original P objects retired by an ACKed successor generation.
+
+    The original immutable pause purpose supplies the exact generation and
+    participant revisions. A command or logical checkpoint receipt is never a
+    quiescence proof. All original leases must actually yield before this runs.
+    """
+    journal, fence = action.context.journal, action.context.fence
+    deadline = _maintenance_deadline(action.context, bounds)
+    if deadline is None:
+        return _insufficient_time()
+    return _collect(journal, fence, bounds=bounds, max_objects=max_objects, deadline=deadline,
+        checkpoint=(action.action_id, pause_id, bounds), action=action)
+
+
+def _collect(journal, fence, *, bounds, max_objects=64, deadline=None, checkpoint=None, action=None):
     if deadline is None:
         deadline = time.monotonic() + min(5, bounds.timeout_ms / 1000)
     result = {'removed': 0, 'bytes': 0, 'blocked': None}
@@ -658,15 +680,28 @@ def _collect(journal, fence, *, bounds, max_objects=64, deadline=None):
         raise ValueError('GC object page exceeds budget')
     try:
         _check_time(deadline)
-        with _exclusive(journal, fence):
+        with _exclusive(journal, fence, checkpoint=checkpoint):
+            if checkpoint is not None:
+                from demiflow.execution.journal.checkpoint_gc import require_ready, require_retired_object, retired_object_page
+                from .staging import recover_staging
+                # Existing owner-inode reconciliation may settle actually
+                # closed scratch. Every still-live/UNKNOWN unlisted owner
+                # blocks the next proof; no absence/timeout earns a refund.
+                recover_staging(action, bounds=bounds, max_items=min(4096, bounds.max_pending_events))
+                with journal.execution_guard(fence) as db:
+                    purpose = require_ready(db, fence, checkpoint[0], checkpoint[1], bounds)
             for item in journal.dataflow_gc_intents():
+                if checkpoint is not None:
+                    with journal.execution_guard(fence) as db:
+                        purpose = require_ready(db, fence, checkpoint[0], checkpoint[1], bounds)
+                        require_retired_object(db, purpose, store_id=item['store_id'], digest=item['digest'], charge_id=item['charge_id'])
                 result['bytes'] += _reconcile(journal, fence, item, deadline=deadline)
                 result['removed'] += 1
             if journal.pending_dataflow_gc():
                 raise UnprovenGC('Pending reconciliation exceeds page budget')
             # Unknown publication/staging ownership can still refer to settled
             # objects. Reconcile via the existing owner protocol first.
-            if journal.pending_dataflow_staging(fence, limit=1):
+            if checkpoint is None and journal.pending_dataflow_staging(fence, limit=1):
                 raise UnprovenGC('Unresolved staging owner prevents complete root proof')
             from demiflow.execution.journal.run_reader import has_unowned_staging_reservation, gc_object_page
             legacy = has_unowned_staging_reservation(journal)
@@ -676,7 +711,8 @@ def _collect(journal, fence, *, bounds, max_objects=64, deadline=None):
             after = ('', '')
             while result['removed'] < max_objects:
                 _check_time(deadline)
-                rows = gc_object_page(journal, after=after)
+                rows = (gc_object_page(journal, after=after) if checkpoint is None else
+                    retired_object_page(journal, fence, checkpoint[0], checkpoint[1], bounds=bounds, after=after))
                 if not rows:
                     break
                 for store_id,digest,size,charge_id in rows:
@@ -695,7 +731,7 @@ def _collect(journal, fence, *, bounds, max_objects=64, deadline=None):
                                 device=st.st_dev,inode=st.st_ino,status='prepared')
                     _verify_file(path, item, deadline=deadline)
                     item['gc_id'] = journal.prepare_dataflow_gc(fence,store_id=store_id,
-                        digest=digest,size=size,charge_id=charge_id,inode=(st.st_dev,st.st_ino))
+                        digest=digest,size=size,charge_id=charge_id,inode=(st.st_dev,st.st_ino), checkpoint=checkpoint)
                     _fault('after_prepare')
                     result['bytes'] += _reconcile(journal,fence,item,deadline=deadline)
                     result['removed'] += 1

@@ -46,8 +46,8 @@ def test_driver_pause_is_generation_bound_and_actual_resume_reopens_publication(
             _begin(execution, {**generation, 'revision': generation['revision'] + 1}, pause_id=pause)
         _begin(execution, generation, pause_id=pause)
         assert _begin(execution, generation, pause_id=pause)
-        with pytest.raises(DataflowError, match='storage pause'):
-            store.put(iter((b'blocked admission',)), max_bytes=32, media_type='application/octet-stream')
+        assert store.put(iter((b'original callback may drain',)), max_bytes=32,
+                         media_type='application/octet-stream').size_bytes == 27
         facts = store.pause_checkpoint_storage(pause)
         try:
             wrong = {**facts, 'lease_identity': [1, 2]}
@@ -56,6 +56,11 @@ def test_driver_pause_is_generation_bound_and_actual_resume_reopens_publication(
                     pause_id=pause, binding=None, facts=wrong, bounds=bounds)
             journal.record_checkpoint_storage_pause(run.fence, action.action_id,
                 pause_id=pause, binding=None, facts=facts, bounds=bounds)
+            from demiflow.execution.journal.checkpoint_gc import require_publication_open
+            with journal.execution_guard(run.fence) as db:
+                with pytest.raises(DataflowError, match='Quiesced driver'):
+                    require_publication_open(db, None, driver_action_id=action.action_id)
+                require_publication_open(db, None, driver_action_id='another-active-action')
             journal.record_checkpoint_storage_pause(run.fence, action.action_id,
                 pause_id=pause, binding=None, facts=facts, bounds=bounds)
         finally:
@@ -87,8 +92,15 @@ def test_revision_projection_rejects_inflight_work_change_but_same_birth_can_res
             service.checkpoint_storage_bindings(((lease, work.work_id, True),))
         pause = identity('worker revision pause')
         _begin(execution, generation, pause_id=pause, bindings=bindings)
+        from test_release_work_authority import _Loopback
+        from demiflow.execution.worker.runtime import WorkerJournalClient
+        client = WorkerJournalClient(transport=_Loopback(root, service), lease=lease, bounds=bounds, action_id=action.action_id)
+        client._grant_doc = dict(run_id=run.ref.run_id, attempt=run.attempt, fence=run.fence,
+                                scope_id='pause-scope', controller_epoch=run.attempt)
         worker_store = RunArtifactStore(root=root.root, store_id=root.store_id,
-            journal=DriverArtifactPort(action, bounds=bounds), bounds=bounds)
+            journal=client.bind_work(work, assignment_epoch=1), bounds=bounds)
+        assert worker_store.put(iter((b'original active callback drains after begin',)),
+            max_bytes=64, media_type='application/octet-stream').size_bytes > 0
         facts = worker_store.pause_checkpoint_storage(pause)
         driver = root.pause_checkpoint_storage(pause)
         run.journal.record_checkpoint_storage_pause(run.fence, action.action_id,

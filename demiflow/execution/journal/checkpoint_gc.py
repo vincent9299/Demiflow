@@ -23,6 +23,13 @@ def migrate(db):
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_worker_bindings'").fetchone():
         if 'checkpoint_storage_pause' not in {r[1] for r in db.execute('PRAGMA table_info(runtime_worker_bindings)')}:
             db.execute('ALTER TABLE runtime_worker_bindings ADD COLUMN checkpoint_storage_pause TEXT')
+    columns = {r[1] for r in db.execute('PRAGMA table_info(runtime_dataflow_objects)')}
+    for name, kind in (('checkpoint_retired_action', 'TEXT'), ('checkpoint_retired_revision', 'INTEGER'),
+                       ('checkpoint_retired_commit', 'TEXT')):
+        if name not in columns:
+            db.execute('ALTER TABLE runtime_dataflow_objects ADD COLUMN ' + name + ' ' + kind)
+    db.execute('CREATE INDEX IF NOT EXISTS checkpoint_retired_objects ON runtime_dataflow_objects '
+               '(checkpoint_retired_action,store_id,digest) WHERE checkpoint_retired_action IS NOT NULL')
 
 
 def pause_key(action_id, pause_id):
@@ -241,15 +248,108 @@ def require_unpaused(db, action_id):
         raise DataflowError('CAPACITY_PENDING', 'Original action storage pause blocks new publication/work')
 
 
-def require_publication_open(db, binding):
+def require_publication_open(db, binding, *, driver_action_id=None):
     if binding is not None:
         row = worker_binding(db, binding[0])
         if row is None:
             raise DataflowError('FENCED', 'Publication lost its original worker')
-        require_unpaused(db, row[1]['action_id'])
-    elif ('checkpoint_pause_action' in {r[1] for r in db.execute('PRAGMA table_info(runtime_sources)')}
-          and db.execute('SELECT 1 FROM runtime_sources WHERE checkpoint_pause_action IS NOT NULL LIMIT 1').fetchone()):
-        # The trusted legacy driver staging call has no action field. All
-        # stores share this run's inode; it cannot create a new writer during
-        # any active exclusive handoff. Existing settlement remains allowed.
-        raise DataflowError('CAPACITY_PENDING', 'Original driver storage pause blocks new publication')
+        paused = db.execute('SELECT document FROM runtime_sources WHERE checkpoint_pause_action=?',
+                            (row[1]['action_id'],)).fetchone()
+        if paused is None:
+            return
+        purpose = json.loads(paused[0])
+        _check_binding(db, binding, purpose)
+        saved = db.execute('SELECT checkpoint_storage_pause FROM runtime_worker_bindings WHERE allocation_id=?',
+                           (binding[0],)).fetchone()[0]
+        if saved is not None:
+            raise DataflowError('CAPACITY_PENDING', 'Quiesced worker cannot admit new publication')
+        # 09 still has to drain an actual callback before 14 can quiesce.
+        # Its original work/revision may complete already admitted I/O.
+    else:
+        # The trusted artifact port supplies its existing action, never a wire
+        # field. A concurrent different Action keeps its own writer lease and
+        # naturally prevents global exclusive collection.
+        where, params = ('checkpoint_pause_action=?', (driver_action_id,)) if driver_action_id is not None else (
+            'checkpoint_pause_action IS NOT NULL', ())
+        if db.execute('SELECT 1 FROM runtime_sources WHERE ' + where +
+                " AND json_extract(document,'$.driver') IS NOT NULL LIMIT 1", params).fetchone():
+            raise DataflowError('CAPACITY_PENDING', 'Quiesced driver cannot admit new publication')
+
+
+def mark_retired_members(db, operation_id, *, action_id, revision, commit_id):
+    """Called inside the successful original generation CAS, before old roles retire.
+
+    This is eligibility metadata on original allocations, never a free-space
+    credit. Only an allocation originally charged to checkpoint P qualifies.
+    Current typed roots and every independent owner still protect its bytes.
+    """
+    db.execute('UPDATE runtime_dataflow_objects SET checkpoint_retired_action=?,checkpoint_retired_revision=?, '
+        'checkpoint_retired_commit=? WHERE EXISTS (SELECT 1 FROM runtime_artifact_closure_members m '
+        'WHERE m.operation_id=? AND m.store_id=runtime_dataflow_objects.store_id AND m.digest=runtime_dataflow_objects.digest) '
+        'AND EXISTS (SELECT 1 FROM runtime_dataflow_staging s JOIN runtime_dataflow_settlements t USING(reservation_id) '
+        'WHERE s.reservation_id=runtime_dataflow_objects.charge_id AND s.checkpoint_cut_key IS NOT NULL '
+        'AND t.charged=t.bytes AND t.charged>0 AND t.store_id=runtime_dataflow_objects.store_id AND t.digest=runtime_dataflow_objects.digest '
+        'AND t.bytes=runtime_dataflow_objects.bytes)', (action_id, revision, commit_id, operation_id))
+
+
+def require_ready(db, fence, action_id, pause_id, bounds, *, staging=True):
+    """Original exclusive collector rechecks this fact in every prepare transaction."""
+    _, purpose = _read(db, fence, action_id, pause_id, bounds)
+    if purpose['closed']:
+        raise DataflowError('FENCED', 'Storage pause is no longer open')
+    _generation(db, purpose)
+    if db.execute('SELECT 1 FROM runtime_sources WHERE action_id=checkpoint_cut_key '
+                  "AND json_extract(document,'$.action_id')=? LIMIT 1", (action_id,)).fetchone():
+        raise DataflowError('CAPACITY_PENDING', 'A checkpoint save purpose has not actually retired')
+    if purpose['driver'] is None or purpose['driver']['state'] != 'paused':
+        raise DataflowError('CAPACITY_PENDING', 'Driver has not yielded its actual storage lease')
+    observations = [(None, purpose['driver'])]
+    for original in purpose['bindings']:
+        binding = tuple(original)
+        _check_binding(db, binding, purpose)
+        row = db.execute('SELECT checkpoint_storage_pause FROM runtime_worker_bindings WHERE allocation_id=?',
+                         (binding[0],)).fetchone()
+        saved = json.loads(row[0]) if row and row[0] else None
+        if saved is None or saved['pause_id'] != pause_id or saved['state'] != 'paused':
+            raise DataflowError('CAPACITY_PENDING', 'A frozen worker has not yielded its actual storage lease')
+        observations.append((binding, saved))
+    allowed = set()
+    for binding, saved in observations:
+        facts = _facts(db, saved['facts'], purpose, binding=binding, bounds=bounds)
+        for item in facts['staging']:
+            key = item['reservation_id']
+            if key in allowed or len(allowed) >= bounds.max_pending_events:
+                raise DataflowError('INVALID_CONTRACT', 'Scratch facts repeat or exceed the original control window')
+            allowed.add(key)
+    if staging:
+        pending = db.execute('SELECT reservation_id FROM runtime_dataflow_staging s WHERE NOT EXISTS '
+            '(SELECT 1 FROM runtime_dataflow_settlements t WHERE t.reservation_id=s.reservation_id) LIMIT ?',
+            (bounds.max_pending_events + 1,)).fetchall()
+        if {row[0] for row in pending} != allowed:
+            raise DataflowError('CAPACITY_PENDING', 'Unobserved or UNKNOWN staging prevents checkpoint collection')
+    return purpose
+
+
+def retired_object_page(journal, fence, action_id, pause_id, *, bounds, after):
+    with journal.execution_guard(fence) as db:
+        purpose = require_ready(db, fence, action_id, pause_id, bounds)
+        return db.execute('SELECT store_id,digest,bytes,charge_id FROM runtime_dataflow_objects '
+            'WHERE checkpoint_retired_action=? AND checkpoint_retired_revision<=? '
+            'AND (store_id,digest)>(?,?) ORDER BY store_id,digest LIMIT 64',
+            (action_id, purpose['expected_revision'], *after)).fetchall()
+
+
+def require_retired_object(db, purpose, *, store_id, digest, charge_id):
+    row = db.execute('SELECT checkpoint_retired_action,checkpoint_retired_revision,checkpoint_retired_commit '
+        'FROM runtime_dataflow_objects WHERE store_id=? AND digest=? AND charge_id=?',
+        (store_id, digest, charge_id)).fetchone()
+    if (row is None or row[0] != purpose['action_id'] or type(row[1]) is not int
+            or not 1 <= row[1] <= purpose['expected_revision']
+            or not db.execute("SELECT 1 FROM runtime_commits WHERE action_id=? AND commit_id=? AND status='acked' "
+                'AND recovery_generation_revision=? AND recovery_roots_digest IS NOT NULL',
+                (row[0], row[2], row[1])).fetchone()):
+        raise DataflowError('FENCED', 'Object lacks a successful original checkpoint retirement')
+    if not db.execute('SELECT 1 FROM runtime_dataflow_staging s JOIN runtime_dataflow_settlements t USING(reservation_id) '
+            'WHERE s.reservation_id=? AND s.checkpoint_cut_key IS NOT NULL AND t.charged=t.bytes AND t.charged>0 '
+            'AND t.store_id=? AND t.digest=?', (charge_id, store_id, digest)).fetchone():
+        raise DataflowError('FENCED', 'Object was not allocated from original checkpoint P')
