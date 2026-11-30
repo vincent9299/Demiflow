@@ -300,6 +300,8 @@ def _admitted(node) -> frozenset | None:
         keys |= {'default_batch_size', *PREDICTION_KEYS}
     if kind == 'SortOp':
         keys |= {'wide_body_refs'}
+    if kind == 'AggregateOp':
+        keys = (keys - {'aggregates'}) | {'aggregate_names', 'integer_aggregate_blocks'}
     if kind == 'RandomShuffleOp':
         keys |= {'shuffle_order_version'}
     if kind in TASK_KINDS:

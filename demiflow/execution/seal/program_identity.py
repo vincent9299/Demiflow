@@ -380,6 +380,13 @@ def operation_identity(operation):
     native declarations must never fall back to describing a mutable actor.
     """
     from demiflow.data import plan as ops
+    if type(operation) is ops.AggregateOp:
+        methods = ("initial_state", "create_zero", "aggregate_partial", "aggregate_block",
+                   "merge_states", "combine", "finalize_state", "finalize")
+        return {"aggregate_node": [
+            {"type": describe(type(a)), "configuration": describe(vars(a)),
+             "methods": {name: describe(getattr(type(a), name)) for name in methods}}
+            for a in operation.aggregates]}
     if type(operation) is ops.PredictOp:
         from demiflow.data.training import ModelSelection
         def fit_identity(decl, ancestors):

@@ -132,7 +132,8 @@ def _replica_bounds(node, partitions: int, policy: RuntimePolicy) -> tuple[int, 
         kernel.state != "none"
         or kernel.effect != "pure"
         or node.kind == "terminal"
-        or kernel.kind in {"LimitOp", "RandomizeBlockOrderOp", "SortOp", "RandomShuffleOp", "RepartitionOp"}
+        or kernel.kind in {"LimitOp", "RandomizeBlockOrderOp", "SortOp", "RandomShuffleOp",
+                           "RepartitionOp", "AggregateOp"}
         or _is_multi_input(node)
     )
     if pinned:
@@ -178,6 +179,8 @@ def partition_stages(
         memory = kernel.configuration.get('terminal_memory', {})
         if node.kind == 'terminal' and (kernel.configuration.get('input_carrier') == REF_CARRIER
                 or memory.get('schema') == TERMINAL_WORKSPACE):
+            resident = kernel.profile.requests['memory_bytes']
+        if kernel.kind == 'AggregateOp':
             resident = kernel.profile.requests['memory_bytes']
         if kernel.kind == 'reduce':
             from demiflow.execution.contracts.relational_region import reducer_resident_bytes as resident_bytes

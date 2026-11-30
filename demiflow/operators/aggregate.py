@@ -204,7 +204,22 @@ def finalize_aggregate_values(state, aggregates, *, store, max_state):
     return result
 
 
-def aggregate_records(program, read_records, *, bounds, resident_bytes, batch_rows, workspace, batch_eligible, call_codec):
+def _finalize_node_empty(aggregate, state):
+    from demiflow.data import aggregate as api
+
+    kind = type(aggregate)
+    defaults = {
+        api.Count: api._zero_int, api.Sum: api._zero_int, api.Min: api._positive_infinity,
+        api.Max: api._negative_infinity, api.Mean: api._zero_mean,
+        api.Std: api._zero_std, api.AbsMax: api._zero_int,
+    }
+    if (kind in defaults and aggregate._zero_factory is defaults[kind]
+            and not any(hasattr(kind, name) for name in vars(aggregate))):
+        return 0 if kind is api.Count else None
+    return aggregate.finalize_state(state)
+
+
+def aggregate_records(program, read_records, *, bounds, resident_bytes, batch_rows, workspace, batch_eligible, call_codec, node_empty=False):
     """Reduce the durable input in order under its original worker grant.
 
     Only exact, unmodified Count/Sum implementations may batch. Integers are
@@ -239,6 +254,7 @@ def aggregate_records(program, read_records, *, bounds, resident_bytes, batch_ro
             batchable = False
     block = []
     payload = retained = 0
+    seen = False
 
     def flush():
         nonlocal payload, retained, state_bytes
@@ -272,6 +288,7 @@ def aggregate_records(program, read_records, *, bounds, resident_bytes, batch_ro
 
     with closing(read_records(codec_call=codec_call)) as records:
         for row, size, record_room, reader_room in records:
+            seen = True
             if batchable and not _exact_integer_row(row, columns, sums):
                 flush()
                 batchable = False
@@ -296,7 +313,8 @@ def aggregate_records(program, read_records, *, bounds, resident_bytes, batch_ro
                                        workspace=workspace - reader_room - record_room)
             del row
     flush()
-    values = {a.name: a.finalize_state(value) for a, value in zip(aggregates, states)}
+    values = {a.name: (_finalize_node_empty(a, value) if node_empty and not seen else a.finalize_state(value))
+              for a, value in zip(aggregates, states)}
     state_codec.measure(values, max_bytes=bounds.max_state_bytes,
                         workspace_bytes=workspace - state_bytes)
     return values

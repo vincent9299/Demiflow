@@ -120,6 +120,9 @@ def _callable_code_identity(spec: CallableSpec) -> Mapping[str, Any]:
 
 
 def _operation_semantic_facts(operation: LogicalOp) -> Mapping[str, Any]:
+    if type(operation) is ops.AggregateOp:
+        from demiflow.execution.seal.program_identity import operation_identity
+        return operation_identity(operation)
     if isinstance(operation, NativeOperation):
         return {
             "native_kind": operation.kind,
@@ -239,6 +242,20 @@ def _input_port(name: str, kind: str) -> InputPort:
         requirement="finite_complete" if finite else "incremental",
         ordering=ordering,
         schema_ref=None,
+    )
+
+
+def compile_aggregate(operation, *, program_ref, bounds):
+    from ..data.aggregate import Count, Sum
+
+    profile = default_profile(operation, bounds=bounds, state="auto_json")
+    return KernelSpec(
+        kind="AggregateOp", implementation_ref=program_ref,
+        configuration={"aggregate_names": list(operation.names),
+                       "integer_aggregate_blocks": all(type(a) in (Count, Sum) for a in operation.aggregates)},
+        inputs=(_input_port("main", "AggregateOp"),),
+        state="none", effect="pure", resource_role="cpu", profile=profile,
+        output_bound_bytes=bounds.max_row_bytes, mergeable=False,
     )
 
 
@@ -824,6 +841,13 @@ class _Capture:
                     occurrence_id=self.nodes[new_index].occurrence_id, callable_spec=callable_spec,
                     source_spec=None, action_program=None,
                     code_identity=_plain(_callable_code_identity(callable_spec)),
+                )))
+            elif type(operation) is ops.AggregateOp:
+                self.declarations.append((new_index, ProgramDeclaration(
+                    occurrence_id=self.nodes[new_index].occurrence_id,
+                    callable_spec=None, source_spec=None,
+                    action_program=ActionProgram(name="aggregates", kind="aggregate", value=operation.aggregates),
+                    code_identity={"program_kind": "aggregate", "name": "aggregates"},
                 )))
             for binding in expand_operation_inputs(operation, path=path, bounds=self.bounds):
                 child = self.capture_chain(binding.source, binding.plan, binding.path)

@@ -354,6 +354,26 @@ class PredictOp(LogicalOp):
 
 
 @dataclass(frozen=True)
+class AggregateOp(LogicalOp):
+    aggregates: tuple
+
+    def __post_init__(self):
+        from .aggregate import AggregateFnV2
+
+        if not self.aggregates:
+            raise ValueError("Dataset.aggregate requires at least one aggregation")
+        if any(not isinstance(aggregate, AggregateFnV2) for aggregate in self.aggregates):
+            raise TypeError("Dataset.aggregate accepts demiflow AggregateFnV2 instances")
+        names = self.names
+        if any(type(name) is not str or not name for name in names) or len(names) != len(set(names)):
+            raise ValueError("Dataset.aggregate names must be non-empty and unique")
+
+    @property
+    def names(self):
+        return tuple(a.name for a in self.aggregates)
+
+
+@dataclass(frozen=True)
 class LogicalPlan:
     operations: Tuple[LogicalOp, ...] = ()
 

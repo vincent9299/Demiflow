@@ -173,17 +173,27 @@ class _SpoolPort:
         self._pending_workspace = 4096
         self._segment_bytes = min(self._segment_bytes, max(1, (maximum - 4096) // 2))
 
-    def bounded_order_records(self, services, input_bytes, metadata_limit):
+    def bounded_order_records(self, services, input_bytes, metadata_limit, *, ordered_members=False):
         from copy import copy
         from demiflow.execution.kernels.ordering import OrderingServices
         from demiflow.execution.contracts.record_codec import metadata_bytes
 
         held = metadata_bytes((self._refs, self._borrowed, self._pending, self._borrowed_proofs))
+        members = ()
+        if ordered_members and self._borrowed:
+            edge = self._borrowed[0]['input']['edge_id']
+            members = next(channel.producer_partitions for channel in services.assignment.inputs
+                           if channel.edge_id == edge)
+            held += 512 + 128 * (len(members) + len(self._borrowed))
         if held > metadata_limit or held >= input_bytes:
             raise _err('BUDGET_EXCEEDED', 'ordering input descriptors exceed their reader subwindow')
         scoped = copy(self)
         scoped._services = OrderingServices(services, input_bytes)
         scoped._order_input_window = input_bytes - held
+        if members:
+            ordinals = {part: index for index, part in enumerate(members)}
+            scoped._borrowed = sorted(self._borrowed, key=lambda item:
+                (item['position'], ordinals[item['input']['producer']]))
 
         def call(function, *args, _frame_retained=0, **kwargs):
             return function(*args, resident_bytes=stage_resident_bytes(getattr(scoped._services, 'assignment', None)), retained=held + _frame_retained, **kwargs)
@@ -504,6 +514,11 @@ class OperatorKernel:
             input_bytes, metadata_bytes, _ = sort_windows(self._finite_services)
             for port in self._ports.values():
                 port.limit_order_segments(input_bytes - metadata_bytes)
+        elif spec.kind == 'AggregateOp':
+            from demiflow.execution.kernels.aggregate import aggregate_window
+            input_bytes, _ = aggregate_window(spec, self._finite_services)
+            for port in self._ports.values():
+                port.limit_order_segments(input_bytes)
         self._port_order = tuple(port.name for port in spec.inputs)
         self._batch: list[Record] = []
         self._batch_deadline = None
@@ -1328,6 +1343,9 @@ class OperatorKernel:
                         records.close()
                     finally:
                         order_iterator.close()
+        elif kind == 'AggregateOp':
+            from demiflow.execution.kernels.aggregate import finish_aggregate
+            yield from self._emit(iter((finish_aggregate(self._ports['main'], spec=self._spec, services=services),)))
         elif kind in _AGGREGATE_KINDS:
             from demiflow.execution.kernels.aggregate import accumulate_partial
 
