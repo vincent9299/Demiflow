@@ -42,7 +42,9 @@ class WorkerGraphRunner:
         self.bounds = self.services.bounds
         self._work_binding = executor._work_binding
         work = self.services.work
-        self.partition = work.partition_id if work is not None else executor.assignment.lease.partition_ids[0]
+        if work is None or self._work_binding != (work, self.services.assignment_epoch):
+            raise DataflowError('FENCED', 'A runner needs its original scoped work')
+        self.partition = work.partition_id
         self._source_splits = executor.source_splits
         self._restore_contribution = executor._restore_contribution
         self._queue = deque()
@@ -836,11 +838,8 @@ class WorkerGraphRunner:
         try:
             import os
             identity = {'worker_process_id': os.getpid(), 'runner_thread_id': threading.get_native_id()}
-            if self._work_binding is None:
-                self._send('ready', identity)
-            else:
-                self.e._publish_work_started(self.e._event('work_started', payload=identity,
-                                                            work_binding=self._work_binding))
+            self.e._publish_work_started(self.e._event('work_started', payload=identity,
+                                                        work_binding=self._work_binding))
             while not self.e._cancel_event.is_set():
                 with self._condition:
                     generation = self._wake_generation

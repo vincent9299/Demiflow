@@ -188,21 +188,15 @@ class DataflowWorkerExecutor:
 
     def _participant_ids(self):
         from demiflow.execution.contracts.dataflow_codec import compute_participant_id
-        assignment = self.assignment
-        if self._work_binding is not None:
-            work, _ = self._work_binding
-            return (compute_participant_id(work.stage_id, work.partition_id),)
-        ids = []
-        for stage in assignment.stages:
-            for partition in assignment.lease.partition_ids:
-                if partition in stage.partitions:
-                    ids.append(compute_participant_id(stage.stage_id, partition))
-        return tuple(dict.fromkeys(ids))
+        if self._work_binding is None:
+            return ()
+        work, _ = self._work_binding
+        return (compute_participant_id(work.stage_id, work.partition_id),)
 
     @property
     def source_splits(self):
-        """Return the splits for the active work, or the original unbound stage."""
-        return self._work_source_splits if self._work_binding is not None else self.assignment.source_splits
+        """Return the source splits owned by this current logical work."""
+        return self._work_source_splits
 
     def _check_grant(self):
         self._services.journal.check_grant()
@@ -384,11 +378,11 @@ class DataflowWorkerExecutor:
         from demiflow.execution.exchange.dataflow_channels import open_channels
         from demiflow.execution.kernels.dataflow import make_kernel
         with self._control_lock:
-            if (self._state not in ("loaded", "restored") and not
-                    (self._state == "starting" and threading.current_thread() is self._work_start_thread)):
-                raise _dataflow_error("FENCED", "business input requires activation",
+            work = self._services.work
+            if (self._state != 'starting' or threading.current_thread() is not self._work_start_thread
+                    or work is None or self._work_binding != (work, self._services.assignment_epoch)):
+                raise _dataflow_error("FENCED", "Business startup requires its original assigned work",
                                       context={"state": self._state})
-            self._state = "starting"
         self._check_finite_stop()
         self._check_grant()
         facts = self._services.journal.read_action(self.assignment.action_id)
@@ -399,8 +393,7 @@ class DataflowWorkerExecutor:
         self._source_run = source_run_view(self._services, limits=facts['limits'])
         with source_run_scope(self._source_run):
             assignment = self.assignment
-            work = self._services.work
-            partitions = (work.partition_id,) if work is not None else assignment.lease.partition_ids
+            partition = work.partition_id
             split_by_source = {}
             for split in self.source_splits:
                 split_by_source.setdefault(split.source_id, []).append(split)
@@ -418,24 +411,22 @@ class DataflowWorkerExecutor:
                 if spec.uses_measured_workspace(self._physical.bounds):
                     services = self._measured_services(spec, services)
                     finite = self._measured_services(spec, finite)
-                for partition in partitions:
-                    self._check_finite_stop()
-                    kernel = make_kernel(spec, services=services, partition_id=partition,
-                                         finite_services=finite, instance_pool=self._instance_pool if work is not None else None)
-                    if occ in shared:
-                        kernel._shared_actor = shared[occ]
-                    with self._control_lock:
-                        self._kernels[(occ, partition)] = kernel
-                    self._check_finite_stop()
-                    kernel.start()
-                    self._check_finite_stop()
-                    state_ref = self._restored_states.get(occ)
-                    if state_ref is not None:
-                        kernel.restore(state_ref)
-                        instance = getattr(kernel, "instance", None)
-                        if instance is not None:
-                            restore_actor_state(instance, ref=state_ref, services=self._services)
+                self._check_finite_stop()
+                kernel = make_kernel(spec, services=services, partition_id=partition,
+                                     finite_services=finite, instance_pool=self._instance_pool)
+                if occ in shared:
+                    kernel._shared_actor = shared[occ]
+                with self._control_lock:
                     self._kernels[(occ, partition)] = kernel
+                self._check_finite_stop()
+                kernel.start()
+                self._check_finite_stop()
+                state_ref = self._restored_states.get(occ)
+                if state_ref is not None:
+                    kernel.restore(state_ref)
+                    instance = getattr(kernel, "instance", None)
+                    if instance is not None:
+                        restore_actor_state(instance, ref=state_ref, services=self._services)
             # Only an explicitly versioned sealed stage may bind this finite
             # compute optimization. Old stages never infer a new region.
             from demiflow.execution.contracts.relational_region import interpret_region
@@ -445,7 +436,6 @@ class DataflowWorkerExecutor:
                 region_plan = interpret_region(self._graph, stage)
                 if region_plan is None:
                     continue
-                partition = partitions[0]
                 members = {occ: self._kernels[(occ, partition)] for occ in region_plan.occurrences}
                 region = RelationalRegionRuntime(region_plan, kernels=members,
                     services=self._finite_services, edges=self._graph.edges)
@@ -485,6 +475,8 @@ class DataflowWorkerExecutor:
 
     def run(self):
         """Begin the runner after its logical work has been authorized."""
+        if threading.current_thread() is not self._work_start_thread:
+            raise _dataflow_error('FENCED', 'The original work service owns runner startup')
         with source_run_scope(self._source_run):
             # The business thread and its async/thread calls copy this context.
             self._runner.start()
@@ -855,14 +847,15 @@ class DataflowWorkerExecutor:
         if request.plan_revision != self.assignment.plan_revision:
             raise _dataflow_error("FENCED", "cut revision differs from assignment")
         with self._control_lock:
+            if self._work_binding is None:
+                raise _dataflow_error('FENCED', 'Cut requires an active work runner')
             if not set(self._participant_ids()).issubset(request.participants):
                 raise _dataflow_error("FENCED", "Cut excludes the current work participant")
-            if self._work_binding is not None:
-                work, epoch = self._work_binding
-                lease = self.assignment.lease
-                if (request.work_specs is None or request.work_specs.get(work.work_id) != work
-                        or request.work_assignments.get(work.work_id) != (lease.allocation_id, lease.boot_id, epoch)):
-                    raise _dataflow_error('FENCED', 'Cut differs from the original work binding')
+            work, epoch = self._work_binding
+            lease = self.assignment.lease
+            if (request.work_specs is None or request.work_specs.get(work.work_id) != work
+                    or request.work_assignments.get(work.work_id) != (lease.allocation_id, lease.boot_id, epoch)):
+                raise _dataflow_error('FENCED', 'Cut differs from the original work binding')
             runner = getattr(self, '_runner', None)
             if runner is None:
                 raise _dataflow_error('FENCED', 'Cut requires an active work runner')

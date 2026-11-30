@@ -264,7 +264,8 @@ def test_committed_park_custody_releases_local_credit_before_the_next_resident_w
         assert not original['consumed'] and original['consumer_cut'] is None
         assert exchange.snapshot_acks()[0] == 0
         messages = []
-        consumer = SimpleNamespace(send_business=messages.append)
+        consumer = SimpleNamespace(send_business=messages.append,
+            logical_worker_identity=(('consumer-alloc', 'consumer-boot'), ('consumer-work', 2)))
         assert list(exchange.redeliver_parked({'peer': consumer})) == [consumer]
         assert messages == [{**payload, 'kind': 'data'}]
         exchange.acknowledge(delivery, consumer)

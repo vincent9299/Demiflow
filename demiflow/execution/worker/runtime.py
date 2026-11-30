@@ -596,7 +596,7 @@ class WorkerJournalClient:
         with self._lock:
             if self._active_work not in (None, binding):
                 raise DataflowError('FENCED', 'Journal work cannot change before original requests drain')
-            if self._pending:
+            if any(owner in (None, binding) for owner, _ in self._pending.values()):
                 raise DataflowError('FENCED', 'Program-loading journal requests have not drained')
             view = WorkerJournalClient(transport=self._transport, lease=self._lease, bounds=self._bounds,
                                        action_id=self._action_id, work_binding=binding, owner=self)
@@ -656,7 +656,7 @@ class WorkerJournalClient:
         wire_id = event.operation_id
         deadline_ms = self._bounds.timeout_ms
         with root._lock:
-            if self._work_closed:
+            if self._work_closed and kind != 'request_share_return':
                 raise DataflowError('FENCED', 'Worker journal work view has closed')
             if root._action_id is not None:
                 from demiflow.execution.contracts.dataflow_kinds import (
