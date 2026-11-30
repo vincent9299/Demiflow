@@ -56,9 +56,18 @@ class _InvocationCompletion:
             if self._retired or not self._finished or self._holds:
                 return
             self._retired = True
+            # This point proves both iterator closure and actual child exit.
+            # The finished closure retains the call state and its input; an
+            # iterator/completion cycle must not keep that physical input alive
+            # until a later cyclic GC before its transport ACK can complete.
+            finished, self._on_finished = self._on_finished, None
+            iterator, self._iterator = self._iterator, None
+            if iterator is not None:
+                iterator._completion = None
+                iterator._value = None
         self._slots.finish(self._permit)
-        if self._on_finished is not None:
-            self._on_finished()
+        if finished is not None:
+            finished()
 
     def returned(self, value):
         if isinstance(value, Iterator):
@@ -84,6 +93,8 @@ class _InvocationIterator:
         return self
 
     def __next__(self):
+        if self._closed:
+            raise StopIteration
         try:
             return next(self._value)
         except BaseException:
