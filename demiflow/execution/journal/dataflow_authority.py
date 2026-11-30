@@ -820,7 +820,7 @@ class DriverJournalService:
                     raise DataflowError('FENCED', 'Worker does not own the native request occurrence')
                 if command.operation == 'reserve':
                     reply = self._native_reserve_reply(event, command, lease=lease)
-                elif command.operation in {'resource_budget', 'write'}:
+                elif command.operation in {'resource_budget', 'batch_membership', 'write'}:
                     reply = self.native_request(command, lease=lease, event=event)
                 else:
                     reply = self.native_request(command, lease=lease)
@@ -1000,14 +1000,26 @@ class DriverJournalService:
         request = self._native_request(command)
         if request.request_key != command.request_key:
             raise DataflowError("INVALID_CONTRACT", "native request_key does not match the request")
-        if command.operation == 'batch_membership':
-            return batch_membership_request(self, command, request)
-        if command.operation == 'write':
+        if command.operation in {'batch_membership', 'write'}:
+            partition = None
+            if event is not None and event.work_id is not None:
+                _lease_matches(self._action, event)
+                from demiflow.execution.contracts.dataflow import thaw_record_value
+
+                payload = thaw_record_value(event.payload) if event.payload is not None else {}
+                if event.kind != 'native_request' or _native_command(payload) != command:
+                    raise DataflowError('FENCED', 'Native command differs from its original worker event')
+                with self._lock:
+                    lease, binding = self._authorize_worker_rpc(event, payload)
+                    partition = binding.get('partition_id')
+                    if partition not in lease.partition_ids:
+                        raise DataflowError('FENCED', 'Native operation has no authenticated work partition')
+            if command.operation == 'batch_membership':
+                return batch_membership_request(self, command, request, partition_id=partition)
             if self._graph_write is None:
                 raise DataflowError('FENCED', 'Action declares no graph writer')
-            if event is not None and event.work_id is not None and request.get('scope') == 'batch':
-                return self._graph_write.request(command, request, lease=lease, work_id=event.work_id)
-            return self._graph_write.request(command, request, lease=lease)
+            return self._graph_write.request(command, request, lease=lease, partition_id=partition,
+                work_id=event.work_id if event is not None else None)
         if command.operation == 'stream_lance':
             service = self._stream_lance
             if service is None:
@@ -1234,7 +1246,7 @@ def bind_batch_contracts(service, graph, physical):
             or node.kernel.configuration.get('completion_barrier') == 'ordered_fixed_write')
         for stage in physical.stages if node.occurrence_id in stage.occurrences}
 
-def batch_membership_request(service,command,record):
+def batch_membership_request(service,command,record,*,partition_id=None):
     declared=getattr(service,'_batch_nodes',{}).get(command.node_id)
     value=dict(record)
     if (declared is None or command.options or command.reservation is not None or command.value_ref is not None
@@ -1243,6 +1255,8 @@ def batch_membership_request(service,command,record):
             or type(value['ordinal']) is not int
             or not 0<=value['ordinal']<service._action.context.limits['max_commits']):
         raise DataflowError('INVALID_CONTRACT','Batch membership differs from its sealed native owner')
+    if partition_id is not None and value['partition'] != partition_id:
+        raise DataflowError('FENCED', 'Batch membership differs from its authenticated work partition')
     members=value['members']
     operation=identity([SCHEMA,command.action_id,command.node_id,value['partition'],value['ordinal'],
                         'read' if members is None else 'bind'])

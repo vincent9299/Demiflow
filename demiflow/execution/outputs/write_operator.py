@@ -110,9 +110,9 @@ class GraphWriteService:
                 raise DataflowError('INVALID_CONTRACT', 'Whole write input has no sealed producer')
             self._targets[node.occurrence_id] = (node, stage, edges[0], predecessors[0])
 
-    def request(self, command, record, *, lease, work_id=None):
+    def request(self, command, record, *, lease, work_id=None, partition_id=None):
         body = dict(record)
-        node, spec, producer_stage = self._authorized(command, body, lease, work_id)
+        node, spec, producer_stage = self._authorized(command, body, lease, work_id, partition_id)
         with self._lock:
             self.run.check_stop()
             try:
@@ -136,13 +136,15 @@ class GraphWriteService:
             self.execution._scheduler.admit_publication()
             return self._commit(command, body, node, spec, manifest)
 
-    def _authorized(self, command, body, lease, work_id):
+    def _authorized(self, command, body, lease, work_id, partition_id):
         target = self._targets.get(command.node_id)
         if (target is None or lease is None or command.value_ref is not None
                 or command.reservation is not None or command.options):
             raise DataflowError('FENCED', 'No sealed graph write authority for this request')
         node, stage, spec, producer_stage = target
         partition, = stage.partitions
+        if work_id is not None and partition_id != partition:
+            raise DataflowError('FENCED', 'Graph write differs from its authenticated work partition')
         ordinal = body.get('ordinal')
         scope = node.kernel.configuration['commit_scope']
         if scope == 'whole' or work_id is None:

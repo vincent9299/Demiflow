@@ -1,6 +1,6 @@
 """Logical release consumes original material and RPC evidence, preserving the host."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import asdict, replace
 from threading import Event, current_thread
 import time
@@ -47,13 +47,16 @@ class _Loopback:
 
 
 @contextmanager
-def _bound_worker(tmp_path):
+def _bound_worker(tmp_path, *, partitions=('partition-1',), configure=None):
     with store_fixture(tmp_path) as (run, root, port):
         service = DriverJournalService(port._action, store=root, bounds=root._bounds)
-        allocation, boot, stage, partition = ('allocation-1', 'boot-1', 'stage-1', 'partition-1')
+        if configure is not None:
+            configure(service)
+        allocation, boot, stage = ('allocation-1', 'boot-1', 'stage-1')
+        partition = partitions[0]
         action = service._action.action_id
         grant = ArtifactRef('a' * 64, 1, root.store_id, 'a' * 64, 'application/octet-stream')
-        lease = WorkerLease(allocation, boot, stage, (partition,), 'host-1', 'endpoint', grant,
+        lease = WorkerLease(allocation, boot, stage, partitions, 'host-1', 'endpoint', grant,
                             int(time.time() * 1000) + 100000)
         work = PartitionWork('demiflow.partition_work.v1', compute_whole_work_id(action, 0, stage, partition),
                              stage, partition, (), ())
@@ -209,6 +212,71 @@ def test_release_reconciles_only_closed_unpublished_scratch_without_refunding_du
             assert db.execute('SELECT bytes FROM runtime_dataflow_objects WHERE store_id=? AND digest=?',
                               (leaf.store_id, leaf.digest)).fetchone() == (leaf.size_bytes,)
         assert service._journal.dataflow_recovery_cursor(service._fence) == cursor
+
+
+def test_rebound_lease_resource_budget_and_batch_membership_use_only_the_authenticated_partition(tmp_path):
+    from types import SimpleNamespace
+    from demiflow.collect import FetchPolicy
+    from demiflow.execution.journal.resource_budget import ResourceBudgetDeclaration
+    from demiflow.execution.kernels.batch_membership import NativeBatchMembership
+    parts = ('partition-1', 'partition-2')
+    policy = FetchPolicy(max_object_bytes=1024)
+    declaration = ResourceBudgetDeclaration(identity(policy.declaration()), 1024, 8192,
+        policy.max_attempts, policy.redirects, policy.total_timeout_s)
+
+    def configure(service):
+        service.bind_resource_budget_declarations({'occurrence': declaration}, scope_id='scope-1', plan_revision=0)
+        service._batch_nodes = {'occurrence': {'max_batch': 2, 'partitions': parts}}
+
+    with _bound_worker(tmp_path, partitions=parts, configure=configure) as setup:
+        root, service, lease, first, old_view, old_store = setup
+        run, action = service._action.context, service._action.action_id
+        from demiflow.execution.contracts.dataflow import NativeJournalCommand, resource_budget_operation_id
+        from demiflow.execution.contracts.dataflow import resource_budget_scope
+
+        def budget_command(partition, sequence, step, **fields):
+            record = identity(['same-action-disjoint-partition-budget', partition])
+            scope = resource_budget_scope(action, 'occurrence', record, declaration.declaration_digest)
+            if step == 'open':
+                fields = {'record_id': record, 'declaration_digest': declaration.declaration_digest}
+            return NativeJournalCommand(
+                resource_budget_operation_id(action, 'occurrence', scope, step, sequence),
+                'resource_budget', action, 'occurrence', scope, None, None, None,
+                dict(step=step, scope_id=scope, sequence=sequence, **fields))
+
+        def membership(view, store, part):
+            return NativeBatchMembership(SimpleNamespace(journal=view, store=store, bounds=root._bounds,
+                assignment=SimpleNamespace(action_id=action)), 'occurrence', part)
+
+        assert membership(old_view, old_store, parts[0]).expected(0) is None
+        with pytest.raises(DataflowError, match='authenticated work partition'):
+            membership(old_view, old_store, parts[1]).expected(0)
+        assert old_view.native_request(budget_command(parts[0], 1, 'open')).value['admitted']
+        assert old_view.native_request(budget_command(parts[0], 2, 'start', expected_attempt=1)).value['attempt'] == 1
+        charge = budget_command(parts[0], 3, 'extend', attempt=1, expected_grant=0, requests=1, bytes=1024)
+        assert old_view.native_request(charge).value['grant_no'] == 1
+
+        ref, owner = _completion_ref(old_store, service, lease, first, 3)
+        root.retain_closure(ref, owner='driver-handoff')
+        _close_business(service, lease, first, 3)
+        old_store.release_closure(ref, owner=owner)
+        old_view.close_work()
+        _release(service, lease, first, ref)
+        second = replace(first, partition_id=parts[1],
+                         work_id=compute_whole_work_id(action, 0, first.stage_id, parts[1]))
+        service.register_worker(lease, ('occurrence',), work=second, assignment_epoch=4)
+        new_view = old_view._root.bind_work(second, assignment_epoch=4)
+        with closing(root.with_journal(new_view)) as new_store:
+            assert membership(new_view, new_store, parts[1]).expected(0) is None
+            with pytest.raises(DataflowError, match='authenticated work partition'):
+                membership(new_view, new_store, parts[0]).expected(0)
+            with pytest.raises(DataflowError, match='owned by another sender'):
+                new_view.native_request(budget_command(parts[0], 4, 'finish', attempt=1, used_bytes=0))
+            assert new_view.native_request(budget_command(parts[1], 1, 'open')).value['admitted']
+            with pytest.raises(DataflowError, match='view has closed'):
+                old_view.native_request(charge)
+        assert run.journal.budget_consumed('requests') == 1
+        assert run.journal.budget_consumed('raw_wire_bytes') == 1024
 
 
 def test_submit_cannot_admit_old_rpc_concurrently_with_revoking_work(tmp_path, monkeypatch):

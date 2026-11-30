@@ -59,7 +59,20 @@ def test_write_is_lazy_and_original_rows_follow_whole_commit(tmp_path):
         assert all('file' not in fact['receipts'] for fact in cuts)
 
 
-def test_process_worker_uses_the_same_whole_write_and_downstream_path(tmp_path):
+def test_process_worker_uses_the_same_whole_write_and_downstream_path(tmp_path, monkeypatch):
+    from demiflow.execution.outputs.write_operator import GraphWriteService
+
+    seen = []
+    request = GraphWriteService.request
+
+    def observe(service, command, record, *, lease, work_id, partition_id):
+        assert work_id and partition_id == record['partition']
+        with pytest.raises(DataflowError, match='authenticated work partition'):
+            request(service, command, record, lease=lease, work_id=work_id, partition_id='another-work')
+        seen.append((work_id, partition_id))
+        return request(service, command, record, lease=lease, work_id=work_id, partition_id=partition_id)
+
+    monkeypatch.setattr(GraphWriteService, 'request', observe)
     target = tmp_path / 'rows.jsonl'
     target.write_text('{"old":1}\n')
     with RunContext.start(tmp_path / 'run') as run, data.local_execution(
@@ -71,6 +84,7 @@ def test_process_worker_uses_the_same_whole_write_and_downstream_path(tmp_path):
         assert _read(target) == [{'id': i} for i in range(4)]
         scope, = _scoped_commits(run)
         assert scope['status'] == 'acked' and run.position == 1
+    assert len(seen) == 1
 
 
 @pytest.mark.parametrize('preview', [0, 1])
