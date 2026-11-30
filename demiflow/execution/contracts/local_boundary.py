@@ -570,6 +570,94 @@ def decode_logical_output_frontier(value, *, bounds):
     return _freeze(result)
 
 
+def validate_gap_capture_identity(*, cut_id, capture_id, work_id, assignment_epoch, downstream_boundary):
+    """Check value identities only; the existing capture owner authorizes them."""
+    for value in (cut_id, capture_id, work_id, downstream_boundary):
+        _digest(value)
+    _uint(assignment_epoch, positive=True)
+
+
+def _decode_checkpoint_value(value, bounds, parser):
+    budget = _Budget(bounds)
+    original = budget.copy(value)
+    result = parser(original, budget)
+    if result != original:
+        _fail('checkpoint value is not in its unique canonical range/order form')
+    return _freeze(result)
+
+
+def decode_checkpoint_stream(value, *, bounds):
+    """Return a closed, bounded immutable source/edge stream identity."""
+    return _decode_checkpoint_value(value, bounds, lambda item, budget: _stream(item))
+
+
+def decode_checkpoint_coverage(value, *, bounds):
+    """Read exact canonical ranges; a declared prefix remains unproved here."""
+    return _decode_checkpoint_value(value, bounds, _coverage)
+
+
+def decode_checkpoint_block(value, *, bounds):
+    """Read original delivery identity and within-block selected row indices."""
+    return _decode_checkpoint_value(value, bounds, _block)
+
+
+def normalize_checkpoint_gap(value, *, bounds):
+    """Construct a canonical immutable Gap using the durable boundary contract."""
+    budget = _Budget(bounds)
+    return _freeze(_gap(budget.copy(value), budget))
+
+
+def _public_ranges(value):
+    if type(value) not in (tuple, list) or len(value) > 16384:
+        _fail('range operation exceeds its bounded value domain')
+    result = []
+    for pair in value:
+        if type(pair) not in (tuple, list) or len(pair) != 2:
+            _fail('range operation requires half-open integer intervals')
+        start, end = (_uint(item) for item in pair)
+        if start >= end:
+            _fail('range operation requires nonempty intervals')
+        result.append([start, end])
+    return result
+
+
+def merge_checkpoint_ranges(value):
+    """Union finite integer intervals; never infer a route-prefix proof."""
+    return _union_ranges(_public_ranges(value))
+
+
+def checkpoint_ranges_contain(container, selected):
+    """Compare selected row/source intervals without assigning delivery meaning."""
+    return _contains_ranges(_union_ranges(_public_ranges(container)), _public_ranges(selected))
+
+
+def checkpoint_ranges_intersect(left, right):
+    """Test interval overlap without claiming processed or durable membership."""
+    return _intersect_ranges(_public_ranges(left), _public_ranges(right))
+
+
+def checkpoint_block_matches(left, right):
+    """Compare the complete original block identity, excluding selected rows."""
+    for item in (left, right):
+        if not isinstance(item, Mapping) or set(item) != _BLOCK_KEYS:
+            _fail('block comparison requires complete original descriptors')
+        _digest(item['delivery_id'])
+        _digest(item['block_id'])
+        first, last = _uint(item['first_route_sequence']), _uint(item['last_route_sequence'])
+        count = _uint(item['row_count'], positive=True)
+        if last < first or count > last - first + 1:
+            _fail('block comparison contains invalid original coordinates')
+        if any(end > count for _, end in _public_ranges(item['rows'])):
+            _fail('block comparison rows exceed its original body')
+    return _same_block(left, right)
+
+
+def checkpoint_coverages_intersect(left, right, *, bounds):
+    """Compare normalized coverage values; the caller owns prefix verification."""
+    return _intersects(decode_checkpoint_coverage(left, bounds=bounds),
+                       decode_checkpoint_coverage(right, bounds=bounds))
+
+
 def _replay(value, budget):
     _fields(value, ('kind', 'sealed_ref', 'occurrences', 'sources', 'initial_states'))
     if value['kind'] != 'replay':
