@@ -255,6 +255,7 @@ class PeerBuffers:
         self._shared_min_bytes = shared_min_bytes
         self.endpoint = None
         self._buffers, self._borrows, self._allocations = {}, {}, {}
+        self._receiving = {}
         self._peers, self._retiring_peers = {}, set()
         self._closed_peers = set()
         self._probes = {}
@@ -290,19 +291,15 @@ class PeerBuffers:
         with self._lock:
             # Complete parents, not view lengths. Reused in-process parent
             # objects are charged once; each independently owned shell remains.
-            native, scalar = {}, 0
+            native, scalar = [], 0
             for entry in (*self._buffers.values(), *self._borrows.values()):
                 views = entry.views
                 if views:
-                    for view in views:
-                        root = view.obj
-                        while type(root) is memoryview:
-                            root = root.obj
-                        native[id(root)] = max(native.get(id(root), 0), retained_buffer_bytes((view,)))
+                    native.extend(views)
                     scalar += max(0, entry.charge - retained_buffer_bytes(views))
                 else:
                     scalar += entry.charge
-            return scalar + sum(native.values()) + sum(state.size for state in self._allocations.values() if not state.adopted)
+            return scalar + retained_buffer_bytes(tuple(native)) + sum(state.size for state in self._allocations.values() if not state.adopted) + sum(size for _, size in self._receiving.values())
 
     @property
     def _bytes(self):
@@ -372,7 +369,8 @@ class PeerBuffers:
         identity = tuple(identity)
         with self._lock:
             if identity in self._closed_peers: return True
-            if identity not in self._peers and not any(e.probe_reader == identity for e in self._buffers.values()):
+            if (identity not in self._peers and not any(e.probe_reader == identity for e in self._buffers.values())
+                    and not any(peer == identity for peer, _ in self._receiving.values())):
                 _fail('FENCED', 'retirement names an unknown peer')
             if len(self._closed_peers) >= self._bounds.max_pending_events:
                 _fail('CAPACITY_PENDING', 'physical instance closed-pair window exhausted')
@@ -380,6 +378,7 @@ class PeerBuffers:
             occupied = any(identity in item.readers or item.probe_reader == identity
                            for item in self._buffers.values())
             occupied |= any(item.producer == identity for item in self._borrows.values())
+            occupied |= any(producer == identity for producer, _ in self._receiving.values())
             if occupied:
                 return False
             self._peers.pop(identity, None)
@@ -636,15 +635,21 @@ class PeerBuffers:
         validate_peer_locator(locator, row_count=entry.rows)
         return locator
 
-    def _borrow(self, producer, *, body, format, layout, views, charge, callback, cleanup):
+    def _borrow(self, producer, *, body, format, layout, views, charge, callback, cleanup, reservation=None):
         with self._lock:
-            if len(self._borrows) >= self._bounds.max_pending_events:
+            if reservation is None:
+                self._authorize(producer)
+            elif self._receiving.get(reservation, (None,))[0] != producer.identity:
+                _fail('FENCED', 'incoming body lost its original receiving responsibility')
+            if len(self._borrows) + len(self._receiving) - (reservation is not None) >= self._bounds.max_pending_events:
                 _fail('CAPACITY_PENDING', 'peer borrow metadata window is full')
-            self._reserve_bytes(charge)
+            reserved = 0 if reservation is None else self._receiving[reservation][1]
+            self._reserve_bytes(max(0, charge - reserved))
             token = secrets.token_hex(16)
             entry = _Borrow(producer.identity, body, views, charge, callback, cleanup)
             owner = _BorrowOwner(entry)
             self._borrows[token] = entry
+            if reservation is not None: self._receiving.pop(reservation)
             weakref.finalize(owner, self._borrow_ready, token)
             if format == 'records':
                 value = tuple(borrow_record(record, owner=owner) for record in body)
@@ -672,17 +677,21 @@ class PeerBuffers:
                 _fail('FENCED', 'receiver instance is not present in observed process')
             entry.sending += 1
             entry.readers.add(reader.identity)
-            def release_local():
-                with self._lock:
-                    entry.sending -= 1
-                    entry.readers.discard(reader.identity)
-                    self._lock.notify_all()
-            try:
+        # No inverse sender->receiver lock nesting. The sending reference keeps
+        # the immutable body alive while the original receiver takes ownership.
+        def release_local():
+            with self._lock:
+                entry.sending -= 1
+                entry.readers.discard(reader.identity)
+                self._lock.notify_all()
+        try:
+            with receiver._lock:
+                receiver._authorize(self.endpoint, shared=True)
                 return receiver._borrow(self.endpoint, body=entry.body, format=entry.format,
                     layout=entry.layout, views=entry.views, charge=entry.charge,
                     callback=None, cleanup=release_local)
-            except BaseException:
-                release_local(); raise
+        except BaseException:
+            release_local(); raise
 
     def _bind_release(self, token, callback):
         with self._lock:
@@ -754,7 +763,7 @@ class PeerBuffers:
         deadline = _deadline(self._bounds.timeout_ms if deadline_ms is None else deadline_ms)
         self.drain_releases(limit=self._bounds.max_pending_events)
         with self._lock:
-            if self._borrows or self._allocations or any(e.sending for e in self._buffers.values()):
+            if self._borrows or self._receiving or self._allocations or any(e.sending for e in self._buffers.values()):
                 _fail('UNKNOWN_EFFECT', 'transport still owns borrowed views or active transfers')
             if self._buffers and not cancelled:
                 _fail('UNKNOWN_EFFECT', 'producer bodies still await original release')
@@ -777,6 +786,20 @@ class PeerBuffers:
         self._close_listeners()
         if self.endpoint is not None:
             with _REGISTRY_LOCK: _REGISTRY.pop(self.endpoint.identity, None)
+
+    @contextlib.contextmanager
+    def _receiving_slot(self, producer, size, *, probe=False, shared=False):
+        with self._lock:
+            if not probe: self._authorize(producer, shared=shared)
+            if len(self._receiving) + len(self._borrows) >= self._bounds.max_pending_events:
+                _fail('CAPACITY_PENDING', 'incoming transport window is full')
+            self._reserve_bytes(size)
+            token = secrets.token_hex(16)
+            self._receiving[token] = producer.identity, size
+        try:
+            yield token
+        finally:
+            with self._lock: self._receiving.pop(token, None)
 
     def _connection(self, address, *, unix, deadline):
         key = (unix, address)
@@ -801,10 +824,10 @@ class PeerBuffers:
             sock.close(); grant.__exit__(None, None, None)
             raise
 
-    def _fetch(self, locator, *, carrier, deadline, probe=False):
+    def _fetch(self, locator, *, carrier, deadline, probe=False, reservation=None):
         """Read immutable bytes/descriptors; the caller installs one borrow."""
         producer = endpoint_from_document(locator['producer'])
-        if not probe: self._authorize(producer, shared=carrier == 'shm')
+        if not probe and reservation is None: self._authorize(producer, shared=carrier == 'shm')
         address = locator['local' if carrier in ('shm', 'probe') else 'tcp']
         target = address['path'] if carrier in ('shm', 'probe') else (address['host'], address['port'])
         # The original fixed I/O lane serializes requests on a pooled socket.
@@ -818,12 +841,13 @@ class PeerBuffers:
                 sock.sendall(struct.pack('!I', len(request)))
                 sock.sendall(request)
                 if carrier in ('shm', 'probe'):
-                    result = self._receive_fd(sock, locator)
+                    result = self._receive_fd(sock, locator, reservation=reservation)
                 else:
                     size = struct.unpack('!Q', _read(sock, 8))[0]
                     if size != locator['body_bytes']:
                         _fail('CORRUPT_ARTIFACT', 'peer body differs from declared size')
-                    with self._lock: self._reserve_bytes(size + 256)
+                    if reservation is None:
+                        with self._lock: self._reserve_bytes(size + 256)
                     body = _read(sock, size)
                     lengths = (size,) if locator['layout'] is None else tuple(b['length'] for b in locator['layout']['buffers'])
                     offsets, pos = [], 0
@@ -838,7 +862,7 @@ class PeerBuffers:
                 sock.close(); grant.__exit__(None, None, None)
                 raise
 
-    def _receive_fd(self, sock, locator):
+    def _receive_fd(self, sock, locator, *, reservation=None):
         grant = self._new_grant()
         descriptors, mapping = [], None
         try:
@@ -864,7 +888,8 @@ class PeerBuffers:
             os.set_inheritable(fd, False)
             if os.fstat(fd).st_size != expected_size or fcntl.fcntl(fd, _GET_SEALS) & _SEALS != _SEALS:
                 _fail('CORRUPT_ARTIFACT', 'shared mapping is not immutable and exact size')
-            with self._lock: self._reserve_bytes(expected_size + 256)
+            if reservation is None:
+                with self._lock: self._reserve_bytes(expected_size + 256)
             mapping = mmap.mmap(fd, expected_size, flags=mmap.MAP_PRIVATE, prot=mmap.PROT_READ)
             views = tuple(memoryview(mapping)[offset:offset + length] for offset, length in zip(offsets, lengths))
             if _hash(locator['layout'], views) != locator['sha256']:
@@ -928,12 +953,13 @@ class PeerBuffers:
         if not hasattr(socket.socket, 'recvmsg'):
             return False
         locator = dict(descriptor, body_bytes=32, layout=None)
-        body, views, cleanup, _ = self._fetch(locator, carrier='probe', deadline=_deadline(deadline_ms), probe=True)
-        # Receipt proves FD, seals, readonly mapping and exact nonce; cleanup
-        # precedes successful reply and never silently becomes False.
-        views = (); body = None
-        cleanup()
-        return True
+        with self._receiving_slot(producer, 288, probe=True) as reservation:
+            body, views, cleanup, _ = self._fetch(locator, carrier='probe', deadline=_deadline(deadline_ms), probe=True, reservation=reservation)
+            # Receipt proves FD, seals, readonly mapping and exact nonce;
+            # cleanup precedes the successful reply, including its reservation.
+            views = (); body = None
+            cleanup()
+            return True
 
     def finish_shared_probe(self, operation_id, *, deadline_ms):
         _deadline(deadline_ms)
@@ -1074,15 +1100,19 @@ def read_peer(locator, *, bounds, receiver, transport, deadline_ms, on_released)
     # Reserve from actual bytes before the network allocation/mapping. Native
     # data stays native; encoded frame decode gets its own original row grant.
     metadata = 0 if locator['layout'] is None else 3 * len(layout_bytes(locator['layout']))
-    with transport._lock: transport._reserve_bytes(locator['body_bytes'] + metadata + 256)
-    body, views, cleanup, charge = transport._fetch(locator, carrier=carrier, deadline=deadline)
-    try:
-        return transport._borrow(producer, body=body, format=locator['format'], layout=locator['layout'],
-            views=views, charge=charge + metadata, callback=on_released, cleanup=cleanup)
-    except BaseException:
-        views = (); body = None
-        cleanup()
-        raise
+    physical_size = locator['body_bytes']
+    if carrier == 'shm':
+        lengths = (physical_size,) if locator['layout'] is None else tuple(item['length'] for item in locator['layout']['buffers'])
+        _, physical_size = _packing(locator['layout'], lengths)
+    with transport._receiving_slot(producer, physical_size + metadata + 256, shared=carrier == 'shm') as reservation:
+        body, views, cleanup, charge = transport._fetch(locator, carrier=carrier, deadline=deadline, reservation=reservation)
+        try:
+            return transport._borrow(producer, body=body, format=locator['format'], layout=locator['layout'],
+                views=views, charge=charge + metadata, callback=on_released, cleanup=cleanup, reservation=reservation)
+        except BaseException:
+            views = (); body = None
+            cleanup()
+            raise
 
 
 def read_peer_many(locators, *, bounds, receiver, transport, deadline_ms, release_callbacks):

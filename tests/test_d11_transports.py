@@ -267,3 +267,27 @@ def test_direct_handoff_and_refused_direct_use_original_queue_once(bounds):
     receiver.root.close();receiver.root=None;gc.collect()
     assert b.drain_releases()==1 and receiver.released==[True]
     a.release(locator['key']);a.close();b.close()
+
+
+def test_receive_window_keeps_budget_and_pair_until_borrow_install(bounds,monkeypatch):
+    import threading
+    a,b=pair(bounds,same_process=False)
+    raw=encode_frame(record({'x':1}),bounds)
+    locator=a.put(raw,format='record_frames',row_count=1,encoded_bytes=25,carriers=('tcp',),deadline_ms=500)
+    entered,proceed=threading.Event(),threading.Event()
+    original=b._fetch
+    def paused(*args,**kwargs):
+        entered.set();assert proceed.wait(2)
+        return original(*args,**kwargs)
+    monkeypatch.setattr(b,'_fetch',paused)
+    result=[];errors=[]
+    def read():
+        try:result.append(read_peer(locator,bounds=bounds,receiver=b.endpoint,transport=b,deadline_ms=2000,on_released=lambda:None))
+        except BaseException as error:errors.append(error)
+    thread=threading.Thread(target=read);thread.start();assert entered.wait(2)
+    assert b.retained_bytes>=len(raw) and not b.retire_peer(a.endpoint.identity)
+    proceed.set();thread.join(2);assert not thread.is_alive() and not errors
+    assert len(result)==1 and not b._receiving
+    result.pop().close();assert b.drain_releases()==1
+    assert b.retire_peer(a.endpoint.identity)
+    a.release(locator['key']);a.close();b.close()
