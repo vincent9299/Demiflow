@@ -1200,6 +1200,9 @@ class RunJournal:
     def prior_worker_boot(self, *, allocation_id, fence):
         """Read the birth in the original logical authority when the host omits it."""
         with self._connection() as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_worker_bindings' "
+                          "AND type='table'").fetchone() is None:
+                return None
             row = db.execute(
                 "SELECT json_extract(document,'$.boot_id') FROM runtime_worker_bindings "
                 "WHERE allocation_id=? AND json_extract(document,'$.fence')=?", (allocation_id, fence)).fetchone()
