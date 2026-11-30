@@ -202,6 +202,7 @@ class _Stored:
     sending: int = 0
     retiring: bool = False
     probe_reader: tuple | None = None
+    adopted_output: object = None
 
     def __post_init__(self):
         self.readers = set()
@@ -301,7 +302,7 @@ class PeerBuffers:
                     scalar += max(0, entry.charge - retained_buffer_bytes(views))
                 else:
                     scalar += entry.charge
-            return scalar + sum(native.values()) + sum(self._allocations.values())
+            return scalar + sum(native.values()) + sum(state.size for state in self._allocations.values() if not state.adopted)
 
     @property
     def _bytes(self):
@@ -445,7 +446,7 @@ class PeerBuffers:
                     sock = None
                     try:
                         sock, _ = listener.accept()
-                        sock.settimeout(min(1, self._bounds.timeout_ms / 1000))
+                        sock.settimeout(self._bounds.timeout_ms / 1000)
                         self._requests.put_nowait((sock, grant))
                     except BaseException:
                         if sock is not None: sock.close()
@@ -546,9 +547,13 @@ class PeerBuffers:
         with self._lock:
             if self._stopping.is_set() or len(self._buffers) >= self._bounds.max_pending_events:
                 _fail('CAPACITY_PENDING', 'peer outbox has no bounded slot')
-            self._reserve_bytes(charge)
+            output = self._native_output(views, layout) if format == 'buffer_views' else None
+            self._reserve_bytes(charge - (output.size if output is not None else 0))
             entry = _Stored(data, format, layout, views, charge, row_count, encoded_bytes,
                             offers, None if format == 'records' else _hash(layout, views))
+            if output is not None:
+                entry.adopted_output = output
+                output.adopted += 1
             key = secrets.token_hex(16)
             self._buffers[key] = entry
             try:
@@ -566,13 +571,35 @@ class PeerBuffers:
                 return self._locator(key, entry)
             except BaseException:
                 if entry.fd is None and entry.mapping is None:
+                    if entry.adopted_output is not None: entry.adopted_output.adopted -= 1
                     self._buffers.pop(key, None)
                 raise
+
+    def _native_output(self, views, layout):
+        import pyarrow as pa
+        offsets, size = _packing(layout, tuple(view.nbytes for view in views))
+        for output in self._allocations.values():
+            if not output.sealed or output.size != size:
+                continue
+            address = pa.py_buffer(output.body).address
+            if all(pa.py_buffer(view).address - address == offset for view, offset in zip(views, offsets)):
+                return output
+        return None
 
     def _make_shared(self, entry):
         offsets, size = _packing(entry.layout, tuple(v.nbytes for v in entry.views))
         if size == 0:
             entry.offers = tuple(c for c in entry.offers if c != 'shm')
+            return
+        output = entry.adopted_output
+        if output is not None and output.fd is not None:
+            grant = self._new_grant()
+            try: fd = os.dup(output.fd)
+            except BaseException:
+                grant.__exit__(None, None, None)
+                raise
+            entry.fd, entry.file_grant = fd, grant
+            entry.offsets, entry.packed_size = offsets, size
             return
         self._reserve_bytes(size)  # Original source and copy coexist until seal.
         grant = self._new_grant()
@@ -675,6 +702,13 @@ class PeerBuffers:
     def drain_releases(self, *, limit=64):
         completed = 0
         with self._lock:
+            outputs = tuple(key for key, state in self._allocations.items() if state.ready)[:limit]
+        for key in outputs:
+            try: self._close_output(key)
+            except BufferError:
+                continue  # A still exported writable child is actual ownership.
+            completed += 1
+        with self._lock:
             ready = tuple((key, entry) for key, entry in self._borrows.items() if entry.ready)[:limit]
         for key, entry in ready:
             if not entry.closed:
@@ -703,6 +737,9 @@ class PeerBuffers:
                 os.close(entry.fd); entry.fd = None
             if entry.file_grant is not None:
                 entry.file_grant.__exit__(None, None, None); entry.file_grant = None
+            if entry.adopted_output is not None:
+                entry.adopted_output.adopted -= 1
+                entry.adopted_output = None
             self._buffers.pop(key)
 
     def _close_listeners(self):
@@ -907,70 +944,111 @@ class PeerBuffers:
         with self._lock: self._probes.pop(operation_id, None)
         return None
 
+    def _output_ready(self, key):
+        with self._lock:
+            state = self._allocations.get(key)
+            if state is not None: state.ready = True
+        self._wake()
+
+    def _close_output(self, key):
+        with self._lock:
+            state = self._allocations.get(key)
+            if state is None: return
+            if state.adopted:
+                raise BufferError('output is still owned by a published body')
+            # close() itself detects exported views before any descriptor grant
+            # or accounting is returned. Unknown failure leaves original state.
+            if state.mapping is not None:
+                state.mapping.close(); state.mapping = None
+            state.body = None
+            if state.fd is not None:
+                os.close(state.fd); state.fd = None
+            if state.grant is not None:
+                state.grant.__exit__(None, None, None); state.grant = None
+            self._allocations.pop(key)
+
     def allocate_output(self, size_bytes, *, alignment=64, shared=False, deadline_ms):
         _deadline(deadline_ms)
         return WritableOutput(self, size_bytes, alignment=alignment, shared=shared)
 
 
+@dataclass
+class _OutputState:
+    size: int
+    mapping: object = None
+    fd: int | None = None
+    grant: object = None
+    body: object = None
+    sealed: bool = False
+    ready: bool = False
+    adopted: int = 0
+
+
 class WritableOutput:
-    """A producer-owned buffer under the original instance budget, before seal."""
+    """Original producer allocation; owner finalization only wakes its pump."""
     def __init__(self, transport, size, *, alignment, shared):
         if (type(size) is not int or size <= 0 or type(alignment) is not int or alignment <= 0
                 or alignment > 4096 or alignment & (alignment - 1) or type(shared) is not bool):
             _fail('INVALID_CONTRACT', 'output allocation requires bounded size/alignment')
         self._transport, self._size = transport, size
         self._key = secrets.token_hex(16)
-        self._grant = self._fd = self._mapping = None
-        self._body = None
-        self._sealed = False
+        state = self._state = _OutputState(size)
+        self.buffer = None
         with transport._lock:
             transport._reserve_bytes(size)
             if len(transport._allocations) >= transport._bounds.max_pending_events:
                 _fail('CAPACITY_PENDING', 'output allocation window exhausted')
-            transport._allocations[self._key] = size
+            transport._allocations[self._key] = state
         try:
-            if shared:
-                self._grant = transport._new_grant()
-                self._fd = _memfd('demiflow-output')
-                os.ftruncate(self._fd, size)
-                self._mapping = mmap.mmap(self._fd, size, access=mmap.ACCESS_WRITE)
-                self._body = self._mapping
+            # A private output can use the same local sealed primitive without
+            # offering a descriptor to another process. No body copy at seal.
+            if shared or shared_memory_supported():
+                state.grant = transport._new_grant()
+                state.fd = _memfd('demiflow-output')
+                os.ftruncate(state.fd, size)
+                state.mapping = mmap.mmap(state.fd, size, access=mmap.ACCESS_WRITE)
+                state.body = state.mapping
             else:
-                self._body = bytearray(size)
-            self.buffer = memoryview(self._body)
+                if alignment != 1:
+                    _fail('INVALID_CONTRACT', 'aligned output requires a supported native allocator')
+                state.body = bytearray(size)
+            self.buffer = memoryview(state.body)
+            weakref.finalize(self, transport._output_ready, self._key)
         except BaseException:
-            self.close(); raise
+            self.close()
+            raise
 
     def seal(self, layout):
-        if self._sealed: _fail('INVALID_CONTRACT', 'output already sealed')
-        self.buffer.release()
-        self.buffer = None
-        if self._fd is not None:
-            # Outstanding writable child views cause BufferError: keep the
-            # original allocation responsibility, never publish mutable bytes.
-            self._mapping.close()
-            self._mapping = None
-            fcntl.fcntl(self._fd, _ADD_SEALS, _SEALS)
-            self._mapping = mmap.mmap(self._fd, self._size, flags=mmap.MAP_PRIVATE, prot=mmap.PROT_READ)
-            self._body = self._mapping
+        state = self._state
+        if state.sealed:
+            _fail('INVALID_CONTRACT', 'output already sealed')
+        if self.buffer is not None:
+            self.buffer.release(); self.buffer = None
+        if state.fd is not None:
+            # Writable child views prevent close/seal and leave the original
+            # allocation charged. The caller must actually release them.
+            state.mapping.close(); state.mapping = None
+            state.body = None
+            fcntl.fcntl(state.fd, _ADD_SEALS, _SEALS)
+            state.mapping = mmap.mmap(state.fd, state.size, flags=mmap.MAP_PRIVATE, prot=mmap.PROT_READ)
+            state.body = state.mapping
         else:
-            self._body = bytes(self._body)
-        views = (memoryview(self._body),)
+            with self._transport._lock:
+                self._transport._reserve_bytes(state.size)
+            state.body = bytes(state.body)
+        import pyarrow as pa
+        raw = pa.py_buffer(state.body)
+        # Every exported child keeps this owner; the allocation table retains
+        # resources but never retains the owner itself.
+        views = (memoryview(pa.foreign_buffer(raw.address, raw.size, base=self)),)
         validate_buffer_layout(layout, views, bounds=self._transport._bounds, allow_unbound=True)
-        self._sealed = True
-        return BufferBlock(layout, views, self, self._size)
+        state.sealed = True
+        return BufferBlock(layout, views, self, state.size)
 
     def close(self):
-        if getattr(self, 'buffer', None) is not None:
+        if self.buffer is not None:
             self.buffer.release(); self.buffer = None
-        self._body = None
-        if self._mapping is not None:
-            self._mapping.close(); self._mapping = None
-        if self._fd is not None: os.close(self._fd); self._fd = None
-        if self._grant is not None:
-            self._grant.__exit__(None, None, None); self._grant = None
-        with self._transport._lock:
-            self._transport._allocations.pop(self._key, None)
+        self._transport._close_output(self._key)
 
 
 def read_peer(locator, *, bounds, receiver, transport, deadline_ms, on_released):
@@ -1032,11 +1110,20 @@ def deliver_local(payload, *, producer, receiver, deadline_ms, direct=True):
         try:
             accepted = callback(payload, borrowed)
             if type(accepted) is not bool: _fail('INVALID_CONTRACT', 'direct receiver must return acceptance')
-            if accepted: return True
+            if accepted:
+                with target._lock:
+                    if target._borrows[borrowed._token].callback is None:
+                        _fail('INVALID_CONTRACT', 'accepted direct input omitted original release callback')
+                return True
         except BaseException:
             borrowed.close(); target.drain_releases()
             raise
-        borrowed.close(); target.drain_releases()
+        borrowed.close()
+        with target._lock:
+            entry = target._borrows.get(borrowed._token)
+            if entry is not None and (not entry.ready or entry.callback is not None):
+                _fail('INVALID_CONTRACT', 'refused direct input retained ownership or acknowledged input')
+        target.drain_releases()
     enqueue = None if target._local_enqueue is None else target._local_enqueue()
     if enqueue is None: _fail('FENCED', 'local receiver has no original work queue')
     enqueue(payload)

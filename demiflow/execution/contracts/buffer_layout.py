@@ -474,12 +474,16 @@ def borrow_record(record, *, owner):
                     buffer=pa.foreign_buffer(raw.address, raw.size, base=owner),
                     offset=value.__array_interface__['data'][0] - raw.address, strides=value.strides)
         return value
-    result = clone_record(record, _transport_hold=owner)
-    if record.inline is not None:
-        # Only an exact already-frozen Record is accepted above. Its immutable
-        # shell wrappers and owner-bearing array bases require no second freeze.
-        object.__setattr__(result, 'inline', attach(record.inline))
-    return result
+    try:
+        result = clone_record(record, _transport_hold=owner)
+        if record.inline is not None:
+            # Only the exact already-frozen Record body reaches this shell.
+            object.__setattr__(result, 'inline', attach(record.inline))
+        return result
+    finally:
+        # Recursive closure cells must not defer the borrow owner's exit until
+        # an unrelated cyclic-GC pass while the dataflow waits for release.
+        attach = None
 
 
 def native_row_shape(row, maximum, *, depth=0, count=None):
@@ -537,9 +541,12 @@ def native_row_shape(row, maximum, *, depth=0, count=None):
     original = dict(row._fields())
     fields = (tuple((name, original[source]) for name, source in row.field_map)
               if row.field_map is not None else row._fields())
-    size, tree = mapping(fields, depth)
-    native = sys.getsizeof(row) + row.block.resident_bytes + 3 * len(layout_bytes(row.block.layout))
-    return size, native, tree
+    try:
+        size, tree = mapping(fields, depth)
+        native = sys.getsizeof(row) + row.block.resident_bytes + 3 * len(layout_bytes(row.block.layout))
+        return size, native, tree
+    finally:
+        measure = mapping = None
 
 
 class _Unsupported(Exception):
@@ -651,6 +658,8 @@ def describe_buffer_block(records: Sequence, *, bounds):
                 'material_refs': [encode_artifact_reference(ref) for ref in record.material_refs], 'value_index': at})
     except _Unsupported:
         return None
+    finally:
+        copy_node = describe = None
     if not buffers:
         return None
     layout = {'schema': _SCHEMA, 'records': rows, 'values': values, 'buffers': spans}

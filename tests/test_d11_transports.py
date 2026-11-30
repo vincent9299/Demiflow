@@ -136,3 +136,134 @@ def test_retired_pair_cannot_be_revived_by_old_bind_and_false_proof_forces_tcp(b
     with pytest.raises(DataflowError,match='retired peer'):
         a.bind_peer(b.endpoint,shared_allowed=True)
     a.close(deadline_ms=500);b.close(deadline_ms=500)
+
+
+def test_native_output_seals_and_reuses_original_shared_body_without_second_memfd(bounds,monkeypatch):
+    from demiflow.execution.contracts.dataflow import BufferRowRef
+    from demiflow.execution.exchange import dataflow_transport as module
+    a,b=pair(bounds,same_process=False,shared=True)
+    writable=a.allocate_output(64,alignment=64,shared=True,deadline_ms=500)
+    writable.buffer[:]=bytes(range(64))
+    layout=dict(schema='demiflow.buffer_layout.v1',records=[{'value_index':1}],
+        values=[dict(kind='bytes',buffer_index=0,offset=0,length=64),dict(kind='mapping',fields=[['body',0]])],
+        buffers=[dict(length=64,alignment=64)])
+    block=writable.seal(layout)
+    source=record(BufferRowRef(block,0))
+    native=describe_buffer_block((source,),bounds=bounds)
+    with monkeypatch.context() as patch:
+        patch.setattr(module,'_memfd',lambda name: (_ for _ in ()).throw(AssertionError('second allocation')))
+        locator=a.put(native,format='buffer_views',row_count=1,encoded_bytes=source.encoded_bytes,
+            carriers=('shm','tcp'),deadline_ms=500)
+    assert os.fstat(a._buffers[locator['key']].fd).st_ino==os.fstat(writable._state.fd).st_ino
+    done=[]
+    borrowed=read_peer(locator,bounds=bounds,receiver=b.endpoint,transport=b,deadline_ms=500,on_released=lambda:done.append(True))
+    assert bytes(borrowed.body.buffers[0])==bytes(range(64))
+    borrowed.close();gc.collect();assert b.drain_releases()==1
+    del writable,block,source,native
+    a.release(locator['key']);gc.collect();assert a.drain_releases()==1
+    assert not a._allocations and not a.retained_bytes
+    a.close();b.close()
+
+
+def test_writable_alias_prevents_seal_and_keeps_original_allocation_charged(bounds):
+    a=PeerBuffers(bounds=bounds,endpoint=endpoint('a'))
+    writable=a.allocate_output(8,alignment=1,shared=True,deadline_ms=500)
+    child=writable.buffer[:]
+    layout=dict(schema='demiflow.buffer_layout.v1',records=[{'value_index':1}],values=[
+        dict(kind='bytes',buffer_index=0,offset=0,length=8),dict(kind='mapping',fields=[['body',0]])],buffers=[dict(length=8,alignment=1)])
+    with pytest.raises(BufferError):writable.seal(layout)
+    assert a.retained_bytes==8
+    del child
+    block=writable.seal(layout)
+    view=block.buffers[0]
+    del writable,block;gc.collect();assert a.drain_releases()==0 and a.retained_bytes==8
+    del view;gc.collect();assert a.drain_releases()==1 and not a.retained_bytes
+    a.close()
+
+
+def _shared_process_reader(connection,bounds,producer):
+    from demiflow.execution.contracts.transport import endpoint_document
+    reader=PeerBuffers(bounds=bounds,endpoint=endpoint('child',process='child-'+str(os.getpid())),
+                       shared_min_bytes=1,serve=False)
+    reader.bind_peer(producer,shared_allowed=False)
+    connection.send(reader.endpoint)
+    try:
+        assert connection.poll(5)
+        descriptor=connection.recv()
+        connection.send(reader.check_shared_probe(producer,descriptor,deadline_ms=2000))
+        reader.bind_peer(producer,shared_allowed=True)
+        assert connection.poll(5)
+        locator=connection.recv(); released=[]
+        borrowed=read_peer(locator,bounds=bounds,receiver=reader.endpoint,transport=reader,
+                           deadline_ms=2000,on_released=lambda:released.append(True))
+        rows=restore_buffer_block(borrowed.body.layout,borrowed.body.buffers,owner=borrowed.body.owner,bounds=bounds)
+        child=rows[0].inline['array'][1:3]
+        del rows;borrowed.close();gc.collect()
+        connection.send((child.tolist(),reader.drain_releases(),bool(reader.retained_bytes),child.flags.writeable))
+        assert connection.poll(5) and connection.recv()=='release'
+        del child;gc.collect()
+        connection.send((reader.drain_releases(),released))
+        assert reader.retire_peer(producer.identity)
+        reader.close(deadline_ms=2000)
+    finally:
+        connection.close()
+
+
+def test_actual_spawned_process_receives_sealed_fd_and_holds_last_array_slice(bounds):
+    import multiprocessing
+    a=PeerBuffers(bounds=bounds,endpoint=endpoint('parent',process='parent-'+str(os.getpid())),shared_min_bytes=1)
+    context=multiprocessing.get_context('spawn')
+    parent,child=context.Pipe()
+    process=context.Process(target=_shared_process_reader,args=(child,bounds,a.endpoint))
+    process.start();child.close()
+    try:
+        assert parent.poll(5);receiver=parent.recv()
+        a.bind_peer(receiver,shared_allowed=False)
+        descriptor=a.prepare_shared_probe(receiver,operation_id='f'*64,deadline_ms=2000)
+        parent.send(descriptor);assert parent.poll(5) and parent.recv() is True
+        a.finish_shared_probe('f'*64,deadline_ms=2000)
+        a.bind_peer(receiver,shared_allowed=True)
+        source=record({'array':np.arange(1000,dtype=np.int32)})
+        native=describe_buffer_block((source,),bounds=bounds)
+        locator=a.put(native,format='buffer_views',row_count=1,encoded_bytes=source.encoded_bytes,
+                      carriers=('shm','tcp'),deadline_ms=2000)
+        parent.send(locator)
+        assert parent.poll(5) and parent.recv()==([1,2],0,True,False)
+        assert not a.retire_peer(receiver.identity)
+        parent.send('release')
+        assert parent.poll(5) and parent.recv()==(1,[True])
+        process.join(5);assert process.exitcode==0
+        a.release(locator['key']);assert a.retire_peer(receiver.identity)
+        a.close(deadline_ms=2000)
+    finally:
+        parent.close()
+        if process.is_alive():process.terminate();process.join(5)
+
+
+def test_direct_handoff_and_refused_direct_use_original_queue_once(bounds):
+    from demiflow.execution.contracts.dataflow import TransferBlock
+    from demiflow.execution.contracts.transport import transfer_document
+    from demiflow.execution.exchange.dataflow_transport import deliver_local
+    a,b=pair(bounds,shared=True)
+    row=record({'value':1})
+    locator=a.put((row,),format='records',row_count=1,encoded_bytes=row.encoded_bytes,
+        carriers=('local_ref','local_channel'),deadline_ms=500)
+    block=TransferBlock('demiflow.transfer_block.v1','a'*64,1,row.encoded_bytes,None,locator)
+    payload=dict(block=transfer_document(block),work_id='b'*64,assignment_epoch=2,kind='data')
+    class Receiver:
+        def __init__(self):self.accept=False;self.queued=[];self.root=None;self.released=[]
+        def direct(self,value,borrowed):
+            assert value is payload
+            if not self.accept:return False
+            borrowed.bind_release(lambda:self.released.append(True));self.root=borrowed;return True
+        def enqueue(self,value):self.queued.append(value)
+    receiver=Receiver();b.set_local_receiver(receiver.direct);b.set_local_enqueue(receiver.enqueue)
+    assert not deliver_local(payload,producer=a,receiver=b.endpoint,deadline_ms=500)
+    assert receiver.queued==[payload] and not a._buffers[locator['key']].sending
+    receiver.accept=True
+    assert deliver_local(payload,producer=a,receiver=b.endpoint,deadline_ms=500)
+    assert receiver.root.body[0].inline['value']==1
+    assert not b.retire_peer(a.endpoint.identity)
+    receiver.root.close();receiver.root=None;gc.collect()
+    assert b.drain_releases()==1 and receiver.released==[True]
+    a.release(locator['key']);a.close();b.close()
