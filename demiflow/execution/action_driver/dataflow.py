@@ -1991,7 +1991,7 @@ class DataflowExecution:
             if item is not None and item['ref'] == ref:
                 item['committed'] = True
                 self._release_completed_hold(item)
-        if durable is not None and not self._publication_stopping:
+        if durable is not None and self._cut.participants and not self._publication_stopping:
             parked = self._checkpoint.residency['deliveries']
             for work_id in self._phase_work_assignments:
                 item = self._pending_completions.get(work_id)
