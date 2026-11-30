@@ -127,19 +127,24 @@ class RunArtifactStore:
             self._protocol_required = bool(original_protocol[2])
         if not readonly and journal is not None:
             from .lease import ObjectLease, held_exclusive, record_protocol
+            # Another Action may be publishing this same original header or
+            # briefly collecting proved retired material. Reuse the lease's
+            # bounded shared-lock wait; acquiring it still validates the exact
+            # original inode/header after waiting. Exclusive GC never waits.
+            wait_ms = min(5000, bounds.timeout_ms)
             bind = getattr(journal, 'bind_store_lease', None)
             if bind is not None:
                 import fcntl
                 created = False
                 if self._lease_identity is not None:
-                    self._writer_lease = ObjectLease(root, expected=self._lease_identity)
+                    self._writer_lease = ObjectLease(root, expected=self._lease_identity, wait_ms=wait_ms)
                 else:
                     try:
                         self._writer_lease = ObjectLease(root, create=True, exclusive=True,
                                                         protocol_version=2 if fresh else 1)
                         created = True
                     except FileExistsError:
-                        self._writer_lease = ObjectLease(root)
+                        self._writer_lease = ObjectLease(root, wait_ms=wait_ms)
                 try:
                     if created:
                         with held_exclusive(self._writer_lease):
@@ -157,7 +162,7 @@ class RunArtifactStore:
                     raise
             else:
                 try:
-                    self._writer_lease = ObjectLease(root, expected=self._lease_identity)
+                    self._writer_lease = ObjectLease(root, expected=self._lease_identity, wait_ms=wait_ms)
                 except FileNotFoundError:
                     if self._lease_identity is not None:
                         raise DataflowError('FENCED', 'Registered published object lease is missing')
