@@ -363,7 +363,7 @@ class DataflowExecution:
         return ReadyWork(stage_id=stage.stage_id, partition_id=partition_id,
                          input_refs=(), resident_bytes=resident, operation_id=operation_id)
 
-    def _assignment(self, lease: WorkerLease, stage) -> WorkerAssignment:
+    def _assignment(self, lease: WorkerLease, stage, *, restore_refs=()) -> WorkerAssignment:
         partitions = set(stage.partitions)
         # A fused stage calls its internal logical edges directly. Transport
         # ports are only the stage boundary; registering an internal edge as
@@ -374,10 +374,6 @@ class DataflowExecution:
         outputs = tuple(x for x in self._physical.exchanges
                         if partitions.intersection(x.producer_partitions)
                         and not partitions.intersection(x.consumer_partitions))
-        restore_refs = ()
-        if self._restore_image is not None:
-            restore_refs = tuple(ref for contribution in self._restore_image.contributions
-                                 for ref in contribution.buffers)
         source_ids = set(stage.occurrences) & set(self._graph.sources)
         splits = tuple(split for source_id in source_ids
                        for index, split in enumerate(s for s in self._physical.splits
@@ -393,7 +389,46 @@ class DataflowExecution:
             source_splits=splits, restore_refs=restore_refs, bounds=self._bounds,
             native_limits=self._native_limits)
 
+    def _recovery_contribution(self, stage, partition):
+        """Choose one work's snapshot using the ACK and its selected phase."""
+        from demiflow.execution.checkpoint.residency import SCHEMAS, member_partitions
+        from demiflow.execution.contracts.dataflow_codec import compute_participant_id, compute_whole_work_id
+
+        image = self._restore_image
+        if image is None:
+            return None
+        durable = self._durable_residency
+        phase = self._phase_index if durable is None else durable.active_index
+        if (stage.stage_id not in self._phases[phase] or partition not in stage.partitions
+                or durable is not None and partition not in durable.partition_groups[phase]):
+            raise DataflowError('FENCED', 'Work does not belong to the selected execution phase')
+        work_id = compute_whole_work_id(self._action.action_id, self._physical.plan_revision,
+                                        stage.stage_id, partition)
+        if work_id in image.completed_work:
+            raise DataflowError('FENCED', 'The original ACK already confirms this whole work')
+        contribution = next((item for item in image.contributions if item.work_id == work_id), None)
+        if contribution is not None and contribution.participant_id != compute_participant_id(stage.stage_id, partition):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Recovery snapshot has a different sealed participant')
+        if work_id in image.resume_work_ids:
+            if (contribution is None or contribution.cut_id != image.cut.cut_id
+                    or contribution.completion_ref is not None):
+                raise DataflowError('CORRUPT_ARTIFACT', 'Current resume work lacks its original active snapshot')
+            return contribution
+        if work_id in image.cut.work_specs:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Current active work is outside the ACKed resume selection')
+        residency = self._checkpoint.residency
+        visited = (member_partitions(self._physical, residency, 'visited')
+                   if residency is not None and residency.get('schema') in SCHEMAS else set())
+        if contribution is None and partition not in visited:
+            return None  # The selected phase is admitting an original, never-started work.
+        if (durable is not None and partition in visited and contribution is not None
+                and contribution.cut_id != image.cut.cut_id and contribution.completion_ref is None):
+            return contribution
+        raise DataflowError('CORRUPT_ARTIFACT', 'Parked work lacks its original phase and snapshot evidence')
+
     def _prepare_launch(self, lease: WorkerLease, stage) -> WorkerLease:
+        partition, = lease.partition_ids
+        contribution = self._recovery_contribution(stage, partition)
         grant_bytes = self._scheduler.grants.get(lease.allocation_id)
         if grant_bytes is not None:
             staged = self._store.put(iter((grant_bytes,)), max_bytes=self._bounds.max_control_bytes,
@@ -403,12 +438,9 @@ class DataflowExecution:
         endpoint = make_host_endpoint(lease, services=self._services)
         self._services.journal_service.register_worker(lease, stage.occurrences, business_enabled=False)
         try:
-            from demiflow.execution.checkpoint.residency import participant_ids
-            owns_image = self._restore_image is not None and any(
-                c.participant_id in participant_ids(self._physical, lease.partition_ids)
-                for c in self._restore_image.contributions)
-            endpoint.prepare(self._assignment(lease, stage),
-                             recovery_image=self._restore_image if owns_image else None)
+            refs = () if contribution is None else contribution.buffers
+            endpoint.prepare(self._assignment(lease, stage, restore_refs=refs),
+                             recovery_image=self._restore_image if contribution is not None else None)
         except BaseException as error:
             try:
                 endpoint.discard_prepared()
@@ -422,7 +454,7 @@ class DataflowExecution:
         from ..contracts.dataflow_codec import compute_whole_work_id
 
         endpoint = self._endpoints[lease.allocation_id]
-        assignment = self._assignment(lease, stage)
+        assignment = self._assignment(lease, stage, restore_refs=endpoint._assignment.restore_refs)
         journal = self._services.journal_service
         journal.register_worker(lease, stage.occurrences, business_enabled=False, program_loading=True)
         try:
