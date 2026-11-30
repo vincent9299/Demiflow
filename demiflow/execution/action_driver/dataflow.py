@@ -1672,6 +1672,8 @@ class DataflowExecution:
                     self._exchange.record_input_satisfied(spec.edge_id, completed.partition_id)
                 if frontier['emitted_eoi'] and spec.mode != 'finite_sealed':
                     self._exchange.edge_eoi.add((spec.edge_id, completed.partition_id))
+                    if self._graph_write is not None:
+                        self._graph_write.observe_eoi(spec, completed.partition_id)
                 seal = frontier['channel_state']['seal_ref']
                 if seal is not None:
                     existing = self._exchange.finite_seals.get(channel_id)
