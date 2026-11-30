@@ -4,6 +4,7 @@ The caller holds the original runtime lease and has claimed its native fence.
 This only coordinates existing Journal intents and provider exit proofs. It
 never admits workers, scans a deployment pool, or changes a business receipt.
 """
+from contextlib import ExitStack
 import json
 import time
 import uuid
@@ -139,6 +140,46 @@ class _OriginalLocalExit:
         return provider.ensure_absent(exact_identity, min(remaining, _remaining(self.deadline)))
 
 
+class _OriginalNativeExit:
+    def __init__(self, journal, scope, sessions, cleanup):
+        self.journal, self.scope = journal, scope
+        self.sessions, self.cleanup = sessions, cleanup
+
+    def reconcile_claim(self, operation, *, deadline):
+        from demiflow.execution.hosts.native_deployment import resolve_native_deployment
+        from demiflow.execution.hosts.native_provider import allocation_binding_name, claim_operation_id
+
+        scope, allocation = operation['scope_id'], operation['allocation_id']
+        binding = self.journal.source_binding(allocation_binding_name(allocation))
+        scope_provider = self.scope['provider_binding']
+        if (type(binding) is not dict or set(binding) != {'schema', 'scope', 'allocation', 'deployment',
+                'host_id', 'host_boot', 'run_id', 'attempt', 'fence', 'worker_boot'}
+                or binding.get('schema') != 'demiflow.native-allocation-binding.v1'
+                or binding.get('scope') != scope or binding.get('allocation') != allocation
+                or binding.get('run_id') != self.scope['run_id']
+                or binding.get('fence') != self.scope['authority_ref']
+                or binding.get('attempt') != scope_provider.get('native_attempt')
+                or binding.get('deployment') != scope_provider.get('worker_host_ref')):
+            raise ResourceError('ARTIFACT_MISMATCH', 'original native Worker allocation binding is missing or changed')
+        key = (binding['host_id'], binding['host_boot'], binding['attempt'], binding['fence'])
+        session = self.sessions.get(key)
+        if session is None:
+            deployment = resolve_native_deployment(binding['deployment'])
+            session = self.cleanup.enter_context(deployment.open_original_host(binding, deadline=deadline))
+            self.sessions[key] = session
+        elif session.closed:
+            session = self.cleanup.enter_context(session.reconnect(deadline=deadline))
+            self.sessions[key] = session
+        document = operation['document']
+        if document.get('boot_id') not in (None, binding['worker_boot']):
+            raise ResourceError('ARTIFACT_MISMATCH', 'original native Worker boot differs from its recorded allocation')
+        return session.ensure_absent(
+            scope, allocation, worker_boot_id=binding['worker_boot'], provider_uid=document.get('provider_uid'),
+            operation_id=claim_operation_id(operation),
+            deadline=min(deadline, time.monotonic() + document['terminate_deadline_ms'] / 1000),
+        )
+
+
 def retained_process_units(journal, *, expected_attempt):
     """Identify separately journaled, live allocations after their driver exits.
 
@@ -202,6 +243,15 @@ def recover_execution_resources(journal, configuration, fence, *, preserve_jobs=
     deadline = time.monotonic() + configuration['limits']['cancel_grace_s']
     if journal._maintenance_deadline is not None:
         deadline = min(deadline, journal._maintenance_deadline)
+    with ExitStack() as cleanup:
+        native_sessions = {}
+        _recover_scopes(journal, configuration, fence, reader, scopes, deadline,
+                        preserve_jobs=preserve_jobs, native_sessions=native_sessions, cleanup=cleanup)
+        for session in native_sessions.values():
+            session.finish_attempt(deadline=deadline)
+
+
+def _recover_scopes(journal, configuration, fence, reader, scopes, deadline, *, preserve_jobs, native_sessions, cleanup):
     attempt = journal.execution_status()['attempt']
     while scopes:
         for scope in scopes:
@@ -229,7 +279,13 @@ def recover_execution_resources(journal, configuration, fence, *, preserve_jobs=
                     # original scope and will be observed by its fenced owner.
                     continue
             state = RunResourceState(journal, cleanup_scope=scope['scope_id'])
-            provider = _OriginalLocalExit(journal, state, original['provider_binding'], deadline)
+            binding = original['provider_binding']
+            if binding.get('provider') == 'native_remote':
+                if binding.get('worker_host_ref') != configuration.get('worker_host_ref'):
+                    raise ResourceError('ARTIFACT_MISMATCH', 'original native Worker scope deployment differs')
+                provider = _OriginalNativeExit(journal, original, native_sessions, cleanup)
+            else:
+                provider = _OriginalLocalExit(journal, state, binding, deadline)
             manager = ResourceManager(provider, state)
             if scope['state'] == 'OPEN':
                 context = MutationContext(RESOURCE_PROTOCOL_VERSION, scope['scope_id'], attempt, fence,

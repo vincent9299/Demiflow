@@ -1,27 +1,37 @@
 """Native host admission reaches the ordinary SDK, scheduler and process Worker."""
+import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 import pytest
 
 from demiflow import data
 from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.recovery_contract import RunRef
 from demiflow.execution.hosts import remote_session
+from demiflow.execution.hosts.endpoints import NativeHostEndpoint
 from demiflow.execution.hosts.native_deployment import (
     NativeWorkerDeployment, NativeWorkerHost, native_worker_deployments,
 )
 from demiflow.execution.hosts.remote_host import observe_host
+from demiflow.execution.hosts.run_state import RunResourceState
+from demiflow.execution.journal.run_journal import RunJournal
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.seal.sealed_plans import load_sealed_plan
 
 
-def test_native_host_deployment_drives_two_actions_through_one_managed_host(tmp_path, monkeypatch):
+_RUN_LIMITS = {'memory_bytes': 256 << 20, 'max_row_bytes': 8192, 'max_batch_bytes': 65536,
+               'checkpoint_rows': 2, 'checkpoint_unconfirmed_rows': 4}
+
+
+def _managed_host(tmp_path):
     shared = tmp_path / 'shared'
-    shared.mkdir()
+    shared.mkdir(exist_ok=True)
     bindings = tmp_path / 'bindings'
-    bindings.mkdir()
+    bindings.mkdir(exist_ok=True)
     observation = observe_host('native-test-v1')
     host = remote_session.RemoteHostRef(
         deployment_id=observation.deployment_id, host_id=observation.host_id,
@@ -46,11 +56,43 @@ def test_native_host_deployment_drives_two_actions_through_one_managed_host(tmp_
         children.append(child)
         return child
 
+    return deployment, open_local_carrier, children
+
+
+def _first_action():
+    return data.range(2).take_all()
+
+
+def _second_action():
+    return data.range(32).take_all()
+
+
+def test_native_host_deployment_drives_two_actions_through_one_managed_host(tmp_path, monkeypatch):
+    deployment, open_local_carrier, children = _managed_host(tmp_path)
     monkeypatch.setattr(remote_session, '_start_transport', open_local_carrier)
-    budgets = {'memory_bytes': 256 << 20, 'max_row_bytes': 8192, 'max_batch_bytes': 65536}
+    poll = NativeHostEndpoint.poll
+    delayed = []
+
+    def poll_with_slow_host_reply(endpoint, *, max_events, deadline_ms):
+        if delayed:
+            return poll(endpoint, max_events=max_events, deadline_ms=deadline_ms)
+        provider = endpoint._connector
+        pull = provider.pull
+
+        def slow_first_pull(allocation, *, deadline):
+            if not delayed:
+                delayed.append(allocation)
+                time.sleep(.075)
+            return pull(allocation, deadline=deadline)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(provider, 'pull', slow_first_pull)
+            return poll(endpoint, max_events=max_events, deadline_ms=deadline_ms)
+
+    monkeypatch.setattr(NativeHostEndpoint, 'poll', poll_with_slow_host_reply)
     with native_worker_deployments([deployment]), RunContext.start(
-            shared / 'run', limits=budgets, worker_host_ref=host.deployment_id) as run, data.local_execution(
-            workers=2, partitions=1, worker_mode='process', memory_bytes=256 << 20):
+            deployment.shared_root / 'run', limits=_RUN_LIMITS, worker_host_ref=deployment.reference
+    ) as run, data.local_execution(workers=2, partitions=1, worker_mode='process', memory_bytes=256 << 20):
         rows = data.range(4).map(lambda row: {'id': row['id'] + 3, 'pid': os.getpid()}).take_all()
         assert [row['id'] for row in rows] == [3, 4, 5, 6]
         assert all(row['pid'] != os.getpid() for row in rows)
@@ -65,6 +107,116 @@ def test_native_host_deployment_drives_two_actions_through_one_managed_host(tmp_
             assert all(entry['status'] == 'acked' for entry in run.journal.execution_commits(action_id))
         assert physical.exchanges
         assert len(children) == 1 and children[0].poll() is None
+    assert len(children) == 1 and children[0].poll() is not None
+    assert len(delayed) == 1
+
+
+_CRASH_WITH_ORIGINAL_WORKER = r'''
+import json, os, sys
+from pathlib import Path
+from test_runtime_v3_native_deployment import _managed_host, _first_action, _second_action, _RUN_LIMITS
+from demiflow import data
+from demiflow.execution.action_driver.dataflow import DataflowExecution
+from demiflow.execution.hosts import remote_session
+from demiflow.execution.hosts.native_deployment import native_worker_deployments
+from demiflow.execution.hosts.native_provider import NativeWorkerProvider
+from demiflow.execution.pipeline.run_context import RunContext
+
+root, fault = Path(sys.argv[1]), sys.argv[2]
+deployment, remote_session._start_transport, _ = _managed_host(root)
+reconcile = NativeWorkerProvider.reconcile_claim
+finish_publication = DataflowExecution._finish_publication
+
+def stop(scope, allocation):
+    (root / 'scope.json').write_text(json.dumps({'scope': scope, 'allocation': allocation}))
+    os._exit(73)
+
+def crash_after_birth(provider, operation, *, deadline):
+    if fault == 'before-send' and operation['kind'] == 'ensure_present':
+        stop(operation['scope_id'], operation['allocation_id'])
+    report = reconcile(provider, operation, deadline=deadline)
+    if operation['kind'] == 'ensure_present' and report.get('provider_uid'):
+        stop(operation['scope_id'], operation['allocation_id'])
+    return report
+
+def crash_after_cut(execution, image):
+    if not image.cut.final:
+        allocation, worker = next(iter(execution._endpoints.items()))
+        stop(worker._scope_id, allocation)
+    return finish_publication(execution, image)
+
+with native_worker_deployments([deployment]), RunContext.start(
+        deployment.shared_root / 'run', limits=_RUN_LIMITS, worker_host_ref=deployment.reference
+) as run, data.local_execution(workers=1, partitions=1, batch_rows=1, worker_mode='process', memory_bytes=256 << 20):
+    assert _first_action() == [{'id': 0}, {'id': 1}]
+    if fault in ('before-send', 'birth'):
+        NativeWorkerProvider.reconcile_claim = crash_after_birth
+    else:
+        DataflowExecution._finish_publication = crash_after_cut
+    _second_action()
+raise AssertionError('the Driver did not reach the injected crash window')
+'''
+
+
+@pytest.mark.parametrize('fault', ('before-send', 'birth', 'confirmed-cut'))
+def test_driver_exit_reconciles_original_allocation_before_action_recovery(tmp_path, monkeypatch, fault):
+    project = Path(__file__).resolve().parents[1]
+    child = subprocess.run(
+        [sys.executable, '-B', '-c', _CRASH_WITH_ORIGINAL_WORKER, str(tmp_path), fault],
+        cwd=project, env={**os.environ, 'PYTHONPATH': os.pathsep.join((str(project), str(project / 'tests')))},
+        capture_output=True, text=True, timeout=45,
+    )
+    assert child.returncode == 73, child.stdout + child.stderr
+    worker = json.loads((tmp_path / 'scope.json').read_text())
+    deployment, open_local_carrier, children = _managed_host(tmp_path)
+    monkeypatch.setattr(remote_session, '_start_transport', open_local_carrier)
+    directory = deployment.shared_root / 'run'
+    journal = RunJournal(directory)
+    run_id = journal.recovery_identity()['run_id']
+    reference = RunRef(str(directory), run_id)
+    original = journal.execution_commits('action-1')
+    assert original and all(item['status'] == 'acked' for item in original)
+    interrupted = journal.execution_commits('action-2')
+    assert bool(interrupted) == (fault == 'confirmed-cut')
+    assert all(item['status'] == 'acked' for item in interrupted)
+    assert [scope['scope_id'] for scope in RunResourceState(journal).unfinished_scopes(run_id)] == [worker['scope']]
+
+    def resume():
+        with native_worker_deployments([deployment]), RunContext.resume(reference) as run, data.local_execution(
+                workers=1, partitions=1, batch_rows=1, worker_mode='process', memory_bytes=256 << 20):
+            assert run.attempt == 2
+            assert RunResourceState(run.journal).cleanup_complete(worker['scope'])
+            assert len(children) == 1 and children[0].poll() is not None
+            assert _first_action() == [{'id': 0}, {'id': 1}]
+            assert run.journal.execution_commits('action-1') == original
+            assert _second_action() == [{'id': value} for value in range(32)]
+            assert len(children) == 2 and children[1].poll() is None
+
+    if not interrupted:
+        with pytest.raises(DataflowError, match='No committed cut with journal proof'):
+            resume()
+    else:
+        resume()
+        assert journal.execution_commits('action-2')[:len(interrupted)] == interrupted
+
+    assert all(child.poll() is not None for child in children)
+    assert RunResourceState(journal).unfinished_scopes(run_id) == []
+    assert journal.execution_status()['status'] == ('succeeded' if interrupted else 'failed')
+
+
+def test_unconfirmed_host_closure_cannot_mark_a_run_succeeded(tmp_path, monkeypatch):
+    deployment, open_local_carrier, children = _managed_host(tmp_path)
+    monkeypatch.setattr(remote_session, '_start_transport', open_local_carrier)
+
+    def reject_closure(session, *, deadline):
+        raise DataflowError('UNKNOWN_EFFECT', 'host closure is unconfirmed')
+
+    monkeypatch.setattr(remote_session.HostSession, 'finish_attempt', reject_closure)
+    with pytest.raises(DataflowError, match='host closure is unconfirmed'), native_worker_deployments([deployment]), (
+        RunContext.start(deployment.shared_root / 'run', limits=_RUN_LIMITS, worker_host_ref=deployment.reference)
+    ) as run, data.local_execution(workers=1, partitions=1, worker_mode='process', memory_bytes=256 << 20):
+        assert _first_action() == [{'id': 0}, {'id': 1}]
+    assert run.journal.execution_status()['status'] == 'failed'
     assert len(children) == 1 and children[0].poll() is not None
 
 

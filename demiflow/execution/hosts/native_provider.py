@@ -9,6 +9,15 @@ from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.resources.contracts import ResourceError, spec_hash
 
 
+def allocation_binding_name(allocation_id):
+    return 'native-worker-' + allocation_id
+
+
+def claim_operation_id(operation):
+    return identity([operation['scope_id'], operation['allocation_id'],
+                     operation['kind'], operation['sequence']])
+
+
 @dataclass
 class _PreparedWorker:
     lease: object
@@ -19,18 +28,23 @@ class _PreparedWorker:
 
 
 class NativeWorkerProvider:
-    def __init__(self, sessions, worker_argv, *, hosts, control_timeout_ms):
+    def __init__(self, sessions, worker_argv, *, hosts, deployment_ref, control_timeout_ms):
         self._sessions = sessions
         self._argv = worker_argv
         self._timeout = control_timeout_ms / 1000
         self._prepared = {}
         self.hosts = hosts
+        self.deployment_ref = deployment_ref
         # The existing endpoint uses the provider's connector for its staged
         # carrier and owner-side control. SSH and its session stay in 08.
         self._control = self
 
     def worker_argv(self, host_id):
         return self._argv[host_id]
+
+    def original_host(self, host_id):
+        observed = self._sessions[host_id].observation
+        return observed.deployment_id, observed.host_id, observed.boot_id
 
     def offer_lease(self, lease):
         if lease.host_id not in self._sessions:
@@ -79,7 +93,7 @@ class NativeWorkerProvider:
         action = operation['kind']
         # The existing operation record supplies the stable retry identity.
         # Connection nonces and changing waiting times never enter the key.
-        operation_id = identity([scope, allocation, action, operation['sequence']])
+        operation_id = claim_operation_id(operation)
         if action == 'ensure_present':
             report = session.ensure_present(
                 scope, document['request'], spec_hash=document['spec_hash'], worker_boot_id=lease.boot_id,

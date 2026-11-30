@@ -20,7 +20,7 @@ from demiflow.execution.contracts.recovery_contract import identity
 _RAY_AVAILABLE = importlib.util.find_spec('ray') is not None
 
 
-def resource_scope_binding(resources, policy):
+def resource_scope_binding(resources, policy, *, attempt):
     """Runtime cleanup coordinates, deliberately outside sealed plan identity."""
     binding = {'provider': policy.provider}
     # A sealed local plan continued under another provider has no local pool to name. Record the
@@ -30,6 +30,8 @@ def resource_scope_binding(resources, policy):
     if policy.provider == 'local' and pool is not None:
         binding.update(worker_mode='thread' if policy.worker_mode == 'thread' else 'process',
                        capacity_root=str(pool.root))
+    elif policy.provider == 'native_remote':
+        binding.update(worker_host_ref=resources.provider.deployment_ref, native_attempt=attempt)
     return binding
 
 def driver_resources(action: "RunAction", policy: RuntimePolicy, *, store=None, bounds=None):
@@ -53,9 +55,18 @@ def driver_resources(action: "RunAction", policy: RuntimePolicy, *, store=None, 
             def close_topology():
                 for session in sessions.values():
                     session.close()
+
+            def finish_topology():
+                deadline = time.monotonic() + run.limits['cancel_grace_s']
+                for host_id, session in sessions.items():
+                    if session.closed:
+                        session = sessions[host_id] = session.reconnect(deadline=deadline)
+                    session.finish_attempt(deadline=deadline)
+
+            run._finish_worker_hosts = finish_topology
             run._journal_connections.callback(close_topology)
         sessions, hosts, argv = topology
-        provider = NativeWorkerProvider(sessions, argv, hosts=hosts,
+        provider = NativeWorkerProvider(sessions, argv, hosts=hosts, deployment_ref=deployment.reference,
                                         control_timeout_ms=policy.control_timeout_ms)
         return ResourceManager(provider, state, bounds=ManagerBounds()), None, 0
     from demiflow.execution.hosts.devices import device_configuration

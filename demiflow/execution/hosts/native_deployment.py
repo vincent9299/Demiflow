@@ -1,7 +1,7 @@
 """Trusted deployment resolution for the native Worker carrier."""
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import os
 from pathlib import Path
 import secrets
@@ -96,6 +96,14 @@ class NativeWorkerDeployment:
                 worker_argv[host_id] = (host.python, '-B', '-m', _ENTRY)
             pending.pop_all()
         return sessions, tuple(host_specs), worker_argv
+
+    def open_original_host(self, binding, *, deadline):
+        host = next((entry for entry in self.hosts if entry.reference.host_id == binding['host_id']), None)
+        if host is None or binding['deployment'] != self.reference:
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'original native Worker deployment or host is unavailable')
+        original = replace(host.reference, boot_id=binding['host_boot'])
+        identity = HostRunIdentity(binding['run_id'], binding['attempt'], binding['fence'])
+        return open_host_session(original, identity, deadline=deadline)
 
 
 @contextmanager

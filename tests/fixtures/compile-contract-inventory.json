@@ -574,6 +574,9 @@
    ],
    "wide_body_refs": [
     "execution/kernels/operator.py"
+   ],
+   "worker_host_ref": [
+    "execution/hosts/execution_recovery.py"
    ]
   },
   "written": {

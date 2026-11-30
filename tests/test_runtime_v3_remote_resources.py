@@ -113,10 +113,12 @@ raise SystemExit(remote_host.main(resource_factory=factory))
             store.close()
 
 
-def invocation(environment, allocation="alloc-a", *, wrong_grant=None, bootstrap=False):
+def invocation(environment, allocation="alloc-a", *, wrong_grant=None, bootstrap=False,
+               run_identity=None, scope=SCOPE):
     _, run, store, argv, *_ = environment
     expires = int(time.time() * 1000) + 45_000
-    grant = {"grant_id": "grant-a", **asdict(run), "scope_id": SCOPE, "allocation_id": allocation,
+    run = run_identity or run
+    grant = {"grant_id": "grant-a", **asdict(run), "scope_id": scope, "allocation_id": allocation,
              "boot_id": BOOT, "controller_epoch": run.attempt, "expires_at_ms": expires}
     if wrong_grant is not None:
         grant.update(wrong_grant)
@@ -131,14 +133,14 @@ def invocation(environment, allocation="alloc-a", *, wrong_grant=None, bootstrap
     return request, ref
 
 
-def ensure(session, request, ref, digest, **changes):
-    return session.ensure_present(SCOPE, request, deadline=deadline(), **{
+def ensure(session, request, ref, digest, *, scope=SCOPE, **changes):
+    return session.ensure_present(scope, request, deadline=deadline(), **{
         "spec_hash": digest, "worker_boot_id": BOOT, "grant_ref": ref, "operation_id": OPERATION, **changes,
     })
 
 
-def retire(session, allocation, provider_uid=None, **changes):
-    return session.ensure_absent(SCOPE, allocation, deadline=deadline(), **{
+def retire(session, allocation, provider_uid=None, *, scope=SCOPE, **changes):
+    return session.ensure_absent(scope, allocation, deadline=deadline(), **{
         "worker_boot_id": BOOT, "provider_uid": provider_uid, "operation_id": "retire-a", **changes,
     })
 
@@ -167,7 +169,7 @@ def test_bound_run_and_original_local_resources_are_real_and_idempotent(environm
     with open_host_session(host, run, deadline=deadline()) as session:
         assert session.probe_artifact(ref, expected, deadline=deadline()).digest == ref.digest
         assert session.inspect(SCOPE, allocation, deadline=deadline())["observation"] == "STALE_UNKNOWN"
-        assert retire(session, allocation)["cleanup"] == "UNCONFIRMED"
+        assert retire(session, allocation, provider_uid="unobserved-unit")["cleanup"] == "UNCONFIRMED"
         normal = session.describe_and_normalize(SCOPE, request, deadline=deadline())
         assert normal["spec"] == request
         assert ledger(environment).record(allocation) is None
@@ -306,3 +308,216 @@ def test_fixed_remote_entry_reaches_original_worker_bootstrap_registration(envir
         assert original["phase"] == "RUNNING" and original["provider_uid"] == started["provider_uid"]
         assert retire(session, request["allocation_id"], provider_uid=started["provider_uid"])["cleanup"] == "CONFIRMED"
         marker.unlink()
+
+
+def publish_run_binding(environment, run):
+    store = environment[2]
+    binding = store.root.parents[1] / "bindings" / (run.run_id + ".json")
+    temporary = binding.with_suffix(".tmp")
+    temporary.write_text(json.dumps({"run": asdict(run), "relative_run": store.root.parent.name,
+                                     "store_id": store.store_id}))
+    temporary.replace(binding)
+
+
+def controller_path(environment):
+    return environment[-1] / "remote-units" / environment[1].run_id / "controller.json"
+
+
+def second_attempt(environment):
+    original = environment[1]
+    return replace(original, attempt=original.attempt + 1, fence="next-controller-fence")
+
+
+def start_attempt_worker(environment, session, allocation, *, scope=SCOPE, run_identity=None):
+    request, ref = invocation(environment, allocation, scope=scope, run_identity=run_identity)
+    digest = session.describe_and_normalize(scope, request, deadline=deadline())["spec_hash"]
+    started = ensure(session, request, ref, digest, scope=scope)
+    assert started["phase"] == "RUNNING", started
+    return started["provider_uid"]
+
+
+def test_next_attempt_fences_until_original_scopes_retire_with_same_host_boot(environment):
+    host, original, _, _, _, _, children, _ = environment
+    next_run = second_attempt(environment)
+    with open_host_session(host, original, deadline=deadline()) as old:
+        first_uid = start_attempt_worker(environment, old, "old-allocation-one")
+        second_uid = start_attempt_worker(environment, old, "old-allocation-two", scope="scope-b")
+        with pytest.raises(DataflowError) as live:
+            old.finish_attempt(deadline=deadline())
+        assert live.value.code == "UNKNOWN_EFFECT"
+        children[-1].kill()
+        children[-1].wait(timeout=5)
+
+        publish_run_binding(environment, next_run)
+        with pytest.raises(DataflowError) as premature:
+            open_host_session(host, next_run, deadline=deadline())
+        assert premature.value.code == "UNKNOWN_EFFECT"
+        with old.reconnect(deadline=deadline()) as recovery:
+            assert recovery.observation.boot_id == old.observation.boot_id
+            with pytest.raises(DataflowError) as stale:
+                start_attempt_worker(environment, recovery, "extra-old-allocation")
+            assert stale.value.code == "FENCED"
+            assert retire(recovery, "old-allocation-one", first_uid)["cleanup"] == "CONFIRMED"
+            with pytest.raises(DataflowError) as other_live:
+                recovery.finish_attempt(deadline=deadline())
+            assert other_live.value.code == "UNKNOWN_EFFECT"
+            assert retire(recovery, "old-allocation-two", second_uid, scope="scope-b")["cleanup"] == "CONFIRMED"
+            finish = recovery.finish_attempt(deadline=deadline())
+            assert finish["retired"] == 2
+            assert recovery.finish_attempt(deadline=deadline()) == finish
+        previous = json.loads(controller_path(environment).read_text())
+        assert previous["phase"] == "CLOSED" and previous["closure"] == finish["closure"]
+
+    with open_host_session(host, next_run, deadline=deadline()) as current:
+        prior = json.loads(controller_path(environment).read_text())
+        assert prior["previous_closure"] == finish["closure"]
+        new_uid = start_attempt_worker(environment, current, "new-attempt-allocation", run_identity=next_run)
+        assert new_uid not in (first_uid, second_uid)
+        assert retire(current, "new-attempt-allocation", new_uid)["cleanup"] == "CONFIRMED"
+    with pytest.raises(DataflowError) as old_once_more:
+        open_host_session(host, original, deadline=deadline())
+    assert old_once_more.value.code == "FENCED"
+
+
+def test_next_attempt_closes_verified_empty_index_after_manager_dies_before_finish(environment):
+    host, original, _, _, _, _, children, _ = environment
+    with open_host_session(host, original, deadline=deadline()) as old:
+        uid = start_attempt_worker(environment, old, "fully-retired-allocation")
+        assert retire(old, "fully-retired-allocation", uid)["cleanup"] == "CONFIRMED"
+        assert ledger(environment).record("fully-retired-allocation")["state"] == "RELEASED"
+        retired = json.loads(controller_path(environment).read_text())
+        assert retired["phase"] == "ACTIVE" and retired["units"] == []
+        assert retired["issued"] == retired["retired"] == 1
+        children[-1].kill()
+        children[-1].wait(timeout=5)
+    next_run = second_attempt(environment)
+    publish_run_binding(environment, next_run)
+    with open_host_session(host, next_run, deadline=deadline()) as current:
+        active = json.loads(controller_path(environment).read_text())
+        assert active["previous_closure"]
+        new_uid = start_attempt_worker(environment, current, "recovered-new-worker", run_identity=next_run)
+        assert retire(current, "recovered-new-worker", new_uid)["cleanup"] == "CONFIRMED"
+
+
+def test_explicitly_empty_attempt_is_closed_and_can_be_followed_by_new_work(environment):
+    host, original, *_ = environment
+    with open_host_session(host, original, deadline=deadline()) as old:
+        result = old.finish_attempt(deadline=deadline())
+        assert result["retired"] == 0
+        assert ledger(environment).snapshot()["active"] == []
+        with pytest.raises(DataflowError) as late:
+            start_attempt_worker(environment, old, "late-worker")
+        assert late.value.code == "FENCED"
+    next_run = second_attempt(environment)
+    publish_run_binding(environment, next_run)
+    with open_host_session(host, next_run, deadline=deadline()) as current:
+        uid = start_attempt_worker(environment, current, "after-empty-attempt", run_identity=next_run)
+        assert retire(current, "after-empty-attempt", uid)["cleanup"] == "CONFIRMED"
+
+
+def test_unknown_birth_keeps_new_attempt_fenced_and_original_capacity_charged(environment):
+    host, original, _, _, marker, mode, children, _ = environment
+    mode["failure"] = "before-birth"
+    with open_host_session(host, original, deadline=deadline()) as old:
+        with pytest.raises(DataflowError) as lost:
+            start_attempt_worker(environment, old, "unknown-birth")
+        assert lost.value.code == "UNKNOWN_EFFECT"
+        assert children[-1].wait(timeout=5) == 92
+        assert len(marker_lines(marker)) == 1
+        mode["failure"] = None
+        next_run = second_attempt(environment)
+        publish_run_binding(environment, next_run)
+        with pytest.raises(DataflowError) as premature:
+            open_host_session(host, next_run, deadline=deadline())
+        assert premature.value.code == "UNKNOWN_EFFECT"
+        with old.reconnect(deadline=deadline()) as recovery:
+            assert recovery.inspect(SCOPE, "unknown-birth", deadline=deadline())["observation"] == "STALE_UNKNOWN"
+            assert retire(recovery, "unknown-birth")["cleanup"] == "UNCONFIRMED"
+            with pytest.raises(DataflowError) as not_closed:
+                recovery.finish_attempt(deadline=deadline())
+            assert not_closed.value.code == "UNKNOWN_EFFECT"
+    assert ledger(environment).record("unknown-birth")["state"] == "RESERVED"
+
+
+def test_new_attempt_cannot_replace_missing_original_controller_evidence(environment):
+    host, original, *_ = environment
+    with open_host_session(host, original, deadline=deadline()):
+        pass
+    controller_path(environment).unlink()
+    next_run = second_attempt(environment)
+    publish_run_binding(environment, next_run)
+    with pytest.raises(DataflowError) as missing:
+        open_host_session(host, next_run, deadline=deadline())
+    assert missing.value.code == "UNKNOWN_EFFECT"
+    assert not controller_path(environment).exists()
+
+
+def test_legacy_controller_requires_original_binding_and_audits_real_retired_unit(environment):
+    host, original, *_ = environment
+    with open_host_session(host, original, deadline=deadline()) as old:
+        uid = start_attempt_worker(environment, old, "legacy-audited-unit")
+        assert retire(old, "legacy-audited-unit", uid)["cleanup"] == "CONFIRMED"
+    controller = controller_path(environment)
+    controller.write_text(json.dumps(json.loads(controller.read_text())["controller"]))
+    next_run = second_attempt(environment)
+    publish_run_binding(environment, next_run)
+    with pytest.raises(DataflowError) as unverified:
+        open_host_session(host, next_run, deadline=deadline())
+    assert unverified.value.code == "FENCED"
+    publish_run_binding(environment, original)
+    with open_host_session(host, original, deadline=deadline()) as audited:
+        finish = audited.finish_attempt(deadline=deadline())
+        assert finish["retired"] == 1
+    publish_run_binding(environment, next_run)
+    with open_host_session(host, next_run, deadline=deadline()):
+        assert json.loads(controller.read_text())["previous_closure"] == finish["closure"]
+
+
+def test_never_delivered_present_is_confirmed_and_late_start_is_fenced(environment):
+    host, run, _, _, marker, _, children, _ = environment
+    allocation = "driver-only-allocation"
+    request, ref = invocation(environment, allocation)
+    with open_host_session(host, run, deadline=deadline()) as abandoned:
+        digest = abandoned.describe_and_normalize(SCOPE, request, deadline=deadline())["spec_hash"]
+        children[-1].kill()
+        assert children[-1].wait(timeout=5) is not None
+    with abandoned.reconnect(deadline=deadline()) as recovery:
+        proof = retire(recovery, allocation)
+        assert proof == {
+            "allocation_id": allocation, "cleanup": "CONFIRMED",
+            "evidence_ref": "never-spawned:" + allocation, "observed_at_ms": proof["observed_at_ms"],
+        }
+        assert type(proof["observed_at_ms"]) is int and proof["observed_at_ms"] > 0
+        assert retire(recovery, allocation) == proof
+        assert recovery.inspect(SCOPE, allocation, deadline=deadline())["phase"] == "TERMINATED"
+        with pytest.raises(DataflowError) as late:
+            ensure(recovery, request, ref, digest)
+        assert late.value.code == "FENCED"
+        assert recovery.finish_attempt(deadline=deadline())["retired"] == 0
+    assert ledger(environment).record(allocation) is None
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("evidence", ["unit-directory", "different-scope-index", "local-reservation"])
+def test_never_delivered_cleanup_requires_all_three_empty_authorities(environment, evidence):
+    host, run, *_ = environment
+    allocation = "not-proved-absent"
+    with open_host_session(host, run, deadline=deadline()):
+        pass
+    controller = controller_path(environment)
+    if evidence == "unit-directory":
+        (controller.parent / SCOPE / allocation).mkdir(parents=True)
+    elif evidence == "different-scope-index":
+        record = json.loads(controller.read_text())
+        record["units"] = [["original-other-scope", allocation]]
+        record["issued"] = 1
+        controller.write_text(json.dumps(record))
+    else:
+        ledger(environment).reserve(allocation, "a" * 64,
+                                    {"cpu_millis": 1, "memory_bytes": 1 << 20}, deadline_ms=1000)
+    with open_host_session(host, run, deadline=deadline()) as session:
+        result = retire(session, allocation)
+        assert result["cleanup"] == "UNCONFIRMED" and result["evidence_ref"] is None
+        assert result["observed_at_ms"] > 0
+    if evidence == "local-reservation":
+        assert ledger(environment).record(allocation)["state"] == "RESERVED"

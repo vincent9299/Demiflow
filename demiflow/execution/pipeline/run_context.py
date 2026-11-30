@@ -418,6 +418,7 @@ class RunContext:
 
     def __exit__(self, exc_type, exc, tb):
         failure = exc
+        finish_worker_hosts = getattr(self, '_finish_worker_hosts', None)
         workers = [worker for worker in self._quarantined_workers if worker.is_alive()]
         if workers:
             # A blocked native writer cannot be killed safely. Keep its handles
@@ -435,10 +436,14 @@ class RunContext:
                     from demiflow.execution.storage.gc import finish_run_gc
                     finish_run_gc(self)
                     self.journal.clean_orphans(self.fence)
-                    if not self.external_control:
-                        self.journal.finish_execution(self.fence, 'failed')
-                    else:
-                        self.journal.release_execution(self.fence)
+                    try:
+                        if finish_worker_hosts is not None:
+                            finish_worker_hosts()
+                    finally:
+                        if not self.external_control:
+                            self.journal.finish_execution(self.fence, 'failed')
+                        else:
+                            self.journal.release_execution(self.fence)
                 finally:
                     self.active = False
                     try:
@@ -467,6 +472,14 @@ class RunContext:
                         failure = stop_error
                 if failure is None and self.journal.incomplete_execution():
                     failure = RecoveryContractError("Run has unconfirmed actions, outputs, state or source ACKs")
+                if finish_worker_hosts is not None:
+                    try:
+                        finish_worker_hosts()
+                    except Exception as cleanup_error:
+                        if failure is None:
+                            failure = cleanup_error
+                        else:
+                            failure.add_note('Native Worker host closure also failed: ' + str(cleanup_error))
                 if not self.external_control:
                     self.journal.finish_execution(self.fence, 'succeeded' if failure is None else 'failed')
                 else:
