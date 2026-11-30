@@ -6,7 +6,6 @@ worker ``queue`` RPC port: it never rewrites their protocol, opens a second
 SQLite ledger, or hands native journal/lock objects to a worker.
 """
 from __future__ import annotations
-from demiflow.execution.journal.run_telemetry import search_metrics
 
 from dataclasses import replace
 from demiflow.execution.contracts.dataflow import SourceSplit, thaw_record_value
@@ -77,10 +76,7 @@ class _Claim:
         self.descriptor = None
 
 
-from demiflow.execution.operator_bindings.dataflow_search import NativeSearchOperations
-
-
-class NativeAcquisitionService(NativeSearchOperations):
+class NativeAcquisitionService:
     """Sole driver binding of the native QueueDatasource/RawFetch (OBJECT-OWNERS).
 
     Lifecycle: configure -> start -> poll/acquire/finalize -> finish/close.
@@ -254,9 +250,6 @@ class NativeAcquisitionService(NativeSearchOperations):
         journal = self._action.context.journal
         if journal.execution_commits(self.action_id):
             return False
-        if self._mode == 'native_search':
-            return bool(self._action.context.resuming and
-                        self._prior_search_binding == asdict(self._binding))
         if self._mode == 'raw_fetch' and self._fetches:
             # No Dataset cut has published rows. Native RawFetch reuses its
             # original commit/budget scopes, including ACK-before-return gaps.
@@ -303,9 +296,6 @@ class NativeAcquisitionService(NativeSearchOperations):
                 await self._fetch.astart()
             for fetch in self._fetches.values():
                 await fetch.astart()
-            runtime = getattr(self, '_search_runtime', None)
-            if runtime is not None:
-                await runtime.start()
 
     def _pump_rows(self) -> None:
         try:
@@ -494,8 +484,6 @@ class NativeAcquisitionService(NativeSearchOperations):
     # -- Q007 finish ----------------------------------------------------
     def finish(self) -> Mapping[str, Json]:
         self._check_started()
-        if self._mode == 'native_search':
-            return {'resources': search_metrics(getattr(self, '_searches', {}))}
         timeout_s = self._services.bounds.timeout_ms / 1000
         if self._source is not None:
             if not self._drained.wait(timeout_s):
@@ -549,12 +537,6 @@ class NativeAcquisitionService(NativeSearchOperations):
         errors: list[BaseException] = []
         if self._loop is None:
             return errors
-        runtime = getattr(self, '_search_runtime', None)
-        if runtime is not None and runtime.task is not None:
-            try:
-                self._run_io(runtime.close(), timeout_s=self._services.bounds.timeout_ms / 1000)
-            except BaseException as exc:
-                errors.append(exc)
         for fetch in ([self._fetch] if self._fetch is not None else []) + list(self._fetches.values()):
             try:
                 self._run_io(fetch.aclose(), timeout_s=self._services.bounds.timeout_ms / 1000)

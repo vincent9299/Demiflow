@@ -37,7 +37,6 @@ CACHE = 'cache'
 # Service declarations that add configuration to an ordinary kernel.
 ACQUISITION = 'acquisition'
 PRODUCER = 'producer'
-SEARCH = 'search'
 STREAM_WRITE = 'stream_write'                     # passive RPC factory, no user predicate
 STREAM_WRITE_PREDICATE = 'stream_write_predicate'  # the same factory carrying a user predicate
 
@@ -128,9 +127,9 @@ def native_variant(operation, declaration, *, bounds=None) -> NativeVariant | No
         configuration['native_operation'] = 'producer'
     from demiflow.execution.operator_bindings.dataflow_search import NativeSearchCall
     if declaration.target is NativeSearchCall:
-        name = SEARCH
-        configuration['native_operation'] = 'search'
-        configuration['native_key'] = declaration.constructor_args[0]
+        from demiflow.execution.operator_bindings.dataflow_search import budget_projection
+        name = 'resource_effect'
+        configuration['resource_budget'] = budget_projection(declaration.constructor_args[0], bounds)
     from demiflow.execution.native_queue.dataflow_stream_lance import StreamLanceFactory
     if declaration.target is StreamLanceFactory:
         # With no predicate this is the verified passive RPC factory, not the
@@ -335,7 +334,7 @@ def describe_operator(operation, *, bounds):
 
 def _effect(spec, operation, ordinary_fetch):
     native_operation = spec.configuration.get('native_operation')
-    if ordinary_fetch or native_operation == 'search':
+    if spec.configuration.get('resource_budget') is not None:
         return 'replayable_external'
     if native_operation in ('acquire', 'producer', 'finalize'):
         return 'committing'

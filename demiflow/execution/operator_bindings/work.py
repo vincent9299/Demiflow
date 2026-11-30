@@ -46,6 +46,9 @@ def bind_tasks(target, *, create_task):
     """Wire existing platform owners that have a managed service task entry point."""
     from demiflow.execution.operator_bindings.dataflow_models import bind_model_service_tasks
     bind_model_service_tasks(target, create_task=create_task)
+    from demiflow.execution.operator_bindings.dataflow_search import NativeSearchCall
+    if type(target) is NativeSearchCall:
+        target.bind_tasks(create_task)
 
 
 async def detach_work(target, *, adapter: OperatorAdapter, deadline: float):
@@ -73,7 +76,8 @@ def bind_work(instance, spec: KernelSpec, *, occurrence: str, services: RuntimeS
     if budget is not None:
         from demiflow.execution.operator_bindings.dataflow_fetch import FetchCall
         from demiflow.execution.contracts.dataflow_errors import DataflowError
-        if type(instance) is not FetchCall or not spec.configuration.get('material_output'):
+        if (type(instance) not in (FetchCall, NativeSearchCall) or
+                type(instance) is FetchCall and not spec.configuration.get('material_output')):
             raise DataflowError('FENCED', 'Sealed budget has no matching bound sender adapter')
         instance.bind(services, occurrence, budget, request_policy_ref=spec.configuration.get('request_policy_ref'))
 
@@ -81,7 +85,7 @@ def bind_work(instance, spec: KernelSpec, *, occurrence: str, services: RuntimeS
     # ordinary callable should leave the publication stack unloaded.
     stream_lance = sys.modules.get('demiflow.execution.native_queue.dataflow_stream_lance')
     stream_lance_type = vars(stream_lance).get('StreamLanceCall') if stream_lance is not None else None
-    if any(type(instance) is adapter for adapter in (AcquisitionCall, ProducerCall, NativeSearchCall, stream_lance_type)):
+    if any(type(instance) is adapter for adapter in (AcquisitionCall, ProducerCall, stream_lance_type)):
         instance.bind(services, occurrence)
 
     from demiflow.data.result_cache import CacheCall

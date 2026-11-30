@@ -20,8 +20,6 @@ class StreamResources:
 
     async def prepare(self):
         with self.clients.active():
-            from demiflow.execution.operator_bindings.dataflow_search_runtime import prepare_search_bindings
-            bindings = prepare_search_bindings(self.actors)
             gates={id(gate):gate for actor in self.actors
                    if (gate:=getattr(getattr(actor,'_runtime',None),'request_gate',None)) is not None}
             for gate in gates.values():
@@ -34,9 +32,6 @@ class StreamResources:
                     checked = current()
                     completed = False
                     try:
-                        binding = bindings.get(id(actor))
-                        if binding is not None:
-                            binding()
                         await begin()
                         completed = True
                     finally:

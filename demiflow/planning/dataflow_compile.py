@@ -74,7 +74,7 @@ _NATIVE_TRAITS: Mapping[str, tuple[str, str, str, bool]] = traits_of(NATIVE)
 # user predicate has unproven state and is deliberately absent: it is not upgraded.
 _VARIANT_TRAITS: Mapping[str, tuple[str, str, str, bool]] = MappingProxyType({
     "producer": ("adapter", "journaled", "io", False),
-    "search": ("adapter", "journaled", "io", False),
+    "resource_effect": ("none", "journaled", "io", False),
     "stream_write": ("adapter", "journaled", "io", False),
     "resource_material_output": ("none", "journaled", "io", False),
 })

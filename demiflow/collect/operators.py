@@ -5,7 +5,6 @@ from .session import bounded
 
 class SearchWeb(WebOperatorLifecycle):
     concurrency = 1
-    # Old sealed declarations predate the process-local effects binding.
     _effects = None
     node_id = None
 
@@ -27,32 +26,19 @@ class SearchWeb(WebOperatorLifecycle):
                     max_candidates=self.max_candidates, request_concurrency=self.request_concurrency,
                     when=describe(self.when), session=session_declaration(self.session))
 
-    def bind_execution(self, run, node_id):
-        # Legacy stream restoration binds the node after starting its WebSession.
-        self.node_id = node_id
-        if self._effects is not None:
-            self._effects.bind_node(run, node_id)
-
-    def snapshot_state(self):
-        return {}
-
-    def restore_state(self, state):
-        if state != {}:
-            raise ValueError('Search progress belongs to native response facts')
-
     @property
     def started(self):
         return self._effects is not None or self._session_lease is not None
 
     def bind_search_effects(self, effects):
         self._effects = effects
-        self.session._native_execution_admission = self._effects.admit_http
+        self.session._native_execution_control = self._effects
         self.session._native_control_bytes = self._effects.control_bytes
         self.session._native_max_hosts = 64
 
     async def astart(self):
         if self._effects is None:
-            raise RuntimeError('Search has no native action')
+            raise RuntimeError('Search requires its bound ordinary worker adapter')
         await super().astart()
 
     async def aclose(self):
@@ -62,7 +48,7 @@ class SearchWeb(WebOperatorLifecycle):
             if self._effects is not None:
                 await self._effects.close()
                 self._effects = None
-            self.session._native_execution_admission = None
+            self.session._native_execution_control = None
             self.session._native_control_bytes = None
             self.session._native_max_hosts = None
 

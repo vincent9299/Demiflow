@@ -209,7 +209,7 @@ COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
 STREAM_KEYS = frozenset({'streaming_map', 'concurrency', 'callable_scope', 'execution', 'queue_depth', 'catch',
                          'row_result', 'hard_timeout', 'node_concurrency', 'concurrency_group'})
 CONTROL_KEYS = frozenset({'concurrency', 'node_concurrency', 'concurrency_group', 'control_declaration_id'})
-VARIANT_KEYS = frozenset({'native_operation', 'native_key'})
+VARIANT_KEYS = frozenset({'native_operation', 'native_key', 'resource_budget'})
 GRAPH_MARKS = frozenset({'graph_route', 'graph_reader', 'graph_observe', 'graph_private_tag', 'graph_literal_prefix'})
 SHARED_KEYS = frozenset({'actor_binding_version', 'actor_recovery_rows', 'shared_actor'})
 

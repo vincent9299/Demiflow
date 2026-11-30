@@ -99,11 +99,14 @@ class Worker:
         # In an installed wheel this is its site-packages; editable development
         # uses this checkout. Never infer a business tree or external environment.
         env['PYTHONPATH'] = str(Path(__file__).resolve().parents[3])
+        from demiflow.resources.process_observation import held_unit
+        unit_fds = held_unit()
         self.directory = tempfile.TemporaryDirectory(prefix='demiflow-search-worker-')
         self.process = await asyncio.create_subprocess_exec(
             sys.executable, '-m', 'demiflow.collect.native_search.worker',
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL, env=env, start_new_session=True,
+            pass_fds=unit_fds,
             limit=config.max_bytes * 16 + 1024 * 1024)
         self.context = context
         self.owner.metrics['worker_starts'] += 1
@@ -120,6 +123,7 @@ class Worker:
     async def call(self, context, message):
         await self.start(context)
         stack = None
+        execution_attempt = None
         observed_http = []
         http_started = None
         try:
@@ -140,6 +144,8 @@ class Worker:
                         await stack.enter_async_context(self.owner.http_gate.enter())
                         if self.owner.execution_admission is not None:
                             await self.owner.execution_admission()
+                        if self.owner.execution_control is not None:
+                            execution_attempt = await self.owner.execution_control.open_http(result)
                         self.owner.metrics['http_requests'] += 1
                         http_started = time.monotonic()
                         observed_http.append({'host': result['host'], 'method': result['method'],
@@ -149,6 +155,9 @@ class Worker:
                         if stack is None:
                             raise WorkerError('unbalanced_http_admission')
                         observed_http[-1] = result['receipt']
+                        if execution_attempt is not None:
+                            await self.owner.execution_control.finish_http(execution_attempt, result['receipt'])
+                            execution_attempt = None
                         http_started = None
                         await stack.aclose()
                         stack = None
@@ -163,6 +172,8 @@ class Worker:
                 observed_http[-1]['elapsed_s'] = time.monotonic() - http_started
             exc.native_http_receipts = observed_http
             await self.close()
+            if execution_attempt is not None:
+                self.owner.execution_control.unknown_http(execution_attempt)
             raise
         finally:
             if stack is not None:
@@ -171,9 +182,11 @@ class Worker:
 
 class NativeSearchSession:
     """Run-owned native backend; normally constructed by WebSession(search=...)."""
-    def __init__(self, *, cache_path, config: SearchConfig, execution_admission=None, control_bytes=None, max_hosts=None):
+    def __init__(self, *, cache_path, config: SearchConfig, execution_admission=None,
+                 execution_control=None, control_bytes=None, max_hosts=None):
         self.config = copy.deepcopy(config)
         self.execution_admission,self.control_bytes,self.max_hosts=execution_admission,control_bytes,max_hosts
+        self.execution_control = execution_control
         self.sources = self.config.source_configs()
         self.path = Path(cache_path)
         self.lock_dir = Path(str(self.path) + '.locks')

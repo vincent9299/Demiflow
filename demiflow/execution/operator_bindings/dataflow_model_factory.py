@@ -145,7 +145,7 @@ def native_model_declaration(operation):
         search_facts(actor)
         if actor.started:
             raise ValueError('Native search requires an unstarted actor declaration')
-        return CallableSpec.create(NativeSearchCall, fn_constructor_args=(identity(actor.recovery_identity()),))
+        return CallableSpec.create(NativeSearchCall, fn_constructor_args=(actor,))
     from demiflow.execution.native_queue.queue_producer import QueueProducer, producer_facts
     if type(actor) is QueueProducer:
         from demiflow.execution.native_queue.dataflow_acquisition_call import ProducerCall

@@ -152,6 +152,7 @@ class WebSession:
                 from .native_search import NativeSearchSession
                 self.native = NativeSearchSession(cache_path=self.options['cache_path'], config=self.search_config,
                     execution_admission=getattr(self,'_native_execution_admission',None),
+                    execution_control=getattr(self,'_native_execution_control',None),
                     control_bytes=getattr(self,'_native_control_bytes',None),max_hosts=getattr(self,'_native_max_hosts',None))
                 if self.search_routes or self.search_session_pool:
                     from .search_routes import SearchRoutePool
