@@ -1,262 +1,1023 @@
-"""Bounded worker-to-worker byte transport; control messages carry locators only.
+"""Instance-scoped D11 transports with bounded original-owner lifetimes.
 
-Live memory channels never write their records to the artifact store. A producer
-keeps a credit-owned immutable buffer until the consumer acknowledges delivery.
-Durable channels use the same typed record document in the authenticated store.
-This transport executes no business code and has no journal/commit authority.
+No business code runs on the I/O threads. Admission, borrowed body release and
+producer release remain three distinct facts at the original delivery boundary.
 """
 from __future__ import annotations
 
-from demiflow.execution.contracts.record_codec import admit_receive, peer_chunk_bytes
-
-from demiflow.execution.contracts.record_codec import document_limit, _frame_budget_error, _admit, resident_limit
-
+from collections import OrderedDict
+from dataclasses import dataclass
+import array
+import contextlib
+import ctypes
+import errno
+import fcntl
 import hashlib
 import json
+import mmap
+import os
 import queue
 import secrets
+import select
 import socket
-import socketserver
 import struct
+import tempfile
 import threading
 import time
+import weakref
 
+from ..contracts.dataflow import BufferBlock, Record, TransportEndpoint, thaw_json
+from ..contracts.buffer_layout import borrow_record, layout_bytes, retained_buffer_bytes, validate_buffer_layout
+from ..contracts.transport import endpoint_document, endpoint_from_document, validate_peer_locator, validate_probe_descriptor
+from ..contracts.record_codec import _typed_shape, record_material_resident_bytes
 from ..contracts.dataflow_errors import DataflowError
-from demiflow.execution.contracts.record_codec import document_limit
-
 
 MAX_PEER_BATCH = 32
+_REGISTRY = weakref.WeakValueDictionary()
+_REGISTRY_LOCK = threading.Lock()
+# Linux UAPI values also support Python builds that omit these names.
+_ADD_SEALS = getattr(fcntl, "F_ADD_SEALS", 1033)
+_GET_SEALS = getattr(fcntl, "F_GET_SEALS", 1034)
+_SEALS = 0x0008 | 0x0004 | 0x0002 | 0x0001
+
+
+def _memfd(name):
+    native = getattr(os, 'memfd_create', None)
+    if native is not None:
+        return native(name, 0x0001 | 0x0002)
+    # Some supported Python builds omit memfd/fcntl names while the host's
+    # libc and kernel implement the Linux ABI. This is still the same carrier.
+    libc = ctypes.CDLL(None, use_errno=True)
+    create = getattr(libc, 'memfd_create', None)
+    if create is None:
+        raise OSError(errno.ENOSYS, 'host has no memfd implementation')
+    create.argtypes, create.restype = (ctypes.c_char_p, ctypes.c_uint), ctypes.c_int
+    fd = create(name.encode(), 0x0001 | 0x0002)
+    if fd < 0:
+        number = ctypes.get_errno()
+        raise OSError(number, os.strerror(number))
+    return fd
+
+
+def shared_memory_supported():
+    """Probe the real local Linux primitive, closing every temporary resource.
+
+    This capability is not pair authorization; 08 still performs the two-ended
+    descriptor transfer under the original capacity reader record.
+    """
+    fd = mapping = None
+    try:
+        fd = _memfd('demiflow-capability')
+        os.ftruncate(fd, 1)
+        mapping = mmap.mmap(fd, 1, access=mmap.ACCESS_WRITE)
+        mapping[0] = 17
+        mapping.close(); mapping = None
+        fcntl.fcntl(fd, _ADD_SEALS, _SEALS)
+        mapping = mmap.mmap(fd, 1, flags=mmap.MAP_PRIVATE, prot=mmap.PROT_READ)
+        return mapping[0] == 17 and fcntl.fcntl(fd, _GET_SEALS) & _SEALS == _SEALS
+    except OSError as error:
+        if error.errno not in (errno.ENOSYS, errno.EOPNOTSUPP, errno.EPERM, errno.EACCES, errno.EINVAL):
+            raise
+        return False
+    finally:
+        if mapping is not None: mapping.close()
+        if fd is not None: os.close(fd)
+
+
+def _fail(code, message):
+    raise DataflowError(code, message)
+
+
+def _deadline(milliseconds):
+    if type(milliseconds) is not int or milliseconds <= 0:
+        _fail('INVALID_CONTRACT', 'transport deadline must be a positive duration')
+    return time.monotonic() + milliseconds / 1000
+
+
+def _remaining(deadline):
+    value = deadline - time.monotonic()
+    if value <= 0:
+        _fail('DEADLINE_EXCEEDED', 'transport operation reached its deadline')
+    return value
+
+
+def _read(sock, size):
+    # A single admitted backing allocation, without an accumulator/join copy.
+    body = bytearray(size)
+    offset = 0
+    while offset < size:
+        count = sock.recv_into(memoryview(body)[offset:], size - offset)
+        if not count:
+            _fail('CORRUPT_ARTIFACT', 'peer closed an incomplete data frame')
+        offset += count
+    return body
+
+
+def _json(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':')).encode()
+
+
+def _hash(layout, buffers):
+    digest = hashlib.sha256()
+    if layout is not None:
+        digest.update(layout_bytes(layout))
+    for view in buffers:
+        digest.update(view)
+    return digest.hexdigest()
+
+
+def _packing(layout, sizes):
+    offsets, total = [], 0
+    for index, size in enumerate(sizes):
+        alignment = 1 if layout is None else layout['buffers'][index]['alignment']
+        total = (total + alignment - 1) // alignment * alignment
+        offsets.append(total)
+        total += size
+    return tuple(offsets), total
 
 
 def peer_batch_limit(locator):
-    """A live producer hint can only tighten the consumer's own admission."""
     value = locator.get('max_batch_records', 1)
     return value if type(value) is int and 1 <= value <= MAX_PEER_BATCH else 1
 
 
-def _read(sock, size, *, chunk_bytes=65536):
-    data = bytearray()
-    while len(data) < size:
-        part = sock.recv(min(chunk_bytes, size - len(data)))
-        if not part:
-            raise DataflowError('CORRUPT_ARTIFACT', 'peer closed an incomplete data frame')
-        data.extend(part)
-    return bytes(data)
+def select_transport(*, mode, producer, consumer, format, size_bytes, offers,
+                     direct_ready, independent_progress, shared_allowed,
+                     shared_budget_fits, tcp_budget_fits, shm_min_bytes):
+    """Choose only from observed endpoints and already admitted preparation."""
+    if mode in ('durable_incremental', 'finite_sealed'):
+        return 'artifact'
+    if consumer is None:
+        return 'pending'
+    if type(producer) is not TransportEndpoint or type(consumer) is not TransportEndpoint:
+        _fail('INVALID_CONTRACT', 'transport selection requires observed endpoints')
+    available = set(offers) & set(producer.carriers) & set(consumer.carriers)
+    if format not in producer.formats or format not in consumer.formats:
+        return 'pending'
+    same_process = producer.host_id == consumer.host_id and producer.process_key == consumer.process_key
+    if same_process and shared_allowed:
+        if direct_ready and not independent_progress and 'local_ref' in available:
+            return 'local_ref'
+        if 'local_channel' in available:
+            return 'local_channel'
+    same_domain = (producer.host_id == consumer.host_id and producer.sharing_domain is not None
+                   and producer.sharing_domain == consumer.sharing_domain)
+    if (same_domain and shared_allowed and shared_budget_fits and size_bytes >= shm_min_bytes
+            and 'shm' in available and format != 'records'):
+        return 'shm'
+    if tcp_budget_fits and 'tcp' in available and format != 'records':
+        return 'tcp'
+    return 'pending'
+
+
+@dataclass
+class _Stored:
+    body: object
+    format: str
+    layout: object
+    views: tuple
+    charge: int
+    rows: int
+    encoded: int
+    offers: tuple
+    digest: str | None
+    fd: int | None = None
+    mapping: object = None
+    file_grant: object = None
+    offsets: tuple = ()
+    packed_size: int = 0
+    readers: set = None
+    sending: int = 0
+    retiring: bool = False
+    probe_reader: tuple | None = None
+
+    def __post_init__(self):
+        self.readers = set()
+
+
+@dataclass
+class _Borrow:
+    producer: tuple
+    core: object
+    views: tuple
+    charge: int
+    callback: object
+    cleanup: object
+    ready: bool = False
+    closed: bool = False
+
+
+class _BorrowOwner:
+    """The only lifetime root shared by all derived zero-copy views."""
+    def __init__(self, entry):
+        self.entry = entry
+
+
+class BorrowedBlock:
+    def __init__(self, transport, token, owner, body, format, held_bytes):
+        self._transport, self._token, self._owner = transport, token, owner
+        self.body, self.format, self.held_bytes = body, format, held_bytes
+
+    def bind_release(self, callback):
+        self._transport._bind_release(self._token, callback)
+
+    def close(self):
+        # Dropping the root is not proof that an extracted array/memoryview died.
+        self.body = None
+        self._owner = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
 
 
 class PeerBuffers:
-    def __init__(self, *, bounds, host='127.0.0.1', store=None):
-        self._bounds = bounds
-        self._buffers = {}
-        self._bytes = 0
-        self._lock = threading.Condition()
-        self._sending = {}
-        self._retired = set()
+    def __init__(self, *, bounds, host='127.0.0.1', store=None, endpoint=None,
+                 admitted_peers=None, shared_min_bytes=1 << 20, serve=True, local_receiver=None):
+        if type(shared_min_bytes) is not int or shared_min_bytes <= 0:
+            _fail('INVALID_CONTRACT', 'shared threshold must be positive')
+        self._bounds, self._store, self._host = bounds, store, host
+        self._shared_min_bytes = shared_min_bytes
+        self.endpoint = None
+        self._buffers, self._borrows, self._allocations = {}, {}, {}
+        self._peers, self._retiring_peers = {}, set()
+        self._probes = {}
+        self._lock = threading.Condition(threading.RLock())
+        self._network_lock = threading.Lock()
         self._stopping = threading.Event()
-        self._accept_stopped = threading.Event()
-        self._active = set()
-        self._file_grant = None
-        self._connections = 1
-        # The original listener/base connection retain their provider owner.
-        # Additional concurrent descriptors use the existing store authority,
-        # with its staging headroom left available. A snapshot is not a grant.
-        if store is not None and store.available_file_slots() >= store.PUT_FILES + 3:
-            grant = store.file_slots(3)
-            try:
-                grant.__enter__()
-            except DataflowError as exc:
-                if exc.code != 'BUDGET_EXCEEDED':
-                    raise
-            else:
-                self._file_grant = grant
-                self._connections = 4
-        self._permits = threading.BoundedSemaphore(self._connections)
-        self._requests = queue.Queue(maxsize=self._connections)
+        self._requests = queue.Queue(maxsize=min(4, bounds.max_open_files))
+        self._active, self._outgoing = set(), OrderedDict()
+        self._files = 0
+        self._wakeup = None
+        self._local_receiver = self._local_enqueue = None
         self._token = secrets.token_hex(32)
-        owner = self
+        self._listeners = []
+        self._listener_grants = []
+        self._directory = None
+        self._address = self._unix = None
+        self._thread, self._threads = None, ()
+        if endpoint is not None:
+            self.bind_endpoint(endpoint)
+        if admitted_peers:
+            for peer in admitted_peers:
+                self.bind_peer(peer, shared_allowed=False)
+        self.set_local_receiver(local_receiver)
+        if serve:
+            try:
+                self._listen()
+            except BaseException:
+                self._close_listeners()
+                raise
 
-        class Handler(socketserver.BaseRequestHandler):
-            def handle(self):
-                self.request.settimeout(bounds.timeout_ms / 1000)
-                self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                size = struct.unpack('!I', _read(self.request, 4))[0]
-                if size > 2048:
-                    return
-                request = json.loads(_read(self.request, size))
-                if not secrets.compare_digest(str(request.get('token', '')), owner._token):
-                    return
-                keys = request.get('keys', [request.get('key')])
-                if type(keys) is not list or not 1 <= len(keys) <= MAX_PEER_BATCH:
-                    return
-                if any(type(key) is not str or len(key) != 32 for key in keys):
-                    return
-                for key in keys:
-                    with owner._lock:
-                        data = None if key in owner._retired else owner._buffers.get(key)
-                        if data is None:
-                            return
-                        owner._sending[key] = owner._sending.get(key, 0) + 1
-                    try:
-                        # No header+payload copy. The original credit remains
-                        # owned until this borrowed send reference is gone.
-                        self.request.sendall(struct.pack('!Q', len(data)))
-                        self.request.sendall(memoryview(data))
-                    finally:
-                        del data
-                        with owner._lock:
-                            owner._sending[key] -= 1
-                            if not owner._sending[key]:
-                                del owner._sending[key]
-                            owner._lock.notify_all()
+    @property
+    def retained_bytes(self):
+        with self._lock:
+            # Complete parents, not view lengths. Reused in-process parent
+            # objects are charged once; each independently owned shell remains.
+            native, scalar = {}, 0
+            for entry in (*self._buffers.values(), *self._borrows.values()):
+                views = entry.views
+                if views:
+                    for view in views:
+                        root = view.obj
+                        while type(root) is memoryview:
+                            root = root.obj
+                        native[id(root)] = max(native.get(id(root), 0), retained_buffer_bytes((view,)))
+                    scalar += max(0, entry.charge - retained_buffer_bytes(views))
+                else:
+                    scalar += entry.charge
+            return scalar + sum(native.values()) + sum(self._allocations.values())
 
-        class Server(socketserver.TCPServer):
-            def get_request(self):
-                # Acquire before accept: even queued accepted sockets consume
-                # one of the fixed, already granted connection slots.
-                while not owner._stopping.is_set():
-                    if owner._permits.acquire(timeout=.02):
-                        try:
-                            request, address = super().get_request()
-                            with owner._lock:
-                                owner._active.add(request)
-                            return request, address
-                        except BaseException:
-                            owner._permits.release()
-                            raise
-                raise OSError('peer transport closed')
+    @property
+    def _bytes(self):
+        return self.retained_bytes
 
-            def process_request(self, request, address):
-                owner._requests.put_nowait((request, address))
+    def _reserve_bytes(self, amount):
+        if amount < 0 or self.retained_bytes + amount > self._bounds.max_resident_bytes:
+            _fail('CAPACITY_PENDING', 'transport body/metadata exceeds original resident grant')
 
+    @contextlib.contextmanager
+    def _file_slots(self, count):
+        with self._lock:
+            if self._files + count > self._bounds.max_open_files:
+                _fail('BUDGET_EXCEEDED', 'transport descriptor budget exhausted')
+            self._files += count
+        grant = None
         try:
-            self._server = Server((host, 0), Handler)
+            if self._store is not None:
+                grant = self._store.file_slots(count)
+                grant.__enter__()
+            yield
+        finally:
+            if grant is not None:
+                grant.__exit__(None, None, None)
+            with self._lock:
+                self._files -= count
+
+    def _new_grant(self, count=1):
+        grant = self._file_slots(count)
+        grant.__enter__()
+        return grant
+
+    def bind_endpoint(self, endpoint):
+        if type(endpoint) is not TransportEndpoint:
+            _fail('INVALID_CONTRACT', 'bind requires observed endpoint')
+        with self._lock:
+            if self.endpoint is not None and self.endpoint != endpoint:
+                _fail('FENCED', 'physical transport endpoint cannot be rebound')
+            with _REGISTRY_LOCK:
+                existing = _REGISTRY.get(endpoint.identity)
+                if existing is not None and existing is not self:
+                    _fail('FENCED', 'physical endpoint already has a transport instance')
+                _REGISTRY[endpoint.identity] = self
+            self.endpoint = endpoint
+
+    def bind_peer(self, peer, *, shared_allowed):
+        if type(peer) is not TransportEndpoint or type(shared_allowed) is not bool:
+            _fail('INVALID_CONTRACT', 'peer binding requires observed proof')
+        with self._lock:
+            if peer.identity in self._retiring_peers:
+                _fail('FENCED', 'retired peer cannot reacquire body ownership')
+            previous = self._peers.get(peer.identity)
+            if previous is not None and previous[0] != peer:
+                _fail('FENCED', 'peer capabilities changed within physical identity')
+            self._peers[peer.identity] = peer, shared_allowed
+
+    def _authorize(self, peer, *, shared=False):
+        if self.endpoint is None or self._stopping.is_set():
+            _fail('FENCED', 'transport instance is not active and bound')
+        value = self._peers.get(peer.identity)
+        if value is None or value[0] != peer or peer.identity in self._retiring_peers:
+            _fail('FENCED', 'transport peer has no original pair binding')
+        if shared and not value[1]:
+            _fail('FENCED', 'shared transport has no completed two-ended probe')
+
+    def retire_peer(self, identity):
+        identity = tuple(identity)
+        with self._lock:
+            self._retiring_peers.add(identity)
+            occupied = any(identity in item.readers or item.probe_reader == identity
+                           for item in self._buffers.values())
+            occupied |= any(item.producer == identity for item in self._borrows.values())
+            if occupied:
+                return False
+            self._peers.pop(identity, None)
+            self._retiring_peers.discard(identity)
+            return True
+
+    def set_wakeup(self, callback):
+        # Bound methods must not keep an old runner alive across work reuse.
+        self._wakeup = weakref.WeakMethod(callback) if getattr(callback, '__self__', None) is not None else callback
+
+    def _wake(self):
+        callback = self._wakeup() if isinstance(self._wakeup, weakref.WeakMethod) else self._wakeup
+        if callback is not None:
+            callback()
+
+    def set_local_receiver(self, callback):
+        self._local_receiver = self._weak_callback(callback)
+
+    def set_local_enqueue(self, callback):
+        self._local_enqueue = self._weak_callback(callback)
+
+    @staticmethod
+    def _weak_callback(callback):
+        if callback is None:
+            return None
+        return weakref.WeakMethod(callback) if getattr(callback, '__self__', None) is not None else weakref.ref(callback)
+
+    def _listen(self):
+        grant = self._new_grant()
+        listener = socket.socket()
+        try:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind((self._host, 0))
+            listener.listen(4)
+            self._address = listener.getsockname()
+            self._listeners.append(listener)
+            self._listener_grants.append(grant)
         except BaseException:
-            if self._file_grant is not None:
-                self._file_grant.__exit__(None, None, None)
+            listener.close(); grant.__exit__(None, None, None)
             raise
-        # Fixed I/O-only workers; neither business kernels nor an unbounded
-        # thread-per-request scheduler run here.
-        self._threads = tuple(threading.Thread(target=self._serve_request,
-            daemon=True, name='dataflow-peer-io') for _ in range(self._connections))
-        for thread in self._threads:
-            thread.start()
-        self._thread = threading.Thread(target=self._server.serve_forever,
-                                        kwargs={'poll_interval': .02}, daemon=True,
-                                        name='dataflow-peer-bytes')
+        self._directory = tempfile.TemporaryDirectory(prefix='demiflow-peer-')
+        self._unix = os.path.join(self._directory.name, 'peer.sock')
+        grant = self._new_grant()
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            listener.bind(self._unix); listener.listen(4)
+            self._listeners.append(listener); self._listener_grants.append(grant)
+        except BaseException:
+            listener.close(); grant.__exit__(None, None, None)
+            raise
+        self._threads = tuple(threading.Thread(target=self._serve_request, daemon=True,
+            name='dataflow-peer-io') for _ in range(min(4, self._bounds.max_open_files)))
+        for thread in self._threads: thread.start()
+        self._thread = threading.Thread(target=self._accept, daemon=True, name='dataflow-peer-accept')
         self._thread.start()
-        self._address = self._server.server_address
+
+    def _accept(self):
+        while not self._stopping.is_set():
+            try:
+                ready, _, _ = select.select(self._listeners, (), (), .02)
+                for listener in ready:
+                    grant = self._new_grant()
+                    sock = None
+                    try:
+                        sock, _ = listener.accept()
+                        sock.settimeout(min(1, self._bounds.timeout_ms / 1000))
+                        self._requests.put_nowait((sock, grant))
+                    except BaseException:
+                        if sock is not None: sock.close()
+                        grant.__exit__(None, None, None)
+            except (OSError, ValueError, DataflowError):
+                if not self._stopping.is_set():
+                    self._stopping.wait(.02)
 
     def _serve_request(self):
-        while not self._accept_stopped.is_set() or not self._requests.empty():
+        while not self._stopping.is_set() or not self._requests.empty():
+            try: sock, grant = self._requests.get(timeout=.02)
+            except queue.Empty: continue
+            with self._lock: self._active.add(sock)
             try:
-                request, address = self._requests.get(timeout=.02)
-            except queue.Empty:
-                continue
-            try:
-                self._server.finish_request(request, address)
-            except Exception:
-                # The consumer observes the original incomplete-frame failure.
-                pass
+                self._serve_connection(sock)
+            except (OSError, ValueError, KeyError, DataflowError):
+                pass  # Consumer sees incomplete frame; no synthetic ACK.
             finally:
-                self._server.shutdown_request(request)
-                with self._lock:
-                    self._active.discard(request)
-                self._permits.release()
+                sock.close(); grant.__exit__(None, None, None)
+                with self._lock: self._active.discard(sock)
                 self._requests.task_done()
 
-    def put(self, data):
+    def _serve_connection(self, sock):
+        for request_index in range(MAX_PEER_BATCH):
+            if request_index:
+                ready, _, _ = select.select((sock,), (), (), .02)
+                if not ready: return
+            size = struct.unpack('!I', _read(sock, 4))[0]
+            if size > min(self._bounds.max_control_bytes, 8192):
+                _fail('BUDGET_EXCEEDED', 'peer request metadata exceeds limit')
+            request = json.loads(_read(sock, size))
+            if set(request) != {'token', 'reader', 'key', 'carrier'}:
+                _fail('INVALID_CONTRACT', 'peer request has unknown fields')
+            if not secrets.compare_digest(str(request['token']), self._token):
+                _fail('FENCED', 'peer token differs')
+            reader = endpoint_from_document(request['reader'])
+            with self._lock:
+                entry = self._buffers.get(request['key'])
+                if entry is None or entry.retiring:
+                    _fail('FENCED', 'peer body no longer admits readers')
+                probe = request['carrier'] == 'probe'
+                if probe:
+                    if entry.probe_reader != reader.identity:
+                        _fail('FENCED', 'probe belongs to a different candidate')
+                else:
+                    self._authorize(reader, shared=request['carrier'] == 'shm')
+                    if request['carrier'] not in entry.offers:
+                        _fail('FENCED', 'peer requested an unprepared carrier')
+                entry.sending += 1
+                entry.readers.add(reader.identity)
+            try:
+                if request['carrier'] in ('shm', 'probe'):
+                    if sock.family != socket.AF_UNIX or entry.fd is None:
+                        _fail('INVALID_CONTRACT', 'shared export requires Unix descriptor transport')
+                    header = _json({'bytes': entry.packed_size, 'offsets': entry.offsets})
+                    rights = array.array('i', (entry.fd,))
+                    payload = struct.pack('!I', len(header)) + header
+                    sent = sock.sendmsg((payload,), ((socket.SOL_SOCKET, socket.SCM_RIGHTS, rights),))
+                    if sent < len(payload): sock.sendall(memoryview(payload)[sent:])
+                else:
+                    sock.sendall(struct.pack('!Q', sum(v.nbytes for v in entry.views)))
+                    for view in entry.views: sock.sendall(view)
+            finally:
+                with self._lock:
+                    entry.sending -= 1
+                    self._lock.notify_all()
+
+    def put(self, data, *, format, row_count, encoded_bytes, carriers, deadline_ms):
+        _deadline(deadline_ms)
+        if self.endpoint is None:
+            _fail('FENCED', 'body publication precedes observed endpoint binding')
+        if type(row_count) is not int or row_count < 0 or type(encoded_bytes) is not int or encoded_bytes < 0:
+            _fail('INVALID_CONTRACT', 'body publication has invalid counts')
+        offers = tuple(carriers)
+        if not offers or not set(offers) <= set(self.endpoint.carriers):
+            _fail('INVALID_CONTRACT', 'publication exceeds endpoint carriers')
+        layout = None
+        if format == 'records':
+            if type(data) is not tuple or len(data) != row_count or not all(type(x) is Record for x in data):
+                _fail('INVALID_CONTRACT', 'local block must contain original records')
+            if not set(offers) <= {'local_ref', 'local_channel'}:
+                _fail('INVALID_CONTRACT', 'record references cannot cross process')
+            views, charge = (), sum(_typed_shape(r.inline, self._bounds.max_row_bytes)[1]
+                + record_material_resident_bytes(r) + 256 for r in data)
+        elif format == 'buffer_views':
+            if type(data) is not BufferBlock:
+                _fail('INVALID_CONTRACT', 'native publication requires validated BufferBlock')
+            validate_buffer_layout(data.layout, data.buffers, bounds=self._bounds, row_count=row_count)
+            layout, views = thaw_json(data.layout), data.buffers
+            charge = data.resident_bytes + 3 * len(layout_bytes(layout)) + 256
+        elif format == 'record_frames':
+            if type(data) not in (bytes, memoryview) or type(data) is memoryview and not data.readonly:
+                _fail('INVALID_CONTRACT', 'frame publication requires immutable bytes')
+            views = (memoryview(data),)
+            charge = retained_buffer_bytes(views) + 256
+        else:
+            _fail('INVALID_CONTRACT', 'unknown peer format')
         with self._lock:
-            if len(data) > document_limit(self._bounds):
-                raise DataflowError('BUDGET_EXCEEDED', 'peer document exceeds frame byte bound')
-            if (len(self._buffers) >= self._bounds.max_pending_events or
-                    self._bytes + len(data) > self._bounds.max_resident_bytes):
-                raise DataflowError('CAPACITY_PENDING', 'peer buffer credit exhausted', retryable=True)
+            if self._stopping.is_set() or len(self._buffers) >= self._bounds.max_pending_events:
+                _fail('CAPACITY_PENDING', 'peer outbox has no bounded slot')
+            self._reserve_bytes(charge)
+            entry = _Stored(data, format, layout, views, charge, row_count, encoded_bytes,
+                            offers, None if format == 'records' else _hash(layout, views))
             key = secrets.token_hex(16)
-            self._buffers[key] = data
-            self._bytes += len(data)
-        return {'host': self._address[0], 'port': self._address[1], 'key': key,
-                'token': self._token, 'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest(),
-                'max_batch_records': MAX_PEER_BATCH if self._connections > 1 else 1}
+            self._buffers[key] = entry
+            try:
+                if 'shm' in offers:
+                    try:
+                        self._make_shared(entry)
+                    except (OSError, DataflowError) as exc:
+                        # Only fully cleaned pre-publication refusal can choose
+                        # another independently admitted carrier.
+                        if entry.fd is not None or entry.mapping is not None or 'tcp' not in offers:
+                            raise
+                        if isinstance(exc, DataflowError) and exc.code not in ('BUDGET_EXCEEDED', 'CAPACITY_PENDING'):
+                            raise
+                        entry.offers = tuple(c for c in offers if c != 'shm')
+                return self._locator(key, entry)
+            except BaseException:
+                if entry.fd is None and entry.mapping is None:
+                    self._buffers.pop(key, None)
+                raise
+
+    def _make_shared(self, entry):
+        offsets, size = _packing(entry.layout, tuple(v.nbytes for v in entry.views))
+        if size == 0:
+            entry.offers = tuple(c for c in entry.offers if c != 'shm')
+            return
+        self._reserve_bytes(size)  # Original source and copy coexist until seal.
+        grant = self._new_grant()
+        fd = None
+        writable = None
+        try:
+            fd = _memfd('demiflow-transfer')
+            os.ftruncate(fd, size)
+            writable = mmap.mmap(fd, size, access=mmap.ACCESS_WRITE)
+            for offset, view in zip(offsets, entry.views):
+                writable[offset:offset + view.nbytes] = view
+            writable.close(); writable = None
+            fcntl.fcntl(fd, _ADD_SEALS, _SEALS)
+            mapping = mmap.mmap(fd, size, flags=mmap.MAP_PRIVATE, prot=mmap.PROT_READ)
+            lengths = tuple(view.nbytes for view in entry.views)
+            entry.views = tuple(memoryview(mapping)[offset:offset + length] for offset, length in zip(offsets, lengths))
+            entry.body = None
+            entry.mapping, entry.fd, entry.file_grant = mapping, fd, grant
+            entry.offsets, entry.packed_size = offsets, size
+            entry.charge = size + (3 * len(layout_bytes(entry.layout)) if entry.layout else 0) + 256
+        except BaseException:
+            if writable is not None: writable.close()
+            if fd is not None: os.close(fd)
+            grant.__exit__(None, None, None)
+            raise
+
+    def _locator(self, key, entry):
+        body_bytes = sum(view.nbytes for view in entry.views) if entry.format != 'records' else entry.encoded
+        locator = dict(schema='demiflow.peer.v2', producer=endpoint_document(self.endpoint), key=key,
+            format=entry.format, bytes=body_bytes + (len(layout_bytes(entry.layout)) if entry.layout else 0),
+            body_bytes=body_bytes, sha256=entry.digest, layout=entry.layout, offers=entry.offers,
+            tcp=None if 'tcp' not in entry.offers else dict(host=self._address[0], port=self._address[1], token=self._token),
+            local=None if 'shm' not in entry.offers else dict(path=self._unix, token=self._token), max_batch_records=MAX_PEER_BATCH)
+        validate_peer_locator(locator, row_count=entry.rows)
+        return locator
+
+    def _borrow(self, producer, *, body, format, layout, views, charge, callback, cleanup):
+        with self._lock:
+            if len(self._borrows) >= self._bounds.max_pending_events:
+                _fail('CAPACITY_PENDING', 'peer borrow metadata window is full')
+            self._reserve_bytes(charge)
+            token = secrets.token_hex(16)
+            entry = _Borrow(producer.identity, body, views, charge, callback, cleanup)
+            owner = _BorrowOwner(entry)
+            self._borrows[token] = entry
+            weakref.finalize(owner, self._borrow_ready, token)
+            if format == 'records':
+                value = tuple(borrow_record(record, owner=owner) for record in body)
+            elif format == 'buffer_views':
+                import pyarrow as pa
+                owned_views = tuple(memoryview(pa.foreign_buffer(pa.py_buffer(view).address, view.nbytes, base=owner)) for view in views)
+                value = BufferBlock(layout, owned_views, owner, retained_buffer_bytes(views))
+            else:
+                import pyarrow as pa
+                raw = pa.py_buffer(views[0])
+                value = memoryview(pa.foreign_buffer(raw.address, raw.size, base=owner))
+            return BorrowedBlock(self, token, owner, value, format, charge)
+
+    def acquire(self, key, *, reader, deadline_ms):
+        _deadline(deadline_ms)
+        with self._lock:
+            self._authorize(reader, shared=True)
+            entry = self._buffers.get(key)
+            if entry is None or entry.retiring:
+                _fail('FENCED', 'body no longer accepts local readers')
+            if self.endpoint.process_key != reader.process_key or self.endpoint.host_id != reader.host_id:
+                _fail('FENCED', 'local borrow crosses an observed process')
+            with _REGISTRY_LOCK: receiver = _REGISTRY.get(reader.identity)
+            if receiver is None:
+                _fail('FENCED', 'receiver instance is not present in observed process')
+            entry.sending += 1
+            entry.readers.add(reader.identity)
+            def release_local():
+                with self._lock:
+                    entry.sending -= 1
+                    entry.readers.discard(reader.identity)
+                    self._lock.notify_all()
+            try:
+                return receiver._borrow(self.endpoint, body=entry.body, format=entry.format,
+                    layout=entry.layout, views=entry.views, charge=entry.charge,
+                    callback=None, cleanup=release_local)
+            except BaseException:
+                release_local(); raise
+
+    def _bind_release(self, token, callback):
+        with self._lock:
+            entry = self._borrows.get(token)
+            if entry is None or entry.closed:
+                _fail('FENCED', 'released borrow cannot acquire a callback')
+            if entry.callback is not None and entry.callback != callback:
+                _fail('INVALID_CONTRACT', 'borrow callback cannot be rebound')
+            entry.callback = callback
+
+    def _borrow_ready(self, token):
+        with self._lock:
+            entry = self._borrows.get(token)
+            if entry is not None: entry.ready = True
+        self._wake()
+
+    def drain_releases(self, *, limit=64):
+        completed = 0
+        with self._lock:
+            ready = tuple((key, entry) for key, entry in self._borrows.items() if entry.ready)[:limit]
+        for key, entry in ready:
+            if not entry.closed:
+                entry.core = None
+                entry.views = ()
+                entry.cleanup()
+                entry.closed = True
+            if entry.callback is not None: entry.callback()
+            with self._lock: self._borrows.pop(key, None)
+            completed += 1
+        return completed
 
     def release(self, key):
-        deadline = time.monotonic() + self._bounds.timeout_ms / 1000
+        deadline = _deadline(self._bounds.timeout_ms)
         with self._lock:
-            self._retired.add(key)
-            while self._sending.get(key, 0):
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise DataflowError('DEADLINE_EXCEEDED', 'peer sender still owns acknowledged bytes')
-                self._lock.wait(remaining)
-            self._bytes -= len(self._buffers.pop(key, b''))
-            self._retired.discard(key)
+            entry = self._buffers.get(key)
+            if entry is None: return
+            entry.retiring = True
+            while entry.sending:
+                self._lock.wait(min(.02, _remaining(deadline)))
+            entry.body = None
+            entry.views = ()
+            if entry.mapping is not None:
+                entry.mapping.close(); entry.mapping = None
+            if entry.fd is not None:
+                os.close(entry.fd); entry.fd = None
+            if entry.file_grant is not None:
+                entry.file_grant.__exit__(None, None, None); entry.file_grant = None
+            self._buffers.pop(key)
+
+    def _close_listeners(self):
+        for listener in self._listeners: listener.close()
+        self._listeners.clear()
+        for grant in self._listener_grants: grant.__exit__(None, None, None)
+        self._listener_grants.clear()
+        if self._directory is not None:
+            self._directory.cleanup(); self._directory = None
+
+    def close(self, *, cancelled=False):
+        self.drain_releases(limit=self._bounds.max_pending_events)
+        with self._lock:
+            if self._borrows or self._allocations or any(e.sending for e in self._buffers.values()):
+                _fail('UNKNOWN_EFFECT', 'transport still owns borrowed views or active transfers')
+            if self._buffers and not cancelled:
+                _fail('UNKNOWN_EFFECT', 'producer bodies still await original release')
+            # Cancellation is not shared/local reader exit proof.
+            if any(e.readers for e in self._buffers.values()):
+                _fail('UNKNOWN_EFFECT', 'producer readers have not confirmed release')
+            self._stopping.set()
+        for key in tuple(self._buffers): self.release(key)
+        deadline = _deadline(self._bounds.timeout_ms)
+        for sock in tuple(self._active):
+            try: sock.shutdown(socket.SHUT_RDWR)
+            except OSError: pass
+        for thread in (self._thread, *self._threads):
+            if thread is not None: thread.join(timeout=_remaining(deadline))
+        if any(t is not None and t.is_alive() for t in (self._thread, *self._threads)):
+            _fail('UNKNOWN_EFFECT', 'transport I/O did not physically exit')
+        for sock, grant, _ in self._outgoing.values():
+            sock.close(); grant.__exit__(None, None, None)
+        self._outgoing.clear()
+        self._close_listeners()
+        if self.endpoint is not None:
+            with _REGISTRY_LOCK: _REGISTRY.pop(self.endpoint.identity, None)
+
+    def _connection(self, address, *, unix, deadline):
+        key = (unix, address)
+        previous = self._outgoing.pop(key, None)
+        if previous is not None:
+            sock, grant, stamp = previous
+            readable, _, _ = select.select((sock,), (), (), 0)
+            if time.monotonic() - stamp < .015 and not readable:
+                sock.settimeout(_remaining(deadline))
+                return key, sock, grant
+            sock.close(); grant.__exit__(None, None, None)
+        while len(self._outgoing) >= 4:
+            _, (sock, grant, _) = self._outgoing.popitem(last=False)
+            sock.close(); grant.__exit__(None, None, None)
+        grant = self._new_grant()
+        sock = socket.socket(socket.AF_UNIX if unix else socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(_remaining(deadline)); sock.connect(address)
+            if not unix: sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            return key, sock, grant
+        except BaseException:
+            sock.close(); grant.__exit__(None, None, None)
+            raise
+
+    def _fetch(self, locator, *, carrier, deadline, probe=False):
+        """Read immutable bytes/descriptors; the caller installs one borrow."""
+        producer = endpoint_from_document(locator['producer'])
+        if not probe: self._authorize(producer, shared=carrier == 'shm')
+        address = locator['local' if carrier in ('shm', 'probe') else 'tcp']
+        target = address['path'] if carrier in ('shm', 'probe') else (address['host'], address['port'])
+        # The original fixed I/O lane serializes requests on a pooled socket.
+        with self._network_lock:
+            key, sock, grant = self._connection(target, unix=carrier in ('shm', 'probe'), deadline=deadline)
+            try:
+                request = _json(dict(token=address['token'], reader=endpoint_document(self.endpoint),
+                                     key=locator['key'], carrier=carrier))
+                if len(request) > min(self._bounds.max_control_bytes, 8192):
+                    _fail('BUDGET_EXCEEDED', 'peer request exceeds control budget')
+                sock.sendall(struct.pack('!I', len(request)))
+                sock.sendall(request)
+                if carrier in ('shm', 'probe'):
+                    result = self._receive_fd(sock, locator)
+                else:
+                    size = struct.unpack('!Q', _read(sock, 8))[0]
+                    if size != locator['body_bytes']:
+                        _fail('CORRUPT_ARTIFACT', 'peer body differs from declared size')
+                    with self._lock: self._reserve_bytes(size + 256)
+                    body = _read(sock, size)
+                    lengths = (size,) if locator['layout'] is None else tuple(b['length'] for b in locator['layout']['buffers'])
+                    offsets, pos = [], 0
+                    for length in lengths: offsets.append(pos); pos += length
+                    views = tuple(memoryview(body)[offset:offset + length].toreadonly() for offset, length in zip(offsets, lengths))
+                    if _hash(locator['layout'], views) != locator['sha256']:
+                        _fail('CORRUPT_ARTIFACT', 'peer body checksum differs from locator')
+                    result = body, views, lambda: None, size + 256
+                self._outgoing[key] = sock, grant, time.monotonic()
+                return result
+            except BaseException:
+                sock.close(); grant.__exit__(None, None, None)
+                raise
+
+    def _receive_fd(self, sock, locator):
+        grant = self._new_grant()
+        descriptors, mapping = [], None
+        try:
+            header, ancillary, flags, _ = sock.recvmsg(4, socket.CMSG_SPACE(4 * 4))
+            for level, kind, data in ancillary:
+                if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                    values = array.array('i')
+                    values.frombytes(data[:len(data) - len(data) % values.itemsize])
+                    descriptors.extend(values)
+            if flags & socket.MSG_CTRUNC or len(descriptors) != 1:
+                _fail('CORRUPT_ARTIFACT', 'shared transport requires exactly one sealed descriptor')
+            if len(header) < 4: header += _read(sock, 4 - len(header))
+            size = struct.unpack('!I', header)[0]
+            if size > min(self._bounds.max_control_bytes, 65536):
+                _fail('BUDGET_EXCEEDED', 'shared layout envelope exceeds control budget')
+            observed = json.loads(_read(sock, size))
+            lengths = ((locator['body_bytes'],) if locator['layout'] is None
+                       else tuple(b['length'] for b in locator['layout']['buffers']))
+            offsets, expected_size = _packing(locator['layout'], lengths)
+            if observed != dict(bytes=expected_size, offsets=list(offsets)):
+                _fail('CORRUPT_ARTIFACT', 'shared mapping envelope differs from layout')
+            fd = descriptors[0]
+            os.set_inheritable(fd, False)
+            if os.fstat(fd).st_size != expected_size or fcntl.fcntl(fd, _GET_SEALS) & _SEALS != _SEALS:
+                _fail('CORRUPT_ARTIFACT', 'shared mapping is not immutable and exact size')
+            with self._lock: self._reserve_bytes(expected_size + 256)
+            mapping = mmap.mmap(fd, expected_size, flags=mmap.MAP_PRIVATE, prot=mmap.PROT_READ)
+            views = tuple(memoryview(mapping)[offset:offset + length] for offset, length in zip(offsets, lengths))
+            if _hash(locator['layout'], views) != locator['sha256']:
+                views = ()
+                _fail('CORRUPT_ARTIFACT', 'shared mapping checksum differs from locator')
+            def cleanup():
+                mapping.close()
+                os.close(fd)
+                grant.__exit__(None, None, None)
+            return mapping, views, cleanup, expected_size + 256
+        except BaseException:
+            if mapping is not None: mapping.close()
+            for fd in descriptors: os.close(fd)
+            grant.__exit__(None, None, None)
+            raise
+
+    def _export_shared(self, key, *, reader, deadline_ms):
+        _deadline(deadline_ms)
+        with self._lock:
+            self._authorize(reader, shared=True)
+            entry = self._buffers.get(key)
+            if entry is None or entry.retiring or entry.fd is None:
+                _fail('FENCED', 'shared body is not available')
+            # Only the bounded socket handler sends rights and owns sending;
+            # this projection is intentionally not a new descriptor duplicate.
+            return (entry.fd,), dict(bytes=entry.packed_size, offsets=entry.offsets)
+
+    def prepare_shared_probe(self, reader, *, operation_id, deadline_ms):
+        _deadline(deadline_ms)
+        if type(reader) is not TransportEndpoint or self.endpoint is None:
+            _fail('INVALID_CONTRACT', 'probe requires two observed endpoints')
+        with self._lock:
+            previous = self._probes.get(operation_id)
+            if previous is not None:
+                if endpoint_from_document(previous['reader']) != reader:
+                    _fail('FENCED', 'probe operation belongs to another reader')
+                return previous
+            if len(self._probes) >= self._bounds.max_pending_events:
+                _fail('CAPACITY_PENDING', 'probe window is full')
+            if self._unix is None:
+                _fail('INVALID_CONTRACT', 'producer has no descriptor endpoint')
+            body = secrets.token_bytes(32)
+            entry = _Stored(body, 'record_frames', None, (memoryview(body),), 288, 0, 0,
+                            ('shm',), hashlib.sha256(body).hexdigest(), probe_reader=reader.identity)
+            self._reserve_bytes(entry.charge)
+            self._make_shared(entry)
+            key = secrets.token_hex(16)
+            self._buffers[key] = entry
+            descriptor = dict(schema='demiflow.transport_probe.v1', operation_id=operation_id,
+                producer=endpoint_document(self.endpoint), reader=endpoint_document(reader), key=key,
+                local=dict(path=self._unix, token=self._token), bytes=32, sha256=entry.digest)
+            validate_probe_descriptor(descriptor)
+            self._probes[operation_id] = descriptor
+            return descriptor
+
+    def check_shared_probe(self, producer, descriptor, *, deadline_ms):
+        validate_probe_descriptor(descriptor)
+        if (endpoint_from_document(descriptor['producer']) != producer
+                or endpoint_from_document(descriptor['reader']) != self.endpoint):
+            _fail('FENCED', 'probe endpoints differ from actual receiver')
+        if not hasattr(socket.socket, 'recvmsg'):
+            return False
+        locator = dict(descriptor, body_bytes=32, layout=None)
+        body, views, cleanup, _ = self._fetch(locator, carrier='probe', deadline=_deadline(deadline_ms), probe=True)
+        # Receipt proves FD, seals, readonly mapping and exact nonce; cleanup
+        # precedes successful reply and never silently becomes False.
+        views = (); body = None
+        cleanup()
+        return True
+
+    def finish_shared_probe(self, operation_id, *, deadline_ms):
+        _deadline(deadline_ms)
+        with self._lock:
+            descriptor = self._probes.get(operation_id)
+            if descriptor is None: return None
+        self.release(descriptor['key'])
+        with self._lock: self._probes.pop(operation_id, None)
+        return None
+
+    def allocate_output(self, size_bytes, *, alignment=64, shared=False, deadline_ms):
+        _deadline(deadline_ms)
+        return WritableOutput(self, size_bytes, alignment=alignment, shared=shared)
+
+
+class WritableOutput:
+    """A producer-owned buffer under the original instance budget, before seal."""
+    def __init__(self, transport, size, *, alignment, shared):
+        if (type(size) is not int or size <= 0 or type(alignment) is not int or alignment <= 0
+                or alignment > 4096 or alignment & (alignment - 1) or type(shared) is not bool):
+            _fail('INVALID_CONTRACT', 'output allocation requires bounded size/alignment')
+        self._transport, self._size = transport, size
+        self._key = secrets.token_hex(16)
+        self._grant = self._fd = self._mapping = None
+        self._body = None
+        self._sealed = False
+        with transport._lock:
+            transport._reserve_bytes(size)
+            if len(transport._allocations) >= transport._bounds.max_pending_events:
+                _fail('CAPACITY_PENDING', 'output allocation window exhausted')
+            transport._allocations[self._key] = size
+        try:
+            if shared:
+                self._grant = transport._new_grant()
+                self._fd = _memfd('demiflow-output')
+                os.ftruncate(self._fd, size)
+                self._mapping = mmap.mmap(self._fd, size, access=mmap.ACCESS_WRITE)
+                self._body = self._mapping
+            else:
+                self._body = bytearray(size)
+            self.buffer = memoryview(self._body)
+        except BaseException:
+            self.close(); raise
+
+    def seal(self, layout):
+        if self._sealed: _fail('INVALID_CONTRACT', 'output already sealed')
+        self.buffer.release()
+        self.buffer = None
+        if self._fd is not None:
+            # Outstanding writable child views cause BufferError: keep the
+            # original allocation responsibility, never publish mutable bytes.
+            self._mapping.close()
+            self._mapping = None
+            fcntl.fcntl(self._fd, _ADD_SEALS, _SEALS)
+            self._mapping = mmap.mmap(self._fd, self._size, flags=mmap.MAP_PRIVATE, prot=mmap.PROT_READ)
+            self._body = self._mapping
+        else:
+            self._body = bytes(self._body)
+        views = (memoryview(self._body),)
+        validate_buffer_layout(layout, views, bounds=self._transport._bounds, allow_unbound=True)
+        self._sealed = True
+        return BufferBlock(layout, views, self, self._size)
 
     def close(self):
-        self._stopping.set()
-        self._server.shutdown()
-        self._accept_stopped.set()
-        self._server.server_close()
-        with self._lock:
-            active = tuple(self._active)
-        for request in active:
-            try:
-                request.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-        deadline = time.monotonic() + self._bounds.timeout_ms / 1000
-        for thread in (self._thread, *self._threads):
-            thread.join(timeout=max(0, deadline - time.monotonic()))
-        if any(thread.is_alive() for thread in (self._thread, *self._threads)):
-            raise DataflowError('DEADLINE_EXCEEDED', 'peer sender still owns its buffers and descriptors')
-        with self._lock:
-            self._buffers.clear()
-            self._bytes = 0
-        if self._file_grant is not None:
-            self._file_grant.__exit__(None, None, None)
-            self._file_grant = None
+        if getattr(self, 'buffer', None) is not None:
+            self.buffer.release(); self.buffer = None
+        self._body = None
+        if self._mapping is not None:
+            self._mapping.close(); self._mapping = None
+        if self._fd is not None: os.close(self._fd); self._fd = None
+        if self._grant is not None:
+            self._grant.__exit__(None, None, None); self._grant = None
+        with self._transport._lock:
+            self._transport._allocations.pop(self._key, None)
 
 
-def read_peer(locator, *, bounds):
-    frames = read_peer_many((locator,), bounds=bounds)
+def read_peer(locator, *, bounds, receiver, transport, deadline_ms, on_released):
+    producer = validate_peer_locator(locator)
+    if receiver != transport.endpoint:
+        _fail('FENCED', 'read does not belong to bound receiver')
+    deadline = _deadline(deadline_ms)
+    transport._authorize(producer)
+    with transport._lock:
+        shared = transport._peers[producer.identity][1]
+    carrier = select_transport(mode='memory_incremental', producer=producer, consumer=receiver,
+        format=locator['format'], size_bytes=locator['bytes'], offers=locator['offers'],
+        direct_ready=False, independent_progress=True, shared_allowed=shared,
+        shared_budget_fits=True, tcp_budget_fits=True, shm_min_bytes=transport._shared_min_bytes)
+    if carrier == 'local_channel':
+        with _REGISTRY_LOCK: sender = _REGISTRY.get(producer.identity)
+        if sender is None: _fail('FENCED', 'original local sender is absent')
+        borrowed = sender.acquire(locator['key'], reader=receiver, deadline_ms=deadline_ms)
+        borrowed.bind_release(on_released)
+        return borrowed
+    if carrier not in ('tcp', 'shm'):
+        _fail('CAPACITY_PENDING', 'no mutually prepared transport is available')
+    # Reserve from actual bytes before the network allocation/mapping. Native
+    # data stays native; encoded frame decode gets its own original row grant.
+    metadata = 0 if locator['layout'] is None else 3 * len(layout_bytes(locator['layout']))
+    with transport._lock: transport._reserve_bytes(locator['body_bytes'] + metadata + 256)
+    body, views, cleanup, charge = transport._fetch(locator, carrier=carrier, deadline=deadline)
     try:
-        return next(frames)
-    finally:
-        frames.close()
+        return transport._borrow(producer, body=body, format=locator['format'], layout=locator['layout'],
+            views=views, charge=charge + metadata, callback=on_released, cleanup=cleanup)
+    except BaseException:
+        views = (); body = None
+        cleanup()
+        raise
 
 
-def read_peer_many(locators, *, bounds):
-    """Fetch a bounded existing credit window over one short-lived connection.
-
-    Each frame retains its own locator size/hash and original ACK. No business
-    row is combined, reordered, persisted or acknowledged by this transport.
-    """
+def read_peer_many(locators, *, bounds, receiver, transport, deadline_ms, release_callbacks):
     if not isinstance(locators, (tuple, list)) or not 1 <= len(locators) <= MAX_PEER_BATCH:
-        raise DataflowError('BUDGET_EXCEEDED', 'peer transport batch exceeds its record bound')
-    first = locators[0]
-    endpoint = (first['host'], first['port'], first['token'])
-    for locator in locators:
-        size = locator['bytes']
-        if type(size) is not int or size < 0 or size > document_limit(bounds):
-            raise DataflowError('BUDGET_EXCEEDED', 'peer document exceeds frame byte bound')
-        admit_receive(size, bounds)
-        if (locator['host'], locator['port'], locator['token']) != endpoint:
-            raise DataflowError('INVALID_CONTRACT', 'peer transport batch crosses producer authority')
-    request = json.dumps({'key': first['key'], 'token': first['token']} if len(locators) == 1
-        else {'keys': [item['key'] for item in locators], 'token': first['token']}).encode()
-    if len(request) > 2048:
-        raise DataflowError('BUDGET_EXCEEDED', 'peer transport request exceeds control bound')
-    with socket.create_connection(endpoint[:2], timeout=bounds.timeout_ms / 1000) as sock:
-        sock.sendall(struct.pack('!I', len(request)) + request)
-        for locator in locators:
-            # The suspended generator must not retain the yielded raw row
-            # across the consumer's next kernel poll or slow business callback.
-            yield _read_peer_frame(sock, locator, chunk_bytes=peer_chunk_bytes(bounds))
+        _fail('BUDGET_EXCEEDED', 'peer read window exceeds original bound')
+    if len(release_callbacks) != len(locators):
+        _fail('INVALID_CONTRACT', 'peer callbacks differ from read window')
+    for locator, callback in zip(locators, release_callbacks):
+        yield read_peer(locator, bounds=bounds, receiver=receiver, transport=transport,
+                        deadline_ms=deadline_ms, on_released=callback)
 
 
-def _read_peer_frame(sock, locator, *, chunk_bytes=65536):
-    observed = struct.unpack('!Q', _read(sock, 8))[0]
-    if observed != locator['bytes']:
-        raise DataflowError('CORRUPT_ARTIFACT', 'peer frame size differs from locator')
-    data = _read(sock, observed, chunk_bytes=chunk_bytes)
-    if hashlib.sha256(data).hexdigest() != locator['sha256']:
-        raise DataflowError('CORRUPT_ARTIFACT', 'peer frame checksum differs from locator')
-    return data
+def deliver_local(payload, *, producer, receiver, deadline_ms, direct=True):
+    """Original registered delivery: direct acceptance or the original queue."""
+    from ..contracts.transport import transfer_from_document
+    block = transfer_from_document(payload['block'])
+    if block.peer is None or endpoint_from_document(block.peer['producer']) != producer.endpoint:
+        _fail('FENCED', 'direct transfer is not owned by original producer')
+    producer._authorize(receiver, shared=True)
+    with _REGISTRY_LOCK: target = _REGISTRY.get(receiver.identity)
+    if target is None: _fail('FENCED', 'observed local receiver is absent')
+    callback = None if target._local_receiver is None else target._local_receiver()
+    if direct and callback is not None and 'local_ref' in block.peer['offers']:
+        borrowed = producer.acquire(block.peer['key'], reader=receiver, deadline_ms=deadline_ms)
+        try:
+            accepted = callback(payload, borrowed)
+            if type(accepted) is not bool: _fail('INVALID_CONTRACT', 'direct receiver must return acceptance')
+            if accepted: return True
+        except BaseException:
+            borrowed.close(); target.drain_releases()
+            raise
+        borrowed.close(); target.drain_releases()
+    enqueue = None if target._local_enqueue is None else target._local_enqueue()
+    if enqueue is None: _fail('FENCED', 'local receiver has no original work queue')
+    enqueue(payload)
+    return False
