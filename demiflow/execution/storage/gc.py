@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import stat
+from sys import getsizeof
 import time
 
 from ..contracts.dataflow import ArtifactRef, WORK_COMPLETION_MEDIA
@@ -158,30 +159,46 @@ _RECORD_FIELDS = {'v', 'sp', 'eb', 'p', 'r'}
 _FRAME_FIELDS = {'record_id', 'sequence', 'document'}
 
 
+class _TraceBudget(UnprovenGC):
+    def __init__(self, message, *, code='BUDGET_EXCEEDED'):
+        super().__init__(message)
+        self.code = code
+
+
 class _Trace:
-    def __init__(self, journal, bounds, *, deadline=None):
+    def __init__(self, journal, bounds, *, deadline=None, typed_roots=False):
         self.journal, self.bounds = journal, bounds
-        self.maximum = min(journal.recovery_identity()['limits']['max_artifacts'],
-                           max(1, min(bounds.max_state_bytes, bounds.max_resident_bytes // 16) // 2048))
+        self._typed_roots = typed_roots
+        self.maximum = journal.recovery_identity()['limits']['max_artifacts']
+        self._metadata_limit = min(bounds.max_state_bytes, bounds.max_resident_bytes // 16)
+        if not typed_roots:
+            self.maximum = min(self.maximum, max(1, self._metadata_limit // 2048))
         self.refs, self.pending, self.states = {}, [], set()
         self.sizes = {}
+        self._strings = {}
+        self._entry_bytes = 0
         self.steps, self.bytes = 0, 0
         self.deadline = deadline if deadline is not None else time.monotonic() + min(5, bounds.timeout_ms / 1000)
 
     def check(self, size=0):
         self.steps += 1
         self.bytes += size
-        if (self.steps > self.maximum * 256 or self.bytes > self.bounds.max_spill_bytes
-                or time.monotonic() > self.deadline):
-            raise UnprovenGC('Complete root trace exceeds scan budget')
+        if time.monotonic() > self.deadline:
+            raise _TraceBudget('Complete root trace exceeded its original deadline', code='DEADLINE_EXCEEDED')
+        if self.steps > self.maximum * 256 or self.bytes > self.bounds.max_spill_bytes:
+            raise _TraceBudget('Complete root trace exceeds scan budget')
 
     def decode(self, raw):
+        self._admit_decode(raw)
+        return json.loads(raw)
+
+    def _admit_decode(self, raw):
         # Bound Python container/string amplification *before* json.loads.
         # This is collector metadata, not the business row/batch admission.
         maximum = self.bounds.max_resident_bytes // 4
         estimate = 8 * len(raw)
         if estimate > maximum:
-            raise UnprovenGC('JSON carrier exceeds collector decode workspace')
+            raise _TraceBudget('JSON carrier exceeds collector decode workspace')
         depth_limit = min(64, self.bounds.max_depth)
         if type(raw) is bytes and len(raw) <= 65536:
             # Counting punctuation inside strings only overestimates the old
@@ -193,7 +210,7 @@ class _Trace:
             if openings <= depth_limit and estimate + 256 * punctuation <= maximum:
                 if raw:
                     self.check()  # Same scan step/deadline as a short carrier.
-                return json.loads(raw)
+                return
         quoted = escaped = False
         depth = 0
         for index, byte in enumerate(raw):
@@ -213,16 +230,18 @@ class _Trace:
             elif byte in (93,125):
                 depth -= 1
             if estimate > maximum or depth > depth_limit:
-                raise UnprovenGC('JSON structure exceeds collector decode workspace')
+                raise _TraceBudget('JSON structure exceeds collector decode workspace')
             if index % 65536 == 0:
                 self.check()
-        return json.loads(raw)
 
     def add(self, value):
         ref = value if type(value) is ArtifactRef else ArtifactRef(**value)
         key = (ref.store_id, ref.key, ref.media_type)
         if ref.key != ref.digest:
             raise UnprovenGC('Unrecognized artifact key domain')
+        if self._typed_roots:
+            self._add_typed_member(ref, key)
+            return
         if self.sizes.setdefault((ref.store_id, ref.digest), ref.size_bytes) != ref.size_bytes:
             raise UnprovenGC('Artifact references disagree on content size')
         if key not in self.refs:
@@ -230,6 +249,49 @@ class _Trace:
                 raise UnprovenGC('Complete root trace exceeds reference budget')
             self.refs[key] = ref
             self.pending.append(ref)
+
+    def _container_bytes(self):
+        return tuple(map(getsizeof, (self.refs, self.sizes, self.pending, self.states, self._strings)))
+
+    def _check_metadata(self, previous):
+        current = self._container_bytes()
+        # Insertion can allocate the new table before discarding the old one.
+        resize_peak = max((old for old, new in zip(previous, current) if new > old), default=0)
+        output = getsizeof(()) + len(self.refs) * (getsizeof((None,)) - getsizeof(()))
+        if self._entry_bytes + sum(current) + max(resize_peak, output) > self._metadata_limit:
+            raise _TraceBudget('Typed closure exceeds its retained metadata workspace')
+
+    def _canonical_string(self, value):
+        previous = self._strings.get(value)
+        if previous is not None:
+            return previous
+        self._strings[value] = value
+        self._entry_bytes += getsizeof(value)
+        return value
+
+    def _add_typed_member(self, ref, key):
+        content = (ref.store_id, ref.digest)
+        known = self.sizes.get(content)
+        if known is not None and known != ref.size_bytes:
+            raise UnprovenGC('Artifact references disagree on content size')
+        if key in self.refs:
+            return
+        if len(self.refs) >= self.maximum:
+            raise _TraceBudget('Typed closure exceeds the original artifact limit')
+        previous = self._container_bytes()
+        store = self._canonical_string(ref.store_id)
+        digest = self._canonical_string(ref.digest)
+        media = self._canonical_string(ref.media_type)
+        saved = ArtifactRef(digest, ref.size_bytes if known is None else known, store, digest, media)
+        domain = (store, digest, media)
+        self.refs[domain] = saved
+        self.pending.append(saved)
+        self._entry_bytes += getsizeof(domain) + getsizeof(saved) + getsizeof(saved.__dict__)
+        if known is None:
+            content = (store, digest)
+            self.sizes[content] = ref.size_bytes
+            self._entry_bytes += getsizeof(content) + getsizeof(ref.size_bytes)
+        self._check_metadata(previous)
 
     def record(self, value, store_id):
         from demiflow.execution.contracts.record_codec import record_dependency_refs
@@ -241,8 +303,10 @@ class _Trace:
         position = value['sp']
         if type(position) is dict and 'queue_delivery_ref' in position:
             raw = position['queue_delivery_ref']
-            if type(raw) is not str or len(raw) > self.bounds.max_control_bytes:
-                raise UnprovenGC('Legacy queue delivery reference exceeds its bound')
+            if type(raw) is not str:
+                raise UnprovenGC('Legacy queue delivery reference has an unknown shape')
+            if len(raw) > self.bounds.max_control_bytes:
+                raise _TraceBudget('Legacy queue delivery reference exceeds its bound')
             legacy = self.decode(raw.encode())
             if type(legacy) is not dict or set(legacy) != _REF_FIELDS:
                 raise UnprovenGC('Legacy queue delivery reference has an unknown shape')
@@ -281,8 +345,13 @@ class _Trace:
                     raise UnprovenGC('Unrecognized state carrier')
                 if path not in self.states:
                     if len(self.states) >= self.maximum:
-                        raise UnprovenGC('State carriers exceed trace budget')
-                    self.states.add(path)
+                        raise _TraceBudget('State carriers exceed trace budget')
+                    if self._typed_roots:
+                        previous = self._container_bytes()
+                        self.states.add(self._canonical_string(path))
+                        self._check_metadata(previous)
+                    else:
+                        self.states.add(path)
                     from demiflow.execution.storage.artifact_manifest import _read
                     raw = _read(self.journal.directory / path,
                                 min(self.bounds.max_state_bytes,self.bounds.max_resident_bytes//32),
@@ -334,13 +403,14 @@ class _Trace:
     def read_control_material(self, store, ref):
         maximum = min(self.bounds.max_control_bytes, self.bounds.max_resident_bytes // 32)
         if ref.size_bytes > maximum:
-            raise UnprovenGC('Control material exceeds the typed closure decode bound')
+            raise _TraceBudget('Control material exceeds the typed closure decode bound')
         raw = b''.join(store.read(ref, max_bytes=max(1, maximum)))
         self.check(len(raw))
         return raw
 
     def work_completion(self, raw):
         from ..contracts.dataflow_codec import decode_wire
+        self._admit_decode(raw)
         work = decode_wire(raw, type_name='WorkCompletion', bounds=self.bounds)
         for cursor in work.sources:
             if cursor.lease_ref is not None:
@@ -406,7 +476,7 @@ class _Trace:
                         line = pending[offset:end]
                         offset = end + 1
                         if len(line) > min(self.bounds.max_batch_bytes,self.bounds.max_resident_bytes//16):
-                            raise UnprovenGC('Record carrier exceeds line bound')
+                            raise _TraceBudget('Record carrier exceeds line bound')
                         if line:
                             decoded = self.decode(line)
                             if media == MATERIAL_RECORDS_MEDIA:
@@ -415,7 +485,7 @@ class _Trace:
                                 self.value(decoded, store_id=ref.store_id)
                     pending = pending[offset:]
                     if len(pending) > min(self.bounds.max_batch_bytes,self.bounds.max_resident_bytes//16):
-                        raise UnprovenGC('Record carrier exceeds line bound')
+                        raise _TraceBudget('Record carrier exceeds line bound')
                 if pending:
                     if media == MATERIAL_RECORDS_MEDIA:
                         raise UnprovenGC('Material record carrier ends with an incomplete frame')
@@ -427,7 +497,7 @@ class _Trace:
                               self.bounds.max_batch_bytes)
                 maximum = min(maximum, self.bounds.max_resident_bytes // 32)
                 if ref.size_bytes > maximum:
-                    raise UnprovenGC('Structured carrier exceeds decode bound')
+                    raise _TraceBudget('Structured carrier exceeds decode bound')
                 raw = b''.join(store.read(ref, max_bytes=max(1, maximum)))
                 self.check(len(raw))
                 decoded = self.decode(raw)
@@ -439,7 +509,8 @@ class _Trace:
                 self.value(decoded, store_id=ref.store_id)
             else:
                 raise UnprovenGC('Unknown artifact carrier: ' + media)
-        return {(ref.store_id, ref.digest) for ref in self.refs.values()}
+        if not self._typed_roots:
+            return {(ref.store_id, ref.digest) for ref in self.refs.values()}
 
 
 def material_closure_members(run, bounds, roots):
@@ -454,10 +525,16 @@ def material_closure_members(run, bounds, roots):
     remaining = min(run.deadline - time.time(), run.limits['timeout_s'] - (now - run.started),
                     bounds.timeout_ms / 1000)
     try:
-        trace = _Trace(run.journal, bounds, deadline=now + remaining)
+        trace = _Trace(run.journal, bounds, deadline=now + remaining, typed_roots=True)
         trace.walk(roots=chain((first,), roots))
         return tuple(trace.refs.values())
-    except (UnprovenGC, OSError, ValueError, DataflowError) as exc:
+    except _TraceBudget as exc:
+        raise DataflowError(exc.code, str(exc)) from exc
+    except DataflowError as exc:
+        if exc.code in {'BUDGET_EXCEEDED', 'DEADLINE_EXCEEDED'}:
+            raise
+        raise DataflowError('CORRUPT_ARTIFACT', 'Cannot verify the original record material closure') from exc
+    except (UnprovenGC, OSError, ValueError) as exc:
         raise DataflowError('CORRUPT_ARTIFACT', 'Cannot verify the original record material closure') from exc
 
 

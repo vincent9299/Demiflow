@@ -1,5 +1,6 @@
 """Collector decode admission must hold before any Python JSON expansion."""
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -70,3 +71,23 @@ def test_invalid_short_json_remains_invalid(raw):
     reader, _ = trace()
     with pytest.raises(ValueError):
         reader.decode(raw)
+
+
+def test_typed_closure_accounts_actual_members_and_reports_exhaustion_as_budget(tmp_path):
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.execution.storage.gc import material_closure_members
+    from test_runtime_v3_artifact_accounting import store_fixture
+    from test_runtime_v3_published_gc import put
+
+    with store_fixture(tmp_path) as (run, store, _):
+        refs = tuple(put(store, f'leaf-{index}'.encode()) for index in range(40))
+        bounds = replace(store._bounds, max_state_bytes=64 * 1024)
+        assert material_closure_members(run, bounds, refs + refs) == refs
+        with pytest.raises(DataflowError, match='retained metadata workspace') as exhausted:
+            material_closure_members(run, replace(bounds, max_state_bytes=2048), refs)
+        assert exhausted.value.code == 'BUDGET_EXCEEDED'
+
+        missing = replace(refs[0], digest='a' * 64, key='a' * 64)
+        with pytest.raises(DataflowError) as invalid:
+            material_closure_members(run, bounds, (missing,))
+        assert invalid.value.code == 'CORRUPT_ARTIFACT'
