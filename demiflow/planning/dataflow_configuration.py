@@ -148,14 +148,19 @@ PREDICTION_KEYS = {key.name: key for key in (
 COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     *PREDICTION_KEYS.values(),
     _key('resource_budget', 'lowering', _mapping, 'sealed cumulative sender admission'),
+    _key('request_policy_ref', 'lowering', _text, 'declared request policy of the authenticated sender occurrence'),
     _key('material_output', 'lowering', _true, 'trusted adapter emits the common material sidecar'),
     _key('occurrence_id', 'capture', _text, 'the occurrence this kernel was captured as; equals the node identity'),
+    _key('execution_contract', 'lowering', _mapping, 'sealed operator execution capabilities'),
+    _key('ordered_output', 'lowering', _flag, 'original output ordering commitment'),
+    _key('binding_adapter', 'lowering', _mapping, 'trusted operator adapter identity and version'),
     _key('program', 'capture', _text, 'the occurrence whose sealed program this transform runs; equals the node identity'),
     _key('reducer_program', 'capture', _text, 'the occurrence whose sealed reducer a reduce node folds with'),
     _key('bulk_key_hydration', 'capture', _true, 'hydrate ordered surviving Lance row IDs in bounded batches'),
     _key('lance_key_source', 'capture', _text, 'the key-only source occurrence an exclude_keys node reads its left side from'),
     _key('payload_columns', 'capture', _sequence, 'the columns the excluded side originally selected'),
     _key('default_batch_size', 'capture', _count, 'map_batches batch size taken from the executor when none is declared; rows'),
+    _key('batch_size', 'capture', _count, 'fixed write batch size taken from the executor; rows'),
     _key('task_load_bytes', 'seal', _count, 'peak input buffer bytes for private task program loading'),
     _key('task_batch_rows', 'capture', _count, 'rows per task of a task-scoped kernel; from the executor, else 8192'),
     _key('task_group', 'capture', _text, 'the task group a kernel runs in; a kernel either starts one or joins its producer'),
@@ -175,7 +180,7 @@ COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     _key('integer_aggregate_blocks', 'budget', _flag, 'allow the sealed builtin reducer to combine exact integer rows'),
     _key('aggregate_batch_rows', 'capture', _count, 'largest integer fold block permitted by the captured input batch ceilings'),
     _key('terminal_memory', 'budget', _terminal_memory, 'terminal index and payload windows, or one bounded workspace; bytes'),
-    _key('completion_barrier', 'lowering', lambda value: value == 'authenticated_finite_input',
+    _key('completion_barrier', 'lowering', lambda value: value in ('authenticated_finite_input', 'ordered_fixed_write'),
          'the effect requires an authenticated complete finite input'),
     _key('target_kind', 'lowering', _text, 'the passive native target carrier'),
     _key('publication_workspace', 'budget', _publication, 'resident window of a native publication; bytes'),
@@ -294,10 +299,13 @@ def _admitted(node) -> frozenset | None:
     kind = node.kernel.kind
     if node.kind == 'terminal':
         return TERMINAL_KEYS | {'occurrence_id', 'codec_min_bytes', 'publication_min_bytes'} | ({'sink_id'} if kind == 'fixed_dataset' else set())
+    contract = {'execution_contract', 'ordered_output', 'binding_adapter'}
     if node.kind in ('source', 'relational'):
         keys = SOURCE_KEYS.get(kind)
-        return None if keys is None else keys | {'occurrence_id', SCHEMA_KEY, 'graph_observe', 'codec_min_bytes'}
+        return None if keys is None else (keys | {'occurrence_id', SCHEMA_KEY, 'graph_observe', 'codec_min_bytes'}
+                                         | (contract if node.kind == 'relational' else set()))
     common = {'occurrence_id', 'program', 'codec_min_bytes', 'call_input_min_bytes', 'call_output_min_bytes'} | GRAPH_MARKS | SHARED_KEYS
+    common |= contract
     if kind in MODEL_KEYS:
         return MODEL_KEYS[kind] | common
     declared = declared_fields(kind)
@@ -308,6 +316,8 @@ def _admitted(node) -> frozenset | None:
         keys |= STREAM_KEYS
     if _has_field(kind, 'callable'):
         keys |= VARIANT_KEYS
+    if kind == 'AsyncMapOp' and node.kernel.configuration.get('material_output') is True:
+        keys |= {'resource_budget', 'material_output', 'request_policy_ref'}
     if kind == 'MapBatchesOp':
         keys |= {'default_batch_size', *PREDICTION_KEYS}
     if kind == 'SortOp':
@@ -315,7 +325,7 @@ def _admitted(node) -> frozenset | None:
     if kind == 'AggregateOp':
         keys |= {'aggregate_names', 'integer_aggregate_blocks', 'aggregate_batch_rows'}
     if kind == 'WriteOp':
-        keys |= {'completion_barrier', 'target_kind', 'publication_workspace'}
+        keys |= {'completion_barrier', 'target_kind', 'publication_workspace', 'batch_size'}
     if kind == 'RandomShuffleOp':
         keys |= {'shuffle_order_version'}
     if kind in TASK_KINDS:

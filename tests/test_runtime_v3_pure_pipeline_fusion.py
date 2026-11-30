@@ -36,11 +36,16 @@ def test_automatic_linear_fusion_preserves_all_original_admission_boundaries(cha
     graph,stages,policy,bounds=compiled(dataset=simple())
     hosts=HOSTS
     if change in ('state','effect','streaming','timer'):
+        from demiflow.execution.contracts.dataflow import thaw_json
         nodes=list(graph.nodes);node=nodes[1];kernel=node.kernel
-        if change=='state':kernel=replace(kernel,state='auto_json')
-        if change=='effect':kernel=replace(kernel,effect='journaled')
+        config = thaw_json(kernel.configuration)
+        if change=='state':
+            config['execution_contract'].update(state_ownership='semantic_owner',
+                instance_scope='shared_owner', snapshot_mode='quiescent')
+            kernel=replace(kernel,state='auto_json',configuration=config)
+        if change=='effect':kernel=replace(kernel,effect='committing',configuration=config)
         if change in ('streaming','timer'):
-            kernel=replace(kernel,configuration={**dict(kernel.configuration),
+            kernel=replace(kernel,configuration={**config,
                 ('streaming_map' if change=='streaming' else 'flush_interval'):True if change=='streaming' else .01})
         nodes[1]=replace(node,kernel=kernel);graph=replace(graph,nodes=tuple(nodes))
     if change in ('gpu','isolation','partition'):

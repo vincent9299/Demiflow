@@ -269,7 +269,10 @@ def compile_write(operation, *, program_ref, bounds):
     from .dataflow_budget import payload_workspace
 
     config = graph_write_configuration(operation)
-    config['completion_barrier'] = 'authenticated_finite_input'
+    batch = operation.commit_scope == 'batch'
+    config['completion_barrier'] = 'ordered_fixed_write' if batch else 'authenticated_finite_input'
+    if batch:
+        config['batch_size'] = 256
     resident = payload_workspace(bounds) + bounds.max_batch_bytes
     if config['target_kind'] == 'lance_schema_merge':
         from demiflow.lance.schema_merge import SCHEMA_MERGE_RSS
@@ -281,9 +284,17 @@ def compile_write(operation, *, program_ref, bounds):
     config[FIELD] = {'schema': PHASE_SCHEMA,
                      'resident_bytes': resident}
     return KernelSpec(kind='WriteOp', implementation_ref=program_ref, configuration=config,
-                      inputs=(_input_port('main', 'WriteOp'),), state='none', effect='journaled',
+                      inputs=(InputPort(name='main', requirement='incremental', ordering='global', schema_ref=None)
+                              if batch else _input_port('main', 'WriteOp'),), state='none', effect='journaled',
                       resource_role='cpu', profile=default_profile(operation, bounds=bounds),
                       output_bound_bytes=bounds.max_row_bytes, mergeable=False)
+
+
+def _with_operator_facts(kernel, *, operation=None, facts=None):
+    from demiflow.execution.compiler_support.dataflow_native import operator_execution_fields
+
+    fields, effect = operator_execution_fields(kernel, operation=operation, facts=facts)
+    return replace(kernel, configuration={**_plain(kernel.configuration), **fields}, effect=effect)
 
 
 def compile_kernel_spec(
@@ -312,46 +323,25 @@ def compile_kernel_spec(
     # Ray Data pool controls must not be silently discarded by this compiler.
     from ..data.native_options import validate_stream_native_options
     validate_stream_native_options(getattr(operation, 'native_options', None))
-    from demiflow.execution.operator_bindings.dataflow_model_factory import native_model_declaration
-    from demiflow.execution.compiler_support.dataflow_native import cache_runtime_state, declaration_lowering, model_variant, native_variant
-    native_declaration = native_model_declaration(operation)
-    # The compiler asks which declaration this is; the classes stay on the execution side.
-    model_kind = model_variant(native_declaration)
+    from demiflow.execution.compiler_support.dataflow_native import declaration_lowering, describe_operator
+
+    facts = describe_operator(operation, bounds=bounds)
     # A recognised model declaration is lowered by the function registered for it,
     # and a kind that registers its own lowering is lowered by that function. Both
     # are resolved from their registered symbols; neither module is named here.
-    declared = declaration_lowering(model_kind)
+    declared = declaration_lowering(facts['model'])
     if declared is not None:
-        return _lowering(declared)(operation, native_declaration, program_ref=program_ref, bounds=bounds)
+        selected = _lowering(declared)(operation, facts['declaration'], program_ref=program_ref, bounds=bounds)
+        return _with_operator_facts(selected, operation=operation, facts=facts)
     if definition.compiler_symbol != _GENERIC_LOWERING:
-        return _lowering(definition.compiler_symbol)(operation, program_ref=program_ref, bounds=bounds)
+        selected = _lowering(definition.compiler_symbol)(operation, program_ref=program_ref, bounds=bounds)
+        return _with_operator_facts(selected, operation=operation, facts=facts)
     traits = (_NATIVE_TRAITS if isinstance(operation, NativeOperation) else _TRAITS).get(kind)
     if traits is None:
         raise _error("UNSUPPORTED_CAPABILITY", "operator traits are not registered: " + kind)
     state, effect, role, mergeable = traits
-    declaration = getattr(operation, "callable", None)
-    if isinstance(declaration, CallableSpec):
-        import functools
-        import types
-        from demiflow.execution.compiler_support.operator_policy import classify_operator_state
-        target = declaration.target
-        if (type(target) is types.MethodWrapperType and target.__name__ == '__call__'
-                and type(target.__self__) is functools.partial):
-            target = target.__self__
-        while isinstance(target, functools.partial):
-            target = target.func
-        policy = classify_operator_state(target, phase="declaration")
-        state = {"function": "none", "factory": "auto_json", "auto_json": "auto_json",
-                 "hooks": "adapter", "unsupported": "nonrecoverable"}[policy.mode]
-        if policy.mode == 'function':
-            from demiflow.execution.compiler_support.operator_policy import function_residency_kind
-            state = function_residency_kind(declaration.target, call_args=declaration.call_args,
-                                            call_kwargs=declaration.call_kwargs)
-        elif model_kind == 'cache':
-            if cache_runtime_state(declaration) is not None:
-                # The wrapper's hooks do not make unadapted nested callback
-                # state safe to park and reconstruct within the same attempt.
-                state = 'nonrecoverable'
+    if facts['state'] is not None:
+        state = facts['state']
         if state != "none":
             mergeable = False
     # Semantic descriptions are for identity, not executable parameters. The
@@ -371,7 +361,7 @@ def compile_kernel_spec(
         configuration[SHUFFLE_ORDER_FIELD] = SHUFFLE_ORDER_VERSION
     # Ordinary CPU kernels do not use native services. Importing every native
     # adapter here initializes Lance/Arrow and model modules even for a map.
-    variant = native_variant(operation, native_declaration, bounds=bounds)
+    variant = facts['variant']
     if variant is not None:
         configuration.update(variant.configuration)
         if variant.name in _VARIANT_TRAITS:
@@ -390,7 +380,7 @@ def compile_kernel_spec(
     profile = default_profile(operation, bounds=bounds, state=state)
     if profile.requests.get("accelerators"):
         role, mergeable = "gpu", False
-    return KernelSpec(
+    kernel = KernelSpec(
         kind=kind,
         implementation_ref=program_ref,
         configuration=configuration,
@@ -402,6 +392,7 @@ def compile_kernel_spec(
         output_bound_bytes=bounds.max_row_bytes,
         mergeable=mergeable,
     )
+    return _with_operator_facts(kernel, operation=operation, facts=facts)
 
 
 def expand_relational_inputs(
@@ -660,6 +651,8 @@ class _Capture:
                   arguments: Mapping[str, Any], code_identity: Mapping[str, Any],
                   program_ref: ArtifactRef | None) -> int:
         self._check_node_budget()
+        if kind in {'transform', 'relational'} and 'execution_contract' not in kernel.configuration:
+            kernel = _with_operator_facts(kernel)
         index = len(self.nodes)
         occurrence = _hash(["dataflow-occurrence-v3", self.request.action.action_id, index])
         configuration = _plain(kernel.configuration)
@@ -813,12 +806,15 @@ class _Capture:
             if kernel.kind == 'MapBatchesOp' and not kernel.configuration.get('batch_size'):
                 default_batch = self.defaults.map_batch_size
                 if default_batch is not None:
-                    kernel = replace(kernel, configuration={**dict(kernel.configuration),
+                    kernel = replace(kernel, configuration={**_plain(kernel.configuration),
                         'default_batch_size': int(default_batch)})
+            if kernel.configuration.get('completion_barrier') == 'ordered_fixed_write':
+                kernel = replace(kernel, configuration={**_plain(kernel.configuration),
+                    'batch_size': int(self.defaults.map_batch_size or kernel.configuration['batch_size'])})
             if kernel.kind == 'RandomShuffleOp' and kernel.configuration.get('num_blocks') is None:
                 partitions = self.defaults.partitions
                 if partitions is not None:
-                    kernel = replace(kernel, configuration={**dict(kernel.configuration),
+                    kernel = replace(kernel, configuration={**_plain(kernel.configuration),
                         'num_blocks': int(partitions)})
             if kernel.kind == 'RepartitionOp':
                 config = kernel.configuration
@@ -952,7 +948,7 @@ def has_required_completion(source, plan):
         if key in seen:
             continue
         seen.add(key)
-        if any(type(op) is ops.WriteOp for op in plan.operations):
+        if any(type(op) is ops.WriteOp and op.commit_scope == 'whole' for op in plan.operations):
             return True
         if type(source) is UnionSource:
             pending.extend((part.source, part.plan) for part in source.inputs)
@@ -966,8 +962,9 @@ def has_required_completion(source, plan):
 def _lower_request(request: ActionRequest) -> ActionRequest:
     """Zero-row take terminals become an explicit literal_empty zero-read plan."""
     if request.kind == "take" and request.arguments.get("limit") == 0:
-        if any(type(op) is ops.WriteOp for op in request.plan.operations):
-            last = max(index for index, op in enumerate(request.plan.operations) if type(op) is ops.WriteOp)
+        if any(type(op) is ops.WriteOp and op.commit_scope == 'whole' for op in request.plan.operations):
+            last = max(index for index, op in enumerate(request.plan.operations)
+                       if type(op) is ops.WriteOp and op.commit_scope == 'whole')
             return replace(request, plan=LogicalPlan(request.plan.operations[:last + 1]))
         if not has_required_completion(request.source, request.plan):
             return replace(request, source=ItemsSource(()), plan=LogicalPlan())
@@ -992,10 +989,9 @@ def capture_graph(request: ActionRequest, *, bounds: Bounds, inputs=None, on_com
         inputs = compile_inputs(request)
     capture = _Capture(request, bounds, inputs)
     producer = capture.capture_chain(request.source, request.plan, ())
-    barriers = tuple(node for node in capture.nodes
-                     if node.kernel.configuration.get('completion_barrier') == 'authenticated_finite_input')
+    barriers = tuple(node for node in capture.nodes if 'completion_barrier' in node.kernel.configuration)
     if len(barriers) > 1 or barriers and not any(type(op) is ops.WriteOp for op in request.plan.operations):
-        raise _error('UNSUPPORTED_CAPABILITY', 'Whole graph write requires one target on the consumed Dataset path')
+        raise _error('UNSUPPORTED_CAPABILITY', 'Graph write requires one target on the consumed Dataset path')
     captured_terminal = producer if _explain else capture.capture_terminal(producer)
     from .dataflow_configuration import report_configuration_stage
     def report_stage(stage):

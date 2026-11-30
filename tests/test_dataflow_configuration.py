@@ -9,6 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.relational_region import REDUCER_MEMORY_FIELD
 
 from demiflow.planning import dataflow_configuration as schema
@@ -26,6 +27,8 @@ def context(tmp_path_factory):
 
 @pytest.fixture(scope='module')
 def graphs(context):
+    from demiflow.execution.pipeline.managed_native import capture_pipeline
+
     compiled = {}
     for name in sorted(corpus.CASES):
         try:
@@ -34,6 +37,10 @@ def graphs(context):
             continue          # a refused declaration has no graph; refusals are pinned by the corpus test
     for name in sorted(corpus.CAPTURED):
         compiled['captured ' + name] = corpus.capture(name, context).compiled.graph
+    map_fetch = capture_pipeline(
+        lambda: context.rows([{'request': 'https://example.test/object'}]).map_fetch(
+            request_policy='shared').take_all(max_rows=1, max_bytes=65536), {})
+    compiled['captured map_fetch with request policy'] = map_fetch.compiled.graph
     return compiled
 
 
@@ -198,8 +205,14 @@ def test_the_opt_in_gate_collects_reports_and_counts_checked_graphs():
 def test_a_kind_the_schema_does_not_describe_is_reported_not_guessed(graphs):
     graph = graphs['case map']
     node = next(node for node in graph.nodes if node.kernel.kind == 'MapOp')
+    configuration = _plain(node.kernel.configuration)
+    with pytest.raises(DataflowError, match='no corresponding registered capability'):
+        replace(node.kernel, kind='raw_fetch', configuration=configuration)
+    historical = {key: value for key, value in configuration.items()
+                  if key not in {'execution_contract', 'ordered_output', 'binding_adapter'}}
     strange = replace(graph, nodes=tuple(
-        replace(item, kernel=replace(item.kernel, kind='raw_fetch')) if item is node else item for item in graph.nodes))
+        replace(item, kernel=replace(item.kernel, kind='raw_fetch', configuration=historical))
+        if item is node else item for item in graph.nodes))
     assert any('not described by the configuration schema' in finding for finding in configuration_findings(strange))
 
 
@@ -268,7 +281,15 @@ def test_full_scan_is_total_for_compiler_fields_and_nested_json(graphs):
         else:
             raise AssertionError('no admitted node for ' + key)
         for value in values:
-            changed = _mutate(graph, node.kernel.kind, _set(key, value))
+            try:
+                changed = _mutate(graph, node.kernel.kind, _set(key, value))
+            except DataflowError as error:
+                assert key in {'execution_contract', 'ordered_output', 'binding_adapter'}
+                assert error.code == 'INVALID_CONTRACT'
+                assert 'Invalid sealed operator execution contract' in str(error)
+                if key == 'ordered_output':
+                    assert type(value) is not bool
+                continue
             findings = tuple(schema._graph_findings(changed))
             assert all(f.code != 'check_error' for f in findings), (key, value, findings)
             assert tuple(f.text() for f in findings) == configuration_findings(changed)

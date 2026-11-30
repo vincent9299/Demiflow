@@ -248,6 +248,8 @@ def stage_dataflow_programs(compiled: CompiledDataflow, *, action: RunAction,
     if not isinstance(action, RunAction):
         raise DataflowError("INVALID_CONTRACT", "Program staging requires a driver RunAction")
     graph = compiled.graph
+    from demiflow.execution.contracts.operator_execution import require_execution_contract
+    require_execution_contract(graph, historical=False)
     declarations = {}
     for declaration in compiled.declarations:
         if declaration.occurrence_id in declarations:
@@ -318,8 +320,13 @@ def stage_dataflow_programs(compiled: CompiledDataflow, *, action: RunAction,
         manifest = _read_json(store, ref, max_bytes=bounds.max_control_bytes, media_type=PROGRAM_MEDIA)
         if 'thread_attempt' in manifest:
             from ...planning.dataflow_compile import _plain
+            configuration = {**_plain(config), 'thread_attempt': True}
+            capabilities = configuration.get('execution_contract')
+            if capabilities is not None:
+                capabilities.update(row_local=False, state_ownership='semantic_owner',
+                    instance_scope='shared_owner', snapshot_mode='unsupported', replay_equivalence='unproven')
             node = replace(node, kernel=replace(node.kernel, state='nonrecoverable',
-                configuration={**_plain(config), 'thread_attempt': True}))
+                configuration=configuration))
         elif config.get('task_batch_rows') and not config.get('shared_actor'):
             from demiflow.execution.compiler_support.operator_policy import task_uses_function_slots
             if not task_uses_function_slots(_program_value(declaration)):
@@ -751,6 +758,9 @@ def _verify_sealed_membership(sealed, action_id, graph, physical, store, bounds)
 def verify_action_programs(action, graph, physical, sealed, *, store, bounds):
     """Verify programs from the journal-authenticated plan. Defer attempt-only code to final ACK proof."""
     pin = _verify_sealed_membership(sealed, action.action_id, graph, physical, store, bounds)
+    if action.record['result'] is None:
+        from demiflow.execution.contracts.operator_execution import require_execution_contract
+        require_execution_contract(graph)
     pending = []
     missing_import = None
     for node in (*graph.nodes, *graph.jobs):
@@ -826,6 +836,8 @@ class _VerifiedPrograms(dict):
 def load_worker_programs(assignment: WorkerAssignment, *, store: RunArtifactStore, bounds: Bounds, cache=None) -> dict[str, LoadedProgram]:
     graph, physical, pin = load_sealed_dataflow(assignment.sealed,
         action_id=assignment.action_id, store=store, bounds=bounds)
+    from demiflow.execution.contracts.operator_execution import require_execution_contract
+    require_execution_contract(graph)
     if physical.plan_id != assignment.plan_id:
         raise DataflowError("CODE_MISMATCH", "loaded plan_id differs from the assignment")
     if physical.plan_revision != assignment.plan_revision:

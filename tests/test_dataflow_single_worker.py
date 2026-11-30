@@ -9,7 +9,7 @@ def test_native_suffix_keeps_original_deduplication_state(tmp_path, monkeypatch)
     seen=[]
     def inspect(graph,snapshots,stages,exchanges,**kwargs):
         dedup=next(n for n in graph.nodes if n.kernel.kind=='DeduplicateOp')
-        assert dedup.kernel.effect=='journaled' and dedup.kernel.state=='nonrecoverable'
+        assert dedup.kernel.effect=='committing' and dedup.kernel.state=='nonrecoverable'
         stage=next(s for s in stages if dedup.occurrence_id in s.occurrences)
         assert len(stage.occurrences)>1
         assert stage.state_bytes >= kwargs['bounds'].max_state_bytes

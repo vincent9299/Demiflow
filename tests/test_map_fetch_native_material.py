@@ -117,12 +117,16 @@ def test_acked_download_reopens_from_publication_without_resending(tmp_path):
             assert calls == {'/file': 1}
 
 
-def test_map_fetch_exposes_no_destination_or_unwired_request_policy():
-    dataset = data.from_items([{'request': 'https://example.com/data'}])
-    with pytest.raises(TypeError, match='store'):
-        dataset.map_fetch(store='first-result')
-    with pytest.raises(DataflowError, match='authenticated sender share port'):
-        dataset.map_fetch(request_policy='unwired-shared-control')
+def test_map_fetch_has_no_destination_and_rejects_undeclared_request_policy(tmp_path):
+    with origin_server() as (url, calls):
+        dataset = data.from_items([{'request': url + '/file'}])
+        with pytest.raises(TypeError, match='store'):
+            dataset.map_fetch(store='first-result')
+        policy = FetchPolicy(http=HttpSource(allow_private=True))
+        with pytest.raises(DataflowError, match='no authenticated sender configuration'):
+            with RunContext.start(tmp_path / 'run'), data.local_execution(worker_mode='thread', partitions=1):
+                dataset.map_fetch(policy=policy, request_policy='undeclared').take_all(max_rows=1, max_bytes=65536)
+        assert calls == {}
 
 
 def test_unknown_transport_drain_preserves_grant_and_fences_reopened_sdk(tmp_path, monkeypatch):

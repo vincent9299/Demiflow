@@ -57,7 +57,7 @@ _NODE_KINDS = frozenset({"source", "transform", "relational", "terminal"})
 _INPUT_REQUIREMENTS = frozenset({"incremental", "finite_complete"})
 _ORDERINGS = frozenset({"none", "source_partition", "key_sequence", "global"})
 _KERNEL_STATES = frozenset({"none", "auto_json", "adapter", "nonrecoverable"})
-_KERNEL_EFFECTS = frozenset({"pure", "journaled", "unknown_replay_forbidden"})
+from .operator_execution import HISTORICAL_KERNEL_EFFECTS as _KERNEL_EFFECTS
 _RESOURCE_ROLES = frozenset({"cpu", "gpu", "remote_api", "io"})
 _REPLAYS = frozenset({"seek", "durable_spool", "lease_queue", "attempt_only"})
 _ROUTINGS = frozenset({"forward", "hash", "rebalance", "broadcast", "target"})

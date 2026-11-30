@@ -459,7 +459,15 @@ class DriverJournalService:
         return self._request_shares.next_wakeup(action_id=self._action.action_id)
 
     def fence_request_share_sender(self, binding):
-        if self._request_shares is not None:
+        if self._request_shares is None:
+            return
+        with self._lock:
+            scope = self._worker_request_scopes.get(binding.holder)
+            if scope is not None:
+                if (scope.binding.sender_id != binding.sender_id or scope.binding.scope_id != binding.scope_id
+                        or scope.binding.quota_epoch != binding.quota_epoch or scope.binding.fence != binding.fence):
+                    raise DataflowError('FENCED', 'Lost request control differs from its original physical sender')
+                binding = scope.binding
             self._request_shares.fence_sender(binding)
 
     def discard_prepared_worker(self, lease):
@@ -767,7 +775,7 @@ class DriverJournalService:
             elif event.kind == "restrict_recovery":
                 value = self._restrict_recovery(payload.get("occurrence_id"))
             elif event.kind == "read_configuration":
-                value = self._read_configuration()
+                value = self._read_configuration(event)
             else:
                 self._check_grant()
                 value = {"operation_id": inner_id}
@@ -1020,11 +1028,21 @@ class DriverJournalService:
             self._action.action_id + '-state-recovery-restriction', fact)
         return {'occurrence_id': occurrence_id, 'recovery': 'attempt_only'}
 
-    def _read_configuration(self):
+    def _read_configuration(self, event=None):
         identity_doc = self._journal.recovery_identity()
         if identity_doc is None:
             raise DataflowError("UNKNOWN_EFFECT", "sealed configuration is unavailable")
         result = {"limits": identity_doc["limits"], "run_id": identity_doc["run_id"]}
+        if self._request_shares is not None and event is not None and event.work_id is not None:
+            with self._lock:
+                if (event.allocation_id, event.boot_id) in self._worker_request_scopes:
+                    scope = self._worker_request_scope(event)
+                    from demiflow.execution.contracts.request_shares import project_request_bindings, request_control_value
+
+                    result['request_bindings'] = request_control_value(project_request_bindings(
+                        self._request_shares.bindings, scope.binding.policy_refs))
+            if 'request_bindings' in result:
+                document(result, self._bounds.max_control_bytes)
         if self._native is not None and hasattr(self._native, 'binding'):
             from dataclasses import asdict
             result['queue_binding'] = asdict(self._native.binding)
@@ -1151,7 +1169,8 @@ def bind_batch_contracts(service, graph, physical):
         'max_batch':int(node.kernel.configuration.get('batch_size') or node.kernel.configuration.get('max_batch')
                         or node.kernel.configuration.get('default_batch_size') or 256),
         'partitions':tuple(stage.partitions)}
-        for node in graph.nodes if node.kernel.kind in KINDS
+        for node in graph.nodes if (node.kernel.kind in KINDS
+            or node.kernel.configuration.get('completion_barrier') == 'ordered_fixed_write')
         for stage in physical.stages if node.occurrence_id in stage.occurrences}
 
 def batch_membership_request(service,command,record):

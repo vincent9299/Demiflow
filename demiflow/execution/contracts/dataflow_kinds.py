@@ -89,15 +89,16 @@ class KindRecord:
     roles: frozenset
     operator: tuple | None
     traits: tuple | None
+    row_local_adapters: tuple[str, ...] = ()
 
 
-def _kind(name, entry, roles, operator, traits):
+def _kind(name, entry, roles, operator, traits, *, row_local_adapters=()):
     unknown = set(roles) - set(ROLES)
     if unknown:
         raise ValueError("unknown kind role: " + ", ".join(sorted(unknown)))
     if (entry is None) != (operator is None) or (operator is None) != (traits is None):
         raise ValueError("a registered operator has an entry, symbols and traits together: " + name)
-    return KindRecord(name, entry, frozenset(roles), operator, traits)
+    return KindRecord(name, entry, frozenset(roles), operator, traits, row_local_adapters)
 
 
 # Unary operations take a single ``main`` port; StreamPrependOp adds a finite
@@ -112,7 +113,8 @@ _RECORDS = (
     _kind("BoundMapOp", TYPED, ("unary", "instance", "task", "keeps_layout"), (_COMPILE, _UNARY, ("main",)), ("none", "pure", "cpu", True)),
     _kind("OperatorLLMMapOp", TYPED, ("model", "instance", "finite_complete"), (_MODEL_COMPILE, _MODEL_KERNEL, ("main",)), ("adapter", "journaled", "remote_api", False)),
     _kind("FilterOp", TYPED, ("unary", "instance", "task", "keeps_layout"), (_COMPILE, _UNARY, ("main",)), ("none", "pure", "cpu", True)),
-    _kind("AsyncMapOp", TYPED, ("model", "instance"), (_COMPILE, _UNARY, ("main",)), ("none", "pure", "cpu", False)),
+    _kind("AsyncMapOp", TYPED, ("model", "instance"), (_COMPILE, _UNARY, ("main",)),
+          ("none", "pure", "cpu", False), row_local_adapters=('material_output',)),
     _kind("DeduplicateOp", TYPED, ("model", "instance"), (_COMPILE, _UNARY, ("main",)), ("adapter", "journaled", "cpu", False)),
     _kind("AgentMapOp", TYPED, ("model", "instance", "finite_complete"), (_MODEL_COMPILE, _MODEL_KERNEL, ("main",)), ("adapter", "journaled", "remote_api", False)),
     _kind("BatchMapOp", TYPED, ("batch", "instance", "batch_instance", "keeps_layout"), (_COMPILE, _BATCH, ("main",)), ("auto_json", "pure", "cpu", False)),
@@ -120,9 +122,12 @@ _RECORDS = (
     _kind("StreamGroupBatchesOp", TYPED, ("stream_group",), (_COMPILE, _BATCH, ("main",)), ("auto_json", "pure", "cpu", False)),
     _kind("StreamPrependOp", TYPED, ("model", "instance"), (_COMPILE, _UNARY, ("main", "prefix")), ("none", "pure", "cpu", False)),
     _kind("LimitOp", TYPED, ("unary", "keeps_layout"), (_COMPILE, _UNARY, ("main",)), ("none", "pure", "cpu", False)),
-    _kind("SelectColumnsOp", TYPED, ("unary", "keeps_layout"), (_COMPILE, _UNARY, ("main",)), ("none", "pure", "cpu", True)),
-    _kind("DropColumnsOp", TYPED, ("unary", "keeps_layout"), (_COMPILE, _UNARY, ("main",)), ("none", "pure", "cpu", True)),
-    _kind("RenameColumnsOp", TYPED, ("unary", "keeps_layout"), (_COMPILE, _UNARY, ("main",)), ("none", "pure", "cpu", True)),
+    _kind("SelectColumnsOp", TYPED, ("unary", "keeps_layout"), (_COMPILE, _UNARY, ("main",)),
+          ("none", "pure", "cpu", True), row_local_adapters=('',)),
+    _kind("DropColumnsOp", TYPED, ("unary", "keeps_layout"), (_COMPILE, _UNARY, ("main",)),
+          ("none", "pure", "cpu", True), row_local_adapters=('',)),
+    _kind("RenameColumnsOp", TYPED, ("unary", "keeps_layout"), (_COMPILE, _UNARY, ("main",)),
+          ("none", "pure", "cpu", True), row_local_adapters=('',)),
     _kind("AddColumnOp", TYPED, ("unary", "instance", "task", "keeps_layout"), (_COMPILE, _UNARY, ("main",)), ("none", "pure", "cpu", True)),
     _kind("RandomSampleOp", TYPED, ("unary", "keeps_layout"), (_COMPILE, _UNARY, ("main",)), ("none", "pure", "cpu", True)),
     _kind("SortOp", TYPED, ("ordering", "global_ordering", "finite_complete"), (_COMPILE, _ORDER, ("main",)), ("none", "pure", "cpu", False)),
@@ -194,6 +199,23 @@ _KINDS = _index()
 def kind_records() -> Mapping[str, KindRecord]:
     """Every kind, in table order."""
     return _KINDS
+
+
+def binding_adapter_for(kind, variant=''):
+    """Return the frozen common adapter identity of this registered kernel."""
+    record = _KINDS.get(kind)
+    if record is None or variant and variant not in record.row_local_adapters:
+        return None
+    suffix = '.' + variant if variant else ''
+    return {'adapter_id': 'demiflow.operator.' + kind + suffix, 'version': '1'}
+
+
+def permits_execution_adapter(kind, adapter, *, row_local):
+    record = _KINDS.get(kind)
+    if record is None:
+        return False
+    names = record.row_local_adapters if row_local else ('', *record.row_local_adapters)
+    return any(adapter == binding_adapter_for(kind, name) for name in names)
 
 
 def kinds_with(role: str) -> frozenset:

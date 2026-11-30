@@ -94,7 +94,7 @@ def test_live_native_write_uses_two_allocations_and_final_replay_never_recreates
     graph, physical = plans[0]
     assert len(physical.stages) == len(allocations) == 2
     writer = next(n for n in graph.nodes if n.kernel.kind == 'SaveLanceOp')
-    assert writer.kernel.effect == 'journaled' and writer.kernel.resource_role == 'io'
+    assert writer.kernel.effect == 'committing' and writer.kernel.resource_role == 'io'
     # A locally owned class factory now restores its own automatic state. The
     # separate borrowed callback test below still locks the attempt-only case.
     assert physical.recovery == 'checkpoint'
