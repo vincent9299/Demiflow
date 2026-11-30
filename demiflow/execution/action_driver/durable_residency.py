@@ -74,7 +74,8 @@ class DurableResidency:
         return self._exchange.parked_work_ready(partitions, self._physical.exchanges)
 
     def launched(self, endpoints, by_partition):
-        assignments = ((endpoint, set(endpoint._assignment.lease.partition_ids)) for endpoint in endpoints.values())
+        assignments = ((endpoint, {partition for partition, owner in by_partition.items() if owner is endpoint})
+                       for endpoint in endpoints.values())
         yield from self._exchange.launch_parked(assignments, by_partition, self._physical.exchanges)
         active_sources = any(set(s.occurrences) & self._sources
                              for s in self._physical.stages if s.stage_id in self.groups[self.active_index])

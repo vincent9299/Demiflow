@@ -11,9 +11,9 @@ from demiflow.execution.pipeline.run_context import RunContext
 
 def test_peer_receipt_holds_release_responsibility_and_counts_admission_once():
     commands = []
-    producer = SimpleNamespace(worker_identity=('p', 'boot-p'), send_business=commands.append)
-    receiver = SimpleNamespace(worker_identity=('c', 'boot-c'), send_business=lambda _: None)
-    old_producer = SimpleNamespace(worker_identity=('p', 'retired-boot'))
+    producer = SimpleNamespace(logical_worker_identity=(('p', 'boot-p'), ('work-p', 1)), send_business=commands.append)
+    receiver = SimpleNamespace(logical_worker_identity=(('c', 'boot-c'), ('work-c', 2)), send_business=lambda _: None)
+    old_producer = SimpleNamespace(logical_worker_identity=(('p', 'retired-boot'), ('work-p', 1)))
     exchange = DeliveryExchange()
     spec = SimpleNamespace(edge_id='edge', mode='memory_incremental', producer_partitions=('0',),
                            consumer_partitions=('1',))
@@ -36,6 +36,25 @@ def test_peer_receipt_holds_release_responsibility_and_counts_admission_once():
     exchange.acknowledge('delivery', receiver)
     assert exchange.can_cut() and exchange.snapshot_acks() == (1, {'edge': 1})
     assert len(commands) == 2
+    assert all((command['work_id'], command['assignment_epoch']) == ('work-p', 1) for command in commands)
+    producer.logical_worker_identity = (('p', 'boot-p'), ('new-p', 3))
+    receiver.logical_worker_identity = (('c', 'boot-c'), ('new-c', 4))
+    with pytest.raises(DataflowError, match='original producer'):
+        exchange.confirm_release('delivery', producer)
+    with pytest.raises(DataflowError, match='expected consumer'):
+        exchange.acknowledge('delivery', receiver)
+
+
+def test_ack_carries_original_work_even_if_physical_endpoint_was_rebound():
+    commands = []
+    producer = SimpleNamespace(logical_worker_identity=(('p', 'boot'), ('old-work', 1)),
+                               send_business=commands.append)
+    exchange = DeliveryExchange()
+    exchange.terminal('original-delivery', producer)
+    producer.logical_worker_identity = (('p', 'boot'), ('new-work', 2))
+    exchange.acknowledge('original-delivery', None)
+    assert commands == [dict(kind='ack', delivery_id='original-delivery',
+                             work_id='old-work', assignment_epoch=1)]
 
 
 def test_process_workers_confirm_peer_release_through_the_action_driver(tmp_path, monkeypatch):

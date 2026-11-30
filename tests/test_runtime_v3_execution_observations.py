@@ -108,3 +108,33 @@ def test_worker_identity_details_are_bounded_without_losing_exact_boot_count():
     execution._bounds = SimpleNamespace(max_partitions=10, max_control_bytes=1)
     execution._handle_event(ready('a', 7))
     assert not execution._observed_workers and execution._worker_detail_bytes == 0
+
+
+def test_new_work_thread_preserves_the_same_physical_worker_count():
+    from types import SimpleNamespace
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+
+    execution = DataflowExecution.__new__(DataflowExecution)
+    lease = SimpleNamespace(stage_id='stage', partition_ids=('p1', 'p2'))
+    execution._endpoints = {'allocation': object()}
+    execution._scheduler = SimpleNamespace(leases={'allocation': lease})
+    execution._observed_workers, execution._current_worker_observations = {}, {}
+    execution._observed_worker_count = execution._worker_detail_bytes = 0
+    execution._bounds = SimpleNamespace(max_partitions=8, max_control_bytes=1024)
+    execution._started_works = set()
+
+    def started(work_id, epoch, tid):
+        return SimpleNamespace(kind='work_started', allocation_id='allocation', boot_id='boot',
+            work_id=work_id, assignment_epoch=epoch, payload={'worker_process_id': 7, 'runner_thread_id': tid})
+
+    execution._phase_work_assignments = {'work-1': ('allocation', 'boot', 1)}
+    execution._handle_event(started('work-1', 1, 10))
+    execution._phase_work_assignments = {'work-2': ('allocation', 'boot', 2)}
+    execution._handle_event(started('work-2', 2, 11))
+    assert execution._observed_worker_count == 1
+    assert execution._started_works == {'work-1', 'work-2'}
+    with pytest.raises(DataflowError, match='identity changed'):
+        execution._handle_event(started('work-2', 2, 12))
+    with pytest.raises(DataflowError, match='exact work reservation'):
+        execution._handle_event(started('work-1', 1, 10))

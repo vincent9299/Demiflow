@@ -175,6 +175,8 @@ class DataflowExecution:
         self._endpoints: dict[str, object] = {}
         self._works = {}
         self._phase_work_assignments = {}
+        self._work_restore_refs = {}
+        self._started_works = set()
         self._pending_completions = {}
         self._last_released_work = {}
         self._awaiting_release_image = None
@@ -275,9 +277,10 @@ class DataflowExecution:
             # This is permission to stop this live source owner, not proof that
             # its input was exhausted. A prefix cut must remain non-final.
             lease = self._scheduler.leases[allocation_id]
+            work = self._current_work(endpoint)
             self._terminal_stop_sources[allocation_id] = (
                 lease.boot_id, self._attempt(), self._fence(), self._physical.plan_revision,
-                frozenset(split.split_id for split in endpoint._assignment.source_splits))
+                frozenset(work.source_split_ids if work is not None else ()))
 
     # -- helpers ----------------------------------------------------------
     def _fence(self) -> str:
@@ -355,13 +358,18 @@ class DataflowExecution:
         return sorted(stages, key=consumer_first)
 
     def _initial_work(self, stage, partition_id: str) -> ReadyWork:
-        generation = (":" + str(self._durable_residency.epoch)) if self._durable_residency is not None else ""
-        operation_id = hashlib.sha256(
-            ("start:" + self._physical.plan_id + ":" + stage.stage_id + ":" + partition_id + generation).encode()
-        ).hexdigest()
+        from ..contracts.dataflow_codec import compute_whole_work_id
+
+        source_ids = (occ for occ in stage.occurrences if occ in self._graph.sources)
+        splits = tuple(split.split_id for source in source_ids
+                       for index, split in enumerate(s for s in self._physical.splits if s.source_id == source)
+                       if stage.partitions[index % len(stage.partitions)] == partition_id)
+        work = PartitionWork('demiflow.partition_work.v1',
+            compute_whole_work_id(self._action.action_id, self._physical.plan_revision,
+                                  stage.stage_id, partition_id),
+            stage.stage_id, partition_id, splits, ())
         resident = max(1, stage.resident_bytes, stage.profile.requests['memory_bytes'])
-        return ReadyWork(stage_id=stage.stage_id, partition_id=partition_id,
-                         input_refs=(), resident_bytes=resident, operation_id=operation_id)
+        return ReadyWork(work=work, resident_bytes=resident)
 
     def _assignment(self, lease: WorkerLease, stage, *, restore_refs=()) -> WorkerAssignment:
         partitions = set(stage.partitions)
@@ -374,7 +382,7 @@ class DataflowExecution:
         outputs = tuple(x for x in self._physical.exchanges
                         if partitions.intersection(x.producer_partitions)
                         and not partitions.intersection(x.consumer_partitions))
-        source_ids = set(stage.occurrences) & set(self._graph.sources)
+        source_ids = (occ for occ in stage.occurrences if occ in self._graph.sources)
         splits = tuple(split for source_id in source_ids
                        for index, split in enumerate(s for s in self._physical.splits
                                                      if s.source_id == source_id)
@@ -427,8 +435,6 @@ class DataflowExecution:
         raise DataflowError('CORRUPT_ARTIFACT', 'Parked work lacks its original phase and snapshot evidence')
 
     def _prepare_launch(self, lease: WorkerLease, stage) -> WorkerLease:
-        partition, = lease.partition_ids
-        contribution = self._recovery_contribution(stage, partition)
         grant_bytes = self._scheduler.grants.get(lease.allocation_id)
         if grant_bytes is not None:
             staged = self._store.put(iter((grant_bytes,)), max_bytes=self._bounds.max_control_bytes,
@@ -438,9 +444,7 @@ class DataflowExecution:
         endpoint = make_host_endpoint(lease, services=self._services)
         self._services.journal_service.register_worker(lease, stage.occurrences, business_enabled=False)
         try:
-            refs = () if contribution is None else contribution.buffers
-            endpoint.prepare(self._assignment(lease, stage, restore_refs=refs),
-                             recovery_image=self._restore_image if contribution is not None else None)
+            endpoint.prepare(self._assignment(lease, stage))
         except BaseException as error:
             try:
                 endpoint.discard_prepared()
@@ -451,10 +455,10 @@ class DataflowExecution:
         return lease
 
     def _activate(self, lease: WorkerLease, stage) -> None:
-        from ..contracts.dataflow_codec import compute_whole_work_id
-
         endpoint = self._endpoints[lease.allocation_id]
-        assignment = self._assignment(lease, stage, restore_refs=endpoint._assignment.restore_refs)
+        if endpoint._activated:
+            return
+        assignment = endpoint._assignment
         journal = self._services.journal_service
         journal.register_worker(lease, stage.occurrences, business_enabled=False, program_loading=True)
         try:
@@ -466,11 +470,25 @@ class DataflowExecution:
         self._active_worker_allocations.add(lease.allocation_id)
         self._peak_active_workers = max(self._peak_active_workers,
                                         len(self._active_worker_allocations))
-        partition, = lease.partition_ids
-        work = PartitionWork('demiflow.partition_work.v1',
-            compute_whole_work_id(assignment.action_id, assignment.plan_revision, stage.stage_id, partition),
-            stage.stage_id, partition, tuple(split.split_id for split in assignment.source_splits), ())
-        epoch = self._scheduler.assign_work(lease, work)
+
+    def _dispatch_work(self, lease, stage, work):
+        """Freeze the original recovery input, then authorize one logical work."""
+        from ..contracts.dataflow_codec import encode_wire
+
+        endpoint = self._endpoints[lease.allocation_id]
+        journal = self._services.journal_service
+        if work.work_id not in self._work_restore_refs:
+            contribution = self._recovery_contribution(stage, work.partition_id)
+            restore_ref = None
+            if contribution is not None:
+                raw = encode_wire(contribution, type_name='CutContribution', bounds=self._bounds)
+                # The existing driver writer protects this launch carrier.
+                # Its dependencies remain held by the original ACKed image.
+                restore_ref = self._store.put(iter((raw,)), max_bytes=self._bounds.max_control_bytes,
+                    media_type='application/x-demiflow-cut-contribution-v4')
+            self._work_restore_refs[work.work_id] = restore_ref
+        restore_ref = self._work_restore_refs[work.work_id]
+        epoch = self._scheduler.assign_work(lease, work, restore_ref=restore_ref)
         journal.register_worker(lease, stage.occurrences, work=work, assignment_epoch=epoch)
         self._works[work.work_id] = work
         self._phase_work_assignments[work.work_id] = (lease.allocation_id, lease.boot_id, epoch)
@@ -482,9 +500,19 @@ class DataflowExecution:
                 journal.bind_worker_request_scope(lease, scope_id=self._scheduler.scope_id,
                     plan_revision=self._physical.plan_revision, policy_refs=refs,
                     work_id=work.work_id, assignment_epoch=epoch)
-        endpoint.assign_work(work, assignment_epoch=epoch)
-        for partition in lease.partition_ids:
-            self._by_partition[partition] = endpoint
+        endpoint.assign_work(work, assignment_epoch=epoch, restore_ref=restore_ref)
+        self._by_partition[work.partition_id] = endpoint
+
+    def _await_work_starts(self, work_ids, *, deadline):
+        """Keep every original control channel live while work construction runs."""
+        expected = set(work_ids)
+        while not expected <= self._started_works:
+            self._check_stop()
+            self._renew_workers()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise DataflowError('DEADLINE_EXCEEDED', 'Work startup exceeded the original admission deadline')
+            self._poll_control(min(deadline, time.monotonic() + .05))
 
     def read_materialized_count(self):
         from ...planning.dataflow_compile import is_materialized_count
@@ -719,7 +747,7 @@ class DataflowExecution:
         self._scheduler = DataflowScheduler(physical, resources=self._services.resources, sealed=sealed,
             placements=placements, publication_reservation=publication_reservation,
             hosts=self._services.hosts, bounds=self._bounds, policy=live_policy,
-            scope_id=runtime_scope_id(physical.plan_id, self._attempt()))
+            scope_id=runtime_scope_id(physical.plan_id, self._attempt()), action_id=self._action.action_id)
         budget_projections = {node.occurrence_id: node.kernel.configuration['resource_budget']
                               for node in graph.nodes if 'resource_budget' in node.kernel.configuration}
         if budget_projections:
@@ -1011,8 +1039,9 @@ class DataflowExecution:
         handoff_image = self._restore_image
         can_start_clock = (self._started and self._durable_residency is not None
             and handoff_image is not None and self._checkpoint.is_latest_image(handoff_image)
-            and not handoff_image.cut.final and not self._endpoints
-            and not self._active_worker_allocations and not self._by_partition
+            and not handoff_image.cut.final
+            and all(endpoint._work_binding is None for endpoint in self._endpoints.values())
+            and not self._by_partition
             and not self._lease_by_operation and self._checkpoint_progress() == 0)
         phase = self._phases[phase_index]
         if self._fit:
@@ -1040,14 +1069,17 @@ class DataflowExecution:
             for stage, work in pending:
                 self._check_stop()
                 try:
-                    lease = self._scheduler.place(work, prepare=self._prepare_launch, host_id=hosts[work.operation_id])
+                    remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+                    lease = self._scheduler.place(work, prepare=self._prepare_launch,
+                        host_id=hosts[work.operation_id], deadline_ms=remaining_ms,
+                        excluded_allocations=tuple(item[0].allocation_id for item in ready))
                 except DataflowError as exc:
                     if exc.retryable:
                         deferred.append((stage, work))
                         waiting = exc
                         continue
                     raise
-                ready.append((lease, stage, work.operation_id))
+                ready.append((lease, stage, work))
             pending = deferred
             if pending:
                 now = time.monotonic()
@@ -1062,16 +1094,19 @@ class DataflowExecution:
                 time.sleep(min(.01 if now - started < 1 else .05, max(0, deadline - now)))
         if (can_start_clock and ready and self._restore_image is handoff_image
                 and self._checkpoint.is_latest_image(handoff_image)
-                and not self._active_worker_allocations and not self._by_partition
+                and all(endpoint._work_binding is None for endpoint in self._endpoints.values())
+                and not self._by_partition
                 and not self._lease_by_operation and self._checkpoint_progress() == 0
                 and set(self._endpoints) == {lease.allocation_id for lease, _, _ in ready}):
             # Set this once, before the FIRST activation. Actor construction,
             # every activation and all later business still count against the
             # unchanged interval. Never move it past partly activated work.
             self._checkpoint_at = time.monotonic()
-        for lease, stage, operation_id in ready:
+        for lease, stage, demand in ready:
             self._activate(lease, stage)
-            self._lease_by_operation[operation_id] = lease
+            self._dispatch_work(lease, stage, demand.work)
+            self._lease_by_operation[demand.operation_id] = lease
+        self._await_work_starts((demand.work.work_id for _, _, demand in ready), deadline=deadline)
         self._resume_workers()
         if self._durable_residency is not None:
             for target in self._durable_residency.launched(self._endpoints, self._by_partition):
@@ -1102,8 +1137,32 @@ class DataflowExecution:
         # ACK is durable before any live participant disappears. The original
         # contribution keeps its original cut/boot in every subsequent carrier.
         receipt = image.confirmed_sinks[self._request.kind]
-        self._scheduler.complete_phase(receipt_ref=receipt)
-        for endpoint in self._endpoints.values():
+        self._scheduler.complete_phase(receipt_ref=receipt, completed_work_ids=tuple(image.completed_work))
+        if self._durable_residency is not None:
+            self._durable_residency.committed(image, self._checkpoint.residency['phase_complete'],
+                                              residency=self._checkpoint.residency)
+            next_index = self._durable_residency.active_index
+            next_members = set(self._durable_residency.partition_groups[next_index])
+        else:
+            self._completed_stages.update(self._phases[phase_index])
+            self._phase_index += 1
+            next_index = self._phase_index
+            next_members = {p for stage in self._physical.stages
+                            if stage.stage_id in self._phases[next_index] for p in stage.partitions}
+        needed = {stage.stage_id: sum(p in next_members and not self._work_completed(stage, p)
+                                     for p in stage.partitions)
+                  for stage in self._physical.stages if stage.stage_id in self._phases[next_index]}
+        keep = set()
+        for allocation_id, endpoint in self._endpoints.items():
+            stage_id = endpoint._assignment.lease.stage_id
+            last = self._last_released_work.get(allocation_id)
+            if (needed.get(stage_id, 0) > 0 and endpoint._work_binding is None and last is not None
+                    and image.completed_work.get(last[0]) == last[2]):
+                keep.add(allocation_id)
+                needed[stage_id] -= 1
+        for allocation_id, endpoint in tuple(self._endpoints.items()):
+            if allocation_id in keep:
+                continue
             try:
                 endpoint.drain(deadline_ms=self._policy.control_timeout_ms)
             except BaseException as error:
@@ -1114,31 +1173,28 @@ class DataflowExecution:
                 raise
             else:
                 self._drain_worker_observations(endpoint)
-        for stage_id in self._phases[phase_index]:
-            self._scheduler.drain(stage_id, deadline_ms=self._policy.control_timeout_ms)
-        for endpoint in self._endpoints.values():
+            self._scheduler.retire_worker(self._scheduler.leases[allocation_id],
+                                          deadline_ms=self._policy.control_timeout_ms)
             self._services.journal_service.retire_worker(endpoint._assignment.lease)
         from ..storage.staging import recover_staging
         recover_staging(self._request.action, bounds=self._bounds)
-        if self._durable_residency is not None:
-            self._durable_residency.committed(image, self._checkpoint.residency['phase_complete'],
-                                              residency=self._checkpoint.residency)
-        else:
-            self._completed_stages.update(self._phases[phase_index])
-            self._phase_index += 1
-        self._active_worker_allocations.difference_update(self._endpoints)
-        self._current_worker_observations.clear()
-        self._endpoints.clear()
+        self._active_worker_allocations.intersection_update(keep)
+        self._current_worker_observations = {key: value for key, value in self._current_worker_observations.items()
+                                              if key in keep}
+        self._endpoints = {key: value for key, value in self._endpoints.items() if key in keep}
         for work_id in self._phase_work_assignments:
             item = self._pending_completions.get(work_id)
             if item is not None and item['hold_released']:
                 del self._pending_completions[work_id]
         self._phase_work_assignments.clear()
-        self._last_released_work.clear()
+        self._work_restore_refs.clear()
+        self._started_works.clear()
+        self._last_released_work = {key: value for key, value in self._last_released_work.items() if key in keep}
         self._by_partition.clear()
         self._lease_by_operation.clear()
         self._idle.clear()
         self._done.clear()
+        self._source_done.clear()
         self._cut = None
         self._contributions.clear()
         self._checkpoint_requested = False
@@ -1414,6 +1470,7 @@ class DataflowExecution:
                 'allocation_id': allocation_id, 'boot_id': lease.boot_id,
                 'expires_at_ms': renewed.expires_at_ms})
             self._services.journal_service.renew_worker(renewed)
+            endpoint.update_lease(renewed)
             self._scheduler.leases[allocation_id] = renewed
 
     def _handle_event(self, event):
@@ -1437,10 +1494,22 @@ class DataflowExecution:
             identity = {**payload, 'allocation_id': event.allocation_id,
                         'boot_id': event.boot_id, 'stage_id': lease.stage_id,
                         'partition_ids': list(lease.partition_ids)}
+            if event.kind == 'work_started':
+                if self._phase_work_assignments.get(event.work_id) != (
+                        event.allocation_id, event.boot_id, event.assignment_epoch):
+                    raise DataflowError('FENCED', 'Worker started outside its exact work reservation')
+                identity.update(work_id=event.work_id, assignment_epoch=event.assignment_epoch)
+                self._started_works.add(event.work_id)
             previous = self._current_worker_observations.get(event.allocation_id)
             if previous is not None:
-                if previous != identity:
+                physical = ('worker_process_id', 'allocation_id', 'boot_id', 'stage_id', 'partition_ids')
+                same_work = (previous.get('work_id'), previous.get('assignment_epoch')) == (
+                    identity.get('work_id'), identity.get('assignment_epoch'))
+                if (any(previous[key] != identity[key] for key in physical)
+                        or same_work and previous['runner_thread_id'] != identity['runner_thread_id']):
                     raise DataflowError('FENCED', 'worker identity changed within the same allocation')
+                if event.kind == 'work_started':
+                    self._current_worker_observations[event.allocation_id] = identity
                 return
             self._current_worker_observations[event.allocation_id] = identity
             self._observed_worker_count += 1
@@ -1461,10 +1530,17 @@ class DataflowExecution:
             # An already-started publisher can still pump controls on unwind.
             self._services.journal_service.stop_model_admission(COOPERATIVE_FAILURE_STOP_REASON)
             raise self._failure
+        if event.kind == 'closed':
+            return  # Closure is a physical observation, never logical completion.
+        work = self._works.get(event.work_id)
+        if work is None or self._phase_work_assignments.get(event.work_id) != (
+                event.allocation_id, event.boot_id, event.assignment_epoch):
+            raise DataflowError('FENCED', 'Business observation lacks its current logical work')
+        active_partitions = (work.partition_id,)
         if event.kind == "progress":
             occ, partition = payload['occurrence_id'], payload['partition_id']
             assigned = {n for stage in endpoint._assignment.stages for n in stage.occurrences}
-            if occ not in assigned or partition not in lease.partition_ids:
+            if occ not in assigned or partition not in active_partitions:
                 raise DataflowError("FENCED", "node observation is outside assigned stage")
             from demiflow.execution.journal.dataflow_operator_observations import validated_node_counters
             metrics = validated_node_counters(payload['metrics'])
@@ -1489,7 +1565,7 @@ class DataflowExecution:
                 observer()
             return
         if event.kind in ("data", "terminal"):
-            if payload["producer_partition"] not in lease.partition_ids:
+            if payload["producer_partition"] not in active_partitions:
                 raise DataflowError("FENCED", "data producer differs from allocation")
             if event.kind == "terminal":
                 if not any(n in self._graph.terminals for st in self._physical.stages
@@ -1531,11 +1607,11 @@ class DataflowExecution:
                     edge = next((e for e in self._graph.edges if e.edge_id == payload['edge_id']), None)
                     stage = next((s for s in endpoint._assignment.stages if edge is not None
                                   and {edge.producer, edge.consumer} <= set(s.occurrences)), None)
-                    if stage is None or consumer not in lease.partition_ids or consumer not in stage.partitions:
+                    if stage is None or consumer not in active_partitions or consumer not in stage.partitions:
                         raise DataflowError('FENCED', 'internal input completion differs from sealed membership')
                     self._exchange.record_input_satisfied(edge.edge_id, consumer)
                     return
-                if consumer not in lease.partition_ids or consumer not in spec.consumer_partitions:
+                if consumer not in active_partitions or consumer not in spec.consumer_partitions:
                     raise DataflowError("FENCED", "input completion differs from physical consumer membership")
                 self._exchange.record_input_satisfied(spec.edge_id, consumer)
                 for target, command in self._exchange.close_satisfied_outputs(spec, self._by_partition):
@@ -1545,7 +1621,7 @@ class DataflowExecution:
                 spec = next((e for e in self._physical.exchanges if e.edge_id == payload.get('edge_id')), None)
                 producer = payload.get('producer_partition')
                 if (set(payload) != {'scope', 'edge_id', 'producer_partition'} or spec is None
-                        or producer not in lease.partition_ids or producer not in spec.producer_partitions):
+                        or producer not in active_partitions or producer not in spec.producer_partitions):
                     raise DataflowError('FENCED', 'Stopped output differs from the original producer')
                 for target, command in self._exchange.relay_output_stopped(spec, producer, self._by_partition):
                     self._idle.discard(target._allocation_id)
@@ -1554,7 +1630,7 @@ class DataflowExecution:
                 from ..contracts.dataflow import ProducerCompletion
                 spec = next(x for x in self._physical.exchanges if x.edge_id == payload["edge_id"])
                 producer = payload["producer_partition"]
-                if (spec.mode != "finite_sealed" or producer not in lease.partition_ids
+                if (spec.mode != "finite_sealed" or producer not in active_partitions
                         or producer not in spec.producer_partitions):
                     raise DataflowError("FENCED", "finite completion differs from physical membership")
                 completion = ProducerCompletion(partition_id=producer, generation=spec.route_epoch,
@@ -1565,7 +1641,7 @@ class DataflowExecution:
                     self._deliver_finite(spec, seal)
             elif payload["scope"] == "edge":
                 spec = next(x for x in self._physical.exchanges if x.edge_id == payload["edge_id"])
-                if payload["producer_partition"] not in lease.partition_ids:
+                if payload["producer_partition"] not in active_partitions:
                     raise DataflowError("FENCED", "EOI producer differs from allocation")
                 if self._graph_write is not None:
                     self._graph_write.observe_eoi(spec, payload['producer_partition'])
@@ -1576,7 +1652,7 @@ class DataflowExecution:
             else:
                 from demiflow.execution.contracts.checkpoint import cursor_from_json as _cursor_from_json
                 assignment = endpoint._assignment
-                allowed = {s.split_id for s in assignment.source_splits}
+                allowed = set(work.source_split_ids)
                 cursors = tuple(_cursor_from_json(c) for c in payload["cursors"])
                 if {c.split_id for c in cursors} != allowed:
                     raise DataflowError("FENCED", "EOI cursors differ from source assignment")
@@ -1603,7 +1679,7 @@ class DataflowExecution:
             if (type(generation) is not int or not 0 < generation <= expected
                     or type(sequence) is not int or not 0 < sequence < 2**63):
                 raise DataflowError('FENCED', 'finite checkpoint wait has invalid live generation')
-            if payload['partition_id'] not in lease.partition_ids:
+            if payload['partition_id'] not in active_partitions:
                 raise DataflowError('FENCED', 'finite checkpoint wait differs from worker partition')
             occurrence = payload['occurrence_id']
             if occurrence is not None and type(occurrence) is not str:
@@ -1641,7 +1717,7 @@ class DataflowExecution:
             if generation == expected:
                 self._idle.add(event.allocation_id)
                 getattr(self, '_checkpoint_finite_wait', {}).pop(event.allocation_id, None)
-                if payload.get('source_done') is True and endpoint._assignment.source_splits:
+                if payload.get('source_done') is True and work.source_split_ids:
                     # Flow-credit availability only. Finality still requires the
                     # original authenticated cursor in an actual contribution.
                     self._source_done.add(event.allocation_id)
@@ -1666,7 +1742,7 @@ class DataflowExecution:
                     raise DataflowError('BUDGET_EXCEEDED', 'inline cut exceeds its control allowance')
             contribution = decode_wire(raw, type_name="CutContribution", bounds=self._bounds)
             from ..contracts.dataflow_codec import compute_participant_id
-            expected = {compute_participant_id(lease.stage_id, p) for p in lease.partition_ids}
+            expected = {compute_participant_id(work.stage_id, work.partition_id)}
             if contribution.boot_id != lease.boot_id or contribution.participant_id not in expected:
                 raise DataflowError("FENCED", "cut contribution differs from worker assignment")
             if self._publication_future is not None:
@@ -1679,6 +1755,14 @@ class DataflowExecution:
     def _completed_allocations(self):
         return {owner[0] for work_id, owner in self._phase_work_assignments.items()
                 if work_id in self._pending_completions}
+
+    def _current_work(self, endpoint):
+        binding = endpoint._work_binding
+        return self._works[binding[0]] if binding is not None else None
+
+    def _has_source_work(self, endpoint):
+        work = self._current_work(endpoint)
+        return work is not None and bool(work.source_split_ids)
 
     def _work_completed(self, stage, partition):
         from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
@@ -1907,7 +1991,7 @@ class DataflowExecution:
         if (self._cut is None
                 and not self._checkpoint_requested and not self._stopping):
             sources = {allocation_id for allocation_id, endpoint in self._endpoints.items()
-                       if endpoint._assignment.source_splits}
+                       if self._has_source_work(endpoint)}
             queue_full = (durable is not None and self._acquisition is not None
                           and self._acquisition.claim_window_full())
             if (sources - self._done and (sources <= self._idle | self._done or queue_full)
@@ -2008,17 +2092,19 @@ class DataflowExecution:
         for endpoint in self._endpoints.values():
             # A completed work contributed through 13 has no live snapshot to
             # acknowledge. A prior ordinary snapshot still owns its receipt.
-            own = {key for key, value in self._phase_work_assignments.items()
-                   if value[0] == endpoint._allocation_id}
-            if own and all(c.completion_ref is not None for c in self._contributions.values()
-                           if c.work_id in own):
-                continue
-            try:
-                endpoint.send_business({"kind": "receipt", "cut_id": self._cut.cut_id,
-                                        "commit_id": image.commit_id})
-            except Exception:
-                if not self._publication_stopping:
-                    raise
+            snapshots = (contribution for contribution in self._contributions.values()
+                         if contribution.allocation_id == endpoint._allocation_id
+                         and contribution.boot_id == endpoint._boot_id
+                         and contribution.cut_id == self._cut.cut_id
+                         and contribution.completion_ref is None)
+            for contribution in snapshots:
+                try:
+                    endpoint.send_business({"kind": "receipt", "cut_id": contribution.cut_id,
+                        "commit_id": image.commit_id, 'work_id': contribution.work_id,
+                        'assignment_epoch': contribution.assignment_epoch})
+                except Exception:
+                    if not self._publication_stopping:
+                        raise
         for work_id, ref in getattr(image, 'completed_work', {}).items():
             item = self._pending_completions.get(work_id)
             if item is not None and item['ref'] == ref:
@@ -2109,7 +2195,7 @@ class DataflowExecution:
         # worker. Extremely small windows rotate the admitted source owners at
         # ACK boundaries; zero-share owners stay paused and still contribute.
         sources = sorted(key for key, endpoint in self._endpoints.items()
-                         if endpoint._assignment.source_splits
+                         if self._has_source_work(endpoint)
                          and key not in self._completed_allocations()
                          and (self._publication_resumed or key not in self._source_done))
         limits = self._action.context.limits
@@ -2210,7 +2296,7 @@ class DataflowExecution:
                 or len(self._phases) != 1):
             return
         sources = [endpoint for key, endpoint in self._endpoints.items()
-                   if endpoint._assignment.source_splits and key not in self._done]
+                   if self._has_source_work(endpoint) and key not in self._done]
         limits = self._action.context.limits
         if len(sources) > min(limits['checkpoint_unconfirmed_rows'], limits['checkpoint_unconfirmed_bytes']):
             return  # A serial source grant rotates only at a real ACK boundary.
@@ -2259,7 +2345,7 @@ class DataflowExecution:
         self._start_checkpoint_deadline()
         self._idle.clear()
         sources = {allocation_id for allocation_id, endpoint in self._endpoints.items()
-                   if endpoint._assignment.source_splits and allocation_id not in self._completed_allocations()}
+                   if self._has_source_work(endpoint) and allocation_id not in self._completed_allocations()}
         # Durable residency has its own parked-frontier protocol. Finite phases
         # without sources likewise retain the ordinary all-participant pause.
         self._checkpoint_deferred = (set(self._endpoints) - sources

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 
 from ..contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import document, identity
@@ -15,6 +15,26 @@ class _Delivery:
     edge: str | None
     peer: bool = False
     pending_release: bool = False
+    producer_identity: tuple | None = field(init=False)
+    receiver_identity: tuple | None = field(init=False)
+
+    def __post_init__(self):
+        self.producer_identity = _logical_identity(self.producer)
+        self.receiver_identity = _logical_identity(self.receiver)
+
+
+def _logical_identity(endpoint):
+    if endpoint is None:
+        return None
+    identity_value = endpoint.logical_worker_identity
+    if identity_value[1] is None:
+        raise DataflowError('FENCED', 'Delivery requires the original active logical work')
+    return identity_value
+
+
+def _ack_command(key, owner, **fields):
+    work, epoch = owner[1]
+    return dict(kind='ack', delivery_id=key, work_id=work, assignment_epoch=epoch, **fields)
 
 
 class DeliveryExchange:
@@ -99,9 +119,11 @@ class DeliveryExchange:
                 and receiver.logical_worker_identity == self._finite_acks[key]):
             return
         if (entry is None and receiver is not None and key in self._released_peers
-                and receiver.worker_identity == self._released_peers[key][1]):
+                and _logical_identity(receiver) == self._released_peers[key][1]):
             return
-        if entry is None or receiver is not entry.receiver or (receiver is None and key in self._parked):
+        if (entry is None or receiver is not entry.receiver
+                or _logical_identity(receiver) != entry.receiver_identity
+                or receiver is None and key in self._parked):
             raise DataflowError("FENCED", "ack is not from the expected consumer")
         if entry.pending_release:
             return
@@ -112,8 +134,8 @@ class DeliveryExchange:
             # A decoded socket record no longer borrows its sender's bytes.
             # Its credit can return, but the sender still owes actual release.
             entry.pending_release = True
-            entry.producer.send_business({'kind': 'ack', 'phase': 'input_admitted', 'delivery_id': key})
-            entry.producer.send_business({'kind': 'ack', 'phase': 'release_body', 'delivery_id': key})
+            entry.producer.send_business(_ack_command(key, entry.producer_identity, phase='input_admitted'))
+            entry.producer.send_business(_ack_command(key, entry.producer_identity, phase='release_body'))
             return
         del self._inflight[key]
         if entry.edge is None and receiver is not None:
@@ -122,7 +144,7 @@ class DeliveryExchange:
         if parked is not None:
             parked['consumed'] = True
         if entry.producer is not None:
-            entry.producer.send_business({'kind': 'ack', 'delivery_id': key})
+            entry.producer.send_business(_ack_command(key, entry.producer_identity))
             if parked is not None:
                 self._credited.add(key)
 
@@ -130,13 +152,14 @@ class DeliveryExchange:
         entry = self._inflight.get(key)
         if entry is None:
             previous = self._released_peers.get(key)
-            if previous is not None and producer.worker_identity == previous[0]:
+            if previous is not None and _logical_identity(producer) == previous[0]:
                 return
-        if entry is None or producer is not entry.producer:
+        if (entry is None or producer is not entry.producer
+                or _logical_identity(producer) != entry.producer_identity):
             raise DataflowError('FENCED', 'release is not from the original producer')
         if not entry.peer or not entry.pending_release:
             raise DataflowError('INVALID_CONTRACT', 'producer release precedes consumer admission')
-        self._released_peers[key] = (producer.worker_identity, entry.receiver.worker_identity)
+        self._released_peers[key] = (entry.producer_identity, entry.receiver_identity)
         del self._inflight[key]
         if len(self._released_peers) > self._peer_history_limit:
             self._released_peers.pop(next(iter(self._released_peers)))
@@ -200,7 +223,7 @@ class DeliveryExchange:
         returned = False
         for key, entry in self._parked.items():
             if entry['consumed'] and entry['payload']['producer_partition'] in partitions and key not in self._credited:
-                endpoint.send_business({'kind': 'ack', 'delivery_id': key})
+                endpoint.send_business(_ack_command(key, _logical_identity(endpoint)))
                 self._credited.add(key)
                 returned = True
         if returned:
