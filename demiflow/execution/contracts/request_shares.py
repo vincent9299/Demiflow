@@ -553,3 +553,55 @@ def decode_request_share_reply(payload, *, bounds):
         raise _invalid('Unknown request share reply')
     encode_request_share_reply(reply, bounds=bounds)
     return reply
+
+
+def decode_request_bindings(payload, *, bounds):
+    """Validate the nested declarations stored under a versioned run identity."""
+    raw = _fields(payload, RequestBindings)
+    if any(not isinstance(raw[name], Mapping) for name in ('policies', 'resources', 'member_pools')):
+        raise _invalid('Stored request bindings are not mappings')
+    _bounded_document({name: dict(items) for name, items in raw.items()}, bounds)
+    if len(raw['policies']) + len(raw['resources']) > bounds.max_nodes:
+        raise DataflowError('BUDGET_EXCEEDED', 'Run request declarations exceed the control bound')
+
+    def quota(value):
+        data = _fields(value, QuotaLimit)
+        if data['rate'] is not None:
+            data['rate'] = RateLimit(**_fields(data['rate'], RateLimit))
+        return QuotaLimit(**data)
+
+    def secret(value):
+        if not isinstance(value, Mapping) or value.keys() != {'secret_env'}:
+            raise _invalid('Stored request credential is not a secret reference')
+        try:
+            return Secret(value['secret_env'])
+        except ValueError:
+            raise _invalid('Stored request credential has an invalid reference') from None
+
+    def resource(value):
+        data = _fields(value, RequestResourceDeclaration)
+        if data['limit'] is not None:
+            data['limit'] = quota(data['limit'])
+        if data['credential_ref'] is not None:
+            data['credential_ref'] = secret(data['credential_ref'])
+        if isinstance(data['proxy'], Mapping):
+            data['proxy'] = secret(data['proxy'])
+        return RequestResourceDeclaration(**data)
+
+    def rule(value):
+        data = _fields(value, QuotaRule)
+        data['limit'] = quota(data['limit'])
+        return QuotaRule(**data)
+
+    def policy(value):
+        data = _fields(value, RequestPolicyDeclaration)
+        if not isinstance(data['quotas'], Mapping):
+            raise _invalid('Stored request quota rules are not a mapping')
+        data['quotas'] = {name: rule(item) for name, item in data['quotas'].items()}
+        return RequestPolicyDeclaration(**data)
+
+    bindings = RequestBindings({name: policy(item) for name, item in raw['policies'].items()},
+                               {name: resource(item) for name, item in raw['resources'].items()},
+                               raw['member_pools'])
+    check_request_bindings_bounds(bindings, bounds)
+    return bindings

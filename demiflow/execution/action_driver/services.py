@@ -46,13 +46,15 @@ def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: 
 def resolve_action_runtime(request):
     """Intersect the frozen action settings with the run and per-action ceilings."""
     execution = request.execution
-    if request.provider == 'native_remote' and execution.worker_mode_explicit and execution.worker_mode == 'thread':
-        raise DataflowError("UNSUPPORTED_CAPABILITY", "Native multi-host execution requires managed processes")
+    if request.provider != 'local' and execution.worker_mode_explicit and execution.worker_mode == 'thread':
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Thread mode requires a local Worker deployment')
     options = {}
     if execution.workers is not None:
         options['max_active_workers'] = execution.workers
     if execution.memory_bytes is not None:
         options['memory_bytes'] = execution.memory_bytes
+    if execution.default_partitions is not None:
+        options['default_partitions'] = execution.default_partitions
     run = request.action.context
     if execution.limits is None:
         # Internal callers may construct a request and supply policy separately.

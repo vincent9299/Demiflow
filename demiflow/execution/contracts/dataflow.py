@@ -1983,6 +1983,7 @@ class ActionExecutionInputs:
     batch_rows: int | None = None
     block_size: int | None = None
     partitions: int | None = None
+    default_partitions: int | None = None
     worker_mode: Literal["process", "thread"] | None = None
     worker_mode_explicit: bool = False
     native_resources: Mapping[str, Json] | None = None
@@ -1992,7 +1993,7 @@ class ActionExecutionInputs:
     worker_host_ref: str | None = None
 
     def __post_init__(self):
-        for name in ("workers", "memory_bytes", "batch_rows", "block_size", "partitions"):
+        for name in ("workers", "memory_bytes", "batch_rows", "block_size", "partitions", "default_partitions"):
             value = getattr(self, name)
             if value is not None:
                 _int(value, "ActionExecutionInputs." + name, minimum=0 if name == "batch_rows" else 1)
