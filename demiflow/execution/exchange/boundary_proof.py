@@ -19,9 +19,19 @@ from ..contracts.record_codec import RECORD_FRAMES_MEDIA_TYPE, iter_record_frame
 
 @dataclass(frozen=True)
 class BoundaryProof:
+    """Bounded process-local proof; installing next prefixes still requires ACK.
+
+    ``open_blocks`` contains only exact, not-yet-compacted descriptors already
+    present in the candidate. It holds no body and creates no durable history.
+    """
     cut_id: str
     plan_id: str
     boundary_digests: Mapping
+    action_id: str
+    sequence: int
+    next_prefixes: Mapping
+    completed_digests: Mapping
+    open_blocks: Mapping
 
 
 def _fail(message, code='CORRUPT_ARTIFACT'):
@@ -35,7 +45,10 @@ def _logical(boundary):
         item.pop('data_ref')
         item['blocks'] = [dict(stream=block['stream'], block=block['block']) for block in item['blocks']]
         outputs.append(item)
-    return dict(work_id=boundary['work_id'], outputs=outputs)
+    result = dict(work_id=boundary['work_id'], outputs=outputs)
+    if boundary['schema'] == contract.LOCAL_BOUNDARY_SCHEMA_V2:
+        result.update(schema=contract.LOGICAL_FRONTIER_SCHEMA_V2, prefix=thaw_json(boundary['prefix']))
+    return result
 
 
 def _merge(blocks, block):
@@ -47,11 +60,6 @@ def _merge(blocks, block):
             _fail('same original block rows are claimed twice')
         block = {**block, 'rows': contract.merge_checkpoint_ranges(list(previous['rows']) + list(block['rows']))}
     blocks[block['delivery_id']] = block
-
-
-def _covered(actual, expected):
-    return (actual is not None and contract.checkpoint_block_matches(actual, expected)
-            and contract.checkpoint_ranges_contain(actual['rows'], expected['rows']))
 
 
 class _Materials:
@@ -110,7 +118,7 @@ class _Materials:
 
 
 def prove_local_boundaries(boundaries, *, cut, physical, graph, store, bounds,
-                           delivery_evidence, terminal_evidence, completed_evidence=None):
+                           delivery_evidence, terminal_evidence, completed_evidence=None, prior_proof=None):
     """Prove the complete candidate, then return a process-local result.
 
     ``delivery_evidence[work_id]`` is the original authenticated WorkerEvent,
@@ -119,13 +127,14 @@ def prove_local_boundaries(boundaries, *, cut, physical, graph, store, bounds,
     are ``(work_id, output_id)`` and values ``(ArtifactRef, start, end)``.
     No caller-visible frontier is advanced on a partial or failed proof.
 
-    This first path requires explicit original blocks. Compressed prefixes and
-    replay gaps require their original confirmed-image/program proof and are
-    explicitly refused until that consumer is connected, never guessed here.
+    Explicit blocks prove new work; v2 prefixes must equal ``prior_proof``
+    from 13's original ACK validation. ``next_prefixes`` may be installed only
+    after this candidate itself is ACKed. Replay gaps still require their
+    original sealed program proof and are refused rather than guessed here.
     """
     return _prove_boundary_set(boundaries, cut=cut, physical=physical, graph=graph, store=store,
         bounds=bounds, delivery_evidence=delivery_evidence, terminal_evidence=terminal_evidence,
-        completed_evidence=completed_evidence)
+        completed_evidence=completed_evidence, prior_proof=prior_proof)
 
 
 def prove_confirmed_local_boundaries(boundaries, *, image, physical, graph, store, bounds,
@@ -180,14 +189,18 @@ def prove_confirmed_local_boundaries(boundaries, *, image, physical, graph, stor
         raw = b''.join(chunks)
         chunks.clear()
         original = contract.decode_local_boundary(raw, bounds=bounds)
+        expected_media = (contract.LOCAL_BOUNDARY_MEDIA_V2 if original['schema'] == contract.LOCAL_BOUNDARY_SCHEMA_V2
+                          else contract.LOCAL_BOUNDARY_MEDIA)
+        if ref.media_type != expected_media:
+            _fail('confirmed boundary media differs from its explicit version')
         if original != contract.decode_local_boundary(boundaries[work_id], bounds=bounds):
             _fail('provided boundary differs from the original ACK contribution', 'FENCED')
     return _prove_boundary_set(boundaries, cut=image.cut, physical=physical, graph=graph, store=store,
-        bounds=bounds, boundary_digests=digests, terminal_evidence=terminal_evidence, completed_evidence=completed)
+        bounds=bounds, boundary_digests=digests, terminal_evidence=terminal_evidence, completed_evidence=completed, confirmed=True)
 
 
 def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, terminal_evidence,
-                        delivery_evidence=None, boundary_digests=None, completed_evidence=None):
+                        delivery_evidence=None, boundary_digests=None, completed_evidence=None, prior_proof=None, confirmed=False):
     from ..contracts.checkpoint_control import decode_checkpoint_captured
     if type(cut) is not CutRequest or type(physical) is not PhysicalDataflow or type(graph) is not DataflowGraph:
         _fail('proof requires the original sealed plan, graph and cut', 'INVALID_CONTRACT')
@@ -205,6 +218,11 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
         _fail('candidate and authenticated capture membership differ', 'FENCED')
     if len(boundaries) + len(completed_evidence) > bounds.max_partitions:
         _fail('candidate exceeds the original partition bound', 'BUDGET_EXCEEDED')
+    if prior_proof is not None and (type(prior_proof) is not BoundaryProof
+            or (prior_proof.action_id, prior_proof.plan_id) != (graph.action_id, physical.plan_id)
+            or prior_proof.sequence >= cut.sequence):
+        _fail('prior proof is not the preceding verified action/plan generation', 'FENCED')
+    from .boundary_prefix import empty_prefix, has_prefix, prefix_maps, prove_stream_ranges, next_boundary_prefix
     stages = {stage.stage_id: stage for stage in physical.stages}
     edges, specs = {edge.edge_id: edge for edge in graph.edges}, {spec.edge_id: spec for spec in physical.exchanges}
     splits, sources = {item.split_id: item for item in physical.splits}, {item.source_id: item for item in physical.sources}
@@ -243,6 +261,11 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
             execution_identity = event_identity
             if facts['output_frontier'] != contract.decode_logical_output_frontier(_logical(value), bounds=bounds):
                 _fail('saved output differs from the actually captured logical frontier', 'FENCED')
+        if value['schema'] == contract.LOCAL_BOUNDARY_SCHEMA_V2:
+            prefix = value['prefix']
+            if not confirmed and has_prefix(prefix):
+                if prior_proof is None or prior_proof.next_prefixes.get(work_id) != prefix:
+                    _fail('compressed prefix lacks its exact preceding ACK proof', 'FENCED')
         parsed[work_id], captured[work_id] = value, facts
 
     def edge_stream(stream, work, *, output=False, occurrence=None, port=None):
@@ -251,6 +274,9 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
                 or stream['producer_partition'] not in spec.producer_partitions
                 or stream['target_partition'] not in spec.consumer_partitions):
             _fail('stream differs from its sealed exchange membership', 'FENCED')
+        from .streams import exchange_stream_targets
+        if stream['target_partition'] not in exchange_stream_targets(spec, stream['producer_partition']):
+            _fail('stream is not reachable under its sealed routing', 'FENCED')
         if output:
             valid = (work.partition_id == stream['producer_partition'] and occurrence == edge.producer
                      and port == edge.output_port)
@@ -264,6 +290,8 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
 
     materials = _Materials(store, bounds)
     produced, consumed, selected_terminal = {}, {}, set()
+    producer_prefixes, consumer_prefixes = {}, {}
+    completed_digests = {}
     for work_id, completed in completed_evidence.items():
         if (type(completed) is not WorkCompletion or completed.work_id != work_id
                 or completed.action_id != graph.action_id
@@ -280,13 +308,31 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
                 _fail('completion differs from its frozen original owner', 'FENCED')
         from .dataflow_channels import read_completion_frontiers
         docs = read_completion_frontiers(completed, physical=physical, store=store, bounds=bounds)
+        from ..contracts.dataflow_codec import wire_digest
+        completed_digests[work_id] = wire_digest(completed, 'WorkCompletion', bounds)
+        inherited = prior_proof is not None and prior_proof.completed_digests.get(work_id) == completed_digests[work_id]
         for channel, doc in docs.items():
+            if doc['channel_state']['mode'] == 'finite_sealed':
+                _fail('mixed finite completion requires its original manifest range projection', 'UNSUPPORTED_CAPABILITY')
             if doc['schema'] != 'demiflow.channel_completion.v3':
                 _fail('older completion lacks exact ranges for a mixed local candidate', 'UNSUPPORTED_CAPABILITY')
+            cp = doc['exact_coverage']['prefix']
+            if has_prefix(cp) and not confirmed and not inherited:
+                old = None if prior_proof is None else prior_proof.next_prefixes.get(work_id)
+                if old is None:
+                    _fail('completed prefix lacks its exact preceding ACK proof', 'FENCED')
+                for direction in ('inputs', 'outputs'):
+                    expected = [entry for entry in old[direction] if entry['stream']['edge_id'] == doc['channel_state']['edge_id']]
+                    if thaw_json(cp[direction]) != thaw_json(expected):
+                        _fail('completed prefix changes its original ACK certificate', 'FENCED')
+            for name, table in (('inputs', consumer_prefixes), ('outputs', producer_prefixes)):
+                for entry in cp[name]:
+                    key = contract.checkpoint_stream_id(entry['stream'])
+                    if key in table:
+                        _fail('completion repeats a certified stream', 'FENCED')
+                    table[key] = entry
             for direction, table in (('inputs', consumed), ('outputs', produced)):
                 for item in doc['exact_coverage'][direction]:
-                    if item['coverage']['through_route']:
-                        _fail('completed prefix requires original confirmed delivery-chain proof', 'UNSUPPORTED_CAPABILITY')
                     blocks = table.setdefault(contract.checkpoint_stream_id(item['stream']), {})
                     for block in item['coverage']['blocks']:
                         _merge(blocks, thaw_json(block))
@@ -303,6 +349,18 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
             selected_terminal.add(key)
     for work_id, boundary in parsed.items():
         work, stage = cut.work_specs[work_id], stages[cut.work_specs[work_id].stage_id]
+        prefix = prefix_maps(boundary.get('prefix', empty_prefix()))
+        for name, target in (('inputs', consumer_prefixes), ('outputs', producer_prefixes)):
+            for stream_id, entry in prefix[name].items():
+                original_edge = edges.get(entry['stream']['edge_id'])
+                if original_edge is None:
+                    _fail('prefix names an unsealed original edge', 'FENCED')
+                edge_stream(entry['stream'], work, output=name == 'outputs',
+                    occurrence=original_edge.producer if name == 'outputs' else None,
+                    port=original_edge.output_port if name == 'outputs' else None)
+                if stream_id in target:
+                    _fail('candidate repeats one original certified stream', 'FENCED')
+                target[stream_id] = entry
         for item in (*boundary['inputs'], *boundary['pending_inputs']):
             stream, port, coverage = item['stream'], item['port'], item['coverage']
             if stream['kind'] == 'source':
@@ -314,7 +372,7 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
                     _fail('source input differs from its original sealed split and version', 'FENCED')
             else:
                 edge_stream(stream, work, occurrence=port['occurrence_id'], port=port['input_port'])
-                if coverage['through_route']:
+                if coverage['through_route'] and boundary['schema'] != contract.LOCAL_BOUNDARY_SCHEMA_V2:
                     _fail('compressed edge prefix requires original confirmed delivery-chain proof', 'UNSUPPORTED_CAPABILITY')
                 blocks = consumed.setdefault(contract.checkpoint_stream_id(stream), {})
                 for block in coverage['blocks']:
@@ -369,15 +427,31 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
                 selected_terminal.add(key)
     if set(terminal_evidence) != selected_terminal:
         _fail('terminal evidence names ranges outside the captured candidate', 'FENCED')
-    # Both directions are essential: a late consumer cannot capture input that
-    # its producer has not captured, even when that input has reliable material.
-    for stream_id in set(produced) | set(consumed):
-        original, accounted = produced.get(stream_id, {}), consumed.get(stream_id, {})
-        for key, block in original.items():
-            if not _covered(accounted.get(key), block):
-                _fail('producer has a missing downstream processed/pending/gap range')
-        for key, block in accounted.items():
-            if not _covered(original.get(key), block):
-                _fail('consumer boundary is ahead of its original producer frontier')
+    # A prefix is an original ACK certificate, not a numerical max tail.
+    # New members still retain their exact original descriptors and materials.
+    if not confirmed and prior_proof is not None:
+        from .boundary_prefix import covered_by_prefix
+        for stream, blocks in consumed.items():
+            for block in blocks.values():
+                if covered_by_prefix(block, producer_prefixes.get(stream)):
+                    original = prior_proof.open_blocks.get(stream, {}).get(block['delivery_id'])
+                    if original is None or not contract.checkpoint_block_matches(original, block):
+                        _fail('old unprocessed block differs from its original ACK range', 'FENCED')
+    prove_stream_ranges(produced, consumed, producer_prefixes, consumer_prefixes)
+    next_prefixes = {work_id: next_boundary_prefix(value, bounds=bounds) for work_id, value in parsed.items()}
+    next_inputs = {contract.checkpoint_stream_id(item['stream']): item for value in next_prefixes.values()
+                   for item in value['inputs']}
+    # Keep only the already described, still-uncompacted block identities for
+    # the next live proof. These are not durable history and own no body.
+    open_blocks = {}
+    for stream in set(produced) | set(consumed):
+        candidates = {**produced.get(stream, {}), **consumed.get(stream, {})}
+        through = next_inputs.get(stream, {}).get('through_route', 0)
+        values = {key: contract.decode_checkpoint_block({**thaw_json(block), 'rows': [[0, block['row_count']]]}, bounds=bounds)
+                  for key, block in candidates.items() if block['last_route_sequence'] >= through}
+        if values:
+            open_blocks[stream] = MappingProxyType(values)
     return BoundaryProof(cut.cut_id, physical.plan_id,
-        MappingProxyType({work_id: captured[work_id]['boundary_digest'] for work_id in sorted(parsed)}))
+        MappingProxyType({work_id: captured[work_id]['boundary_digest'] for work_id in sorted(parsed)}),
+        graph.action_id, cut.sequence,
+        MappingProxyType(next_prefixes), MappingProxyType(completed_digests), MappingProxyType(open_blocks))

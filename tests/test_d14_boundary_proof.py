@@ -72,14 +72,16 @@ def evidence(boundaries, cut, graph, bounds):
             for block in output['blocks']:
                 block.pop('material')
         digest = contract.local_boundary_digest(**{key: boundary[key] for key in
-            ('cut_id', 'work_id', 'plan_revision', 'inputs', 'outputs', 'pending_inputs')}, state_digests={}, bounds=bounds)
+            ('cut_id', 'work_id', 'plan_revision', 'inputs', 'outputs', 'pending_inputs')}, state_digests={}, bounds=bounds,
+            **({'prefix': boundary['prefix']} if 'prefix' in boundary else {}))
         capture = contract.checkpoint_capture_key(contract.checkpoint_storage_key(graph.action_id, cut.cut_id),
             plan_revision=cut.plan_revision, stage_id=work.stage_id, partition_id=work.partition_id)
         allocation, boot, epoch = cut.work_assignments[work_id]
         events[work_id] = WorkerEvent('demiflow.dataflow_event.v4', 'checkpoint_captured', sha(work_id),
             'run', 1, 'fence', allocation, boot, cut.plan_revision, 'scope', 1, None,
             dict(cut_id=cut.cut_id, capture_id=capture, boundary_digest=digest,
-                 output_frontier=dict(work_id=work_id, outputs=outputs)), work_id, epoch)
+                 output_frontier=dict(work_id=work_id, outputs=outputs, **({'schema': contract.LOGICAL_FRONTIER_SCHEMA_V2, 'prefix': boundary['prefix']}
+                                    if 'prefix' in boundary else {}))), work_id, epoch)
     return events
 
 
@@ -178,14 +180,16 @@ def saved_image(items):
     for work_id, value in boundaries.items():
         work = cut.work_specs[work_id]
         raw = contract.encode_local_boundary(value, bounds=bounds)
-        ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=contract.LOCAL_BOUNDARY_MEDIA)
+        ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=(contract.LOCAL_BOUNDARY_MEDIA_V2
+            if value['schema'] == contract.LOCAL_BOUNDARY_SCHEMA_V2 else contract.LOCAL_BOUNDARY_MEDIA))
         refs.append(ref)
         allocation, boot, epoch = cut.work_assignments[work_id]
         contributions.append(CutContribution(cut.cut_id, compute_participant_id(work.stage_id, work.partition_id), boot,
             (), {}, {}, (), (), {}, False, schema='demiflow.dataflow_cut_contribution.v5',
             work_id=work_id, allocation_id=allocation, assignment_epoch=epoch, local_boundary_ref=ref))
         digests[work_id] = contract.local_boundary_digest(**{key: value[key] for key in
-            ('cut_id', 'work_id', 'plan_revision', 'inputs', 'outputs', 'pending_inputs')}, state_digests={}, bounds=bounds)
+            ('cut_id', 'work_id', 'plan_revision', 'inputs', 'outputs', 'pending_inputs')}, state_digests={}, bounds=bounds,
+            **({'prefix': value['prefix']} if 'prefix' in value else {}))
     image = RecoveryImage(sha('original-ACK'), cut, tuple(contributions), {}, (),
         schema='demiflow.dataflow_recovery_image.v5', resume_work_ids=tuple(sorted(boundaries)), material_roots=tuple(refs))
     return image, digests
@@ -259,7 +263,8 @@ def completed_producer(items, *, exact=True):
         assert state.routing.next_ordinal(spec.channel_id) == i
     entry = boundaries[works['p'].work_id]['outputs'][0]['blocks'][0]
     coverage = dict(inputs=[], outputs=[dict(stream=entry['stream'],
-        coverage=dict(kind='edge', through_route=0, blocks=[entry['block']]))])
+        coverage=dict(kind='edge', through_route=0, blocks=[entry['block']]))],
+        prefix=dict(inputs=[], outputs=[], output_positions=[]))
     refs = exchange.snapshot_channels(state, cut=None, store=store, work_id=works['p'].work_id,
         frontier=dict(closed_inputs=[], emitted_eoi=[spec.edge_id], durable_deliveries={}, consumed_deliveries={},
                       transport_tails={spec.edge_id: {'c': 1}}), exact_coverage=coverage if exact else None)
@@ -320,3 +325,119 @@ def test_confirmed_mixed_candidate_reads_original_completion_not_a_fake_event(mo
         physical=physical, graph=graph, store=store, bounds=bounds,
         boundary_digests={active.work_id: digests[active.work_id]}, terminal_evidence={})
     assert set(proof.boundary_digests) == {active.work_id}
+
+
+def advance_candidate(items, prior, *, sequence, finish_input):
+    bounds, store, graph, physical, cut, works, old = items
+    boundaries = deepcopy(old)
+    cut = replace(cut, cut_id=sha('cut-' + str(sequence)), sequence=sequence)
+    for work_id, boundary in boundaries.items():
+        cert = thaw_json(prior.next_prefixes[work_id])
+        boundary.update(schema=contract.LOCAL_BOUNDARY_SCHEMA_V2, cut_id=cut.cut_id, prefix=cert)
+        for value in boundary['inputs']:
+            previous = next((v for v in cert['inputs'] if v['stream'] == value['stream']), None)
+            value['coverage']['through_route'] = previous['through_route'] if previous else 0
+            value['coverage']['blocks'] = [block for block in value['coverage']['blocks']
+                                          if block['first_route_sequence'] >= value['coverage']['through_route']]
+            if finish_input:
+                for block in value['coverage']['blocks']: block['rows'] = [[0, block['row_count']]]
+        if finish_input: boundary['gaps'] = []
+        for output in boundary['outputs']:
+            position = next((v['end_output'] for v in cert['output_positions'] if all(
+                v[key] == output[key] for key in ('occurrence_id', 'partition_id', 'output_port'))), 0)
+            output['start_output'] = position
+            output['rows'] = output['end_output'] - position
+            output['blocks'] = []
+            output['input_slices'] = [dict(input_id=v['input_id'], coverage=v['coverage']) for v in boundary['inputs']]
+            output['output_id'] = contract.checkpoint_output_id(output, work_id=work_id, bounds=bounds)
+    return bounds, store, graph, physical, cut, works, boundaries
+
+
+def prove_next(items, prior):
+    bounds, store, graph, physical, cut, works, boundaries = items
+    return prove_local_boundaries(boundaries, cut=cut, physical=physical, graph=graph, store=store,
+        bounds=bounds, delivery_evidence=evidence(boundaries, cut, graph, bounds), terminal_evidence={}, prior_proof=prior)
+
+
+def test_prior_ack_prefix_preserves_sparse_counts_and_drops_only_confirmed_whole_blocks():
+    first = fixture(); p1 = prove(first)
+    pstream = p1.next_prefixes[first[-2]['p'].work_id]['outputs'][0]
+    assert (pstream['through_route'], pstream['rows']) == (3, 2)
+    assert p1.next_prefixes[first[-2]['c'].work_id]['inputs'] == ()  # partial block still blocks compression
+    second = advance_candidate(first, p1, sequence=2, finish_input=True)
+    p2 = prove_next(second, p1)
+    cstream = p2.next_prefixes[first[-2]['c'].work_id]['inputs'][0]
+    assert (cstream['through_route'], cstream['rows']) == (3, 2)
+    third = advance_candidate(second, p2, sequence=3, finish_input=True)
+    p3 = prove_next(third, p2)
+    assert p3.next_prefixes == p2.next_prefixes
+    assert all(not item['coverage']['blocks'] for boundary in third[-1].values() for item in boundary['inputs'])
+    assert all(not output['blocks'] for boundary in third[-1].values() for output in boundary['outputs'])
+
+
+def test_prefix_rejects_forged_counts_missing_ack_and_other_plan_generation():
+    first = fixture(); prior = prove(first)
+    second = advance_candidate(first, prior, sequence=2, finish_input=True)
+    with pytest.raises(DataflowError, match='preceding ACK proof'):
+        prove_next(second, None)
+    forged = deepcopy(second[-1])
+    forged[first[-2]['p'].work_id]['prefix']['outputs'][0]['rows'] = 3
+    changed = (*second[:-1], forged)
+    with pytest.raises(DataflowError, match='preceding ACK proof'):
+        prove_next(changed, prior)
+    with pytest.raises(DataflowError, match='action/plan generation'):
+        prove_next(second, replace(prior, plan_id=sha('another-plan')))
+
+
+def test_confirmed_v2_prefix_needs_only_current_ack_material_not_historical_bodies(monkeypatch):
+    from demiflow.execution.contracts import checkpoint_control
+    first = fixture(); p1 = prove(first)
+    second = advance_candidate(first, p1, sequence=2, finish_input=True); p2 = prove_next(second, p1)
+    third = advance_candidate(second, p2, sequence=3, finish_input=True)
+    image, digests = saved_image(third)
+    store = third[1]
+    current = {ref.digest for ref in image.material_roots}
+    for key in list(store.objects):
+        if key not in current:
+            del store.objects[key]  # No recursive material chain is retained.
+    monkeypatch.setattr(checkpoint_control, 'decode_checkpoint_captured',
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError('retired event')))
+    restored = prove_saved(third, image, digests)
+    assert restored.next_prefixes == p2.next_prefixes
+    assert not restored.open_blocks
+
+
+def test_live_prefix_cannot_substitute_another_original_old_block_identity():
+    first = fixture(); prior = prove(first)
+    second = advance_candidate(first, prior, sequence=2, finish_input=True)
+    value = second[-1][second[-2]['c'].work_id]
+    value['inputs'][0]['coverage']['blocks'][0]['block_id'] = sha('foreign-old-body')
+    for output in value['outputs']:
+        output['output_id'] = contract.checkpoint_output_id(output, work_id=value['work_id'], bounds=second[0])
+    with pytest.raises(DataflowError, match='old unprocessed block differs'):
+        prove_next(second, prior)
+
+
+def test_natural_completion_can_reuse_its_original_ack_prefix_after_block_compaction():
+    from demiflow.execution.exchange import dataflow_channels as exchange
+    from demiflow.execution.contracts.dataflow import ArtifactRef
+    from demiflow.execution.contracts.recovery_contract import document
+    first = fixture(); completed = completed_producer(first)
+    prior = prove(first)
+    second = advance_candidate(first, prior, sequence=2, finish_input=True)
+    store, bounds = first[1], first[0]
+    refs = dict(completed.channels)
+    spec, = first[3].exchanges
+    ref = ArtifactRef(**dict(refs[spec.channel_id]['state_ref']))
+    doc = json.loads(b''.join(store.read(ref, max_bytes=ref.size_bytes)))
+    prefix = thaw_json(prior.next_prefixes[completed.work_id]); prefix['output_positions'] = []
+    doc['exact_coverage']['prefix'] = prefix
+    doc['exact_coverage']['outputs'][0]['coverage'] = dict(kind='edge', through_route=2, blocks=[])
+    raw = document(doc)
+    ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=exchange.CHANNEL_COMPLETION_MEDIA_V3)
+    completed = replace(completed, channels={spec.channel_id: dict(kind='whole_frontier', state_ref=asdict(ref))})
+    cid = second[-2]['c'].work_id
+    proof = prove_local_boundaries({cid: second[-1][cid]}, cut=second[4], physical=second[3], graph=second[2],
+        store=store, bounds=bounds, delivery_evidence={cid: evidence(second[-1], second[4], second[2], bounds)[cid]},
+        terminal_evidence={}, completed_evidence={completed.work_id: completed}, prior_proof=prior)
+    assert proof.next_prefixes[cid]['inputs'][0]['rows'] == 2

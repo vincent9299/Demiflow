@@ -13,9 +13,10 @@ from ..contracts.recovery_contract import document
 
 def decode_completion_coverage(value, *, bounds):
     """Normalize the two closed lists using the original stream/range codecs."""
-    if not isinstance(value, Mapping) or set(value) != {'inputs', 'outputs'}:
+    if not isinstance(value, Mapping) or set(value) != {'inputs', 'outputs', 'prefix'}:
         raise DataflowError('INVALID_CONTRACT', 'Completion requires closed exact input/output coverage')
-    result, blocks = {}, set()
+    prefix = contract.decode_checkpoint_prefix(value['prefix'], bounds=bounds)
+    result, blocks = {'prefix': thaw_json(prefix)}, set()
     for direction in ('inputs', 'outputs'):
         values = value[direction]
         if not isinstance(values, (tuple, list)) or len(values) > bounds.max_pending_events:
@@ -46,26 +47,37 @@ def project_completion_coverage(value, *, specs, bounds):
     value = decode_completion_coverage(value, bounds=bounds)
     by_edge = {spec.edge_id: spec for spec in specs}
     result = {spec.channel_id: dict(inputs=[], outputs=[]) for spec in specs}
-    for direction, entries in value.items():
-        for item in entries:
+    for direction in ('inputs', 'outputs'):
+        for item in value[direction]:
             spec = by_edge.get(item['stream']['edge_id'])
             if spec is None:
                 raise DataflowError('FENCED', 'Completion coverage names an unowned channel')
             result[spec.channel_id][direction].append(item)
+    for spec in specs:
+        result[spec.channel_id]['prefix'] = {
+            name: [item for item in value['prefix'][name] if item['stream']['edge_id'] == spec.edge_id]
+            for name in ('inputs', 'outputs')}
+        result[spec.channel_id]['prefix']['output_positions'] = []
     return result
 
 
 def validate_completion_coverage(value, *, spec, partition, bounds):
     """Check every sealed stream, including empty streams, in the real direction."""
     value = decode_completion_coverage(value, bounds=bounds)
+    from .streams import exchange_stream_producers, exchange_stream_targets
     for direction in ('inputs', 'outputs'):
+        prefixes = {contract.checkpoint_stream_id(item['stream']): item for item in value['prefix'][direction]}
+        actual = {contract.checkpoint_stream_id(item['stream']): item for item in value[direction]}
+        if not prefixes.keys() <= actual.keys():
+            raise DataflowError('FENCED', 'Completion prefix has no original exact stream')
+        for key, item in actual.items():
+            if item['coverage']['through_route'] != prefixes.get(key, {}).get('through_route', 0):
+                raise DataflowError('FENCED', 'Completion range differs from its explicit prefix certificate')
         expected = set()
         if direction == 'inputs' and partition in spec.consumer_partitions:
-            expected = {(producer, partition) for producer in spec.producer_partitions}
+            expected = {(producer, partition) for producer in exchange_stream_producers(spec, partition)}
         if direction == 'outputs' and partition in spec.producer_partitions:
-            targets = spec.consumer_partitions
-            if spec.routing == 'forward':
-                targets = (spec.consumer_partitions[spec.producer_partitions.index(partition)],)
+            targets = exchange_stream_targets(spec, partition)
             expected = {(partition, target) for target in targets}
         observed = set()
         for item in value[direction]:
@@ -75,4 +87,6 @@ def validate_completion_coverage(value, *, spec, partition, bounds):
             observed.add((stream['producer_partition'], stream['target_partition']))
         if observed != expected:
             raise DataflowError('FENCED', 'Completion exact ranges omit or add a sealed stream')
+    if value['prefix']['output_positions']:
+        raise DataflowError('INVALID_CONTRACT', 'Channel projection cannot add logical port positions')
     return value

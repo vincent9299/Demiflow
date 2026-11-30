@@ -972,14 +972,14 @@ def read_completion_frontiers(completion, *, physical, store, bounds):
             from .completion_coverage import validate_completion_coverage
             exact = validate_completion_coverage(doc["exact_coverage"], spec=spec, partition=partition, bounds=bounds)
             if partition in spec.producer_partitions:
-                if any(item['coverage']['through_route'] for item in exact['outputs']):
-                    _fail('UNSUPPORTED_CAPABILITY', 'Completed output prefix requires original ACK proof')
                 for item in exact['outputs']:
                     for block in item['coverage']['blocks']:
                         if block['rows'] != [[0, block['row_count']]]:
                             _fail('CORRUPT_ARTIFACT', 'Natural output omits members of its original block')
+                from ..contracts.local_boundary import checkpoint_stream_id
+                prefixes = {checkpoint_stream_id(item['stream']): item['rows'] for item in exact['prefix']['outputs']}
                 counts = [sum(block['row_count'] for block in item['coverage']['blocks'])
-                          for item in exact['outputs']]
+                          + prefixes.get(checkpoint_stream_id(item['stream']), 0) for item in exact['outputs']]
                 if (any(count != state['routing_ordinal'] for count in counts) if spec.routing == 'broadcast'
                         else sum(counts) != state['routing_ordinal']):
                     _fail('CORRUPT_ARTIFACT', 'Natural output ranges differ from its original issued rows')
@@ -1025,8 +1025,10 @@ def read_completion_frontiers(completion, *, physical, store, bounds):
     exact_docs = [doc['exact_coverage'] for doc in docs.values() if 'exact_coverage' in doc]
     if exact_docs:
         from .completion_coverage import decode_completion_coverage
-        decode_completion_coverage({name: [item for value in exact_docs for item in value[name]]
-                                    for name in ('inputs', 'outputs')}, bounds=bounds)
+        decode_completion_coverage({**{name: [item for value in exact_docs for item in value[name]]
+                                    for name in ('inputs', 'outputs')}, 'prefix': {
+                                    **{name: [item for value in exact_docs for item in value['prefix'][name]]
+                                       for name in ('inputs', 'outputs')}, 'output_positions': []}}, bounds=bounds)
     return docs
 
 

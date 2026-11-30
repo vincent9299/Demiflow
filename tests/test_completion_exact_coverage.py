@@ -29,7 +29,8 @@ def _fixture(store):
     exchange._route_record_document(make_record({'x': 1}), spec=outbound, state=state.routing, bounds=store._bounds)
     frontier = dict(closed_inputs=[], emitted_eoi=[outbound.edge_id], durable_deliveries={},
         consumed_deliveries={}, transport_tails={outbound.edge_id: {'p2': 0}})
-    exact = dict(inputs=[_ranges(inbound, 'p0', 'p1', 'in')], outputs=[_ranges(outbound, 'p1', 'p2', 'out')])
+    exact = dict(inputs=[_ranges(inbound, 'p0', 'p1', 'in')], outputs=[_ranges(outbound, 'p1', 'p2', 'out')],
+                 prefix=dict(inputs=[], outputs=[], output_positions=[]))
     work = _completion(physical, {})
     refs = exchange.snapshot_channels(state, cut=None, store=store, work_id=work.work_id,
                                      frontier=frontier, exact_coverage=exact)
@@ -42,8 +43,8 @@ def test_natural_completion_exact_ranges_bind_new_version_without_changing_origi
         original = {key: _read(store, value) for key, value in refs.items()}
         docs = exchange.read_completion_frontiers(completed, physical=physical, store=store, bounds=physical.bounds)
         assert all(ref.media_type == exchange.CHANNEL_COMPLETION_MEDIA_V3 for ref in refs.values())
-        assert docs['incoming']['exact_coverage'] == dict(inputs=exact['inputs'], outputs=[])
-        assert docs['outgoing']['exact_coverage'] == dict(inputs=[], outputs=exact['outputs'])
+        assert docs['incoming']['exact_coverage'] == dict(inputs=exact['inputs'], outputs=[], prefix=exact['prefix'])
+        assert docs['outgoing']['exact_coverage'] == dict(inputs=[], outputs=exact['outputs'], prefix=exact['prefix'])
         projection = exchange.bind_completion_channels(completed, cut=_cut(completed), physical=physical,
                                                        store=store, bounds=physical.bounds)
         assert all(ref.media_type == exchange.CHANNEL_STATE_MEDIA_V5 for ref in projection.values())
@@ -84,4 +85,20 @@ def test_exact_completion_keeps_original_joint_block_window(tmp_path):
                          first_route_sequence=i, last_route_sequence=i)
                      for i in range(store._bounds.max_pending_events + 1)]
         with pytest.raises(DataflowError, match='budget|window'):
-            decode_completion_coverage(dict(inputs=[item], outputs=[]), bounds=store._bounds)
+            decode_completion_coverage(dict(inputs=[item], outputs=[], prefix=dict(inputs=[], outputs=[], output_positions=[])), bounds=store._bounds)
+
+
+def test_forward_stream_helpers_and_completion_do_not_add_impossible_cross_pairs(tmp_path):
+    from demiflow.execution.exchange.streams import exchange_stream_producers, exchange_stream_targets
+    from demiflow.execution.exchange.completion_coverage import validate_completion_coverage
+    with store_fixture(tmp_path) as (_, store, _):
+        spec = replace(_channel('pair', 'p0', 'c0', mode='memory_incremental'),
+                       producer_partitions=('p0', 'p1'), consumer_partitions=('c0', 'c1'))
+        assert exchange_stream_producers(spec, 'c1') == ('p1',)
+        assert exchange_stream_targets(spec, 'p0') == ('c0',)
+        value = dict(inputs=[_ranges(spec, 'p1', 'c1', 'real')], outputs=[],
+                     prefix=dict(inputs=[], outputs=[], output_positions=[]))
+        validate_completion_coverage(value, spec=spec, partition='c1', bounds=store._bounds)
+        value['inputs'].append(_ranges(spec, 'p0', 'c1', 'impossible'))
+        with pytest.raises(DataflowError, match='sealed stream'):
+            validate_completion_coverage(value, spec=spec, partition='c1', bounds=store._bounds)
