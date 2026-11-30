@@ -177,6 +177,29 @@ class RunArtifactStore:
             self.close()
             raise
 
+    def with_journal(self, journal: "ArtifactAuthorityPort") -> "RunArtifactStore":
+        """Borrow this physical writer with a fixed logical-work authority.
+
+        The view opens no descriptor and acquires no second file allowance.
+        Closing it never closes the original instance writer or program scratch.
+        """
+        self._check_writer_open()
+        if getattr(self, '_writer_parent', None) is not None:
+            raise DataflowError('INVALID_CONTRACT', 'Artifact authority views cannot form ownership chains')
+        from copy import copy
+        view = copy(self)
+        view._journal = journal
+        view._writer_parent = self
+        view._writer_lease = None
+        view._writer_slot = False
+        view.__dict__.pop('_arrow_payload_cache', None)
+        return view
+
+    def _check_writer_open(self):
+        parent = getattr(self, '_writer_parent', None)
+        if self._writer_closed or (parent is not None and parent._writer_closed):
+            raise DataflowError('FENCED', 'Artifact writer scope is closed')
+
     def bind_driver_bounds(self, bounds: "Bounds") -> None:
         """Use the admitted action limits for both local files and journal reservations."""
         self._journal.bind_bounds(bounds)
@@ -268,6 +291,7 @@ class RunArtifactStore:
     def scratch(self, *, max_bytes, max_io_bytes, stage_id=None):
         """Borrow bounded random-access scratch from this store's authority."""
         from demiflow.execution.storage.scratch import KernelScratch
+        self._check_writer_open()
         return KernelScratch(self, max_bytes=max_bytes, max_io_bytes=max_io_bytes, stage_id=stage_id)
 
     def object_uri(self, ref: ArtifactRef) -> str:
@@ -285,8 +309,7 @@ class RunArtifactStore:
 
     def put(self, chunks: Iterator[bytes], *, max_bytes: int, media_type: str) -> ArtifactRef:
         from .lease import shared_access
-        if self._writer_closed:
-            raise DataflowError('FENCED', 'Artifact writer scope is closed')
+        self._check_writer_open()
         self.require_file_slots(self.PUT_FILES)
         with self.file_slots(1), shared_access(self._root, self._lease_identity, require_protocol=self._protocol_required):
             return self._put(chunks, max_bytes=max_bytes, media_type=media_type)
