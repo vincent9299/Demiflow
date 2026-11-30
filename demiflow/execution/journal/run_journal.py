@@ -1658,8 +1658,10 @@ class RunJournal:
     def retire_checkpoint_storage(self, fence, *, cut_key, bounds, contributions=None):
         """Retire a closed candidate after authenticated saver-end contributions.
 
-        13 supplies only the original new-path contributions delivered after 09
-        proves actual saver thread exit. This method rechecks registered owners
+        13 supplies authenticated contributions after the actual persistence
+        call and temporary I/O exit, or verifies original natural completion
+        that won the race before capture. A resident saver thread may stay alive.
+        This method rechecks registered owners
         and original storage/commit facts; empty staging alone is never that ACK.
         Missing or failed saves retain their immutable purposes and unknown holds.
         """

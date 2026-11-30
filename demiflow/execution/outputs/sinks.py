@@ -303,14 +303,16 @@ def _partition_id(spec: KernelSpec, services: RuntimeServices) -> str:
     raise DataflowError("INVALID_CONTRACT", "Sink partition id is ambiguous for this lease")
 
 def publication_storage_bound(graph, stages, *, bounds):
-    """Bound new publication metadata after capture of already sealed block roots.
+    """Bound new publication bytes from one immutable terminal capture.
 
     Original output bodies remain under their existing owners. Native targets
     own additional preparation and cannot obtain a guessed allowance here.
     The current proof covers one original fully fused work; wider layouts need
     their own enforced aggregate capture window before they can use this path.
     """
-    from demiflow.execution.storage.block_capture import forest_seal_storage_bound
+    from demiflow.execution.storage.block_capture import (
+        forest_seal_storage_bound, record_tail_storage_bound,
+    )
     from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES
     if len(stages) != 1 or len(stages[0].partitions) != 1 or graph.jobs:
         return None
@@ -321,10 +323,12 @@ def publication_storage_bound(graph, stages, *, bounds):
             or any(n.kernel.kind == 'prompt' and n.kernel.configuration.get('response_format') == 'image'
                    for n in graph.nodes)):
         return None
-    # One frozen TerminalBlocks writer, one partition manifest, one publication
+    # One frozen TerminalBlocks writer's bounded current tail and forest index,
+    # one partition manifest, one publication
     # envelope, one existing native receipt with its atomic temporary. Schema
     # bytes use RecordSchemas' original bounded encoding if newly encountered.
-    return (forest_seal_storage_bound(bounds=bounds) + 2 * bounds.max_control_bytes
+    return (record_tail_storage_bound(bounds=bounds) + forest_seal_storage_bound(bounds=bounds)
+            + 2 * bounds.max_control_bytes
             + 2 * MAX_DOCUMENT_BYTES + min(65536, bounds.max_control_bytes, bounds.max_batch_bytes))
 
 
