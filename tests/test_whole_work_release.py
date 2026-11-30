@@ -7,8 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from demiflow.execution.contracts.dataflow import ArtifactReply, PartitionWork, WorkerLease, WORK_COMPLETION_MEDIA
-from demiflow.execution.contracts.dataflow_codec import decode_wire, encode_wire
+from demiflow.execution.contracts.dataflow import ArtifactReply, CutContribution, PartitionWork, WorkerLease, WORK_COMPLETION_MEDIA
+from demiflow.execution.contracts.dataflow_codec import compute_participant_id, decode_wire, encode_wire
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.execution.exchange.dataflow_channels import open_channels, reserve_credit
@@ -188,6 +188,31 @@ def test_cancel_wakes_work_service_waiting_for_acceptance(tmp_path):
         assert not executor._work_start_thread.is_alive() and not mailbox.events
         executor.close()
         assert mailbox.cancelled == 1
+
+
+def test_work_restore_reads_the_exact_original_contribution_from_the_run_store(tmp_path):
+    with store_fixture(tmp_path) as (run, store, port):
+        executor, _, _, _, _, _, _, _ = _worker(run, store, port)
+        work, epoch = executor._work_binding
+        original = CutContribution(cut_id=identity('original cut'),
+            participant_id=compute_participant_id(work.stage_id, work.partition_id),
+            boot_id='original-boot', allocation_id='original-allocation', work_id=work.work_id,
+            assignment_epoch=epoch + 5, sources=(), operator_states={}, channels={}, buffers=(), effects=(), sinks={},
+            final=False, schema='demiflow.dataflow_cut_contribution.v4')
+
+        def put(value):
+            raw = encode_wire(value, type_name='CutContribution', bounds=store._bounds)
+            return store.put(iter((raw,)), max_bytes=len(raw), media_type='application/x-demiflow-cut-contribution-v4')
+
+        # The historical grant differs legitimately, while its work must match.
+        with pytest.raises(DataflowError, match='original logical work'):
+            executor._restore_work(put(replace(original, work_id=identity('other work'))), work=work)
+        assert executor._restore_contribution is None
+        executor._restore_work(put(original), work=work)
+        assert executor._restore_contribution == original
+        assert executor.assignment.lease.boot_id != original.boot_id
+        executor._work_start_thread = None
+        executor.close()
 
 
 def test_committed_park_custody_releases_local_credit_before_the_next_resident_wave(tmp_path):

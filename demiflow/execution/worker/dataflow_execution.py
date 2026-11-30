@@ -367,6 +367,7 @@ class DataflowWorkerExecutor:
                 or contribution.work_id != work.work_id or contribution.completion_ref is not None
                 or contribution.chunk is not None
                 or contribution.participant_id != compute_participant_id(work.stage_id, work.partition_id)
+                or len(contribution.sources) != len(work.source_split_ids)
                 or {cursor.split_id for cursor in contribution.sources} != set(work.source_split_ids)):
             raise _dataflow_error('FENCED', 'Restore evidence differs from the original logical work')
         channel_refs = {key: ArtifactRef(**dict(value)) for key, value in contribution.channels.items()}
