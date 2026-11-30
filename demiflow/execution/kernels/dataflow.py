@@ -11,6 +11,11 @@ separately where they coexist (see ``invoke_batch``).
 """
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from demiflow.execution.kernels.operator import OperatorInstancePool
+
 from demiflow.execution.contracts.record_codec import dumps_row as _dumps_row, loads_row as _loads_row, row_bytes as _row_bytes, input_row_bytes as _input_row_bytes
 from demiflow.execution.storage.streams import materialize_row as _materialize_row
 from demiflow.operators.arrow_batches import batch_to_rows as _batch_to_rows, batch_values as _batch_values, rows_to_batch as _rows_to_batch, single_row_batch as _single_row_batch
@@ -687,6 +692,7 @@ KERNEL_KINDS = (
 def make_kernel(
     spec: KernelSpec, *, services: RuntimeServices, partition_id: str,
     finite_services: RuntimeServices | None = None,
+    instance_pool: OperatorInstancePool | None = None,
 ) -> Kernel:
     """K001: the single registry-backed factory; unknown kinds fail before start."""
     kind = spec.kind
@@ -699,4 +705,4 @@ def make_kernel(
     from demiflow.execution.kernels.operator import OperatorKernel
 
     return OperatorKernel(spec, services=services, partition_id=partition_id,
-                          finite_services=finite_services)
+                          finite_services=finite_services, instance_pool=instance_pool)

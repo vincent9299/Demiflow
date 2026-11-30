@@ -114,7 +114,7 @@ class _CachedMapKernel:
     def restore(self, ref) -> None:
         return None
 
-    def close(self) -> None:
+    def close(self, *, cancel=True, deadline=None) -> None:
         hook = getattr(self._instance, 'aclose', None)
         if hook is not None:
             self._run_hook(hook)
