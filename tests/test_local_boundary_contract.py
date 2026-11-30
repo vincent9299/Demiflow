@@ -164,6 +164,38 @@ def test_processed_input_cannot_advance_without_output_or_state():
         canonical(value)
 
 
+def test_nonzero_logical_output_can_be_covered_downstream_without_saving_it_again():
+    item = input_(source(), covered=dict(kind='source', through=2, complete=[]), states=())
+    output = zero_output(item)
+    output.update(partition_id='upstream', end_output=2, rows=2,
+                  blocks=[dict(stream=edge(), block=block(rows=[[0, 2]]), material=None)])
+    output['output_id'] = contract.checkpoint_output_id(output, work_id=WORK, bounds=BOUNDS)
+    decoded = contract.decode_local_boundary(canonical(boundary(inputs=[item], outputs=[output])), bounds=BOUNDS)
+    assert decoded['outputs'][0]['data_ref'] is None
+    assert contract.local_boundary_roots(decoded, bounds=BOUNDS) == ()
+    # Shape acceptance preserves input effects; it does not authorize recovery.
+    output['input_slices'] = []
+    output['output_id'] = contract.checkpoint_output_id(output, work_id=WORK, bounds=BOUNDS)
+    with pytest.raises(DataflowError, match='neither corresponding output nor fixed state'):
+        canonical(boundary(inputs=[item], outputs=[output]))
+
+
+def test_logical_frontier_reuses_original_descriptor_identity_and_closed_shape():
+    item = input_(source(), covered=dict(kind='source', through=2, complete=[]), states=())
+    output = zero_output(item)
+    output.pop('data_ref')
+    value = dict(work_id=WORK, outputs=[output])
+    decoded = contract.decode_logical_output_frontier(value, bounds=BOUNDS)
+    assert decoded['outputs'][0]['output_id'] == output['output_id']
+    with pytest.raises(TypeError):
+        decoded['outputs'][0]['rows'] = 3
+    with pytest.raises(DataflowError, match='identity'):
+        contract.decode_logical_output_frontier({**value, 'work_id': 'c' * 64}, bounds=BOUNDS)
+    output['data_ref'] = None
+    with pytest.raises(DataflowError):
+        contract.decode_logical_output_frontier(value, bounds=BOUNDS)
+
+
 def test_callback_sized_zero_outputs_must_be_coalesced_before_encoding():
     item = input_(source(), covered=dict(kind='source', through=2, complete=[]), states=())
     first, second = zero_output(item), zero_output(item)

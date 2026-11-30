@@ -511,8 +511,8 @@ def _output(value, budget, work_id, *, check_id=True, logical=False):
     if end < start or end - start != rows:
         _fail('output rows differ from their original logical range')
     ref = value.get('data_ref')
-    if not logical and (rows == 0) != (ref is None):
-        _fail('zero output has no data file; nonzero output requires reliable data')
+    if not rows and ref is not None:
+        _fail('zero output has no data file')
     if ref is not None:
         ref = _ref(ref)
     slices = []
@@ -528,8 +528,9 @@ def _output(value, budget, work_id, *, check_id=True, logical=False):
             _fail('output block names another producer or a non-edge stream')
         entry = dict(stream=stream, block=block)
         if not logical:
-            material = _material(item['material'])
-            _material_coverage(dict(kind='edge', through_route=0, blocks=[block]), [material])
+            material = None if item['material'] is None else _material(item['material'])
+            if material is not None:
+                _material_coverage(dict(kind='edge', through_route=0, blocks=[block]), [material])
             entry['material'] = material
         blocks.append(entry)
     blocks = _sorted_unique(blocks, lambda item: (checkpoint_stream_id(item['stream']), _block_key(item['block'])))
@@ -546,6 +547,27 @@ def _output(value, budget, work_id, *, check_id=True, logical=False):
     if check_id and value['output_id'] != _output_identity(result, work_id):
         _fail('output identity differs from its original logical contents')
     return result
+
+
+def decode_logical_output_frontier(value, *, bounds):
+    """Validate captured logical output identities without claiming material durability.
+
+    This is the original producer's fixed frontier, not a new output summary:
+    descriptors and block membership retain their original identity and ranges.
+    Cross-edge coverage and terminal publication still require 11/13 proof.
+    """
+    budget = _Budget(bounds)
+    original = budget.copy(value)
+    _fields(original, ('work_id', 'outputs'))
+    work_id = _digest(original['work_id'])
+    outputs = _sorted_unique([
+        _output(item, budget, work_id, logical=True)
+        for item in budget.items(original['outputs'])
+    ], lambda item: item['output_id'])
+    result = dict(work_id=work_id, outputs=outputs)
+    if result != original:
+        _fail('output frontier is not in its unique canonical order/range form')
+    return _freeze(result)
 
 
 def _replay(value, budget):
@@ -656,6 +678,8 @@ def decode_local_boundary(value, *, bounds):
 
     Closed fields and declared ranges are checked here; original delivery-chain,
     source, program, state-owner and artifact-content proofs remain with 11/13.
+    A nonzero output without material is only a logical fact: an aggregate
+    candidate proof must cover it through downstream boundaries or publication.
     """
     budget = _Budget(bounds)
     original = budget.copy(value)
@@ -703,7 +727,8 @@ def local_boundary_roots(value, *, bounds):
     for item in boundary['outputs']:
         add(item['data_ref'])
         for block in item['blocks']:
-            add(block['material']['data_ref'])
+            if block['material'] is not None:
+                add(block['material']['data_ref'])
     for item in boundary['pending_inputs']:
         for material in item['materials']:
             add(material['data_ref'])
