@@ -11,7 +11,7 @@ import hashlib
 from types import MappingProxyType
 
 from ..contracts import local_boundary as contract
-from ..contracts.dataflow import ArtifactRef, CutRequest, DataflowGraph, PhysicalDataflow, RecoveryImage, WorkerEvent, thaw_json
+from ..contracts.dataflow import ArtifactRef, CutRequest, DataflowGraph, PhysicalDataflow, RecoveryImage, WorkerEvent, WorkCompletion, thaw_json
 from ..contracts.dataflow_codec import artifact_reference_from_fields, compute_whole_work_id
 from ..contracts.dataflow_errors import DataflowError
 from ..contracts.record_codec import RECORD_FRAMES_MEDIA_TYPE, iter_record_frames
@@ -110,7 +110,7 @@ class _Materials:
 
 
 def prove_local_boundaries(boundaries, *, cut, physical, graph, store, bounds,
-                           delivery_evidence, terminal_evidence):
+                           delivery_evidence, terminal_evidence, completed_evidence=None):
     """Prove the complete candidate, then return a process-local result.
 
     ``delivery_evidence[work_id]`` is the original authenticated WorkerEvent,
@@ -124,7 +124,8 @@ def prove_local_boundaries(boundaries, *, cut, physical, graph, store, bounds,
     explicitly refused until that consumer is connected, never guessed here.
     """
     return _prove_boundary_set(boundaries, cut=cut, physical=physical, graph=graph, store=store,
-        bounds=bounds, delivery_evidence=delivery_evidence, terminal_evidence=terminal_evidence)
+        bounds=bounds, delivery_evidence=delivery_evidence, terminal_evidence=terminal_evidence,
+        completed_evidence=completed_evidence)
 
 
 def prove_confirmed_local_boundaries(boundaries, *, image, physical, graph, store, bounds,
@@ -134,20 +135,37 @@ def prove_confirmed_local_boundaries(boundaries, *, image, physical, graph, stor
     13 must first verify the original ACK/carrier, typed closure and individual
     kernel-member bytes, and recompute ``boundary_digests`` from those bytes.
     Here the exact contributed boundary artifacts are read back and the same
-    cross-edge/material proof runs again. This path currently requires a full,
-    nonfinal all-v5 candidate; inherited v4 completions need their original
-    precise delivery-chain projection before they can join this proof.
+    cross-edge/material proof runs again. A nonfinal image may mix v5 live
+    boundaries and v4 natural completions carrying explicit channel ranges.
     """
     if (type(image) is not RecoveryImage or image.schema != 'demiflow.dataflow_recovery_image.v5'
-            or image.cut.final or image.completed_work or any(
-                value.schema != 'demiflow.dataflow_cut_contribution.v5' or value.completion_ref is not None
-                for value in image.contributions)):
-        _fail('confirmed proof requires a nonfinal all-v5 original image', 'UNSUPPORTED_CAPABILITY')
+            or image.cut.final or any(value.schema != 'demiflow.dataflow_cut_contribution.v5'
+                and value.completion_ref is None for value in image.contributions)):
+        _fail('confirmed proof requires explicit local boundaries or natural completion', 'UNSUPPORTED_CAPABILITY')
     digests = contract.decode_checkpoint_boundary_digests(boundary_digests, bounds=bounds)
-    contributions = {value.work_id: value for value in image.contributions}
+    contributions = {value.work_id: value for value in image.contributions if value.completion_ref is None}
     if (not isinstance(boundaries, Mapping) or set(boundaries) != set(contributions)
             or set(digests) != set(contributions)):
         _fail('confirmed boundary and original contribution membership differ', 'FENCED')
+    completed = {}
+    from ..contracts.dataflow_codec import decode_wire
+    remaining = min(bounds.max_control_bytes, bounds.max_state_bytes)
+    by_work = {value.work_id: value for value in image.contributions}
+    for work_id, ref in image.completed_work.items():
+        if ref.size_bytes > remaining:
+            _fail('completed evidence exceeds its original bounded envelope', 'BUDGET_EXCEEDED')
+        raw = b''.join(store.read(ref, max_bytes=ref.size_bytes))
+        if len(raw) != ref.size_bytes or hashlib.sha256(raw).hexdigest() != ref.digest:
+            _fail('completed evidence differs from original ACK material')
+        value = decode_wire(raw, type_name='WorkCompletion', bounds=bounds)
+        origin = by_work[work_id]
+        if (value.work_id != work_id or (value.participant_id, value.allocation_id, value.boot_id, value.assignment_epoch)
+                != (origin.participant_id, origin.allocation_id, origin.boot_id, origin.assignment_epoch)
+                or (value.sources, value.buffers, value.effects, value.sinks)
+                != (origin.sources, origin.buffers, origin.effects, origin.sinks)):
+            _fail('completed evidence differs from its original ACK work', 'FENCED')
+        completed[work_id] = value
+        remaining -= ref.size_bytes
     for work_id, contribution in contributions.items():
         ref = contribution.local_boundary_ref
         if ref not in image.material_roots or ref.size_bytes > min(bounds.max_control_bytes, bounds.max_state_bytes):
@@ -165,23 +183,27 @@ def prove_confirmed_local_boundaries(boundaries, *, image, physical, graph, stor
         if original != contract.decode_local_boundary(boundaries[work_id], bounds=bounds):
             _fail('provided boundary differs from the original ACK contribution', 'FENCED')
     return _prove_boundary_set(boundaries, cut=image.cut, physical=physical, graph=graph, store=store,
-        bounds=bounds, boundary_digests=digests, terminal_evidence=terminal_evidence)
+        bounds=bounds, boundary_digests=digests, terminal_evidence=terminal_evidence, completed_evidence=completed)
 
 
 def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, terminal_evidence,
-                        delivery_evidence=None, boundary_digests=None):
+                        delivery_evidence=None, boundary_digests=None, completed_evidence=None):
     from ..contracts.checkpoint_control import decode_checkpoint_captured
     if type(cut) is not CutRequest or type(physical) is not PhysicalDataflow or type(graph) is not DataflowGraph:
         _fail('proof requires the original sealed plan, graph and cut', 'INVALID_CONTRACT')
     if (cut.work_specs is None or cut.plan_revision != physical.plan_revision
             or graph.dag_id != physical.dag_id):
         _fail('candidate differs from its original plan and work membership', 'FENCED')
-    if (not isinstance(boundaries, Mapping) or set(boundaries) != set(cut.work_specs)
+    completed_evidence = {} if completed_evidence is None else completed_evidence
+    if (not isinstance(completed_evidence, Mapping) or not isinstance(boundaries, Mapping)
+            or set(boundaries) & set(completed_evidence)
+            or not set(cut.work_specs) <= set(boundaries) | set(completed_evidence)
+            or not set(boundaries) <= set(cut.work_specs)
             or (boundary_digests is None and (not isinstance(delivery_evidence, Mapping)
                 or set(delivery_evidence) != set(boundaries)))
             or not isinstance(terminal_evidence, Mapping)):
         _fail('candidate and authenticated capture membership differ', 'FENCED')
-    if len(boundaries) > bounds.max_partitions:
+    if len(boundaries) + len(completed_evidence) > bounds.max_partitions:
         _fail('candidate exceeds the original partition bound', 'BUDGET_EXCEEDED')
     stages = {stage.stage_id: stage for stage in physical.stages}
     edges, specs = {edge.edge_id: edge for edge in graph.edges}, {spec.edge_id: spec for spec in physical.exchanges}
@@ -242,6 +264,43 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
 
     materials = _Materials(store, bounds)
     produced, consumed, selected_terminal = {}, {}, set()
+    for work_id, completed in completed_evidence.items():
+        if (type(completed) is not WorkCompletion or completed.work_id != work_id
+                or completed.action_id != graph.action_id
+                or (completed.plan_id, completed.plan_revision) != (physical.plan_id, physical.plan_revision)):
+            _fail('completion differs from the sealed action/plan', 'FENCED')
+        if completed.partition_id in by_partition:
+            _fail('completion repeats an active original partition', 'FENCED')
+        by_partition[completed.partition_id] = work_id
+        if work_id in cut.work_specs:
+            work = cut.work_specs[work_id]
+            if ((work.stage_id, work.partition_id) != (completed.stage_id, completed.partition_id)
+                    or cut.work_assignments[work_id]
+                    != (completed.allocation_id, completed.boot_id, completed.assignment_epoch)):
+                _fail('completion differs from its frozen original owner', 'FENCED')
+        from .dataflow_channels import read_completion_frontiers
+        docs = read_completion_frontiers(completed, physical=physical, store=store, bounds=bounds)
+        for channel, doc in docs.items():
+            if doc['schema'] != 'demiflow.channel_completion.v3':
+                _fail('older completion lacks exact ranges for a mixed local candidate', 'UNSUPPORTED_CAPABILITY')
+            for direction, table in (('inputs', consumed), ('outputs', produced)):
+                for item in doc['exact_coverage'][direction]:
+                    if item['coverage']['through_route']:
+                        _fail('completed prefix requires original confirmed delivery-chain proof', 'UNSUPPORTED_CAPABILITY')
+                    blocks = table.setdefault(contract.checkpoint_stream_id(item['stream']), {})
+                    for block in item['coverage']['blocks']:
+                        _merge(blocks, thaw_json(block))
+        # 13 obtains these ranges from 12's original complete work manifests;
+        # 11 only checks that the exact completion references are preserved.
+        for sink_id, ref in completed.sinks.items():
+            key = work_id, sink_id
+            evidence = terminal_evidence.get(key)
+            if (not isinstance(evidence, tuple) or len(evidence) != 3 or evidence[0] != ref
+                    or type(evidence[1]) is not int or type(evidence[2]) is not int
+                    or evidence[1] != 0 or evidence[2] < 0):
+                _fail('completed terminal lacks its original verified publication range')
+            materials.verify(ref)
+            selected_terminal.add(key)
     for work_id, boundary in parsed.items():
         work, stage = cut.work_specs[work_id], stages[cut.work_specs[work_id].stage_id]
         for item in (*boundary['inputs'], *boundary['pending_inputs']):

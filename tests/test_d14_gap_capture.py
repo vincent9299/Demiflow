@@ -252,6 +252,8 @@ def test_native_gap_save_uses_same_physical_workspace_for_restore_and_encoding(b
     value = payload(TransferBlock('demiflow.transfer_block.v1', '1' * 64, 2, 20, None, locator))
     body = read_peer(locator, bounds=bounds, receiver=b.endpoint, transport=b, deadline_ms=500, on_released=lambda: None)
     gap = capture(bounds); gap.adopt(value, body.retain()); body.close()
+    before_frontier = gap.retained_bytes
+    assert before_frontier > 0
     operations = []
     def physical_workspace(function, *args, retained=0, **kwargs):
         operations.append(function.__name__)
@@ -260,9 +262,11 @@ def test_native_gap_save_uses_same_physical_workspace_for_restore_and_encoding(b
     assert gap.persist(store=store, owner=CAPTURE, frame_call=physical_workspace) == 1
     assert '_restore_rows' in operations and operations.count('encode_frame') == 2
     gap.set_frontier(frontier(value)); assert gap.snapshot() is not None
+    assert gap.retained_bytes > before_frontier
     ref = next(iter(store.refs.values()))
     result = tuple(iter_record_frames(store.read(ref, max_bytes=ref.size_bytes), bounds,
                                      max_bytes=ref.size_bytes, max_rows=2))
     np.testing.assert_array_equal(result[1].inline['n'], np.arange(20, 40))
-    gap.close(); assert b.drain_releases() == 1
+    gap.close(); assert gap.retained_bytes == 0
+    assert b.drain_releases() == 1
     a.release(locator['key']); a.close(); b.close()

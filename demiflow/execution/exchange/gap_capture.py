@@ -91,8 +91,16 @@ class GapCapture:
         self._bounds, self._lock = bounds, threading.Lock()
         self._entries, self._frontier, self._expected = {}, None, None
         self._metadata = self._saved_bytes = 0
+        self._retained_metadata = self._frontier_metadata = 0
         self._saving = self._closed = False
         self._owner = None
+
+    @property
+    def retained_bytes(self):
+        """Current bounded descriptor metadata, excluding the original borrowed body."""
+        with self._lock:
+            return (self._retained_metadata + self._frontier_metadata
+                    + sum(metadata_bytes(entry.materials) for entry in self._entries.values()))
 
     def _open(self):
         if self._closed:
@@ -147,6 +155,7 @@ class GapCapture:
                 return
             self._entries[payload['delivery_id']] = _Entry(payload, block, descriptor, hold)
             self._metadata += size
+            self._retained_metadata += metadata_bytes(payload) + metadata_bytes(descriptor) + 256
 
     def set_frontier(self, output_frontier):
         """Fix the original producer's authenticated captured output descriptors."""
@@ -174,6 +183,7 @@ class GapCapture:
                 if key in expected and not contract.checkpoint_block_matches(entry.descriptor, expected[key]):
                     _fail('FENCED', 'frontier differs from the actually received block')
             self._frontier, self._expected = frontier, expected
+            self._frontier_metadata = metadata_bytes(frontier) + metadata_bytes(expected)
 
     def _records(self, entry, store, frame_call):
         if entry.block.artifact is not None:
@@ -339,6 +349,8 @@ class GapCapture:
             if self._closed:
                 return
             self._closed = True
+            self._retained_metadata = self._frontier_metadata = 0
+            self._frontier = self._expected = None
             entries, self._entries = tuple(self._entries.values()), {}
         for entry in entries:
             if entry.hold is not None:
