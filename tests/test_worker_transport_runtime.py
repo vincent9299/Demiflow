@@ -382,6 +382,87 @@ def test_direct_receiver_uses_its_original_context_and_cannot_overlap_business_s
     assert len(observed) == 1
 
 
+@pytest.mark.parametrize('changed_work', [False, True])
+def test_old_or_paused_producer_local_delivery_only_enqueues_on_control_thread(changed_work):
+    import json
+    from demiflow.execution.contracts.dataflow import Record, TransferBlock, TransportEndpoint
+    from demiflow.execution.contracts.dataflow_codec import encode_wire
+    from demiflow.execution.contracts.record_codec import row_bytes
+    from demiflow.execution.contracts.transport import endpoint_document
+    from demiflow.execution.exchange.dataflow_transport import PeerBuffers, read_peer
+    from demiflow.execution.worker.dataflow_execution import DataflowWorkerExecutor
+    from demiflow.planning.dataflow_policy import resolve_runtime_policy
+
+    bounds = resolve_runtime_policy({}, {}, provider='local')[1]
+    endpoints = [TransportEndpoint(name, None, 'boot-' + name, 'host', 'local-control-test',
+        None, ('local_ref', 'local_channel', 'tcp'), ('records', 'record_frames'))
+        for name in ('paused-producer', 'queued-receiver')]
+    producer, receiver = [PeerBuffers(bounds=bounds, endpoint=endpoint) for endpoint in endpoints]
+    producer.bind_peer(endpoints[1], shared_allowed=True)
+    receiver.bind_peer(endpoints[0], shared_allowed=True)
+    queued, invoked, failures = [], [], []
+    class Consumer:
+        def direct(self, payload, block):
+            invoked.append(threading.get_ident())
+            raise AssertionError('The control thread entered the consumer callback')
+        def enqueue(self, payload):
+            queued.append((threading.get_ident(), payload))
+    consumer = Consumer()
+    receiver.set_local_receiver(consumer.direct)
+    receiver.set_local_enqueue(consumer.enqueue)
+    executor = DataflowWorkerExecutor.__new__(DataflowWorkerExecutor)
+    executor._instance_services = SimpleNamespace(bounds=bounds)
+    executor._peer, executor._timeout_ms = producer, 2000
+    executor._control_lock = threading.RLock()
+    executor._cancel_event = threading.Event()
+    executor._state = 'started'
+    original = ('a' * 64, 1)
+    executor._work_binding = (SimpleNamespace(work_id=('c' if changed_work else 'a') * 64),
+                              2 if changed_work else 1)
+    executor._runner = SimpleNamespace(_paused=not changed_work, _sealed_cut=None, _inputs_sealed=False)
+    executor._transport = manager = WorkerTransport(executor, producer)
+    original_runner = _Runner()
+    value = {'value': 7}
+    row = Record('b' * 64, {'source': 's', 'position': 0}, None, value,
+                 row_bytes(value, max_bytes=bounds.max_row_bytes), 0)
+    locator = producer.put((row,), format='records', row_count=1,
+        encoded_bytes=row.encoded_bytes, carriers=('local_ref', 'local_channel'), deadline_ms=2000)
+    block = TransferBlock('demiflow.transfer_block.v1', 'd' * 64, 1, row.encoded_bytes, None, locator)
+    payload = {'delivery_id': 'd' * 64, 'producer_partition': 'p', 'target_partition': 'r',
+        'edge_id': 'edge', 'route_epoch': 1, 'first_route_sequence': 0, 'last_route_sequence': 0,
+        'block': json.loads(encode_wire(block, type_name='TransferBlock', bounds=bounds))['payload']}
+    manager.publish('d' * 64, owner=original, partition='p', key=locator['key'], lease=None,
+        channels=None, notify=original_runner.notify, payload=payload,
+        receiver=(endpoints[1].identity, 'e' * 64, 3))
+    command = {'kind': 'deliver_local', 'delivery_id': 'd' * 64, 'producer_work_id': original[0],
+        'producer_assignment_epoch': 1, 'receiver_work_id': 'e' * 64, 'receiver_assignment_epoch': 3,
+        'receiver': endpoint_document(endpoints[1]), 'payload': payload}
+    def control():
+        try:
+            executor._receive_local_delivery(command)
+        except BaseException as exc:
+            failures.append(exc)
+    thread = threading.Thread(target=control, name='original-control-test', daemon=True)
+    try:
+        thread.start()
+        thread.join(2)
+        assert not thread.is_alive() and failures == [] and invoked == []
+        assert len(queued) == 1 and queued[0][0] == thread.ident
+        received = queued.pop()[1]
+        assert (received['work_id'], received['assignment_epoch']) == ('e' * 64, 3)
+        # The original body is read later by a business owner, without rerouting
+        # it to the producer's new work or invoking the rejected direct callback.
+        borrowed = read_peer(received['block']['peer'], bounds=bounds,
+            receiver=endpoints[1], transport=receiver, deadline_ms=2000, on_released=lambda: None)
+        assert borrowed.body[0].inline['value'] == 7
+        borrowed.close()
+        receiver.drain_releases()
+        producer.release(locator['key'])
+    finally:
+        receiver.close(deadline_ms=2000, cancelled=True)
+        producer.close(deadline_ms=2000, cancelled=True)
+
+
 def test_physical_close_retries_real_held_view_without_closing_notification_ports():
     import numpy as np
     from demiflow.execution.contracts.dataflow import Record, TransportEndpoint, describe_buffer_block, restore_buffer_block
