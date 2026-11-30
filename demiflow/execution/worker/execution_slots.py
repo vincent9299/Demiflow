@@ -51,6 +51,7 @@ class _ExecutionSlots:
         self._needs = set()
         self._waits = {}
         self._pending = None
+        self._pending_wakeup = None
 
     @property
     def generation(self):
@@ -202,7 +203,7 @@ class _ExecutionSlots:
                     self._needs.discard(occurrence)
                     self._generation += 1
                 elif type(result) is ShareWait:
-                    if binding == self._binding:
+                    if binding == self._binding and self._pending_wakeup is not pending:
                         due = None if result.retry_after_ms is None else time.monotonic() + result.retry_after_ms / 1000
                         self._waits[occurrence] = (command.operation_id, binding, due)
                 else:
@@ -221,7 +222,7 @@ class _ExecutionSlots:
                     raise DataflowError('INVALID_CONTRACT', 'Execution demand expects an empty reply')
                 if binding == self._binding:
                     self._published[occurrence] = command.revision
-            self._pending = None
+            self._pending = self._pending_wakeup = None
         self._wake()
 
     def _install(self, grant, *, command, binding, occurrence_id):
@@ -263,6 +264,14 @@ class _ExecutionSlots:
                 raise DataflowError('FENCED', 'Execution wakeup has another quota epoch')
             if self._binding is None or work_key != (self._binding[0].work_id, self._binding[1]):
                 return
+            pending = self._pending
+            if (pending is not None and pending[0] == 'execution_share_request'
+                    and pending[1] == occurrence_id and pending[3] == self._binding
+                    and pending[2].operation_id == wakeup.operation_id):
+                # The transport may resolve the reply Future then process its
+                # following wakeup before the service thread accepts ShareWait.
+                # Retain only this one already-pending request, never a history.
+                self._pending_wakeup = pending
             wait = self._waits.get(occurrence_id)
             if wait is not None and wait[:2] == (wakeup.operation_id, self._binding):
                 del self._waits[occurrence_id]

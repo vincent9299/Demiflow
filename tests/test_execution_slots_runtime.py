@@ -141,6 +141,28 @@ def test_share_wait_needs_exact_original_wakeup_and_a_new_control_sequence():
     owner.finish(permit)
 
 
+@pytest.mark.parametrize('early', ['exact', 'old_operation', 'old_work'])
+def test_wakeup_before_wait_reply_is_kept_only_for_the_original_pending_request(early):
+    owner, work = slots(shared=True)
+    owner.try_begin(OCCURRENCE)
+    first = request(owner)
+    owner.accept_reply(first, ShareWait('capacity'))
+    owner.receive_wakeup(ExecutionShareWakeup(3, first[2].operation_id),
+        work_key=(work.work_id, 11), occurrence_id=OCCURRENCE)
+    pending = request(owner)
+    operation = first[2].operation_id if early == 'old_operation' else pending[2].operation_id
+    key = ('c' * 64, 10) if early == 'old_work' else (work.work_id, 11)
+    # The IO thread can deliver this notice before _serve_work consumes the
+    # already-resolved RPC Future and installs its ShareWait reply.
+    owner.receive_wakeup(ExecutionShareWakeup(3, operation), work_key=key, occurrence_id=OCCURRENCE)
+    owner.accept_reply(pending, ShareWait('capacity'))
+    retry = request(owner)
+    if early == 'exact':
+        assert retry is not None and int(retry[2].operation_id) > int(pending[2].operation_id)
+    else:
+        assert retry is None
+
+
 def test_additional_grants_reuse_physical_capacity_but_keep_original_reclaim_owner():
     owner, first = slots(shared=True, replica=2)
     owner.try_begin(OCCURRENCE)
