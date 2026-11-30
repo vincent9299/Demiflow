@@ -277,6 +277,21 @@ class DriverJournalService:
                 or type(completion_ref) is not ArtifactRef or completion_ref.media_type != WORK_COMPLETION_MEDIA):
             raise DataflowError('INVALID_CONTRACT', 'Work release requires its exact whole completion reference')
         owner = (lease.allocation_id, lease.boot_id, work_id, assignment_epoch)
+        try:
+            self._release_work_binding(lease, owner, completion_ref)
+        except DataflowError as error:
+            if error.code != 'CAPACITY_PENDING' or error.context.get('ownership') != 'staging':
+                raise
+            # ScratchStream can close its data FD and leave the original locked
+            # inode receipt for the driver. Reconcile only this work's closed,
+            # unpublished scratch after verifying the actual material handoff.
+            from demiflow.execution.storage.staging import recover_staging
+
+            recover_staging(self._action, bounds=self._bounds, released_work=owner)
+            self._release_work_binding(lease, owner, completion_ref)
+
+    def _release_work_binding(self, lease, owner, completion_ref):
+        _, _, work_id, assignment_epoch = owner
         with self._lock:
             current = self._leases.get(lease.allocation_id)
             if self._closed or current is None or replace(current, expires_at_ms=lease.expires_at_ms) != lease:

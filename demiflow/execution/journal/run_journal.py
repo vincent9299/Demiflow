@@ -988,7 +988,8 @@ class RunJournal:
                     'SELECT 1 FROM runtime_dataflow_staging s WHERE s.worker_origin=? AND NOT EXISTS '
                     '(SELECT 1 FROM runtime_dataflow_settlements d WHERE d.reservation_id=s.reservation_id)',
                     (origin,)).fetchone():
-                raise DataflowError('CAPACITY_PENDING', 'Work still owns unsettled artifact staging', retryable=True)
+                raise DataflowError('CAPACITY_PENDING', 'Work still owns unsettled artifact staging', retryable=True,
+                                    context={'ownership': 'staging'})
             if db.execute('SELECT 1 FROM artifact_owner WHERE worker_origin=? AND direct=1', (origin,)).fetchone():
                 raise DataflowError('CAPACITY_PENDING', 'Work still owns a direct artifact pin', retryable=True)
             if db.execute("SELECT 1 FROM runtime_artifact_closures WHERE worker_origin=? AND status!='released'",
@@ -1695,14 +1696,22 @@ class RunJournal:
             row = db.execute('SELECT cursor FROM runtime_dataflow_recovery WHERE singleton=1').fetchone()
             return row[0] if row else ''
 
-    def pending_dataflow_staging(self, fence, *, after='', limit=128):
+    def pending_dataflow_staging(self, fence, *, after='', limit=128, released_work=None):
         from demiflow.execution.contracts.recovery_contract import identifier
         if after:
             identifier(after)
         if type(limit) is not int or not 1 <= limit <= 128:
             raise ValueError('Invalid staging page size')
+        work_where, params = '', (after, limit)
+        if released_work is not None:
+            work_where = ' AND s.worker_origin=? AND s.publication IS NULL'
+            params = (after, json.dumps(released_work, separators=(',', ':')), limit)
         with self.execution_guard(fence) as db:
-            rows = db.execute('SELECT s.reservation_id,s.store_id,s.device,s.inode,s.publication FROM runtime_dataflow_staging s LEFT JOIN runtime_dataflow_settlements d ON d.reservation_id=s.reservation_id WHERE d.reservation_id IS NULL AND s.reservation_id>? ORDER BY s.reservation_id LIMIT ?', (after, limit)).fetchall()
+            rows = db.execute(
+                'SELECT s.reservation_id,s.store_id,s.device,s.inode,s.publication FROM runtime_dataflow_staging s '
+                'LEFT JOIN runtime_dataflow_settlements d ON d.reservation_id=s.reservation_id '
+                'WHERE d.reservation_id IS NULL AND s.reservation_id>?' + work_where +
+                ' ORDER BY s.reservation_id LIMIT ?', params).fetchall()
         return [(r, s, d, i, json.loads(p) if p else None) for r, s, d, i, p in rows]
 
     def grow_dataflow_staging(self, fence, reservation_id, size, *, ceiling, binding=None):

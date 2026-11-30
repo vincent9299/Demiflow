@@ -149,12 +149,14 @@ def inspect_held_owner(path, *, original_program_owner=None):
         os.close(fd)
 
 
-def recover_staging(action, *, bounds, max_items=1024):
+def recover_staging(action, *, bounds, max_items=1024, released_work=None):
     """Bounded journal-driven reconciliation; immutable objects are preserved.
 
     Unpublished files are removed before refund. Published bytes are verified and
     uniquely charged, including objects with historical/committed references.
     Legacy reservations lacking ownership evidence remain conservatively charged.
+    The exact released-work path visits only its own unpublished scratch and
+    leaves the run's recovery cursor unchanged.
     """
     from demiflow.execution.contracts.dataflow import ArtifactRef
     from demiflow.execution.storage.objects import RunArtifactStore, _no_symlink, _sync_directory
@@ -162,11 +164,12 @@ def recover_staging(action, *, bounds, max_items=1024):
         raise ValueError('Recovery item limit must be in 1..4096')
     journal, fence = action.context.journal, action.context.fence
     root = action.context.directory / '.dataflow-store'
-    cursor = journal.dataflow_recovery_cursor(fence)
+    cursor = journal.dataflow_recovery_cursor(fence) if released_work is None else ''
     scanned, reclaimed, unknown, inspected_bytes = 0, 0, 0, 0
     wrapped = not bool(cursor)
     while scanned < max_items:
-        rows = journal.pending_dataflow_staging(fence, after=cursor, limit=min(128, max_items - scanned))
+        rows = journal.pending_dataflow_staging(fence, after=cursor, limit=min(128, max_items - scanned),
+                                               released_work=released_work)
         if not rows:
             cursor = ''
             if not wrapped and scanned < max_items:
@@ -205,7 +208,8 @@ def recover_staging(action, *, bounds, max_items=1024):
                 reclaimed += 1
             finally:
                 lease.close()
-    journal.dataflow_recovery_cursor(fence, value=cursor if scanned == max_items else '')
+    if released_work is None:
+        journal.dataflow_recovery_cursor(fence, value=cursor if scanned == max_items else '')
     return {'scanned': scanned, 'reconciled': reclaimed, 'unknown': unknown,
             'inspected_bytes': inspected_bytes, 'limit_reached': scanned == max_items}
 

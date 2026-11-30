@@ -176,6 +176,36 @@ def test_pending_rpc_and_unread_reply_prevent_release_and_late_rpc_cannot_reopen
             _release(service, lease, work, replace(ref, digest='c' * 64, key='c' * 64))
 
 
+def test_release_reconciles_only_closed_unpublished_scratch_without_refunding_durable_output(tmp_path):
+    from demiflow.execution.storage.scratch import ScratchStream
+
+    with _bound_worker(tmp_path) as (root, service, lease, work, _, store):
+        leaf = put(store, b'output with an unchanged durable byte charge')
+        ref, owner = _completion_ref(store, service, lease, work, 3)
+        cursor = service._journal.dataflow_recovery_cursor(service._fence)
+        stream = ScratchStream(store, max_bytes=65536, max_io_bytes=64)
+        stream.write(b'cell')
+        stage_id = stream._file.operation
+        root.retain_closure(ref, owner='driver-handoff')
+        _close_business(service, lease, work, 3)
+        store.release_closure(ref, owner=owner)
+        try:
+            with pytest.raises(DataflowError, match='unsettled artifact staging'):
+                _release(service, lease, work, ref)
+            assert service._journal.dataflow_staging_owner(service._fence, stage_id)[-1] is False
+        finally:
+            stream.close()
+        assert service._journal.dataflow_staging_owner(service._fence, stage_id)[-1] is False
+        _release(service, lease, work, ref)
+
+        with service._journal._connection() as db:
+            assert db.execute('SELECT digest,bytes,charged FROM runtime_dataflow_settlements WHERE reservation_id=?',
+                              (stage_id,)).fetchone() == (None, 0, 0)
+            assert db.execute('SELECT bytes FROM runtime_dataflow_objects WHERE store_id=? AND digest=?',
+                              (leaf.store_id, leaf.digest)).fetchone() == (leaf.size_bytes,)
+        assert service._journal.dataflow_recovery_cursor(service._fence) == cursor
+
+
 def test_submit_cannot_admit_old_rpc_concurrently_with_revoking_work(tmp_path, monkeypatch):
     with _bound_worker(tmp_path) as (root, service, lease, work, client, store):
         ref, owner = _completion_ref(store, service, lease, work, 3)
