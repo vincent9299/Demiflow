@@ -688,8 +688,8 @@ class DataflowCheckpointCoordinator:
         if (image.schema != RECOVERY_IMAGE_SCHEMA or image.commit_id != fact['commit_id']
                 or cut.sequence != fact['sequence'] or cut.plan_revision != self._physical.plan_revision
                 or cut.route_epoch != self._route_epoch
-                or cut.cut_id != identity(['dataflow-cut-v3', self._action.action_id,
-                                           cut.plan_revision, cut.route_epoch, cut.sequence])
+                or cut.cut_id != _whole_cut_id(carrier['run_id'], carrier['action_id'],
+                    carrier['attempt'], carrier['fence'], cut.plan_revision, cut.route_epoch, cut.sequence)
                 or image.confirmed_sinks != self._confirmed_sinks(fact['prepared']['sinks'], sinks)):
             raise DataflowError('CORRUPT_ARTIFACT', 'Recovery image identity or publication differs from its ACK')
         self._validate_work_membership(cut)
