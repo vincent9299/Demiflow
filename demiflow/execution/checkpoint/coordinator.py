@@ -6,10 +6,8 @@ orchestration *consumer* of the native :class:`CommitCoordinator`: every durable
 prepare/publish/receipt/ACK still flows through the one native RunJournal. This
 module keeps no second persistent ledger and opens no database of its own.
 
-The frozen v3 source vector lives in the committed states document under the
-reserved key ``dataflow.sources.v3``. Because the native state-artifact identifier
-alphabet excludes ``.``, that reserved key is carried inside the native-safe
-``dataflow-cut-v3`` states carrier; the reserved name itself is preserved verbatim.
+The original ``dataflow-cut-v3`` state participant carries either a historical
+v3 cut or the current whole-work v5 RecoveryImage and its residency metadata.
 The scalar :class:`SourcePosition` handed to the native coordinator is a fixed
 virtual source (``identity(['dataflow-vector', action_id])``) whose ordinal is the
 cut sequence — never a business row number. The real per-source cursors are the
@@ -32,7 +30,10 @@ import threading
 import weakref
 
 from demiflow.execution.checkpoint.commit import CommitCoordinator
-from demiflow.execution.contracts.dataflow import ArtifactRef, CutContribution, CutRequest, PhysicalDataflow, RecoveryImage, SourceCursor
+from demiflow.execution.contracts.dataflow import (
+    ArtifactRef, CutContribution, CutRequest, PhysicalDataflow, RECOVERY_IMAGE_SCHEMA,
+    RecoveryImage, SourceCursor, recovery_material_lower_bound, thaw_json,
+)
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import MAX_SINKS, MAX_STATES, RecoveryContractError, UnresolvedCommit, SourcePosition, document, identifier, identity
 from demiflow.execution.pipeline.run_context import RunAction
@@ -44,6 +45,7 @@ from demiflow.execution.storage.state_artifacts import StateArtifacts
 SOURCE_VECTOR_KEY = "dataflow.sources.v3"
 _CUT_STATE_KEY = "dataflow-cut-v3"
 _CUT_STATE_SCHEMA = "demiflow.dataflow_cut.v3"
+_WHOLE_CUT_STATE_SCHEMA = "demiflow.dataflow_cut.v5"
 _MAX_PENDING_CUTS = 8
 _MAX_CONTRIBUTION_REFS = 4096
 
@@ -510,6 +512,9 @@ class DataflowCheckpointCoordinator:
                                     "cut is incomplete; missing participants: " + ",".join(sorted(missing)))
             fresh = tuple(pending.contributions[p] for p in request.participants)
             contributions = pending.inherited + fresh
+            current_work = request.work_specs is not None
+            if current_work:
+                self._validate_whole_candidate(pending, fresh)
             # State images are external artifacts, but moving them out of the
             # carrier must not multiply the original whole-cut state ceiling.
             # Packed images and shared-owner aliases count their physical bytes
@@ -531,20 +536,22 @@ class DataflowCheckpointCoordinator:
             image = RecoveryImage(commit_id="0" * 64, cut=request, contributions=contributions,
                                   confirmed_sinks={}, source_vector=source_vector)
             position = source_vector_position(image, action_id=self._action.action_id)
-            states = {_CUT_STATE_KEY: {
-                "schema": _CUT_STATE_SCHEMA,
-                SOURCE_VECTOR_KEY: [_cursor_json(c) for c in source_vector],
-                "cut": _cut_json(request),
-                "contributions": [_contribution_json(c) for c in contributions],
-            }}
-            if self._physical.jobs:
-                if type(model_bindings) is not dict:
-                    raise DataflowError('INVALID_CONTRACT', 'A job plan requires its prediction binding identities')
-                states[_CUT_STATE_KEY]["model_bindings"] = model_bindings
-            if pending.residency is not None:
-                states[_CUT_STATE_KEY]["residency"] = pending.residency
-            if native_queue_state is not None:
-                states[_CUT_STATE_KEY]["native_queue"] = native_queue_state
+            if current_work:
+                # Only the existing state participant ID is predeclared.
+                states = {_CUT_STATE_KEY: {'schema': _WHOLE_CUT_STATE_SCHEMA}}
+            else:
+                carrier = {"schema": _CUT_STATE_SCHEMA,
+                    SOURCE_VECTOR_KEY: [_cursor_json(c) for c in source_vector],
+                    "cut": _cut_json(request),
+                    "contributions": [_contribution_json(c) for c in contributions],
+                }
+                if self._physical.jobs:
+                    carrier["model_bindings"] = model_bindings
+                if pending.residency is not None:
+                    carrier["residency"] = pending.residency
+                if native_queue_state is not None:
+                    carrier["native_queue"] = native_queue_state
+                states = {_CUT_STATE_KEY: carrier}
             outputs = {}
             for sink_id, sink in sinks.items():
                 sink_contributions = (contributions if self._physical.jobs or pending.residency is not None and
@@ -554,9 +561,30 @@ class DataflowCheckpointCoordinator:
                 outputs[sink_id] = (sink, {**manifest, "final": request.final})
             if not outputs:
                 raise DataflowError("INVALID_CONTRACT", "A commit requires at least one sink")
+            finalize_states = None
+            if current_work:
+                from demiflow.execution.contracts.dataflow_codec import encode_wire
+                import json
+
+                def finalize_states(context, prepared):
+                    confirmed = self._confirmed_sinks(thaw_json(prepared), sinks)
+                    image = self._project_whole_image(context.commit_id, request, contributions,
+                        source_vector, confirmed, model_bindings, pending.residency)
+                    self._validate_whole_residency(image, pending.residency, recovering=False)
+                    self._verify_whole_material(image)
+                    frame = json.loads(encode_wire(image, type_name='RecoveryImage', bounds=self._physical.bounds))
+                    return {_CUT_STATE_KEY: {
+                        'schema': _WHOLE_CUT_STATE_SCHEMA, 'run_id': self._action.context.ref.run_id,
+                        'action_id': self._action.action_id,
+                        'attempt': self._action.context.attempt, 'fence': self._fence,
+                        'plan_id': self._physical.plan_id, 'image': frame,
+                        'residency': pending.residency, 'native_queue': native_queue_state,
+                    }}
+
             try:
                 fact = self._commit.commit(request.sequence, outputs=outputs,
-                                           position=position, states=states, acknowledge=None)
+                                           position=position, states=states, finalize_states=finalize_states,
+                                           acknowledge=None)
             except UnresolvedCommit as exc:
                 from demiflow.execution.contracts.dataflow_errors import DataflowUnresolvedCommit
                 if isinstance(exc, DataflowUnresolvedCommit):
@@ -566,15 +594,15 @@ class DataflowCheckpointCoordinator:
                 raise
             except RecoveryContractError as exc:
                 raise DataflowError("INVALID_CONTRACT", str(exc)) from exc
-            confirmed = {}
-            for sink_id in sinks:
-                from demiflow.execution.outputs.object_sink import row_preparation
-                prepared_sink = row_preparation(sinks[sink_id], fact["prepared"]["sinks"].get(sink_id))
-                if type(prepared_sink) is dict and "ref" in prepared_sink:
-                    confirmed[sink_id] = _artifact_from_json(prepared_sink["ref"])
-            image = RecoveryImage(commit_id=fact["commit_id"], cut=request,
-                                  contributions=contributions, confirmed_sinks=confirmed,
-                                  source_vector=source_vector, model_bindings=model_bindings)
+            if current_work:
+                image, _, _ = self._read_whole_image(fact, self._read_carrier(fact), sinks)
+                if image.cut != request or image.contributions != contributions:
+                    raise DataflowError('CORRUPT_ARTIFACT', 'ACKed recovery image differs from the original candidate')
+            else:
+                confirmed = self._confirmed_sinks(fact['prepared']['sinks'], sinks)
+                image = RecoveryImage(commit_id=fact["commit_id"], cut=request,
+                                      contributions=contributions, confirmed_sinks=confirmed,
+                                      source_vector=source_vector, model_bindings=model_bindings)
             # Queue settlement is the native finalize fact; only verify it, never re-ACK.
             ack_source_claims(image, action=self._action)
             self._record_eoi(contributions)
@@ -586,6 +614,139 @@ class DataflowCheckpointCoordinator:
             self._last_image = image
             return image
 
+    @staticmethod
+    def _confirmed_sinks(prepared, sinks):
+        from demiflow.execution.outputs.object_sink import row_preparation
+        if set(prepared) != set(sinks):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Checkpoint sink membership differs from the original prepare')
+        refs = {}
+        for sink_id, sink in sinks.items():
+            value = row_preparation(sink, prepared[sink_id])
+            if type(value) is dict and 'ref' in value:
+                refs[sink_id] = _artifact_from_json(value['ref'])
+        return refs
+
+    def _validate_whole_candidate(self, pending, fresh):
+        prior = self._last_image
+        fresh_completed = {item.work_id: item.completion_ref for item in fresh if item.completion_ref is not None}
+        if any(pending.completion_contributions.get(c.participant_id) != c
+               for c in fresh if c.completion_ref is not None):
+            raise DataflowError('INVALID_CONTRACT', 'Cut contains an unauthenticated whole completion')
+        inherited = {c.participant_id: c for c in pending.inherited}
+        if inherited:
+            if prior is None or prior.schema != RECOVERY_IMAGE_SCHEMA:
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'Inherited work lacks a prior whole recovery image')
+            original = {c.participant_id: c for c in prior.contributions}
+            if any(original.get(key) != value for key, value in inherited.items()):
+                raise DataflowError('CORRUPT_ARTIFACT', 'Inherited work differs from the preceding ACK')
+        completed = {c.work_id: c.completion_ref for c in pending.inherited if c.completion_ref is not None}
+        completed.update(fresh_completed)
+        if prior is not None and any(completed.get(work_id) != ref for work_id, ref in prior.completed_work.items()):
+            raise DataflowError('INVALID_CONTRACT', 'Current cut cannot rerun or omit previously completed work')
+        if pending.request.final and len(completed) != len(self._participants):
+            raise DataflowError('INVALID_CONTRACT', 'Final whole cut lacks completion evidence for every work')
+
+    def _project_whole_image(self, commit_id, cut, contributions, vector, confirmed, model_bindings, residency):
+        from demiflow.execution.checkpoint.residency import residency_material_roots
+        completed = {c.work_id: c.completion_ref for c in contributions if c.completion_ref is not None}
+        resume = tuple(sorted(c.work_id for c in contributions
+                              if c.cut_id == cut.cut_id and c.completion_ref is None))
+        required = recovery_material_lower_bound(cut, contributions, vector, confirmed)
+        required.update(residency_material_roots(residency))
+        # Without a committed retirement/consumption proof, the original whole
+        # completion and every typed child remain material.
+        required.update(completed.values())
+        return RecoveryImage(commit_id, cut, contributions, confirmed, vector, model_bindings,
+            schema=RECOVERY_IMAGE_SCHEMA, completed_work=completed, resume_work_ids=resume,
+            material_roots=tuple(required), evidence_refs=(), chunk_frontiers={}, drained_outputs=())
+
+    def _read_carrier(self, fact):
+        try:
+            return self._artifacts.read(fact['prepared']['state'][_CUT_STATE_KEY])
+        except (KeyError, RecoveryContractError, OSError, ValueError) as exc:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Cannot read the original ACKed cut carrier') from exc
+
+    def _read_whole_image(self, fact, carrier, sinks):
+        from demiflow.execution.contracts.dataflow_codec import decode_wire_document
+        expected = {'schema', 'run_id', 'action_id', 'attempt', 'fence', 'plan_id', 'image', 'residency', 'native_queue'}
+        context = self._action.context
+        if (type(carrier) is not dict or set(carrier) != expected or carrier['schema'] != _WHOLE_CUT_STATE_SCHEMA
+                or carrier['run_id'] != context.ref.run_id
+                or carrier['action_id'] != self._action.action_id or carrier['plan_id'] != self._physical.plan_id
+                or type(carrier['attempt']) is not int or not 1 <= carrier['attempt'] <= context.attempt
+                or type(carrier['fence']) is not str or not carrier['fence']
+                or set(fact['prepared']['state']) != {_CUT_STATE_KEY}
+                or fact['status'] != 'acked' or fact['action_id'] != self._action.action_id):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Recovery image differs from its original ACK carrier')
+        try:
+            image = decode_wire_document(carrier['image'], type_name='RecoveryImage', bounds=self._physical.bounds)
+        except DataflowError as exc:
+            if exc.code == 'BUDGET_EXCEEDED':
+                raise
+            raise DataflowError('CORRUPT_ARTIFACT', 'ACKed carrier contains an invalid recovery image') from exc
+        cut = image.cut
+        if (image.schema != RECOVERY_IMAGE_SCHEMA or image.commit_id != fact['commit_id']
+                or cut.sequence != fact['sequence'] or cut.plan_revision != self._physical.plan_revision
+                or cut.route_epoch != self._route_epoch
+                or cut.cut_id != identity(['dataflow-cut-v3', self._action.action_id,
+                                           cut.plan_revision, cut.route_epoch, cut.sequence])
+                or image.confirmed_sinks != self._confirmed_sinks(fact['prepared']['sinks'], sinks)):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Recovery image identity or publication differs from its ACK')
+        self._validate_work_membership(cut)
+        return image, carrier['residency'], carrier['native_queue']
+
+    def _verify_whole_material(self, image):
+        from demiflow.execution.contracts.dataflow_codec import decode_wire, recovery_image_roots
+        from demiflow.execution.storage.gc import validate_material_closure
+        bounds = self._physical.bounds
+        material, _ = recovery_image_roots(image, bounds=bounds)
+        validate_material_closure(self._action.context, bounds, material)
+        remaining = bounds.max_control_bytes
+        work_by_id = {c.work_id: c for c in image.contributions}
+        stages = {stage.stage_id: stage for stage in self._physical.stages}
+        context = self._action.context
+        # Even material-mode completion is checked against the origin fixed in
+        # this carrier. Prior attempt/fence are authenticated by that origin.
+        for work_id, ref in image.completed_work.items():
+            if ref.size_bytes > remaining:
+                raise DataflowError('BUDGET_EXCEEDED', 'Completion evidence exceeds the control envelope')
+            try:
+                value = decode_wire(b''.join(self._store.read(ref, max_bytes=remaining)),
+                                    type_name='WorkCompletion', bounds=bounds)
+            except (OSError, ValueError, DataflowError) as exc:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Cannot verify original whole-work completion bytes') from exc
+            remaining -= ref.size_bytes
+            c = work_by_id[work_id]
+            stage = stages.get(value.stage_id)
+            if (value.run_id != context.ref.run_id or value.action_id != self._action.action_id
+                    or value.attempt > context.attempt
+                    or value.plan_id != self._physical.plan_id or value.plan_revision != image.cut.plan_revision
+                    or stage is None or value.partition_id not in stage.partitions or value.work_id != work_id
+                    or (value.participant_id, value.allocation_id, value.boot_id, value.assignment_epoch)
+                    != (c.participant_id, c.allocation_id, c.boot_id, c.assignment_epoch)
+                    or (value.sources, value.buffers, value.effects, value.sinks)
+                    != (c.sources, c.buffers, c.effects, c.sinks)):
+                raise DataflowError('CORRUPT_ARTIFACT', 'Whole completion differs from its ACKed work origin')
+
+    def _validate_whole_residency(self, image, residency, *, recovering):
+        from demiflow.execution.checkpoint.residency import (
+            SCHEMAS, residency_material_roots, validate_durable_residency, validate_recovered_residency,
+        )
+        if residency is None:
+            if {c.participant_id for c in image.contributions} != set(self._participants):
+                raise DataflowError('CORRUPT_ARTIFACT', 'Whole cut lacks its sealed participant coverage')
+        else:
+            if not set(residency_material_roots(residency)) <= set(image.material_roots):
+                raise DataflowError('CORRUPT_ARTIFACT', 'Whole recovery lacks its residency material')
+            if residency.get('schema') in SCHEMAS:
+                validate_durable_residency(self._physical, image.cut, image.contributions, residency,
+                    current_commit=image.commit_id, store=self._store, image=image,
+                    prior=self.residency if not recovering else None, recovering=recovering)
+            else:
+                validate_recovered_residency(self._physical, image.cut, image.contributions, residency,
+                    current_commit=image.commit_id, image=image)
+        if image.cut.final and len(image.completed_work) != len(self._participants):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Final recovery image lacks natural completion coverage')
 
 
     # -- D005 -------------------------------------------------------------
@@ -618,7 +779,7 @@ class DataflowCheckpointCoordinator:
                                         "No committed cut with journal proof; cannot recover from files alone")
                 return self._recover_historical(sinks)
             try:
-                self._commit.recover(sinks, acknowledge=None)
+                facts = self._commit.recover(sinks, acknowledge=None, skip_acked=True)
             except UnresolvedCommit as exc:
                 from demiflow.execution.contracts.dataflow_errors import DataflowUnresolvedCommit
                 if isinstance(exc, DataflowUnresolvedCommit):
@@ -629,7 +790,6 @@ class DataflowCheckpointCoordinator:
             except RecoveryContractError as exc:
                 from demiflow.execution.contracts.dataflow_errors import DataflowRecoveryError
                 raise DataflowRecoveryError("UNKNOWN_EFFECT", str(exc)) from exc
-            facts = journal.execution_commits(self._action.action_id)
             acked = [f for f in facts if f["status"] == "acked"
                      and _CUT_STATE_KEY in ((f.get("prepared") or {}).get("state") or {})]
             if not acked:
@@ -637,19 +797,28 @@ class DataflowCheckpointCoordinator:
                 raise DataflowError("INCOMPATIBLE_HISTORY",
                                     "No committed cut with journal proof; cannot recover from files alone")
             fact = max(acked, key=lambda f: f["sequence"])
-            state_refs = fact["prepared"]["state"]
-            if _CUT_STATE_KEY not in state_refs:
-                raise DataflowError("CORRUPT_ARTIFACT", "Committed cut has no v3 state carrier")
-            carrier = self._artifacts.read(state_refs[_CUT_STATE_KEY])
+            carrier = self._read_carrier(fact)
+            if type(carrier) is not dict:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Committed cut carrier is not an object')
+            if carrier.get('schema') == _WHOLE_CUT_STATE_SCHEMA:
+                image, residency, native_state = self._read_whole_image(fact, carrier, sinks)
+                self._verify_whole_material(image)
+                self._validate_whole_residency(image, residency, recovering=True)
+                self._verify_model_bindings(thaw_json(image.model_bindings), image.contributions)
+                if self._merge_source_vector(image.contributions) != image.source_vector:
+                    raise DataflowError('SOURCE_CHANGED', 'Recovered source vector disagrees with contributions')
+                self._inspect_acked_sinks(fact, sinks)
+                return self._accept_recovered_image(image, residency, native_state)
             if carrier.get("schema") != _CUT_STATE_SCHEMA:
                 raise DataflowError("INCOMPATIBLE_HISTORY", "Unsupported cut state schema")
             cut = _cut_from_json(carrier["cut"])
+            if cut.work_specs is not None:
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'Logical work checkpoint has no authenticated recovery roles')
             contributions = tuple(_contribution_from_json(c) for c in carrier["contributions"])
             vector = tuple(_cursor_from_json(c) for c in carrier[SOURCE_VECTOR_KEY])
             residency = carrier.get("residency")
             model_bindings = carrier.get("model_bindings")
             self._verify_model_bindings(model_bindings, contributions)
-            self.native_queue_state = carrier.get("native_queue")
             if residency is None:
                 if set(c.participant_id for c in contributions) != set(self._participants):
                     raise DataflowError("CORRUPT_ARTIFACT", "Recovered cut participant set differs")
@@ -661,28 +830,38 @@ class DataflowCheckpointCoordinator:
                 from demiflow.execution.checkpoint.residency import validate_recovered_residency
                 validate_recovered_residency(self._physical, cut, contributions, residency,
                     facts=acked, artifacts=self._artifacts, current_commit=fact["commit_id"])
-            self.residency = residency
-            if residency is not None:
-                self._operator_complete.update(residency.get('satisfied_source_splits', ()))
             merged = self._merge_source_vector(contributions)
             if merged != vector:
                 raise DataflowError("SOURCE_CHANGED", "Recovered source vector disagrees with contributions")
-            confirmed = {}
-            for sink_id in sinks:
-                from demiflow.execution.outputs.object_sink import row_preparation
-                prepared_sink = row_preparation(sinks[sink_id], fact["prepared"]["sinks"].get(sink_id))
-                if type(prepared_sink) is dict and "ref" in prepared_sink:
-                    confirmed[sink_id] = _artifact_from_json(prepared_sink["ref"])
+            confirmed = self._confirmed_sinks(fact['prepared']['sinks'], sinks)
             image = RecoveryImage(commit_id=fact["commit_id"], cut=cut,
                                   contributions=contributions, confirmed_sinks=confirmed,
                                   source_vector=vector, model_bindings=model_bindings)
-            source_vector_position(image, action_id=self._action.action_id)
-            ack_source_claims(image, action=self._action)
-            self._record_eoi(contributions)
-            self._sequence = max(self._sequence, cut.sequence)
-            self._last_acked_sequence = cut.sequence
-            self._last_image = image
-            return image
+            self._inspect_acked_sinks(fact, sinks)
+            return self._accept_recovered_image(image, residency, carrier.get('native_queue'))
+
+    def _inspect_acked_sinks(self, fact, sinks):
+        try:
+            self._commit.inspect_completed(fact, sinks, inspect_state=False)
+        except UnresolvedCommit as exc:
+            from demiflow.execution.contracts.dataflow_errors import DataflowUnresolvedCommit
+            if isinstance(exc, DataflowUnresolvedCommit):
+                raise
+            raise DataflowUnresolvedCommit(str(exc)) from exc
+        except (OSError, RecoveryContractError) as exc:
+            raise DataflowError('CORRUPT_ARTIFACT', 'ACKed checkpoint sink no longer matches its receipt') from exc
+
+    def _accept_recovered_image(self, image, residency, native_state):
+        ack_source_claims(image, action=self._action)
+        self.residency = residency
+        self.native_queue_state = native_state
+        if residency is not None:
+            self._operator_complete.update(residency.get('satisfied_source_splits', ()))
+        self._record_eoi(image.contributions)
+        self._sequence = max(self._sequence, image.cut.sequence)
+        self._last_acked_sequence = image.cut.sequence
+        self._last_image = image
+        return image
 
     def _recover_historical(self, sinks) -> RecoveryImage:
         from demiflow.execution.journal.dataflow_history import load_execution_version

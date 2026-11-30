@@ -39,7 +39,7 @@ from demiflow.data.datasink import WriteResult
 from demiflow.resources.contracts import ResourceProfile
 
 from .dataflow import thaw_json as _thaw_json, AggregateState, ArtifactCommand, ArtifactRef, ArtifactReply, Bounds, CapabilityReport, CompletedControl, ControlReply, CreditLease, CutContribution, CutRequest, DataLocation, DataflowGraph, FitJobNode, FitJobStage, ValueEdge, DomainProof, EffectCommand, EffectReply, ExchangeSpec, ExecutionStatus, FiniteScope, GraphEdge, GraphNode, HistoricalBinding, HostDescriptor, InputPort, KernelSpec, NativeJournalCommand, NativeJournalReply, NodeObservation, OperatorDefinition, PhysicalDataflow, ProducerCompletion, QueueBinding, QueueCommand, QueueReply, ReadyWork, Record, BlockPartition, RecoveryImage, ResidencyPlan, RoutedRecord, RuntimePolicy, ScheduleChoice, SealedExecution, SourceCursor, SourceDefinition, SourcePoll, SourceSnapshot, SourceSplit, StageSpec, TerminalDefinition, TerminalResult, WorkerAssignment, WorkerEvent, WorkerLease, WorkerStep, _artifact_key
-from .dataflow import JOURNAL_EVENT_KINDS, NATIVE_JOURNAL_OPERATIONS, WORKER_PROVIDERS, PartitionWork, WorkCompletion
+from .dataflow import JOURNAL_EVENT_KINDS, NATIVE_JOURNAL_OPERATIONS, WORKER_PROVIDERS, PartitionWork, RECOVERY_IMAGE_SCHEMA, WorkCompletion, canonical_recovery_roots
 from .dataflow_errors import DATAFLOW_ERROR_CODES, DataflowError
 from .dataflow_kinds import REQUEST_SHARE_EVENTS
 
@@ -611,6 +611,11 @@ def _wire_fields(type_name, payload):
                  ("work_id", _S), ("allocation_id", _I), ("assignment_epoch", _i(1)),
                  ("chunk", ("lit", None)), ("completion_ref", _OR))
         return (("schema", ("lit", work_schema)), *original, *extra)
+    if type_name == 'RecoveryImage' and payload.get('schema') == RECOVERY_IMAGE_SCHEMA:
+        return (("schema", ("lit", RECOVERY_IMAGE_SCHEMA)), *original,
+                ("completed_work", _RM), ("chunk_frontiers", _JM), ("resume_work_ids", _STRS),
+                ("material_roots", _RS), ("evidence_refs", _RS), ("drained_outputs", _STRS),
+                ("model_bindings", _OJM))
     variant = _V4_FIELDS.get(type_name)
     if variant is None:
         return original
@@ -623,6 +628,8 @@ def _wire_fields(type_name, payload):
 
 
 def _frame_schema(type_name, payload):
+    if type_name == 'RecoveryImage' and type(payload) is dict and payload.get('schema') == RECOVERY_IMAGE_SCHEMA:
+        return "demiflow.runtime_wire.v5"
     if (type_name in {'CutRequest', 'CutContribution'} and type(payload) is dict
             and payload.get('schema') in {'demiflow.dataflow_cut_request.v4', 'demiflow.dataflow_cut_contribution.v4'}):
         return "demiflow.runtime_wire.v5"
@@ -787,6 +794,17 @@ def _cross_cutrequest(p):
         raise _err("CutRequest.participants must be unique")
 
 
+def _cross_recoveryimage(payload):
+    if payload.get('schema') != RECOVERY_IMAGE_SCHEMA:
+        return
+    material = tuple(ArtifactRef(**value) for value in payload['material_roots'])
+    evidence = tuple(ArtifactRef(**value) for value in payload['evidence_refs'])
+    if (material, evidence) != canonical_recovery_roots(material, evidence):
+        raise _err('RecoveryImage wire roots must already be canonical')
+    if payload['chunk_frontiers'] or payload['drained_outputs']:
+        raise _err('RecoveryImage currently supports whole work only')
+
+
 _CROSS_VALIDATORS = {
     "Record": _cross_record,
     "SourcePoll": _cross_sourcepoll,
@@ -800,6 +818,7 @@ _CROSS_VALIDATORS = {
     "StageSpec": _cross_stagespec,
     "FiniteScope": _cross_finitescope,
     "CutRequest": _cross_cutrequest,
+    "RecoveryImage": _cross_recoveryimage,
 }
 
 
@@ -1152,6 +1171,25 @@ def decode_wire_document(frame: dict, *, type_name: str, bounds: Bounds) -> obje
     _measure_document(frame, bounds)
     _validate_payload(payload, type_name)
     return _construct_payload(payload, type_name)
+
+
+def recovery_image_roots(image, *, bounds: Bounds) -> tuple[tuple[ArtifactRef, ...], tuple[ArtifactRef, ...]]:
+    """Read the material/evidence roles from the closed whole-work v5 shape."""
+    _check_bounds(bounds)
+    if type(image) is RecoveryImage:
+        payload = _project_payload(image, 'RecoveryImage')
+    elif type(image) is dict:
+        payload = image
+    else:
+        raise _err('RecoveryImage root extraction requires a DTO or its closed payload')
+    if payload.get('schema') != RECOVERY_IMAGE_SCHEMA:
+        raise DataflowError('INCOMPATIBLE_HISTORY', 'Recovery image has no v5 artifact roles')
+    frame = dict(schema='demiflow.runtime_wire.v5', type='RecoveryImage', payload=payload)
+    _measure_document(frame, bounds)
+    _validate_payload(payload, 'RecoveryImage')
+    if type(image) is not RecoveryImage:
+        image = _construct_payload(payload, 'RecoveryImage')
+    return image.material_roots, image.evidence_refs
 
 
 def decode_wire(raw: bytes, *, type_name: str, bounds: Bounds) -> object:

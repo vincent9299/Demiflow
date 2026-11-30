@@ -120,6 +120,20 @@ def test_whole_channel_refs_bind_two_cuts_and_restore_the_same_ledgers(tmp_path)
         assert facts['outgoing']['durable_deliveries'] == {delivery_id: delivery}
         assert all('cut_id' not in doc and 'cut_id' not in doc['channel_state'] for doc in facts.values())
         cuts = [_cut(completion, ident) for ident in ('one', 'two')]
+        from demiflow.execution.checkpoint.residency import frontier
+        from demiflow.execution.contracts.dataflow import CutContribution, WORK_COMPLETION_MEDIA
+        from demiflow.execution.contracts.dataflow_codec import encode_wire
+        raw = encode_wire(completion, type_name='WorkCompletion', bounds=physical.bounds)
+        completion_ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=WORK_COMPLETION_MEDIA)
+        contribution = CutContribution(cuts[0].cut_id, completion.participant_id, completion.boot_id,
+            (), {}, {}, (), (), {}, False, schema='demiflow.dataflow_cut_contribution.v4',
+            work_id=completion.work_id, allocation_id=completion.allocation_id, assignment_epoch=3,
+            completion_ref=completion_ref)
+        terminal = frontier(contribution, 'p1', store, physical.bounds, physical=physical)
+        assert terminal['emitted_eoi'] == [outbound.edge_id]
+        assert terminal['consumed_deliveries'] == {consumed: inbound.channel_id}
+        assert terminal['durable_deliveries'] == {delivery_id: delivery}
+        assert contribution.operator_states == {}
         projections = [exchange.bind_completion_channels(completion, cut=cut, physical=physical,
                        store=store, bounds=physical.bounds) for cut in cuts]
         assert all(refs[name] != projections[0][name] != projections[1][name] for name in refs)

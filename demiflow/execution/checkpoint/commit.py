@@ -2,7 +2,7 @@
 from dataclasses import asdict
 
 from demiflow.data.datasink import WriteContext, Datasink
-from demiflow.execution.contracts.recovery_contract import CommitContext, SourcePosition, RecoveryContractError, MAX_SINKS, MAX_STATES, identifier, validate_receipt, identity
+from demiflow.execution.contracts.recovery_contract import CommitContext, SourcePosition, RecoveryContractError, MAX_SINKS, MAX_STATES, document, identifier, validate_receipt, identity
 from demiflow.execution.storage.state_artifacts import StateArtifacts
 
 
@@ -27,7 +27,7 @@ class CommitCoordinator:
         return WriteContext(**asdict(CommitContext(self.run.ref.run_id, self.action.action_id,
             commit_id, self.run.attempt, self.run.fence)))
 
-    def commit(self, sequence, *, outputs, position, states=None, acknowledge=None):
+    def commit(self, sequence, *, outputs, position, states=None, finalize_states=None, acknowledge=None):
         """outputs maps stable sink IDs to (native Datasink adapter, blocks).
 
         All staging and semantic state becomes durable before any sink publishes.
@@ -47,17 +47,16 @@ class CommitCoordinator:
             for method in ("prepare", "commit", "inspect", "abort"):
                 if not callable(getattr(sink, method, None)) or getattr(type(sink), method, None) is getattr(Datasink, method):
                     raise RecoveryContractError("Sink lacks native durable " + method)
-        from demiflow.execution.contracts.recovery_contract import document
-        state_bytes = sum(len(document(value, self.run.limits['max_state_bytes'])) for value in states.values())
-        if state_bytes > self.run.limits['max_state_bytes']:
-            raise RecoveryContractError('Aggregate actor state exceeds byte budget')
+        state_limit = self.run.limits['max_state_bytes']
+        self._check_state_budget(states, state_limit)
         intent = dict(position=position.to_dict(), sinks=sorted(outputs), states=sorted(states),
                       requires_ack=acknowledge is not None)
         fact = self.journal.begin_commit(self.run.fence, self.action.action_id, sequence, intent)
         context = self._context(fact["commit_id"])
         fault_point("after_intent", context.commit_id)
         if fact["status"] == "pending":
-            state_refs = {key: self.artifacts.put(key, value) for key, value in states.items()}
+            if finalize_states is None:
+                state_refs = {key: self.artifacts.put(key, value) for key, value in states.items()}
             prepared = {}
             for sink_id, (sink, blocks) in outputs.items():
                 # Preparation may execute ordinary operators and reserve budgets.
@@ -65,6 +64,13 @@ class CommitCoordinator:
                 with self.journal.execution_guard(self.run.fence):
                     pass
                 prepared[sink_id] = sink.prepare(blocks, context)
+            if finalize_states is not None:
+                from demiflow.execution.contracts.dataflow import _json_map
+                final_states = finalize_states(context, _json_map(prepared, 'prepared sinks'))
+                if type(final_states) is not dict or set(final_states) != set(states):
+                    raise RecoveryContractError('Final state participants differ from the original intent')
+                self._check_state_budget(final_states, state_limit)
+                state_refs = {key: self.artifacts.put(key, value) for key, value in final_states.items()}
             fault_point("after_prepare_before_record", context.commit_id)
             descriptor = dict(sinks=prepared, state=state_refs)
             acquisitions = sorted(getattr(self.action, 'raw_acquisitions', ()))
@@ -79,16 +85,21 @@ class CommitCoordinator:
             pending.difference_update(result['prepared'].get('raw_acquisitions', ()))
         return result
 
-    def recover(self, sinks, *, acknowledge=None):
+    @staticmethod
+    def _check_state_budget(states, limit):
+        if sum(len(document(value, limit)) for value in states.values()) > limit:
+            raise RecoveryContractError('Aggregate actor state exceeds byte budget')
+
+    def recover(self, sinks, *, acknowledge=None, skip_acked=False):
         """Reconcile already prepared units before any source/actor resumes."""
         facts = self.journal.execution_commits(self.action.action_id)
         for fact in facts:
-            if fact["status"] == "pending":
-                continue  # No publication was permitted; its calculation may repeat.
+            if fact["status"] == "pending" or (skip_acked and fact["status"] == "acked"):
+                continue
             self._finish(fact, sinks, acknowledge)
         return self.journal.execution_commits(self.action.action_id)
 
-    def inspect_completed(self, fact, sinks):
+    def inspect_completed(self, fact, sinks, *, inspect_state=True):
         """Read-only verification; never reacquires or uses a former owner lease.
 
         Completion proofs are immutable. Missing bytes or inconsistent native
@@ -102,8 +113,9 @@ class CommitCoordinator:
         from demiflow.execution.native_queue.raw_objects import inspect_acquisition
         for commit_id in fact['prepared'].get('raw_acquisitions', ()):
             inspect_acquisition(self.run, commit_id)
-        for reference in fact['prepared']['state'].values():
-            self.artifacts.read(reference)
+        if inspect_state:
+            for reference in fact['prepared']['state'].values():
+                self.artifacts.read(reference)
         for sink_id, sink in sinks.items():
             receipt = sink.inspect(fact['prepared']['sinks'][sink_id], context)
             receipt = validate_receipt(receipt, context, sink_id)

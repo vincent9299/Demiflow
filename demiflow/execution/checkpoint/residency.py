@@ -20,7 +20,8 @@ def participants_for(physical, stages):
     return tuple(compute_participant_id(s.stage_id, p) for s in physical.stages
                  if s.stage_id in stages for p in s.partitions)
 
-def validate_recovered_residency(physical, cut, contributions, residency, *, facts, artifacts, current_commit):
+def validate_recovered_residency(physical, cut, contributions, residency, *,
+                                 facts=(), artifacts=None, current_commit, image=None):
     """Every inherited contribution must be an unchanged earlier ACKed fact.
 
     Its origin cut/boot is retained. No synthetic initial worker is admitted.
@@ -52,30 +53,35 @@ def validate_recovered_residency(physical, cut, contributions, residency, *, fac
         reject('residency participant set differs from actual stages')
     if cut.final and (not residency['phase_complete'] or set(active + completed) != all_stages):
         reject('final residency cut precedes completion of every stage')
-    origins = {}
-    completed_proofs = set()
-    for fact in facts:
-        if fact['commit_id'] == current_commit or fact['sequence'] >= cut.sequence:
-            continue
-        ref = ((fact.get('prepared') or {}).get('state') or {}).get('dataflow-cut-v3')
-        if ref is None:
-            continue
-        previous = artifacts.read(ref)
-        old_cut = previous.get('cut', {})
-        for c in previous.get('contributions', ()):
-            if c['cut_id'] == old_cut.get('cut_id') and c['participant_id'] in old_cut.get('participants', ()):
-                origins[(c['cut_id'], c['participant_id'])] = c
-        old = previous.get('residency')
-        if old and old.get('phase_complete'):
-            completed_proofs.update(old['active_stages'])
-    if not set(completed) <= completed_proofs:
-        reject('retired stages lack an ACKed completion cut')
-    for contribution in contributions:
-        if contribution.participant_id in active_ids:
-            if contribution.cut_id != cut.cut_id:
-                reject('active contribution belongs to a different cut')
-        elif origins.get((contribution.cut_id, contribution.participant_id)) != _contribution_json(contribution):
-            reject('inherited contribution differs from its original ACKed worker fact')
+    if image is not None:
+        _validate_completed_projection(physical, image, cut, current_commit,
+            member_partitions(physical, residency, 'completed'),
+            member_partitions(physical, residency, 'active'), residency['phase_complete'])
+    else:
+        origins = {}
+        completed_proofs = set()
+        for fact in facts:
+            if fact['commit_id'] == current_commit or fact['sequence'] >= cut.sequence:
+                continue
+            ref = ((fact.get('prepared') or {}).get('state') or {}).get('dataflow-cut-v3')
+            if ref is None:
+                continue
+            previous = artifacts.read(ref)
+            old_cut = previous.get('cut', {})
+            for c in previous.get('contributions', ()):
+                if c['cut_id'] == old_cut.get('cut_id') and c['participant_id'] in old_cut.get('participants', ()):
+                    origins[(c['cut_id'], c['participant_id'])] = c
+            old = previous.get('residency')
+            if old and old.get('phase_complete'):
+                completed_proofs.update(old['active_stages'])
+        if not set(completed) <= completed_proofs:
+            reject('retired stages lack an ACKed completion cut')
+        for contribution in contributions:
+            if contribution.participant_id in active_ids:
+                if contribution.cut_id != cut.cut_id:
+                    reject('active contribution belongs to a different cut')
+            elif origins.get((contribution.cut_id, contribution.participant_id)) != _contribution_json(contribution):
+                reject('inherited contribution differs from its original ACKed worker fact')
     finite_ids = {e.channel_id for e in physical.exchanges if e.mode == 'finite_sealed'}
     seals = residency['finite_seals']
     if type(seals) is not dict or not set(seals) <= finite_ids:
@@ -94,13 +100,60 @@ def participant_ids(physical, partitions):
     return tuple(compute_participant_id(s.stage_id, p) for s in physical.stages
                  for p in s.partitions if p in partitions)
 
-def frontier(contribution, partition, store, bounds):
+def frontier(contribution, partition, store, bounds, *, image=None, physical=None):
+    if contribution.completion_ref is not None:
+        from demiflow.execution.contracts.dataflow_codec import decode_wire
+        from demiflow.execution.exchange.dataflow_channels import read_completion_frontiers
+        ref = contribution.completion_ref
+        if physical is None or (image is not None and ref not in image.material_roots):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Whole channel frontier lacks its original material proof')
+        value = decode_wire(b''.join(store.read(ref, max_bytes=bounds.max_control_bytes)),
+                            type_name='WorkCompletion', bounds=bounds)
+        if (value.partition_id != partition or value.work_id != contribution.work_id
+                or (value.allocation_id, value.boot_id, value.assignment_epoch)
+                != (contribution.allocation_id, contribution.boot_id, contribution.assignment_epoch)):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Whole channel frontier belongs to another work owner')
+        closed, emitted, deliveries, consumed = set(), set(), {}, {}
+        for doc in read_completion_frontiers(value, physical=physical, store=store, bounds=bounds).values():
+            closed.update(doc['closed_inputs'])
+            emitted.update(doc['emitted_eoi'])
+            deliveries.update(doc['durable_deliveries'])
+            consumed.update(doc['consumed_deliveries'])
+        return {'closed_inputs': sorted(closed), 'emitted_eoi': sorted(emitted),
+                'durable_deliveries': deliveries, 'consumed_deliveries': consumed}
     ref = contribution.operator_states.get(identity(['worker-frontier', partition]))
-    if ref is None:
+    if ref is None or (image is not None and ref not in image.material_roots):
         raise DataflowError('CORRUPT_ARTIFACT', 'parked worker lacks its actual frontier')
     return json.loads(b''.join(store.read(ref, max_bytes=bounds.max_state_bytes)))
 
-def validate_durable_residency(physical, cut, contributions, residency, *, facts, artifacts, current_commit, store):
+
+def _validate_completed_projection(physical, image, cut, commit_id, archived, active, phase_complete):
+    if image.cut != cut or image.commit_id != commit_id:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Residency does not belong to this recovery image')
+    by_participant = {c.participant_id: c for c in image.contributions}
+    required = archived | (active if phase_complete else set())
+    required_participants = set(participant_ids(physical, required))
+    terminal = {participant for participant, c in by_participant.items() if c.work_id in image.completed_work}
+    if not required_participants <= terminal:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Residency claims work without corresponding natural completion')
+
+
+def residency_material_roots(residency):
+    from demiflow.execution.contracts.checkpoint import artifact_from_json
+    if residency is None:
+        return ()
+    try:
+        refs = [artifact_from_json(value) for value in residency['finite_seals'].values()]
+        if residency['schema'] in SCHEMAS:
+            refs.extend(artifact_from_json(entry['payload']['ref']) for entry in residency['deliveries'].values())
+        return tuple(refs)
+    except (TypeError, KeyError, AttributeError) as exc:
+        raise DataflowError('INVALID_CONTRACT', 'Residency does not carry typed material roots') from exc
+
+
+def validate_durable_residency(physical, cut, contributions, residency, *,
+                               facts=(), artifacts=None, current_commit, store, image=None,
+                               prior=None, recovering=False):
     from demiflow.execution.contracts.checkpoint import contribution_json as _contribution_json, contribution_from_json as _contribution_from_json, artifact_from_json as _artifact_from_json
     from demiflow.execution.contracts.dataflow_codec import compute_participant_id
     def reject(reason):
@@ -149,30 +202,47 @@ def validate_durable_residency(physical, cut, contributions, residency, *, facts
         reject('final parked cut precedes all partition completion')
     origins = {}
     completed_proofs = set()
-    for fact in facts:
-        if fact['sequence'] > cut.sequence:
-            continue
-        ref = ((fact.get('prepared') or {}).get('state') or {}).get('dataflow-cut-v3')
-        if ref is None:
-            continue
-        carrier = artifacts.read(ref)
-        old_cut = carrier['cut']
-        for value in carrier['contributions']:
-            if value['cut_id'] == old_cut['cut_id'] and value['participant_id'] in old_cut['participants']:
-                origins[(value['cut_id'], value['participant_id'])] = value
-        old = carrier.get('residency')
-        if fact['commit_id'] != current_commit and old and old.get('phase_complete'):
-            completed_proofs.update(member_partitions(physical, old, 'active'))
-    if not completed <= completed_proofs:
-        reject('completed parked partitions lack their actual ACKed completion cut')
-    for contribution in contributions:
-        if origins.get((contribution.cut_id, contribution.participant_id)) != _contribution_json(contribution):
-            reject('parked state differs from its original ACKed contribution')
+    if image is not None:
+        _validate_completed_projection(physical, image, cut, current_commit, completed, active,
+                                       residency['phase_complete'])
+        if not set(residency_material_roots(residency)) <= set(image.material_roots):
+            reject('parked recovery lacks its actual material roots')
+        origins = {(c.cut_id, c.participant_id): c for c in contributions}
+    else:
+        for fact in facts:
+            if fact['sequence'] > cut.sequence:
+                continue
+            ref = ((fact.get('prepared') or {}).get('state') or {}).get('dataflow-cut-v3')
+            if ref is None:
+                continue
+            carrier = artifacts.read(ref)
+            old_cut = carrier['cut']
+            for value in carrier['contributions']:
+                if value['cut_id'] == old_cut['cut_id'] and value['participant_id'] in old_cut['participants']:
+                    origins[(value['cut_id'], value['participant_id'])] = _contribution_from_json(value)
+            old = carrier.get('residency')
+            if fact['commit_id'] != current_commit and old and old.get('phase_complete'):
+                completed_proofs.update(member_partitions(physical, old, 'active'))
+        if not completed <= completed_proofs:
+            reject('completed parked partitions lack their actual ACKed completion cut')
+        for contribution in contributions:
+            if origins.get((contribution.cut_id, contribution.participant_id)) != contribution:
+                reject('parked state differs from its original ACKed contribution')
     owners = {p: s for s in physical.stages for p in s.partitions}
     exchanges = {e.edge_id: e for e in physical.exchanges}
     entries = residency['deliveries']
     if type(entries) is not dict or len(entries) > physical.bounds.max_pending_events:
         reject('invalid parked delivery window')
+    prior_entries = (prior or {}).get('deliveries', {})
+    frontiers = {}
+
+    def read_frontier(contribution, partition):
+        key = contribution.cut_id, contribution.participant_id
+        if key not in frontiers:
+            frontiers[key] = frontier(contribution, partition, store, physical.bounds,
+                                      image=image, physical=physical)
+        return frontiers[key]
+
     for key, entry in entries.items():
         if type(entry) is not dict or set(entry) != {'payload', 'consumed', 'producer_cut', 'consumer_cut'}:
             reject('invalid parked delivery fact')
@@ -189,25 +259,28 @@ def validate_durable_residency(physical, cut, contributions, residency, *, facts
         producer = payload['producer_partition']
         pid = compute_participant_id(owners[producer].stage_id, producer)
         origin = origins.get((entry['producer_cut'], pid))
-        if origin is None:
-            reject('parked delivery lacks original ACKed producer cut')
-        image = frontier(_contribution_from_json(origin), producer, store, physical.bounds)
-        if image.get('durable_deliveries', {}).get(key) != payload:
-            reject('parked ref differs from actual producer frontier')
+        previous = prior_entries.get(key)
+        carried_producer = (image is not None and previous is not None
+            and (previous['payload'], previous['producer_cut']) == (payload, entry['producer_cut']))
+        if not carried_producer and not (image is not None and recovering):
+            if origin is None or read_frontier(origin, producer).get('durable_deliveries', {}).get(key) != payload:
+                reject('parked ref differs from actual producer frontier')
         if entry['consumed']:
             consumer = payload['target_partition']
             cid = compute_participant_id(owners[consumer].stage_id, consumer)
             proof = origins.get((entry['consumer_cut'], cid))
-            if proof is None or key not in frontier(_contribution_from_json(proof), consumer, store,
-                                                    physical.bounds).get('consumed_deliveries', ()):
-                reject('parked consumption ACK lacks actual consumer frontier')
+            carried_consumer = (carried_producer and previous['consumed']
+                                and previous['consumer_cut'] == entry['consumer_cut'])
+            if not carried_consumer and not (image is not None and recovering):
+                if proof is None or key not in read_frontier(proof, consumer).get('consumed_deliveries', ()):
+                    reject('parked consumption ACK lacks actual consumer frontier')
     valid_eoi = {(edge.edge_id, p) for edge in physical.exchanges for p in edge.producer_partitions}
     if any(type(x) is not list or len(x) != 2 or tuple(x) not in valid_eoi for x in residency['edge_eoi']):
         reject('parked EOI differs from sealed channel')
     latest = {c.participant_id: c for c in contributions}
     for edge_id, producer in residency['edge_eoi']:
         cid = compute_participant_id(owners[producer].stage_id, producer)
-        if cid not in latest or edge_id not in frontier(latest[cid], producer, store, physical.bounds).get('emitted_eoi', ()):
+        if cid not in latest or edge_id not in read_frontier(latest[cid], producer).get('emitted_eoi', ()):
             reject('parked EOI lacks actual producer frontier')
     for value in residency['satisfied_inputs']:
         if type(value) is not list or len(value) != 2:
@@ -216,7 +289,7 @@ def validate_durable_residency(physical, cut, contributions, residency, *, facts
         if edge_id not in exchanges or consumer not in exchanges[edge_id].consumer_partitions:
             reject('parked input satisfaction differs from sealed edge')
         cid = compute_participant_id(owners[consumer].stage_id, consumer)
-        if cid not in latest or edge_id not in frontier(latest[cid], consumer, store, physical.bounds).get('closed_inputs', ()):
+        if cid not in latest or edge_id not in read_frontier(latest[cid], consumer).get('closed_inputs', ()):
             reject('parked input satisfaction lacks actual consumer frontier')
     if not set(residency['satisfied_source_splits']) <= {s.split_id for s in physical.splits}:
         reject('parked source satisfaction differs from declared splits')
@@ -259,7 +332,7 @@ def prove_durable_contributions(physical, cut, contributions, *, store, bounds,
         contribution = by_id.get(cid)
         if contribution is None:
             continue
-        state = frontier(contribution, partition, store, bounds)
+        state = frontier(contribution, partition, store, bounds, physical=physical)
         prove_frontier(cut.cut_id, partition, state)
         # Nonrecoverable state cannot disappear merely because it has a cut.
         from demiflow.execution.contracts import state_codec

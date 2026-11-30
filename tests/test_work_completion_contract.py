@@ -216,3 +216,162 @@ def test_completed_work_enters_cut_by_verified_immutable_material_and_never_over
         finally:
             coord.close()
             env.store.release_closure(ref, owner='original-producer')
+
+
+def _work_for(action, physical, stage):
+    partition = stage.partitions[0]
+    work_id = compute_whole_work_id(action.action_id, physical.plan_revision, stage.stage_id, partition)
+    return PartitionWork('demiflow.partition_work.v1', work_id, stage.stage_id, partition, (), ())
+
+
+def _whole_cut(coordinator, work, *, residency=None, finished=None, final=False):
+    work_id = work.work_id
+    return coordinator.begin(final=final, participants=(compute_participant_id(work.stage_id, work.partition_id),),
+        residency=residency, work_specs={work_id: work}, work_assignments={work_id: ('allocation', 'boot', 3)},
+        completed_work={} if finished is None else {work_id: finished}, chunk_frontiers={}, handoff_completions={})
+
+
+def _actual_completion(env, physical, work, *, buffers=(), sinks=None, boot='boot'):
+    from demiflow.execution.contracts.dataflow import WORK_COMPLETION_MEDIA
+    value = completion(run_id=env.ctx.ref.run_id, action_id=env.action.action_id, attempt=env.ctx.attempt,
+        fence=env.ctx.fence, plan_id=physical.plan_id, plan_revision=physical.plan_revision,
+        stage_id=work.stage_id, partition_id=work.partition_id, work_id=work.work_id, boot_id=boot,
+        participant_id=compute_participant_id(work.stage_id, work.partition_id), buffers=buffers, sinks=sinks or {})
+    raw = encode_wire(value, type_name='WorkCompletion', bounds=physical.bounds)
+    return env.store.put(iter((raw,)), max_bytes=len(raw), media_type=WORK_COMPLETION_MEDIA)
+
+
+def test_whole_checkpoint_inherits_only_acked_completion_and_reads_only_current_carrier(monkeypatch):
+    from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
+    from demiflow.execution.checkpoint.residency import finite_metadata
+    from demiflow.execution.contracts.dataflow_codec import compute_physical_digest, recovery_image_roots
+    from test_runtime_v3_d import SINK_ID, make_adapter, make_graph, make_physical, prepare_partition
+    from test_runtime_v3_h import driver_env
+
+    with driver_env('whole-recovery-projection') as env:
+        graph = make_graph(env.action.action_id)
+        physical = make_physical(env.action.action_id, graph, env.store)
+        base = physical.stages[0]
+        stages = (replace(base, partitions=('p0',), occurrences=base.occurrences[:1]),
+                  replace(base, stage_id='stage-1', partitions=('p1',), occurrences=base.occurrences[1:]))
+        physical = replace(physical, stages=stages)
+        physical = replace(physical, plan_id=compute_physical_digest(physical))
+        finished, active = (_work_for(env.action, physical, stage) for stage in stages)
+        owner = lambda work: compute_participant_id(work.stage_id, work.partition_id)
+        leaf = env.store.put(iter((b'first-output',)), max_bytes=12, media_type='application/octet-stream')
+        ref = _actual_completion(env, physical, finished, buffers=(leaf,))
+        sink = make_adapter(env.action, physical, env.store)
+        sinks = {SINK_ID: sink}
+        coord = DataflowCheckpointCoordinator(env.action, physical, store=env.store)
+        try:
+            first = finite_metadata(active_stages=('stage-0',), completed_stages=(), phase_done=True,
+                                    satisfied_splits=(), finite_seals={})
+            cut = _whole_cut(coord, finished, residency=first)
+            wrong = _actual_completion(env, physical, finished, boot='wrong-boot')
+            with pytest.raises(DataflowError) as bad_owner:
+                coord.contribute_completion(cut.cut_id, wrong)
+            assert bad_owner.value.code == 'FENCED'
+            coord.contribute_completion(cut.cut_id, ref)
+            previous = coord.commit(cut.cut_id, sinks=sinks)
+            assert tuple(previous.completed_work) == (finished.work_id,)
+            assert previous.resume_work_ids == ()
+            second = finite_metadata(active_stages=('stage-1',), completed_stages=('stage-0',), phase_done=False,
+                                     satisfied_splits=(), finite_seals={})
+            cut = _whole_cut(coord, active, residency=second)
+            output = prepare_partition(env.action, physical, env.store, 'p1', [{'x': 2}])
+            coord.contribute(CutContribution(cut.cut_id, owner(active), 'boot', (), {}, {}, (), (),
+                {SINK_ID: output}, False, schema='demiflow.dataflow_cut_contribution.v4',
+                work_id=active.work_id, allocation_id='allocation', assignment_epoch=3))
+            current = coord.commit(cut.cut_id, sinks=sinks)
+            assert dict(current.completed_work) == {finished.work_id: ref}
+            assert current.resume_work_ids == (active.work_id,)
+            assert current.chunk_frontiers == {} and current.drained_outputs == ()
+            prepared = env.ctx.journal.execution_commit(current.commit_id)['prepared']
+            assert set(prepared['state']) == {'dataflow-cut-v3'}
+            carrier = coord._artifacts.read(prepared['state']['dataflow-cut-v3'])
+            assert decode_wire(json.dumps(carrier['image']).encode(), type_name='RecoveryImage',
+                               bounds=physical.bounds) == current
+            assert carrier['image']['payload']['confirmed_sinks'][SINK_ID] == prepared['sinks'][SINK_ID]['ref']
+            material, evidence = recovery_image_roots(carrier['image']['payload'], bounds=physical.bounds)
+            assert {ref, leaf, output, current.confirmed_sinks[SINK_ID]} <= set(material)
+            assert evidence == ()
+            invalid = carrier['image']['payload']
+            invalid['material_roots'].append(invalid['material_roots'][0])
+            with pytest.raises(DataflowError, match='already be canonical'):
+                recovery_image_roots(invalid, bounds=physical.bounds)
+        finally:
+            coord.close()
+
+        def no_recompute(*args, **kwargs):
+            pytest.fail('Confirmed work cannot prepare or publish a second time')
+
+        monkeypatch.setattr(type(sink), 'prepare', no_recompute)
+        monkeypatch.setattr(type(sink), 'commit', no_recompute)
+        older = env.ctx.journal.execution_commit(previous.commit_id)['prepared']['state']['dataflow-cut-v3']
+        (env.ctx.directory / older['path']).unlink()
+        reopened = DataflowCheckpointCoordinator(env.action, physical, store=env.store)
+        try:
+            assert reopened.recover(sinks=sinks) == current
+            # The current carrier still owns this descendant of WorkCompletion.
+            env.store._object_path(leaf).unlink()
+            with pytest.raises(DataflowError) as missing:
+                reopened.recover(sinks=sinks)
+            assert missing.value.code == 'CORRUPT_ARTIFACT'
+        finally:
+            reopened.close()
+
+
+def test_whole_final_requires_authenticated_work_completion_and_prepared_fault_reconciles(monkeypatch):
+    from demiflow.execution.checkpoint import commit as native
+    from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
+    from test_runtime_v3_d import SINK_ID, make_adapter, make_graph, make_physical, prepare_partition
+    from test_runtime_v3_h import driver_env
+
+    with driver_env('whole-final-resumable') as env:
+        physical = make_physical(env.action.action_id, make_graph(env.action.action_id), env.store, partitions=('p0',))
+        work = _work_for(env.action, physical, physical.stages[0])
+        sink = make_adapter(env.action, physical, env.store)
+        sinks = {SINK_ID: sink}
+        coord = DataflowCheckpointCoordinator(env.action, physical, store=env.store)
+        try:
+            cut = _whole_cut(coord, work, final=True)
+            output = prepare_partition(env.action, physical, env.store, 'p0', [{'x': 1}])
+            coord.contribute(CutContribution(cut.cut_id, cut.participants[0], 'boot', (), {}, {}, (), (),
+                {SINK_ID: output}, True, schema='demiflow.dataflow_cut_contribution.v4', work_id=work.work_id,
+                allocation_id='allocation', assignment_epoch=3))
+            with pytest.raises(DataflowError, match='completion evidence'):
+                coord.commit(cut.cut_id, sinks=sinks)
+            assert env.ctx.journal.execution_commits(env.action.action_id) == []
+        finally:
+            coord.close()
+
+        coord = DataflowCheckpointCoordinator(env.action, physical, store=env.store)
+        prepared_output = prepare_partition(env.action, physical, env.store, 'p0', [{'x': 2}])
+        ref = _actual_completion(env, physical, work, sinks={SINK_ID: prepared_output})
+        cut = _whole_cut(coord, work, finished=ref, final=True)
+
+        def after_prepare(name, commit_id):
+            if name == 'after_prepared':
+                raise RuntimeError('after original prepare')
+
+        monkeypatch.setattr(native, 'fault_point', after_prepare)
+        try:
+            with pytest.raises(RuntimeError, match='after original prepare'):
+                coord.commit(cut.cut_id, sinks=sinks)
+        finally:
+            coord.close()
+        assert [fact['status'] for fact in env.ctx.journal.execution_commits(env.action.action_id)] == ['prepared']
+
+        def no_prepare(*args, **kwargs):
+            pytest.fail('Recovery must read the original prepared image')
+
+        monkeypatch.setattr(native, 'fault_point', lambda *args: None)
+        monkeypatch.setattr(type(sink), 'prepare', no_prepare)
+        reopened = DataflowCheckpointCoordinator(env.action, physical, store=env.store)
+        try:
+            image = reopened.recover(sinks=sinks)
+            assert image.cut.final and image.resume_work_ids == ()
+            assert dict(image.completed_work) == {work.work_id: ref}
+            assert [fact['status'] for fact in env.ctx.journal.execution_commits(env.action.action_id)] == ['acked']
+        finally:
+            reopened.close()

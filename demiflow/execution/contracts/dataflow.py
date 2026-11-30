@@ -19,7 +19,7 @@ import math
 import re
 from collections.abc import Mapping as _RuntimeMapping
 from copy import copy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -1372,6 +1372,13 @@ class RecoveryImage:
     source_vector: tuple[SourceCursor, ...]
 
     model_bindings: Mapping[str, Json] | None = None
+    schema: str = 'demiflow.dataflow_recovery_image.v3'
+    completed_work: Mapping[str, ArtifactRef] = field(default_factory=dict)
+    chunk_frontiers: Mapping[str, Json] = field(default_factory=dict)
+    resume_work_ids: tuple[str, ...] = ()
+    material_roots: tuple[ArtifactRef, ...] = ()
+    evidence_refs: tuple[ArtifactRef, ...] = ()
+    drained_outputs: tuple[()] = ()
 
     def __post_init__(self):
         if self.model_bindings is not None:
@@ -1382,6 +1389,103 @@ class RecoveryImage:
         object.__setattr__(self, "contributions", _tuple(self.contributions, "RecoveryImage.contributions", lambda v, l: _is_contribution(v, l)))
         object.__setattr__(self, "confirmed_sinks", _ref_map(self.confirmed_sinks, "RecoveryImage.confirmed_sinks"))
         object.__setattr__(self, "source_vector", _tuple(self.source_vector, "RecoveryImage.source_vector", _is_cursor))
+        completed = _ref_map(self.completed_work, 'RecoveryImage.completed_work')
+        object.__setattr__(self, 'completed_work', completed)
+        object.__setattr__(self, 'chunk_frontiers', _json_map(self.chunk_frontiers, 'RecoveryImage.chunk_frontiers'))
+        if self.chunk_frontiers or self.drained_outputs or type(self.drained_outputs) is not tuple:
+            raise _err('RecoveryImage currently supports whole work only')
+        if self.schema == 'demiflow.dataflow_recovery_image.v3':
+            if completed or self.resume_work_ids or self.material_roots or self.evidence_refs:
+                raise _err('Historical RecoveryImage cannot carry inferred work or artifact roles')
+            return
+        if self.schema != RECOVERY_IMAGE_SCHEMA or self.cut.work_specs is None:
+            raise _err('Current RecoveryImage requires a logical-work cut')
+        ids = _str_tuple(self.resume_work_ids, 'RecoveryImage.resume_work_ids')
+        object.__setattr__(self, 'resume_work_ids', ids)
+        material, evidence = canonical_recovery_roots(self.material_roots, self.evidence_refs)
+        object.__setattr__(self, 'material_roots', material)
+        object.__setattr__(self, 'evidence_refs', evidence)
+        ordinary = set()
+        finished = {}
+        active = set()
+        participants = set()
+        work_ids = set()
+        from .dataflow_codec import compute_participant_id
+        for contribution in self.contributions:
+            if contribution.schema != 'demiflow.dataflow_cut_contribution.v4':
+                raise _err('Current RecoveryImage cannot inherit participant-only contributions')
+            if contribution.participant_id in participants or contribution.work_id in work_ids:
+                raise _err('RecoveryImage repeats a participant or logical work')
+            participants.add(contribution.participant_id)
+            work_id = contribution.work_id
+            work_ids.add(work_id)
+            if contribution.cut_id == self.cut.cut_id:
+                work = self.cut.work_specs.get(work_id)
+                owner = (contribution.allocation_id, contribution.boot_id, contribution.assignment_epoch)
+                if (work is None or work_id in active or self.cut.work_assignments[work_id] != owner
+                        or contribution.participant_id != compute_participant_id(work.stage_id, work.partition_id)
+                        or contribution.final != self.cut.final
+                        or {cursor.split_id for cursor in contribution.sources} != set(work.source_split_ids)):
+                    raise _err('RecoveryImage contribution differs from its frozen active work')
+                active.add(work_id)
+                if contribution.completion_ref is None:
+                    ordinary.add(work_id)
+            elif work_id in self.cut.work_specs:
+                raise _err('RecoveryImage cannot substitute an inherited contribution for an active work')
+            ref = contribution.completion_ref
+            if ref is not None:
+                if ref.media_type != WORK_COMPLETION_MEDIA or work_id in finished:
+                    raise _err('RecoveryImage completion identity or media type differs')
+                finished[work_id] = ref
+        if active != set(self.cut.work_specs) or ids != tuple(sorted(ordinary)):
+            raise _err('RecoveryImage active or resumable work coverage differs from this cut')
+        material_set = set(material)
+        if finished != completed or not set(finished.values()) <= (material_set | set(evidence)):
+            raise _err('RecoveryImage lacks its exact completed-work roots')
+        if not set(evidence) <= set(finished.values()):
+            raise _err('RecoveryImage evidence has no proved whole-work role')
+        if not recovery_material_lower_bound(
+                self.cut, self.contributions, self.source_vector, self.confirmed_sinks) <= material_set:
+            raise _err('RecoveryImage is missing a required material root')
+
+
+RECOVERY_IMAGE_SCHEMA = 'demiflow.dataflow_recovery_image.v5'
+
+
+def _recovery_root_key(ref):
+    return ref.store_id, ref.key, ref.digest, ref.size_bytes, ref.media_type
+
+
+def canonical_recovery_roots(material, evidence):
+    material = set(_ref_tuple(material, 'RecoveryImage.material_roots'))
+    evidence = set(_ref_tuple(evidence, 'RecoveryImage.evidence_refs')) - material
+    refs = {}
+    for ref in material | evidence:
+        address = ref.store_id, ref.key
+        if refs.setdefault(address, ref) != ref:
+            raise _err('RecoveryImage has conflicting artifact identities')
+    return tuple(sorted(material, key=_recovery_root_key)), tuple(sorted(evidence, key=_recovery_root_key))
+
+
+def recovery_material_lower_bound(cut, contributions, source_vector, confirmed_sinks):
+    """Direct typed dependencies the whole-work recovery image must hold."""
+    roots = set(confirmed_sinks.values())
+    for work in cut.work_specs.values():
+        roots.update(work.input_refs)
+    for contribution in contributions:
+        roots.update(contribution.operator_states.values())
+        roots.update(contribution.buffers)
+        roots.update(contribution.effects)
+        roots.update(contribution.sinks.values())
+        for ref in contribution.channels.values():
+            if set(ref) != {'digest', 'size_bytes', 'store_id', 'key', 'media_type'}:
+                raise _err('RecoveryImage channel must use a durable typed reference')
+            roots.add(ArtifactRef(**ref))
+    for cursor in (*source_vector, *(cursor for item in contributions for cursor in item.sources)):
+        if cursor.lease_ref is not None:
+            roots.add(cursor.lease_ref)
+        roots.update(cursor.pending_refs)
+    return roots
 
 
 def _is_contribution(value, label):
