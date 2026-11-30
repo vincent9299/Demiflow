@@ -11,8 +11,8 @@ from __future__ import annotations
 from dataclasses import replace
 from demiflow.execution.contracts.dataflow import stage_resident_bytes
 
-import csv
 import gzip
+import io
 import json
 import pickle
 import itertools
@@ -391,24 +391,48 @@ class FileReader(_BaseReader):
         self._paths = tuple(plan.paths)
         self._format = plan.format
         self._options = dict(plan.options)
-        self._file_start = int(split.locator.get("file_index", 0))
+        self._is_csv = self._format == 'csv' or self._snapshot.immutable_identity.get('format') == 'csv'
+        start = split.locator.get("file_index", 0)
+        offset = self._offset.get("file_index", start)
+        ordinal = self._offset.get("record_index", 0)
+        if self._is_csv and any(type(value) is not int or not 0 <= value < 2**63
+                                for value in (start, offset, ordinal)):
+            raise DataflowError("INVALID_CONTRACT", "CSV cursor requires bounded integer positions")
+        self._file_start, self._file_index, self._record_index = int(start), int(offset), int(ordinal)
         self._file_stop = min(len(self._paths), self._file_start + 1)
-        self._file_index = int(self._offset.get("file_index", self._file_start))
-        if not self._file_start <= self._file_index <= self._file_stop:
+        if (not self._file_start <= self._file_index <= self._file_stop
+                or self._is_csv and (self._file_index == self._file_stop and self._record_index
+                                     or self._eoi and self._file_index != self._file_stop)):
             raise DataflowError("INVALID_CONTRACT", "file cursor outside assigned split")
-        self._record_index = int(self._offset.get("record_index", 0))
         self._iter: Iterator[Any] | None = None
         self._stream: Any = None
-        if self._file_index < self._file_stop and not split.locator.get("empty"):
+        self._csv_read_path = None
+        empty = split.locator.get("empty", False)
+        if self._is_csv:
+            from demiflow.execution.sources.snapshots import open_csv_split
+            self._csv_read_path, self._stream = open_csv_split(
+                self._snapshot, plan, index=self._file_start, empty=empty, services=self._services)
+        if self._file_index < self._file_stop and not empty and not (self._is_csv and self._eoi):
             self._open_file(skip=self._record_index)
+        elif self._is_csv:
+            self._close_stream()
 
     def _open_file(self, *, skip: int) -> None:
-        self._close_stream()
         path = self._paths[self._file_index]
         self._iter = self._file_rows(path)
-        for _ in range(skip):
-            if next(self._iter, None) is None:
-                break
+        try:
+            for _ in range(skip):
+                if self._is_csv:
+                    self._services.check_stop()
+                    next(self._iter)
+                elif next(self._iter, None) is None:
+                    break
+        except StopIteration as exc:
+            self._close_stream()
+            raise DataflowError("SOURCE_CHANGED", "source file ended before its saved cursor") from exc
+        except BaseException:
+            self._close_stream()
+            raise
         self._record_index = skip
 
     def _file_rows(self, path: str) -> Iterator[Any]:
@@ -477,10 +501,22 @@ class FileReader(_BaseReader):
                    ('read_options', 'parse_options', 'convert_options')):
                 yield from self._native_csv_rows(path)
                 return
-            opener = gzip.open if path.endswith(".gz") else open
-            with opener(path, "rt", newline="", encoding="utf-8") as stream:
-                for row in csv.DictReader(stream):
-                    yield {**row, 'path': path} if options.get('include_paths') else row
+            from demiflow.execution.contracts.record_codec import resident_limit
+            from demiflow.execution.sources.csv_source import string_csv_rows
+            bounds = self._services.bounds
+            resident = resident_limit(bounds, stage_resident_bytes(getattr(self._services, 'assignment', None)))
+            workspace = min(bounds.max_batch_bytes,
+                            resident - bounds.max_row_bytes - self._stream.raw.workspace_bytes)
+            self._stream.raw.check_version()
+            payload = self._stream
+            if self._csv_read_path.endswith(".gz"):
+                payload = gzip.GzipFile(fileobj=payload, mode="rb")
+            with io.TextIOWrapper(payload, newline="", encoding="utf-8") as stream:
+                for row in string_csv_rows(stream, record_bytes=bounds.max_row_bytes,
+                                           workspace_bytes=workspace, check_stop=self._services.check_stop):
+                    if options.get('include_paths'):
+                        row['path'] = path
+                    yield row
             return
         if fmt == "parquet":
             import pyarrow.parquet as pq
@@ -510,6 +546,8 @@ class FileReader(_BaseReader):
         """
         import pyarrow as pa
         import pyarrow.csv as pacsv
+        from demiflow.execution.contracts.record_codec import resident_limit
+        from demiflow.execution.sources.csv_source import arrow_csv_input
 
         options, bounds = self._options, self._services.bounds
         read_options = options.get('read_options')
@@ -521,14 +559,17 @@ class FileReader(_BaseReader):
         # The source profile owns max_batch_bytes + max_row_bytes. Keep the
         # input block and lookahead together with the converted batch within
         # the first window; the yielded Python row uses the second window.
+        resident = resident_limit(bounds, stage_resident_bytes(getattr(self._services, 'assignment', None)))
         batch_window = min(bounds.max_batch_bytes,
-                           bounds.max_resident_bytes - bounds.max_row_bytes)
+                           resident - bounds.max_row_bytes - self._stream.raw.workspace_bytes)
         if 2 * block_bytes >= batch_window:
             raise DataflowError('BUDGET_EXCEEDED',
                                 'CSV input blocks leave no decoded batch budget')
-        with pacsv.open_csv(path, read_options=read_options,
-                            parse_options=options.get('parse_options'),
-                            convert_options=options.get('convert_options')) as reader:
+        self._stream.raw.check_version()
+        with (arrow_csv_input(self._stream, self._csv_read_path) as input_stream,
+              pacsv.open_csv(input_stream, read_options=read_options,
+                             parse_options=options.get('parse_options'),
+                             convert_options=options.get('convert_options')) as reader):
             schema = reader.schema
             if options.get('include_paths'):
                 index = schema.get_field_index('path')
@@ -615,16 +656,18 @@ class FileReader(_BaseReader):
                     image.close()
 
     def _close_stream(self) -> None:
-        if self._stream is not None:
-            try:
-                self._stream.close()
-            finally:
-                self._stream = None
-        if self._iter is not None:
-            close = getattr(self._iter, "close", None)
-            if close is not None:
-                close()
-        self._iter = None
+        try:
+            if self._iter is not None:
+                close = getattr(self._iter, "close", None)
+                if close is not None:
+                    close()
+        finally:
+            self._iter = None
+            if self._stream is not None:
+                try:
+                    self._stream.close()
+                finally:
+                    self._stream = None
 
     def _advance(self) -> tuple[Any, dict[str, Any]] | None:
         while self._file_index < self._file_stop:
