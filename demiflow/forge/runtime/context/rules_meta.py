@@ -70,6 +70,47 @@ def guidance(*, topics=()):
     )
 
 
+def rules_basis():
+    """Per-rule digests of the current authoring rules: what an agent holds once it has received them."""
+    return {item['id']: sha256(item['text'].encode('utf-8')).hexdigest()[:16] for item in _RULES}
+
+
+def rules_update(delivered):
+    """The authoring-rule update a resumed session's agent needs, or ``None`` when it holds the current rules.
+
+    The rules reach an agent with its session's first turn. ``delivered`` says what it has received since:
+    ``{'basis': {...}}``, the per-rule digests recorded with its latest acknowledged turn, or ``{'rules_id': ...}``,
+    the version its first turn carried for sessions recorded before bases existed (``None`` when no turn is known
+    to have arrived); individual changes are then unknown and every current rule is restated. An empty ``delivered``
+    sends nothing. The result holds the text to put before the turn's message and a summary for the turn's context
+    record.
+    """
+    if not delivered:
+        return None
+    current = rules_basis()
+    if type(delivered.get('basis')) is dict:
+        basis = delivered['basis']
+        changed = [item for item in _RULES if basis.get(item['id']) != current[item['id']]]
+        removed = sorted(set(basis) - set(current))
+        complete = False
+        if not changed and not removed:
+            return None
+    elif 'rules_id' in delivered and delivered['rules_id'] != RULES_ID:
+        basis, changed, removed, complete = {}, list(_RULES), [], True
+    else:
+        return None
+    lead = (f'本会话开始后，开发指南（{GUIDE_RESOURCE}）的强制条款有更新，无法确定具体是哪几条，以下是全部现行条款。'
+            if complete else f'本会话开始后，开发指南（{GUIDE_RESOURCE}）以下强制条款有更新。')
+    lines = ['## 开发规则已更新', '', lead + '从本轮起按这些条款执行；本会话此前写下的代码与之不符的，一并改正。']
+    for item in changed:
+        label = '' if complete else '（更新）' if item['id'] in basis else '（新增）'
+        lines.extend(['', f"### {item['id']}{label}", item['text']])
+    if removed:
+        lines.extend(['', '已删除的条款：' + '、'.join(removed) + '。'])
+    summary = dict(rules_id=RULES_ID, changed=[item['id'] for item in changed], removed=removed, complete=complete)
+    return dict(text='\n'.join(lines), summary=summary)
+
+
 def read_authoring_guide_text() -> str:
     return read_bounded(FORGE_ROOT / GUIDE_RESOURCE, 64 * 1024).decode('utf-8')
 
@@ -100,4 +141,6 @@ __all__ = [
     'read_authoring_guide_text',
     'read_review_guide_text',
     'read_skill_text',
+    'rules_basis',
+    'rules_update',
 ]

@@ -22,6 +22,7 @@ from .rules_meta import (
     read_authoring_guide_text,
     read_review_guide_text,
     read_skill_text,
+    rules_basis,
 )
 
 
@@ -114,8 +115,13 @@ def assemble(
     include_overview=True,
     allowed_roots=None,
     denied_paths=(),
+    rules_update=None,
 ):
-    """Assemble authoritative project guidance, Turn-1 overview (P1-1), Forge Skill, and SDK manifest."""
+    """Assemble authoritative project guidance, Turn-1 overview (P1-1), Forge Skill, and SDK manifest.
+
+    ``rules_update`` records the authoring-rule update a resumed agent receives with this turn's message
+    (``rules_meta.rules_update`` summary); ``coding_guidance.rules_basis`` is what the agent holds afterwards.
+    """
     if limits is None:
         limits = ContextLimits()
     root = Path(project['root'])
@@ -162,6 +168,7 @@ def assemble(
             sdk_revision=sdk['sdk_revision'],
             catalog_id=sdk['catalog_id'],
             rules_id=facts['rules_id'],
+            rules_basis=rules_basis(),
             symbols=[item['id'] for item in sdk['apis']],
             sources=[{key: item[key] for key in ('origin', 'path', 'sha256')}
                      for item in facts['sources']],
@@ -183,6 +190,8 @@ def assemble(
     manifest = dict(kind=project['kind'], grant=grant, requirement=requirement, sources=sources, bytes=used)
     if guidance_summary is not None:
         manifest['coding_guidance'] = guidance_summary
+    if rules_update is not None:
+        manifest['rules_update'] = rules_update
     if input_access:
         manifest['input_access'] = 'conversation_readonly'
     prompt = '\n\n'.join(pages) if pages else ('实际项目目录：' + str(root) + '\n')
