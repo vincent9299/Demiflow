@@ -5,10 +5,13 @@ work through Dataset; only the ordinary writer publishes business destinations.
 """
 from __future__ import annotations
 
-import fcntl
-from demiflow.execution.journal.native_diagnostics import FILE_BYTES, write_document
+from demiflow.execution.hosts.capacity import sample_cgroup_memory as _cgroup_memory
+from demiflow.execution.journal.native_diagnostics import write_document
 
-SLOTS = 16
+from demiflow.execution.hosts.bounded_process import (
+    LimitedWriter, PipeLog, ProcessSlots, mandatory_json, slot,
+    _cpu_capacity, _directory_bytes, _save, _stop, _worker_environment,
+)
 
 from contextlib import contextmanager, nullcontext, ExitStack
 from dataclasses import asdict, dataclass, replace
@@ -18,60 +21,12 @@ import os
 from pathlib import Path
 import re
 import shutil
-import signal
-import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import uuid
-
-
-def _save(path, value):
-    temporary = path.with_suffix('.tmp')
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2))
-    temporary.replace(path)
-
-
-def _directory_bytes(path, *, max_entries=1_000_000, max_depth=64, max_seconds=5):
-    """Sample owned regular files while spill directories may disappear.
-
-    Stream entries, keeping at most max_depth scandir handles; never build a
-    directory-wide list. Only vanished paths are ignored. Other I/O errors or
-    scan limits fail the job, rather than returning an incomplete budget check.
-    Elapsed checks cannot interrupt a blocked filesystem syscall.
-    """
-    deadline=time.monotonic()+max_seconds
-    visited=0
-
-    def scan(directory, depth):
-        nonlocal visited
-        if depth>max_depth:
-            raise RuntimeError('Resource directory scan depth limit exceeded')
-        try:
-            entries=os.scandir(directory)
-        except FileNotFoundError:
-            return 0
-        total=0
-        with entries:
-            for entry in entries:
-                visited+=1
-                if visited>max_entries or time.monotonic()>deadline:
-                    raise RuntimeError('Resource directory scan budget exceeded')
-                try:
-                    mode=entry.stat(follow_symlinks=False)
-                    if stat.S_ISDIR(mode.st_mode):
-                        total+=scan(entry.path,depth+1)
-                    elif stat.S_ISREG(mode.st_mode):
-                        total+=mode.st_size
-                except FileNotFoundError:
-                    # The worker can retire a spill file/directory between
-                    # enumeration and opening/stat. Continue with siblings.
-                    continue
-        return total
-
-    return scan(path,1)
 
 
 @dataclass(frozen=True)
@@ -134,73 +89,12 @@ class DataFusionResult:
         return read_lance(**self.source())
 
 
-def _cgroup_memory(root=Path('/sys/fs/cgroup')):
-    """Conservative working set and limit; clean inactive file cache is reclaimable.
-
-    Keep active cache, dirty/writeback pages, anonymous and kernel allocations
-    charged. Missing/malformed statistics fall back to the raw current charge.
-    RSS guards and the reservation/headroom remain separate constraints.
-    """
-    root = Path(root)
-    try:
-        limit = (root / 'memory.max').read_text().strip()
-        if limit != 'max':
-            current = int((root / 'memory.current').read_text())
-            reclaimable = 0
-            try:
-                stats = {k: int(v) for k, v in
-                         (line.split() for line in (root / 'memory.stat').read_text().splitlines())}
-                reclaimable = max(0, stats['inactive_file'] - stats['file_dirty'] - stats['file_writeback'])
-            except (OSError, ValueError, KeyError):
-                pass
-            return max(0, current - reclaimable), int(limit)
-    except (OSError, ValueError):
-        pass
-    return None
-
-
-def _cpu_capacity():
-    available = len(os.sched_getaffinity(0))
-    try:
-        quota, period = Path('/sys/fs/cgroup/cpu.max').read_text().split()
-        if quota != 'max':
-            available = min(available, max(1, int(quota) // int(period)))
-    except (OSError, ValueError):
-        pass
-    return available
-
-
-def _stop(process):
-    if process.poll() is not None:
-        return
-    try:
-        os.killpg(process.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        return
-    try:
-        process.wait(timeout=2)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        process.wait(timeout=5)
-
-
 def _start_sql_worker(request, env, log, descriptors):
     from demiflow.resources.process_observation import inherited_unit
     return subprocess.Popen(
         [sys.executable, '-m', 'demiflow.execution.hosts.datafusion_worker', str(request)],
         env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
         start_new_session=True, pass_fds=(*descriptors, *inherited_unit()))
-
-
-def _worker_environment(threads):
-    env = os.environ.copy()
-    env['PYTHONPATH'] = os.pathsep.join(str(p or Path.cwd()) for p in sys.path)
-    for name in ('TOKIO_WORKER_THREADS', 'RAYON_NUM_THREADS', 'OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS'):
-        env[name] = str(threads)
-    return env
 
 
 def query_region_offsets(sql, *, tables, max_pairs, rss_bytes, check_stop, selection=False,
@@ -349,132 +243,25 @@ class DataFusionSession:
         self._temporary = None
 
     def __enter__(self):
-        import fcntl
         if self._temporary is not None:
             raise RuntimeError('A DataFusion session can be entered only once')
-        capacity = {'slots': self.max_concurrent, **self._slot_capacity}
-        if capacity['threads_per_slot'] * self.max_concurrent > _cpu_capacity():
-            raise ValueError('DataFusion slots exceed the container CPU allowance')
-        memory = _cgroup_memory()
-        if memory and capacity['max_rss_bytes_per_slot'] * self.max_concurrent + self.options.cgroup_headroom_bytes >= memory[1]:
-            raise ValueError('DataFusion slot reservations exceed the container memory allowance')
-        self.resources.mkdir(parents=True, exist_ok=True)
+        self._slots = ProcessSlots(
+            self.resources, self.options, max_concurrent=self.max_concurrent,
+            slot_capacity=self._slot_capacity, cpu=lambda: _cpu_capacity(),
+            memory=lambda: _cgroup_memory(), label='DataFusion', job_name='query')
+        self._slots.initialize()
         if not self.managed_diagnostics:
             self.diagnostics.mkdir(parents=True, exist_ok=True)
-        with (self.resources / 'capacity.lock').open('a+b') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            path = self.resources / 'capacity.json'
-            if path.exists() and json.loads(path.read_text()) != capacity:
-                raise ValueError('Existing DataFusion resource_directory has different slot capacity')
-            if not path.exists():
-                _save(path, capacity)
         self._temporary = tempfile.TemporaryDirectory(prefix='demiflow-datafusion-', dir=self.temp_directory)
         self._closed = False
         return self
 
-    def _reservation(self, slot):
-        """Read only a bounded record. Legacy/corrupt busy slots reserve capacity.
-
-        Call under capacity.lock, and only after the slot lock is found busy.
-        Free-slot records have no authority, including after a process crash.
-        """
-        import fcntl
-        fallback = (self._slot_capacity['max_rss_bytes_per_slot'], self.options.cgroup_headroom_bytes)
-        try:
-            with (self.resources / f'slot-{slot}.json').open('rb') as stream:
-                raw = stream.read(4097)
-            if len(raw) > 4096:
-                return fallback
-            record = json.loads(raw)
-            rss, headroom = record['max_rss_bytes'], record['cgroup_headroom_bytes']
-            if (type(rss) is not int or not 0 < rss <= fallback[0]
-                    or type(headroom) is not int or headroom <= 0):
-                return fallback
-            # A separate, parent-owned lease authenticates the live record.
-            # Old processes only own the slot lock: they must not inherit a
-            # stale small reservation left by a crashed newer process.
-            with (self.resources / f'slot-{slot}.lease').open('a+b') as lease:
-                try:
-                    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    return rss, headroom
-            return fallback[0], max(fallback[1], headroom)
-        except (OSError, ValueError, KeyError, TypeError):
-            return fallback
-
-    @contextmanager
     def _admit(self, slots_required=1):
-        import fcntl
-        if not 1 <= slots_required <= self.max_concurrent:
-            raise ValueError('Invalid native execution slot reservation')
-        deadline = time.monotonic() + self.options.admission_timeout_s
-        while True:
+        def check_open():
             with self._condition:
                 if self._closed:
                     raise RuntimeError('DataFusion session is closed')
-            chosen = None
-            # Serialize admission across processes, including reservations for
-            # children that hold a slot but have not allocated their RSS yet.
-            with (self.resources / 'capacity.lock').open('a+b') as capacity:
-                fcntl.flock(capacity, fcntl.LOCK_EX)
-                free = []
-                reserved = 0
-                headroom = self.options.cgroup_headroom_bytes
-                for slot in range(self.max_concurrent):
-                    lock = (self.resources / f'slot-{slot}.lock').open('a+b')
-                    try:
-                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        free.append((slot, lock))
-                    except BlockingIOError:
-                        rss, extra = self._reservation(slot)
-                        reserved += rss
-                        headroom = max(headroom, extra)
-                        lock.close()
-                memory = _cgroup_memory()
-                # Existing RSS may be counted twice: deliberate conservative
-                # admission, not a claim to accurately measure available RAM.
-                needed = reserved + slots_required * self.options.max_rss_bytes + headroom
-                if len(free) >= slots_required and (not memory or memory[0] + needed < memory[1]):
-                    chosen, free = free[:slots_required], free[slots_required:]
-                    token = uuid.uuid4().hex
-                    leases = []
-                    try:
-                        for slot, _ in chosen:
-                            lease = (self.resources / f'slot-{slot}.lease').open('a+b')
-                            leases.append(lease)
-                            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                            _save(self.resources / f'slot-{slot}.json', {
-                                'max_rss_bytes': self.options.max_rss_bytes,
-                                'cgroup_headroom_bytes': self.options.cgroup_headroom_bytes,
-                                'pid': os.getpid(), 'token': token})
-                    except BaseException:
-                        for lease in leases:
-                            lease.close()
-                        for _, lock in chosen + free:
-                            lock.close()
-                        raise
-                for _, lock in free:
-                    lock.close()
-            if chosen:
-                try:
-                    yield chosen[0][0], tuple(lock for _, lock in chosen)
-                finally:
-                    try:
-                        with (self.resources / 'capacity.lock').open('a+b') as capacity:
-                            fcntl.flock(capacity, fcntl.LOCK_EX)
-                            for slot, _ in chosen:
-                                # We still own the slot locks. An old worker may
-                                # leave a record; it is ignored once unlocked.
-                                (self.resources / f'slot-{slot}.json').unlink(missing_ok=True)
-                    finally:
-                        for lease in leases:
-                            lease.close()
-                        for _, lock in chosen:
-                            lock.close()
-                return
-            if time.monotonic() >= deadline:
-                raise TimeoutError('DataFusion resource admission timed out; no query was launched')
-            time.sleep(0.05)
+        return self._slots.admit(slots_required, check_open=check_open)
 
     @contextmanager
     def borrow_resources(self):
@@ -537,40 +324,7 @@ class DataFusionSession:
                 self._active -= 1
                 self._condition.notify_all()
 
-    def _prepare_lance_merge(self, spec, query, source_rows):
-        """Private storage job: stage files under admission, never commit here."""
-        with self._condition:
-            if self._closed:
-                raise RuntimeError('Native execution session is closed')
-            self._active += 1
-        try:
-            # A large merge borrows both existing reservations; total native
-            # capacity stays unchanged and another native job cannot overlap it.
-            slots = min(2, self.max_concurrent) if source_rows >= 2_000_000 else 1
-            with self._admit(slots_required=slots) as (slot, lock):
-                return self._run(None, {}, None, {}, None, 'lance-merge', slot, lock,
-                                 lance_merge=(spec, query, source_rows))
-        finally:
-            with self._condition:
-                self._active -= 1
-                self._condition.notify_all()
-
-    def _prepare_lance_index(self, request):
-        """Private bounded storage job; native index files are staged, never committed."""
-        with self._condition:
-            if self._closed:
-                raise RuntimeError('Native execution session is closed')
-            self._active += 1
-        try:
-            with self._admit() as (slot, lock):
-                return self._run(None, {}, None, {}, None, 'lance-index', slot, lock,
-                                 lance_index=request)
-        finally:
-            with self._condition:
-                self._active -= 1
-                self._condition.notify_all()
-
-    def _run(self, sql, bindings, schema, views, transform, label, slot, lock, dataset_spec=None, lance_merge=None, lance_index=None):
+    def _run(self, sql, bindings, schema, views, transform, label, slot, lock, dataset_spec=None):
         from demiflow.execution.hosts.datafusion import slot as diagnostic_slot
         query_id = label + '-' + uuid.uuid4().hex
         with ExitStack() as stack:
@@ -584,10 +338,10 @@ class DataFusionSession:
                     diagnostic=Path(stack.enter_context(tempfile.TemporaryDirectory(
                         prefix='diagnostics-',dir=self._temporary.name)))
             return self._run_query(sql, bindings, schema, views, transform, label, slot, lock,
-                dataset_spec, lance_merge, lance_index, query_id=query_id, managed_directory=diagnostic)
+                dataset_spec, query_id=query_id, managed_directory=diagnostic)
 
     def _run_query(self, sql, bindings, schema, views, transform, label, slot, lock,
-                   dataset_spec, lance_merge, lance_index, *, query_id, managed_directory):
+                   dataset_spec, *, query_id, managed_directory):
         import cloudpickle
         import psutil
         directory = Path(self._temporary.name) / query_id
@@ -611,16 +365,10 @@ class DataFusionSession:
                    'batch_transform': transform, 'options': asdict(options),
                    'directory': str(directory), 'diagnostic': str(ipc_directory),
                    'managed_diagnostics': self.managed_diagnostics,
-                   'parent_pid': os.getpid(), 'slot': slot, 'dataset_spec': dataset_spec,
-                   'lance_merge': lance_merge, 'lance_index': lance_index}
+                   'parent_pid': os.getpid(), 'slot': slot, 'dataset_spec': dataset_spec}
         payload = directory / 'request.pickle'
         payload.write_bytes(cloudpickle.dumps(request))
-        description = {k: v for k, v in request.items() if k not in {'schema', 'batch_transform', 'dataset_spec', 'lance_merge'}}
-        if lance_merge is not None:
-            spec, query, source_rows = lance_merge
-            description['lance_merge'] = {'target_uri': spec.uri, 'expected_version': spec.expected_version,
-                'source_uri': query.uri, 'source_version': query.version, 'source_rows': source_rows,
-                'on': spec.on, 'update_columns': spec.update_columns}
+        description = {k: v for k, v in request.items() if k not in {'schema', 'batch_transform', 'dataset_spec'}}
         save_diagnostic(diagnostic / 'request.json', description)
         if sql is not None:
             if self.managed_diagnostics:
@@ -629,24 +377,8 @@ class DataFusionSession:
                 (diagnostic / 'query.sql').write_text(sql)
         env = _worker_environment(self.options.threads)
         env['LANCE_MEM_POOL_SIZE'] = str(min(1024**3, self.options.memory_bytes // 4))
-        if lance_merge is not None:
-            # Lance embeds its own DataFusion runtime. Configure only this
-            # isolated child; do not race other operations through os.environ.
-            env['LANCE_MEM_POOL_SIZE'] = str(self.options.memory_bytes)
-            # Column rewriting sorts by row address. Limit its concurrent
-            # sort/merge buffers independently from the process CPU allowance.
-            env['LANCE_CPU_THREADS'] = '1'
-            env['LANCE_MAX_TEMP_DIRECTORY_SIZE'] = str(self.options.max_scratch_bytes)
-            env.pop('LANCE_BYPASS_SPILLING', None)
-            env['TMPDIR'] = str(directory)
-        if lance_index is not None:
-            env.update(LANCE_MEM_POOL_SIZE=str(self.options.memory_bytes),
-                       LANCE_CPU_THREADS=str(self.options.threads),
-                       LANCE_MAX_TEMP_DIRECTORY_SIZE=str(self.options.max_scratch_bytes),
-                       LANCE_INCLUDE_VECTOR_CENTROIDS='false', CUDA_VISIBLE_DEVICES='', TMPDIR=str(directory))
-            env.pop('LANCE_BYPASS_SPILLING', None)
         report = {'complete': False, 'success': False, 'query_id': query_id, 'diagnostic_directory': str(diagnostic),
-                  'job': 'lance_index' if lance_index is not None else 'lance_merge' if lance_merge is not None else 'query',
+                  'job': 'query',
                   'peak_index_bytes': 0,
                   'peak_rss_bytes': 0, 'peak_scratch_bytes': 0, 'guard': None, 'sample_interval_s': 0.1,
                   'cgroup_memory_policy': 'current-minus-clean-inactive-file-v1',
@@ -676,12 +408,6 @@ class DataFusionSession:
                     if elapsed - last_disk >= 1:
                         scratch = _directory_bytes(directory)
                         last_disk = elapsed
-                        if lance_index is not None and not lance_index.get('inspect_only'):
-                            index_directory = Path(lance_index['uri']) / '_indices' / lance_index['uuid']
-                            index_bytes = _directory_bytes(index_directory)
-                            report['peak_index_bytes'] = max(report['peak_index_bytes'], index_bytes)
-                            if index_bytes > lance_index['resources']['max_index_bytes']:
-                                report['guard'] = 'index_bytes'
                     report['peak_rss_bytes'] = max(report['peak_rss_bytes'], rss)
                     report['peak_scratch_bytes'] = max(report['peak_scratch_bytes'], scratch)
                     memory = _cgroup_memory()
@@ -713,29 +439,13 @@ class DataFusionSession:
             result_path = ipc_directory / 'worker_result.json'
             result = json.loads(result_path.read_text()) if result_path.exists() else {}
             report['worker'] = result
-            if not report['guard'] and lance_index is not None and result.get('error_origin') == 'lance_index':
-                raise cloudpickle.loads((ipc_directory / 'index_error.pickle').read_bytes())
-            if not report['guard'] and lance_merge is not None and result.get('error_origin') == 'lance_merge':
-                raise cloudpickle.loads((ipc_directory / 'merge_error.pickle').read_bytes())
             if (not report['guard'] and dataset_spec and result.get('error_origin') == 'python_callback'):
                 callback_error = cloudpickle.loads((ipc_directory / 'callback_error.pickle').read_bytes())
                 if isinstance(callback_error, Exception):
                     raise callback_error
             if report['guard'] or code or not result.get('complete') or not result.get('success'):
                 error = DataFusionQueryTimeout if report['guard'] == 'timeout' else DataFusionQueryError
-                kind = 'Lance index preparation' if lance_index is not None else 'Lance merge preparation' if lance_merge is not None else 'DataFusion query'
-                raise error(f"{kind} failed ({report['guard'] or result.get('error_type') or code}); see {diagnostic}", report)
-            if lance_index is not None:
-                prepared = cloudpickle.loads((directory / 'prepared_index.pickle').read_bytes())
-                report.update(success=True, job='lance_index')
-                return prepared
-            if lance_merge is not None:
-                prepared = cloudpickle.loads((directory / 'prepared_merge.pickle').read_bytes())
-                from demiflow.lance.mutate import _PreparedMerge
-                if not isinstance(prepared, _PreparedMerge):
-                    raise RuntimeError('Invalid prepared Lance merge response')
-                report.update(success=True, job='lance_merge', prepared_rows=prepared.input_rows)
-                return prepared
+                raise error(f"DataFusion query failed ({report['guard'] or result.get('error_type') or code}); see {diagnostic}", report)
             import lance
             output = directory / 'output.lance'
             ds = lance.dataset(str(output), version=1)
@@ -760,126 +470,3 @@ class DataFusionSession:
             while self._active:
                 self._condition.wait(timeout=0.1)
         self._temporary.cleanup()
-
-
-class LimitedWriter:
-    def __init__(self, stream, maximum):
-        self.stream, self.remaining = stream, maximum
-
-    def write(self, raw):
-        size = memoryview(raw).nbytes
-        if size > self.remaining:
-            raise ValueError("Native result IPC byte budget exceeded")
-        self.remaining -= size
-        return self.stream.write(raw)
-
-def mandatory_json(path, value):
-    # Unlike optional diagnostics, required IPC may not truncate a fact.
-    temporary = path.with_suffix(".tmp")
-    try:
-        with temporary.open("wb") as stream:
-            bounded = LimitedWriter(stream, FILE_BYTES)
-            for chunk in json.JSONEncoder(
-                ensure_ascii=False, allow_nan=False
-            ).iterencode(value):
-                bounded.write(chunk.encode())
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-@contextmanager
-def slot(root, identity):
-    root = Path(root)
-    root.mkdir(parents=True, exist_ok=True)
-    candidates = []
-    for number in range(SLOTS):
-        path = root / ("slot-" + str(number))
-        marker = path / "identity.json"
-        candidates.append(
-            (marker.stat().st_mtime_ns if marker.exists() else -1, number)
-        )
-    for _, number in sorted(candidates):
-        path = root / ("slot-" + str(number))
-        path.mkdir(exist_ok=True)
-        fd = os.open(path / "owner.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                continue
-            # Closed names only: never recurse into an unknown directory.
-            with os.scandir(path) as entries:
-                for count, entry in enumerate(entries):
-                    if (
-                        count >= 16
-                        or entry.is_symlink()
-                        or not entry.is_file(follow_symlinks=False)
-                    ):
-                        raise RuntimeError(
-                            "Managed diagnostic slot exceeds shape budget"
-                        )
-                    if entry.name != "owner.lock":
-                        Path(entry.path).unlink()
-            write_document(path / "identity.json", {"query_id": identity})
-            yield path
-            return
-        finally:
-            os.close(fd)
-    raise RuntimeError("Managed diagnostic slots exhausted")
-
-class PipeLog:
-    """Consume a nonblocking pipe with bounded work and four rotating segments."""
-
-    def __init__(self, pipe, directory):
-        self.pipe, self.directory = pipe, Path(directory)
-        os.set_blocking(pipe.fileno(), False)
-        self.total, self.used, self.segment = 0, 0, 0
-        self.stream = None
-        self.eof = False
-        self.disabled = False
-
-    def drain(self):
-        for _ in range(4):
-            try:
-                raw = os.read(self.pipe.fileno(), FILE_BYTES)
-            except BlockingIOError:
-                return
-            if not raw:
-                self.eof = True
-                return
-            self.total += len(raw)
-            if self.disabled:
-                continue
-            try:
-                while raw:
-                    if self.stream is None or self.used == FILE_BYTES:
-                        if self.stream:
-                            self.stream.close()
-                        self.stream = (
-                            self.directory / f"worker-{self.segment%4}.log"
-                        ).open("wb")
-                        self.segment += 1
-                        self.used = 0
-                    chunk, raw = (
-                        raw[: FILE_BYTES - self.used],
-                        raw[FILE_BYTES - self.used :],
-                    )
-                    self.stream.write(chunk)
-                    self.stream.flush()
-                    self.used += len(chunk)
-            except OSError:
-                self.disabled = True
-                if self.stream:
-                    try:
-                        self.stream.close()
-                    except OSError:
-                        pass
-                    self.stream = None
-
-    def close(self):
-        if self.stream:
-            try:
-                self.stream.close()
-            except OSError:
-                pass
-        self.pipe.close()

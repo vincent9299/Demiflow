@@ -24,6 +24,26 @@ def original_device_inventory():
     return _DEVICE_INVENTORY.get()
 
 
+def sample_cgroup_memory(root=Path('/sys/fs/cgroup')):
+    """Return cgroup v2 working-set charge and limit, discounting only clean inactive cache."""
+    root = Path(root)
+    try:
+        limit = (root / 'memory.max').read_text().strip()
+        if limit == 'max':
+            return None
+        current = int((root / 'memory.current').read_text())
+        limit_bytes = int(limit)
+    except (OSError, ValueError):
+        return None
+    try:
+        stats = {key: int(value) for key, value in
+                 (line.split() for line in (root / 'memory.stat').read_text().splitlines())}
+        reclaimable = max(0, stats['inactive_file'] - stats['file_dirty'] - stats['file_writeback'])
+    except (OSError, ValueError, KeyError):
+        reclaimable = 0
+    return max(0, current - reclaimable), limit_bytes
+
+
 @contextmanager
 def local_capacity_domain(directory, *, device_inventory=None):
     """Select a sealed host domain for maintenance without changing process env.
