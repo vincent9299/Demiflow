@@ -25,7 +25,7 @@ def test_standalone_search_uses_native_journal_and_reports_metrics(tmp_path, eng
     session = _session(tmp_path, engines)
     with RunContext.start(tmp_path/'run') as run:
         ds = _dataset(session)
-        rows = ds.take_all()
+        rows = ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(rows) == 1 and rows[0]['found'][0]['status'] == 'ok'
         assert rows[0]['found'][0]['candidates']
         assert len(server[1]) == 1
@@ -61,7 +61,7 @@ def test_search_resume_before_first_dataset_cut_never_repeats_http(tmp_path, eng
     with pytest.raises(RuntimeError, match='fixed-search'):
         with RunContext.start(tmp_path/'run') as run:
             ref = run.ref
-            _dataset(_session(tmp_path, engines)).take_all()
+            _dataset(_session(tmp_path, engines)).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert fired and len(server[1]) == 1
     (tmp_path/'cache.sqlite').unlink()
     monkeypatch.setattr(NativeSearchResultSink, 'prepare', original)
@@ -69,10 +69,10 @@ def test_search_resume_before_first_dataset_cut_never_repeats_http(tmp_path, eng
     if outcome == 'unknown':
         with pytest.raises(UnresolvedCommit):
             with RunContext.resume(ref):
-                _dataset(_session(tmp_path, engines)).take_all()
+                _dataset(_session(tmp_path, engines)).take_all(max_rows=1_000_000, max_bytes=1024**3)
     else:
         with RunContext.resume(ref):
-            rows = _dataset(_session(tmp_path, engines)).take_all()
+            rows = _dataset(_session(tmp_path, engines)).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(rows) == 1 and rows[0]['found'][0]['status'] == 'ok'
     assert len(server[1]) == 1
 
@@ -80,7 +80,7 @@ def test_search_resume_before_first_dataset_cut_never_repeats_http(tmp_path, eng
 def test_independent_union_searches_share_session_without_sharing_receipts(tmp_path, engines, server):
     session = _session(tmp_path, engines)
     with RunContext.start(tmp_path/'run') as run:
-        rows = _dataset(session, 'oak').union(_dataset(session, 'pine')).take_all()
+        rows = _dataset(session, 'oak').union(_dataset(session, 'pine')).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert sorted(row['found'][0]['query'] for row in rows) == ['oak', 'pine']
         assert len(server[1]) == 2
         with run.journal._connection() as db:
@@ -98,7 +98,7 @@ def test_fetch_then_search_uses_one_native_io_authority(tmp_path, engines, serve
             .fetch(store=LocalObjectStore(tmp_path/'raw'),
                    policy=FetchPolicy(max_object_bytes=128*1024, http=HttpSource(allow_private=True)), concurrency=1)
             .search_web(requests='queries', output='found', session=session, concurrency=1, queue_depth=1))
-        rows = ds.take_all()
+        rows = ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(rows) == 1 and rows[0]['result']['raw_ref'] and rows[0]['found'][0]['status'] == 'ok'
     from demiflow.objects import ObjectRef
     from test_raw_fetch import BODY
@@ -170,7 +170,7 @@ def test_ordinary_stream_lifecycle_does_not_import_http_client():
         actor = Actor()
         rows = [{'id': 1}]
         ds = data.from_items(rows).map_async(actor, concurrency=1, queue_depth=1)
-        assert ds.take_all() == [{'id': 2}]
+        assert ds.take_all(max_rows=128, max_bytes=65536) == [{'id': 2}]
         assert ds.run_stream().emitted == 1
         assert 'demiflow.collect.operators' not in sys.modules
     """)

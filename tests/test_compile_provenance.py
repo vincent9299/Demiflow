@@ -39,7 +39,7 @@ def test_observation_never_enters_compiled_identity_or_report(no_execution):
 
 def test_no_observer_does_not_construct_provenance(no_execution, monkeypatch):
     monkeypatch.setattr(dataflow_provenance, 'compiled_provenance', forbidden)
-    captured = capture_pipeline(lambda: data.range(1).take_all(), {})
+    captured = capture_pipeline(lambda: data.range(1).take_all(max_rows=1_000_000, max_bytes=1024**3), {})
     assert len(captured.compiled.graph.nodes) == 2
 
 
@@ -47,7 +47,7 @@ def test_compiler_local_rename_cannot_remove_real_sdk_links(tmp_path, no_executi
     code = '''from demiflow import data
 def unused(row): raise AssertionError('UDF must not execute')
 def run():
-    return data.range(2).map(unused).take_all()
+    return data.range(2).map(unused).take_all(max_rows=128, max_bytes=65536)
 '''
     original, before, _ = compile_code(tmp_path, code)
     function = dataflow_compile.capture_graph
@@ -66,7 +66,7 @@ def test_one_operation_object_keeps_all_real_occurrences(no_execution):
     other = data.range(3)
     second = Dataset(other._source, first._plan, other._executor)
     events = []
-    captured = capture_pipeline(lambda: first.union(second).take_all(), {}, on_compiled=events.append)
+    captured = capture_pipeline(lambda: first.union(second).take_all(max_rows=1_000_000, max_bytes=1024**3), {}, on_compiled=events.append)
     links = [b for b in events[0].bindings if b.object_id == id(first._plan.operations[0])]
     assert len(links) == 2 and len({b.occurrence_id for b in links}) == 2
     assert {b.occurrence_id for b in links} == {
@@ -147,7 +147,7 @@ def test_observer_failure_cleans_capture_and_profile_and_never_executes(tmp_path
     def failed(event):
         raise RuntimeError('observer failed')
     with pytest.raises(RuntimeError, match='observer failed'), PlanCallsites(tmp_path, {}):
-        capture_pipeline(lambda: data.range(1).take_all(), {}, on_compiled=failed)
+        capture_pipeline(lambda: data.range(1).take_all(max_rows=1_000_000, max_bytes=1024**3), {}, on_compiled=failed)
     assert current_capture() is None and sys.getprofile() is None
     events = []
     with pytest.raises(DataflowError, match='did not reach a Dataset action'):
@@ -165,7 +165,7 @@ def test_dead_weak_origin_and_other_graph_are_not_used(tmp_path, no_execution):
     calls._remember(origin, ('flow.py', (1, 1, 0, 4), 'DataAPI.range', []))
     key = id(origin)
     del origin
-    captured = capture_pipeline(lambda: data.range(1).take_all(), {})
+    captured = capture_pipeline(lambda: data.range(1).take_all(max_rows=1_000_000, max_bytes=1024**3), {})
     graph = captured.compiled.graph
     event = dataflow_provenance.CompilationProvenance(graph.action_id, graph.dag_id,
         (dataflow_provenance.OriginBinding('source', key, graph.sources[0]),), graph.terminals)
@@ -183,7 +183,7 @@ def test_existing_profile_is_preserved_without_inventing_call_locations(tmp_path
     sys.setprofile(profile)
     try:
         with PlanCallsites(tmp_path, {}) as calls:
-            captured = capture_pipeline(lambda: data.range(1).take_all(), {}, on_compiled=calls.bind_compilation)
+            captured = capture_pipeline(lambda: data.range(1).take_all(max_rows=1_000_000, max_bytes=1024**3), {}, on_compiled=calls.bind_compilation)
         assert sys.getprofile() is profile
         assert all(calls.detail(n.occurrence_id)['availability'] == 'unavailable' for n in captured.compiled.graph.nodes)
     finally:

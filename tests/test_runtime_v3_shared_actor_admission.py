@@ -17,7 +17,7 @@ def test_public_resume_rejects_changed_actor_relation_before_worker_start(tmp_pa
 
     with pytest.raises(RuntimeError, match='after-original-action'):
         with RunContext.start(tmp_path/'run') as run:
-            assert pipeline(original_shared).materialize().take_all() == [{'id': 1}]
+            assert pipeline(original_shared).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'id': 1}]
             raise RuntimeError('after-original-action')
     facts = run.journal.execution_commits('action-1')
     events = (tmp_path/'events').read_bytes()

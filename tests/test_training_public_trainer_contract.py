@@ -199,7 +199,7 @@ def test_public_return_only_without_report_snapshot_and_interrupted_resume_chain
         train = data.read_lance(str(source), version=1)
         scores = train.fit(recipe=_public_recipe(public_return_only_trainer)).checkpoints.select(
             steps=[1, 3]).predict(on=data.from_items([{'x': 9}]))
-        observed = scores.take_all()
+        observed = scores.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted((r['step'], r['x'], r['weight']) for r in observed) == [
         (1, 9, 'public-return-1'),
         (3, 9, 'public-return-3'),
@@ -214,7 +214,7 @@ def test_public_return_only_without_report_snapshot_and_interrupted_resume_chain
         train = data.read_lance(str(source), version=1)
         scores = train.fit(recipe=_public_recipe(public_report_and_resume_trainer)).checkpoints.select(
             steps=[1, 3]).predict(on=data.from_items([{'x': 4}]))
-        observed_b = scores.take_all()
+        observed_b = scores.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted((r['step'], r['x'], r['weight']) for r in observed_b) == [
         (1, 4, 'resumed-weight-1'),
         (3, 4, 'resumed-weight-3-from-opt-state-1'),
@@ -229,7 +229,7 @@ def test_public_return_only_without_report_snapshot_and_interrupted_resume_chain
         train = data.read_lance(str(source), version=1)
         scores = train.fit(recipe=_public_recipe(public_reconcile_crash_trainer)).checkpoints.select(
             steps=[1, 3]).predict(on=data.from_items([{'x': 6}]))
-        observed_c = scores.take_all()
+        observed_c = scores.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted((r['step'], r['x'], r['weight']) for r in observed_c) == [
         (1, 6, 'reconciled-weight-1'),
         (3, 6, 'reconciled-weight-3'),
@@ -257,7 +257,7 @@ def test_final_step_outside_save_steps_requires_explicit_return_and_succeeds_whe
                     optimizer_updates=3,
                     parameters={'deliver_final': False},
                 )
-            ).checkpoints.select(steps=[1]).predict(on=data.from_items([{'x': 2}])).take_all()
+            ).checkpoints.select(steps=[1]).predict(on=data.from_items([{'x': 2}])).take_all(max_rows=1_000_000, max_bytes=1024**3)
 
     # Explicitly returning final step 3 -> succeeds
     run_ok = tmp_path / 'run_with_final'
@@ -273,7 +273,7 @@ def test_final_step_outside_save_steps_requires_explicit_return_and_succeeds_whe
                 optimizer_updates=3,
                 parameters={'deliver_final': True},
             )
-        ).checkpoints.select(steps=[1]).predict(on=data.from_items([{'x': 2}])).take_all()
+        ).checkpoints.select(steps=[1]).predict(on=data.from_items([{'x': 2}])).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert observed == [{'x': 2, 'step': 1, 'weight': 'step-1-saved'}]
 
 

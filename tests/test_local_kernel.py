@@ -38,7 +38,7 @@ def test_temp_directory_is_accepted_and_left_untouched(tmp_path):
     scratch = tmp_path / 'scratch'
     scratch.mkdir()
     with data.local_execution(workers=2, worker_mode='thread', temp_directory=str(scratch)):
-        assert sorted(row['id'] for row in data.range(8).map(lambda row: row).take_all()) == list(range(8))
+        assert sorted(row['id'] for row in data.range(8).map(lambda row: row).take_all(max_rows=1_000_000, max_bytes=1024**3)) == list(range(8))
     assert list(scratch.iterdir()) == []
     with data.local_execution(workers=2, worker_mode='thread', temp_directory=str(tmp_path / 'absent')):
         assert data.range(3).count() == 3
@@ -52,7 +52,7 @@ def test_fused_map_shuffle_reduce_uses_workers_and_preserves_fold_order(mode):
                               memory_bytes=3*65536) as local:
         result = (data.range(120).map(_slow_map).filter(lambda r: r['v'] % 2 == 0)
                   .reduce_by_key('k', lambda a,r: {'k':r['k'], 'values':(a or {}).get('values',[])+[r['v']],
-                                                'pid':os.getpid()}, chunk_bytes=300).take_all())
+                                                'pid':os.getpid()}, chunk_bytes=300).take_all(max_rows=1_000_000, max_bytes=1024**3))
         assert {r['k']:r['values'] for r in result} == {k:[i for i in range(120) if i%13==k and i%2==0] for k in range(13)}
         workers = local.stats['workers_used']
         assert len(workers) > 1
@@ -77,7 +77,7 @@ def test_join_matches_legacy_canonical_semantics(how, mode):
     right=[{'x':keys[i%len(keys)],'y':i%2,'v':[i]} for i in range(29)]
     with data.local_execution(workers=2, worker_mode=mode, partitions=5, batch_rows=7,
                               memory_bytes=2*65536) as local:
-        result=data.from_items(left).join(data.from_items(right),on=['a','b'],right_on=['x','y'],how=how,chunk_bytes=150).take_all()
+        result=data.from_items(left).join(data.from_items(right),on=['a','b'],right_on=['x','y'],how=how,chunk_bytes=150).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert_same_rows(result, _oracle_join(left,right,['a','b'],['x','y'],how))
     _assert_workers_returned(local, mode)
 
@@ -89,10 +89,10 @@ def test_join_fold_fusion_retains_hidden_key_and_unfuses_after_map():
         if change: d=d.map(lambda r:{**r,'k':3-r['k']})
         return d.reduce_by_key('k',lambda a,r:{'sequence':(a or {}).get('sequence',[])+[(r['v'],r['r'])]})
     for change in [False,True]:
-        expected=build(DataAPI(),change).take_all()
+        expected=build(DataAPI(),change).take_all(max_rows=1_000_000, max_bytes=1024**3)
         with data.local_execution(workers=2,worker_mode='thread',batch_rows=2,partitions=3) as local:
             result = build(data,change)
-            assert result.take_all()==expected
+            assert result.take_all(max_rows=1_000_000, max_bytes=1024**3)==expected
             graph, _, _ = sealed_plan(result)
             kinds = [node.kernel.kind for node in graph.nodes]
             assert kinds.count('join') == kinds.count('reduce') == 1
@@ -104,14 +104,14 @@ def test_join_fold_fusion_retains_hidden_key_and_unfuses_after_map():
 
 def test_group_batches_and_initial_state_are_isolated():
     def group(api):
-        return api.range(12).map(lambda r:{'k':r['id']%3,'v':r['id']}).group_batches('k',max_rows=2).take_all()
+        return api.range(12).map(lambda r:{'k':r['id']%3,'v':r['id']}).group_batches('k',max_rows=2).take_all(max_rows=1_000_000, max_bytes=1024**3)
     expected=group(DataAPI())
     with data.local_execution(workers=2,worker_mode='thread',partitions=5,batch_rows=3):
         assert group(data)==expected
         initial={'values':[]}
         def append(acc,row):
             acc['values'].append(row['id']); return acc
-        rows=data.range(3).reduce_by_key('id',append,initial=initial).take_all()
+        rows=data.range(3).reduce_by_key('id',append,initial=initial).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows == [{'values':[0]},{'values':[1]},{'values':[2]}] and initial=={'values':[]}
 
 
@@ -119,7 +119,7 @@ def test_narrow_chain_batch_boundaries_and_limit_match_serial():
     def chain(api):
         return (api.range(31).map(lambda r:{'a':r['id']}).flat_map(lambda r:[r,{'a':r['a']+100}])
                 .filter(lambda r:r['a']%2==0).map_batches(lambda b:[{'n':len(b),'v':int(b['a'].sum())}],
-                    batch_size=5,batch_format='pandas').limit(3).take_all())
+                    batch_size=5,batch_format='pandas').limit(3).take_all(max_rows=1_000_000, max_bytes=1024**3))
     expected=chain(DataAPI())
     with data.local_execution(workers=2,worker_mode='thread',batch_rows=7) as local:
         assert chain(data)==expected
@@ -146,7 +146,7 @@ def test_failure_and_early_consumer_close_cleanup_owned_work(tmp_path,mode):
     with pytest.raises(ValueError,match='worker failure'):
         with data.local_execution(workers=2,worker_mode=mode,batch_rows=5) as local:
             try:
-                data.range(20).map(fail).reduce_by_key('id',lambda a,r:r).take_all()
+                data.range(20).map(fail).reduce_by_key('id',lambda a,r:r).take_all(max_rows=1_000_000, max_bytes=1024**3)
             finally:
                 assert local.stats['status']=='failed'
     _assert_workers_returned(local, mode)
@@ -182,7 +182,7 @@ def test_hash_prefilter_cannot_replace_exact_keys_or_move_across_udf(tmp_path,mo
     with data.local_execution(workers=2,worker_mode='thread',batch_rows=3,partitions=5) as local:
         left=data.range(50).map(lambda r:{'k':r['id']+100,'value':r['id']})
         right=data.from_items([{'k':103},{'k':117}])
-        assert_same_rows(left.join(right,on='k').take_all(), [{'k':103,'value':3},{'k':117,'value':17}])
+        assert_same_rows(left.join(right,on='k').take_all(max_rows=1_000_000, max_bytes=1024**3), [{'k':103,'value':3},{'k':117,'value':17}])
         assert local.stats['engine']=='dataflow_v3'
         assert any(s['name']=='join' for s in local.stats['stages'])
     assert len(hashed) == 52  # The real worker used the injected collision path.
@@ -196,11 +196,11 @@ def test_context_and_configuration_do_not_silently_change_existing_execution():
         result = d.join(ordinary,on='id')
         assert d._executor is not ordinary._executor
         assert result._source.left.source is d._source and result._source.right.source is ordinary._source
-        assert result.take_all() == [{'id': 0}]
+        assert result.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'id': 0}]
         with pytest.raises(ValueError,match='nested'):
             with data.local_execution(): pass
     with pytest.raises(RuntimeError,match='closed'):
-        d.take_all()
+        d.take_all(max_rows=1_000_000, max_bytes=1024**3)
     with pytest.raises(ValueError,match='worker_mode'):
         with data.local_execution(worker_mode='magic'): pass
     assert data.range(1)._executor._local_kernel is None
@@ -216,7 +216,7 @@ def test_supported_shuffled_child_plan_is_lazy_and_keeps_distinct_sources(tmp_pa
         right=data.from_iter(source).random_shuffle()
         plan = left.join(right,on='k')
         assert events(path) == []
-        assert plan.take_all() == [{'k': 1}]
+        assert plan.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'k': 1}]
     assert len(events(path)) == 2  # Equal factories are two distinct declarations.
 
 

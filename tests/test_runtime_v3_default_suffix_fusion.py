@@ -142,7 +142,7 @@ def test_default_public_pipeline_avoids_per_stage_parking_with_real_workers(tmp_
     started = time.monotonic()
     with RunContext.start(tmp_path / 'run') as run:
         dataset = pipeline()  # No local_execution worker-count workaround.
-        assert dataset.take_all() == [{'n': 5, 'v': 208}, {'n': 5, 'v': 332}, {'n': 5, 'v': 258}]
+        assert dataset.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': 5, 'v': 208}, {'n': 5, 'v': 332}, {'n': 5, 'v': 258}]
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
     graph, physical = plans[0]
     assert physical.policy.max_active_workers == 4
@@ -163,7 +163,7 @@ def test_default_fused_actor_retains_original_task_reconstruction(tmp_path):
         dataset = (data.range(7).map(lambda row: {'i': row['id']})
             .map(Number, fn_constructor_args=[path]).map(lambda row: row)
             .map(lambda row: row).limit(7))
-        assert [row['within_task'] for row in dataset.take_all()] == [1, 2, 3, 1, 2, 3, 1]
+        assert [row['within_task'] for row in dataset.take_all(max_rows=1_000_000, max_bytes=1024**3)] == [1, 2, 3, 1, 2, 3, 1]
         graph, physical, _ = sealed_plan(dataset)
         assert physical.policy.max_active_workers == 4 and len(physical.stages) == 2
         assert next(stage for stage in physical.stages if graph.sources[0] in stage.occurrences).occurrences == graph.sources

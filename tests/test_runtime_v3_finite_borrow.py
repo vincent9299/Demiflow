@@ -189,7 +189,7 @@ def test_public_typed_sort_borrows_without_second_payload_copy(tmp_path):
           for i in reversed(range(12))]
     with RunContext.start(tmp_path/'run',limits={'checkpoint_rows':4,
             'max_row_bytes':8192,'max_batch_bytes':16384}) as run:
-        result=data.from_items(rows).sort('k').take_all()
+        result=data.from_items(rows).sort('k').take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert result==list(reversed(rows))
         assert all(math.copysign(1,r['value'][-1])==-1 for r in result)
         images=[]

@@ -98,7 +98,7 @@ def test_unshared_tmp_domain_is_rejected_before_execution(tmp_path, physical_hos
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     with pytest.raises(DataflowError,match='cannot prove access'):
         with RunContext.start(tmp_path/'run',limits={'timeout_s':30}):
-            data.range(1).take_all()
+            data.range(1).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert not observed['phases'] and not observed['cuts']
 
 
@@ -173,7 +173,7 @@ def test_shared_source_union_routes_preserve_multiplicity(physical_hosts, observ
     root,_=physical_hosts
     with RunContext.start(root/'union-run',limits={'timeout_s':90}) as run:
         source=data.range(8)
-        rows=source.map(_left).union(source.map(_right)).repartition(3).take_all()
+        rows=source.map(_left).union(source.map(_right)).repartition(3).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert Counter((r['id'],r['branch']) for r in rows)==Counter((i,b) for i in range(8) for b in ('left','right'))
         assert run.journal.execution_commits('action-1')[-1]['status']=='acked'
     assert len({p['node_id'] for phase in observed['phases'] for p in phase['placements']})==2

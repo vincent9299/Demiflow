@@ -47,7 +47,7 @@ def test_routes_overlap_and_isolate_failed_provider(tmp_path, monkeypatch):
             inputs={'payload': 'item'}, output='answer', call_output='call', error_output='error')
         # The explicit checkpoint facade was already retired in 267b914.
         # This test exercises the original private delivery cache, not run recovery.
-        saved = graph.take_all()
+        saved = graph.take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(saved) == 5 and len(calls) == 5
         assert finished.index('slow') > finished.index('fast')
         assert all(value == 1 for value in peaks.values())
@@ -55,7 +55,7 @@ def test_routes_overlap_and_isolate_failed_provider(tmp_path, monkeypatch):
         error = next(r['error'] for r in saved if r['route'] == 'broken')
         assert error['route_unavailable'] is True
         assert all('reasoning_effort' not in c for c in calls)
-        replay = graph.take_all()
+        replay = graph.take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(replay) == 5 and len(calls) == 5
     finally:
         server.shutdown(); server.server_close(); thread.join()
@@ -69,9 +69,9 @@ def test_unlimited_journal_keeps_old_calls_and_only_sends_missing_rows(server, t
             config=parse_prompt_pack(PACK), inputs={'payload':'item'}, output='answer',
             error_output='error', options={'trust_env':False,
                 'sqlite_journal': {'path':str(path), 'max_requests':limit}})
-    first = graph([1,2], 1).take_all()
+    first = graph([1,2], 1).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(server['requests']) == 1 and sum('error' in r for r in first) == 1
-    resumed = graph([1,2,3], None).take_all()
+    resumed = graph([1,2,3], None).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(server['requests']) == 3 and all(r['answer']=='ok' for r in resumed)
     with sqlite3.connect(path) as db:
         assert db.execute("select value from journal_state where name='request_count'").fetchone()[0] == '3'

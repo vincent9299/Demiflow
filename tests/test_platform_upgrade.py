@@ -111,10 +111,10 @@ def test_materialized_release_invalidates_aliases_and_keeps_other_cache(tmp_path
     first.release()
     first.release()
     with pytest.raises(RuntimeError, match='released'):
-        alias.take_all()
+        alias.take_all(max_rows=1_000_000, max_bytes=1024**3)
     with pytest.raises(RuntimeError, match='released'):
         first.count()
-    assert second.take_all() == [{'value': 2}]
+    assert second.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'value': 2}]
     executor.close()
 
 
@@ -130,7 +130,7 @@ def test_public_sort_consumes_nonrepeatable_input_only_once(tmp_path):
                 yield {'k': 50-value}
 
     with RunContext.start(tmp_path/'run'), data.local_execution(workers=1, worker_mode='thread'):
-        actual = data.from_iter(rows).sort('k').take_all()
+        actual = data.from_iter(rows).sort('k').take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert actual == [{'k': value} for value in range(1, 51)]
     assert seen.read_text().splitlines() == list(map(str, range(50)))
 

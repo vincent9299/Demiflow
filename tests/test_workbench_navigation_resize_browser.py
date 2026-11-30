@@ -16,7 +16,7 @@ def drag(page, handle, delta):
 
 def test_all_navigation_resize_ellipsis_and_retained_width(project,tmp_path,browser):
     for name in ('select','evaluate'):
-        (project/f'flows/{name}.py').write_text('from demiflow import data\ndef run(*, limit: int = 3, label: str = "demo"):\n    return data.from_items([{"item": label}]).limit(limit).take_all()\n')
+        (project/f'flows/{name}.py').write_text('from demiflow import data\ndef run(*, limit: int = 3, label: str = "demo"):\n    return data.from_items([{"item": label}]).limit(limit).take_all(max_rows=128, max_bytes=65536)\n')
     long_name='generate_very_long_prompt_name_that_should_stay_on_one_line.yaml'
     (project/'prompts/review.yaml').rename(project/'prompts'/long_name)
     index=tmp_path/'registry.json';registry.add(index,project)

@@ -126,7 +126,7 @@ def test_real_wide_join_under_small_memory_grant(tmp_path):
         'max_state_bytes': 1024 * 1024, 'max_scratch_bytes': 64 * 1024**2}) as run:
         with data.local_execution():
             rows = data.read_lance(str(left), version=1).join(
-                data.read_lance(str(right), version=1), on='k').take_all()
+                data.read_lance(str(right), version=1), on='k').take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(rows) == 24
         assert all(row['left'] == 'l' * 60000 and row['right'] == 'r' * 60000 for row in rows)
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
@@ -162,7 +162,7 @@ def test_public_join_streams_left_only_after_the_entire_right_fits(tmp_path, mon
                 worker_mode='thread', workers=1, partitions=1):
             left = data.from_items([{'lk': 0}, {'lk': right_count - 1}, {'lk': None}])
             build = data.from_items([{'rk': i, 'value': i} for i in range(right_count)])
-            result = left.join(build, on='lk', right_on='rk', how='left').take_all()
+            result = left.join(build, on='lk', right_on='rk', how='left').take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert sorted((r['lk'], r['value']) for r in result if r['lk'] is not None) == [
             (0, 0), (right_count - 1, right_count - 1)]
         assert [r for r in result if r['lk'] is None] == [{'lk': None}]
@@ -204,7 +204,7 @@ def test_public_lance_join_vector_probes_only_true_inner_and_semi_batches(tmp_pa
     with RunContext.start(tmp_path/'run', limits={'max_row_bytes': 65536, 'max_batch_bytes': 2 << 20}):
         with data.local_execution(workers=1, partitions=1, worker_mode='thread'):
             result = data.read_lance(uri, version=1, batch_size=16).join(
-                data.from_items([{'k': 2}, {'k': 63}, {'k': None}]), on='k', how=how).take_all()
+                data.from_items([{'k': 2}, {'k': 63}, {'k': None}]), on='k', how=how).take_all(max_rows=1_000_000, max_bytes=1024**3)
     physical = load_sealed_plan(tmp_path/'run', 'action-1', version='v3')['physical']
     source = next(source for source in physical.sources if source.kind == 'lance')
     member = how in ('inner', 'semi')
@@ -248,7 +248,7 @@ def test_public_hot_duplicate_group_reads_cached_or_disk_backed_right_bodies(tmp
              workers=1, worker_mode='thread', partitions=1):
         left = data.from_items([{'lk': 1, 'a': i} for i in range(4)])
         right = data.from_items([{'rk': 1, 'b': i, 'body': 'x' * width} for i in range(3)])
-        result = left.join(right, on='lk', right_on='rk').take_all()
+        result = left.join(right, on='lk', right_on='rk').take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted((r['a'], r['b']) for r in result) == [(a,b) for a in range(4) for b in range(3)]
     assert all(r['body'] == 'x' * width for r in result)
     assert len(rights) == (0 if expected_reads == 0 else 3)

@@ -71,7 +71,7 @@ def test_public_pool_rejected_before_business_and_allocation(
                 inputs={'payload': 'item'}, output='answer', concurrency=1,
                 max_requests=1,
                 request_policy={'initial_concurrency': 1, 'max_concurrency': 1})
-            result.take_all()
+            result.take_all(max_rows=1_000_000, max_bytes=1024**3)
     with run.journal._connection() as db:
         commits = db.execute('SELECT count(*) FROM runtime_commits').fetchone()[0]
     assert not marker.exists()
@@ -93,7 +93,7 @@ def test_public_resource_only_request_reaches_original_grant(tmp_path, monkeypat
         result = getattr(data.from_items([{'item': 'a'}]), method)(_record,
             fn_kwargs={'marker': str(marker)},
             backend_options={'ray': {'worker_resources': {'cpu': 2}}})
-        assert result.take_all() == [{'item': 'a'}]
+        assert result.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'item': 'a'}]
         assert marker.read_text() == 'call\n'
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
     requested = [(p, a) for p, a in allocations if p['cpu_millis'] >= 2000]

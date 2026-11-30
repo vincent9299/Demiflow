@@ -171,7 +171,7 @@ def _assert_capture_resume_code_pin(tmp_path, monkeypatch, form, owner_factory):
             with RunContext.start(root, limits=LIMITS) as run:
                 reference = run.ref
                 with data.local_execution(workers=1, worker_mode="process", partitions=1):
-                    pipeline().materialize().take_all()
+                    pipeline().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert_worker_killed(marker, root)
         assert_released(root)
         return root, reference, pipeline, trace
@@ -184,7 +184,7 @@ def _assert_capture_resume_code_pin(tmp_path, monkeypatch, form, owner_factory):
                if f["status"] == "acked"]
         assert pre
         with data.local_execution(workers=1, worker_mode="process", partitions=1):
-            rows = control_pipeline().materialize().take_all()
+            rows = control_pipeline().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows == [{"input": i, "value": i + 1} for i in range(8)]
         after = {f["commit_id"]: f for f in run.journal.execution_commits(materialize_action_id(run))}
         assert all(after[f["commit_id"]]["receipts"] == f["receipts"] for f in pre)
@@ -198,7 +198,7 @@ def _assert_capture_resume_code_pin(tmp_path, monkeypatch, form, owner_factory):
     with pytest.raises((RecoveryContractError, DataflowError), match="code") as excinfo:
         with RunContext.resume(reference):
             with data.local_execution(workers=1, worker_mode="process", partitions=1):
-                pipeline().materialize().take_all()
+                pipeline().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     if isinstance(excinfo.value, DataflowError):
         assert excinfo.value.code == "INVALID_CONTRACT"
         assert "Loaded program code differs from the sealed pin" in str(excinfo.value)
@@ -269,7 +269,7 @@ def test_g2_closure_clean_run_succeeds(tmp_path, monkeypatch, form):
     with RunContext.start(root, limits=LIMITS):
         with data.local_execution(workers=1, worker_mode="thread", partitions=1):
             rows = (data.from_items(rows_in).map_async(transform, concurrency=1)
-                    .materialize().take_all())
+                    .materialize().take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert {r["input"]: r["value"] for r in rows} == {i: i + 1 for i in range(8)}
 
 
@@ -476,7 +476,7 @@ def test_g4_ray_worker_uses_sealed_captured_dependency(tmp_path, monkeypatch):
     try:
         with RunContext.start(tmp_path / 'run', limits=LIMITS) as run:
             dataset = Dataset(ItemsSource(({'x': 7},)), _map_plan(transform), RayDatasetExecutor())
-            assert dataset.take_all() == [{'input': 7, 'value': 8}]
+            assert dataset.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'input': 7, 'value': 8}]
             _assert_sealed_helper(run, helper, paths[helper])
     finally:
         ray.shutdown()

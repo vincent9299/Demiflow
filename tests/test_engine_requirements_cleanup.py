@@ -41,7 +41,7 @@ def test_request_issued_by_the_public_entry_does_not_mark_the_shared_action(tmp_
     from demiflow.execution.executors import dataflow_api
     assert '_dataflow_executor' not in inspect.getsource(dataflow_api)
     with RunContext.start(tmp_path / 'run'), data.local_execution(workers=1, partitions=1, worker_mode='thread'):
-        assert data.from_items([{'x': 1}, {'x': 2}]).take_all() == [{'x': 1}, {'x': 2}]
+        assert data.from_items([{'x': 1}, {'x': 2}]).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'x': 1}, {'x': 2}]
 
 
 def test_source_snapshots_are_validated_and_do_not_rebuild_the_services():
@@ -76,7 +76,7 @@ def test_key_exclusion_reader_does_not_load_the_sealed_plan_again(tmp_path, monk
     with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 1 << 30}), data.local_execution(
             workers=1, partitions=1, worker_mode='thread', memory_bytes=1 << 30):
         result = data.read_lance(uri, version=1).exclude_keys(
-            data.from_items([{'k': 'a'}, {'k': None}]), on='k').take_all()
+            data.from_items([{'k': 'a'}, {'k': None}]), on='k').take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert result == [rows[0], rows[2], rows[3]]
     assert callers, 'the worker still loads and verifies its sealed plan'
     assert not [name for name in callers if name.endswith('source_readers.py')]

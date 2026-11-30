@@ -118,9 +118,9 @@ def test_cached_actor_resume_materialize_shuffle_and_read(provider, callback_kin
         result = flow().materialize()
         try:
             expected = [{'value': n, 'count': n + 1} for n in range(6)]
-            assert result.take_all() == expected
-            one = result.random_shuffle(seed=7).take_all()
-            two = result.random_shuffle(seed=7).take_all()
+            assert result.take_all(max_rows=1_000_000, max_bytes=1024**3) == expected
+            one = result.random_shuffle(seed=7).take_all(max_rows=1_000_000, max_bytes=1024**3)
+            two = result.random_shuffle(seed=7).take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert one == two
             assert sorted(one, key=lambda row: row['value']) == expected
             sealed = load_sealed_plan(run.directory, 'action-1')

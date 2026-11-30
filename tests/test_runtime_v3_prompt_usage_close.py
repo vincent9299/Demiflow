@@ -41,7 +41,7 @@ def test_final_prompt_usage_does_not_depend_on_progress_delivery(server, monkeyp
             getattr(ds, action)()
     else:
         result = getattr(ds, action)()
-        assert (result.emitted if action == 'run_stream' else len(result.take_all())) == 2
+        assert (result.emitted if action == 'run_stream' else len(result.take_all(max_rows=1_000_000, max_bytes=1024**3))) == 2
     usage = api.prompt_usage()
     assert usage['provider_requests_reserved'] == 2
     assert usage['provider_requests_started'] <= 2

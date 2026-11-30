@@ -29,7 +29,7 @@ def test_noncommutative_fold_preserves_numeric_source_order(tmp_path):
         result = (data.range(120).map(lambda row: {'k': row['id'] % 13, 'v': row['id']})
                   .filter(lambda row: row['v'] % 2 == 0)
                   .reduce_by_key('k', lambda acc, row: {'k': row['k'], 'values':
-                      (acc or {}).get('values', []) + [row['v']]}).take_all())
+                      (acc or {}).get('values', []) + [row['v']]}).take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert {row['k']: row['values'] for row in result} == {
         key: [i for i in range(120) if i % 13 == key and i % 2 == 0] for key in range(13)}
 
@@ -44,7 +44,7 @@ def test_generated_shuffle_seed_is_consumed_from_sealed_constants(tmp_path, monk
         return constants
     monkeypatch.setattr(dataflow_seal, '_generate_constants', observe)
     with RunContext.start(tmp_path / 'run') as run, data.local_execution():
-        rows = data.range(30).random_shuffle().take_all()
+        rows = data.range(30).random_shuffle().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
     assert sorted(row['id'] for row in rows) == list(range(30))
     assert len(calls) == 1 and any(isinstance(value.get('seed'), int) for value in calls[0].values())
@@ -53,7 +53,7 @@ def test_generated_shuffle_seed_is_consumed_from_sealed_constants(tmp_path, monk
 def test_declared_row_budget_still_rejects_oversize_before_commit(tmp_path):
     with pytest.raises(DataflowError, match='BUDGET_EXCEEDED|row.*exceed|exceed.*row'):
         with RunContext.start(tmp_path / 'run', limits={'max_row_bytes': 4096}) as run, data.local_execution():
-            data.from_items([{'payload': b'x' * 10000}]).take_all()
+            data.from_items([{'payload': b'x' * 10000}]).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert not run.journal.execution_commits('action-1')
 
 
@@ -61,6 +61,6 @@ def test_finite_join_to_parked_consumer_announces_new_idle_frontier(tmp_path):
     with RunContext.start(tmp_path / 'run', limits={'max_batch_bytes': 64 * 1024**2,
             'timeout_s': 30}) as run, data.local_execution():
         rows = data.from_items([{'k': 1}, {'k': 2}]).join(
-            data.from_items([{'k': 1, 'r': 'a'}, {'k': 1, 'r': 'b'}]), on='k', how='left').take_all()
+            data.from_items([{'k': 1, 'r': 'a'}, {'k': 1, 'r': 'b'}]), on='k', how='left').take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert sorted((r['k'], r.get('r', '')) for r in rows) == [(1, 'a'), (1, 'b'), (2, '')]
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'

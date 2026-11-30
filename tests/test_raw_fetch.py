@@ -67,7 +67,7 @@ def fetch(root, requests, p=None, concurrency=1, durable=False):
     rows=[{'key':n,'request':r} for n,r in enumerate(requests)]
     result=data.from_items(rows).fetch(store=LocalObjectStore(root),policy=p or policy(),concurrency=concurrency)
     if durable:result=result.materialize()
-    return result.take_all()
+    return result.take_all(max_rows=1_000_000, max_bytes=1024**3)
 
 
 def test_raw_preserves_row_and_commits_verified_object(tmp_path):
@@ -205,7 +205,7 @@ def test_declarations_are_lazy_and_legacy_secret_is_same(tmp_path):
 def test_default_fetch_four_small_objects_needs_no_internal_budget_configuration(tmp_path):
     with origin_server() as (url,calls):
         rows=data.from_items([{'request':{'uri':url+'/file'}} for _ in range(4)]).fetch(
-            store=LocalObjectStore(tmp_path/'objects'),policy=FetchPolicy(http=HttpSource(allow_private=True))).take_all()
+            store=LocalObjectStore(tmp_path/'objects'),policy=FetchPolicy(http=HttpSource(allow_private=True))).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(rows)==4 and all(row['result']['status']=='ok' for row in rows)
         assert calls['/file']==4
 

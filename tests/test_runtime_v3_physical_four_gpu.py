@@ -142,7 +142,7 @@ def test_four_physical_gpu_workers_overlap_and_release(tmp_path, four_gpus, mode
                     partitions=1, memory_bytes=12*1024**3):
             thread = threading.Thread(target=observe_original_grants, args=(run.ref,), daemon=True)
             thread.start()
-            result = _four_branch_pipeline(tmp_path, devices, mode).take_all()
+            result = _four_branch_pipeline(tmp_path, devices, mode).take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert mode == 'normal'
             assert {r['lane'] for r in result} == set(range(4)) and len(result) == 4
             assert len({r['cuda']['visible'] for r in result}) == 4

@@ -165,7 +165,7 @@ class WorkerGraphRunner:
         occurrence = next((occ for occ, node in executor._node_specs.items() if node.kind == 'terminal'), None)
         declaration = declared_blocks(executor._graph, occurrence, self.bounds) if occurrence else None
         scalar = self._terminal_spec is not None and self._terminal_spec.kind in (
-            'count', 'schema', 'columns', 'size_bytes', 'aggregate', 'collect_summary')
+            'count', 'schema', 'columns', 'size_bytes', 'aggregate')
         self._terminal_blocks = TerminalBlocks(self.services, self.partition,
             declaration=declaration, partitioned=not scalar,
             budget=self._terminal_spec.configuration.get('terminal_memory') if self._terminal_spec else None,
@@ -198,9 +198,7 @@ class WorkerGraphRunner:
             elif scan is not None:
                 scan.close()
         args = self._terminal_spec.configuration.get('arguments', {}) if self._terminal_spec else {}
-        self._limit = (args.get('limit') if self._terminal_spec and self._terminal_spec.kind == 'take'
-                       else args.get('batch_size', 20) if self._terminal_spec and self._terminal_spec.kind == 'take_batch'
-                       else None)
+        self._limit = args.get('limit') if self._terminal_spec and self._terminal_spec.kind == 'take' else None
         # A direct collection has no filtering/expansion or other consumer.
         # Its source can prove overflow before filling the asynchronous channel
         # with more input. Keep the driver's global check for multiple splits;
@@ -214,7 +212,7 @@ class WorkerGraphRunner:
                     and graph.edges[0].producer == source.occurrence_id
                     and graph.edges[0].consumer == terminal.occurrence_id
                     and terminal.kernel.kind == 'take_all'):
-                maximum = terminal.kernel.configuration.get('arguments', {}).get('limit')
+                maximum = terminal.kernel.configuration['arguments']['max_rows']
                 if maximum is not None:
                     self._direct_collection = (source.occurrence_id, maximum)
 
@@ -1418,7 +1416,7 @@ class WorkerGraphRunner:
             self._send('progress', self._metrics_payload(occ))
         if self.e._node_specs[occ].kind == 'terminal':
             if self._terminal_spec.kind == 'take_all':
-                maximum = self._terminal_spec.configuration['arguments'].get('limit')
+                maximum = self._terminal_spec.configuration['arguments']['max_rows']
                 if maximum is not None and self._terminal_rows >= maximum:
                     # This partition alone proves global overflow. Keep the
                     # restored prefix; do not decode/encode/spool the probe.
@@ -1497,7 +1495,7 @@ class WorkerGraphRunner:
             self._terminal_bytes += size
             self._terminal_rows += 1
             self._metrics[occ]['rows_output'] += 1
-            if self._terminal_spec.kind in ('take', 'take_all', 'take_batch', 'iter_rows', 'iter_batches'):
+            if self._terminal_spec.kind in ('take', 'take_all', 'iter_rows', 'iter_batches'):
                 self._publish(record, validated_raw=raw)
             del raw
             if self._limit is not None and self._terminal_rows >= self._limit:

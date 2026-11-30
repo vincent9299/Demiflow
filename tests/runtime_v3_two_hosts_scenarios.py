@@ -59,7 +59,7 @@ def _different_bytes(fx, nodes):
         patch.setattr(dataflow_services, 'verify_host_domain', different)
         with pytest.raises(DataflowError, match='Remote read-domain challenge differs'):
             with RunContext.start(fx.root / 'different-domain-bytes', limits={'timeout_s':30}) as run:
-                data.range(1).take_all()
+                data.range(1).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert not run.journal.execution_commits('action-1')
     assert len(calls) == 1 and calls[0]['code'] == 'CORRUPT_ARTIFACT'
     return calls[0]

@@ -27,7 +27,7 @@ def test_offline_worker_uses_driver_store_and_never_reserves_provider(tmp_path, 
             rows = ctx.from_items([{'item': 'question'}]).map_prompt_async(
                 'enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'item'},
                 output='answer', call_output='call', error_output='error',
-                max_requests=0, options=options).take_all()
+                max_requests=0, options=options).take_all(max_rows=1_000_000, max_bytes=1024**3)
             with scope.journal._connection() as db:
                 assert not db.execute("SELECT 1 FROM runtime_budgets WHERE name='requests' AND consumed>0").fetchall()
             return rows[0]
@@ -59,7 +59,7 @@ def test_public_usage_reads_actual_worker_and_is_cumulative(tmp_path, native_ser
         with RunContext.start(tmp_path / f'run-{index}'):
             rows = ctx.from_items([{'item': str(index)}]).map_prompt_async(
                 'enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'item'},
-                output='answer', max_requests=1).take_all()
+                output='answer', max_requests=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows[0]['answer'] == 'ok'
         usage = ctx.prompt_usage()
         assert usage['provider_requests_started'] == index + 1

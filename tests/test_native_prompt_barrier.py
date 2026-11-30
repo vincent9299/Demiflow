@@ -53,7 +53,7 @@ def test_nondeterministic_text_expansion_preserves_known_image_identity(tmp_path
         fixture_http['response_override'] = {'choices': [{'message': {'content': '{"answer":"beta"}'}}]}
         monkeypatch.delenv('NATIVE_PLANNING_FAIL')
         with RunContext.resume(reference):
-            rows = graph().materialize().take_all()
+            rows = graph().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert sorted(row['instruction'] for row in rows) == ['alpha:0', 'alpha:1']
         assert len(fixture_http['requests']) == 1
         assert len(images['requests']) == 2
@@ -139,6 +139,6 @@ def test_received_image_finishes_durability_during_cooperative_cancel(tmp_path, 
     with run.journal._connection() as db:
         assert db.execute('SELECT count(*) FROM calls WHERE response_json IS NOT NULL').fetchone()[0] == 1
     with RunContext.resume(reference):
-        rows = native_dataset(tmp_path/'assets', fixture_http, 1).materialize().take_all()
+        rows = native_dataset(tmp_path/'assets', fixture_http, 1).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(rows) == 1 and rows[0]['pixels'] == fixture_http['raw']
     assert len(fixture_http['requests']) == 1

@@ -38,7 +38,7 @@ def test_live_iterator_final_result_is_readable_without_registry_or_source_repla
     with pytest.raises(StopAfterCut):
         with RunContext.start(tmp_path/'run') as run, data.local_execution(workers=2):
             ref = run.ref
-            assert build().take_all() == [{'n': n} for n in range(3)]
+            assert build().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': n} for n in range(3)]
             commits = run.journal.execution_commits('action-1')
             assert commits and all(c['status'] == 'acked' for c in commits)
             raise StopAfterCut()
@@ -50,7 +50,7 @@ def test_live_iterator_final_result_is_readable_without_registry_or_source_repla
     first = events(tmp_path/'calls')
     assert [item['n'] for item in first] == [0, 1, 2]
     with RunContext.resume(ref) as run, data.local_execution(workers=2):
-        assert build().take_all() == [{'n': n} for n in range(3)]
+        assert build().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': n} for n in range(3)]
         assert run.journal.execution_commits('action-1') == commits
     assert events(tmp_path/'calls') == first
 
@@ -73,13 +73,13 @@ def test_live_iterator_partial_cut_cannot_resume_a_new_attempt(tmp_path, monkeyp
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowCheckpointCoordinator, 'commit', stop_after_commit)
-                build().take_all()
+                build().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert images and not images[0].cut.final
     first = events(tmp_path/'calls')
     assert 0 < len(first) < 10
     with pytest.raises(DataflowError, match='attempt|live|registry'):
         with RunContext.resume(ref), data.local_execution(workers=2):
-            build().take_all()
+            build().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert events(tmp_path/'calls') == first
 
 
@@ -87,5 +87,5 @@ def test_process_scope_refuses_live_iterator_before_read(tmp_path):
     source = _live_source(str(tmp_path/'calls'), 2)
     with pytest.raises(DataflowError, match='serializable declaration'):
         with data.local_execution(workers=2, worker_mode='process'):
-            data.from_iter(source).map(lambda row: row, execution='thread').take_all()
+            data.from_iter(source).map(lambda row: row, execution='thread').take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert events(tmp_path/'calls') == []

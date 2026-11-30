@@ -27,7 +27,7 @@ def test_region_legal_fold_payload_survives_terminal_envelope(tmp_path, row_byte
         actual = data.from_items(left).join(data.from_items(right), on='k', how='left').join(
             data.from_items(last), on='k', how='left').reduce_by_key('k', lambda state, row: {
                 'k': row['k'], 'values': (state or {}).get('values', []) + [
-                    (row['v'], row.get('r'), row.get('z'))]}).take_all()
+                    (row['v'], row.get('r'), row.get('z'))]}).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert actual == expected
         _, physical, counts = native_region_evidence(local)
         assert len(counts) == 1

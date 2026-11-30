@@ -48,7 +48,7 @@ def test_new_only_factory_keeps_actual_shared_identity_and_lifecycle(tmp_path, k
     shared = []
     with RunContext.start(tmp_path / 'run') as run, data.local_execution(worker_mode='thread'):
         result = data.from_items([{'id': 1}]).map(NewOnlyFactory, execution='thread',
-            callable_scope='worker', **_arguments(shared, keyword)).take_all()
+            callable_scope='worker', **_arguments(shared, keyword)).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert result == [{'id': 1, 'shared_identity': id(shared)}]
         assert shared == ['construct', 'start', 'call', 'stop', 'close']
         sealed = load_sealed_plan(run.ref.directory, 'action-1')

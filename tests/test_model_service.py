@@ -139,7 +139,7 @@ def test_empty_skipped_and_budget_exhausted_do_not_start(managed):
     _, node, processes, _, _, _ = managed
     assert node([]).materialize().count() == 0
     assert node(when=lambda row: False).materialize().count() == 8
-    rows = node(max_requests=0, error_output='error').materialize().take_all()
+    rows = node(max_requests=0, error_output='error').materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert all(row['error']['type'] == 'PromptBudgetExceededError' for row in rows)
     assert not processes
 

@@ -29,7 +29,7 @@ KINDS = {
     "run_stream",
     "count",
     "reduce",
-    "collect_summary",
+    "take_all",
     "from_items",
     "require_columns",
     "sort", "repartition", "shuffle", "block_order", "sample",
@@ -145,7 +145,7 @@ def validate_semantics(value, parameters, *, historical=False):
             if kind == "map"
             else (
                 {"action"}
-                if kind in {"write_table", "run_stream", "count", "collect_summary", 'require_columns'}
+                if kind in {"write_table", "run_stream", "take_all", 'require_columns'}
                 else {"bridge"} if kind in {"materialize", "from_items"} else {"stream"} if kind == "batch_map" else {"lazy"}
             )
         )
@@ -212,11 +212,11 @@ def normalize_arguments(kind, execution, arguments):
                 or len(set(names)) != len(names) or type(result['exact']) is not bool):
             raise ValueError('Column prerequisite requires bounded unique names and an exact flag')
         result['columns'] = list(names)
-    if kind == 'collect_summary':
-        if type(result['max_rows']) is not int or not 1 <= result['max_rows'] <= 128:
-            raise ValueError('Summary row bound must be 1..128')
-        if type(result['max_bytes']) is not int or not 1 <= result['max_bytes'] <= 256 * 1024:
-            raise ValueError('Summary byte bound must be 1..256 KiB')
+    if kind == 'take_all':
+        from .execution_contract import validate_take_all
+        validate_take_all(result['max_rows'], result['max_bytes'])
+        if result['max_rows'] > 128 or result['max_bytes'] > 256 * 1024:
+            raise ValueError('Forge value collection is limited to 128 rows and 256 KiB')
     if kind == 'run_stream':
         for key in ('on_progress', 'on_drain', 'cancellation', 'queue_factory', 'stop_file'):
             if result.get(key) is not None:
@@ -295,9 +295,10 @@ def analyze_fields(kind, execution, arguments, *, inputs, callables, resources):
         return {'fields': {}, 'driver': 'pull', 'input_driver': 'pull', 'value_type': scalar('none'),
                 'cardinality': 'none', 'order': 'preserved'}
     if kind == 'count':
-        return {'fields': {}, 'value_type': scalar('int'), 'driver': 'pull',
-                'input_driver': 'pull', 'cardinality': 'scalar', 'order': 'preserved'}
-    if kind == 'collect_summary':
+        return {'fields': {'count': field(scalar('int'))}, 'driver': 'pull', 'kind': 'aggregate',
+                'stream_arguments': {'names': ['count'], 'row_count': True},
+                'cardinality': 'one', 'exact_rows': 1, 'order': 'preserved'}
+    if kind == 'take_all':
         def json_type(value):
             kind = value['kind']
             if kind in {'str', 'int', 'float', 'bool', 'none', 'never'}:
@@ -310,7 +311,7 @@ def analyze_fields(kind, execution, arguments, *, inputs, callables, resources):
                 return all(json_type(v) for v in value['options'])
             return False
         if not all(json_type(f['type']) for f in schema.values()):
-            raise ValueError('Bounded summaries require JSON scalar/list/record fields')
+            raise ValueError('Forge value collection requires JSON scalar/list/record fields')
         return {'fields': {}, 'value_type': {**scalar('list'), 'item': {**scalar('record'), 'fields': schema}},
                 'driver': 'pull', 'input_driver': 'pull', 'cardinality': 'bounded', 'order': 'preserved'}
     if kind == 'range':

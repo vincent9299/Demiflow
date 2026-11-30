@@ -115,7 +115,7 @@ def test_local_session_and_plain_python_use_same_context(tmp_path):
     with RunContext.start(tmp_path / 'run') as run:
         with data.local_execution(workers=1, worker_mode='thread') as session:
             assert session.run_ref == run.ref
-            assert data.range(3).materialize().take_all() == [{'id': 0}, {'id': 1}, {'id': 2}]
+            assert data.range(3).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'id': 0}, {'id': 1}, {'id': 2}]
     assert RunJournal(tmp_path / 'run').execution_status()['status'] == 'succeeded'
 
 
@@ -164,5 +164,5 @@ def test_byte_limit_refuses_oversize_input_before_any_callback(tmp_path):
 
     with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
         with RunContext.start(tmp_path / 'run', limits={'max_row_bytes': 64, 'max_batch_bytes': 1024}):
-            data.from_items([{'value': 'x' * 256}]).map(seen).take_all()
+            data.from_items([{'value': 'x' * 256}]).map(seen).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert not calls.exists()

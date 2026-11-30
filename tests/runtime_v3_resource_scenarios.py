@@ -70,7 +70,7 @@ def arrow_worker_preallocation(directory, *, provider='local', rejected=True):
                 batch_size=16, batch_format='pyarrow')
             # The positive isolates constructor admission from the independently
             # bounded terminal block-index window at this deliberately tiny cap.
-            actual = flow.take_all() if rejected else flow.count()
+            actual = flow.take_all(max_rows=1_000_000, max_bytes=1024**3) if rejected else flow.count()
     except Exception as exc:
         error = {'type': type(exc).__name__, 'text': str(exc)}
     _write(directory / 'error.json', error)
@@ -542,7 +542,7 @@ def hot_key_disk(directory, *, provider='local', small_disk=False):
         try:
             with RunContext.start(directory/'run',limits=limits) as run,_executor(provider,
                     workers=4,memory_bytes=limits['memory_bytes']):
-                rows=data.from_iter(_hot_rows).reduce_by_key('k',_hot_reduce).take_all()
+                rows=data.from_iter(_hot_rows).reduce_by_key('k',_hot_reduce).take_all(max_rows=1_000_000, max_bytes=1024**3)
         except Exception as exc:
             error={'type':type(exc).__name__,'text':str(exc),'code':getattr(exc,'code',None)}
         facts=_journal(run)
@@ -579,7 +579,7 @@ def single_row_admission(directory, *, provider='local'):
         with RunContext.start(directory/'run',limits=limits) as run,_executor(provider,
                 workers=4,memory_bytes=limits['memory_bytes']):
             data.from_iter(_oversized_row).map(SlowBranch,
-                fn_constructor_kwargs={'directory':str(directory),'name':'forbidden','delay':0}).take_all()
+                fn_constructor_kwargs={'directory':str(directory),'name':'forbidden','delay':0}).take_all(max_rows=1_000_000, max_bytes=1024**3)
     except Exception as exc:
         error={'type':type(exc).__name__,'text':str(exc),'code':getattr(exc,'code',None)}
     facts=_journal(run)
@@ -604,7 +604,7 @@ def state_output_residency(directory, *, provider='local', rejected=False):
             with RunContext.start(directory/'run',limits=limits) as run,_executor(provider,
                     workers=4,memory_bytes=limits['memory_bytes']):
                 rows=data.from_items([{'id':i} for i in range(16)]).map(StateAndOutput,
-                    fn_constructor_kwargs={'directory':str(directory)}).take_all()
+                    fn_constructor_kwargs={'directory':str(directory)}).take_all(max_rows=1_000_000, max_bytes=1024**3)
         except Exception as exc:
             error={'type':type(exc).__name__,'text':str(exc),'code':getattr(exc,'code',None)}
     result={'limits':limits,'error':error,'observed':observed,'journal':_journal(run)}

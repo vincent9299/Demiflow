@@ -137,7 +137,7 @@ def test_late_native_eoi_obtains_final_ack_and_replays_live_result(
                         'checkpoint_rows': 64, 'checkpoint_interval_ms': 100,
                         'max_requests': 1}) as run, data.local_execution(workers=4, worker_mode='thread'):
                     ref = run.ref
-                    assert pipeline().take_all() == expected
+                    assert pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3) == expected
                     commits = run.journal.execution_commits('action-1')
                     assert len(commits) == 2 and all(c['status'] == 'acked' for c in commits)
                     assert [image.cut.final for image in images] == [False, True]
@@ -151,7 +151,7 @@ def test_late_native_eoi_obtains_final_ack_and_replays_live_result(
             # Real registry and workers have been retired. Replay must read the
             # original final receipt without reconstructing the live callable.
             with RunContext.resume(ref) as resumed, data.local_execution(workers=4, worker_mode='thread'):
-                assert pipeline().take_all() == expected
+                assert pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3) == expected
                 assert resumed.journal.execution_commits('action-1') == commits
                 assert len(starts) == 2 and starts[1]._endpoints == {}
                 assert starts[1]._restore_image.commit_id == images[-1].commit_id
@@ -252,7 +252,7 @@ def test_parked_complete_input_replays_without_new_worker_or_commit(
                     'timeout_s': 30, 'checkpoint_rows': 2,
                     'checkpoint_interval_ms': 60000}) as run, data.local_execution(worker_mode='thread'):
                 ref = run.ref
-                assert data.from_items(expected).take_all() == expected
+                assert data.from_items(expected).take_all(max_rows=1_000_000, max_bytes=1024**3) == expected
                 commits = run.journal.execution_commits('action-1')
                 assert len(commits) == 3 and all(c['status'] == 'acked' for c in commits)
                 assert [image.cut.final for image in images] == [False, False, True]
@@ -262,7 +262,7 @@ def test_parked_complete_input_replays_without_new_worker_or_commit(
                 assert not held_eoi and not held_cut
                 raise InterruptedAfterCompletion()
         with RunContext.resume(ref) as resumed, data.local_execution(worker_mode='thread'):
-            assert data.from_items(expected).take_all() == expected
+            assert data.from_items(expected).take_all(max_rows=1_000_000, max_bytes=1024**3) == expected
             assert resumed.journal.execution_commits('action-1') == commits
             assert len(executions) == 2 and executions[1]._endpoints == {}
             assert executions[1]._observed_worker_count == 0

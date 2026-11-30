@@ -23,7 +23,7 @@ def test_typed_passthrough_and_nullable_receipt(tmp_path,empty,output_ref):
             key='id',stage='saved',max_batch=1,when=lambda row:row['keep'],output_ref=output_ref).materialize()
         try:
             assert saved.schema().equals(expected,check_metadata=True)
-            batch=saved.take_batch(10,batch_format='pyarrow')
+            batch=saved.take(10,format='pyarrow')
             assert batch.schema.equals(expected,check_metadata=True)
             result=batch.to_pylist()
             assert [{k:r[k] for k in schema.names} for r in result]==rows

@@ -31,7 +31,7 @@ def test_single_worker_declared_terminal_demand_keeps_typed_result(tmp_path, mon
             if terminal == 'take':
                 assert source.take(1) == table.to_pylist()
             else:
-                assert source.take_batch(1, batch_format='pyarrow').equals(table, check_metadata=True)
+                assert source.take(1, format='pyarrow').equals(table, check_metadata=True)
             cuts = run.journal.execution_commits('action-1')
             assert cuts and all(c['status'] == 'acked' for c in cuts)
             if events:

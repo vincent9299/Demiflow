@@ -37,7 +37,7 @@ def _run_pipeline(root):
     with RunContext.start(root, limits=LIMITS):
         with data.local_execution(workers=1, partitions=1):
             handle = data.from_items(_items()).map_async(double, concurrency=1).materialize()
-            rows = handle.take_all()
+            rows = handle.take_all(max_rows=1_000_000, max_bytes=1024**3)
     return rows
 
 
@@ -66,7 +66,7 @@ def test_workbench_unified_take_and_count_read_back_committed_handle(tmp_path):
             # take is bounded sampling: at most 3 committed rows, order not guaranteed.
             sampled = handle.take(3)
             assert len(sampled) <= 3 and all(row in expected for row in sampled)
-            assert sorted(handle.take_all(), key=lambda r: r["x"]) == expected
+            assert sorted(handle.take_all(max_rows=1_000_000, max_bytes=1024**3), key=lambda r: r["x"]) == expected
     assert _managed_worker_pids(tmp_path / "run")
 
 
@@ -90,8 +90,8 @@ def test_unified_readback_is_single_committed_handle_authority(tmp_path):
             assert receipts and all(fact['status'] == 'acked' for fact in receipts)
             assert sorted(committed.rows(), key=lambda row: row["x"]) == expected
             assert run.journal.execution_commits('action-1') == receipts
-            first = sorted(handle.take_all(), key=lambda r: r["x"])
-            second = sorted(handle.take_all(), key=lambda r: r["x"])
+            first = sorted(handle.take_all(max_rows=1_000_000, max_bytes=1024**3), key=lambda r: r["x"])
+            second = sorted(handle.take_all(max_rows=1_000_000, max_bytes=1024**3), key=lambda r: r["x"])
             assert first == second == expected
     from runtime_v3_owned_crash import process_records
     assert process_records(tmp_path / "run")
@@ -122,7 +122,7 @@ def test_workbench_unified_chain_kill_recovers_acked_prefix_exactly_once(tmp_pat
         with RunContext.start(tmp_path / "run", limits=LIMITS) as run:
             reference = run.ref
             with data.local_execution(workers=1, worker_mode="process", partitions=1):
-                data.from_items(_items(10)).map_async(double, concurrency=1).materialize().take_all()
+                data.from_items(_items(10)).map_async(double, concurrency=1).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert_worker_killed(crash_marker, tmp_path / "run")
     before_processes = process_records(tmp_path / "run")
     assert_released(tmp_path / "run")
@@ -132,7 +132,7 @@ def test_workbench_unified_chain_kill_recovers_acked_prefix_exactly_once(tmp_pat
         assert pre, "no acked prefix survived the worker crash"
         pre_by_id = {f["commit_id"]: f for f in pre}
         with data.local_execution(workers=1, worker_mode="process", partitions=1):
-            rows = data.from_items(_items(10)).map_async(double, concurrency=1).materialize().take_all()
+            rows = data.from_items(_items(10)).map_async(double, concurrency=1).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert sorted(rows, key=lambda r: r["x"]) == expected      # state equality: output
         facts = run2.journal.execution_commits(child)
         sequences = [fact["sequence"] for fact in facts]
@@ -191,7 +191,7 @@ def test_public_default_runs_in_managed_workers(tmp_path):
     expected = [{"x": i * 2} for i in range(12)]
     with RunContext.start(tmp_path / "default", limits=LIMITS):
         with data.local_execution(workers=1, partitions=1):
-            rows = data.from_items(_items(12)).map_async(double, concurrency=1).materialize().take_all()
+            rows = data.from_items(_items(12)).map_async(double, concurrency=1).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(rows, key=lambda r: r["x"]) == expected
     default_pids = _managed_worker_pids(tmp_path / "default")
     assert default_pids and os.getpid() not in default_pids   # default -> unified worker

@@ -308,7 +308,7 @@ def test_real_representative_chain_executes_with_pinned_business_code(tmp_path, 
     root = tmp_path / "run"
     with RunContext.start(root, limits=LIMITS) as run:
         with data.local_execution(workers=1, worker_mode="thread", partitions=1):
-            rows = _pipeline(biz, 8).materialize().take_all()
+            rows = _pipeline(biz, 8).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     by_id = {r["concept_id"]: r for r in rows}
     assert by_id == _expected(slice_rows, {})
     # Real-data fidelity: the real source links/names are preserved end to end.
@@ -340,7 +340,7 @@ def test_real_chain_kill_recovers_per_record_equality(tmp_path, monkeypatch):
         with RunContext.start(root, limits=LIMITS) as run:
             reference = run.ref
             with data.local_execution(workers=1, worker_mode="process", partitions=1):
-                _pipeline(biz, 8, hook).materialize().take_all()
+                _pipeline(biz, 8, hook).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert_worker_killed(marker, root)
     assert_released(root)
     before_processes = process_records(root)
@@ -350,7 +350,7 @@ def test_real_chain_kill_recovers_per_record_equality(tmp_path, monkeypatch):
         assert pre, "no acked prefix survived the worker crash"
         pre_by_id = {f["commit_id"]: f for f in pre}
         with data.local_execution(workers=1, worker_mode="process", partitions=1):
-            rows = _pipeline(biz, 8, hook).materialize().take_all()
+            rows = _pipeline(biz, 8, hook).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
         # Per-record equality: the recovered settlement equals the clean business output.
         assert {r["concept_id"]: r for r in rows} == expected
         facts = run2.journal.execution_commits(child)
@@ -387,7 +387,7 @@ def test_code_edit_after_seal_refuses_resume_then_unedited_recovers(tmp_path, mo
         with RunContext.start(root, limits=LIMITS) as run:
             reference = run.ref
             with data.local_execution(workers=1, worker_mode="process", partitions=1):
-                _pipeline(biz, 8, hook).materialize().take_all()
+                _pipeline(biz, 8, hook).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert_worker_killed(marker, root)
     assert_released(root)
     # Edit the ACTUAL business function on disk (+1 -> +9999) and reload it, so the
@@ -405,7 +405,7 @@ def test_code_edit_after_seal_refuses_resume_then_unedited_recovers(tmp_path, mo
     with pytest.raises(RecoveryContractError):
         with RunContext.resume(reference) as run2:
             with data.local_execution(workers=1, worker_mode="process", partitions=1):
-                _pipeline(biz, 8, hook).materialize().take_all()
+                _pipeline(biz, 8, hook).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     # The unedited-recovery equality contrast is bound by
     # test_real_chain_kill_recovers_per_record_equality (same kill scenario, no edit
     # -> per-record equality + known_completed reuse), so the refusal above is caused
@@ -537,7 +537,7 @@ def test_chain_failure_releases_capacity(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError):
         with RunContext.start(root, limits=LIMITS):
             with data.local_execution(workers=1, worker_mode="thread", partitions=1):
-                _pipeline(biz, 8).materialize().take_all()
+                _pipeline(biz, 8).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert faulted, "the after_prepared fault window did not fire"
     _assert_capacity_released(root)
 
@@ -551,7 +551,7 @@ def test_chain_success_releases_capacity(tmp_path, monkeypatch):
     root = tmp_path / "run"
     with RunContext.start(root, limits=LIMITS):
         with data.local_execution(workers=1, worker_mode="thread", partitions=1):
-            rows = _pipeline(biz, 8).materialize().take_all()
+            rows = _pipeline(biz, 8).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert {r["concept_id"]: r for r in rows} == _expected(slice_rows, {})
     _assert_capacity_released(root)
 
@@ -643,7 +643,7 @@ def test_f7b_helper_only_edit_same_run_resume_refuses(tmp_path, monkeypatch):
         with RunContext.start(root, limits=LIMITS) as run:
             reference = run.ref
             with data.local_execution(workers=1, worker_mode="process", partitions=1):
-                pipeline().materialize().take_all()
+                pipeline().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     # Unedited code runs to the crash point: driver/worker manifests agree (F7-d).
     assert_worker_killed(marker, root)
     assert_released(root)
@@ -652,7 +652,7 @@ def test_f7b_helper_only_edit_same_run_resume_refuses(tmp_path, monkeypatch):
     with pytest.raises((RecoveryContractError, DataflowError), match="code") as excinfo:
         with RunContext.resume(reference):
             with data.local_execution(workers=1, worker_mode="process", partitions=1):
-                pipeline().materialize().take_all()
+                pipeline().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     if isinstance(excinfo.value, DataflowError):
         assert excinfo.value.code == "INVALID_CONTRACT"
         assert "Loaded program code differs from the sealed pin" in str(excinfo.value)
@@ -753,7 +753,7 @@ def test_f8a_chain_load_failure_identifiable_releases_capacity(tmp_path, monkeyp
         with RunContext.start(root, limits=LIMITS):
             with data.local_execution(workers=1, worker_mode="thread", partitions=1):
                 (data.from_items([{"x": i} for i in range(4)])
-                 .map_async(biz.transform, concurrency=1).materialize().take_all())
+                 .map_async(biz.transform, concurrency=1).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert not isinstance(excinfo.value, TimeoutError)
     _assert_capacity_released(root)
 
@@ -797,7 +797,7 @@ def test_f8c_chain_row_error_identifiable_releases_capacity(tmp_path, monkeypatc
         with RunContext.start(root, limits=LIMITS):
             with data.local_execution(workers=1, worker_mode="thread", partitions=1):
                 (data.from_items([{"x": i} for i in range(4)])
-                 .map_async(biz.boom, concurrency=1).materialize().take_all())
+                 .map_async(biz.boom, concurrency=1).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3))
     _assert_capacity_released(root)
 
 
@@ -835,7 +835,7 @@ def test_s4b_real_rows_unavailable_carry_real_sha(tmp_path, monkeypatch):
     root = tmp_path / "run"
     with RunContext.start(root, limits=LIMITS):
         with data.local_execution(workers=1, worker_mode="thread", partitions=1):
-            rows = _pipeline(biz, 8).materialize().take_all()
+            rows = _pipeline(biz, 8).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     by_id = {r["concept_id"]: r for r in rows}
     assert by_id == _expected(slice_rows, {})
     for src in slice_rows:
@@ -864,7 +864,7 @@ def test_s4c_two_row_types_execute_recover_equality(tmp_path, monkeypatch):
         with RunContext.start(root, limits=LIMITS) as run:
             reference = run.ref
             with data.local_execution(workers=1, worker_mode="process", partitions=1):
-                _pipeline_items(biz, mixed, hook).materialize().take_all()
+                _pipeline_items(biz, mixed, hook).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert_worker_killed(marker, root)
     assert_released(root)
     with RunContext.resume(reference) as run2:
@@ -873,7 +873,7 @@ def test_s4c_two_row_types_execute_recover_equality(tmp_path, monkeypatch):
         assert pre, "no acked prefix survived the worker crash"
         pre_by_id = {f["commit_id"]: f for f in pre}
         with data.local_execution(workers=1, worker_mode="process", partitions=1):
-            rows = _pipeline_items(biz, mixed, hook).materialize().take_all()
+            rows = _pipeline_items(biz, mixed, hook).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert {r["concept_id"]: r for r in rows} == expected
         assert {r["status"] for r in rows} == {"ok", "unavailable"}   # both row types
         facts = run2.journal.execution_commits(child)

@@ -153,7 +153,7 @@ def test_physical_cuda_cpu_gpu_cpu_final_ack_and_replay(tmp_path, physical_gpu, 
     with pytest.raises(InterruptedAfterAction):
         with RunContext.start(tmp_path/'run', limits=_limits()) as run, _local():
             ref = run.ref
-            result = _pipeline(selected, evidence).take_all()
+            result = _pipeline(selected, evidence).take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert [row['n'] for row in result] == [0, 1, 2]
             for row in result:
                 assert row['cpu_before'] != row['cuda']['pid'] != row['cpu_after']
@@ -167,7 +167,7 @@ def test_physical_cuda_cpu_gpu_cpu_final_ack_and_replay(tmp_path, physical_gpu, 
         raise AssertionError('final ACK must replay without new CPU/GPU work')
     monkeypatch.setattr(DataflowExecution, '_launch_phase', no_launch)
     with RunContext.resume(ref) as run, _local():
-        assert _pipeline(selected, evidence).take_all() == result
+        assert _pipeline(selected, evidence).take_all(max_rows=1_000_000, max_bytes=1024**3) == result
         assert run.journal.execution_commits('action-1') == commits
     assert _calls(evidence) == original_calls and len(original_calls) == 3
 
@@ -176,7 +176,7 @@ def test_physical_cuda_failure_releases_original_grant(tmp_path, physical_gpu):
     selected, evidence = physical_gpu
     with pytest.raises(Exception, match='owned physical CUDA business failure'):
         with RunContext.start(tmp_path/'run', limits=_limits()), _local():
-            _pipeline(selected, evidence, fail=True).take_all()
+            _pipeline(selected, evidence, fail=True).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert {call['n'] for call in _calls(evidence)} >= {0, 1}
 
 
@@ -224,11 +224,11 @@ def test_physical_cuda_nonfinal_ack_recovery_uses_original_cut(tmp_path, physica
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, '_advance_cut', stop_after_ack)
-                _pipeline(selected, evidence, count=32, pace=True).take_all()
+                _pipeline(selected, evidence, count=32, pace=True).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert saved and 0 < saved[0][1] < 32
     _assert_released(tmp_path, selected, evidence)
     with RunContext.resume(ref) as run, _local():
-        result = _pipeline(selected, evidence, count=32, pace=True).take_all()
+        result = _pipeline(selected, evidence, count=32, pace=True).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert [row['n'] for row in result] == list(range(32))
         commits = run.journal.execution_commits('action-1')
         assert any(entry['commit_id'] == saved[0][0] for entry in commits)

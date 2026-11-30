@@ -26,7 +26,7 @@ def _prepared(tmp_path,*,thread=False,wrong_program_pin=False):
     try:
         with RunContext.start(tmp_path/'run') as run,data.local_execution(workers=3,worker_mode=mode):
             ds=data.from_items([{'i':0},{'i':1}]).map(live,execution='thread') if thread else data.from_items([{'i':0},{'i':1}]).map(_plain)
-            request=make_action_request(ds._executor,ds._source,ds._plan,kind='take_all',arguments={'limit':None})
+            request=make_action_request(ds._executor,ds._source,ds._plan,kind='take_all',arguments={'max_rows': 1_000_000, 'max_bytes': 1024**3})
             policy,bounds=resolve_runtime_policy({'worker_mode':mode},run.limits,provider='local')
             services=make_driver_services(request.action,policy=policy,bounds=bounds)
             second=DataflowExecution(request,services=services)
@@ -112,7 +112,7 @@ def test_first_sealed_plan_for_another_action_is_rejected(tmp_path):
     from demiflow.execution.executors.dataflow_api import make_action_request
     from demiflow.execution.action_driver.services import make_driver_services
     with _prepared(tmp_path) as (run,ds,first,unused,_):
-        request=make_action_request(ds._executor,ds._source,ds._plan,kind='take_all',arguments={'limit':None})
+        request=make_action_request(ds._executor,ds._source,ds._plan,kind='take_all',arguments={'max_rows': 1_000_000, 'max_bytes': 1024**3})
         assert request.action.action_id!='action-1'
         facts=run.journal.source_binding('action-1-dataflow-sealed')
         run.journal.bind_source(run.fence,request.action.action_id+'-dataflow-sealed',facts)
@@ -132,7 +132,7 @@ def test_prepared_files_without_original_cut_still_cannot_resume(tmp_path):
             raise PreparedOnly()
     with pytest.raises(DataflowError,match='No committed cut with journal proof'):
         with RunContext.resume(reference),data.local_execution(worker_mode='process'):
-            data.from_items([{'i':0},{'i':1}]).map(_plain).take_all()
+            data.from_items([{'i':0},{'i':1}]).map(_plain).take_all(max_rows=1_000_000, max_bytes=1024**3)
 
 
 def test_first_sealed_checksum_correct_wrong_program_pin_fails_recomputation(tmp_path):

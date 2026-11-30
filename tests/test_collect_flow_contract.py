@@ -111,7 +111,7 @@ def test_checked_native_collect_calls_use_real_actors(root, monkeypatch, family)
         with local_execution(workers=1, worker_mode='thread', partitions=1, memory_bytes=1024**3):
             with context.bind_context():
                 result = flow.run()
-            row, = result.take_all()
+            row, = result.take_all(max_rows=1_000_000, max_bytes=1024**3)
     if family == 'object':
         assert row['raw'] == raw
     elif family == 'document':

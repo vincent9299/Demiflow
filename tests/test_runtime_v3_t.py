@@ -135,7 +135,6 @@ _TERMINAL_PREFIX = "demiflow.execution.dataflow_terminals."
 _TERMINALS = {
     "take": TerminalDefinition("take", _TERMINAL_PREFIX + "collect_rows", "rows"),
     "take_all": TerminalDefinition("take_all", _TERMINAL_PREFIX + "collect_rows", "rows"),
-    "take_batch": TerminalDefinition("take_batch", _TERMINAL_PREFIX + "collect_rows", "batches"),
     "iter_rows": TerminalDefinition("iter_rows", _TERMINAL_PREFIX + "iterate_rows", "row_iterator"),
     "iter_batches": TerminalDefinition("iter_batches", _TERMINAL_PREFIX + "iterate_batches", "batch_iterator"),
     "count": TerminalDefinition("count", _TERMINAL_PREFIX + "collect_rows", "scalar"),
@@ -148,7 +147,6 @@ _TERMINALS = {
     "write_lance": TerminalDefinition("write_lance", _TERMINAL_PREFIX + "write_result", "write_result"),
     "write_file": TerminalDefinition("write_file", _TERMINAL_PREFIX + "write_result", "write_result"),
     "run_stream": TerminalDefinition("run_stream", _TERMINAL_PREFIX + "iterate_rows", "row_iterator"),
-    "collect_summary": TerminalDefinition("collect_summary", _TERMINAL_PREFIX + "collect_rows", "rows"),
 }
 
 
@@ -429,9 +427,7 @@ def test_t002():
 
     exl = make_execution(records=[make_record(i) for i in range(3)])
     hl = open_handle(exl)
-    with pytest.raises(DataflowError) as ei:
-        terminals.collect_rows(hl, limit=10, bounds=make_bounds(max_output_rows=5))
-    assert ei.value.code == "BUDGET_EXCEEDED"
+    assert len(terminals.collect_rows(hl, limit=10, bounds=make_bounds(max_output_rows=5))) == 3
 
     # bounded take on an infinite queue source terminates and cancels upstream
     exinf = make_execution(infinite=True)
@@ -571,14 +567,7 @@ def test_t007():
     assert ei.value.code == "INVALID_CONTRACT"
     hs.close()
 
-    # collect_summary consumes the bounded execution result, not a guessed value
-    summary = {"count": 4, "min": 0, "max": 3}
-    exc = make_execution(result=TerminalResult(kind="collect_summary", rows=None, scalar=summary,
-                         result_ref=None, write_result=None, complete=True,
-                         completion="source_exhausted"), kind="collect_summary")
-    hc = open_handle(exc)
-    assert terminals.inspect_result(hc, kind="collect_summary") == summary
-    hc.close()
+
 
 
 # --- T008 RuntimeActionHandle.__init__ -------------------------------------

@@ -98,7 +98,7 @@ def test_upstream_continues_before_commit_and_snapshot_is_detached(tmp_path, mon
     monkeypatch.setattr(DataflowExecution, '_start_publication', capture)
     monkeypatch.setattr(CommitCoordinator, '_finish', slow_commit)
     with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 4, 'checkpoint_interval_ms': 60000}):
-        result = data.from_items([{'id': i} for i in range(12)]).map_async(ObservedCounter()).materialize().take_all()
+        result = data.from_items([{'id': i} for i in range(12)]).map_async(ObservedCounter()).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert result == [{'id': i} for i in range(12)]
     assert len(recorded) == 1
 
@@ -115,7 +115,7 @@ async def batch_identity(rows):
 def test_fixed_batch_spans_barriers_without_checkpoint_flush(tmp_path):
     with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 2, 'checkpoint_interval_ms': 60000}) as run:
         result = data.from_items([{'id': i} for i in range(11)]).batch_map(
-            batch_identity, max_batch=3, concurrency=1).materialize().take_all()
+            batch_identity, max_batch=3, concurrency=1).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert result == [{'id': i, 'group': list(range(i//3*3, min(11, i//3*3+3)))} for i in range(11)]
     facts = RunJournal(tmp_path/'run').execution_commits('action-1')
     assert 2 <= len(facts) <= 6
@@ -148,7 +148,7 @@ def test_shared_actor_uses_one_snapshot_at_last_owner(tmp_path, monkeypatch):
     actor = SharedCounter()
     with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 4, 'checkpoint_interval_ms': 60000}):
         result = data.from_items([{'id': i} for i in range(12)]).map_async(actor, concurrency=3).map_async(
-            identity, concurrency=2).map_async(actor, concurrency=2).materialize().take_all()
+            identity, concurrency=2).map_async(actor, concurrency=2).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(traces) >= 2
     for trace in traces:
         hooks = [(o, state) for o, state in trace['states'] if state['mode'] == 'hooks']
@@ -572,11 +572,11 @@ def test_native_inflight_cut_allows_free_slots_past_slow_call(tmp_path, monkeypa
                 with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 2,
                         'checkpoint_interval_ms': 60000, 'max_requests': 12, 'timeout_s': 60}) as run, data.local_execution(workers=4, worker_mode='thread'):
                     reference = run.ref
-                    pipeline().materialize().take_all()
+                    pipeline().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert observed and len(interrupted) == 1
             before = run.journal.execution_commit(interrupted[0])
             with RunContext.resume(reference) as resumed, data.local_execution(workers=4, worker_mode='thread'):
-                result = pipeline().materialize().take_all()
+                result = pipeline().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
                 assert resumed.journal.execution_commit(interrupted[0]) == before
                 assert resumed.journal.budget_consumed('requests') == 12
                 with resumed.journal._connection() as db:
@@ -628,7 +628,7 @@ def test_recovery_rows_are_in_final_checkpoint_and_not_republished(tmp_path, mon
     before = RunJournal(tmp_path/'run').execution_commits('action-1')
     monkeypatch.setattr(protocol, 'fault_point', lambda *args: None)
     with RunContext.resume(reference):
-        rows = data.from_items([]).map_async(RecoveryEmitter()).materialize().take_all()
+        rows = data.from_items([]).map_async(RecoveryEmitter()).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert rows == [{'id': 101}, {'id': 102}]
     assert RunJournal(tmp_path/'run').execution_commits('action-1') == before
 
@@ -653,7 +653,7 @@ def test_aggregate_state_admission_applies_across_alignment_groups(tmp_path):
     # image fits; the pair exceeds the original whole-cut state allowance.
     limits = {'max_state_bytes': 64 * 1024, 'checkpoint_rows': 1}
     with RunContext.start(tmp_path/'single', limits=limits), data.local_execution(workers=4):
-        assert data.from_items([{'id': 1}]).map_async(WideState(40000)).materialize().take_all() == [{'id': 1}]
+        assert data.from_items([{'id': 1}]).map_async(WideState(40000)).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'id': 1}]
     with pytest.raises(DataflowError, match='Aggregate checkpoint state'):
         with RunContext.start(tmp_path/'run', limits=limits), data.local_execution(workers=4):
             data.from_items([{'id': 1}]).map_async(WideState(40000)).map_async(WideState(40000)).materialize()

@@ -90,7 +90,7 @@ def test_prompt_worker_native_journal_and_replay(tmp_path, native_server, asynch
     with pytest.raises(Interrupted):
         with RunContext.start(tmp_path / 'run') as run, data.local_execution():
             ref = run.ref
-            assert pipeline().take_all() == expected
+            assert pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3) == expected
             assert len(native_server) == 2
             assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
             with run.journal._connection() as db:
@@ -98,7 +98,7 @@ def test_prompt_worker_native_journal_and_replay(tmp_path, native_server, asynch
                 assert db.execute("SELECT consumed FROM runtime_budgets WHERE name='requests'").fetchone()[0] == 2
             raise Interrupted()
     with RunContext.resume(ref), data.local_execution():
-        assert pipeline().take_all() == expected
+        assert pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3) == expected
     assert len(native_server) == 2
 
 
@@ -108,7 +108,7 @@ def test_embedding_worker_native_journal(tmp_path, native_server):
     with RunContext.start(tmp_path / 'run') as run, data.local_execution():
         result = data.from_items([{'text': 'a'}, {'text': 'b'}]).map_embeddings(
             model=model, inputs={'text': 'text'}, batch_size=2, concurrency=1,
-            max_requests=1).take_all()
+            max_requests=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert [row['embedding'] for row in result] == [[1., 0., 0.], [1., 0., 0.]]
         assert len(native_server) == 1
         with run.journal._connection() as db:
@@ -124,7 +124,7 @@ def test_prompt_run_budget_is_atomic_before_second_http(tmp_path, native_server)
         with pytest.raises(PromptBudgetExceededError, match='Operator LLM request budget exhausted'):
             data.from_items([{'item': 'a'}, {'item': 'b'}]).map_prompt(
                 'enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'item'},
-                output='answer', max_requests=2).take_all()
+                output='answer', max_requests=2).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(native_server) == 1
         with run.journal._connection() as db:
             assert db.execute('SELECT count(*) FROM calls').fetchone()[0] == 1
@@ -152,10 +152,10 @@ def test_prompt_partial_checkpoint_resume_does_not_resend(tmp_path, native_serve
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, 'pump', interrupt)
-                pipeline().take_all()
+                pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert 0 < len(native_server) < 8
     with RunContext.resume(ref) as run, data.local_execution():
-        assert pipeline().take_all() == [{'item': str(i), 'answer': 'ok'} for i in range(8)]
+        assert pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'item': str(i), 'answer': 'ok'} for i in range(8)]
         with run.journal._connection() as db:
             assert db.execute('SELECT count(*) FROM calls WHERE response_json IS NOT NULL').fetchone()[0] == 8
             assert db.execute("SELECT consumed FROM runtime_budgets WHERE name='requests'").fetchone()[0] == 8
@@ -173,7 +173,7 @@ def test_unknown_model_request_blocks_resume_before_new_http(tmp_path, native_se
     with pytest.raises(DataflowError):
         with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 1}) as run, data.local_execution():
             ref = run.ref
-            pipeline().take_all()
+            pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(native_server) == 2
 
 
@@ -186,7 +186,7 @@ def test_unknown_model_request_blocks_resume_before_new_http(tmp_path, native_se
         assert db.execute("SELECT consumed FROM runtime_budgets WHERE name='requests'").fetchone()[0] == 2
     with pytest.raises(UncertainPromptCall):
         with RunContext.resume(ref), data.local_execution():
-            pipeline().take_all()
+            pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(native_server) == 2
 
 
@@ -194,7 +194,7 @@ def test_shared_union_preserves_native_invocation_multiplicity(tmp_path, native_
     with RunContext.start(tmp_path / 'run') as run, data.local_execution():
         shared = data.from_items([{'item': 'a'}])
         result = shared.union(shared).map_prompt('enrich', config=parse_prompt_pack(PACK),
-            inputs={'payload': 'item'}, output='answer', max_requests=2).take_all()
+            inputs={'payload': 'item'}, output='answer', max_requests=2).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert result == [{'item': 'a', 'answer': 'ok'}, {'item': 'a', 'answer': 'ok'}]
         assert len(native_server) == 2
         with run.journal._connection() as db:
@@ -206,7 +206,7 @@ def test_native_prompt_requests_overlap_with_one_budget_authority(tmp_path, nati
     with RunContext.start(tmp_path / 'concurrent', limits={'max_requests': 6}) as run, data.local_execution():
         rows = data.from_items([{'item': str(i)} for i in range(6)]).map_prompt_async(
             'enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'item'},
-            output='answer', max_requests=6, concurrency=3).take_all()
+            output='answer', max_requests=6, concurrency=3).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(rows) == 6 and sorted(r['item'] for r in rows) == [str(i) for i in range(6)]
         assert run.journal.budget_consumed('requests') == 6
     assert len(native_server) == 6
@@ -223,7 +223,7 @@ def test_native_agent_final_turn_runs_in_same_journal(tmp_path, native_server):
             inputs={'payload': 'item'}, output='answer')
         with pytest.raises(ValueError, match='copies differ'):
             prompt_facts(ds._stages[-1])
-        rows = ds.take_all()
+        rows = ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows == [{'item': 'one', 'answer': 'agent-ok'}]
         assert run.journal.budget_consumed('requests') == 1
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'

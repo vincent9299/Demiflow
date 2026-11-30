@@ -53,7 +53,6 @@ _SOURCES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
 _TERMINALS_TABLE: tuple[tuple[str, str, str], ...] = (
     ("take", _TERMINALS + "collect_rows", "rows"),
     ("take_all", _TERMINALS + "collect_rows", "rows"),
-    ("take_batch", _TERMINALS + "collect_rows", "batches"),
     ("iter_rows", _TERMINALS + "iterate_rows", "row_iterator"),
     ("iter_batches", _TERMINALS + "iterate_batches", "batch_iterator"),
     ("count", _TERMINALS + "collect_rows", "scalar"),
@@ -66,7 +65,6 @@ _TERMINALS_TABLE: tuple[tuple[str, str, str], ...] = (
     ("write_lance", _TERMINALS + "write_result", "write_result"),
     ("write_file", _TERMINALS + "write_result", "write_result"),
     ("run_stream", _TERMINALS + "iterate_rows", "row_iterator"),
-    ("collect_summary", _TERMINALS + "collect_rows", "rows"),
 )
 
 

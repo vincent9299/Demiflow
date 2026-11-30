@@ -108,7 +108,7 @@ def test_real_wide_materialized_model_reuses_its_original_ack(tmp_path, server):
     def execute():
         return data.from_items([{'id': 1, 'payload': payload}]).map_prompt_async(
             'enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'id'}, output='answer',
-            concurrency=1, queue_depth=1, max_requests=1).materialize().take_all()
+            concurrency=1, queue_depth=1, max_requests=1).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     expected = [{'id': 1, 'payload': payload, 'answer': 'ok'}]
     with pytest.raises(RuntimeError, match='controlled interruption after action ACK'):
         with RunContext.start(tmp_path / 'run') as run:

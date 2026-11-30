@@ -64,7 +64,7 @@ def test_actor_ownership_without_policy_attributes(data, form, start_failure, tm
         with pytest.raises(ValueError, match="start failed"):
             ds.materialize()
     else:
-        rows = ds.materialize().take_all()
+        rows = ds.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows == [{"x": 2 if form == "class" else 3}]
         assert recorded().count("stop") == 1
     assert recorded().count("construct") == recorded().count("start") == recorded().count("close") == 1
@@ -105,7 +105,7 @@ def test_async_none_list_and_business_miss_preserve_native_semantics(data):
     row_type = {**scalar("record"), "fields": {"x": field(scalar("int"))}}
     returns = union_type(row_type, {**scalar("list"), "item": row_type}, scalar("none"))
     ds = _checked(data.from_items([{"x": i} for i in range(3)]).map_async(expand, catch=(ValueError,)), returns)
-    assert ds.materialize().take_all() == [{"x": 2}, {"x": 12}]
+    assert ds.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{"x": 2}, {"x": 12}]
 
 
 def test_materialize_consumer_does_not_append_business_operator(data, monkeypatch):
@@ -124,5 +124,5 @@ def test_materialize_consumer_does_not_append_business_operator(data, monkeypatc
         return result
 
     monkeypatch.setattr(DataflowExecution, 'prepare', prepare)
-    assert ds.materialize().take_all() == [{"x": 1}]
+    assert ds.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{"x": 1}]
     assert observed == [(['AsyncMapOp'], ['materialize'])]

@@ -23,8 +23,8 @@ def test_explicit_identity_migration_rebinds_checkpoint(tmp_path):
             lambda row: {'value': row['value'] + 1}).write_lance(
                 str(tmp_path / 'v2.lance'), mode='create', return_receipt=True)
     assert migrated.ref.run_id != reference.run_id
-    assert data.read_lance(str(tmp_path / 'v2.lance'), version=result.committed_version).take_all() == [{'value': 2}]
-    assert data.read_lance(str(old), version=receipt.committed_version).take_all() == [{'value': 1}]
+    assert data.read_lance(str(tmp_path / 'v2.lance'), version=result.committed_version).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'value': 2}]
+    assert data.read_lance(str(old), version=receipt.committed_version).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'value': 1}]
     assert journal.recovery_identity() == identity
     assert journal.execution_commits('action-1') == history
     assert not (tmp_path / 'checkpoint.json').exists()

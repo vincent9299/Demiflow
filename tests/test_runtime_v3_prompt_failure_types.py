@@ -35,7 +35,7 @@ def test_provider_http_error_reaches_the_caller_as_a_prompt_error_without_retry(
     server['status'] = 503
     api = DataAPI()
     with pytest.raises(PromptResponseContractError, match='HTTP 503; full response saved'):
-        prompt_node(api, method).take_all()
+        prompt_node(api, method).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(server['requests']) == 1
     assert api.prompt_usage()['provider_requests_failed'] == 1
 
@@ -44,5 +44,5 @@ def test_provider_http_error_reaches_the_caller_as_a_prompt_error_without_retry(
 def test_missing_provider_environment_reaches_the_caller_as_provider_unavailable(server, monkeypatch, method):
     monkeypatch.delenv('TEST_PROMPT_URL')
     with pytest.raises(PromptProviderUnavailableError, match='TEST_PROMPT_URL'):
-        prompt_node(DataAPI(), method).take_all()
+        prompt_node(DataAPI(), method).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert not server['requests']

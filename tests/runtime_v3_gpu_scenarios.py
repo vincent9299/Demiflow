@@ -210,7 +210,7 @@ def _execute(root, provider):
                         ResidentModel,fn_constructor_args=[str(events),provider],execution='thread',
                         concurrency=1,queue_depth=1,callable_scope='stage',backend_options={'ray':{
                             'worker_resources':{'gpu':1,'memory_bytes':2*1024**3}}}).map_async(
-                                _io,concurrency=1,queue_depth=1).take_all()
+                                _io,concurrency=1,queue_depth=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
                     commits = run.journal.execution_commits('action-1')
                 finally:
                     complete.set(); (events/'release').touch(); thread.join(47)

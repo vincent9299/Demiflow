@@ -82,7 +82,7 @@ def test_business_rejection_retains_raw_settlement(channel,tmp_path):
         seed(channel,tmp_path,url)
         worker(channel,tmp_path/'objects',transform=lambda ds:ds.map(reject_business))
         snapshot=channel.snapshot('p')
-        row,=data.read_queue_records(channel.config,pool='p',through=snapshot,results=True).take_all()
+        row,=data.read_queue_records(channel.config,pool='p',through=snapshot,results=True).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert row['accepted'] is False and row['result']['status']=='ok' and channel.state('p')['queue_drained']
 
 
@@ -104,7 +104,7 @@ def test_shared_prepared_recovery_at_another_mount_root(channel,tmp_path,monkeyp
         monkeypatch.setattr(commits,'fault_point',lambda *_:None)
         worker(channel,new,shared=True)
         assert calls['/file']==1 and channel.state('p')['queue_drained']
-        assert len(data.read_queue_records(channel.config,pool='p',through=channel.snapshot('p'),results=True).take_all())==1
+        assert len(data.read_queue_records(channel.config,pool='p',through=channel.snapshot('p'),results=True).take_all(max_rows=1_000_000, max_bytes=1024**3))==1
 
 
 def test_source_stop_during_final_artifact_inspection_does_not_ack(channel,tmp_path,monkeypatch):

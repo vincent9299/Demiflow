@@ -183,7 +183,7 @@ def test_a_wait_longer_than_a_second_admits_as_soon_as_capacity_returns(tmp_path
         freed.append(time.monotonic())
     threading.Timer(1.6, free).start()
     with RunContext.start(tmp_path / 'run'), data.local_execution():
-        assert data.from_items([{'x': 1}]).map(lambda row: {'x': row['x'] + 1}).take_all() == [{'x': 2}]
+        assert data.from_items([{'x': 1}]).map(lambda row: {'x': row['x'] + 1}).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'x': 2}]
     assert freed and time.monotonic() - freed[0] < 5
     assert pool.snapshot()['charged'] == {'cpu_millis': 0, 'memory_bytes': 0}
 
@@ -423,7 +423,7 @@ def test_an_admission_timeout_says_who_holds_the_domain(tmp_path, monkeypatch):
         action, policy=replace(policy, control_timeout_ms=300), bounds=bounds))
     with pytest.raises(DataflowError) as error:
         with RunContext.start(tmp_path / 'run'), data.local_execution():
-            data.from_items([{'x': 1}]).map(lambda row: row).take_all()
+            data.from_items([{'x': 1}]).map(lambda row: row).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert error.value.code == 'CAPACITY_PENDING'
     assert str(error.value).startswith('CAPACITY_PENDING: Worker admission deadline exceeded before business activation: ')
     assert 'capacity_holders running=1/3000m orphaned=0/0m unknown=0/0m' in str(error.value)

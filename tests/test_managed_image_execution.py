@@ -500,7 +500,7 @@ def test_known_inflight_model_response_crosses_barrier_and_recovers_once(tmp_pat
     monkeypatch.setattr(protocol, 'fault_point', lambda *args: None)
     monkeypatch.setattr(DataflowExecution, 'pump', pump)
     with RunContext.resume(reference):
-        rows = native_dataset(tmp_path/'assets', fixture_http, 12, concurrency=2).materialize().take_all()
+        rows = native_dataset(tmp_path/'assets', fixture_http, 12, concurrency=2).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(row['id'] for row in rows) == list(range(12))
     assert all(row.get('error') is None for row in rows), [(r['id'], r.get('error')) for r in rows]
     assert len(fixture_http['requests']) == 12

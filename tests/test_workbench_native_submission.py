@@ -351,7 +351,7 @@ def test_project_dependency_bootstrap_reaches_real_local_stage_process(tmp_path,
         from stage_dependency_fixture.callback import enrich
         assert 'stage_dependency_fixture.later' not in sys.modules
         with data.local_execution(worker_mode='process', workers=1, partitions=1):
-            rows = data.from_items([{'x': 3}]).map(enrich).take_all()
+            rows = data.from_items([{'x': 3}]).map(enrich).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows[0]['x'] == 10 and rows[0]['pid'] != os.getpid()
     finally:
         for name in modules:

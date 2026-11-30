@@ -23,7 +23,7 @@ def _recover(tmp_path, monkeypatch, *, concurrency, count):
     holders = []
     def execute():
         return data.from_items(items).batch_map(batch_identity,
-            max_batch=3, concurrency=concurrency).materialize().take_all()
+            max_batch=3, concurrency=concurrency).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     with crash_with_remainder(monkeypatch, holders, kind='BatchMapOp',
             pending=lambda image: bool(image['batch'])) as fired:
         with pytest.raises(RuntimeError, match='crash after publication'):

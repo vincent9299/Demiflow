@@ -23,7 +23,7 @@ def predicate(row):
 def prompt_capture(**kwargs):
     return capture_pipeline(lambda: data.from_items([{'item': 'x', 'which': 'first'}]).map_prompt_async(
         'enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'item'}, output='answer',
-        max_requests=2, when=predicate, **kwargs).take_all(), {})
+        max_requests=2, when=predicate, **kwargs).take_all(max_rows=1_000_000, max_bytes=1024**3), {})
 
 
 @pytest.mark.parametrize('routed', [False, True])
@@ -111,7 +111,7 @@ def test_sdk_sequence_inputs_and_multiple_outputs_keep_ui_metadata(no_execution)
         'required': ['a', 'b'], 'additionalProperties': False}
     captured = capture_pipeline(lambda: data.from_items([{'payload': 'x'}]).map_prompt(
         'enrich', config=parse_prompt_pack(json.dumps(raw)), inputs=['payload'],
-        outputs={'a': 'left', 'b': 'right'}).take_all(), {})
+        outputs={'a': 'left', 'b': 'right'}).take_all(max_rows=1_000_000, max_bytes=1024**3), {})
     declaration = next(d for d in captured.compiled.declarations if d.callable_spec is not None)
     item = program_prompt_materials(declaration).prompts[0]
     assert item.inputs == {'payload': 'payload'} and item.outputs == {'a': 'left', 'b': 'right'}

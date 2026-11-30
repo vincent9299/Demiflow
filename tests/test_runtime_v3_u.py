@@ -201,7 +201,7 @@ def test_u002(monkeypatch, tmp_path):
         assert mixed._executor is a._executor
         # Leave the facade recording double and execute the actual Local engine.
         monkeypatch.undo()
-        assert mixed.take_all() == [{"x": 1}, {"x": 3}]
+        assert mixed.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{"x": 1}, {"x": 3}]
         with pytest.raises((TypeError, AttributeError)):
             a.union(object())
 
@@ -622,42 +622,43 @@ def test_u035():
 def test_u036(monkeypatch):
     _bind()
     RECORD.results["take_all"] = [{"x": 1}, {"x": 2}]
-    assert _ds([{"x": 1}, {"x": 2}]).take_all() == [{"x": 1}, {"x": 2}]
+    assert _ds([{"x": 1}, {"x": 2}]).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{"x": 1}, {"x": 2}]
     assert RECORD.request_kinds() == ["take_all"]
-    assert RECORD.last_request().arguments == {"limit": None}
+    assert RECORD.last_request().arguments == {"max_rows": 1_000_000, "max_bytes": 1024**3}
     # The unified terminal owns bounded collection and the overflow probe.
     # This gate proves forwarding; real overflow and exact-limit capacity are
     # exercised by test_runtime_v3_terminal_collection with actual workers.
     RECORD.reset()
     RECORD.results["take_all"] = [{"x": 1}, {"x": 2}]
-    assert _ds([{"x": 1}, {"x": 2}]).take_all(limit=2) == [{"x": 1}, {"x": 2}]
+    assert _ds([{"x": 1}, {"x": 2}]).take_all(max_rows=2, max_bytes=1024**3) == [{"x": 1}, {"x": 2}]
     assert RECORD.request_kinds() == ["take_all"]
-    assert RECORD.last_request().arguments == {"limit": 2}
+    assert RECORD.last_request().arguments == {"max_rows": 2, "max_bytes": 1024**3}
     from demiflow.execution.executors import dataflow_api
     overflow = ValueError("Dataset contains more than the take_all limit of 2 rows")
     def reject(request):
         assert request.kind == "take_all"
-        assert request.arguments == {"limit": 2}
+        assert request.arguments == {"max_rows": 2, "max_bytes": 1024**3}
         raise overflow
     monkeypatch.setattr(dataflow_api, "run_dataset_action", reject)
     with pytest.raises(ValueError, match="more than the take_all limit"):
-        _ds([{"x": 1}, {"x": 2}, {"x": 3}]).take_all(limit=2)
-    assert RECORD.last_request().arguments == {"limit": 2}
-    with pytest.raises(ValueError, match="take_all limit must be non-negative"):
-        _ds().take_all(limit=-1)
+        _ds([{"x": 1}, {"x": 2}, {"x": 3}]).take_all(max_rows=2, max_bytes=1024**3)
+    assert RECORD.last_request().arguments == {"max_rows": 2, "max_bytes": 1024**3}
+    with pytest.raises(ValueError, match="take_all max_rows must be a non-negative integer"):
+        _ds().take_all(max_rows=-1, max_bytes=1024**3)
 
 
 # ---------------------------------------------------------------------------
-# U037 take_batch
+# U037 formatted take
 # ---------------------------------------------------------------------------
 def test_u037():
     _bind()
-    RECORD.results["take_batch"] = [{"x": 1}]
-    _ds().take_batch(1, batch_format="pandas")
-    assert RECORD.request_kinds() == ["take_batch"]
-    assert RECORD.last_request().arguments["batch_size"] == 1
+    RECORD.results["take"] = [{"x": 1}]
+    _ds().take(1, format="pandas")
+    assert RECORD.request_kinds() == ["take"]
+    assert RECORD.last_request().arguments["limit"] == 1
+    assert RECORD.last_request().arguments["format"] == "pandas"
     with pytest.raises(ValueError):
-        _ds().take_batch(0, batch_format="pandas")
+        _ds().take(-1, format="pandas")
 
 
 # ---------------------------------------------------------------------------
@@ -776,18 +777,14 @@ def test_u047():
 
 
 # ---------------------------------------------------------------------------
-# U048 collect_summary
+# U048 bounded result forwarding
 # ---------------------------------------------------------------------------
 def test_u048():
     _bind()
-    RECORD.results["iter_rows"] = [{"x": 1}]
-    assert _ds().collect_summary(max_rows=10) == [{"x": 1}]
-    assert RECORD.request_kinds() == ["iter_rows"]
-    # Bounded: overflow fails, never truncates.
-    RECORD.reset()
-    RECORD.results["iter_rows"] = [{"x": 1}, {"x": 2}]
-    with pytest.raises(ValueError, match="row budget exceeded"):
-        _ds().collect_summary(max_rows=1)
+    RECORD.results["take_all"] = [{"x": 1}]
+    assert _ds().take_all(max_rows=10, max_bytes=65536) == [{"x": 1}]
+    assert RECORD.request_kinds() == ["take_all"]
+    assert RECORD.last_request().arguments == {"max_rows": 10, "max_bytes": 65536}
 
 
 # ---------------------------------------------------------------------------

@@ -18,7 +18,7 @@ def test_materialized_release_after_scope_preserves_other_owner_and_history(tmp_
         commits = run.journal.execution_commits('action-1')
         for ref in refs:
             handle._store.retain(ref, owner='other-owner')
-    assert materialized.take_all() == [{'v': 1}, {'v': 2}]
+    assert materialized.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'v': 1}, {'v': 2}]
     # A regular stale worker/driver mutation remains fenced.
     with pytest.raises(ExecutionConflict):
         handle._store.release(refs[0], owner='other-owner')
@@ -30,7 +30,7 @@ def test_materialized_release_after_scope_preserves_other_owner_and_history(tmp_
         assert handle._store.inspect(ref)
     assert run.journal.execution_commits('action-1') == commits
     with pytest.raises(RuntimeError, match='released'):
-        materialized.take_all()
+        materialized.take_all(max_rows=1_000_000, max_bytes=1024**3)
 
 
 def test_release_requires_original_pin_and_unknown_reply_remains_retryable(tmp_path, monkeypatch):

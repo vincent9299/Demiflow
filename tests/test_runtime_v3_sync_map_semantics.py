@@ -42,7 +42,7 @@ class ObservedSyncActor:
 def test_empty_and_filtered_class_never_constructs(tmp_path, rows, scope):
     with RunContext.start(tmp_path / 'run') as run, data.local_execution():
         actual = data.from_items(rows).filter(lambda row: False).map(NeverConstruct,
-            concurrency=3, callable_scope=scope, execution='thread').take_all()
+            concurrency=3, callable_scope=scope, execution='thread').take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert actual == []
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
 
@@ -52,7 +52,7 @@ def test_worker_factory_constructs_only_invoked_slot(tmp_path, worker_mode):
     path = tmp_path / 'events'
     with RunContext.start(tmp_path / 'run') as run, data.local_execution(worker_mode=worker_mode):
         actual = data.from_items([{'i': 1}]).map(ObservedSyncActor,
-            fn_constructor_args=[str(path)], callable_scope='worker', execution='thread', concurrency=3).take_all()
+            fn_constructor_args=[str(path)], callable_scope='worker', execution='thread', concurrency=3).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert actual == [{'i': 1, 'count': 1}]
     observed = events(path)
     assert [item['event'] for item in observed] == ['construct', 'start', 'call', 'stop', 'close']
@@ -67,7 +67,7 @@ def test_existing_instance_empty_action_still_starts_and_closes(tmp_path):
     path = tmp_path / 'events'
     actor = ObservedSyncActor(path)
     with data.local_execution():
-        assert data.from_items([]).map(actor).take_all() == []
+        assert data.from_items([]).map(actor).take_all(max_rows=1_000_000, max_bytes=1024**3) == []
     observed = events(path)
     assert [item['event'] for item in observed] == ['construct', 'start', 'stop', 'close']
     assert observed[0]['pid'] == os.getpid()
@@ -86,7 +86,7 @@ def test_sync_map_hidden_awaitable_is_rejected_without_running_it(tmp_path, exec
         options.update(inputs={'value': 'i'}, output='answer')
     with pytest.raises(TypeError, match='awaitable'):
         with data.local_execution():
-            data.from_items([{'i': 1}]).map(lambda value: hidden(value), **options).take_all()
+            data.from_items([{'i': 1}]).map(lambda value: hidden(value), **options).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert not path.exists()
 
 
@@ -110,9 +110,9 @@ def test_callback_cancel_preserves_exception_closes_actor_and_does_not_commit(tm
         with RunContext.start(tmp_path / 'run') as run, data.local_execution():
             ds = data.from_items([{'i': 1}])
             if async_callback:
-                ds.map_async(Cancel(), execution=execution, catch=(Exception,)).take_all()
+                ds.map_async(Cancel(), execution=execution, catch=(Exception,)).take_all(max_rows=1_000_000, max_bytes=1024**3)
             else:
-                ds.map(Cancel, execution=execution, catch=(Exception,)).take_all()
+                ds.map(Cancel, execution=execution, catch=(Exception,)).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert [item['event'] for item in events(path)] == ['close']
     assert not run.journal.execution_commits('action-1')
 
@@ -129,7 +129,7 @@ def test_thread_callback_returning_an_awaitable_is_rejected_closes_actor_and_doe
             emit(path, 'close')
     with pytest.raises(TypeError, match='awaitable'):
         with RunContext.start(tmp_path / 'run') as run, data.local_execution():
-            data.from_items([{'i': 1}]).map_async(Hidden(), execution='thread').take_all()
+            data.from_items([{'i': 1}]).map_async(Hidden(), execution='thread').take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert [item['event'] for item in events(path)] == ['close']
     assert not run.journal.execution_commits('action-1')
 

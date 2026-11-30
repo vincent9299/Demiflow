@@ -39,7 +39,7 @@ def test_real_nested_recorders_observe_one_action_once_each(tmp_path):
     with RunContext.start(tmp_path/'run') as run, data.local_execution():
         with support._ExecuteActionRecorder() as outer:
             with support._ExecuteActionRecorder() as inner:
-                assert data.from_items([{'n':1},{'n':2}]).take_all()==[{'n':1},{'n':2}]
+                assert data.from_items([{'n':1},{'n':2}]).take_all(max_rows=1_000_000, max_bytes=1024**3)==[{'n':1},{'n':2}]
         assert len(outer.calls)==len(inner.calls)==1
         assert outer.calls==inner.calls
         assert len(support._merge_execution_observations(outer.calls,inner.calls))==1
@@ -75,7 +75,7 @@ def test_fixture_preserves_both_observers_but_counts_one_real_action(runtime_v3_
     from demiflow import data
     def one_real_case(fx,fault):
         with support._ExecuteActionRecorder() as recorder:
-            rows=data.from_items([{'n':3}]).take_all()
+            rows=data.from_items([{'n':3}]).take_all(max_rows=1_000_000, max_bytes=1024**3)
         return {'rows':rows,'child_execute_action_calls':list(recorder.calls)}
     # One real public call under the original fixture's RunContext, blockers,
     # tree binding and resource cleanup; only the scenario length is narrowed.

@@ -87,7 +87,7 @@ def test_typed_chain_preserves_duplicates_null_missing_order_and_nested_values(t
     c = read(source, tmp_path/'c', more)
     expected = _oracle_join(_oracle_join(left, right, ['k'], ['k'], how), more, ['k'], ['k'], 'left')
     rows = a.join(b, on='k', how=how).join(c, on='k', how='left')
-    assert_same_rows(rows.take_all(), expected)
+    assert_same_rows(rows.take_all(max_rows=1_000_000, max_bytes=1024**3), expected)
     graph, _, _ = sealed_plan(rows)
     kinds = [node.kernel.kind for node in graph.nodes]
     assert kinds.count('join') == 2
@@ -100,7 +100,7 @@ def test_self_join_and_pinned_versions(tmp_path):
     a = read(source, tmp_path/'a', values)
     lance.write_dataset(pa.table({'k':[99],'v':['new']}), str(tmp_path/'a'), mode='overwrite')
     result = a.join(a, on='k')
-    assert_same_rows(result.take_all(), _oracle_join(values, values, ['k'], ['k'], 'inner'))
+    assert_same_rows(result.take_all(max_rows=1_000_000, max_bytes=1024**3), _oracle_join(values, values, ['k'], ['k'], 'inner'))
 
 
 def test_compacted_and_deleted_lance_rows_keep_scanner_order(tmp_path):
@@ -114,7 +114,7 @@ def test_compacted_and_deleted_lance_rows_keep_scanner_order(tmp_path):
     source = api(tmp_path)
     right = read(source, tmp_path/'right', [{'k':1,'tag':'a'}, {'k':1,'tag':'b'}])
     rows = source.read_lance(str(path),version=ds.version).join(right,on='k')
-    assert_same_rows(rows.take_all(), _oracle_join(expected,[{'k':1,'tag':'a'},{'k':1,'tag':'b'}],['k'],['k'],'inner'))
+    assert_same_rows(rows.take_all(max_rows=1_000_000, max_bytes=1024**3), _oracle_join(expected,[{'k':1,'tag':'a'},{'k':1,'tag':'b'}],['k'],['k'],'inner'))
 
 
 def test_unsupported_typed_key_preserves_original_codec_error(tmp_path):
@@ -123,9 +123,9 @@ def test_unsupported_typed_key_preserves_original_codec_error(tmp_path):
     a = read(source, tmp_path/'a', [{'a':date(2026,1,1)}])
     b = read(source, tmp_path/'b', [{'b':date(2026,1,1)}])
     with pytest.raises(TypeError, match='JSON serializable'):
-        a.join(b, on='a', right_on='b').take_all()
+        a.join(b, on='a', right_on='b').take_all(max_rows=1_000_000, max_bytes=1024**3)
     with pytest.raises(TypeError, match='JSON serializable'):
-        a.reduce_by_key('a', lambda _, row: row).take_all()
+        a.reduce_by_key('a', lambda _, row: row).take_all(max_rows=1_000_000, max_bytes=1024**3)
 
 
 def test_thread_callbacks_keep_requested_process_context(tmp_path):
@@ -154,7 +154,7 @@ def test_plain_join_does_not_add_global_order_or_replay_callbacks(tmp_path,monke
     result=a.join(b,on='k',how='left').map(observe)
     expected=[{'k':1,'v':'b'},{'k':2,'v':'a','r':1},{'k':2,'v':'a','r':2},
               {'k':2,'v':'c','r':1},{'k':2,'v':'c','r':2}]
-    actual = result.take_all()
+    actual = result.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert_same_rows(actual, expected)
     assert [(e['k'], e['r']) for e in events(calls)] == [(r['k'], r.get('r')) for r in actual]
     observed = events(queries)
@@ -168,15 +168,15 @@ def test_missing_projection_and_collision_only_on_matched_rows(tmp_path):
     source = api(tmp_path)
     a = read(source, tmp_path/'a', [{'k':1,'v':'a','v_right':'occupied'}])
     b = read(source, tmp_path/'b', [{'k':2,'v':'b'}])
-    assert a.join(b,on='k',how='left').take_all()==[{'k':1,'v':'a','v_right':'occupied'}]
+    assert a.join(b,on='k',how='left').take_all(max_rows=1_000_000, max_bytes=1024**3)==[{'k':1,'v':'a','v_right':'occupied'}]
     with pytest.raises(KeyError):
-        a.join(b.rename_columns({'v':'absent'}),on='k',how='left').select_columns(['absent']).take_all()
+        a.join(b.rename_columns({'v':'absent'}),on='k',how='left').select_columns(['absent']).take_all(max_rows=1_000_000, max_bytes=1024**3)
     with pytest.raises(ValueError,match='collision'):
-        a.join(a.select_columns(['k','v']),on='k').take_all()
+        a.join(a.select_columns(['k','v']),on='k').take_all(max_rows=1_000_000, max_bytes=1024**3)
     missing=a.join(b.rename_columns({'v':'next_key'}),on='k',how='left')
     c=read(source,tmp_path/'c',[{'next_key':'b'}])
     with pytest.raises(KeyError,match='next_key'):
-        missing.join(c,on='next_key').take_all()
+        missing.join(c,on='next_key').take_all(max_rows=1_000_000, max_bytes=1024**3)
 
 
 @pytest.mark.parametrize('opaque', [False, True])
@@ -199,7 +199,7 @@ def test_large_join_chain_checkpoint_preserves_multiplicity_and_field_presence(t
         emit(calls, 'call', value=row['v'])
         return row
     rows = rows.map(observe)
-    actual = rows.take_all()
+    actual = rows.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert_same_rows(actual, expected)
     assert [e['value'] for e in events(calls)] == [r['v'] for r in actual]
     graph, physical, _ = sealed_plan(rows)
@@ -217,7 +217,7 @@ def test_udf_boundary_runs_once_and_resorts_changed_keys(tmp_path):
     a = read(source,tmp_path/'a',[{'k':1,'v':'a'},{'k':2,'v':'b'}])
     b = read(source,tmp_path/'b',[{'k':1},{'k':2}])
     out = a.join(b,on='k').map(change).reduce_by_key('k',lambda s,r:r)
-    assert out.take_all()==[{'k':1,'v':'b'},{'k':2,'v':'a'}]
+    assert out.take_all(max_rows=1_000_000, max_bytes=1024**3)==[{'k':1,'v':'b'},{'k':2,'v':'a'}]
     assert sorted(e['value'] for e in events(calls)) == [1,2]
     graph, _, _ = sealed_plan(out)
     kinds = [node.kernel.kind for node in graph.nodes]
@@ -265,10 +265,10 @@ def test_typed_writer_avoids_row_decoding_and_preserves_nested_nulls(tmp_path, m
 def test_empty_inputs_and_opaque_python_types_keep_original_semantics(tmp_path):
     from datetime import datetime
     source=api(tmp_path)
-    assert source.from_items([]).join(source.from_items([]),on='unknown').take_all()==[]
+    assert source.from_items([]).join(source.from_items([]),on='unknown').take_all(max_rows=1_000_000, max_bytes=1024**3)==[]
     a=[{'k':v,'payload':(datetime(2026,1,1),b'\x00',{'x'})} for v in [1,1.0,True,None,{'a':2},['nested']]]
     b=[{'k':v,'r':'matched'} for v in [1,True,None,{'a':2},['nested']]]
-    assert_same_rows(source.from_items(a).join(source.from_items(b),on='k',how='left').take_all(), _oracle_join(a,b,['k'],['k'],'left'))
+    assert_same_rows(source.from_items(a).join(source.from_items(b),on='k',how='left').take_all(max_rows=1_000_000, max_bytes=1024**3), _oracle_join(a,b,['k'],['k'],'left'))
 
 
 def test_partition_callbacks_preserve_task_state_and_failure_before_commit(tmp_path):
@@ -337,7 +337,7 @@ def test_large_group_orders_only_keys_and_preserves_sequential_reducer(tmp_path,
                   max_row_bytes=65536, max_batch_bytes=256 * 1024,
                   max_state_bytes=2 * 1024**2, timeout_s=120)
     with RunContext.start(tmp_path / 'run', limits=limits) as run:
-        assert result.take_all() == [dict(k=k, n=len(range(k,count,3)),
+        assert result.take_all(max_rows=1_000_000, max_bytes=1024**3) == [dict(k=k, n=len(range(k,count,3)),
             total=sum(range(k,count,3)), first=k, last=list(range(k,count,3))[-1]) for k in range(3)]
         _, physical, journal = sealed_plan(result)
         assert physical.bounds.max_resident_bytes == limits['memory_bytes']
@@ -371,7 +371,7 @@ def test_narrow_group_batches_are_not_shrunk_by_an_unrelated_wide_input(tmp_path
     wide_query = source.from_items(wide).join(
         source.from_items([{'k': k} for k in range(4)]), on='k').map(lambda row: row)
     result = wide_query.join(grouped, on='k')
-    assert_same_rows(result.take_all(), [
+    assert_same_rows(result.take_all(max_rows=1_000_000, max_bytes=1024**3), [
         {**row, 'n': 1000, 'last': 3996+row['k']} for row in wide])
     graph, physical, journal = sealed_plan(result)
     assert [node.kernel.kind for node in graph.nodes].count('reduce') == 1

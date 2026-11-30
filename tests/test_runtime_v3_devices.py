@@ -26,7 +26,7 @@ def visible(row):
 def test_real_dataset_gpu_grant_reaches_child_and_releases_on_exit(tmp_path, monkeypatch):
     root = inventory(tmp_path, monkeypatch)
     with RunContext.start(tmp_path/'run') as run, data.local_execution():
-        actual = data.from_items([{'n': 1}]).map(visible, backend_options={'ray': {'worker_resources': {'gpu': 1}}}).take_all()
+        actual = data.from_items([{'n': 1}]).map(visible, backend_options={'ray': {'worker_resources': {'gpu': 1}}}).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert actual == [{'n': 1, 'devices': 'GPU-test-controlled'}]
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
     from demiflow.execution.hosts.devices import device_pool
@@ -41,7 +41,7 @@ def test_cpu_worker_does_not_inherit_ungranted_configured_gpu(tmp_path, monkeypa
     inventory(tmp_path, monkeypatch)
     monkeypatch.setenv('CUDA_VISIBLE_DEVICES', 'ungranted-device')
     with RunContext.start(tmp_path/'run'), data.local_execution():
-        assert data.from_items([{'n': 1}]).map(visible).take_all() == [{'n': 1, 'devices': ''}]
+        assert data.from_items([{'n': 1}]).map(visible).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': 1, 'devices': ''}]
 
 
 def test_gpu_without_inventory_rejects_before_business_activation(tmp_path, monkeypatch):
@@ -49,7 +49,7 @@ def test_gpu_without_inventory_rejects_before_business_activation(tmp_path, monk
     monkeypatch.delenv('DEMIFLOW_DEVICE_INVENTORY', raising=False)
     with pytest.raises(DataflowError, match='GPU capacity'):
         with RunContext.start(tmp_path/'run'), data.local_execution():
-            data.from_items([{'n': 1}]).map(visible, backend_options={'ray': {'worker_resources': {'gpu': 1}}}).take_all()
+            data.from_items([{'n': 1}]).map(visible, backend_options={'ray': {'worker_resources': {'gpu': 1}}}).take_all(max_rows=1_000_000, max_bytes=1024**3)
 
 
 def test_nested_run_cannot_create_second_device_authority(tmp_path, monkeypatch):
@@ -76,7 +76,7 @@ def test_ray_core_device_grant_uses_ray_assigned_visibility(tmp_path, monkeypatc
         with RunContext.start(tmp_path/'run') as run:
             ds = data.from_items([{'n': 1}]).map(visible,
                 backend_options={'ray': {'worker_resources': {'gpu': 1}}})
-            actual = Dataset(ds._source, ds._plan, RayDatasetExecutor()).take_all()
+            actual = Dataset(ds._source, ds._plan, RayDatasetExecutor()).take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert actual == [{'n': 1, 'devices': '0'}]
             assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
         assert device_pool('ray_core').snapshot()['charged'] == {}

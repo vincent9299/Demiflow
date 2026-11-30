@@ -11,7 +11,7 @@ from dataclasses import replace
 from demiflow.execution.contracts.dataflow_codec import private_prompt_rpc_id as _rpc_id
 
 
-_DELIVERY = frozenset({'take', 'take_all', 'take_batch', 'iter_rows', 'iter_batches', 'run_stream'})
+_DELIVERY = frozenset({'take', 'take_all', 'iter_rows', 'iter_batches', 'run_stream'})
 
 
 _OPERATIONS = frozenset({'lookup', 'reserve', 'reserve_http_retry', 'response', 'failed', 'references'})

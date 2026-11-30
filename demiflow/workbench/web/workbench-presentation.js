@@ -42,7 +42,7 @@
     RegisterDocumentsOp:'登记文档',RegisterDocumentsBatchOp:'批量登记文档',
     ReadDocumentsOp:'读取文档',StreamPrependOp:'前置数据',
     lance:'固定表读取',write_lance:'写出结果',SaveLanceOp:'固定中间交付',
-    fit:'训练',fixed_dataset:'固定训练输入',materialized:'内存输入',take_all:'读取结果',ReadObjectOp:'读取对象',
+    fit:'训练',fixed_dataset:'固定训练输入',materialized:'内存输入',take:'预览结果',take_all:'读取结果',ReadObjectOp:'读取对象',
   };
   const STATES = {
     pending: '已登记 · 未开始', running: '运行中', succeeded: '执行完成', failed: '执行失败',

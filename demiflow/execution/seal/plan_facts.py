@@ -100,6 +100,7 @@ def operation_capability(operation):
         ops.RandomSampleOp: "sample", ops.OperatorLLMMapOp: "model_map",
         ops.SortOp: "sort", ops.RepartitionOp: "repartition",
         ops.RandomShuffleOp: "shuffle", ops.RandomizeBlockOrderOp: "block_order",
+        ops.AggregateOp: "aggregate",
     }
     kind = kinds.get(type(operation))
     # Native specializations have their own domain facts, while sharing the
@@ -229,6 +230,15 @@ def operation_facts(operation):
         arguments.update(seed=operation.seed, num_blocks=operation.num_blocks)
     elif kind == "block_order":
         arguments.update(seed=operation.seed)
+    elif kind == "aggregate":
+        from demiflow.data.aggregate import Count, _zero_int
+
+        aggregates = operation.aggregates
+        count = aggregates[0]
+        row_count = (len(aggregates) == 1 and type(count) is Count and count.get_target_column() is None
+                     and not count.ignore_nulls and count._zero_factory is _zero_int
+                     and not any(hasattr(Count, name) for name in vars(count)))
+        arguments.update(names=list(operation.names), row_count=row_count)
     elif kind == "model_map":
         from demiflow.operator_llm.flow_contract import model_map_options
         arguments.update(prompt_name=operation.prompt_name, inputs=dict(operation.inputs),

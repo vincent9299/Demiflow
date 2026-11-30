@@ -21,7 +21,7 @@ def test_opaque_join_uses_bounded_key_index_and_preserves_values(tmp_path, monke
     left = source.from_items([{'k': 1, 'value': opaque}, {'k': 2, 'value': None}])
     right = source.from_items([{'k': 1, 'tag': 'a'}, {'k': 1, 'tag': 'b'}])
     result = left.join(right, on='k', how='left')
-    assert sorted(result.take_all(), key=lambda row: (row['k'], row.get('tag', ''))) == [
+    assert sorted(result.take_all(max_rows=1_000_000, max_bytes=1024**3), key=lambda row: (row['k'], row.get('tag', ''))) == [
         {'k': 1, 'value': opaque, 'tag': 'a'},
         {'k': 1, 'value': opaque, 'tag': 'b'},
         {'k': 2, 'value': None},
@@ -47,7 +47,7 @@ def test_wide_payload_after_earlier_query_rebounds_native_batches(tmp_path, monk
         .reduce_by_key('k', lambda _, row: row)
         .map(lambda row: {**row, 'value': opaque}))
     result = source.from_items([{'k': i} for i in range(24)]).join(right, on='k')
-    assert sorted(result.take_all(), key=lambda row: row['k']) == [{'k': i, 'value': opaque} for i in range(24)]
+    assert sorted(result.take_all(max_rows=1_000_000, max_bytes=1024**3), key=lambda row: row['k']) == [{'k': i, 'value': opaque} for i in range(24)]
     graph, physical, _ = sealed_plan(result)
     assert [node.kernel.kind for node in graph.nodes if node.kernel.kind in {'join', 'reduce'}] == ['reduce', 'join']
     reports = events(proof_path)
@@ -126,7 +126,7 @@ def test_wide_join_hydrates_after_key_only_join_under_small_pool(tmp_path, monke
         return {'k': row['k'], 'tag': row['tag']}
 
     result = source.from_iter(left).join(source.from_iter(right), on='k', how='left').map(check)
-    rows = result.take_all()
+    rows = result.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(rows) == count + 2
     assert {row['k'] for row in rows if row['tag'] == 'base'} == set(range(count))
     assert [row for row in rows if row['tag'] == 'duplicate'] == [{'k': 0, 'tag': 'duplicate'}]

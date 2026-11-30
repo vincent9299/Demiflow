@@ -91,7 +91,7 @@ ctx=RunContext.resume(RunRef(str(p),prior['run_id'])) if prior else RunContext.s
 with ctx as run,data.local_execution(workers=4):
  rows=data.from_items([{'text':'one'}]).map_embeddings(
    model=EmbeddingModel('fixture','v1',3,url+'/v1'),inputs={'text':'text'},
-   batch_size=8,concurrency=2,max_requests=1).take_all()
+   batch_size=8,concurrency=2,max_requests=1).take_all(max_rows=128, max_bytes=65536)
  with run.journal._connection() as db:
   requests=db.execute("SELECT consumed FROM runtime_budgets WHERE name='requests'").fetchone()[0]
  (root/'result.json').write_text(json.dumps({'rows':rows,'attempt':run.attempt,'requests':requests,

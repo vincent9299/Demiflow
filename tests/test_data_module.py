@@ -44,12 +44,12 @@ def test_module_readers_join_and_write_configured_lance_versions(tmp_path):
     assert isinstance(result, Dataset)
     result.write_lance(target_uri, mode='overwrite')
     result.write_lance(target_uri, mode='append')
-    assert data.read_lance(target_uri).take_all() == [
+    assert data.read_lance(target_uri).take_all(max_rows=1_000_000, max_bytes=1024**3) == [
         {'concept': 'A', 'text': 'old', 'image': 'figure', 'checked': True},
     ] * 2
     schema = pa.schema([('concept', pa.string())])
     data.from_arrow(pa.Table.from_pylist([], schema=schema)).write_lance(target_uri, mode='overwrite', schema=schema)
-    assert data.read_lance(target_uri).take_all() == []
+    assert data.read_lance(target_uri).take_all(max_rows=1_000_000, max_bytes=1024**3) == []
 
 
 def test_driver_module_readers_use_selected_executor_and_reset_after_failure(tmp_path):
@@ -66,7 +66,7 @@ def test_driver_module_readers_use_selected_executor_and_reset_after_failure(tmp
     try:
         with pytest.raises(RuntimeError, match='intentional'):
             pipeline.run(dataset_executor=executor)
-        assert saved[0].take_all() == [{'x': 1}]
+        assert saved[0].take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'x': 1}]
         assert data.from_items([])._executor is not executor
         assert executor.resource_root == tmp_path
     finally:
@@ -81,6 +81,6 @@ def test_module_prompt_chain_binds_independent_node_configuration(server):
         .map_prompt_async('enrich', config=parse_prompt_pack(PACK),
             options={'request_options': {'max_tokens': 22}}, max_requests=1,
             inputs={'payload': 'first'}, output='second')
-        .materialize().take_all())
+        .materialize().take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert rows == [{'item': 1, 'first': 'ok', 'second': 'ok'}]
     assert [request['body']['max_tokens'] for request in server['requests']] == [11, 22]

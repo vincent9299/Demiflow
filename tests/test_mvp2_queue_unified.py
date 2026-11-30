@@ -87,7 +87,7 @@ def test_public_queue_settles_acquired_business_rows(tmp_path):
         seed(channel, tmp_path/'seed', url)
         _settle(cfg, root, url=url)
         assert calls['/file'] == 1
-    row, = data.read_queue_records(cfg, pool='p', through=channel.snapshot('p'), results=True).take_all()
+    row, = data.read_queue_records(cfg, pool='p', through=channel.snapshot('p'), results=True).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert row['result']['status'] == 'ok'
     assert row['business_accepted'] is False and row['label'] == 'downloaded'
     assert row['verification']['status'] == 'verified'
@@ -191,7 +191,7 @@ def _make_builder(n, *, label_fn=None):
 
 
 def _records_by_task(cfg, channel):
-    rows = data.read_queue_records(cfg, pool='p', through=channel.snapshot('p'), results=True).take_all()
+    rows = data.read_queue_records(cfg, pool='p', through=channel.snapshot('p'), results=True).take_all(max_rows=1_000_000, max_bytes=1024**3)
     return {r['queue_record']['task_id']: r for r in rows}
 
 
@@ -407,9 +407,9 @@ def test_module_function_and_closure_settle_through_managed_workers(tmp_path):
     assert val_pids and os.getpid() not in val_pids
     # Both supported callable forms must deliver identical business facts.
     ref_row, = data.read_queue_records(ref_cfg, pool='p',
-                                       through=QueueChannel(ref_cfg).snapshot('p'), results=True).take_all()
+                                       through=QueueChannel(ref_cfg).snapshot('p'), results=True).take_all(max_rows=1_000_000, max_bytes=1024**3)
     val_row, = data.read_queue_records(val_cfg, pool='p',
-                                       through=QueueChannel(val_cfg).snapshot('p'), results=True).take_all()
+                                       through=QueueChannel(val_cfg).snapshot('p'), results=True).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert _business(ref_row) == _business(val_row)
     assert ref_row['label'] == 'downloaded' and ref_row['result']['status'] == 'ok'
     assert QueueChannel(ref_cfg).state('p')['queue_drained']
@@ -455,7 +455,7 @@ def _intermediate_settle(cfg, root, *, url, kind):
 
 def _intermediate_row(cfg):
     row, = data.read_queue_records(cfg, pool='p',
-                                   through=QueueChannel(cfg).snapshot('p'), results=True).take_all()
+                                   through=QueueChannel(cfg).snapshot('p'), results=True).take_all(max_rows=1_000_000, max_bytes=1024**3)
     return row
 
 

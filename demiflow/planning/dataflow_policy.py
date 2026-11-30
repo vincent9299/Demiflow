@@ -425,8 +425,8 @@ def explain_policy(provider, options, *, action_kinds):
     # pass to the canonical validator and fail rather than being swallowed.
     runtime_options = {key: value for key, value in options.items() if key not in metadata_fields}
     policy, bounds = resolve_runtime_policy(runtime_options, {}, provider=provider)
-    action_kind = options.get('action_kind', 'collect_summary')
-    if type(action_kind) is not str or action_kind not in action_kinds:
+    action_kind = options.get('action_kind')
+    if 'action_kind' in options and (type(action_kind) is not str or action_kind not in action_kinds):
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'unknown explain action kind')
     category = options.get('terminal_category', 'action')
     if type(category) is not str or category not in ('action', 'sink'):

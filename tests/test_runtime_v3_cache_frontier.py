@@ -204,7 +204,7 @@ def test_actual_task_lifetimes_do_not_replay_other_tasks_cache_hits(tmp_path):
     with RunContext.start(tmp_path / 'run'), data.local_execution(batch_rows=2):
         rows = data.from_items([{'value': n} for n in (0, 1, 1, 2, 2, 3)]).map_cached(
             Counter(), cache_dir=tmp_path / 'cache', version='v1', synchronous=True,
-            inputs=['value'], output='count').take_all()
+            inputs=['value'], output='count').take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert [row['count'] for row in rows] == [1, 2, 2, 1, 1, 1]
 
 
@@ -290,7 +290,7 @@ scope=(RunContext.resume(RunRef(str(root/'run'),identity['run_id'])) if identity
        RunContext.start(root/'run',limits={'checkpoint_rows':2}))
 with scope as run, data.local_execution():
     rows=data.from_items([{'value':n} for n in range(6)]).map_cached(callback(),cache_dir=root/'cache',
-        version='v1',inputs=['value'],output='count').take_all()
+        version='v1',inputs=['value'],output='count').take_all(max_rows=128, max_bytes=65536)
     bundle=load_sealed_plan(run.ref.directory,'action-1')
     (root/'result.json').write_text(json.dumps({'rows':rows,'commits':run.journal.execution_commits('action-1'),
         'restriction':run.journal.source_binding('action-1-state-recovery-restriction'),

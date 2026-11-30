@@ -759,7 +759,7 @@ def run_child(config):
                         executor = RayDatasetExecutor(**options)
                         execution.callback(executor.close); api = DataAPI(executor)
                     dataset = build_dataset(api, spec, root, endpoint=endpoint, cancellation=cancellation)
-                    rows = (dataset.take_all() if spec['id'] == 'small_data' and not cancellation
+                    rows = (dataset.take_all(max_rows=1_000_000, max_bytes=1024**3) if spec['id'] == 'small_data' and not cancellation
                             else dataset.iter_rows())
                     if hasattr(rows, 'close'): execution.callback(rows.close)
                     def observed_rows():

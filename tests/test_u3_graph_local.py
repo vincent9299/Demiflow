@@ -153,6 +153,6 @@ def test_public_materialize_uses_default_local_provider(tmp_path):
     dataset = Dataset(ItemsSource(items), _stream_map(double), executor)
     with RunContext.start(tmp_path / "run",
                           limits={"checkpoint_rows": 4, "checkpoint_interval_ms": 60000}):
-        rows = dataset.materialize().take_all()
+        rows = dataset.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert rows == [{"x": i * 2} for i in range(10)]
     assert not (tmp_path / "run-resources").exists()

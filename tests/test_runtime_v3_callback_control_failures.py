@@ -48,7 +48,7 @@ def test_real_async_business_catch_cannot_ack_control_failure(tmp_path, kind, ex
 def test_real_async_business_miss_is_still_a_dropped_row(tmp_path):
     with RunContext.start(tmp_path/'run'):
         assert data.from_items([{'kind': 'business'}]).map_async(
-            fail_control, catch=(ValueError,)).materialize().take_all() == []
+            fail_control, catch=(ValueError,)).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3) == []
 
 
 async def fail_batch_control(rows):

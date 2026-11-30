@@ -444,7 +444,7 @@ def test_full_original_pool_is_freed_before_replay_and_next_normal_run(tmp_path,
     assert write_graph(tmp_path, 'process').status == 'committed'
     assert pool.snapshot()['charged']['cpu_millis'] == 0
     with RunContext.start(tmp_path / 'next'), data.local_execution(workers=2):
-        assert data.from_items([{'value': 9}]).take_all() == [{'value': 9}]
+        assert data.from_items([{'value': 9}]).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'value': 9}]
     assert pool.snapshot()['charged'] == {'cpu_millis': 0, 'memory_bytes': 0}
 
 

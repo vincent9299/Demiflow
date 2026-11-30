@@ -48,7 +48,7 @@ def _read(tmp_path, paths, limits, monkeypatch=None):
         monkeypatch.setattr(DataflowExecution, '_prepare_launch', capture)
     with RunContext.start(tmp_path / 'run', limits=limits) as run, data.local_execution(
             workers=8, worker_mode='thread', memory_bytes=limits['memory_bytes']):
-        rows = data.read_text(paths).take_all()
+        rows = data.read_text(paths).take_all(max_rows=1_000_000, max_bytes=1024**3)
     return rows, RunJournal(run.ref.directory).execution_commits('action-1'), plans
 
 

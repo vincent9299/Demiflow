@@ -25,7 +25,7 @@ def test_exhausted_observation_is_read_only_and_never_retried_or_acknowledged(ch
         with pytest.raises(QueueIncomplete):consume(tmp_path/'objects')
         assert calls['/retry']==1 and channel.completion(producer.generation,'x') is None
         snapshot=channel.snapshot('p',kind='observations')
-        row,=data.read_queue_records(channel.config,pool='p',through=snapshot,results=True).take_all()
+        row,=data.read_queue_records(channel.config,pool='p',through=snapshot,results=True).take_all(max_rows=1_000_000, max_bytes=1024**3)
         proof=row['queue_record']['proof']
         assert row['result']['status']=='retryable' and row['result']['terminal'] is False
         assert proof['settled'] is False and row['verification']['status']=='verified'

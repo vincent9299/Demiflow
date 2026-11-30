@@ -33,12 +33,12 @@ def test_sql_recovery_reuses_sealed_spool_after_database_changes(tmp_path, monke
             reference = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, 'pump', interrupt)
-                pipeline().take_all()
+                pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
     with sqlite3.connect(path) as db:
         db.execute('delete from records')
         db.execute('insert into records values (99)')
     with RunContext.resume(reference), data.local_execution():
-        assert pipeline().take_all() == [{'n': n} for n in range(6)]
+        assert pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': n} for n in range(6)]
     assert connects.read_text().splitlines() == ['connect']
 
 
@@ -57,5 +57,5 @@ def test_batch_generator_streams_first_result_before_producing_rest(tmp_path):
         consumed.write_text('delivered')
         return row
     with RunContext.start(tmp_path / 'run'), data.local_execution():
-        rows = data.from_items([{'n': 1}]).map_batches(expand, batch_size=1).map(downstream).take_all()
+        rows = data.from_items([{'n': 1}]).map_batches(expand, batch_size=1).map(downstream).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows == [{'n': 0}, {'n': 1}]

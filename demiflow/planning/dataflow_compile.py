@@ -120,6 +120,9 @@ def _callable_code_identity(spec: CallableSpec) -> Mapping[str, Any]:
 
 
 def _operation_semantic_facts(operation: LogicalOp) -> Mapping[str, Any]:
+    if type(operation) is ops.AggregateOp:
+        from demiflow.execution.seal.program_identity import operation_identity
+        return operation_identity(operation)
     if isinstance(operation, NativeOperation):
         return {
             "native_kind": operation.kind,
@@ -239,6 +242,23 @@ def _input_port(name: str, kind: str) -> InputPort:
         requirement="finite_complete" if finite else "incremental",
         ordering=ordering,
         schema_ref=None,
+    )
+
+
+def compile_aggregate(operation, *, program_ref, bounds):
+    from ..data.aggregate import Count, Sum
+
+    profile = default_profile(operation, bounds=bounds, state="auto_json")
+    control = max(1, min(bounds.max_control_bytes, bounds.max_resident_bytes // 8))
+    memory = min(profile.requests["memory_bytes"], bounds.max_resident_bytes - control)
+    profile = replace(profile, requests={**profile.requests, "memory_bytes": memory})
+    return KernelSpec(
+        kind="AggregateOp", implementation_ref=program_ref,
+        configuration={"aggregate_names": list(operation.names),
+                       "integer_aggregate_blocks": all(type(a) in (Count, Sum) for a in operation.aggregates)},
+        inputs=(_input_port("main", "AggregateOp"),),
+        state="none", effect="pure", resource_role="cpu", profile=profile,
+        output_bound_bytes=bounds.max_row_bytes, mergeable=False,
     )
 
 
@@ -754,6 +774,14 @@ class _Capture:
                 continue
             kernel = compile_kernel_spec(operation, program_ref=None, bounds=self.bounds)
             semantic = _operation_semantic_facts(operation)
+            if kernel.kind == 'AggregateOp':
+                execution = self.request.execution
+                limits = execution.limits if execution.limits is not None else self.request.action.context.limits
+                batch_rows = limits['batch_rows']
+                batch_rows = min(batch_rows, execution.block_size or batch_rows,
+                                 execution.batch_rows or batch_rows)
+                kernel = replace(kernel, configuration={**_plain(kernel.configuration),
+                                 'aggregate_batch_rows': batch_rows})
             if kernel.kind == 'MapBatchesOp' and not kernel.configuration.get('batch_size'):
                 default_batch = self.defaults.map_batch_size
                 if default_batch is not None:
@@ -825,6 +853,13 @@ class _Capture:
                     source_spec=None, action_program=None,
                     code_identity=_plain(_callable_code_identity(callable_spec)),
                 )))
+            elif type(operation) is ops.AggregateOp:
+                self.declarations.append((new_index, ProgramDeclaration(
+                    occurrence_id=self.nodes[new_index].occurrence_id,
+                    callable_spec=None, source_spec=None,
+                    action_program=ActionProgram(name="aggregates", kind="aggregate", value=operation.aggregates),
+                    code_identity={"program_kind": "aggregate", "name": "aggregates"},
+                )))
             for binding in expand_operation_inputs(operation, path=path, bounds=self.bounds):
                 child = self.capture_chain(binding.source, binding.plan, binding.path)
                 self._add_edge(child, "main", new_index, binding.port)
@@ -879,14 +914,13 @@ class _Capture:
 
 def _lower_request(request: ActionRequest) -> ActionRequest:
     """Zero-row take terminals become an explicit literal_empty zero-read plan."""
-    if (request.kind == "take" and request.arguments.get("limit") == 0
-            or request.kind == "take_batch" and request.arguments.get("batch_size") == 0):
+    if request.kind == "take" and request.arguments.get("limit") == 0:
         return replace(request, source=ItemsSource(()), plan=LogicalPlan())
     return request
 
 
 def capture_graph(request: ActionRequest, *, bounds: Bounds, inputs=None, on_compiled=None,
-                  _configuration_purpose=_NEW) -> CompiledDataflow:
+                  _configuration_purpose=_NEW, _explain=False) -> CompiledDataflow:
     """Capture the real source/plan/PlanInput topology into a v3 graph.
 
     ``inputs`` is a ``CompileInputs``: the executor defaults and report bindings
@@ -894,15 +928,16 @@ def capture_graph(request: ActionRequest, *, bounds: Bounds, inputs=None, on_com
     from the request's action and the current report context.
     """
     _check_purpose(_configuration_purpose)
-    if terminal_registry().get(request.kind) is None:
-        raise _error("UNSUPPORTED_CAPABILITY", "terminal kind is not registered: " + request.kind)
-    request = _lower_request(request)
+    if not _explain:
+        if terminal_registry().get(request.kind) is None:
+            raise _error("UNSUPPORTED_CAPABILITY", "terminal kind is not registered: " + request.kind)
+        request = _lower_request(request)
     if inputs is None:
         from demiflow.execution.compiler_support.dataflow_compile_inputs import compile_inputs
         inputs = compile_inputs(request)
     capture = _Capture(request, bounds, inputs)
     producer = capture.capture_chain(request.source, request.plan, ())
-    captured_terminal = capture.capture_terminal(producer)
+    captured_terminal = producer if _explain else capture.capture_terminal(producer)
     from .dataflow_configuration import report_configuration_stage
     def report_stage(stage):
         report_configuration_stage(capture.nodes,
@@ -911,7 +946,7 @@ def capture_graph(request: ActionRequest, *, bounds: Bounds, inputs=None, on_com
             stage=stage, edge_count=len(capture.edges), _purpose=_configuration_purpose)
     report_stage('capture')
     from .dataflow_graph_adapter import decorate_graph_capture
-    terminal = decorate_graph_capture(capture, request, terminal=captured_terminal)
+    terminal = captured_terminal if _explain else decorate_graph_capture(capture, request, terminal=captured_terminal)
     report_stage('graph')
     declare_codec_windows(capture.nodes, capture.codec_windows, capture.publication_windows)
     report_stage('budget')
@@ -1005,7 +1040,7 @@ def revalidate_action(request: ActionRequest, *, bounds: Bounds) -> CompiledData
 def explain_action(request, *, inputs, bounds, policy):
     """Compile the supplied declaration and report unresolved recovery domains."""
     from demiflow.planning.dataflow_place import infer_recovery
-    compiled = lower_action(request, bounds=bounds, inputs=inputs)
+    compiled = capture_graph(request, bounds=bounds, inputs=inputs, _explain=True)
     return infer_recovery(compiled.graph, (), policy=policy)
 
 

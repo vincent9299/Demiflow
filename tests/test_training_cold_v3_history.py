@@ -119,7 +119,7 @@ with scope as run:
         data.range(48).map(observed()).write_datasink(ObservedSink())
         rows = []
     else:
-        rows = data.range(24).take_all()
+        rows = data.range(24).take_all(max_rows=128, max_bytes=65536)
     (root/'result.json').write_text(json.dumps(rows))
 """
 

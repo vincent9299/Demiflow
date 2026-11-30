@@ -230,14 +230,14 @@ def test_real_dataset_literal_original_ack_gc_and_resume(tmp_path,monkeypatch):
         with pytest.raises(InterruptedLiteral,match='original literal ACK'):
             with RunContext.start(tmp_path/'run',limits=limits) as run:
                 reference=run.ref
-                data.from_items(rows).take_all()
+                data.from_items(rows).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert boundary and first['gc']['blocked'] is None and first['gc']['removed']>=1
     assert not first['execution']._store.inspect(first['orphan'])
     assert all(first['execution']._store.inspect(ref) for ref in first['refs'])
     with pytest.raises(InterruptedLiteral,match='after final ACK'):
         with RunContext.resume(reference) as run:
             assert run.journal.execution_commit(boundary['commit_id'])==boundary['fact']
-            actual=data.from_items(rows).take_all()
+            actual=data.from_items(rows).take_all(max_rows=1_000_000, max_bytes=1024**3)
             # Keep the run unfinished after the action's original final ACK.
             # A successfully finished run correctly forbids another attempt.
             raise InterruptedLiteral('after final ACK before run completion')
@@ -248,7 +248,7 @@ def test_real_dataset_literal_original_ack_gc_and_resume(tmp_path,monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(DataflowExecution,'_prepare_launch',forbidden)
         with RunContext.resume(reference):
-            assert data.from_items(rows).take_all()==rows
+            assert data.from_items(rows).take_all(max_rows=1_000_000, max_bytes=1024**3)==rows
 
 
 def test_real_ray_literal_original_ack_gc_and_resume(tmp_path, monkeypatch):

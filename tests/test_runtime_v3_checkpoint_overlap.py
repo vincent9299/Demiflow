@@ -56,7 +56,7 @@ def test_slow_publication_stops_at_actual_unconfirmed_row_credit(tmp_path, monke
     monkeypatch.setattr(CommitCoordinator, '_finish', slow)
     with RunContext.start(tmp_path/'run', limits={'timeout_s': 30, 'checkpoint_rows': 4,
             'checkpoint_unconfirmed_rows': 6, 'checkpoint_interval_ms': 60000}):
-        rows = data.from_items([{'id': i} for i in range(21)]).map(record).materialize().take_all()
+        rows = data.from_items([{'id': i} for i in range(21)]).map(record).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert rows == [{'id': i} for i in range(21)]
     assert checked == [True]
     assert _lines(observed) == [str(i) for i in range(21)]
@@ -67,7 +67,7 @@ def test_small_source_credit_rotates_owners_without_losing_union_rows(tmp_path):
     with RunContext.start(tmp_path/'run', limits={'timeout_s': 30, 'checkpoint_rows': 20,
             'checkpoint_unconfirmed_rows': 1, 'checkpoint_interval_ms': 60000}):
         rows = data.from_items([{'id': i} for i in range(3)]).union(
-            data.from_items([{'id': i} for i in range(3, 6)])).materialize().take_all()
+            data.from_items([{'id': i} for i in range(3, 6)])).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(rows, key=lambda row: row['id']) == [{'id': i} for i in range(6)]
     facts = RunJournal(tmp_path/'run').execution_commits('action-1')
     assert facts and all(f['status'] == 'acked' for f in facts)
@@ -160,7 +160,7 @@ def test_publication_obeys_encoded_byte_window_before_next_read(tmp_path, monkey
     with RunContext.start(tmp_path/'run', limits={'timeout_s': 45, 'checkpoint_rows': 4,
             'max_row_bytes': 4096, 'checkpoint_unconfirmed_rows': 128,
             'checkpoint_unconfirmed_bytes': window, 'checkpoint_interval_ms': 60000}):
-        actual = data.from_items(rows).map(record).materialize().take_all()
+        actual = data.from_items(rows).map(record).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert actual == rows and len(checked) == 1
 
 

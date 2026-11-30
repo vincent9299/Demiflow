@@ -191,7 +191,7 @@ def test_real_literal_schema_replay_reports_new_bad_shape_but_preserves_old_sche
     from demiflow.execution.seal.sealed_plans import load_sealed_plan
     original=pa.schema([('id',pa.int32())]);changed=pa.schema([('id',pa.large_string())])
     def pipeline(types):
-        return data.from_arrow(pa.Table.from_batches([],schema=types)).map(identity).take_all()
+        return data.from_arrow(pa.Table.from_batches([],schema=types)).map(identity).take_all(max_rows=1_000_000, max_bytes=1024**3)
     class Finished(Exception):pass
     with pytest.raises(Finished):
         with RunContext.start(tmp_path/'run') as run,data.local_execution(worker_mode='thread',workers=2):
@@ -224,7 +224,7 @@ def test_real_completed_live_revalidation_warns_without_reexecuting_callback(tmp
         def callback(row):
             observations.append(row['id'])
             return row
-        return data.from_items([{'id':1}]).map(callback,execution='thread',concurrency=1).take_all()
+        return data.from_items([{'id':1}]).map(callback,execution='thread',concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
     class Finished(Exception):pass
     with pytest.raises(Finished):
         with RunContext.start(tmp_path/'run') as run,data.local_execution(worker_mode='thread',workers=2):
@@ -259,7 +259,7 @@ def test_public_capture_rejects_on_first_lowering(monkeypatch):
     monkeypatch.setattr(schema, 'report_configuration_stage', observed)
     corrupt_capture(monkeypatch)
     with pytest.raises(DataflowError, match='task_origin'):
-        capture_pipeline(lambda: data.from_items([{'id':1}]).map(identity).take_all(), {},
+        capture_pipeline(lambda: data.from_items([{'id':1}]).map(identity).take_all(max_rows=1_000_000, max_bytes=1024**3), {},
                          on_compiled=lambda _:pytest.fail('callback ran'))
     assert purposes == [schema._NEW]
 

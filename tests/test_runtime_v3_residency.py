@@ -35,7 +35,7 @@ def test_dataset_three_phases_release_only_after_real_exit(tmp_path, monkeypatch
         physical.append(ex._physical)
     monkeypatch.setattr(DataflowExecution, '_launch_phase', check_launch)
     with RunContext.start(tmp_path/'run', limits=LIMITS) as run, data.local_execution():
-        assert dataset().take_all() == [{'n': n} for n in range(1, 5)]
+        assert dataset().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': n} for n in range(1, 5)]
         facts, states = carriers(run)
         assert len(launches) >= 3
         assert all(f['status'] == 'acked' for f in facts)
@@ -72,7 +72,7 @@ def test_resume_after_committed_phase_skips_completed_workers(tmp_path, monkeypa
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, '_retire_phase', stop_before_retire)
-                dataset().take_all()
+                dataset().take_all(max_rows=1_000_000, max_bytes=1024**3)
     launches = []
     launch = DataflowExecution._launch_phase
     def record(ex):
@@ -83,7 +83,7 @@ def test_resume_after_committed_phase_skips_completed_workers(tmp_path, monkeypa
         completed = old[-1]['residency']['active_stages']
         with monkeypatch.context() as patch:
             patch.setattr(DataflowExecution, '_launch_phase', record)
-            assert dataset().take_all() == [{'n': n} for n in range(1, 5)]
+            assert dataset().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': n} for n in range(1, 5)]
         assert not set(completed) & set(launches)
         after, states = carriers(run)
         assert after[0] == before[0]
@@ -106,7 +106,7 @@ def test_memory_connected_group_rejected_before_launch(tmp_path, monkeypatch):
             ds = data.from_items([{'n': 1}])
             for _ in range(4):
                 ds = ds.map(lambda row: row)
-            ds.take_all()
+            ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert launched == []
 
 
@@ -126,7 +126,7 @@ def test_ray_core_finite_phases_use_same_native_cut_protocol(tmp_path, monkeypat
         with RunContext.start(tmp_path/'run', limits=LIMITS) as run:
             ds = dataset()
             hosted = Dataset(ds._source, ds._plan, RayDatasetExecutor())
-            assert hosted.take_all() == [{'n': n} for n in range(1, 5)]
+            assert hosted.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': n} for n in range(1, 5)]
             facts, states = carriers(run)
             assert len(states) >= 3 and states[-1]['cut']['final']
             assert all(f['status'] == 'acked' for f in facts)
@@ -148,9 +148,9 @@ def test_resume_inside_first_phase_restores_finite_spool_prefix(tmp_path, monkey
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, 'pump', interrupt)
-                dataset().take_all()
+                dataset().take_all(max_rows=1_000_000, max_bytes=1024**3)
     with RunContext.resume(ref) as run, data.local_execution():
-        assert dataset().take_all() == [{'n': n} for n in range(1, 5)]
+        assert dataset().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': n} for n in range(1, 5)]
         facts, states = carriers(run)
         assert not states[0]['residency']['phase_complete']
         assert states[-1]['cut']['final']
@@ -177,9 +177,9 @@ def test_phase_recovery_keeps_logical_input_completion_distinct_from_eoi(tmp_pat
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, '_retire_phase', stop)
-                limited_dataset().take_all()
+                limited_dataset().take_all(max_rows=1_000_000, max_bytes=1024**3)
     with RunContext.resume(ref) as run, data.local_execution():
-        assert limited_dataset().take_all() == [{'n': 0}, {'n': 1}]
+        assert limited_dataset().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': 0}, {'n': 1}]
         facts, states = carriers(run)
         assert states[0]['residency']['satisfied_source_splits']
         assert states[-1]['cut']['final']

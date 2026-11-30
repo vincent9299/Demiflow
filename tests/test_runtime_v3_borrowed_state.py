@@ -19,7 +19,7 @@ def test_real_host_mode_controls_borrowed_state_admission(tmp_path, mode):
     state = [0]
     with RunContext.start(tmp_path/'run') as run, data.local_execution(
             workers=2, worker_mode=mode):
-        assert _counting_flow(state).take_all() == [
+        assert _counting_flow(state).take_all(max_rows=1_000_000, max_bytes=1024**3) == [
             {'i': i, 'count': i + 1} for i in range(4)]
         bundle = load_sealed_plan(run.ref.directory, 'action-1')
         node = next(n for n in bundle['graph'].nodes if n.kernel.kind == 'MapOp')
@@ -56,7 +56,7 @@ def test_borrowed_json_state_cannot_resume_after_original_ack(tmp_path, monkeypa
             reference = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowCheckpointCoordinator, 'commit', stop)
-                _counting_flow(state).take_all()
+                _counting_flow(state).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert seen
     before = list(state)
     from demiflow.execution.journal.run_journal import RunJournal
@@ -68,6 +68,6 @@ def test_borrowed_json_state_cannot_resume_after_original_ack(tmp_path, monkeypa
     # A new attempt cannot rebind shared state to a fresh live registry token.
     with pytest.raises(DataflowError, match='attempt-only live program has no final ACKed result'):
         with RunContext.resume(reference), data.local_execution(workers=2):
-            _counting_flow(fresh_state).take_all()
+            _counting_flow(fresh_state).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert state == before and fresh_state == [0]
     assert journal.execution_commits('action-1') == committed

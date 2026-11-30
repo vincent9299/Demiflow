@@ -257,13 +257,13 @@ def test_real_dataset_cleanup_keeps_acked_result_readable_and_reclaims_unrooted_
     with RunContext.start(tmp_path/'run') as run:
         handle=data.from_items([{'i':i} for i in range(12)]).map(lambda row:{'i':row['i']*2}).materialize()
         expected=[{'i':i*2} for i in range(12)]
-        assert handle.take_all()==expected
+        assert handle.take_all(max_rows=1_000_000, max_bytes=1024**3)==expected
         execution,result=observed[-1]
         assert result is not None and result['blocked'] is None and result['removed']>0
         assert not execution._store.inspect(execution._test_orphan)
         assert run.journal.execution_commits('action-1')[-1]['status']=='acked'
         # An independent result reread uses stored historical blocks after GC.
-        assert handle.take_all()==expected
+        assert handle.take_all(max_rows=1_000_000, max_bytes=1024**3)==expected
         handle.release()
 
 

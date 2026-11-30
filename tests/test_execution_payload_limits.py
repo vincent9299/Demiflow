@@ -93,7 +93,7 @@ def test_small_row_budget_rejects_before_http_and_cannot_be_raised_on_resume(tmp
             graph()
     assert not server['requests']
     with RunContext.start(tmp_path / 'admitted', limits={'max_row_bytes': 8192, 'max_batch_bytes': 16384}):
-        assert graph().take_all()[0]['answer'] == 'ok'
+        assert graph().take_all(max_rows=1_000_000, max_bytes=1024**3)[0]['answer'] == 'ok'
     assert len(server['requests']) == 1
 
 
@@ -264,7 +264,7 @@ def test_stream_effective_allocation_is_finite_scoped_and_identical_on_resume(tm
         with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 1024**3}) as run:
             reference = run.ref
             ceiling = dict(run.limits)
-            result = graph().take_all()
+            result = graph().take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert sorted(result, key=lambda row: row['id']) == [{'id': 0}, {'id': 1}, {'id': 2}]
             assert run.limits == ceiling
             raise RuntimeError('after-materialized')
@@ -279,7 +279,7 @@ def test_stream_effective_allocation_is_finite_scoped_and_identical_on_resume(tm
     assert admitted['max_row_bytes'] + admitted['max_batch_bytes'] <= admitted['memory_bytes']
     assert all(0 < value <= ceiling[name] for name, value in admitted.items())
     with RunContext.resume(reference):
-        assert graph().take_all() == result
+        assert graph().take_all(max_rows=1_000_000, max_bytes=1024**3) == result
     assert observed() == scopes  # Prepared output is authoritative; no callback replay.
 
 
@@ -311,7 +311,7 @@ def test_native_worker_honors_positive_row_cap_below_batch_target(tmp_path, payl
         else:
             result = session.query('SELECT 1 AS input', sources={}, schema=schema, batch_transform=transform)
             assert result.report['worker']['writer_batch_bytes'] == 1024
-            assert result.dataset().take_all() == [{'payload': b'x' * payload_bytes}]
+            assert result.dataset().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'payload': b'x' * payload_bytes}]
 
 
 def test_explicit_native_row_allowance_is_not_replaced_by_a_default_estimate(tmp_path):

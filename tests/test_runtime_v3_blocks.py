@@ -71,7 +71,7 @@ def test_real_materialize_has_requested_blocks_and_preserves_rows(tmp_path, rows
         result = data.from_items(source).repartition(blocks).map(lambda r: {'n': r['n'] + 1}).materialize()
         try:
             assert result.num_blocks() == blocks
-            assert result.take_all() == [{'n': i + 1} for i in range(rows)]
+            assert result.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': i + 1} for i in range(rows)]
         finally:
             result.release()
 
@@ -83,9 +83,9 @@ def test_real_target_rows_and_shuffle_partition_setting(tmp_path):
         shuffled = data.from_items(source).random_shuffle(seed=17).materialize()
         try:
             assert target.num_blocks() == 5
-            assert target.take_all() == source
+            assert target.take_all(max_rows=1_000_000, max_bytes=1024**3) == source
             assert shuffled.num_blocks() == 4
-            assert sorted(shuffled.take_all(), key=lambda r: r['n']) == source
+            assert sorted(shuffled.take_all(max_rows=1_000_000, max_bytes=1024**3), key=lambda r: r['n']) == source
         finally:
             target.release()
             shuffled.release()
@@ -145,7 +145,7 @@ def test_batch_flushes_at_real_block_boundary_and_scalar_is_global(tmp_path):
         saved = data.from_items([{'n': n} for n in range(7)]).repartition(3).map_batches(batch, batch_size=10, batch_format="pyarrow").materialize()
         try:
             assert saved.num_blocks() == 3
-            rows = saved.take_all()
+            rows = saved.take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert [r['batch'] for r in rows] == [3, 3, 3, 2, 2, 2, 2]
         finally:
             saved.release()

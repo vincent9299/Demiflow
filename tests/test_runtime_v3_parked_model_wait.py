@@ -79,7 +79,7 @@ def test_serial_native_model_completes_under_smaller_checkpoint_budget(tmp_path,
             'author', config=pack, inputs=['task', 'images'], output='answer',
             max_requests=1, options=options, concurrency=1, queue_depth=1).map_prompt_async(
             'author', config=pack, inputs=['task', 'images'], output='second',
-            max_requests=1, options=options, concurrency=1, queue_depth=1).take_all()
+            max_requests=1, options=options, concurrency=1, queue_depth=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(rows) == 1 and rows[0]['task'] == 'one'
     assert rows[0]['answer'] == rows[0]['second'] == 7
     assert len(capture.read_text().splitlines()) == 2

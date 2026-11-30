@@ -38,13 +38,13 @@ def test_integer_aggregates_follow_real_row_and_byte_limits(tmp_path):
     with RunContext.start(tmp_path/'run', limits=limits), data.local_execution(
             workers=1, worker_mode='thread', temp_directory=str(tmp_path)):
         with observed_blocks() as (sizes, merges):
-            result = data.from_items([{'n': i} for i in range(27)]).aggregate(Count(), Sum('n'))
+            result = data.from_items([{'n': i} for i in range(27)]).aggregate(Count(), Sum('n')).take_all(max_rows=1_000_000, max_bytes=1024**3)[0]
         assert result == {'count()': 27, 'sum(n)': 351}
         assert sizes == {7: 6, 6: 2} and merges == {'Count': 4, 'Sum': 4}
         # Each row has > 1300 bytes of base64 on the wire. Two fit, three
         # exceed 4096 with the row/column tags. The seven-row limit still holds.
         with observed_blocks() as (sizes, merges):
-            result = data.from_items([{'n': i, 'v': b'x'*1080} for i in range(10)]).aggregate(Count(), Sum('n'))
+            result = data.from_items([{'n': i, 'v': b'x'*1080} for i in range(10)]).aggregate(Count(), Sum('n')).take_all(max_rows=1_000_000, max_bytes=1024**3)[0]
         assert result == {'count()': 10, 'sum(n)': 45}
         assert sizes == {2: 10} and merges == {'Count': 5, 'Sum': 5}
 
@@ -53,7 +53,7 @@ def test_public_512_integer_rows_share_native_partials(tmp_path):
     with RunContext.start(tmp_path/'run', limits={'batch_rows': 32}), data.local_execution(
             workers=1, worker_mode='thread', temp_directory=str(tmp_path)):
         with observed_blocks() as (sizes, merges):
-            result = data.from_items([{'n': i} for i in range(512)]).aggregate(Count(), Sum('n'))
+            result = data.from_items([{'n': i} for i in range(512)]).aggregate(Count(), Sum('n')).take_all(max_rows=1_000_000, max_bytes=1024**3)[0]
         assert result == {'count()': 512, 'sum(n)': 130816}
         assert sizes == {32: 32}
         assert merges == {'Count': 16, 'Sum': 16}
@@ -76,15 +76,15 @@ def test_ordered_user_aggregate_mixed_floats_and_nulls(tmp_path):
             workers=1, worker_mode='thread', temp_directory=str(tmp_path)):
         ns = [1.0e16, 1, 1, -1.0e16, None, 3]
         with observed_blocks() as (sizes, merges):
-            value = data.from_items([{'n': n} for n in ns]).aggregate(Sum('n'))
+            value = data.from_items([{'n': n} for n in ns]).aggregate(Sum('n')).take_all(max_rows=1_000_000, max_bytes=1024**3)[0]
         assert value == {'sum(n)': 3.0}
         assert sizes == {1: 6} and merges == {'Sum': 6}
         rows = [{'n': i} for i in (3, None, 7, 2)]
         with observed_blocks() as (sizes, merges):
-            value = data.from_items(rows).aggregate(Ordered(), Count('n', ignore_nulls=True))
+            value = data.from_items(rows).aggregate(Ordered(), Count('n', ignore_nulls=True)).take_all(max_rows=1_000_000, max_bytes=1024**3)[0]
         assert value == {'trace': (3, None, 7, 2), 'count(n)': 3}
         assert sizes == {1: 8} and merges == {'Ordered': 4, 'Count': 4}
-        assert data.from_items(rows).aggregate(Sum('n', ignore_nulls=False), Count()) == {
+        assert data.from_items(rows).aggregate(Sum('n', ignore_nulls=False), Count()).take_all(max_rows=1_000_000, max_bytes=1024**3)[0] == {
             'sum(n)': None, 'count()': 4}
 
 
@@ -105,7 +105,7 @@ def test_modified_sum_and_subclass_keep_each_callback(tmp_path):
             workers=1, worker_mode='thread', temp_directory=str(tmp_path)):
         dataset = data.from_items([{'n': i} for i in range(6)])
         for aggregate in (patched, SingletonSum('n')):
-            assert dataset.aggregate(aggregate) == {'sum(n)': 15}
+            assert dataset.aggregate(aggregate).take_all(max_rows=1_000_000, max_bytes=1024**3)[0] == {'sum(n)': 15}
 
 
 class TooLarge(Ordered):
@@ -124,7 +124,7 @@ def test_failed_aggregate_does_not_publish(tmp_path, fault):
     with pytest.raises(KeyError if fault == 'column' else DataflowError, match='missing' if fault == 'column' else 'BUDGET_EXCEEDED'):
         with RunContext.start(tmp_path/'run', limits=limits) as run, data.local_execution(
                 workers=1, worker_mode='thread', temp_directory=str(tmp_path)):
-            data.from_items(rows).aggregate(agg)
+            data.from_items(rows).aggregate(agg).take_all(max_rows=1_000_000, max_bytes=1024**3)
     action = run.journal.execution_action('action-1')
     assert action is None or action.get('result') is None
     assert not run.journal.execution_commits('action-1')

@@ -146,7 +146,7 @@ def _resume_after_ack(fx, name, build, *, eligible=None, workers=4, fusion=True,
             with RunContext.start(directory, limits=scope_limits) as run:
                 reference, first_fence, first_attempt = run.ref, run.fence, run.attempt
                 with patch.object(DataflowCheckpointCoordinator, 'commit', observe):
-                    build().take_all()
+                    build().take_all(max_rows=1_000_000, max_bytes=1024**3)
         except InterruptedAfterOriginalAck:
             pass
         else:
@@ -161,7 +161,7 @@ def _resume_after_ack(fx, name, build, *, eligible=None, workers=4, fusion=True,
         with RunContext.resume(reference) as resumed:
             assert resumed.attempt == first_attempt+1 and resumed.fence != first_fence
             with patch.object(DataflowCheckpointCoordinator, 'commit', final_observe):
-                rows = build().take_all()
+                rows = build().take_all(max_rows=1_000_000, max_bytes=1024**3)
             after = resumed.journal.execution_commits('action-1')
             assert after[:len(before)] == before and after[-1]['status'] == 'acked'
             assert cuts[-1]['final']
@@ -342,7 +342,7 @@ def actor_state_lifecycle(fx,fault=None):
                     pipeline = data.from_items([{'i':0}]).map_async(Actor,concurrency=1)
                     if phase=='close_failure':
                         pipeline = pipeline.map_async(SecondActor,concurrency=1)
-                    pipeline.take_all()
+                    pipeline.take_all(max_rows=1_000_000, max_bytes=1024**3)
             except BaseException as exc:
                 error = exc
             if phase=='success':
@@ -371,7 +371,7 @@ def actor_state_lifecycle(fx,fault=None):
         try:
             with RunContext.start(fx.journal_dir/'shared-rejected'):
                 data.from_items([{'i':0}]).map(Accumulator,fn_constructor_args=[shared_path],
-                    execution='thread',concurrency=3,callable_scope='stage').take_all()
+                    execution='thread',concurrency=3,callable_scope='stage').take_all(max_rows=1_000_000, max_bytes=1024**3)
         except DataflowError as exc:
             assert 'auto_json state requires concurrency 1' in str(exc)
             result['shared_rejected'] = {'code':exc.code,'message':str(exc),'events':_events(shared_path)}
@@ -380,7 +380,7 @@ def actor_state_lifecycle(fx,fault=None):
             raise AssertionError('shared mutable state was run without an explicit concurrent adapter')
         with RunContext.start(fx.journal_dir/'pure-partial'):
             partial_rows = data.from_items([{'i':i} for i in range(3)]).map(
-                functools.partial(_plus,delta=2)).take_all()
+                functools.partial(_plus,delta=2)).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert [(r['i'],r['plus']) for r in partial_rows]==[(i,i+2) for i in range(3)]
         assert all(r['worker_pid']!=os.getpid() for r in partial_rows)
         result['partial_rows'] = partial_rows

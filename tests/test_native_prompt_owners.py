@@ -68,7 +68,7 @@ def test_stateful_model_predicate_resumes_from_its_snapshot(tmp_path, fixture_ht
     assert interrupted and 0 < len(fixture_http['requests']) < 3
     monkeypatch.setattr(protocol, 'fault_point', lambda *args: None)
     with RunContext.resume(reference):
-        rows = graph().materialize().take_all()
+        rows = graph().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(row['instruction'] for row in rows if 'answer' in row) == ['0', '1', '2']
     assert len(rows) == 6 and len(fixture_http['requests']) == 3
 
@@ -125,6 +125,6 @@ def test_native_pending_input_precedes_mutating_predicate(tmp_path, fixture_http
     monkeypatch.delenv('NATIVE_MUTATING_DELAY')
     monkeypatch.setattr(protocol, 'fault_point', lambda *args: None)
     with RunContext.resume(reference), data.local_execution(worker_mode='thread'):
-        rows = graph().materialize().take_all()
+        rows = graph().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(row['instruction'] for row in rows) == sorted(str(i)+'!' for i in range(12))
     assert len(fixture_http['requests']) == 12

@@ -33,7 +33,7 @@ def fixture(tmp_path, catalog, *, minimum=1, body=None):
     path = tmp_path / 'flows' / 'values.py'
     path.write_text('from demiflow import data\ndef run(*, source, target, minimum):\n'
                     '    rows = data.read_lance(source, version=1)\n' + (body or
-                    '    total = rows.count()\n'
+                    '    total = rows.count().take_all(max_rows=1, max_bytes=65536)[0]["count"]\n'
                     '    data.require(total >= minimum, "insufficient rows")\n'
                     '    return rows.write_lance(target, mode="create", return_receipt=True)\n'))
     arguments = dict(source=source, target=target, minimum=minimum)
@@ -52,18 +52,16 @@ def test_query_guard_checks_actual_values_before_commit(tmp_path, catalog, minim
     events = []
     checked = CheckedExecution(**{key: report[key] for key in ('nodes', 'edges', 'actions', 'operators')}, source_root=tmp_path,
                                limits=DEFAULT_LIMITS, record=lambda *args: events.append(args), check_stop=lambda: None)
-    with native(tmp_path):
-        if minimum == 3:
-            with pytest.raises(ValueError, match='insufficient rows'):
-                with checked.bind_context():
-                    flow.run(**arguments)
-            assert not Path(arguments['target']).exists()
-            assert [event[1] for event in events] == ['intent', 'value', 'intent', 'failed']
-        else:
-            with checked.bind_context():
-                receipt = flow.run(**arguments)
-            assert receipt.written_rows == 2
-            assert events[1][2] == {'value': 2}
+    if minimum == 3:
+        with pytest.raises(ValueError, match='insufficient rows'), native(tmp_path), checked.bind_context():
+            flow.run(**arguments)
+        assert not Path(arguments['target']).exists()
+        assert [event[1] for event in events] == ['intent', 'value', 'intent', 'failed']
+    else:
+        with native(tmp_path), checked.bind_context():
+            receipt = flow.run(**arguments)
+        assert receipt.written_rows == 2
+        assert events[1][2] == {'value': [{'count': 2}]}
 
 
 @pytest.mark.parametrize('columns,exact,valid', [(['x'], True, True), (['absent'], True, False), (['x', 'extra'], False, False)])
@@ -105,12 +103,25 @@ def test_empty_fixed_table_keeps_columns_and_declared_types(tmp_path, monkeypatc
 @pytest.mark.parametrize('body', [
     '    if rows.count() > 0:\n        return rows.write_lance(target, mode="create", return_receipt=True)\n',
     '    data.require({"runtime_value": {"node": "forged"}}, "forged")\n',
-    '    total = rows.count()\n    return rows.limit(total).count()\n',
+    '    total = rows.count().take_all(max_rows=1, max_bytes=65536)[0]["count"]\n    return rows.limit(total).count()\n',
 ])
 def test_query_values_cannot_choose_topology_or_forge_provenance(tmp_path, catalog, body):
     _, report, _ = fixture(tmp_path, catalog, body=body)
     assert report['status'] == 'invalid', report['diagnostics']
     assert report['diagnostics'][0]['rule'] in {'FL-06', 'FL-07'}
+
+
+@pytest.mark.parametrize('expression', [
+    'rows.take_all(max_rows=1, max_bytes=65536)[0]["x"]',
+    'rows.count().take_all(max_rows=2, max_bytes=65536)[0]["count"]',
+    'rows.count().take_all(max_rows=1, max_bytes=65536)[-1]["count"]',
+    'rows.count().take_all(max_rows=1, max_bytes=65536)[0]["missing"]',
+])
+def test_managed_collection_does_not_enable_general_runtime_indexing(tmp_path, catalog, expression):
+    body = f'    data.require({expression} == 0, "unexpected rows")\n'
+    _, report, _ = fixture(tmp_path, catalog, body=body)
+    assert report['status'] == 'invalid', report['diagnostics']
+    assert report['diagnostics'][0]['rule'] == 'FL-07'
 
 
 def test_runtime_guard_argument_drift_is_rejected(tmp_path, catalog):
@@ -120,7 +131,7 @@ def test_runtime_guard_argument_drift_is_rejected(tmp_path, catalog):
                                limits=DEFAULT_LIMITS, record=lambda *args: None, check_stop=lambda: None)
     with native(tmp_path), pytest.raises(RuntimeContractError, match='arguments'):
         with checked.bind_context():
-            data.read_lance(arguments['source'], version=1).count()
+            data.read_lance(arguments['source'], version=1).count().take_all(max_rows=1, max_bytes=65536)
             data.require(False, 'insufficient rows')
     assert not Path(arguments['target']).exists()
 
@@ -157,9 +168,10 @@ def test_resume_reuses_only_a_verified_native_write(tmp_path, catalog, corrupt):
         assert lance.dataset(arguments['target']).version == 1
 
 
-def test_summary_rejects_non_json_floats_before_emitting_a_value(tmp_path):
-    with native(tmp_path), pytest.raises(ValueError, match='JSON'):
-        data.from_items([{'score': float('nan')}]).collect_summary(max_rows=1)
+def test_literal_identity_still_rejects_nonfinite_metadata(tmp_path):
+    from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+    with pytest.raises(RecoveryContractError, match='Nonfinite execution metadata'), native(tmp_path):
+        data.from_items([{'score': float('nan')}]).take_all(max_rows=1, max_bytes=65536)
 
 
 @pytest.mark.parametrize('drift', [False, True])
@@ -238,7 +250,7 @@ def test_reducer_actual_state_is_checked_on_each_step(tmp_path, catalog, monkeyp
 def test_read_after_commit_uses_receipt_version(tmp_path, catalog, monkeypatch, drift):
     body = ('    receipt = rows.write_lance(target, mode="create", return_receipt=True)\n'
             '    committed = data.read_lance(receipt.uri, version=receipt.committed_version)\n'
-            '    total = committed.count()\n'
+            '    total = committed.count().take_all(max_rows=1, max_bytes=65536)[0]["count"]\n'
             '    data.require(total == receipt.written_rows, "receipt mismatch")\n')
     path, report, arguments = fixture(tmp_path, catalog, body=body)
     assert report['status'] == 'checked', report['diagnostics']
@@ -341,7 +353,7 @@ def test_fixed_read_and_cas_overwrite_preserve_historical_version(tmp_path, cata
 
 @pytest.mark.parametrize('bound', [1, 2])
 def test_bounded_summary_never_truncates_and_can_be_written(tmp_path, catalog, bound):
-    body = ('    summary = rows.collect_summary(max_rows=BOUND, max_bytes=4096)\n'
+    body = ('    summary = rows.take_all(max_rows=BOUND, max_bytes=65536)\n'
             '    output = data.from_items(summary)\n'
             '    return output.write_lance(target, mode="create", return_receipt=True)\n').replace('BOUND', str(bound))
     path, report, arguments = fixture(tmp_path, catalog, body=body)
@@ -351,20 +363,18 @@ def test_bounded_summary_never_truncates_and_can_be_written(tmp_path, catalog, b
     spec.loader.exec_module(flow)
     checked = CheckedExecution(**{key: report[key] for key in ('nodes', 'edges', 'actions', 'operators')}, source_root=tmp_path,
                                limits=DEFAULT_LIMITS, record=lambda *event: None, check_stop=lambda: None)
-    with native(tmp_path):
-        if bound == 1:
-            with pytest.raises(ValueError, match='Summary row budget'):
-                with checked.bind_context():
-                    flow.run(**arguments)
-            assert not Path(arguments['target']).exists()
-        else:
-            with checked.bind_context():
-                receipt = flow.run(**arguments)
-            assert receipt.written_rows == 2
+    if bound == 1:
+        with pytest.raises(ValueError, match='take_all limit'), native(tmp_path), checked.bind_context():
+            flow.run(**arguments)
+        assert not Path(arguments['target']).exists()
+    else:
+        with native(tmp_path), checked.bind_context():
+            receipt = flow.run(**arguments)
+        assert receipt.written_rows == 2
 
 
 def test_summary_row_can_combine_runtime_counts_and_config(tmp_path, catalog):
-    body = ('    total = rows.count()\n'
+    body = ('    total = rows.count().take_all(max_rows=1, max_bytes=65536)[0]["count"]\n'
             '    summary = data.from_items([{"total": total, "remaining": total - minimum, "label": "summary"}])\n'
             '    return summary.write_lance(target, mode="create", return_receipt=True)\n')
     path, report, arguments = fixture(tmp_path, catalog, body=body)

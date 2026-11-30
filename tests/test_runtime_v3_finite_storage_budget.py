@@ -36,7 +36,7 @@ def test_wide_hot_key_uses_original_disk_budget(tmp_path, monkeypatch, disk_byte
     if disk_bytes < 64*1024**2:
         with pytest.raises((DataflowError, ExecutionBudgetExceeded)) as error:
             with RunContext.start(tmp_path/'run', limits=limits):
-                data.from_iter(_rows).reduce_by_key('k', _reduce).take_all()
+                data.from_iter(_rows).reduce_by_key('k', _reduce).take_all(max_rows=1_000_000, max_bytes=1024**3)
         if isinstance(error.value, DataflowError):
             assert error.value.code == 'BUDGET_EXCEEDED'
         else:
@@ -49,7 +49,7 @@ def test_wide_hot_key_uses_original_disk_budget(tmp_path, monkeypatch, disk_byte
                        for e in executions)
     else:
         with RunContext.start(tmp_path/'run', limits=limits) as run:
-            actual = data.from_iter(_rows).reduce_by_key('k', _reduce).take_all()
+            actual = data.from_iter(_rows).reduce_by_key('k', _reduce).take_all(max_rows=1_000_000, max_bytes=1024**3)
             expected = {}
             for row in _rows():
                 expected[row['k']] = _reduce(expected.get(row['k']), row)

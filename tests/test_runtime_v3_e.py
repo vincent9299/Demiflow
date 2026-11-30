@@ -455,7 +455,7 @@ def test_partial_group_launch_retires_original_workers(tmp_path, monkeypatch, fa
     monkeypatch.setattr(ResourceManager, 'apply', apply)
     with pytest.raises(KeyboardInterrupt, match='second worker'):
         with RunContext.start(tmp_path/'run') as run, data.local_execution(workers=2):
-            data.from_items([{'n': n} for n in range(8)]).map(lambda row: {'n': row['n'] + 1}).take_all()
+            data.from_items([{'n': n} for n in range(8)]).map(lambda row: {'n': row['n'] + 1}).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(starts) == 2
     assert activated == ([starts[0][1].allocation_id] if failure == 'second_activate' else [])
     execution = starts[0][0]

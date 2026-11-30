@@ -26,4 +26,4 @@ def test_explicit_policy_runs_more_than_32_memory_connected_stages(tmp_path):
         # collapse into a single Python program and conceal an unwired policy.
         for _ in range(34):
             rows = rows.filter(lambda row: row['value'] > 0)
-        assert rows.take_all() == [{'value': 1}]
+        assert rows.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'value': 1}]

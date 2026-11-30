@@ -132,7 +132,8 @@ def _replica_bounds(node, partitions: int, policy: RuntimePolicy) -> tuple[int, 
         kernel.state != "none"
         or kernel.effect != "pure"
         or node.kind == "terminal"
-        or kernel.kind in {"LimitOp", "RandomizeBlockOrderOp", "SortOp", "RandomShuffleOp", "RepartitionOp"}
+        or kernel.kind in {"LimitOp", "RandomizeBlockOrderOp", "SortOp", "RandomShuffleOp",
+                           "RepartitionOp", "AggregateOp"}
         or _is_multi_input(node)
     )
     if pinned:
@@ -178,6 +179,8 @@ def partition_stages(
         memory = kernel.configuration.get('terminal_memory', {})
         if node.kind == 'terminal' and (kernel.configuration.get('input_carrier') == REF_CARRIER
                 or memory.get('schema') == TERMINAL_WORKSPACE):
+            resident = kernel.profile.requests['memory_bytes']
+        if kernel.kind == 'AggregateOp':
             resident = kernel.profile.requests['memory_bytes']
         if kernel.kind == 'reduce':
             from demiflow.execution.contracts.relational_region import reducer_resident_bytes as resident_bytes
@@ -884,9 +887,7 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
             nodes[occ].kernel.configuration.get('shared_actor') for occ in stage.occurrences)}
         terminals = (nodes[occ].kernel for occ in graph.terminals)
         complete_action = all(s.finite for s in snapshots) and all(
-            kernel.kind == 'materialize' or (
-                kernel.kind == 'take_all' and kernel.configuration['arguments'].get('limit') is None)
-            for kernel in terminals)
+            kernel.kind in {'materialize', 'take_all'} for kernel in terminals)
         def park(exchange, reason):
             producer = nodes[edges[exchange.edge_id].producer].kernel
             # A finite kernel emits its complete result inside finish(). An

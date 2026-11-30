@@ -16,7 +16,7 @@ def test_single_worker_class_callbacks_have_no_resident_actor_reservation(tmp_pa
     with data.local_execution(workers=1,partitions=2,worker_mode=mode):
         rows=data.read_records(str(path),format='text').flat_map(Parse)
         if joined: rows=rows.join(data.from_items([{'key':'b'}]),on='key',how='semi')
-        result=rows.take_all()
+        result=rows.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(result,key=lambda r:r['key'])==([{'key':'b','n':1}] if joined else [{'key':'a','n':1},{'key':'b','n':1}])
 
 
@@ -26,7 +26,7 @@ def test_single_worker_union_keeps_class_transform_inside_same_engine(tmp_path):
     with data.local_execution(workers=1,partitions=2):
         left=data.from_items([{'key':'a','n':2}])
         right=data.read_records(str(path),format='text').flat_map(Parse)
-        result=(left.union(right).reduce_by_key('key',lambda s,r:{'key':r['key'],'n':(s['n'] if s else 0)+r['n']}).take_all())
+        result=(left.union(right).reduce_by_key('key',lambda s,r:{'key':r['key'],'n':(s['n'] if s else 0)+r['n']}).take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert sorted(result,key=lambda r:r['key'])==[{'key':'a','n':3},{'key':'b','n':1}]
 
 
@@ -41,7 +41,7 @@ def test_union_preserves_child_order_with_keyed_and_lance_children(tmp_path, mod
         keyed = data.read_lance(uri, version=1).reduce_by_key('key',lambda s,r:r).map(lambda r:{**r,'kind':'keyed'})
         # Also exercise a keyed child without a map that would clear its sorted flag.
         bare = data.read_lance(uri, version=1).reduce_by_key('key',lambda s,r:r)
-        actual = raw.union(keyed).union(bare).take_all()
+        actual = raw.union(keyed).union(bare).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert [(r['key'],r.get('kind')) for r in actual] == [
         ('c','raw'),('b','raw'),('a','raw'),('a','keyed'),('b','keyed'),('c','keyed'),
         ('a',None),('b',None),('c',None)]
@@ -66,7 +66,7 @@ def test_union_rejects_unsupported_child_before_any_source_read(tmp_path):
         with data.local_execution(workers=1, worker_mode='thread'):
             left = data.from_iter(source)
             right = Dataset(left._source, LogicalPlan((UndeclaredOp(),)), left._executor)
-            left.union(right).take_all()
+            left.union(right).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert failure.value.code == 'UNSUPPORTED_CAPABILITY'
     assert not (tmp_path/'source-opened').exists()
 
@@ -80,7 +80,7 @@ def test_union_accepts_shuffle_and_keeps_each_independent_source(tmp_path):
         left = data.from_iter(source)
         right = data.from_iter(source).random_shuffle(seed=7)
         assert not (tmp_path/'source-opened').exists()
-        rows = left.union(right).take_all()
+        rows = left.union(right).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert rows[:4] == [{'key': i} for i in range(4)]
     assert sorted(rows[4:], key=lambda row: row['key']) == rows[:4]
     assert (tmp_path/'source-opened').read_text().splitlines() == ['opened', 'opened']
@@ -108,7 +108,7 @@ def test_many_plain_unions_do_not_allocate_identity_worker_layers(tmp_path, monk
         for _ in range(14):
             combined = combined.union(leaf)
         assert len(combined._source.inputs) == 15
-        actual = combined.reduce_by_key('key', lambda s,r: {'key':r['key'], 'n':(s['n'] if s else 0)+r['n']}).take_all()
+        actual = combined.reduce_by_key('key', lambda s,r: {'key':r['key'], 'n':(s['n'] if s else 0)+r['n']}).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert actual == [{'key':'a', 'n':15}]
     assert len(prepared) == 1
     assert 'MapOp' not in prepared[0] and 'MapBatchesOp' not in prepared[0]
@@ -120,4 +120,4 @@ def test_union_flatten_keeps_intervening_transform_scope():
         b = data.from_items([{'key':'b','n':2}])
         c = data.from_items([{'key':'c','n':3}])
         combined = a.union(b).map(lambda r:{**r,'n':r['n']*10}).union(c)
-        assert combined.take_all() == [{'key':'a','n':10},{'key':'b','n':20},{'key':'c','n':3}]
+        assert combined.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'key':'a','n':10},{'key':'b','n':20},{'key':'c','n':3}]

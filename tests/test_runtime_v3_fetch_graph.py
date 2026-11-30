@@ -19,7 +19,7 @@ def test_nested_fetch_union_keeps_occurrences_and_receipts(tmp_path, shared):
     with origin_server() as (url, calls), RunContext.start(tmp_path/'run') as run:
         left = _fetch(tmp_path, url, 1)
         right = left if shared else _fetch(tmp_path, url, 2)
-        rows = left.union(right).take_all()
+        rows = left.union(right).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert sorted(row['key'] for row in rows) == ([1, 1] if shared else [1, 2])
         commits = {row['result']['acquisition_ref']['commit_id'] for row in rows}
         assert len(commits) == (1 if shared else 2)
@@ -33,7 +33,7 @@ def test_nested_fetch_union_keeps_occurrences_and_receipts(tmp_path, shared):
 def test_sequential_fetches_keep_distinct_native_namespaces(tmp_path):
     with origin_server() as (url, calls), RunContext.start(tmp_path/'run') as run:
         first = _fetch(tmp_path, url, 1, output='first')
-        rows = _fetch(tmp_path, url, 1, output='second', source=first).take_all()
+        rows = _fetch(tmp_path, url, 1, output='second', source=first).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(rows) == 1 and calls['/file'] == 2
         commits = {rows[0][name]['acquisition_ref']['commit_id'] for name in ('first', 'second')}
         assert len(commits) == 2
@@ -46,7 +46,7 @@ def test_fetch_graph_read_does_not_mutate_declarations(tmp_path):
         actor = ds._plan.operations[-1].callable.target
         actor = getattr(actor, '__self__', actor)
         before = actor.recovery_identity()
-        assert ds.take_all()[0]['result']['status'] == 'ok'
+        assert ds.take_all(max_rows=1_000_000, max_bytes=1024**3)[0]['result']['status'] == 'ok'
         assert actor.io is None and actor.run is None and actor.node_id is None
         assert actor.recovery_identity() == before
         assert calls['/file'] == 1
@@ -73,10 +73,10 @@ def test_fetch_recovers_original_native_receipt_across_dataset_cut(tmp_path, mon
             if nested:
                 # Preserve the original two distinct native occurrences and
                 # union. Its six stages rotate under the default four workers.
-                return _fetch(tmp_path, url, 1).union(_fetch(tmp_path, url, 2)).take_all()
+                return _fetch(tmp_path, url, 1).union(_fetch(tmp_path, url, 2)).take_all(max_rows=1_000_000, max_bytes=1024**3)
             source = data.from_items([{'key': key, 'request': {'uri': url+'/file'}}
                                       for key in (1, 2)])
-            return _fetch(tmp_path, url, None, source=source).take_all()
+            return _fetch(tmp_path, url, None, source=source).take_all(max_rows=1_000_000, max_bytes=1024**3)
 
         monkeypatch.setattr(commits, 'fault_point', fault)
         # The small graph can coexist within the original resource envelope;

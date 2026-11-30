@@ -25,7 +25,7 @@ def run_pipeline():
     # Two reads of the SAME table on the SAME line must remain distinct.
     table = str(Path(__file__).parent / 'records/orders.lance')
     first = data.read_lance(table, version=1, columns=['order']); second = data.read_lance(table, version=1, columns=['amount'])
-    return first.union(second).take_all()
+    return first.union(second).take_all(max_rows=128, max_bytes=65536)
     raise AssertionError('AFTER_FIRST_ACTION_NOT_EXECUTED')
 '''
 

@@ -35,7 +35,7 @@ rows = table.map_prompt(
     "summarize", config="prompts.yaml",
     inputs={"title": "title"}, output="summary",
     max_requests=1_000,
-).take_all()
+).take_all(max_rows=1000, max_bytes=8 * 1024**2)
 # [{'title': 'Attention is all you need', 'summary': '...'}]
 ```
 
@@ -114,7 +114,7 @@ rows = (
 rows = table.map_prompt_async(
     "summarize", config="prompts.yaml", inputs={"title": "title"}, output="summary",
     concurrency=8, call_output="call", error_output="error", max_requests=10_000,
-).materialize().take_all()
+).materialize().take_all(max_rows=1000, max_bytes=8 * 1024**2)
 
 failed = [row for row in rows if row.get("error")]
 ```

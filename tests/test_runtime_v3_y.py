@@ -51,9 +51,9 @@ def _ray_import_ban():
 
 # --- frozen-contract test-domain fakes (C14: spec-bound, test domain only) ---
 _VALID_KINDS = {
-    "take", "take_all", "take_batch", "iter_rows", "iter_batches", "count",
+    "take", "take_all", "iter_rows", "iter_batches", "count",
     "aggregate", "schema", "columns", "size_bytes", "materialize",
-    "write_datasink", "write_lance", "write_file", "run_stream", "collect_summary",
+    "write_datasink", "write_lance", "write_file", "run_stream",
 }
 _VALID_PROVIDERS = {"local", "ray_core"}
 _VALID_FORMATS = {"items", "arrow", "numpy", "pandas"}
@@ -466,9 +466,9 @@ def test_y009(executor, source, plan):
 
 
 def test_y010(executor, source, plan):
-    _assert_terminal(executor, source, plan, "take_batch",
-                     lambda: Dataset(source, plan, executor).take_batch(32, batch_format='pyarrow'),
-                     {"batch_size": 32, "batch_format": "pyarrow"})
+    _assert_terminal(executor, source, plan, "take",
+                     lambda: Dataset(source, plan, executor).take(32, format='pyarrow'),
+                     {"limit": 32, "format": "pyarrow"})
 
 
 def test_y011(executor, source, plan):

@@ -15,7 +15,7 @@ def test_default_single_worker_small_memory_live_and_replay(tmp_path, monkeypatc
     def consume():
         ds = data.from_items(rows)
         if terminal == 'take_all':
-            return ds.take_all()
+            return ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
         if terminal == 'iter_rows':
             return list(ds.iter_rows())
         return [row for batch in ds.iter_batches(batch_size=2, batch_format='pyarrow')

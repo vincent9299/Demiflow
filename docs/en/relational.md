@@ -1,6 +1,6 @@
 # Relational operations: join, group, sort
 
-A Dataset offers operations across rows: joins, grouping, sorting, deduplication. They are written like every other Dataset method and are lazy; nothing runs until a terminal action such as `take_all()`, `count()` or `write_lance()`. When the data does not fit in memory the platform spills to disk; there is no engine to choose.
+A Dataset offers operations across rows: joins, grouping, sorting, deduplication. They are written like every other Dataset method and are lazy; nothing runs until a terminal action such as `take_all(max_rows=..., max_bytes=...)`, `take()` or `write_lance()`. When the data does not fit in memory the platform spills to disk; there is no engine to choose.
 
 ## Joining: `join`
 
@@ -10,7 +10,7 @@ from demiflow import data
 users = data.from_items([{"uid": 1, "name": "Ann"}, {"uid": 2, "name": "Bo"}, {"uid": 3, "name": "Cy"}])
 orders = data.from_items([{"uid": 1, "amount": 30}, {"uid": 1, "amount": 12}, {"uid": 3, "amount": 7}])
 
-users.join(orders, on="uid").take_all()
+users.join(orders, on="uid").take_all(max_rows=1000, max_bytes=8 * 1024**2)
 # [{'uid': 1, 'name': 'Ann', 'amount': 30}, {'uid': 1, 'name': 'Ann', 'amount': 12},
 #  {'uid': 3, 'name': 'Cy', 'amount': 7}]
 ```
@@ -23,7 +23,7 @@ users.join(orders, on="uid").take_all()
 | `anti` | Left rows that have no match |
 
 ```python
-users.join(orders, on="uid", how="anti").take_all()
+users.join(orders, on="uid", how="anti").take_all(max_rows=1000, max_bytes=8 * 1024**2)
 # [{'uid': 2, 'name': 'Bo'}]
 ```
 
@@ -42,7 +42,7 @@ totals = orders.reduce_by_key(
     "uid",
     lambda state, row: {"uid": row["uid"], "total": (state or {}).get("total", 0) + row["amount"]},
 )
-totals.take_all()
+totals.take_all(max_rows=1000, max_bytes=8 * 1024**2)
 # [{'uid': 1, 'total': 42}, {'uid': 3, 'total': 7}]
 ```
 
@@ -56,7 +56,7 @@ totals.take_all()
 Collects the rows of each key into lists of at most `max_rows`, which suits "send each group to a model together":
 
 ```python
-orders.group_batches("uid", max_rows=10, output="items").take_all()
+orders.group_batches("uid", max_rows=10, output="items").take_all(max_rows=1000, max_bytes=8 * 1024**2)
 # [{'uid': 1, 'items': [{'uid': 1, 'amount': 30}, {'uid': 1, 'amount': 12}], 'group_index': 0, 'group_last': True},
 #  {'uid': 3, 'items': [{'uid': 3, 'amount': 7}], 'group_index': 0, 'group_last': True}]
 ```
@@ -123,7 +123,7 @@ The platform puts memory, thread and temporary disk limits on every relational q
 
 ```python
 with data.local_execution(native_resources={"memory_bytes": 2 * 1024**3, "threads": 2}):
-    result = users.join(orders, on="uid").take_all()
+    result = users.join(orders, on="uid").take_all(max_rows=1000, max_bytes=8 * 1024**2)
 ```
 
 Settable items: `memory_bytes`, `max_rss_bytes`, `max_scratch_bytes`, `max_row_bytes`, `threads`, `partitions`, `batch_rows`, `timeout_s`, `admission_timeout_s`. They can only be lowered, never raised above the platform defaults.

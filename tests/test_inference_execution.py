@@ -94,7 +94,7 @@ def test_same_execution_configuration_works_for_two_model_identities(embedding_s
     for name in ('encoder-a', 'encoder-b'):
         embedding_server['response'] = lambda response, name=name: {**response, 'model': name}
         rows = data.from_items([{'text': str(i)} for i in range(3)]).map_embeddings(
-            model=replace(embedding_server['model'], name=name), inputs={'text': 'text'}, **cfg).materialize().take_all()
+            model=replace(embedding_server['model'], name=name), inputs={'text': 'text'}, **cfg).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(rows) == 3 and all(len(row['embedding']) == 3 for row in rows)
     assert {body['model'] for body in embedding_server['bodies']} == {'encoder-a', 'encoder-b'}
 
@@ -181,7 +181,7 @@ def test_prompt_real_calls_use_owned_pools_and_skip_historical_audit(prompt_serv
     # the real worker pools; all RPCs and the original journal still execute.
     with RunContext.start(tmp_path/'run'), data.local_execution(worker_mode='thread'):
         ds = prompt(data.from_items([{'item': i} for i in range(2)]), concurrency=2)
-        assert len(ds.materialize().take_all()) == 2
+        assert len(ds.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)) == 2
     # Repeat-action reuse is execution-owned recovery now; see
     # test_prompt_stream_recovery.py:133-137 (resume reuses, each row called once).
     assert len(prompt_server['requests']) == 2 and len(closed) == 1

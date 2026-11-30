@@ -26,7 +26,7 @@ def test_deduplicate_releases_before_source_finishes_and_keeps_composite_identit
     ds.map(consume).run_stream()
     assert [e['value'] for e in events(seen)] == ['a', 'c']
     replay = (data.from_items(rows[::-1]).deduplicate(['concept', 'sha'], path=tmp_path/'keys', key='id')
-        .take_all())
+        .take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert [row['id'] for row in replay] == ['c', 'a']
 
 
@@ -36,7 +36,7 @@ def test_deduplicate_preserves_quota_free_journal_and_duplicate_receipts(tmp_pat
     options = dict(path=path, key='id', output='result', when=lambda r: not r.get('skip'))
     data.from_items(rows).admit_rows(unique_on=['sha'], **options).run_stream()
     seen = (data.from_items(rows[::-1]).deduplicate('sha', keep_duplicates=True, **options)
-        .take_all())
+        .take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert [r['result']['status'] for r in seen] == ['skipped', 'duplicate', 'admitted']
 
 
@@ -49,7 +49,7 @@ def test_deduplicate_failure_replay_and_capacity_are_explicit(tmp_path):
         (data.from_items(rows).deduplicate('sha', path=path, key='id', max_entries=1)
             .map(fail).run_stream())
     seen = (data.from_items(rows[::-1]).deduplicate('sha', path=path, key='id', max_entries=1)
-        .take_all())
+        .take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert [r['id'] for r in seen] == ['a']
     with pytest.raises(ValueError, match='max_entries'):
         data.from_items([{'id': 'c', 'sha': '2'}]).deduplicate('sha', path=path, key='id', max_entries=1).run_stream()

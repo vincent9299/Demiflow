@@ -46,7 +46,7 @@ hits = (
                     vector_column="embedding", columns=["id", "text"],
                     metric="cosine", top_k=3)
     .materialize()
-    .take_all()
+    .take_all(max_rows=1000, max_bytes=8 * 1024**2)
 )
 # hits[0]["candidates"] == [{'id': ..., 'text': ..., '_distance': 0.08}, ...]
 ```

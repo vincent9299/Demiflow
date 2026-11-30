@@ -67,7 +67,7 @@ rows = (
                     call_output="agent_call", error_output="agent_error",
                     concurrency=2)
     .materialize()
-    .take_all()
+    .take_all(max_rows=1000, max_bytes=8 * 1024**2)
 )
 # [{'submission': {'id': 1}, 'grade': '...', 'agent_call': {...}, 'agent_error': None}]
 ```

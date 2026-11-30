@@ -20,7 +20,7 @@ def test_overwrite_is_one_new_snapshot_across_batches(tmp_path):
     current = lance.dataset(uri)
     assert current.version == old_version + 1
     assert current.to_table().to_pylist() == replacement
-    assert data.read_lance(uri, version=old_version).take_all() == [{'old': 1}]
+    assert data.read_lance(uri, version=old_version).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'old': 1}]
     data.from_items([{'new': 'appended'}]).write_lance(uri)
     assert lance.dataset(uri).count_rows() == 6
 

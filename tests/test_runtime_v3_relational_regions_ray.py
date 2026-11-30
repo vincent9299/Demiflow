@@ -32,7 +32,7 @@ def test_real_ray_region_values_seal_and_final_ack_replay(tmp_path,monkeypatch):
                 with pytest.raises(Interrupted):
                     with RunContext.start(tmp_path/'run') as run:
                         reference=run.ref
-                        actual=build_chain().take_all()
+                        actual=build_chain().take_all(max_rows=1_000_000, max_bytes=1024**3)
                         assert actual==[{'k':1,'values':[('a',10,7),('a',11,7),('c',10,7),('c',11,7)]},
                                         {'k':2,'values':[('b',20,8)]}]
                         _,physical,counts=native_region_evidence(SimpleNamespace(
@@ -46,7 +46,7 @@ def test_real_ray_region_values_seal_and_final_ack_replay(tmp_path,monkeypatch):
                 launches=[]
                 monkeypatch.setattr(DataflowExecution,'_prepare_launch',lambda *args:launches.append(args))
                 with RunContext.resume(reference) as run:
-                    assert build_chain().take_all()==actual
+                    assert build_chain().take_all(max_rows=1_000_000, max_bytes=1024**3)==actual
                     assert run.journal.execution_commits('action-1')==original
                 assert not launches and not blocker.attempts
                 assert prepares and all(p.policy.provider=='ray_core' for p in prepares)

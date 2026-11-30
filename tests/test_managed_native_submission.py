@@ -61,7 +61,7 @@ def test_native_forwarding_preserves_actual_sdk_declarations(monkeypatch, inheri
     def construct():
         kwargs = {'inherited_native_resources' if inherited else 'native_resources': native}
         with local_execution(worker_mode='thread', **kwargs):
-            return data.range(1).take_all()
+            return data.range(1).take_all(max_rows=1_000_000, max_bytes=1024**3)
 
     captured = capture_pipeline(construct, {}, limits=DEFAULT_LIMITS, explicit_limits=[])
     assert calls == [set() if inherited else set(native)]

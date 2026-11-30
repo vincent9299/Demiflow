@@ -27,7 +27,7 @@ def test_native_codex_response_and_replay_have_one_budget_authority(tmp_path, fa
     with pytest.raises(Interrupted):
         with RunContext.start(tmp_path/'run', limits=limits) as run, data.local_execution(workers=8):
             ref = run.ref
-            rows = pipeline().take_all()
+            rows = pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert rows[0]['answer'] == 7 and rows[0].get('error') is None
             assert rows[0]['call']['transport'] == 'codex_exec'
             with run.journal._connection() as db:
@@ -35,7 +35,7 @@ def test_native_codex_response_and_replay_have_one_budget_authority(tmp_path, fa
                 assert db.execute("SELECT consumed FROM runtime_budgets WHERE name='requests'").fetchone()[0] == 1
             raise Interrupted()
     with RunContext.resume(ref) as run, data.local_execution(workers=8):
-        assert pipeline().take_all() == rows
+        assert pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3) == rows
         with run.journal._connection() as db:
             assert db.execute("SELECT consumed FROM runtime_budgets WHERE name='requests'").fetchone()[0] == 1
     assert len(capture.read_text().splitlines()) == 1

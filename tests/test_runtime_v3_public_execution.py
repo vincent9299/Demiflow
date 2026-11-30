@@ -124,7 +124,7 @@ def test_public_union_take_all(tmp_path):
     with RunContext.start(tmp_path / 'run'), data.local_execution():
         left = data.from_items([{'n': 1}, {'n': 2}])
         right = data.from_items([{'n': 3}])
-        assert sorted(left.union(right).take_all(), key=lambda r: r['n']) == [{'n': 1}, {'n': 2}, {'n': 3}]
+        assert sorted(left.union(right).take_all(max_rows=1_000_000, max_bytes=1024**3), key=lambda r: r['n']) == [{'n': 1}, {'n': 2}, {'n': 3}]
 
 
 def test_public_materialize_fidelity_readback(tmp_path):
@@ -132,7 +132,7 @@ def test_public_materialize_fidelity_readback(tmp_path):
         value = {'negative': [-0.0], 'positive': [0.0], 'tuple': (b'data', [None])}
         materialized = data.from_items([value]).map(lambda r: r).materialize()
         try:
-            actual = materialized.take_all()
+            actual = materialized.take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert actual == [value]
             assert type(actual[0]['tuple']) is tuple
             assert type(actual[0]['tuple'][1]) is list
@@ -227,7 +227,7 @@ def test_public_lance_write_recovery_after_prepared(tmp_path, monkeypatch):
 
 def test_public_global_sort_complete_scope(tmp_path):
     with RunContext.start(tmp_path / 'run') as run, data.local_execution():
-        rows = data.from_items([{'n': i} for i in (5, 1, 4, 2, 3)]).sort('n').take_all()
+        rows = data.from_items([{'n': i} for i in (5, 1, 4, 2, 3)]).sort('n').take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows == [{'n': i} for i in range(1, 6)]
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
 
@@ -237,7 +237,7 @@ def test_public_join_different_keys_from_materialized_sources(tmp_path):
         left = data.from_items([{'id': 1, 'v': 'a'}, {'id': 2, 'v': 'b'}]).materialize()
         right = data.from_items([{'key': 2, 'score': 8}]).materialize()
         try:
-            assert left.join(right, on='id', right_on='key').take_all() == [
+            assert left.join(right, on='id', right_on='key').take_all(max_rows=1_000_000, max_bytes=1024**3) == [
                 {'id': 2, 'v': 'b', 'key': 2, 'score': 8}]
         finally:
             left.release()
@@ -249,7 +249,7 @@ def test_public_terminal_metadata_aggregate_and_zero_read(tmp_path):
     from demiflow.data.aggregate import Sum, Count, Mean
     with RunContext.start(tmp_path / 'run') as run, data.local_execution():
         ds = data.from_items(_rows())
-        assert ds.take_batch(2, batch_format='pyarrow').to_pylist() == _rows()[:2]
+        assert ds.take(2, format='pyarrow').to_pylist() == _rows()[:2]
         assert ds.schema() == pa.schema([('n', pa.int64())])
         assert ds.columns() == ['n']
         assert ds.size_bytes() > 0
@@ -265,7 +265,7 @@ def test_public_bound_map_inputs_outputs_and_call_arguments(tmp_path):
         return {'value': text.upper() + suffix}
     with RunContext.start(tmp_path / 'run'), data.local_execution():
         rows = data.from_items([{'text': 'hello'}]).map(transform, inputs={'text': 'text'},
-            outputs={'value': 'result'}, fn_kwargs={'suffix': '!'}).take_all()
+            outputs={'value': 'result'}, fn_kwargs={'suffix': '!'}).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows == [{'text': 'hello', 'result': 'HELLO!'}]
 
 
@@ -278,7 +278,7 @@ def test_public_lance_nonzero_fragment_keeps_first_row(tmp_path):
     version = lance.dataset(target).version
     assert lance.dataset(target).get_fragments()[0].fragment_id != 0
     with RunContext.start(tmp_path / 'run'), data.local_execution():
-        assert data.read_lance(target, version=version).take_all() == [{'n': 3}, {'n': 4}, {'n': 5}]
+        assert data.read_lance(target, version=version).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': 3}, {'n': 4}, {'n': 5}]
 
 
 def test_public_automatic_cuts_lance_publishes_once(tmp_path):
@@ -321,9 +321,9 @@ def test_public_recovery_preserves_completed_branch_frontier(tmp_path, monkeypat
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, 'pump', interrupted)
-                dataset().take_all()
+                dataset().take_all(max_rows=1_000_000, max_bytes=1024**3)
     with RunContext.resume(ref), data.local_execution():
-        assert dataset().take_all() == [{'n': i} for i in range(1, 43)]
+        assert dataset().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': i} for i in range(1, 43)]
 
 
 @pytest.mark.parametrize('batch_format', ['default', 'numpy', 'pandas', 'pyarrow'])
@@ -338,7 +338,7 @@ def test_public_json_batches_preserve_requested_boundaries(tmp_path, batch_forma
         column = values['n']
         return [{'size': len(column), 'total': int(sum(column))}]
     with RunContext.start(tmp_path / 'run'), data.local_execution():
-        result = data.read_json(str(source)).map_batches(batch, batch_size=4, batch_format=batch_format).limit(2).take_all()
+        result = data.read_json(str(source)).map_batches(batch, batch_size=4, batch_format=batch_format).limit(2).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert result == [{'size': 4, 'total': 6}, {'size': 4, 'total': 22}]
 
 
@@ -348,7 +348,7 @@ def test_public_multifile_json_each_split_read_once(tmp_path):
     files[0].write_text(json.dumps([{'n': 0}, {'n': 1}]))
     files[1].write_text('{"n": 2}\n{"n": 3}\n')
     with RunContext.start(tmp_path / 'run'), data.local_execution():
-        rows = data.read_json([str(p) for p in files], include_paths=True).take_all()
+        rows = data.read_json([str(p) for p in files], include_paths=True).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert sorted(row['n'] for row in rows) == [0, 1, 2, 3]
         assert all(row['path'] == str(files[row['n'] // 2]) for row in rows)
 
@@ -374,7 +374,7 @@ def test_public_async_lifecycle_same_loop_and_cleanup(tmp_path):
                 pass
             Path(closed).write_text('closed')
     with RunContext.start(tmp_path / 'run'), data.local_execution():
-        rows = data.from_items([{'n': 0}, {'n': 1}, {'n': 2}]).map_async(Actor).take_all()
+        rows = data.from_items([{'n': 0}, {'n': 1}, {'n': 2}]).map_async(Actor).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows == [{'n': 1}, {'n': 10}, {'n': 2}, {'n': 20}]
     assert Path(closed).read_text() == 'closed'
 
@@ -402,9 +402,9 @@ def test_private_actor_state_resumes_at_committed_prefix(tmp_path, monkeypatch):
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, 'pump', interrupt)
-                pipeline().take_all()
+                pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
     with RunContext.resume(ref), data.local_execution():
-        assert pipeline().take_all() == [{'n': i, 'ordinal': i + 1} for i in range(12)]
+        assert pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': i, 'ordinal': i + 1} for i in range(12)]
 
 
 def test_resource_actor_partial_resume_rejects_before_any_new_call(tmp_path, monkeypatch):
@@ -469,7 +469,7 @@ def test_limit_branch_keeps_shared_prefix_alive_for_other_consumer(tmp_path):
         return row
     with RunContext.start(tmp_path / 'run'), data.local_execution():
         prefix = data.from_items([{'n': i} for i in range(6)]).map(shared)
-        rows = prefix.limit(2).union(prefix.filter(lambda r: r['n'] % 2 == 0)).take_all()
+        rows = prefix.limit(2).union(prefix.filter(lambda r: r['n'] % 2 == 0)).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert [r['n'] for r in rows] == [0, 1, 0, 2, 4]
     assert list(map(int, Path(log).read_text().splitlines())) == list(range(6))
 

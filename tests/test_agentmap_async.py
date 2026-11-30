@@ -32,7 +32,7 @@ def api_call(document=None, **overrides):
 
 
 def collect(stream):
-    return stream.take_all()
+    return stream.take_all(max_rows=1_000_000, max_bytes=1024**3)
 
 
 def configured_agent(pack, environment, options=None, max_requests=1000):

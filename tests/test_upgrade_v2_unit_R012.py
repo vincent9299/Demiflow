@@ -27,13 +27,13 @@ def _recover(tmp_path, monkeypatch, build, *, kind, pending):
             with RunContext.start(tmp_path / 'run', limits=limits) as run:
                 holders.append(run)
                 ref = run.ref
-                build().materialize().take_all()
+                build().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     before = [f for f in RunJournal(tmp_path / 'run').execution_commits('action-1')
               if f['status'] == 'acked']
     with RunContext.resume(ref) as resumed:
         cut, snapshots = images_at(resumed, fired[0], kind)
         assert not cut['cut']['final'] and any(pending(item) for item in snapshots)
-        result = build().materialize().take_all()
+        result = build().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
         after = resumed.journal.execution_commits('action-1')
     assert_prefix_unchanged(before, after)
     return result, snapshots
@@ -79,5 +79,5 @@ def test_prepend_crash_does_not_republish_emitted_prefix(tmp_path, monkeypatch):
 def test_empty_source_prepend_materializes_prefix_under_checkpoints(tmp_path):
     with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 2, 'checkpoint_interval_ms': 60000}):
         rows = data.from_items([]).prepend(data.from_items([{'id': 'p0'}, {'id': 'p1'}]),
-            max_rows=2).materialize().take_all()
+            max_rows=2).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert [row['id'] for row in rows] == ['p0', 'p1']

@@ -45,7 +45,7 @@ def test_timed_first_batch_reaches_downstream_before_slow_source_eoi(tmp_path,ki
                 from demiflow.embeddings import EmbeddingModel
                 ds=ds.map_embeddings(model=EmbeddingModel('fixture','v1',3,url+'/v1'),inputs={'text':'text'},
                     batch_size=8,concurrency=1,flush_interval=.04,max_requests=2)
-            rows=ds.map_async(Observe,concurrency=1).take_all()
+            rows=ds.map_async(Observe,concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert [row['id'] for row in rows]==['a','b']
         assert json.loads(seen.read_text())=={'source_eoi':False}
         if kind=='embedding':assert [len(request['body']['input']) for request in requests]==[1,1]
@@ -135,7 +135,7 @@ with context as run,data.local_execution(workers=8):
         from demiflow.embeddings import EmbeddingModel
         ds=ds.map_embeddings(model=EmbeddingModel('fixture','v1',3,sys.argv[4]),inputs={'text':'text'},
             batch_size=8,concurrency=1,flush_interval=.04,max_requests=2)
-    rows=ds.map_async(Observe,concurrency=1).take_all()
+    rows=ds.map_async(Observe,concurrency=1).take_all(max_rows=128, max_bytes=65536)
     result={'rows':rows,'attempt':run.attempt,'fence':run.fence,'native':_native_calls(run.journal)}
     with run.journal._connection() as db:
         result['memberships']=[json.loads(raw) for raw, in db.execute('SELECT document FROM runtime_sources')

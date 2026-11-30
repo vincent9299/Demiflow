@@ -104,9 +104,9 @@ _PROGRAM_KINDS = frozenset({"source", "callable", "aggregate", "sink", "native"}
 _ACTION_PROGRAM_KINDS = frozenset({"aggregate", "sink"})
 _EXECUTION_STATES = frozenset({"preparing", "running", "draining", "succeeded", "failed", "cancelled"})
 _ACTION_KINDS = frozenset({
-    "take", "take_all", "take_batch", "iter_rows", "iter_batches", "count", "aggregate",
+    "take", "take_all", "iter_rows", "iter_batches", "count", "aggregate",
     "schema", "columns", "size_bytes", "materialize", "write_datasink", "write_lance",
-    "write_file", "run_stream", "collect_summary",
+    "write_file", "run_stream",
 })
 
 
@@ -2032,6 +2032,16 @@ class ActionRequest:
     def __post_init__(self):
         _enum(self.kind, "ActionRequest.kind", _ACTION_KINDS)
         object.__setattr__(self, "arguments", _json_map(self.arguments, "ActionRequest.arguments"))
+        arguments = self.arguments
+        try:
+            if self.kind == "take":
+                from ...data.execution_contract import validate_take
+                validate_take(arguments.get("limit", 20), arguments.get("format", "rows"))
+            elif self.kind == "take_all":
+                from ...data.execution_contract import validate_take_all
+                validate_take_all(arguments.get("max_rows"), arguments.get("max_bytes"))
+        except ValueError as exc:
+            raise _err(str(exc)) from exc
         if self.sink is not None and not isinstance(self.sink, Datasink):
             raise _err("ActionRequest.sink must be a Datasink")
         object.__setattr__(self, "programs", _tuple(self.programs, "ActionRequest.programs", lambda v, l: _is_action_program(v, l)))

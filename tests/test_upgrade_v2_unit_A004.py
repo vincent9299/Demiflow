@@ -61,7 +61,7 @@ def test_count_materialized_reads_no_rows_and_loads_no_program(monkeypatch):
         assert mat.count() == 6
         counted = list(reads)
         reads.clear()
-        assert len(mat.take_all()) == 6
+        assert len(mat.take_all(max_rows=1_000_000, max_bytes=1024**3)) == 6
         taken = list(reads)
     blocks = {ref.digest for ref in taken if ref.media_type == RECORDS_MEDIA}
     assert blocks

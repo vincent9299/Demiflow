@@ -10,6 +10,7 @@ worker, never here.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -27,9 +28,9 @@ if TYPE_CHECKING:
     from demiflow.execution.executors.base import DatasetExecutor
 
 _ACTION_KINDS = frozenset({
-    "take", "take_all", "take_batch", "iter_rows", "iter_batches", "count",
+    "take", "take_all", "iter_rows", "iter_batches", "count",
     "aggregate", "schema", "columns", "size_bytes", "materialize",
-    "write_datasink", "write_lance", "write_file", "run_stream", "collect_summary",
+    "write_datasink", "write_lance", "write_file", "run_stream",
 })
 _PROVIDER = {"local": "local", "ray": "ray_core"}
 
@@ -264,7 +265,19 @@ class _CompileContext:
     """Pure compile-only context for explain: no journal, admission or worker."""
     fence = None
     attempt = 0
-    limits: dict = {}
+
+    def __init__(self):
+        from demiflow.planning.dataflow_policy import execution_limits
+
+        self.limits = execution_limits({})
+
+
+@dataclass(frozen=True)
+class _ExplainRequest:
+    source: SourcePlan
+    plan: LogicalPlan
+    action: RunAction
+    execution: ActionExecutionInputs = ActionExecutionInputs()
 
 
 # -- E018 explain_dataset -------------------------------------------------
@@ -274,12 +287,8 @@ def explain_dataset(source: SourcePlan, plan: LogicalPlan, *, provider: str,
     policy, bounds = explain_policy(provider, options, action_kinds=_ACTION_KINDS)
     # A capability report does not place source tasks/sink writers. Their caps
     # are validated declarations; actual feasibility remains a run-time check.
-    declaration = declare_action_v3(source, plan, kind="collect_summary",
-                                    arguments={}, sink_declaration=None)
-    action = RunAction(_CompileContext(), "explain", declaration)
-    request = ActionRequest(kind="collect_summary", source=source, plan=plan,
-                            arguments={}, sink=None, programs=(), provider=provider,
-                            action=action)
+    action = RunAction(_CompileContext(), "explain", {})
+    request = _ExplainRequest(source, plan, action)
     from demiflow.execution.compiler_support.dataflow_compile_inputs import compile_inputs
     from demiflow.planning.dataflow_compile import explain_action
     inputs = compile_inputs(request)

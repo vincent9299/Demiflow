@@ -94,7 +94,7 @@ def test_policy_preserves_real_stream_concurrency_and_usage(sse_server, tmp_path
         request_policy=POLICY, options={'stream':True,'gateway':'litellm','trust_env':False},
         call_output='call')
     with RunContext.start(tmp_path/'run'):
-        rows = ds.materialize().take_all()
+        rows = ds.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(json.loads(r['answer']) for r in rows) == list(range(6))
     # The gate lives in the worker; the server sees what it admitted.
     assert sse_server['peak'] == 2 and len(sse_server['requests']) == 6

@@ -26,7 +26,7 @@ def main():
             rows=(data.from_items([{'request':{'uri':url+'/metadata'}}])
                 .fetch(store=LocalObjectStore(root/'metadata-raw'),concurrency=1,
                     policy=FetchPolicy(max_object_bytes=8192,max_attempts=1,http=HttpSource(allow_private=True)))
-                .flat_map(metadata_links).take_all(limit=8))
+                .flat_map(metadata_links).take_all(max_rows=8, max_bytes=1024**3))
         path,producer=fixed_producer(channel,root,rows,kind='records',source_id='metadata-links-v1')
         with RunContext.start(root/'producer',limits=RUN_LIMITS):
             data.read_json(str(path)).map(request_messages).enqueue(channel.config,producer=producer).run_stream()

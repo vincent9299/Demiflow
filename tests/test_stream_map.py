@@ -41,7 +41,7 @@ def test_thread_map_only_overlaps_preserves_context_and_arguments(data):
     result = (data.from_items([{'i': i} for i in range(6)])
               .map(transform, fn_args=[2], fn_kwargs={'scale': 3},
                    execution='thread', concurrency=3, queue_depth=1)
-              .materialize().take_all())
+              .materialize().take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert sorted(result, key=lambda row: row['i']) == [{'i': i, 'value': (i + 2) * 3} for i in range(6)]
     assert len(threads) == 3
     assert not any(t.name in threads for t in threading.enumerate())
@@ -72,7 +72,7 @@ def test_default_map_remains_lazy_and_single_inline_stream_stage(data, tmp_path)
         return {'i': row['i'] + value}
 
     source = data.from_items([{'i': i} for i in range(4)])
-    assert sorted(source.map(transform, fn_kwargs={'value': 2}).take_all(), key=lambda r: r['i']) == [
+    assert sorted(source.map(transform, fn_kwargs={'value': 2}).take_all(max_rows=1_000_000, max_bytes=1024**3), key=lambda r: r['i']) == [
         {'i': i + 2} for i in range(4)]
     with pytest.raises(ValueError, match='explicit map'):
         source.map(transform, fn_kwargs={'value': 2}).run_stream()
@@ -128,7 +128,7 @@ def test_class_scope_is_lazy_recreated_per_action_and_closed(data, scope, instan
         fn_kwargs={'add': 10}, callable_scope=scope, execution='thread', concurrency=3)
     assert events == []
     for action in range(2):
-        result = plan.materialize().take_all()
+        result = plan.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len({r['owner'] for r in result}) == instances
         assert all(r['text'] == 'ab' and r['value'] == r['i'] + 10 for r in result)
         if scope == 'worker':
@@ -158,7 +158,7 @@ def test_partial_bound_inputs_and_outputs_keep_original_fields(data, execution):
         return {'sum': value + add}
     result = (data.from_items([{'x': 3, 'keep': 'yes'}])
               .map(partial(calculate, add=4), inputs={'value': 'x'}, outputs={'sum': 'answer'},
-                   execution=execution).materialize().take_all())
+                   execution=execution).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert result == [{'x': 3, 'keep': 'yes', 'answer': 7}]
 
 
@@ -345,7 +345,7 @@ def test_every_explicit_option_supports_lazy_actions_without_eager_reads(data, o
         plan.write_lance(str(tmp_path / 'out.lance'), schema=pa.schema([('i', pa.int64())]))
         assert lance.dataset(str(tmp_path / 'out.lance')).to_table().to_pylist() == [{'i': 1}]
     elif action == 'take_all':
-        assert plan.take_all() == [{'i': 1}]
+        assert plan.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'i': 1}]
     else:
         assert plan.count() == 1
     assert [event['event'] for event in events(path)] == ([] if action == 'take_zero' else ['read'])
@@ -406,7 +406,7 @@ def test_retired_checkpoint_is_rejected_and_native_run_replays_without_calls(dat
     # JSON checkpoint was retired; its replacement is the committed row terminal.
     def save():
         if kind == 'json':
-            return source.take_all()
+            return source.take_all(max_rows=1_000_000, max_bytes=1024**3)
         source.write_lance(str(tmp_path / 'native.lance'), mode='create', schema=pa.schema([('i', pa.int64())]))
         return lance.dataset(str(tmp_path / 'native.lance')).to_table().to_pylist()
     with pytest.raises(RuntimeError, match='after confirmed result'):
@@ -480,8 +480,8 @@ def test_nested_relations_support_stream_options_without_eager_source_access(tmp
                     [{'i': 1, 'items': [{'i': 1}], 'group_index': 0, 'group_last': True}],
                     [{'i': 1}, {'i': 1}], [{'i': 1}, {'i': 1}]]
         for plan, rows in zip(plans, expected):
-            assert plan.take_all() == rows
-        assert streaming.take_all() == [{'i': 1}]
+            assert plan.take_all(max_rows=1_000_000, max_bytes=1024**3) == rows
+        assert streaming.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'i': 1}]
         assert streaming.count() == 1
     # Reusing the same source in two ports does not execute a second scan.
     assert len(events(path)) == 8
@@ -545,11 +545,11 @@ def test_bound_worker_class_and_none_output_are_regular_field_values(data):
               .map(Field, fn_constructor_args=[10], inputs={'value': 'i'},
                    outputs={'sum': 'total', 'owner': 'owner', 'nullable': 'null'},
                    concurrency=2, execution='thread', callable_scope='worker')
-              .materialize().take_all())
+              .materialize().take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert len(identities) == 2 and len({r['owner'] for r in actual}) == 2
     assert all(r['total'] == r['i'] + 10 and r['null'] is None for r in actual)
     assert (data.from_items([{'i': 1}]).map(lambda value: None, inputs={'value': 'i'},
-            output='null', execution='thread').materialize().take_all()) == [{'i': 1, 'null': None}]
+            output='null', execution='thread').materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)) == [{'i': 1, 'null': None}]
 
 
 def test_callable_instance_is_copied_per_action_and_list_results_expand(data):
@@ -562,7 +562,7 @@ def test_callable_instance_is_copied_per_action_and_list_results_expand(data):
     actor = CounterActor()
     pipeline = data.from_items([{'i': 1}]).map(actor, execution='inline')
     for _ in range(2):
-        assert pipeline.materialize().take_all() == [{'i': 1}, {'i': 11}]
+        assert pipeline.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'i': 1}, {'i': 11}]
     assert actor.count == 0
 
 

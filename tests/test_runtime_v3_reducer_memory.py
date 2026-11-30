@@ -49,12 +49,12 @@ def test_large_initial_is_admitted_before_copy_on_general_and_region_paths(tmp_p
                 if memory==1024*1024:
                     with pytest.raises(DataflowError) as failure:
                         with RunContext.start(directory/'run',limits=limits),data.local_execution(workers=2):
-                            _flow(reducer,initial,region=region).take_all()
+                            _flow(reducer,initial,region=region).take_all(max_rows=1_000_000, max_bytes=1024**3)
                     assert failure.value.code in ('RESOURCE_INFEASIBLE','BUDGET_EXCEEDED')
                     assert launches==[] and not log.exists()
                 else:
                     with RunContext.start(directory/'run',limits=limits) as run,data.local_execution(workers=2):
-                        assert _flow(reducer,initial,region=region).take_all()==[{'k':1,'n':2}]
+                        assert _flow(reducer,initial,region=region).take_all(max_rows=1_000_000, max_bytes=1024**3)==[{'k':1,'n':2}]
                         bundle=load_sealed_plan(run.directory,'action-1',version='v3')
                         occurrence=next(n.occurrence_id for n in bundle['graph'].nodes if n.kernel.kind=='reduce')
                         stage=next(s for s in bundle['physical'].stages if occurrence in s.occurrences)
@@ -79,7 +79,7 @@ def test_none_initial_reserves_replacement_state_without_charging_full_initial(t
             return value if row['i']==0 else {'k':1,'n':value['n']}
         limits={'memory_bytes':1024*1024,'max_row_bytes':4096,'max_batch_bytes':4096,'max_state_bytes':state_bytes}
         with RunContext.start(directory/'run',limits=limits) as run,data.local_execution(workers=2):
-            assert _flow(reducer,None,region=region).take_all()==[{'k':1,'n':2}]
+            assert _flow(reducer,None,region=region).take_all(max_rows=1_000_000, max_bytes=1024**3)==[{'k':1,'n':2}]
             bundle=load_sealed_plan(run.directory,'action-1',version='v3')
             node=next(n for n in bundle['graph'].nodes if n.kernel.kind=='reduce')
             declared=reducer_contract(node.kernel)

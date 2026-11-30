@@ -29,7 +29,7 @@ rows = (
     }])
     .search_web(requests="requests", output="search_results", session=web, concurrency=2)
     .materialize()
-    .take_all()
+    .take_all(max_rows=1000, max_bytes=8 * 1024**2)
 )
 
 for result in rows[0]["search_results"]:
