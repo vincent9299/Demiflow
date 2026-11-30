@@ -308,6 +308,43 @@ def test_closed_consumer_processes_its_real_inflight_delivery_before_the_ordered
                            parking=False, bounds=store._bounds)
 
 
+def test_finite_delivery_replay_keeps_the_original_ack_and_refuses_a_new_seal(tmp_path):
+    with store_fixture(tmp_path) as (_, store, _):
+        spec = _channel('finite-tail', 'producer', 'consumer', mode='finite_sealed')
+        seal = store.put(iter((b'seal',)), max_bytes=4, media_type='application/json')
+        channels = open_channels((spec,), services=SimpleNamespace(bounds=store._bounds, check_stop=lambda: None))
+        channels.set_seal(spec.channel_id, seal)  # The proof belongs to the original adopted scope.
+        runner = WorkerGraphRunner.__new__(WorkerGraphRunner)
+        runner.partition = 'consumer'
+        runner._condition = threading.Condition()
+        runner._exchange, runner._inputs_sealed = {spec.edge_id: spec}, True
+        runner._finite_delivery_acks = set()
+        acks = []
+        runner._send = lambda kind, payload: acks.append((kind, payload))
+        runner.e = SimpleNamespace(_input_specs=(spec,), _channels=channels)
+        exchange = DeliveryExchange()
+        messages = []
+        consumer = SimpleNamespace(send_business=messages.append, logical_worker_identity=(('alloc', 'boot'), ('work', 1)))
+        by_partition = {'consumer': consumer}
+        assert list(exchange.deliver_finite(spec, seal, by_partition)) == [consumer]
+        command, = messages
+        exchange.acknowledge(command['delivery_id'], consumer)
+        assert not list(exchange.deliver_finite(spec, seal, by_partition))
+        exchange.acknowledge(command['delivery_id'], consumer)
+        assert exchange.snapshot_acks()[0] == 1
+        runner.receive(command)
+        runner.receive(command)
+        assert acks == [('ack', {'delivery_id': command['delivery_id'], 'producer_partition': None})]
+        with pytest.raises(DataflowError, match='authenticated input drain'):
+            runner.receive({**command, 'delivery_id': identity('wrong scope delivery')})
+        with pytest.raises(DataflowError, match='authenticated input drain'):
+            runner.receive({**command, 'seal_ref': {**command['seal_ref'], 'size_bytes': 9}})
+        consumer.logical_worker_identity = (('alloc', 'boot'), None)
+        assert not list(exchange.deliver_finite(spec, seal, by_partition))
+        consumer.logical_worker_identity = (('alloc', 'boot'), ('next-work', 2))
+        assert list(exchange.deliver_finite(spec, seal, by_partition)) == [consumer]
+
+
 @pytest.fixture
 def unfused_runtime(monkeypatch):
     from demiflow.execution.action_driver import services

@@ -81,6 +81,7 @@ class WorkerGraphRunner:
         self._drained_inputs = set()
         self._reported_output_stops = set()
         self._inputs_sealed = False
+        self._finite_delivery_acks = set()
         self._emitted_eoi = set()
         self._credits = {}
         self._credit_payloads = {}
@@ -723,6 +724,11 @@ class WorkerGraphRunner:
         with self._condition:
             if (getattr(self, '_inputs_sealed', False)
                     and kind in ('data', 'finite_input', 'edge_eoi', 'input_drained')):
+                if kind == 'finite_input' and self._already_adopted_finite(command):
+                    # A restored adoption already accounted for the body. This
+                    # live receiver still owes its first ACK on a new delivery.
+                    self._ack_finite_delivery(command['delivery_id'])
+                    return
                 if kind in ('edge_eoi', 'input_drained'):
                     member = (command.get('edge_id'), command.get('producer_partition'))
                     known = self._finished_inputs if kind == 'edge_eoi' else self._drained_inputs
@@ -1942,14 +1948,31 @@ class WorkerGraphRunner:
                     self._dirty_metrics.add(edge.consumer)
                 self._edge_eoi(spec.edge_id, entry['producer'])
             self.e._finite_services.check_stop()
-            self._send('ack', {'delivery_id': command['delivery_id'], 'producer_partition': None})
+            self._ack_finite_delivery(command['delivery_id'])
             return
         # ACK adopts immutable, fully authenticated references. Consumption
         # proceeds in bounded steps; its cursor shares the original worker cut.
         self._finite_input.adopt(spec.edge_id, ref)
         self.e._finite_services.check_stop()
         self.e._channels.set_seal(spec.channel_id, ref)
-        self._send('ack', {'delivery_id': command['delivery_id'], 'producer_partition': None})
+        self._ack_finite_delivery(command['delivery_id'])
+
+    def _ack_finite_delivery(self, delivery_id):
+        if delivery_id not in self._finite_delivery_acks:
+            self._send('ack', {'delivery_id': delivery_id, 'producer_partition': None})
+            self._finite_delivery_acks.add(delivery_id)
+
+    def _already_adopted_finite(self, command):
+        from demiflow.execution.contracts.recovery_contract import identity
+
+        edge_id = command.get('edge_id')
+        spec = self._exchange.get(edge_id) if type(edge_id) is str else None
+        if (spec is None or spec.mode != 'finite_sealed' or spec not in self.e._input_specs
+                or self.partition not in spec.consumer_partitions):
+            return False
+        original = self.e._channels.seal_ref(spec.channel_id)
+        return (original is not None and command.get('seal_ref') == _artifact_json(original)
+                and command.get('delivery_id') == identity([original.digest, self.partition, 'scope-delivery']))
 
     def _parkable_credits(self):
         return self._park_mode and set(self._credits) == set(self._credit_payloads)

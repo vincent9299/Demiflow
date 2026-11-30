@@ -125,6 +125,11 @@ class _EndpointBase:
     def worker_identity(self) -> tuple[str, str]:
         return self._allocation_id, self._boot_id
 
+    @property
+    def logical_worker_identity(self):
+        """Identify the exact logical work on this physical worker connection."""
+        return self.worker_identity, self._work_binding
+
     def _build_launch(self, assignment: "WorkerAssignment") -> tuple[dict, dict, dict]:
         run = self._services.action.context
         lease = self._lease

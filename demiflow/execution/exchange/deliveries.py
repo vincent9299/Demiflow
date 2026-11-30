@@ -34,6 +34,7 @@ class DeliveryExchange:
         self.satisfied_inputs = set()  # Actual cut frontier proofs, not immediate events.
         self._satisfied_consumers = {}  # Immediate authenticated events, including internal edges.
         self._finite_completions = {}
+        self._finite_acks = {}
         self.finite_seals = {}
 
     def _require_new(self, key):
@@ -84,6 +85,9 @@ class DeliveryExchange:
             key = identity([seal.digest, partition, 'scope-delivery'])
             if target is None or key in self._inflight:
                 continue
+            receiver = target.logical_worker_identity
+            if receiver[1] is None or self._finite_acks.get(key) == receiver:
+                continue
             self._inflight[key] = _Delivery(None, target, None)
             target.send_business({'kind': 'finite_input', 'edge_id': spec.edge_id,
                                   'seal_ref': asdict(seal), 'delivery_id': key})
@@ -91,6 +95,9 @@ class DeliveryExchange:
 
     def acknowledge(self, key, receiver):
         entry = self._inflight.get(key)
+        if (entry is None and receiver is not None and key in self._finite_acks
+                and receiver.logical_worker_identity == self._finite_acks[key]):
+            return
         if (entry is None and receiver is not None and key in self._released_peers
                 and receiver.worker_identity == self._released_peers[key][1]):
             return
@@ -109,6 +116,8 @@ class DeliveryExchange:
             entry.producer.send_business({'kind': 'ack', 'phase': 'release_body', 'delivery_id': key})
             return
         del self._inflight[key]
+        if entry.edge is None and receiver is not None:
+            self._finite_acks[key] = receiver.logical_worker_identity
         parked = self._parked.get(key)
         if parked is not None:
             parked['consumed'] = True
