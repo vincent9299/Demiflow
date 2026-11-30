@@ -290,7 +290,7 @@ class RunContext:
         self._object_resource_lock = threading.RLock()
         self._control_declarations = {}
         self._execution_shares = None
-        self._execution_shares_bounds = None
+        self._run_control_bounds = None
         self._execution_control_ready = False
         self._execution_control_admitted = False
         self._execution_control_retired = False
@@ -474,6 +474,12 @@ class RunContext:
         if type(bounds) is not Bounds:
             raise DataflowError('INVALID_CONTRACT', 'Execution bindings require original Bounds')
         delta = freeze_control_bindings(delta)
+        if len(delta) > bounds.max_nodes:
+            raise DataflowError('BUDGET_EXCEEDED', 'Action execution bindings exceed its node bound')
+        try:
+            document(dict(delta), maximum=bounds.max_control_bytes)
+        except RecoveryContractError:
+            raise DataflowError('BUDGET_EXCEEDED', 'Action execution bindings exceed its control byte bound') from None
         with self._object_resource_lock:
             self.assert_execution_control_ready()
             merged = dict(self._control_declarations)
@@ -483,10 +489,10 @@ class RunContext:
                         or declaration in reverse and reverse[declaration] != token):
                     return False
                 merged[token], reverse[declaration] = declaration, token
-            if len(merged) > bounds.max_nodes:
+            if len(merged) > self._run_control_bounds.max_nodes:
                 raise DataflowError('BUDGET_EXCEEDED', 'Run execution bindings exceed the original node bound')
             try:
-                document(merged, maximum=bounds.max_control_bytes)
+                document(merged, maximum=self._run_control_bounds.max_control_bytes)
             except RecoveryContractError:
                 raise DataflowError('BUDGET_EXCEEDED', 'Run execution bindings exceed the control byte bound') from None
             self._control_declarations = merged
@@ -515,18 +521,23 @@ class RunContext:
                 self._execution_control_admitted = True
 
     def get_execution_shares(self, *, bounds):
-        """Borrow one run-owned 07 authority; 01 never counts or grants calls."""
+        """Borrow 07's state bounded by the original run, never a first action.
+
+        The caller keeps validating its own graph/messages against ``bounds``;
+        different action budgets do not change the run authority's total table.
+        """
         from demiflow.execution.scheduler.execution_shares import ExecutionShareState
+        from demiflow.execution.contracts.dataflow import Bounds
         from demiflow.execution.contracts.dataflow_errors import DataflowError
         with self._object_resource_lock:
             self.assert_execution_control_ready()
+            if type(bounds) is not Bounds:
+                raise DataflowError('INVALID_CONTRACT', 'Execution authority requires original action Bounds')
             if self._execution_shares is None:
                 groups = {} if self.execution is None else self.execution.node_groups
                 state = ExecutionShareState(run_id=self.ref.run_id, fence=self.fence,
-                    quota_epoch=self.attempt, node_groups=groups, bounds=bounds)
-                self._execution_shares, self._execution_shares_bounds = state, bounds
-            elif self._execution_shares_bounds != bounds:
-                raise DataflowError('INVALID_CONTRACT', 'Run execution authority bounds changed')
+                    quota_epoch=self.attempt, node_groups=groups, bounds=self._run_control_bounds)
+                self._execution_shares = state
             return self._execution_shares
 
     def __enter__(self):
@@ -579,6 +590,10 @@ class RunContext:
             self.explicit_limits = frozenset(configuration.get("limits_explicit", ()))
             self.unconfirmed_window = configuration.get('unconfirmed_window', 'hard')
             bounds = self._bind_execution_configuration(configuration, existing=old is not None)
+            if bounds is None:
+                from demiflow.planning.dataflow_policy import resolve_runtime_policy
+                _, bounds = resolve_runtime_policy({}, configuration['limits'], provider='local')
+            self._run_control_bounds = bounds
             self.deadline = configuration["started_at"] + self.limits["timeout_s"]
             if not self.external_control:
                 if not self.resuming:

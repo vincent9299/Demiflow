@@ -37,8 +37,7 @@ def test_node_only_run_lazily_owns_one_authority_and_never_reopens_after_exit(tm
         assert run.request_shares is None
         assert run.get_execution_shares(bounds=bounds) is state
         assert run.journal.source_binding('execution-control-origin') is None
-        with pytest.raises(DataflowError, match='bounds changed'):
-            run.get_execution_shares(bounds=replace(bounds, max_nodes=bounds.max_nodes - 1))
+        assert run.get_execution_shares(bounds=replace(bounds, max_nodes=1)) is state
     with pytest.raises(RecoveryContractError, match='active run'):
         run.get_execution_shares(bounds=bounds)
     assert run._execution_shares is state  # Closing is not a grant refund.
@@ -104,11 +103,49 @@ def test_binding_node_and_byte_budgets_reject_without_changing_snapshot(tmp_path
         assert run.commit_control_bindings({'a': 'first'}, bounds=bounds)
         for limited in (replace(bounds, max_nodes=1), replace(bounds, max_control_bytes=8)):
             with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
-                run.commit_control_bindings({'b': 'second'}, bounds=limited)
+                run.commit_control_bindings({'b': 'second', 'c': 'third'}, bounds=limited)
             assert run.control_declarations == {'a': 'first'}
         with pytest.raises(DataflowError):
             run.commit_control_bindings({'b': True}, bounds=bounds)
         assert run.control_declarations == {'a': 'first'}
+
+
+def test_distinct_action_budgets_share_original_run_control_ceiling(tmp_path):
+    with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(node_groups={'a': 1, 'b': 2})) as run:
+        original = _bounds(run)
+        small = replace(original, max_nodes=1, max_control_bytes=128, max_resident_bytes=1024)
+        large = replace(original, max_nodes=8, max_control_bytes=1024, max_resident_bytes=8192)
+        first = run.get_execution_shares(bounds=small)
+        assert first._bounds == original and dict(first.node_groups) == {'a': 1, 'b': 2}
+        assert run.get_execution_shares(bounds=large) is first
+        assert run.commit_control_bindings({'first-token': 'first-node'}, bounds=small)
+        assert run.commit_control_bindings({'second-token': 'second-node'}, bounds=large)
+        assert run.commit_control_bindings({'third-token': 'third-node'}, bounds=small)
+        assert len(run.control_declarations) == 3
+
+
+def test_larger_action_budget_cannot_expand_original_run_node_table(tmp_path):
+    with RunContext.start(tmp_path / 'run') as run:
+        original = _bounds(run)
+        broader = replace(original, max_nodes=original.max_nodes + 1)
+        members = {'token-' + str(i): 'node-' + str(i) for i in range(original.max_nodes)}
+        assert run.commit_control_bindings(members, bounds=broader)
+        with pytest.raises(DataflowError, match='original node bound'):
+            run.commit_control_bindings({'extra-token': 'extra-node'}, bounds=broader)
+        assert len(run.control_declarations) == original.max_nodes
+
+
+def test_larger_action_budget_cannot_expand_original_run_byte_table(tmp_path):
+    with RunContext.start(tmp_path / 'run', limits={'max_control_bytes': 1024**2}) as run:
+        original = _bounds(run)
+        broader = replace(original, max_control_bytes=2 * original.max_control_bytes)
+        assert run.get_execution_shares(bounds=broader)._bounds.max_control_bytes == 1024**2
+        def members(start, end):
+            return {str(i).zfill(128): ('node-' + str(i)).ljust(128, 'x') for i in range(start, end)}
+        assert run.commit_control_bindings(members(0, 2048), bounds=broader)
+        with pytest.raises(DataflowError, match='control byte bound'):
+            run.commit_control_bindings(members(2048, 4096), bounds=broader)
+        assert len(run.control_declarations) == 2048
 
 
 @pytest.mark.parametrize('admitted', [False, True])
