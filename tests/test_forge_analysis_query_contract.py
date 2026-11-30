@@ -36,6 +36,22 @@ def test_native_entrypoint_refuses_before_engine_call_without_real_owned_sandbox
         query.main()
 
 
+def test_sql_child_requires_the_optional_sql_dependency(tmp_path, monkeypatch):
+    import builtins
+
+    original = builtins.__import__
+
+    def without_datafusion(name, *args, **kwargs):
+        if name == "datafusion":
+            raise ModuleNotFoundError(name=name)
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", without_datafusion)
+    with pytest.raises(ForgeError, match=r"requires demiflow\[workbench-sql\]") as failure:
+        query._execute({}, tmp_path)
+    assert failure.value.code == "operation_rejected"
+
+
 def test_completed_file_manifest_is_bounded_and_does_not_follow_links(tmp_path):
     root = tmp_path/"result"; (root/"_versions").mkdir(parents=True)
     (root/"_versions/1.manifest").write_bytes(b"manifest")
