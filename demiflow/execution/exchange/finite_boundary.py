@@ -1,0 +1,328 @@
+"""Finite checkpoint ranges over the original sealed manifest frame stream.
+
+Frame positions include records for other targets. This proof validates those
+frames and derives actual target row counts; positions never become delivery or
+routing identities. No body is copied into a second recovery carrier.
+"""
+from collections.abc import Mapping
+from dataclasses import dataclass, asdict
+import hashlib
+from types import MappingProxyType
+
+from ..contracts.dataflow import ArtifactRef
+from ..contracts.dataflow_errors import DataflowError
+from ..contracts import local_boundary as contract
+from ..contracts.record_codec import decode_frame, decode_document, line_limit, read_chunk_bytes, admit_workspace, retained_record_bytes
+from ..storage.segments import block_chunks, block_totals, FINITE_RECORDS_MEDIA, RECORDS_MEDIA, SEGMENTS_MEDIA
+from ..storage.streams import frame_stream
+from .streams import exchange_stream_targets
+
+
+def _fail(message, code='CORRUPT_ARTIFACT'):
+    raise DataflowError(code, 'Finite boundary proof: ' + message)
+
+
+class _VerifiedReads:
+    def __init__(self, store):
+        self.store = store
+
+    def read(self, ref, *, max_bytes, chunk_bytes=None):
+        if ref.size_bytes > max_bytes:
+            _fail('artifact exceeds the original read bound', 'BUDGET_EXCEEDED')
+        options = {} if chunk_bytes is None else {'chunk_bytes': chunk_bytes}
+        source = iter(self.store.read(ref, max_bytes=max_bytes, **options))
+        count, digest = 0, hashlib.sha256()
+        try:
+            for chunk in source:
+                if type(chunk) is not bytes or count + len(chunk) > ref.size_bytes:
+                    _fail('artifact bytes exceed their original identity')
+                count += len(chunk); digest.update(chunk)
+                yield chunk
+            if count != ref.size_bytes or digest.hexdigest() != ref.digest:
+                _fail('artifact differs from its original content identity')
+        finally:
+            close = getattr(source, 'close', None)
+            if close is not None: close()
+
+
+@dataclass(frozen=True)
+class FiniteManifestProof:
+    """Process-local counts from a complete bounded manifest scan."""
+    manifest_ref: ArtifactRef
+    total_frames: int
+    target_rows: Mapping
+    selected_rows: Mapping
+
+
+def _finite_records(*, spec, producer_partition, manifest_ref, total_frames, store, bounds, frame_call=None, on_retained=None):
+    """Scan original finite frames, yielding (Record, global index, target)."""
+    if (spec.mode != 'finite_sealed' or type(total_frames) is not int or total_frames < 0
+            or total_frames > bounds.max_output_rows or type(manifest_ref) is not ArtifactRef):
+        _fail('missing original finite producer/count', 'INVALID_CONTRACT')
+    targets = exchange_stream_targets(spec, producer_partition)
+    if manifest_ref.media_type not in (FINITE_RECORDS_MEDIA, RECORDS_MEDIA, SEGMENTS_MEDIA):
+        _fail('manifest uses an unrecognized finite representation')
+    verified = _VerifiedReads(store)
+    index_bytes = [0]
+    broadcast = None
+    stream = None
+    def call(function, *args, retained=0, **kwargs):
+        held = index_bytes[0] + (len(broadcast[2]) + 512 if broadcast is not None else 0)
+        if frame_call is not None:
+            return frame_call(function, *args, retained=held + retained, **kwargs)
+        return function(*args, retained=held + retained, **kwargs)
+    def index_call(function, *args, retained=0, **kwargs):
+        return call(function, *args, retained=retained + (stream.buffered_bytes if stream is not None else 0), **kwargs)
+    declared, size = block_totals(verified, manifest_ref, bounds, frame_call=index_call)
+    if (size > spec.storage_bytes or size > bounds.max_spill_bytes
+            or declared is not None and declared != total_frames):
+        _fail('manifest totals differ from original storage/member facts')
+    stream = frame_stream(block_chunks(verified, manifest_ref, bounds, chunk_bytes=read_chunk_bytes(bounds),
+        frame_call=index_call, on_retained=lambda size: index_bytes.__setitem__(0, size)), bounds,
+        check_workspace=lambda size: call(admit_workspace, size, bounds))
+    frames = byte_count = 0
+    from .dataflow_channels import _route_targets
+    try:
+        while True:
+            if spec.routing == 'broadcast' and frames % len(targets) == 0:
+                broadcast = None
+            line = stream.readline(line_limit(bounds))
+            if not line: break
+            byte_count += len(line)
+            raw, metadata = call(decode_frame, line, bounds, finite=True, retained=stream.buffered_bytes)
+            del line
+            record = call(decode_document, raw, record_id=metadata['record_id'], sequence=metadata['sequence'],
+                          bounds=bounds, retained=stream.buffered_bytes)
+            if spec.routing == 'forward':
+                expected = targets[0]
+            elif spec.routing == 'rebalance':
+                expected = spec.consumer_partitions[frames % len(spec.consumer_partitions)]
+            elif spec.routing == 'broadcast':
+                index = frames % len(spec.consumer_partitions)
+                current = metadata['record_id'], metadata['sequence'], raw
+                if index == 0: broadcast = current
+                elif current != broadcast: _fail('broadcast copies differ from their original record')
+                expected = spec.consumer_partitions[index]
+                del current
+            else:
+                expected, = _route_targets(record, spec=spec, ordinal=frames, window=spec.storage_bytes)
+            if metadata['target'] != expected or expected not in targets:
+                _fail('actual frame target differs from original routing')
+            if frames >= total_frames or byte_count > size:
+                _fail('manifest exceeds its original frame/byte count')
+            if record.payload_ref is not None:
+                # Original external payloads remain under their owner; verify
+                # their immutable bytes without materializing another Record.
+                chunk_size = read_chunk_bytes(bounds)
+                payload = iter(verified.read(record.payload_ref, max_bytes=bounds.max_row_bytes, chunk_bytes=chunk_size))
+                try:
+                    while True:
+                        call(admit_workspace, chunk_size, bounds,
+                             retained=stream.buffered_bytes + len(raw) + retained_record_bytes(record, bounds))
+                        try: chunk = next(payload)
+                        except StopIteration: break
+                        del chunk
+                finally:
+                    payload.close()
+            del raw, metadata
+            if on_retained is not None:
+                on_retained(index_bytes[0] + stream.buffered_bytes
+                            + (len(broadcast[2]) + 512 if broadcast is not None else 0))
+            yield record, frames, expected
+            frames += 1
+            del record
+        if frames != total_frames or byte_count != size or spec.routing == 'broadcast' and frames % len(targets):
+            _fail('manifest did not complete its exact original range')
+    finally:
+        stream.close()
+        if on_retained is not None:
+            on_retained(0)
+
+
+def verify_finite_manifest(*, spec, producer_partition, manifest_ref, total_frames,
+                           selections, store, bounds, frame_call=None):
+    """Read actual finite frames, authenticating content, routing and ranges.
+
+    ``selections`` maps each reachable target to its finite global-frame ranges.
+    Returned target counts use decoded targets, never range length arithmetic.
+    No business operator is invoked and no new material is published.
+    """
+    if (spec.mode != 'finite_sealed' or type(total_frames) is not int or not 0 <= total_frames <= bounds.max_output_rows
+            or type(manifest_ref) is not ArtifactRef):
+        _fail('missing original finite producer/count', 'INVALID_CONTRACT')
+    targets = exchange_stream_targets(spec, producer_partition)
+    if not isinstance(selections, Mapping) or set(selections) != set(targets):
+        _fail('selection differs from reachable sealed targets', 'FENCED')
+    ranges = {}
+    for target, values in selections.items():
+        normalized = contract.decode_checkpoint_coverage(dict(kind='finite',
+            manifest_ref=asdict(manifest_ref), ranges=values), bounds=bounds)
+        ranges[target] = normalized['ranges']
+        if any(end > total_frames for _, end in ranges[target]):
+            _fail('selection exceeds its original manifest frame count')
+    counts = dict.fromkeys(targets, 0)
+    selected = dict.fromkeys(targets, 0)
+    records = _finite_records(spec=spec,producer_partition=producer_partition,manifest_ref=manifest_ref,
+        total_frames=total_frames,store=store,bounds=bounds,frame_call=frame_call)
+    try:
+        for record, index, target in records:
+            counts[target] += 1
+            if any(start <= index < end for start,end in ranges[target]): selected[target] += 1
+            del record
+    finally:
+        records.close()
+    return FiniteManifestProof(manifest_ref,total_frames,MappingProxyType(counts),MappingProxyType(selected))
+
+
+def project_completed_streams(completion, *, physical, store, bounds):
+    """Read exact completed channel ranges for gap consumers; never fake capture.
+
+    Finite ranges come from actual successful manifests/seals, not the routing
+    ordinal. Incremental ranges require the original v3 exact completion form.
+    13 still validates/owns the WorkCompletion and confirmation authority.
+    """
+    from .dataflow_channels import read_completion_frontiers, channel_producer_completions, read_finite_seal_members
+    from .completion_coverage import decode_completion_coverage
+    from .streams import exchange_stream_producers
+    result = dict(inputs=[],outputs=[],prefix=dict(inputs=[],outputs=[],output_positions=[]))
+    specs = {spec.channel_id:spec for spec in physical.exchanges}
+    for channel,doc in read_completion_frontiers(completion,physical=physical,store=store,bounds=bounds).items():
+        spec = specs[channel]
+        if spec.mode != 'finite_sealed':
+            if doc['schema'] != 'demiflow.channel_completion.v3':
+                _fail('older completion lacks exact stream ranges','UNSUPPORTED_CAPABILITY')
+            for direction in ('inputs','outputs'):
+                result[direction].extend(doc['exact_coverage'][direction])
+                result['prefix'][direction].extend(doc['exact_coverage']['prefix'][direction])
+            continue
+        state = doc['channel_state']
+        members = {}
+        directions = {}
+        if completion.partition_id in spec.producer_partitions:
+            own, = channel_producer_completions(state)
+            members[own.partition_id] = own
+            directions['outputs'] = [(own.partition_id,target) for target in exchange_stream_targets(spec,own.partition_id)]
+        if completion.partition_id in spec.consumer_partitions:
+            if state['seal_ref'] is None: _fail('completed finite input lacks its original seal','CAPACITY_PENDING')
+            sealed = read_finite_seal_members(ArtifactRef(**state['seal_ref']),spec=spec,store=store,bounds=bounds)
+            for member in sealed:
+                if member.partition_id in members and members[member.partition_id] != member:
+                    _fail('one completed channel changes its original manifest','FENCED')
+                members[member.partition_id] = member
+            directions['inputs'] = [(producer,completion.partition_id)
+                for producer in exchange_stream_producers(spec,completion.partition_id)]
+        for member in members.values():
+            total = member.last_sequence + 1
+            verify_finite_manifest(spec=spec,producer_partition=member.partition_id,manifest_ref=member.manifest_ref,
+                total_frames=total,selections={target:([[0,total]] if total else [])
+                    for target in exchange_stream_targets(spec,member.partition_id)},store=store,bounds=bounds)
+        for direction,pairs in directions.items():
+            for producer,target in pairs:
+                member = members[producer]; total = member.last_sequence + 1
+                result[direction].append(dict(stream=dict(kind='edge',edge_id=spec.edge_id,
+                    producer_partition=producer,target_partition=target,route_epoch=spec.route_epoch),
+                    coverage=dict(kind='finite',manifest_ref=asdict(member.manifest_ref),ranges=[[0,total]] if total else [])))
+    canonical = decode_completion_coverage(result,bounds=bounds)
+    return MappingProxyType({direction: tuple(MappingProxyType(dict(
+        stream=contract.decode_checkpoint_stream(item['stream'],bounds=bounds),
+        coverage=contract.decode_checkpoint_coverage(item['coverage'],bounds=bounds))) for item in canonical[direction])
+        for direction in ('inputs','outputs')} | {'prefix': contract.decode_checkpoint_prefix(canonical['prefix'],bounds=bounds)})
+
+
+class FiniteBoundaryVerifier:
+    """Join original finite completion facts to candidate consumer ranges."""
+    def __init__(self, *, specs, store, bounds):
+        self.specs = {spec.edge_id: spec for spec in specs if spec.mode == 'finite_sealed'}
+        self.store, self.bounds = store, bounds
+        self.producers, self.finished_consumers, self.coverages = {}, {}, {}
+
+    def _admit_metadata(self):
+        # Original candidate/window bounds apply to the proof too; no history
+        # survives the call and no table is allowed to grow with total rows.
+        if (len(self.producers) + len(self.finished_consumers) + len(self.coverages)
+                > self.bounds.max_pending_events):
+            _fail('finite proof exceeds its original metadata window', 'BUDGET_EXCEEDED')
+        from ..contracts.record_codec import metadata_bytes
+        member_fields = lambda member: (member.partition_id, member.generation, member.last_sequence, member.manifest_ref)
+        closed = ([(key,member_fields(value)) for key,value in self.producers.items()],
+            [(key,tuple(member_fields(member) for member in values.values()))
+                for key,values in self.finished_consumers.items()], self.coverages)
+        if metadata_bytes(closed) > min(self.bounds.max_control_bytes,self.bounds.max_resident_bytes):
+            _fail('finite proof metadata exceeds original byte budget', 'BUDGET_EXCEEDED')
+
+    def completion(self, completed, doc):
+        """Adopt only a channel document already verified from WorkCompletion."""
+        from .dataflow_channels import channel_producer_completions
+        state = doc['channel_state']; spec = self.specs[state['edge_id']]
+        if completed.partition_id in spec.producer_partitions:
+            members = channel_producer_completions(state)
+            if len(members) != 1 or members[0].partition_id != completed.partition_id:
+                _fail('finite output lacks its original successful producer')
+            key = spec.edge_id, completed.partition_id
+            if key in self.producers and self.producers[key] != members[0]:
+                _fail('one producer changes its original manifest', 'FENCED')
+            self.producers[key] = members[0]
+        if completed.partition_id in spec.consumer_partitions:
+            from .dataflow_channels import read_finite_seal_members
+            if state['seal_ref'] is None:
+                _fail('finite completed consumer lacks its original seal', 'CAPACITY_PENDING')
+            members = read_finite_seal_members(ArtifactRef(**state['seal_ref']), spec=spec,
+                store=self.store, bounds=self.bounds)
+            self.finished_consumers[spec.edge_id, completed.partition_id] = {
+                member.partition_id: member for member in members}
+            if 'exact_coverage' in doc:
+                for item in doc['exact_coverage']['inputs']:
+                    member = self.finished_consumers[spec.edge_id, completed.partition_id][item['stream']['producer_partition']]
+                    full = [[0, member.last_sequence + 1]] if member.last_sequence >= 0 else []
+                    if (item['coverage']['manifest_ref'] != {name: getattr(member.manifest_ref, name)
+                            for name in ('digest','size_bytes','store_id','key','media_type')}
+                            or item['coverage']['ranges'] != full):
+                        _fail('completed finite input differs from its original sealed manifest')
+        self._admit_metadata()
+
+    def coverage(self, stream, coverage):
+        """Add fixed processed/pending/gap frames without implying completion."""
+        spec = self.specs.get(stream['edge_id'])
+        if (spec is None or stream['route_epoch'] != spec.route_epoch
+                or stream['target_partition'] not in exchange_stream_targets(spec, stream['producer_partition'])
+                or coverage['kind'] != 'finite'):
+            _fail('range differs from its sealed finite stream', 'FENCED')
+        key = spec.edge_id, stream['producer_partition'], stream['target_partition']
+        if (spec.edge_id, stream['target_partition']) in self.finished_consumers:
+            _fail('completed consumer also claims a live finite boundary', 'FENCED')
+        ref = ArtifactRef(**dict(coverage['manifest_ref']))
+        previous, ranges = self.coverages.get(key, (ref, []))
+        if previous != ref:
+            _fail('one finite stream changes its original manifest', 'FENCED')
+        if contract.checkpoint_ranges_intersect(ranges, coverage['ranges']):
+            _fail('processed/pending/gap finite ranges overlap')
+        self.coverages[key] = ref, contract.merge_checkpoint_ranges([*ranges, *coverage['ranges']])
+        self._admit_metadata()
+
+    def prove(self):
+        """Verify all producers and exact range conservation for every real target."""
+        edges = self.specs  # An absent/unsealed producer is not a proven empty stream.
+        results = {}
+        for edge in edges:
+            spec = self.specs[edge]
+            if {producer for eid, producer in self.producers if eid == edge} != set(spec.producer_partitions):
+                _fail('finite scope lacks an original successful producer', 'CAPACITY_PENDING')
+            for producer in spec.producer_partitions:
+                original = self.producers[edge, producer]
+                total = original.last_sequence + 1
+                full = [[0, total]] if total else []
+                selections = {}
+                for target in exchange_stream_targets(spec, producer):
+                    if (edge, target) in self.finished_consumers:
+                        if self.finished_consumers[edge, target][producer] != original:
+                            _fail('completed consumer seal differs from this original producer', 'FENCED')
+                        ref, ranges = original.manifest_ref, full
+                    else:
+                        ref, ranges = self.coverages.get((edge, producer, target), (None, None))
+                    if ref != original.manifest_ref or ranges != full:
+                        _fail('finite producer has missing or changed consumer coverage')
+                    selections[target] = ranges
+                results[edge, producer] = verify_finite_manifest(spec=spec, producer_partition=producer,
+                    manifest_ref=original.manifest_ref, total_frames=total, selections=selections,
+                    store=self.store, bounds=self.bounds)
+        return MappingProxyType(results)

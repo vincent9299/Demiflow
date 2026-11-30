@@ -27,13 +27,13 @@ def decode_completion_coverage(value, *, bounds):
                 raise DataflowError('INVALID_CONTRACT', 'Completion stream coverage is not closed')
             stream = contract.decode_checkpoint_stream(item['stream'], bounds=bounds)
             coverage = contract.decode_checkpoint_coverage(item['coverage'], bounds=bounds)
-            if stream['kind'] != 'edge' or coverage['kind'] != 'edge':
+            if stream['kind'] != 'edge' or coverage['kind'] not in ('edge', 'finite'):
                 raise DataflowError('INVALID_CONTRACT', 'Channel completion requires original edge ranges')
             key = contract.checkpoint_stream_id(stream)
             if key in seen:
                 raise DataflowError('INVALID_CONTRACT', 'Completion repeats one original stream')
             seen.add(key)
-            blocks.update(block['delivery_id'] for block in coverage['blocks'])
+            blocks.update(block['delivery_id'] for block in coverage.get('blocks', ()))
             if len(blocks) > bounds.max_pending_events:
                 raise DataflowError('BUDGET_EXCEEDED', 'Completion exact blocks exceed their joint window')
             entries.append(dict(stream=thaw_json(stream), coverage=thaw_json(coverage)))
@@ -71,6 +71,12 @@ def validate_completion_coverage(value, *, spec, partition, bounds):
         if not prefixes.keys() <= actual.keys():
             raise DataflowError('FENCED', 'Completion prefix has no original exact stream')
         for key, item in actual.items():
+            if (item['coverage']['kind'] == 'finite') != (spec.mode == 'finite_sealed'):
+                raise DataflowError('FENCED', 'Completion coverage uses another channel coordinate space')
+            if item['coverage']['kind'] == 'finite':
+                if key in prefixes:
+                    raise DataflowError('FENCED', 'Finite manifest ranges cannot acquire route prefixes')
+                continue
             if item['coverage']['through_route'] != prefixes.get(key, {}).get('through_route', 0):
                 raise DataflowError('FENCED', 'Completion range differs from its explicit prefix certificate')
         expected = set()

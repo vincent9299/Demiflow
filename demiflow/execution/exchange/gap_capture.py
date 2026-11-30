@@ -89,7 +89,7 @@ class GapCapture:
         if contract.checkpoint_coverages_intersect(self._processed, self._pending, bounds=bounds):
             _fail('INVALID_CONTRACT', 'gap processed and pending inputs overlap')
         self._bounds, self._lock = bounds, threading.Lock()
-        self._entries, self._frontier, self._expected = {}, None, None
+        self._entries, self._saved, self._frontier, self._expected = {}, {}, None, None
         self._metadata = self._saved_bytes = 0
         self._retained_metadata = self._frontier_metadata = 0
         self._saving = self._closed = False
@@ -99,8 +99,10 @@ class GapCapture:
     def retained_bytes(self):
         """Current bounded descriptor metadata, excluding the original borrowed body."""
         with self._lock:
-            return (self._retained_metadata + self._frontier_metadata
-                    + sum(metadata_bytes(entry.materials) for entry in self._entries.values()))
+            return ((metadata_bytes((self.stream,self._processed,self._pending)) if not self._closed else 0)
+                    + self._retained_metadata + self._frontier_metadata
+                    + sum(metadata_bytes(entry.materials) for entry in self._entries.values())
+                    + (metadata_bytes(self._saved) if self._saved else 0))
 
     def _open(self):
         if self._closed:
@@ -110,6 +112,58 @@ class GapCapture:
         removed = contract.merge_checkpoint_ranges(list(_selected(block, self._processed)) + list(_selected(block, self._pending)))
         return _subtract(block['rows'], removed)
 
+    def adopt_saved_gap(self, gap):
+        """Carry remaining original ACK material into this fixed new capture.
+
+        The caller must first validate the original ACK and preserve its root
+        hold until 13 adopts the next candidate closure. This method grants no
+        pin, confirmation or permission to invent old ranges. It only checks
+        the existing descriptor/material identities and subtracts this fixed
+        capture's processed/pending ranges. Final prior_proof validation still
+        binds old blocks to the preceding original ACK.
+        """
+        self._open()
+        gap = thaw_json(contract.normalize_checkpoint_gap(gap, bounds=self._bounds))
+        if (gap['stream'] != self.stream or gap['coverage']['kind'] != 'edge'
+                or gap['recovery']['kind'] != 'material'):
+            _fail('FENCED', 'saved gap differs from the original incremental stream/material')
+        proposed = {}
+        for block in gap['coverage']['blocks']:
+            if not self._needed(block):
+                continue
+            materials = tuple(value for value in gap['recovery']['materials']
+                if (value['delivery_id'], value['block_id']) == (block['delivery_id'], block['block_id']))
+            proposed[block['delivery_id']] = (block, materials)
+        with self._lock:
+            self._open()
+            if self._saving:
+                _fail('CAPACITY_PENDING', 'cannot replace saved gap while saver is active')
+            saved = dict(self._saved)
+            for key,value in proposed.items():
+                if key in saved and saved[key] != value:
+                    _fail('FENCED', 'saved gap retransmission changed its original identity or material')
+                if key in self._entries:
+                    _fail('FENCED', 'saved gap duplicates a newly adopted physical block')
+                saved[key] = value
+            if (len(saved) + len(self._entries) > self._bounds.max_pending_events
+                    or metadata_bytes(saved) + self._retained_metadata > self._bounds.max_control_bytes):
+                _fail('CAPACITY_PENDING', 'saved gap exceeds the original capture window')
+            expected = None if self._expected is None else dict(self._expected)
+            if expected is not None:
+                for key,(block, _) in saved.items():
+                    old = expected.get(key)
+                    if old is not None and not contract.checkpoint_block_matches(old, block):
+                        _fail('FENCED', 'saved gap changes the current frontier original block')
+                    rows = self._needed(block)
+                    if old is not None:
+                        rows = contract.merge_checkpoint_ranges(list(old['rows']) + rows)
+                    expected[key] = {**block, 'rows': rows}
+                if len(expected) > self._bounds.max_pending_events:
+                    _fail('CAPACITY_PENDING', 'combined gap exceeds the original capture window')
+            self._saved, self._expected = saved, expected
+            if expected is not None:
+                self._frontier_metadata = metadata_bytes(self._frontier) + metadata_bytes(expected)
+
     def adopt(self, payload, hold, *, rows=None):
         """Take an already-retained original body before post-capture business work.
 
@@ -117,6 +171,7 @@ class GapCapture:
         remains with the caller on failure. ``rows`` are block indices, never
         route ordinal arithmetic. The bounded window applies before adoption.
         """
+        self._open()
         block = validate_transfer_payload(payload)
         payload = thaw_json(payload)
         if any(payload[name] != self.stream[name] for name in
@@ -135,6 +190,14 @@ class GapCapture:
         size = len(document(payload, self._bounds.max_control_bytes)) + len(document(descriptor, self._bounds.max_control_bytes))
         with self._lock:
             self._open()
+            inherited = self._saved.get(payload['delivery_id'])
+            if inherited is not None:
+                if (not contract.checkpoint_block_matches(inherited[0], descriptor)
+                        or not contract.checkpoint_ranges_contain(inherited[0]['rows'], self._needed(descriptor))):
+                    _fail('FENCED', 'physical retransmission differs from original saved gap')
+                if hold is not None:
+                    hold.close()
+                return
             old = self._entries.get(payload['delivery_id'])
             if old is not None:
                 if old.payload != payload or old.descriptor != descriptor:
@@ -143,7 +206,8 @@ class GapCapture:
                     hold.close()
                 return
             if (len(self._entries) >= self._bounds.max_pending_events
-                    or self._metadata + size > self._bounds.max_control_bytes):
+                    or len(self._entries) + len(self._saved) >= self._bounds.max_pending_events
+                    or self._metadata + metadata_bytes(self._saved) + size > self._bounds.max_control_bytes):
                 _fail('CAPACITY_PENDING', 'gap capture window is full; save or advance the original cut')
             needed = self._needed(descriptor)
             if self._expected is not None:
@@ -172,6 +236,31 @@ class GapCapture:
                         _fail('FENCED', 'frontier changes an original delivery block')
                     block['rows'] = contract.merge_checkpoint_ranges(list(previous['rows']) + list(block['rows']))
                 expected[block['delivery_id']] = block
+        self._install_frontier(frontier, expected)
+
+    def set_completed_frontier(self, projected_coverage):
+        """Fix streams read by 11 from the original authenticated completion.
+
+        The original saver calls project_completed_streams outside the capture
+        lock. This input is that checked projection, not logical output numbers
+        fabricated for a finished producer. No I/O or business callback runs in
+        this method. Finite manifest positions use their independent variant.
+        """
+        from .completion_coverage import decode_completion_coverage
+        coverage = decode_completion_coverage(projected_coverage, bounds=self._bounds)
+        matches = [item for item in coverage['outputs'] if item['stream'] == self.stream]
+        if len(matches) != 1 or matches[0]['coverage']['kind'] != 'edge':
+            _fail('FENCED', 'completed gap frontier lacks its exact incremental stream')
+        # Normalize/freeze using 16's same bounded closed stream/range values.
+        selected = contract.decode_checkpoint_coverage(matches[0]['coverage'], bounds=self._bounds)
+        certificate = next((item for item in coverage['prefix']['outputs'] if item['stream'] == self.stream), None)
+        if selected['through_route'] != (certificate['through_route'] if certificate is not None else 0):
+            _fail('FENCED', 'completed frontier changes its original prefix')
+        fixed = ('completion', selected, None if certificate is None else contract.decode_checkpoint_prefix(
+            dict(inputs=[],outputs=[certificate],output_positions=[]), bounds=self._bounds))
+        self._install_frontier(fixed, {block['delivery_id']: thaw_json(block) for block in selected['blocks']})
+
+    def _install_frontier(self, frontier, expected):
         for block in expected.values():
             block['rows'] = self._needed(block)
         expected = {key: block for key, block in expected.items() if block['rows']}
@@ -179,6 +268,18 @@ class GapCapture:
             self._open()
             if self._frontier is not None and self._frontier != frontier:
                 _fail('FENCED', 'captured producer frontier cannot advance or be rebound')
+            for key, (block, _) in self._saved.items():
+                old = expected.get(key)
+                if old is not None and not contract.checkpoint_block_matches(old, block):
+                    _fail('FENCED', 'frontier changes an original saved gap block')
+                rows = self._needed(block)
+                if old is not None:
+                    rows = contract.merge_checkpoint_ranges(list(old['rows']) + rows)
+                if rows:
+                    expected[key] = {**block, 'rows': rows}
+            if (len(expected) > self._bounds.max_pending_events
+                    or metadata_bytes(frontier) + metadata_bytes(expected) > self._bounds.max_control_bytes):
+                _fail('CAPACITY_PENDING', 'combined producer frontier exceeds the original capture window')
             for key, entry in self._entries.items():
                 if key in expected and not contract.checkpoint_block_matches(entry.descriptor, expected[key]):
                     _fail('FENCED', 'frontier differs from the actually received block')
@@ -324,13 +425,15 @@ class GapCapture:
                 return None
             blocks, materials = [], []
             for key, block in self._expected.items():
+                saved = self._saved.get(key)
                 entry = self._entries.get(key)
-                if entry is None or not entry.materials:
+                if saved is None and (entry is None or not entry.materials):
                     _fail('CAPACITY_PENDING', 'original producer frontier still has an unsaved gap')
-                if not contract.checkpoint_ranges_contain(entry.descriptor['rows'], block['rows']):
+                descriptor, available = saved if saved is not None else (entry.descriptor, entry.materials)
+                if not contract.checkpoint_ranges_contain(descriptor['rows'], block['rows']):
                     _fail('CAPACITY_PENDING', 'gap capture has not adopted every selected original row')
                 blocks.append(block)
-                for material in entry.materials:
+                for material in available:
                     start = material['block_row_start']
                     end = start + material['frame_end'] - material['frame_start']
                     for left, right in _intersection([[start, end]], block['rows']):
@@ -351,6 +454,8 @@ class GapCapture:
             self._closed = True
             self._retained_metadata = self._frontier_metadata = 0
             self._frontier = self._expected = None
+            self._saved = {}
+            self.stream = self._processed = self._pending = None
             entries, self._entries = tuple(self._entries.values()), {}
         for entry in entries:
             if entry.hold is not None:

@@ -292,6 +292,8 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
     produced, consumed, selected_terminal = {}, {}, set()
     producer_prefixes, consumer_prefixes = {}, {}
     completed_digests = {}
+    from .finite_boundary import FiniteBoundaryVerifier
+    finite = FiniteBoundaryVerifier(specs=physical.exchanges, store=store, bounds=bounds)
     for work_id, completed in completed_evidence.items():
         if (type(completed) is not WorkCompletion or completed.work_id != work_id
                 or completed.action_id != graph.action_id
@@ -313,7 +315,8 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
         inherited = prior_proof is not None and prior_proof.completed_digests.get(work_id) == completed_digests[work_id]
         for channel, doc in docs.items():
             if doc['channel_state']['mode'] == 'finite_sealed':
-                _fail('mixed finite completion requires its original manifest range projection', 'UNSUPPORTED_CAPABILITY')
+                finite.completion(completed, doc)
+                continue
             if doc['schema'] != 'demiflow.channel_completion.v3':
                 _fail('older completion lacks exact ranges for a mixed local candidate', 'UNSUPPORTED_CAPABILITY')
             cp = doc['exact_coverage']['prefix']
@@ -371,7 +374,12 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
                         or stream['source_version'] != contract.checkpoint_source_version(source)):
                     _fail('source input differs from its original sealed split and version', 'FENCED')
             else:
-                edge_stream(stream, work, occurrence=port['occurrence_id'], port=port['input_port'])
+                spec, _ = edge_stream(stream, work, occurrence=port['occurrence_id'], port=port['input_port'])
+                if (coverage['kind'] == 'finite') != (spec.mode == 'finite_sealed'):
+                    _fail('input coverage uses another channel coordinate space', 'FENCED')
+                if coverage['kind'] == 'finite':
+                    finite.coverage(stream, coverage)
+                    continue
                 if coverage['through_route'] and boundary['schema'] != contract.LOCAL_BOUNDARY_SCHEMA_V2:
                     _fail('compressed edge prefix requires original confirmed delivery-chain proof', 'UNSUPPORTED_CAPABILITY')
                 blocks = consumed.setdefault(contract.checkpoint_stream_id(stream), {})
@@ -383,6 +391,11 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
             edge_stream(gap['stream'], work)
             if gap['downstream_boundary'] != captured[work_id]['boundary_digest']:
                 _fail('gap targets another captured downstream boundary', 'FENCED')
+            if gap['coverage']['kind'] == 'finite':
+                finite.coverage(gap['stream'], gap['coverage'])
+                continue
+            if specs[gap['stream']['edge_id']].mode == 'finite_sealed':
+                _fail('finite gap cannot use an incremental block identity', 'FENCED')
             if gap['recovery']['kind'] != 'material':
                 _fail('replay gap requires original program/source/state proof', 'UNSUPPORTED_CAPABILITY')
             materials.slices(gap['recovery']['materials'])
@@ -398,6 +411,8 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
             for entry in output['blocks']:
                 spec, edge = edge_stream(entry['stream'], work, output=True,
                     occurrence=output['occurrence_id'], port=output['output_port'])
+                if spec.mode == 'finite_sealed':
+                    _fail('finite output requires original natural manifest completion', 'UNSUPPORTED_CAPABILITY')
                 block = thaw_json(entry['block'])
                 stream_id = contract.checkpoint_stream_id(entry['stream'])
                 _merge(produced.setdefault(stream_id, {}), block)
@@ -408,6 +423,8 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
                     materials.slices((entry['material'],))
             for edge in outgoing:
                 spec = specs[edge.edge_id]
+                if spec.mode == 'finite_sealed':
+                    _fail('unsealed finite producer cannot be captured as a completed manifest', 'CAPACITY_PENDING')
                 counts = [totals.get((edge.edge_id, target), 0) for target in spec.consumer_partitions]
                 if (any(count != output['rows'] for count in counts) if spec.routing == 'broadcast'
                         else sum(counts) != output['rows']):
@@ -437,6 +454,7 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
                     original = prior_proof.open_blocks.get(stream, {}).get(block['delivery_id'])
                     if original is None or not contract.checkpoint_block_matches(original, block):
                         _fail('old unprocessed block differs from its original ACK range', 'FENCED')
+    finite.prove()
     prove_stream_ranges(produced, consumed, producer_prefixes, consumer_prefixes)
     next_prefixes = {work_id: next_boundary_prefix(value, bounds=bounds) for work_id, value in parsed.items()}
     next_inputs = {contract.checkpoint_stream_id(item['stream']): item for value in next_prefixes.values()

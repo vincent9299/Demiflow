@@ -66,13 +66,13 @@ def next_boundary_prefix(boundary, *, bounds):
     result = dict(inputs=[], outputs=[], output_positions=[])
     blockers = {}
     for item in (*boundary['pending_inputs'], *boundary['gaps']):
-        if item['stream']['kind'] != 'edge':
+        if item['stream']['kind'] != 'edge' or item['coverage']['kind'] == 'finite':
             continue
         stream = contract.checkpoint_stream_id(item['stream'])
         first = min((block['first_route_sequence'] for block in item['coverage']['blocks']), default=2**63-1)
         blockers[stream] = min(blockers.get(stream, first), first)
     for item in boundary['inputs']:
-        if item['stream']['kind'] != 'edge':
+        if item['stream']['kind'] != 'edge' or item['coverage']['kind'] == 'finite':
             continue
         key = contract.checkpoint_stream_id(item['stream'])
         value = dict(values['inputs'].get(key, dict(stream=thaw_json(item['stream']), through_route=0, rows=0)))

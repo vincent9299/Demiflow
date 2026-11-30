@@ -814,6 +814,19 @@ def _verify_completion_seal(doc, spec, *, store, bounds):
                 or not store.inspect(_ref_from_doc(member["manifest_ref"]))):
             _fail("CORRUPT_ARTIFACT", "completion seal lacks an original succeeded producer")
 
+    return tuple(ProducerCompletion(item['partition_id'], item['generation'], item['status'],
+        item['last_sequence'], _ref_from_doc(item['manifest_ref'])) for item in seal['producers'])
+
+
+def read_finite_seal_members(seal_ref, *, spec, store, bounds):
+    """Read the original complete finite membership without granting confirmation."""
+    if type(seal_ref) is not ArtifactRef or spec.mode != 'finite_sealed':
+        _fail('INVALID_CONTRACT', 'Finite membership requires the original sealed scope')
+    members = _verify_completion_seal({'seal_ref': _ref_document(seal_ref)}, spec, store=store, bounds=bounds)
+    if any(member.generation != spec.route_epoch for member in members):
+        _fail('FENCED', 'Finite member generation differs from its sealed exchange')
+    return members
+
 
 def _verify_completion_deliveries(deliveries, state, spec, *, store, bounds, partition):
     if not deliveries:
@@ -971,7 +984,17 @@ def read_completion_frontiers(completion, *, physical, store, bounds):
         if doc["schema"] == _COMPLETION_SCHEMA_V3:
             from .completion_coverage import validate_completion_coverage
             exact = validate_completion_coverage(doc["exact_coverage"], spec=spec, partition=partition, bounds=bounds)
-            if partition in spec.producer_partitions:
+            if partition in spec.producer_partitions and spec.mode == 'finite_sealed':
+                members = channel_producer_completions(state)
+                if len(members) != 1:
+                    _fail('CORRUPT_ARTIFACT', 'Finite exact output lacks its original producer manifest')
+                member = members[0]
+                ranges = [[0, member.last_sequence + 1]] if member.last_sequence >= 0 else []
+                for item in exact['outputs']:
+                    if (item['coverage']['manifest_ref'] != _ref_document(member.manifest_ref)
+                            or item['coverage']['ranges'] != ranges):
+                        _fail('CORRUPT_ARTIFACT', 'Finite exact output differs from its actual original manifest')
+            elif partition in spec.producer_partitions:
                 for item in exact['outputs']:
                     for block in item['coverage']['blocks']:
                         if block['rows'] != [[0, block['row_count']]]:
@@ -1012,7 +1035,17 @@ def read_completion_frontiers(completion, *, physical, store, bounds):
             if rows != item.last_sequence + 1 or size > spec.storage_bytes:
                 _fail("CORRUPT_ARTIFACT", "finite producer manifest disagrees with its original range")
         _verify_completion_buffer(state, spec, store=store, bounds=bounds)
-        _verify_completion_seal(state, spec, store=store, bounds=bounds)
+        sealed_members = _verify_completion_seal(state, spec, store=store, bounds=bounds)
+        if spec.mode == 'finite_sealed' and input_owned and doc['schema'] == _COMPLETION_SCHEMA_V3:
+            if sealed_members is None:
+                _fail('CORRUPT_ARTIFACT', 'Finite exact input lacks its original scope seal')
+            by_producer = {item.partition_id: item for item in sealed_members}
+            for item in exact['inputs']:
+                member = by_producer[item['stream']['producer_partition']]
+                ranges = [[0, member.last_sequence + 1]] if member.last_sequence >= 0 else []
+                if (item['coverage']['manifest_ref'] != _ref_document(member.manifest_ref)
+                        or item['coverage']['ranges'] != ranges):
+                    _fail('CORRUPT_ARTIFACT', 'Finite exact input differs from its actual original manifest')
         _verify_completion_deliveries(doc["durable_deliveries"], state, spec,
                                       store=store, bounds=bounds, partition=partition)
         observed_totals.add((state["resident_bytes"], state["lease_bytes"]))

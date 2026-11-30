@@ -441,3 +441,26 @@ def test_natural_completion_can_reuse_its_original_ack_prefix_after_block_compac
         store=store, bounds=bounds, delivery_evidence={cid: evidence(second[-1], second[4], second[2], bounds)[cid]},
         terminal_evidence={}, completed_evidence={completed.work_id: completed}, prior_proof=prior)
     assert proof.next_prefixes[cid]['inputs'][0]['rows'] == 2
+
+
+@pytest.mark.parametrize('stopped',[False,True])
+def test_natural_v3_completion_cannot_omit_issued_rows_even_with_real_stop_shape(stopped):
+    from demiflow.execution.exchange import dataflow_channels as exchange
+    from demiflow.execution.contracts.recovery_contract import document
+    items=fixture(); completion=completed_producer(items)
+    bounds,store,_,physical,_,_,_=items
+    channel,=completion.channels
+    old=completion.channels[channel]['state_ref']
+    from demiflow.execution.contracts.dataflow import ArtifactRef
+    ref=ArtifactRef(**old)
+    doc=json.loads(b''.join(store.read(ref,max_bytes=ref.size_bytes)))
+    doc['exact_coverage']['outputs'][0]['coverage']['blocks']=[]
+    if stopped:
+        doc['channel_state']['stopped']=[completion.partition_id]
+        doc['emitted_eoi']=[]
+        completion=replace(completion,completion_reason='terminal_satisfied')
+    raw=document(doc)
+    changed=store.put(iter((raw,)),max_bytes=len(raw),media_type=ref.media_type)
+    completion=replace(completion,channels={channel:dict(kind='whole_frontier',state_ref=asdict(changed))})
+    with pytest.raises(DataflowError,match='Natural output ranges differ from its original issued rows'):
+        exchange.read_completion_frontiers(completion,physical=physical,store=store,bounds=bounds)

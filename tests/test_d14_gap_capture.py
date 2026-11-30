@@ -270,3 +270,51 @@ def test_native_gap_save_uses_same_physical_workspace_for_restore_and_encoding(b
     gap.close(); assert gap.retained_bytes == 0
     assert b.drain_releases() == 1
     a.release(locator['key']); a.close(); b.close()
+
+
+@pytest.mark.parametrize('frontier_first',[False,True])
+def test_rolling_ack_material_keeps_remaining_old_gap_with_new_blocks(bounds,frontier_first):
+    from copy import deepcopy
+    store=FakeStore()
+    def original(value):
+        raw=b''.join(encode_frame(record({'n':value+i}),bounds) for i in range(2))
+        return store.put(iter((raw,)),max_bytes=len(raw),media_type=RECORD_FRAMES_MEDIA_TYPE)
+    oldref,newref=original(0),original(2)
+    old=payload(TransferBlock('demiflow.transfer_block.v1','1'*64,2,20,oldref,None))
+    first=capture(bounds); first.adopt(old,None); first.set_frontier(frontier(old))
+    first.persist(store=store,owner='old-P',frame_call=frame_call)
+    acknowledged=first.snapshot(); first.close()
+    # One old row was processed after restoration; the other still needs its
+    # original body, even though the producer has compressed the whole block.
+    current=capture(bounds,dict(kind='edge',through_route=0,blocks=[descriptor(old,[[0,1]])]))
+    current.downstream_boundary='8'*64
+    new=payload(TransferBlock('demiflow.transfer_block.v1','2'*64,2,20,newref,None))
+    new.update(delivery_id='3'*64,first_route_sequence=4,last_route_sequence=6)
+    newblock=dict(delivery_id=new['delivery_id'],block_id='2'*64,first_route_sequence=4,last_route_sequence=6,row_count=2,rows=[[0,2]])
+    output=dict(output_id='0'*64,occurrence_id='producer',partition_id='p',output_port='main',
+        start_output=2,end_output=4,rows=2,input_slices=[],blocks=[dict(stream=stream(),block=newblock)])
+    output['output_id']=contract.checkpoint_output_id(output,work_id='9'*64,bounds=bounds)
+    nextfront=dict(schema=contract.LOGICAL_FRONTIER_SCHEMA_V2,work_id='9'*64,outputs=[output],prefix=dict(inputs=[],
+        outputs=[dict(stream=stream(),through_route=3,rows=2)],output_positions=[dict(occurrence_id='producer',partition_id='p',output_port='main',end_output=2)]))
+    if frontier_first: current.set_frontier(nextfront)
+    current.adopt_saved_gap(acknowledged)
+    current.adopt_saved_gap(acknowledged)  # Retransmission is idempotent.
+    if not frontier_first: current.set_frontier(nextfront)
+    current.adopt(new,None)
+    assert current.persist(store=store,owner='new-P',frame_call=frame_call)==1
+    saved=thaw_json(current.snapshot())
+    assert saved['downstream_boundary']=='8'*64
+    assert [block['rows'] for block in saved['coverage']['blocks']]==[[[1,2]],[[0,2]]]
+    oldmaterial=next(m for m in saved['recovery']['materials'] if m['data_ref']==asdict(oldref))
+    assert (oldmaterial['frame_start'],oldmaterial['frame_end'],oldmaterial['block_row_start'])==(1,2,1)
+    assert store.physical_writes==2  # No body copy across either capture.
+    changed=thaw_json(acknowledged)
+    changed['coverage']['blocks'][0]['block_id']='7'*64
+    changed['recovery']['materials'][0]['block_id']='7'*64
+    with pytest.raises(DataflowError,match='changed.*original (identity|block coordinates)'):
+        current.adopt_saved_gap(changed)
+    changed=thaw_json(acknowledged); changed['recovery']['materials'][0]['data_ref']=asdict(newref)
+    with pytest.raises(DataflowError,match='changed.*original (identity|block coordinates)'):
+        current.adopt_saved_gap(changed)
+    assert current.retained_bytes>0
+    current.close(); assert current.retained_bytes==0

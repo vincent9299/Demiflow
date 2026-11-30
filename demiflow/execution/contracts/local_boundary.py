@@ -275,6 +275,9 @@ def _coverage(value, budget):
         while complete and complete[0][0] == through:
             through = complete.pop(0)[1]
         return dict(kind='source', through=through, complete=complete)
+    if value.get('kind') == 'finite':
+        _fields(value, ('kind', 'manifest_ref', 'ranges'))
+        return dict(kind='finite', manifest_ref=_ref(value['manifest_ref']), ranges=_intervals(value['ranges'], budget))
     if value.get('kind') != 'edge':
         _fail('unsupported coverage kind')
     _fields(value, ('kind', 'through_route', 'blocks'))
@@ -316,6 +319,10 @@ def _contains(container, selected):
         return False
     if container['kind'] == 'source':
         return _contains_ranges(_source_ranges(container), _source_ranges(selected))
+    if container['kind'] == 'finite':
+        return (not selected['ranges'] and container['manifest_ref'] is None
+                or container['manifest_ref'] == selected['manifest_ref']
+                and _contains_ranges(container['ranges'], selected['ranges']))
     if selected['through_route'] > container['through_route']:
         return False
     by_id = {item['delivery_id']: item for item in container['blocks']}
@@ -333,6 +340,10 @@ def _intersects(left, right):
         _fail('coverage kinds differ for the same input')
     if left['kind'] == 'source':
         return _intersect_ranges(_source_ranges(left), _source_ranges(right))
+    if left['kind'] == 'finite':
+        if left['manifest_ref'] != right['manifest_ref']:
+            _fail('finite ranges change their original manifest')
+        return _intersect_ranges(left['ranges'], right['ranges'])
     if left['through_route'] and right['through_route']:
         return True
     by_id = {item['delivery_id']: item for item in left['blocks']}
@@ -363,6 +374,11 @@ def _union_coverages(values, kind):
         ranges = _union_ranges([pair for value in values for pair in _source_ranges(value)])
         through = ranges.pop(0)[1] if ranges and ranges[0][0] == 0 else 0
         return dict(kind=kind, through=through, complete=ranges)
+    if kind == 'finite':
+        ref = values[0]['manifest_ref'] if values else None
+        if any(value['manifest_ref'] != ref for value in values):
+            _fail('finite input slices change their original manifest')
+        return dict(kind='finite', manifest_ref=ref, ranges=_union_ranges([pair for value in values for pair in value['ranges']]))
     through = max((value['through_route'] for value in values), default=0)
     blocks = {}
     for value in values:
@@ -392,6 +408,8 @@ def _material(value):
     if value.get('kind') == 'source':
         _fields(value, common | {'sequence_start'})
         _uint(value['sequence_start'])
+    elif value.get('kind') == 'finite':
+        _fields(value, common)
     elif value.get('kind') == 'block':
         _fields(value, common | {'delivery_id', 'block_id', 'block_row_start'})
         _digest(value['delivery_id'])
@@ -400,7 +418,7 @@ def _material(value):
     else:
         _fail('unsupported material kind')
     start, end = _uint(value['frame_start']), _uint(value['frame_end'])
-    offset = value.get('sequence_start', value.get('block_row_start'))
+    offset = value.get('sequence_start', value.get('block_row_start', 0))
     if start >= end or offset + end - start > _MAX_INT:
         _fail('material range is empty, reversed or overflows')
     return {**value, 'data_ref': _ref(value['data_ref'])}
@@ -428,6 +446,10 @@ def _material_coverage(coverage, materials):
                         for item in materials)
         expected = _source_ranges(coverage)
         return _equal_ranges(expected, actual)
+    if coverage['kind'] == 'finite':
+        if any(item['kind'] != 'finite' or item['data_ref'] != coverage['manifest_ref'] for item in materials):
+            _fail('finite material differs from its original manifest')
+        return _equal_ranges(coverage['ranges'], sorted([item['frame_start'], item['frame_end']] for item in materials))
     if coverage['through_route']:
         _fail('pending and gap material must name explicit original blocks')
     expected = {item['delivery_id']: item for item in coverage['blocks']}
@@ -469,7 +491,7 @@ def _input(value, budget, work_id, *, pending=False):
     if value['input_id'] != checkpoint_input_id(work_id, port, stream):
         _fail('input identity differs from its original work/port/stream')
     coverage = _coverage(value['coverage'], budget)
-    if coverage['kind'] != stream['kind']:
+    if (coverage['kind'] != stream['kind'] and not (stream['kind'] == 'edge' and coverage['kind'] == 'finite')):
         _fail('coverage kind differs from its stream')
     result = {**value, 'coverage': coverage}
     if pending:
@@ -676,6 +698,11 @@ def decode_checkpoint_coverage(value, *, bounds):
     return _decode_checkpoint_value(value, bounds, _coverage)
 
 
+def decode_checkpoint_material(value, *, bounds):
+    """Read a closed source/block/finite material range, without verifying bytes."""
+    return _decode_checkpoint_value(value, bounds, lambda item, budget: _material(item))
+
+
 def decode_checkpoint_block(value, *, bounds):
     """Read original delivery identity and within-block selected row indices."""
     return _decode_checkpoint_value(value, bounds, _block)
@@ -769,8 +796,9 @@ def _gap(value, budget):
     stream = _stream(value['stream'])
     _digest(value['downstream_boundary'])
     coverage = _coverage(value['coverage'], budget)
-    if stream['kind'] != 'edge' or coverage['kind'] != 'edge' or coverage['through_route'] or not coverage['blocks']:
-        _fail('a gap requires explicit nonempty original block ranges')
+    if (stream['kind'] != 'edge' or coverage['kind'] not in ('edge', 'finite')
+            or (not coverage['ranges'] if coverage['kind'] == 'finite' else coverage['through_route'] or not coverage['blocks'])):
+        _fail('a gap requires explicit nonempty original material ranges')
     recovery = value['recovery']
     if type(recovery) is dict and recovery.get('kind') == 'material':
         _fields(recovery, ('kind', 'materials'))
@@ -778,6 +806,8 @@ def _gap(value, budget):
         _material_coverage(coverage, materials)
         recovery = dict(kind='material', materials=materials)
     else:
+        if coverage['kind'] == 'finite':
+            _fail('finite gap requires its original manifest material')
         recovery = _replay(recovery, budget)
     return {**value, 'coverage': coverage, 'recovery': recovery}
 
@@ -788,6 +818,13 @@ def _boundary(value, budget):
     if value['schema'] not in (LOCAL_BOUNDARY_SCHEMA, LOCAL_BOUNDARY_SCHEMA_V2):
         _fail('unsupported boundary schema')
     prefix = _prefix(value['prefix'], budget) if versioned else None
+    if not versioned:
+        def has_finite(item):
+            if type(item) is dict:
+                return item.get('kind') == 'finite' or any(has_finite(child) for child in item.values())
+            return type(item) is list and any(has_finite(child) for child in item)
+        if has_finite(value):
+            _fail('finite manifest ranges require explicit local boundary v2')
     _digest(value['cut_id'])
     work_id = _digest(value['work_id'])
     _uint(value['plan_revision'])
@@ -800,7 +837,7 @@ def _boundary(value, budget):
     if versioned:
         _prefix_outputs(prefix, outputs)
         prefix_inputs = {checkpoint_stream_id(item['stream']): item for item in prefix['inputs']}
-        actual_inputs = {checkpoint_stream_id(item['stream']): item for item in inputs if item['stream']['kind'] == 'edge'}
+        actual_inputs = {checkpoint_stream_id(item['stream']): item for item in inputs if item['coverage']['kind'] == 'edge'}
         if not prefix_inputs.keys() <= actual_inputs.keys():
             _fail('prefix input has no original current stream')
         for key, item in actual_inputs.items():
@@ -904,15 +941,21 @@ def local_boundary_roots(value, *, bounds):
 
     for item in boundary['inputs']:
         cursor(item['cursor'])
+        if item['coverage']['kind'] == 'finite':
+            add(item['coverage']['manifest_ref'])
     for item in boundary['outputs']:
         add(item['data_ref'])
         for block in item['blocks']:
             if block['material'] is not None:
                 add(block['material']['data_ref'])
     for item in boundary['pending_inputs']:
+        if item['coverage']['kind'] == 'finite':
+            add(item['coverage']['manifest_ref'])
         for material in item['materials']:
             add(material['data_ref'])
     for item in boundary['gaps']:
+        if item['coverage']['kind'] == 'finite':
+            add(item['coverage']['manifest_ref'])
         recovery = item['recovery']
         if recovery['kind'] == 'material':
             for material in recovery['materials']:
@@ -963,7 +1006,8 @@ def local_boundary_digest(*, cut_id, work_id, plan_revision, inputs, outputs, pe
             if item['input_id'] != checkpoint_input_id(work_id, item['port'], item['stream']):
                 _fail('pending identity differs from its original input')
             item['coverage'] = _coverage(item['coverage'], budget)
-            if item['coverage']['kind'] != item['stream']['kind']:
+            if (item['coverage']['kind'] != item['stream']['kind']
+                    and not (item['stream']['kind'] == 'edge' and item['coverage']['kind'] == 'finite')):
                 _fail('pending coverage differs from its stream')
         else:
             item = _input(item, budget, work_id, pending=True)
