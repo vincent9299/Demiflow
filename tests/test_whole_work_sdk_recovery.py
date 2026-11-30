@@ -198,6 +198,7 @@ def test_tail_work_requires_startup_and_real_cut_membership_even_with_a_spare_sh
     execution._works = {'tail-work': work}
     execution._awaiting_release_image = execution._durable_residency = execution._publication_future = None
     execution._awaiting_capture_image = execution._capture_round = None
+    execution._storage_pause_round = None
     execution._cut = execution._restore_image = None
     execution._done, execution._idle, execution._contributions = set(), {'live'}, {}
     execution._check_checkpoint_deadline = execution._start_checkpoint_deadline = lambda: None

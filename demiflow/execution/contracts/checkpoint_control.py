@@ -23,6 +23,14 @@ def validate_checkpoint_event_shape(kind, payload, *, work_id, assignment_epoch)
 
     Full nested validation additionally needs the original runtime bounds.
     """
+    if kind == 'checkpoint_pressure':
+        _digest(work_id)
+        _uint(assignment_epoch, positive=True)
+        if not isinstance(payload, Mapping) or set(payload) != {'partition_id', 'sequence'}:
+            raise DataflowError('INVALID_CONTRACT', 'Checkpoint pressure requires its original partition and sequence')
+        _id(payload['partition_id'])
+        _uint(payload['sequence'], positive=True)
+        return
     if kind not in CHECKPOINT_EVENTS:
         return
     _digest(work_id)

@@ -10,12 +10,14 @@ from ..contracts.dataflow_errors import DataflowError
 
 class CaptureRound:
     """Only volatile orchestration; 13/15 still own registration and publication."""
-    def __init__(self, execution, works, owners):
+    def __init__(self, execution, works, owners, *, completed=None):
         self.execution = execution
+        completed = completed or {}
         self.registrations, self.captured, self.saved, self.released = {}, {}, set(), set()
         self.boundary_digests = {}
         self.completed = {}
-        self.completion_frontiers = {}
+        self.completion_frontiers = dict(getattr(execution._restore_image, 'completed_work', {}))
+        self.completion_frontiers.update(completed)
         self.sent = set()
         self.work_order = self._downstream_first(works)
         self.cut = execution._checkpoint.begin(final=False,
@@ -27,7 +29,15 @@ class CaptureRound:
             work = works[work_id]
             self.registrations[work_id] = execution._checkpoint.register_capture(self.cut.cut_id,
                 logical_unit=(work.stage_id, work.partition_id), works={work_id: work},
-                assignments={work_id: owners[work_id]}, completed={})
+                assignments={work_id: owners[work_id]},
+                completed={work_id: completed[work_id]} if work_id in completed else {})
+            if work_id in completed:
+                value = execution._checkpoint.contribute_completion(self.cut.cut_id, completed[work_id])
+                execution._contributions[value.participant_id] = value
+                # No capture/saver is launched for a work already durably
+                # complete. 13 recorded that original proof at registration.
+                self.saved.add(work_id)
+                self.released.add(work_id)
 
     def _downstream_first(self, works):
         graph, physical = self.execution._graph, self.execution._physical
@@ -131,7 +141,7 @@ class CaptureRound:
         if receiver_id == producer_id:
             return
         e = self.execution
-        receiver, producer = self.cut.work_specs[receiver_id], self.cut.work_specs[producer_id]
+        receiver, producer = self.cut.work_specs[receiver_id], e._works[producer_id]
         from ..exchange.streams import exchange_stream_targets
         if not any(producer.partition_id in edge.producer_partitions
                    and receiver.partition_id in exchange_stream_targets(edge, producer.partition_id)

@@ -549,7 +549,7 @@ class _EndpointBase:
         from demiflow.execution.contracts.dataflow_kinds import EXECUTION_SHARE_EVENTS
         from demiflow.execution.contracts.checkpoint_kinds import CHECKPOINT_EVENTS
         from demiflow.execution.contracts.checkpoint_storage_control import STORAGE_CHECKPOINT_EVENTS
-        if event.kind in EXECUTION_SHARE_EVENTS | CHECKPOINT_EVENTS | STORAGE_CHECKPOINT_EVENTS or event.kind in ("ready", "work_started", "work_finished", "work_released", "data", "ack", "idle", "terminal", "eoi", "cut", "failure", "closed", "progress", "checkpoint_wait"):
+        if event.kind in EXECUTION_SHARE_EVENTS | CHECKPOINT_EVENTS | STORAGE_CHECKPOINT_EVENTS or event.kind in ("ready", "work_started", "work_finished", "work_released", "data", "ack", "idle", "terminal", "eoi", "cut", "failure", "closed", "progress", "checkpoint_wait", "checkpoint_pressure"):
             if len(self._events) >= self._services.bounds.max_pending_events:
                 raise DataflowError("BUDGET_EXCEEDED", "activation event queue exceeds bound")
             self._events.append(event)

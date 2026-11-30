@@ -220,10 +220,14 @@ class DataflowExecution:
         self._failure = None
         self._checkpoint_requested = False
         self._capture_round = None
+        self._storage_pause_round = None
+        self._resume_after_storage = False
+        self._last_storage_pause = None
         self._awaiting_capture_image = None
         self._checkpoint_deadline = None
         self._checkpoint_finite_wait = {}
         self._checkpoint_wait_sequence = {}
+        self._checkpoint_pressure_sequences = {}
         self._checkpoint_wait_at = None
         self._checkpoint_deferred = set()
         # One driver-owned publication task uses the SAME coordinator/journal.
@@ -1368,7 +1372,8 @@ class DataflowExecution:
         if self._cancelled:
             return ExecutionStatus(state='cancelled', pending_events=0, confirmed_rows=self._confirmed_rows)
         self._check_stop()
-        if self._terminal is not None:
+        if (self._terminal is not None and (self._storage_pause_round is None
+                or not self._storage_pause_round.driver_started)):
             self._terminal.drain_releases()
         if self._state == "succeeded" and self._physical is None:
             return ExecutionStatus(state=self._state, pending_events=0, confirmed_rows=self._confirmed_rows)
@@ -1471,7 +1476,8 @@ class DataflowExecution:
         with commands:
             blocked = set()
             ordered = {'data', 'terminal', 'eoi', 'idle', 'work_finished', 'work_released',
-                       'cut', 'checkpoint_captured', 'checkpoint_saved', 'checkpoint_gap_saved', 'checkpoint_completed'}
+                       'cut', 'checkpoint_captured', 'checkpoint_saved', 'checkpoint_gap_saved', 'checkpoint_completed',
+                       'checkpoint_storage_quiesced', 'checkpoint_storage_resumed'}
             for _ in range(len(events)):
                 event = events.popleft()
                 owner = event.allocation_id, getattr(event, 'work_id', None), getattr(event, 'assignment_epoch', None)
@@ -1572,7 +1578,8 @@ class DataflowExecution:
                 elif event.kind in JOURNAL_EVENT_KINDS:
                     reply = self._services.journal_service.dispatch_reply(event)
                     self._endpoints[event.allocation_id].deliver_reply(reply)
-                elif (event.kind in {'progress', 'work_finished', 'work_released'}
+                elif (event.kind in {'progress', 'work_finished', 'work_released',
+                                     'checkpoint_storage_quiesced', 'checkpoint_storage_resumed'}
                       or event.kind == 'ack' and event.payload.get('phase') in ('consumer', 'producer_released')
                       or (event.kind == 'eoi' and event.payload.get('scope') == 'worker')):
                     self._handle_event(event)
@@ -1658,6 +1665,13 @@ class DataflowExecution:
         endpoint = self._endpoints[event.allocation_id]
         lease = self._scheduler.leases[event.allocation_id]
         from ..contracts.checkpoint_kinds import CHECKPOINT_EVENTS
+        from ..contracts.checkpoint_storage_control import STORAGE_CHECKPOINT_EVENTS
+        if event.kind in STORAGE_CHECKPOINT_EVENTS:
+            pause = self._storage_pause_round or self._last_storage_pause
+            if pause is None:
+                raise DataflowError('FENCED', 'Storage observation has no original driver pause')
+            pause.observe(event)
+            return
         if event.kind in CHECKPOINT_EVENTS:
             if self._capture_round is None:
                 raise DataflowError('FENCED', 'Worker capture event has no original driver round')
@@ -1733,6 +1747,9 @@ class DataflowExecution:
                 event.allocation_id, event.boot_id, event.assignment_epoch):
             raise DataflowError('FENCED', 'Business observation lacks its current logical work')
         active_partitions = (work.partition_id,)
+        if event.kind == 'checkpoint_pressure':
+            self._accept_checkpoint_pressure(event, work)
+            return
         if event.kind == "progress":
             occ, partition = payload['occurrence_id'], payload['partition_id']
             assigned = {n for stage in endpoint._assignment.stages for n in stage.occurrences}
@@ -2180,6 +2197,7 @@ class DataflowExecution:
         self._idle.discard(event.allocation_id)
         self._done.discard(event.allocation_id)
         self._source_done.discard(event.allocation_id)
+        self._checkpoint_pressure_sequences.pop(event.work_id, None)
         item['released'] = True
         self._release_completed_hold(item)
 
@@ -2214,6 +2232,22 @@ class DataflowExecution:
         return True
 
     def _advance_cut(self):
+        if self._storage_pause_round is not None:
+            pause = self._storage_pause_round
+            pause.advance()
+            if not pause.complete:
+                return
+            self._storage_pause_round = None
+            self._last_storage_pause = pause
+            if pause.failure is not None:
+                raise pause.failure
+            if not pause.invalidated and not self._action.context.journal.ensure_checkpoint_plan_capacity(
+                    self._fence(), self._action.action_id, physical_digest=self._physical.plan_id):
+                raise DataflowError('CAPACITY_PENDING', 'Checkpoint space remains owned after actual bounded reclamation')
+            if self._resume_after_storage:
+                self._resume_after_storage = False
+                self._resume_workers()
+            return
         if self._awaiting_capture_image is not None:
             if not self._capture_round.all_released:
                 return
@@ -2247,14 +2281,18 @@ class DataflowExecution:
                 self._start_publication()
             return
         if (self._cut is None and self._checkpoint_requested and not self._stopping
-                and self._physical.checkpoint_storage_bytes is not None and not phase_drained
-                and not finished_workers and not self._done):
+                and self._physical.checkpoint_storage_bytes is not None and not phase_drained):
             from .checkpoint_capture import CaptureRound
-            owners = dict(self._phase_work_assignments)
-            if owners and all(self._owns_current_work(workers, key, owner) for key, owner in owners.items()):
+            confirmed = getattr(self._restore_image, 'completed_work', {})
+            owners = {key: owner for key, owner in self._phase_work_assignments.items() if key not in confirmed}
+            completed = {key: self._pending_completions[key]['ref'] for key in owners
+                         if key in self._pending_completions}
+            if owners and all(key in completed or self._owns_current_work(workers, key, owner)
+                              for key, owner in owners.items()):
                 if not self._ensure_checkpoint_capacity():
                     return
-                self._capture_round = CaptureRound(self, {key: self._works[key] for key in owners}, owners)
+                self._capture_round = CaptureRound(self, {key: self._works[key] for key in owners}, owners,
+                                                  completed=completed)
                 self._cut = self._capture_round.cut
                 self._capture_round.advance()
                 return
@@ -2485,12 +2523,23 @@ class DataflowExecution:
     def _ensure_checkpoint_capacity(self):
         if self._physical.checkpoint_storage_bytes is None:
             return True
-        return self._action.context.journal.ensure_checkpoint_plan_capacity(self._fence(), self._action.action_id,
+        available = self._action.context.journal.ensure_checkpoint_plan_capacity(self._fence(), self._action.action_id,
             physical_digest=self._physical.plan_id)
+        if available:
+            return True
+        if self._storage_pause_round is None:
+            generation = self._action.context.journal.recovery_generation(self._action.action_id)
+            if generation is None:
+                raise DataflowError('CAPACITY_PENDING', 'Checkpoint space has no confirmed generation eligible for reclamation')
+            from .checkpoint_storage import StoragePauseRound
+            self._storage_pause_round = StoragePauseRound(self, generation)
+            self._storage_pause_round.dispatch_pause()
+        return False
 
     def _resume_workers(self, *, publishing=False):
         if not publishing and not self._ensure_checkpoint_capacity():
-            raise DataflowError('CAPACITY_PENDING', 'Next checkpoint space is still owned by actual material')
+            self._resume_after_storage = True
+            return
         # Shares divide the original run ceilings, never one full allowance per
         # worker. Extremely small windows rotate the admitted source owners at
         # ACK boundaries; zero-share owners stay paused and still contribute.
@@ -2644,6 +2693,24 @@ class DataflowExecution:
                     pass
                 time.sleep(.001)
 
+    def _accept_checkpoint_pressure(self, event, work):
+        """An original work can wake the coordinator, never grant itself bytes."""
+        from ..contracts.checkpoint_control import validate_checkpoint_event_shape
+        validate_checkpoint_event_shape(event.kind, event.payload,
+            work_id=event.work_id, assignment_epoch=event.assignment_epoch)
+        if (self._phase_work_assignments.get(event.work_id) != (
+                event.allocation_id, event.boot_id, event.assignment_epoch)
+                or event.work_id != work.work_id or event.payload['partition_id'] != work.partition_id):
+            raise DataflowError('FENCED', 'Checkpoint pressure differs from its original work')
+        if self._physical.checkpoint_storage_bytes is None:
+            raise DataflowError('INVALID_CONTRACT', 'Checkpoint pressure requires a sealed hard window and P')
+        previous = self._checkpoint_pressure_sequences.get(event.work_id)
+        sequence = event.payload['sequence']
+        if previous is not None and previous[0] == event.assignment_epoch and sequence <= previous[1]:
+            return
+        self._checkpoint_pressure_sequences[event.work_id] = (event.assignment_epoch, sequence)
+        self.request_checkpoint()
+
     def request_checkpoint(self):
         if self._cut is not None or self._checkpoint_requested or self._stopping:
             return
@@ -2761,6 +2828,7 @@ class DataflowExecution:
         cleanup_error = None
         try:
             self._drain_publication()
+            self._drain_storage_pause()
             cleanup_error = self._settle_polled_controls()
             if self._fit:
                 if self._cancelled:
@@ -2816,6 +2884,22 @@ class DataflowExecution:
             raise isolated
         self._close_owned_handles(physical_closed=physical_closed,
                                   cleanup_error=cleanup_error, deadline_ms=deadline_ms)
+
+    def _drain_storage_pause(self):
+        pause = self._storage_pause_round
+        if pause is None:
+            return
+        pause.abort()
+        deadline = time.monotonic() + self._cleanup_grace_ms() / 1000
+        while not pause.complete and time.monotonic() < deadline:
+            pause.advance()
+            self._poll_control(min(deadline, time.monotonic() + .01), draining=True)
+            if not pause.complete:
+                time.sleep(.001)
+        if not pause.complete:
+            raise DataflowError('UNKNOWN_EFFECT', 'Original storage users have not confirmed physical resume')
+        self._storage_pause_round = None
+        self._last_storage_pause = pause
 
     def _cleanup_grace_ms(self):
         if self._stopping or self._cancelled or self._failure is not None:
