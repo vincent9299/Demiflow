@@ -638,6 +638,34 @@ class WorkerGraphRunner:
 
         return observed()
 
+    def _acknowledge_delivery(self, command):
+        delivery = command['delivery_id']
+        entry = self._credits.get(delivery)
+        if entry is None:
+            raise DataflowError('INVALID_CONTRACT', 'ack does not name an outstanding delivery')
+        lease, key = entry
+        phase = command.get('phase')
+        if phase == 'input_admitted':
+            if key is None:
+                raise DataflowError('INVALID_CONTRACT', 'peer admission requires an original sender buffer')
+            if lease is not None:
+                self.e._channels.release(lease)
+                self._credits[delivery] = (None, key)
+            return
+        if phase == 'release_body':
+            if key is None or lease is not None:
+                raise DataflowError('INVALID_CONTRACT', 'peer release requires prior admission and an original buffer')
+        elif phase is not None:
+            raise DataflowError('INVALID_CONTRACT', 'unknown delivery acknowledgement phase')
+        if key is not None:
+            self._peer.release(key)
+        if lease is not None:
+            self.e._channels.release(lease)
+        self._credits.pop(delivery)
+        self._credit_payloads.pop(delivery, None)
+        if phase == 'release_body':
+            self._send('ack', {'delivery_id': delivery, 'phase': 'producer_released'})
+
     def receive(self, command):
         kind = command['kind']
         with self._condition:
@@ -648,16 +676,7 @@ class WorkerGraphRunner:
                     raise DataflowError('FENCED', 'worker activity generation is stale or invalid')
                 self._activity_generation = generation
             if kind == 'ack':
-                entry = self._credits.get(command['delivery_id'])
-                if entry is None:
-                    raise DataflowError('INVALID_CONTRACT', 'ack does not name an outstanding delivery')
-                lease, key = entry
-                if key is not None:
-                    self._peer.release(key)  # Sender references must die before credit release.
-                if lease is not None:
-                    self.e._channels.release(lease)
-                self._credits.pop(command['delivery_id'])
-                self._credit_payloads.pop(command['delivery_id'], None)
+                self._acknowledge_delivery(command)
             elif kind == 'park_policy':
                 self._park_wait_authorized = True
                 self._park_mode = True

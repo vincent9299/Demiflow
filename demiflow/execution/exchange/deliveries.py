@@ -2,15 +2,26 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 
 from ..contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import document, identity
 
 
+@dataclass(slots=True)
+class _Delivery:
+    producer: object
+    receiver: object
+    edge: str | None
+    peer: bool = False
+    pending_release: bool = False
+
+
 class DeliveryExchange:
     def __init__(self):
         self._inflight = {}
+        self._released_peers = {}
+        self._peer_history_limit = 0
         self._edge_acks = {}
         self._acked = 0
         # Parked payload/proof survives worker retirement. Live endpoints never
@@ -24,12 +35,12 @@ class DeliveryExchange:
         self.finite_seals = {}
 
     def _require_new(self, key):
-        if key in self._inflight or key in self._parked:
+        if key in self._inflight or key in self._parked or key in self._released_peers:
             raise DataflowError("INVALID_CONTRACT", "duplicate in-flight delivery")
 
     def terminal(self, key, producer):
         self._require_new(key)
-        self._inflight[key] = (producer, None, 'terminal')
+        self._inflight[key] = _Delivery(producer, None, 'terminal')
 
     def route(self, payload, spec, producer, by_partition, *, parking, bounds):
         key = payload['delivery_id']
@@ -54,7 +65,10 @@ class DeliveryExchange:
             raise DataflowError('INVALID_CONTRACT', 'streaming consumer is absent without a durable park owner')
         # An absent consumer is bound only when its partition is resident.
         # Do not keep a retired producer endpoint alive across a parked wave.
-        self._inflight[key] = (producer if target is not None else None, target, spec.edge_id)
+        peer = spec.mode == 'memory_incremental' and 'peer' in payload
+        if peer:
+            self._peer_history_limit = bounds.max_pending_events
+        self._inflight[key] = _Delivery(producer if target is not None else None, target, spec.edge_id, peer)
         if target is not None:
             target.send_business(dict(payload, kind='data'))
         return target
@@ -65,27 +79,53 @@ class DeliveryExchange:
             key = identity([seal.digest, partition, 'scope-delivery'])
             if target is None or key in self._inflight:
                 continue
-            self._inflight[key] = (None, target, None)
+            self._inflight[key] = _Delivery(None, target, None)
             target.send_business({'kind': 'finite_input', 'edge_id': spec.edge_id,
                                   'seal_ref': asdict(seal), 'delivery_id': key})
             yield target
 
     def acknowledge(self, key, receiver):
-        pair = self._inflight.get(key)
-        if pair is None or receiver is not pair[1] or (receiver is None and key in self._parked):
+        entry = self._inflight.get(key)
+        if (entry is None and receiver is not None and key in self._released_peers
+                and receiver.worker_identity == self._released_peers[key][1]):
+            return
+        if entry is None or receiver is not entry.receiver or (receiver is None and key in self._parked):
             raise DataflowError("FENCED", "ack is not from the expected consumer")
-        del self._inflight[key]
-        producer, _, edge = pair
+        if entry.pending_release:
+            return
         self._acked += 1
-        if edge is not None:
-            self._edge_acks[edge] = self._edge_acks.get(edge, 0) + 1
-        entry = self._parked.get(key)
-        if entry is not None:
-            entry['consumed'] = True
-        if producer is not None:
-            producer.send_business({'kind': 'ack', 'delivery_id': key})
-            if entry is not None:
+        if entry.edge is not None:
+            self._edge_acks[entry.edge] = self._edge_acks.get(entry.edge, 0) + 1
+        if entry.peer:
+            # A decoded socket record no longer borrows its sender's bytes.
+            # Its credit can return, but the sender still owes actual release.
+            entry.pending_release = True
+            entry.producer.send_business({'kind': 'ack', 'phase': 'input_admitted', 'delivery_id': key})
+            entry.producer.send_business({'kind': 'ack', 'phase': 'release_body', 'delivery_id': key})
+            return
+        del self._inflight[key]
+        parked = self._parked.get(key)
+        if parked is not None:
+            parked['consumed'] = True
+        if entry.producer is not None:
+            entry.producer.send_business({'kind': 'ack', 'delivery_id': key})
+            if parked is not None:
                 self._credited.add(key)
+
+    def confirm_release(self, key, producer):
+        entry = self._inflight.get(key)
+        if entry is None:
+            previous = self._released_peers.get(key)
+            if previous is not None and producer.worker_identity == previous[0]:
+                return
+        if entry is None or producer is not entry.producer:
+            raise DataflowError('FENCED', 'release is not from the original producer')
+        if not entry.peer or not entry.pending_release:
+            raise DataflowError('INVALID_CONTRACT', 'producer release precedes consumer admission')
+        self._released_peers[key] = (producer.worker_identity, entry.receiver.worker_identity)
+        del self._inflight[key]
+        if len(self._released_peers) > self._peer_history_limit:
+            self._released_peers.pop(next(iter(self._released_peers)))
 
     def can_cut(self):
         return self._inflight.keys() <= self._parked.keys()
@@ -139,7 +179,7 @@ class DeliveryExchange:
                 prior = self._inflight.get(key)
                 # Per-edge progress counts only deliveries observed in this
                 # driver generation. Cold replay begins with an empty frontier.
-                self._inflight[key] = (None, target, prior[2] if prior is not None else None)
+                self._inflight[key] = _Delivery(None, target, prior.edge if prior is not None else None)
                 target.send_business(dict(payload, kind='data'))
                 yield target
 
