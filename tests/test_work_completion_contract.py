@@ -403,6 +403,60 @@ def test_whole_final_requires_authenticated_work_completion_and_prepared_fault_r
             env.store.release_closure(ref, owner='driver-completion-owner')
 
 
+@pytest.mark.parametrize('proof_available', [True, False])
+def test_live_resume_releases_prepared_candidate_holds_only_after_original_exit(tmp_path, monkeypatch,
+                                                                           proof_available):
+    from demiflow import data
+    from demiflow.execution.checkpoint import commit as native
+    from demiflow.execution.contracts.recovery_contract import identity
+    from demiflow.execution.hosts.run_state import RunResourceState
+    from demiflow.execution.pipeline.run_context import RunContext
+    from demiflow.execution.storage.state_artifacts import StateArtifacts
+
+    def collect():
+        return data.from_items([{'x': 1}, {'x': 2}]).take_all(max_rows=10, max_bytes=65536)
+
+    def lose_publication_response(point, commit_id):
+        if point == 'after_prepared':
+            raise RuntimeError('lost prepared publication response')
+
+    with pytest.raises(RuntimeError, match='lost prepared publication response'):
+        with RunContext.start(tmp_path / 'run') as initial, data.local_execution():
+            ref = initial.ref
+            with monkeypatch.context() as fault:
+                fault.setattr(native, 'fault_point', lose_publication_response)
+                collect()
+
+    with RunContext.resume(ref) as resumed, data.local_execution():
+        prior, = resumed.journal.execution_commits('action-1')
+        assert prior['status'] == 'prepared'
+        carrier = StateArtifacts(resumed).read(prior['prepared']['state']['dataflow-cut-v3'])
+        image = carrier['image']['payload']
+        cut_owner = image['cut']['cut_id']
+        completion_owners = {
+            identity(['driver-work-completion-v1', carrier['run_id'], carrier['action_id'],
+                      item['allocation_id'], item['boot_id'], item['work_id'], item['assignment_epoch']])
+            for item in image['contributions'] if item.get('completion_ref') is not None
+        }
+        assert completion_owners
+        owners = {cut_owner, *completion_owners}
+
+        def live_members():
+            with resumed.journal._connection() as db:
+                return {owner: db.execute(
+                    'SELECT count(*) FROM runtime_artifact_closure_members WHERE owner=?', (owner,)
+                ).fetchone()[0] for owner in owners}
+
+        before = live_members()
+        assert all(before.values())
+        if not proof_available:
+            monkeypatch.setattr(RunResourceState, 'confirmed_work_exit', lambda self, **facts: False)
+        assert collect() == [{'x': 1}, {'x': 2}]
+        recovered, = resumed.journal.execution_commits('action-1')
+        assert recovered['status'] == 'acked' and recovered['commit_id'] == prior['commit_id']
+        assert live_members() == ({owner: 0 for owner in owners} if proof_available else before)
+
+
 @pytest.mark.parametrize('phase_kind', [None, 'finite', 'durable'])
 def test_current_whole_cut_omits_only_work_completed_by_previous_ack(phase_kind):
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator

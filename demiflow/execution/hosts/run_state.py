@@ -464,6 +464,37 @@ class RunResourceState:
                              (scope_id, allocation_id)).fetchone()
         return None if row is None else {'spec_hash': row[0], 'observation': json.loads(row[1])}
 
+    def confirmed_work_exit(self, *, run_id, fence, allocation_id, boot_id, registered_boot):
+        """Read the closed original scope and real exit receipt for this work allocation."""
+        scope_doc = self._document_column('s.document', bounded=True)
+        observation_doc = self._document_column('a.document', bounded=True)
+        with self.journal._connection() as db:
+            if not self._tables_exist(db):
+                return False
+            row = db.execute(
+                'SELECT s.state,a.cleanup,' + scope_doc + ',' + observation_doc +
+                ' FROM resource_allocations a JOIN resource_scopes s ON s.scope_id=a.scope_id '
+                'WHERE a.allocation_id=? AND s.run_id=?', (allocation_id, run_id)).fetchone()
+        if row is None or row[:2] != ('CLOSED', 'CONFIRMED'):
+            return False
+        try:
+            original = self._read_document(row[2], bounded=True)
+            observed = self._read_document(row[3], bounded=True)
+        except (ResourceError, ValueError):
+            return False
+        if type(original) is not dict or type(observed) is not dict:
+            return False
+        evidence = observed.get('evidence_ref')
+        # Each allocation id is immutable for its original scope and never
+        # starts a different birth after physical cleanup. Some providers
+        # bind identity in their exit receipt without duplicating boot_id.
+        observed_boot = observed.get('boot_id')
+        exact_boot = registered_boot if observed_boot is None else observed_boot
+        return (original.get('authority_ref') == fence and observed.get('allocation_id') == allocation_id
+                and registered_boot in (None, boot_id) and exact_boot == boot_id
+                and type(evidence) is str and bool(evidence)
+                and not evidence.startswith('never-spawned:'))
+
     def read_cleanup_allocation(self, scope_id, allocation_id):
         """Original immutable request and charge for scoped exit verification."""
         identifier(scope_id); identifier(allocation_id)

@@ -1197,6 +1197,28 @@ class RunJournal:
                     "AND status IN ('registering','complete')", (operation_id,)).rowcount:
                 raise DataflowError('UNKNOWN_EFFECT', 'Artifact closure has not completed its original membership')
 
+    def prior_worker_boot(self, *, allocation_id, fence):
+        """Read the birth in the original logical authority when the host omits it."""
+        with self._connection() as db:
+            row = db.execute(
+                "SELECT json_extract(document,'$.boot_id') FROM runtime_worker_bindings "
+                "WHERE allocation_id=? AND json_extract(document,'$.fence')=?", (allocation_id, fence)).fetchone()
+        return row[0] if row is not None else None
+
+    def recoverable_driver_closure(self, ref, *, owner):
+        """Check the exact complete or already releasing closure on the original ledger."""
+        from dataclasses import asdict
+        from demiflow.execution.contracts.recovery_contract import document, identifier
+
+        digest, store_id, key = self._artifact_ref_key(ref)
+        identifier(owner)
+        with self._connection() as db:
+            row = db.execute(
+                'SELECT root_document,worker_origin,status FROM runtime_artifact_closures '
+                'WHERE store_id=? AND digest=? AND key=? AND owner=?', (store_id, digest, key, owner)).fetchone()
+        return (row is not None and row[:2] == (document(asdict(ref)).decode(), None)
+                and row[2] in {'complete', 'releasing'})
+
     def release_artifact_closure(self, fence, ref, *, owner, operation_id, binding=None):
         """Drop only one completed membership, leaving other roots and pins live."""
         from dataclasses import asdict

@@ -464,7 +464,7 @@ class DataflowCheckpointCoordinator:
             self.contribute(contribution)
             return contribution
 
-    def _retain_contribution(self, pending, contribution):
+    def _contribution_roots(self, contribution):
         roots = set(contribution.operator_states.values()) | set(contribution.buffers)
         roots.update(contribution.effects)
         roots.update(contribution.sinks.values())
@@ -475,6 +475,10 @@ class DataflowCheckpointCoordinator:
             roots.update(cursor.pending_refs)
             if cursor.lease_ref is not None:
                 roots.add(cursor.lease_ref)
+        return roots
+
+    def _retain_contribution(self, pending, contribution):
+        roots = self._contribution_roots(contribution)
         if len(roots | pending.owned_refs.keys()) > _MAX_CONTRIBUTION_REFS:
             raise DataflowError('BUDGET_EXCEEDED', 'Cut material roots exceed their original metadata bound')
         for ref in roots:
@@ -847,6 +851,7 @@ class DataflowCheckpointCoordinator:
                 if self._merge_source_vector(image.contributions) != image.source_vector:
                     raise DataflowError('SOURCE_CHANGED', 'Recovered source vector disagrees with contributions')
                 self._inspect_acked_sinks(fact, sinks)
+                self._retire_recovered_candidate_holds(image, carrier)
                 return self._accept_recovered_image(image, residency, native_state)
             if carrier.get("schema") != _CUT_STATE_SCHEMA:
                 raise DataflowError("INCOMPATIBLE_HISTORY", "Unsupported cut state schema")
@@ -889,6 +894,38 @@ class DataflowCheckpointCoordinator:
             raise DataflowUnresolvedCommit(str(exc)) from exc
         except (OSError, RecoveryContractError) as exc:
             raise DataflowError('CORRUPT_ARTIFACT', 'ACKed checkpoint sink no longer matches its receipt') from exc
+
+    def _retire_recovered_candidate_holds(self, image, carrier):
+        """Release only temporary owners named by the original, now verified ACK."""
+        from demiflow.execution.hosts.run_state import RunResourceState
+
+        context = self._action.context
+        cut = image.cut
+        if carrier['attempt'] >= context.attempt or not cut.work_assignments:
+            return
+        resources = RunResourceState(context.journal)
+        if not all(resources.confirmed_work_exit(run_id=carrier['run_id'], fence=carrier['fence'],
+                allocation_id=allocation, boot_id=boot, registered_boot=context.journal.prior_worker_boot(
+                    allocation_id=allocation, fence=carrier['fence']))
+                for allocation, boot, _ in set(cut.work_assignments.values())):
+            return
+        for contribution in image.contributions:
+            if contribution.cut_id != cut.cut_id:
+                continue
+            for ref in self._contribution_roots(contribution):
+                self._release_recovered_hold(ref, cut.cut_id)
+            ref = contribution.completion_ref
+            if ref is not None:
+                owner = identity(['driver-work-completion-v1', carrier['run_id'], carrier['action_id'],
+                                  contribution.allocation_id, contribution.boot_id,
+                                  contribution.work_id, contribution.assignment_epoch])
+                self._release_recovered_hold(ref, owner)
+
+    def _release_recovered_hold(self, ref, owner):
+        if self._action.context.journal.recoverable_driver_closure(ref, owner=owner):
+            reply = self._store.release_closure(ref, owner=owner)
+            if reply.present is not None or reply.charged_bytes != 0:
+                raise DataflowError('UNKNOWN_EFFECT', 'Original recovered cut hold cleanup is not confirmed')
 
     def _accept_recovered_image(self, image, residency, native_state):
         ack_source_claims(image, action=self._action)
