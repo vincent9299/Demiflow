@@ -835,8 +835,6 @@ class DataflowExecution:
             queue_owned_recovery = queue_owned_recovery or self._stream_lance.can_recover_without_cut()
         self._restore_image = self._verified_completed_image or (self._checkpoint.recover(sinks=self._sinks)
             if self._action.replaying and not queue_owned_recovery else None)
-        if self._graph_write is not None:
-            self._graph_write.verify_recovery(self._restore_image)
         if self._restore_image is not None:
             from demiflow.execution.journal.dataflow_operator_observations import restore_operator_observations, restore_node_metrics
             restore_operator_observations(self, self._restore_image)
@@ -905,6 +903,8 @@ class DataflowExecution:
                         if state and state.get("mode") == "nonrecoverable":
                             raise DataflowError("INCOMPATIBLE_HISTORY", "actor state cannot resume: " + state["reason"],
                                                 context={"occurrence_id": occ})
+        if self._graph_write is not None:
+            self._graph_write.verify_recovery(self._restore_image)
         # A journal-authenticated completed result above needs no original
         # carrier. Continuing execution does: prepare retained the sealed
         # policy, while services/hosts were assembled for the current request.
