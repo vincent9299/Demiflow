@@ -100,9 +100,11 @@ Exit codes:
 
 ### What a check tells you
 
-`forge check` reads sources and declarations and verifies them statically: the entry exists, the parameters are complete, the SDK interfaces used are supported, the directory layout follows the convention. It neither imports nor runs your business code.
+`forge check` first reads sources and declarations and verifies them statically: the entry exists, the parameters are complete, the SDK interfaces used are supported, the directory layout follows the convention. This step neither imports nor runs your business code.
 
-A passed check therefore says the wiring is compliant, not that the business result is right. Business behaviour is verified by the project's own tests; record the two kinds of results separately.
+When the static checks pass, it resolves the execution plan the way a run and the Workbench's "resolve execution plan" do: each registered entry's parameter file is bound into the arguments `run()` receives (output tables become absolute paths and so on; see DF-08 in the development guide), and `run()` executes once in a read-only sandbox under the project's own Python. Nothing is read or written; a failure is reported as DF-08 with the same message the Workbench shows. With `--path` only the static checks run.
+
+A passed check therefore says the wiring is compliant and the plan resolves, not that the business result is right. Business behaviour is verified by the project's own tests; record the two kinds of results separately.
 
 - To check only what a change affects: `--path RELATIVE_PATH`, repeatable.
 - A Flow with parameters needs `--params`; check and registration must use the same configuration.

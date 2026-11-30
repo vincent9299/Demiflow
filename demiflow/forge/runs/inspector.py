@@ -58,6 +58,10 @@ def operation(name, root, *, _pass_fds=(), _authority=None, _source_modules=None
     )
 
 
+# Operations that execute project code under the project's own Python when it declares dependencies.
+_BUSINESS_OPERATIONS = frozenset({'native_submission_inspect', 'plan_check'})
+
+
 @operation_budget.controlled
 def run_operation(name, root, *, _pass_fds=(), _authority=None, _source_modules=None, _dependencies=None, **arguments):
     from demiflow.forge.host_partition import PREPARATION_RSS, READONLY_RSS, location
@@ -73,14 +77,14 @@ def run_operation(name, root, *, _pass_fds=(), _authority=None, _source_modules=
     if name == 'run_prepare':
         from demiflow.forge.runtime.env import deployment_modules
         _source_modules = deployment_modules(root_path)
-    if name == 'native_submission_inspect' and _dependencies is not None:
+    if name in _BUSINESS_OPERATIONS and _dependencies is not None:
         request.pop('bootstrap', None)
         request['dependencies'] = _dependencies
         inspection_reads, request['table_inputs'] = inspection_inputs(root_path, request['arguments'].get('parameters', {}))
     if _source_modules is not None:
         request['source_modules'] = _source_modules
     settings = limits_with({'catalog_bytes': 9 * 1024**2})
-    business = name == 'native_submission_inspect' and _dependencies is not None
+    business = name in _BUSINESS_OPERATIONS and _dependencies is not None
     python = sys.executable
     if business:
         from demiflow.forge.runtime.env import launch_confined_python, verify_interpreter
@@ -242,6 +246,14 @@ def dispatch(request):
                 dependencies=request.get('dependencies'),
                 **args,
             )
+        elif op == 'plan_check':
+            from demiflow.forge.runs.plan import capture_plan
+            value = capture_plan(
+                root, table_resolver=table_resolver,
+                source_modules=request.get('source_modules'),
+                dependencies=request.get('dependencies'),
+                **args,
+            )
         elif op == 'run_prepare_reconcile':
             from demiflow.forge.runs.requests import reconcile_in_worker
             value = reconcile_in_worker(root, **args)
@@ -289,7 +301,7 @@ def main():
     if ('dependencies' in request) != confined or ('table_inputs' in request) != confined:
         raise ValueError('Project dependency inspection requires the confined worker path')
     if confined:
-        if request['operation'] != 'native_submission_inspect' or 'bootstrap' in request:
+        if request['operation'] not in _BUSINESS_OPERATIONS or 'bootstrap' in request:
             raise ValueError('Only fixed business inspection may use the project worker')
         from demiflow.forge.runtime.env import current_environment
         locked = request['dependencies']

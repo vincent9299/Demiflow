@@ -23,7 +23,7 @@ description: 用 DemiFlow 公开 SDK 解读、新建或修改 Pipeline 项目中
    - 登记入口：`demiflow forge add flow --root . --register --entry REL.py:SYMBOL`（可加 `--params REL.json`）；登记编排：`demiflow forge add workflow --root . --register --path workflows/<name>.json`。已有入口修改沿用原登记。
 4. **依赖**：直接编辑 `pyproject.toml` 声明。外部源码包用 `demiflow forge dep vendor <包名> <来源目录> --root .` 获取、`dep remove` 解除、`dep list` / `dep verify` 查看与校验，完成后下一条 `python` / `pytest` 立即生效。分发包安装（`demiflow forge dep install --root . --python <项目Python>`）由项目所有者在受信终端执行。
 5. **整理目录与受保护文件**：同步 `.env.example`、规范化 `workspace.json`、移动或清理非规范与废弃的非数据文件，统一用 `demiflow forge layout ... --root .`。
-6. **自查**：每次修改后运行 `demiflow forge check --root . --path REL`（指定入口加 `--entry REL.py:SYMBOL --params REL.json`），全项目验收运行 `demiflow forge check --root . --json`。按诊断说明修正后复查，不要写临时 `_probe.py` 试探检查器。编排文件另用 `demiflow forge workflow validate --root . --path workflows/<name>.json` 解析其中的项目路径、确认能否运行。
+6. **自查**：每次修改后运行 `demiflow forge check --root . --path REL`（指定入口加 `--entry REL.py:SYMBOL --params REL.json`，此时还会像正式运行一样解析执行计划），全项目验收运行 `demiflow forge check --root . --json`。按诊断说明修正后复查，不要写临时 `_probe.py` 试探检查器。编排文件另用 `demiflow forge workflow validate --root . --path workflows/<name>.json` 解析其中的项目路径、确认能否运行。
 7. **业务测试**：用 `forge context` 报告的项目业务 Python，在项目根目录直接运行 `python` / `pytest`。项目未配置业务 Python 时，不要在宿主机寻找解释器；完成修改与 `forge check` 后，提示用户在项目设置中配置。
 8. **评审与交付**：受管闭环在轮末自动核验受保护文件、运行关联的 `forge check` 并独立评审；需要时也可运行 `demiflow forge review --root . --entry REL.py:SYMBOL --goal "本次业务目标"`。修正影响交付的阻断项后复核。结束时分别报告实际修改、静态检查、测试结果与尚待解决的限制。
 
