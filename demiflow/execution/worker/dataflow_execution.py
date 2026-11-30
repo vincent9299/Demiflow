@@ -95,6 +95,8 @@ class DataflowWorkerExecutor:
         self._checkpoint_waiting = False
         self._checkpoint_generation = 0
         self._checkpoint_submitted_generation = 0
+        self._checkpoint_memory_generation = 0
+        self._checkpoint_submitted_memory = 0
         self._checkpoint_saved = False
         self._checkpoint_release_requested = None
         self._checkpoint_released = None
@@ -134,6 +136,11 @@ class DataflowWorkerExecutor:
         self._cancel_event = threading.Event()
         self._control_lock = threading.RLock()
         self._work_condition = threading.Condition(self._control_lock)
+        from demiflow.execution.worker.frame_workspace import FrameWorkspace
+        from demiflow.execution.contracts.dataflow import stage_resident_bytes
+        resident = stage_resident_bytes(services.assignment)
+        self._frame_workspace = FrameWorkspace(min(services.bounds.max_resident_bytes,
+            services.bounds.max_resident_bytes if resident is None else resident), self._wake_frame_workspace)
         self._business_active = False
         self._admit_open = False
         self._closed = False
@@ -718,6 +725,16 @@ class DataflowWorkerExecutor:
         self.start()
         self.run()
 
+    def _wake_frame_workspace(self, owner):
+        with self._work_condition:
+            if owner == 'business':
+                self._checkpoint_memory_generation += 1
+            self._checkpoint_dirty.set()
+            self._work_condition.notify_all()
+        runner = getattr(self, '_runner', None)
+        if runner is not None:
+            runner.wake()
+
     def _wake_checkpoint(self):
         self._checkpoint_dirty.set()
         with self._work_condition:
@@ -768,6 +785,7 @@ class DataflowWorkerExecutor:
         with self._work_condition:
             # Registration and stopping admission share the original lock.
             # Already accepted capture remains responsible after cancellation.
+            self._frame_workspace.hold_capture(command.capture_id, handle.retained_bytes, from_business=True)
             self._checkpoint_handle = handle
             self._checkpoint_retained_bytes = handle.retained_bytes
             if self._checkpoint_saver is None:
@@ -781,6 +799,7 @@ class DataflowWorkerExecutor:
             runner._cut_credit[command.cut.cut_id] = (runner._unconfirmed_rows, runner._unconfirmed_bytes)
         self._mailbox.send(event)
         self._checkpoint_submitted_generation = self._checkpoint_generation
+        self._checkpoint_submitted_memory = self._checkpoint_memory_generation
         self._checkpoint_saver.submit(handle)
         return True
 
@@ -851,6 +870,7 @@ class DataflowWorkerExecutor:
         for gap in handle.gaps:
             gap.close()
         handle.services.store.close()
+        self._frame_workspace.release_capture(handle.command.capture_id)
         with self._work_condition:
             self._checkpoint_released = (handle.command, handle.work, self._checkpoint_release_requested)
             self._checkpoint_handle = self._checkpoint_command = None
@@ -869,7 +889,7 @@ class DataflowWorkerExecutor:
             handle, contribution, error = finished
             if error is not None:
                 if getattr(error, 'code', None) == 'CAPACITY_PENDING':
-                    self._checkpoint_waiting = True
+                    self._checkpoint_waiting = ('memory' if error.context.get('checkpoint_memory_pending') else 'gap')
                 else:
                     raise error
             else:
@@ -887,9 +907,12 @@ class DataflowWorkerExecutor:
             with self._work_condition:
                 self._work_condition.notify_all()
         if (self._checkpoint_waiting and not saver.busy and not self._cancel_event.is_set()
-                and self._checkpoint_generation > self._checkpoint_submitted_generation):
+                and (self._checkpoint_generation > self._checkpoint_submitted_generation
+                     or self._checkpoint_waiting == 'memory' and
+                     self._checkpoint_memory_generation > self._checkpoint_submitted_memory)):
             self._checkpoint_waiting = False
             self._checkpoint_submitted_generation = self._checkpoint_generation
+            self._checkpoint_submitted_memory = self._checkpoint_memory_generation
             saver.submit(self._checkpoint_handle)
         self._release_checkpoint_handle()
 
@@ -1477,6 +1500,7 @@ class DataflowWorkerExecutor:
             for gap in handle.gaps:
                 gap.close()
             handle.services.store.close()
+            self._frame_workspace.release_capture(handle.command.capture_id)
             self._checkpoint_handle = None
             self._checkpoint_retained_bytes = 0
         from demiflow.execution.exchange.dataflow_channels import close_channels

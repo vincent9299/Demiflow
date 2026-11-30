@@ -708,15 +708,39 @@ def _typed_shape(value, maximum, *, depth=0, count=None):
     if size > maximum: _frame_budget_error('encoded record exceeds the row byte budget')
     return size, native, tree
 
-def _admit(peak, maximum):
+from contextvars import ContextVar
+from contextlib import contextmanager
+
+_codec_workspace_hook = ContextVar('demiflow_codec_workspace_hook', default=None)
+
+
+@contextmanager
+def codec_workspace_scope(callback):
+    """Optional in-process physical accounting; no wire value or authority.
+
+    The original codec still computes and checks its actual peak. A Worker may
+    atomically compose it with concurrent admitted use of that same grant.
+    The caller owns scope lifetime, including lazy iteration and real I/O.
+    """
+    token = _codec_workspace_hook.set(callback)
+    try:
+        yield
+    finally:
+        _codec_workspace_hook.reset(token)
+
+
+def _admit(peak, maximum, *, retained=0):
     if peak > maximum:
         raise DataflowError('BUDGET_EXCEEDED',
             f'record frame codec workspace exceeds original resident budget ({peak} > {maximum})',
             context={'codec_workspace_bytes': peak, 'resident_limit_bytes': maximum})
+    hook = _codec_workspace_hook.get()
+    if hook is not None:
+        hook(peak, retained, maximum)
 
 def admit_workspace(size, bounds, *, resident_bytes=None, retained=0):
     """Check a caller-owned reader/metadata peak against the original grant."""
-    _admit(size + retained, resident_limit(bounds, resident_bytes))
+    _admit(size + retained, resident_limit(bounds, resident_bytes), retained=retained)
 
 def metadata_bytes(value):
     """Retained size of platform-owned finite/index metadata, without copying.
@@ -757,7 +781,7 @@ def metadata_bytes(value):
     return visit(value)
 
 def decode_metadata(raw, bounds, *, resident_bytes=None, retained=0):
-    _admit(retained + raw_workspace(raw, typed=False), resident_limit(bounds, resident_bytes))
+    _admit(retained + raw_workspace(raw, typed=False), resident_limit(bounds, resident_bytes), retained=retained)
     return json.loads(raw)
 
 def _record_metadata(record):
@@ -785,7 +809,7 @@ def retained_record_bytes(record, bounds):
 def admit_row_copies(value, bounds, *, resident_bytes, retained=0):
     """Check the actual input/frozen copy and the native typed row codec peak."""
     size, native, tree = _typed_shape(value, bounds.max_row_bytes)
-    _admit(retained + max(2 * native, native + tree + 2 * size), resident_limit(bounds, resident_bytes))
+    _admit(retained + max(2 * native, native + tree + 2 * size), resident_limit(bounds, resident_bytes), retained=retained)
     return native
 
 def admit_encoded_record(record, raw, bounds, *, resident_bytes=None, retained=0):
@@ -795,7 +819,7 @@ def admit_encoded_record(record, raw, bounds, *, resident_bytes=None, retained=0
     native = _typed_shape(record.inline, bounds.max_row_bytes)[1] if record.inline is not None else 0
     native += record_material_resident_bytes(record)
     _, metadata = _json_shape(_record_metadata(record), bounds.max_control_bytes)
-    _admit(retained + native + metadata + len(raw) + 4096, resident_limit(bounds, resident_bytes))
+    _admit(retained + native + metadata + len(raw) + 4096, resident_limit(bounds, resident_bytes), retained=retained)
 
 def encode_document(record, bounds, *, resident_bytes=None, payload_limit=None, retained=0):
 
@@ -813,7 +837,7 @@ def encode_document(record, bounds, *, resident_bytes=None, payload_limit=None, 
     # Existing row + tagged tree + encoded payload + joined document. Strings
     # in the tagged tree alias the immutable row; native charges them once.
     _admit(retained + native + tree + meta_memory + 2 * doc_size + 512,
-           resident_limit(bounds, resident_bytes))
+           resident_limit(bounds, resident_bytes), retained=retained)
     _validate_record(record)
     return _encode_record_document(record, max_bytes=document_limit(bounds),
                                     payload_max_bytes=maximum)
@@ -927,7 +951,7 @@ def admit_document(raw, bounds, *, resident_bytes=None, retained=0):
     if type(raw) is not bytes or len(raw) > document_limit(bounds):
         _frame_budget_error('record document exceeds its frame bound')
     workspace = raw_workspace(raw)
-    _admit(retained + workspace, resident_limit(bounds, resident_bytes))
+    _admit(retained + workspace, resident_limit(bounds, resident_bytes), retained=retained)
     return workspace
 
 def decode_document(raw, *, record_id, sequence, bounds, resident_bytes=None, retained=0,
@@ -1032,7 +1056,7 @@ def frame_parts(record, bounds, *, resident_bytes=None, target=None, raw=None, r
     if size > line_limit(bounds): _frame_budget_error('record JSONL frame exceeds its frame bound')
     native = _typed_shape(record.inline, bounds.max_row_bytes)[1] if record.inline is not None else 0
     native += record_material_resident_bytes(record)
-    _admit(retained + native + len(raw) + meta_memory + 4096, resident_limit(bounds, resident_bytes))
+    _admit(retained + native + len(raw) + meta_memory + 4096, resident_limit(bounds, resident_bytes), retained=retained)
     suffix = b'",' + document(metadata, bounds.max_control_bytes)[1:] + (b'\n' if newline else b'')
     return size, _RecordFrameParts(record, bounds, raw, suffix, size, native, meta_memory)
 
@@ -1043,7 +1067,7 @@ def encode_frame(record, bounds, *, resident_bytes=None, target=None, retained=0
     # The suspended generator retains its document while escaped pieces and
     # the joined return value coexist; the previous partition rows stay live.
     _admit(retained + 3 * size + native + 4096,
-           resident_limit(bounds, resident_bytes))
+           resident_limit(bounds, resident_bytes), retained=retained)
     return b''.join(chunks)
 
 def decode_frame(line, bounds, *, resident_bytes=None, retained=0, finite=False, newline=True):
@@ -1053,7 +1077,7 @@ def decode_frame(line, bounds, *, resident_bytes=None, retained=0, finite=False,
     fast = _decode_canonical_outer(line, bounds, resident_bytes=resident_bytes, retained=retained, finite=finite)
     if fast is not None:
         return fast
-    _admit(retained + raw_workspace(line, typed=False), resident_limit(bounds, resident_bytes))
+    _admit(retained + raw_workspace(line, typed=False), resident_limit(bounds, resident_bytes), retained=retained)
     try:
         item = json.loads(line)
     except (ValueError, UnicodeError) as exc:
@@ -1065,7 +1089,7 @@ def decode_frame(line, bounds, *, resident_bytes=None, retained=0, finite=False,
     _json_shape(metadata, bounds.max_control_bytes)
     raw_size = len(item['document']) if item['document'].isascii() else 4 * len(item['document'])
     _admit(retained + len(line) + sys.getsizeof(item['document']) + raw_size + 1024,
-           resident_limit(bounds, resident_bytes))
+           resident_limit(bounds, resident_bytes), retained=retained)
     raw = item.pop('document').encode('utf-8')
     if len(raw) > document_limit(bounds): _frame_budget_error('record document exceeds its frame bound')
     return raw, item
@@ -1101,7 +1125,7 @@ def _decode_native_outer(line, bounds, *, resident_bytes, retained, finite):
     workspace = raw_workspace(tail, typed=False)
     if base + workspace > maximum:
         return None
-    _admit(base + workspace, maximum)
+    _admit(base + workspace, maximum, retained=retained)
     quoted = line[len(prefix) - 1:end + 1]
     try:
         decoded = json.loads(quoted)
@@ -1162,10 +1186,10 @@ def _decode_canonical_outer(line, bounds, *, resident_bytes, retained, finite):
     # A bytearray and its returned bytes coexist; suffix metadata is bounded
     # independently and parsed before exposing any business document.
     _admit(retained + len(line) + 2 * decoded_size + 4 * tail_size + 2048,
-           resident_limit(bounds, resident_bytes))
+           resident_limit(bounds, resident_bytes), retained=retained)
     tail = b'{' + line[end + 2:]
     _admit(retained + len(line) + 2 * decoded_size + raw_workspace(tail, typed=False),
-           resident_limit(bounds, resident_bytes))
+           resident_limit(bounds, resident_bytes), retained=retained)
     try: item = json.loads(tail)
     except (ValueError, UnicodeError) as exc:
         raise DataflowError('CORRUPT_ARTIFACT', 'invalid record frame metadata') from exc
@@ -1969,7 +1993,7 @@ def admit_receive(size, bounds, *, resident_bytes=None, retained=0):
     # Bytearray, returned bytes and one bounded recv fragment. The caller
     # separately retains prior decoded rows / outstanding producer buffers.
     _admit(retained + 2 * size + min(size, peer_chunk_bytes(bounds)) + 256,
-           resident_limit(bounds, resident_bytes))
+           resident_limit(bounds, resident_bytes), retained=retained)
 
 def peer_chunk_bytes(bounds):
     return max(1, min(65536, bounds.max_row_bytes // 4))

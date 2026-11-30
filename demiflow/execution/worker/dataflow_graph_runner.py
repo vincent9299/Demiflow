@@ -582,7 +582,10 @@ class WorkerGraphRunner:
             # Copy the receiver's original context, including resource and
             # paid-call views. Inheriting the producer context would charge
             # and bind this callback to the wrong physical/work owner.
-            self._direct_context.copy().run(self._receive_delivery, payload, prefetched=block)
+            with self.e._frame_workspace.business_scope():
+                self._direct_context.copy().run(self._receive_delivery, payload, prefetched=block)
+                from demiflow.execution.contracts.record_codec import admit_workspace
+                self._frame_call(admit_workspace, 0, self.bounds)
             return True
         finally:
             self._step_lock.release()
@@ -1121,8 +1124,11 @@ class WorkerGraphRunner:
             start += count
 
     def step(self, *, max_records, deadline_ms):
-        with self._step_lock:
-            return self._step_owned(max_records=max_records, deadline_ms=deadline_ms)
+        with self._step_lock, self.e._frame_workspace.business_scope():
+            result = self._step_owned(max_records=max_records, deadline_ms=deadline_ms)
+            from demiflow.execution.contracts.record_codec import admit_workspace
+            self._frame_call(admit_workspace, 0, self.bounds)
+            return result
 
     def _step_owned(self, *, max_records, deadline_ms):
         if max_records <= 0 or deadline_ms <= 0:
@@ -1479,7 +1485,6 @@ class WorkerGraphRunner:
             if _frame_source_reader_growth is not None:
                 source_bytes -= _frame_source_reader_growth.buffered_bytes
             retained = (peer_bytes + kernel_bytes + reader_bytes + source_bytes + _frame_retained
-                        + self.e._checkpoint_retained_bytes
                         + self._checkpoint_metadata_bytes)
             terminal = getattr(self, '_terminal_blocks', None)
             if terminal is not None and terminal._workspace_limit is not None:
@@ -1487,13 +1492,18 @@ class WorkerGraphRunner:
                 with self._condition:
                     queued = sum(metadata_bytes(command) for command in self._queue)
                 retained += terminal.retained_bytes + queued
+            workspace = self.e._frame_workspace
+            workspace.observe_business(retained)
             try:
-                return function(*args, resident_bytes=stage_resident_bytes(getattr(self.services, 'assignment', None)), retained=retained, **kwargs)
+                from demiflow.execution.contracts.record_codec import codec_workspace_scope
+                with codec_workspace_scope(lambda peak, held, maximum: workspace.claim('business', peak, held, maximum)):
+                    return function(*args, resident_bytes=stage_resident_bytes(getattr(self.services, 'assignment', None)), retained=retained, **kwargs)
             except DataflowError as exc:
                 peak = exc.context.get('codec_workspace_bytes')
                 limit = exc.context.get('resident_limit_bytes')
-                if (exc.code != 'BUDGET_EXCEEDED' or peak is None or not peer_bytes
-                        or peak - peer_bytes > limit):
+                checkpoint_bytes = exc.context.get('checkpoint_workspace_bytes', 0)
+                if (exc.code != 'BUDGET_EXCEEDED' or peak is None or not (peer_bytes or checkpoint_bytes)
+                        or peak - peer_bytes - checkpoint_bytes > limit):
                     raise
                 if time.monotonic() >= deadline:
                     raise DataflowError('DEADLINE_EXCEEDED', 'record codec credit deadline') from exc

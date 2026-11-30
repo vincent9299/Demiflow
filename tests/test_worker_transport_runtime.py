@@ -394,6 +394,10 @@ def test_direct_receiver_uses_its_original_context_and_cannot_overlap_business_s
     work = SimpleNamespace(work_id='a' * 64)
     runner._work_binding = (work, 2)
     runner.e = SimpleNamespace(_work_binding=runner._work_binding, _cancel_event=threading.Event())
+    from demiflow.execution.worker.frame_workspace import FrameWorkspace
+    runner.e._frame_workspace = FrameWorkspace(1024, lambda owner: None)
+    runner.bounds = object()
+    runner._frame_call = lambda *args, **kwargs: None
     runner._condition = threading.Condition()
     runner._step_lock = threading.Lock()
     runner._paused = runner._inputs_sealed = False
@@ -520,7 +524,7 @@ def test_physical_close_retries_real_held_view_without_closing_notification_port
         closed.append('mailbox')
         original_close()
     mailbox.close = close_mailbox
-    executor = DataflowWorkerExecutor(services=SimpleNamespace(bounds=bounds, store=store), mailbox=mailbox)
+    executor = DataflowWorkerExecutor(services=SimpleNamespace(bounds=bounds, store=store, assignment=None), mailbox=mailbox)
     executor._peer = receiver
     executor.assignment = SimpleNamespace(run_id='run', action_id='action', attempt=1, fence='fence',
         lease=SimpleNamespace(allocation_id=endpoints[1].allocation_id, boot_id=endpoints[1].boot_id),

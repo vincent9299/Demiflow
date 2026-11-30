@@ -58,6 +58,7 @@ class SnapshotHandle:
     retained_bytes: int
     gaps: tuple = ()
     terminal_occurrences: tuple = ()
+    workspace: object = None
     saved: dict = field(default_factory=dict, compare=False)  # Single saver-owned persistence progress.
 
     @property
@@ -71,7 +72,7 @@ class SnapshotHandle:
     def frame_call(self, function, *args, retained=0, _frame_retained=0, **kwargs):
         self.check_deadline()
         return function(*args, resident_bytes=stage_resident_bytes(self.services.assignment),
-                        retained=self.retained_bytes + retained + _frame_retained, **kwargs)
+                        retained=self.retained_bytes + retained + max(0, _frame_retained), **kwargs)
 
 
 def capture_snapshot(runner, command, *, deadline):
@@ -166,10 +167,12 @@ def capture_snapshot(runner, command, *, deadline):
         work_id=work.work_id, assignment_epoch=epoch, stream=value['stream'], downstream_boundary=digest,
         processed=value['coverage'], pending=dict(kind='edge', through_route=0, blocks=[]), bounds=bounds)
         for value in inputs if value['stream']['kind'] == 'edge')
+    from demiflow.execution.contracts.record_codec import metadata_bytes
     retained = (sum(len(raw) for raw in images.values()) + len(frontier) + terminal.retained_bytes
                 + sum(value.retained_bytes for _, value in finite)
                 + sum(value.retained_bytes for value in sources)
-                + len(document(dict(inputs=inputs, outputs=outputs), bounds.max_state_bytes)))
+                + metadata_bytes(dict(inputs=inputs, outputs=outputs,
+                    channels=[channels.snapshot_document(spec.channel_id) for spec in channels.specs])))
     runner._frame_call(admit_workspace, retained, bounds)
     scoped = services.store.scoped(None, bounds=bounds, checkpoint_id=command.cut.cut_id,
                                    checkpoint_capture_id=command.capture_id)
@@ -180,7 +183,8 @@ def capture_snapshot(runner, command, *, deadline):
         tuple(_freeze(value) for value in outputs), MappingProxyType(images), sources,
         channels, frontier, terminal, runner._terminal_spec, runner._terminal_schema_ref,
         runner._terminal_non_mapping_values, finite, tuple(e._effect_refs), retained, gaps,
-        tuple(occurrence for occurrence, node in e._node_specs.items() if node.kind == 'terminal'))
+        tuple(occurrence for occurrence, node in e._node_specs.items() if node.kind == 'terminal'),
+        e._frame_workspace)
     from functools import partial
     object.__setattr__(captured_services, 'check_stop', partial(_check_deadline, deadline))
     return handle
@@ -195,6 +199,7 @@ def _persist_terminal(handle, retained):
     from demiflow.execution.contracts.dataflow_codec import MANIFEST_MEDIA
     if handle.terminal_spec is None:
         return {}
+    handle.frame_call(admit_workspace, 2 * handle.terminal_blocks.retained_bytes, handle.services.bounds)
     blocks = restore_record_blocks(handle.terminal_blocks, services=handle.services,
                                   frame_call=handle.frame_call, blocks_type=TerminalBlocks)
     try:
@@ -253,6 +258,7 @@ def persist_snapshot(handle):
         if identity(['finite-spool', spec.channel_id]) in states:
             continue
         handle.check_deadline()
+        handle.frame_call(admit_workspace, 2 * frozen.retained_bytes, bounds)
         blocks = restore_record_blocks(frozen, services=services,
             frame_call=handle.frame_call, blocks_type=RecordBlocks)
         try:
@@ -269,6 +275,9 @@ def persist_snapshot(handle):
     frontier_id = identity(['worker-frontier', handle.work.partition_id])
     if frontier_id not in states:
         states[frontier_id] = _put(store, handle.frontier, 'application/json')
+    metadata = [handle.channels.snapshot_document(spec.channel_id) for spec in handle.channels.specs]
+    from demiflow.execution.contracts.record_codec import metadata_bytes
+    handle.frame_call(admit_workspace, 4 * metadata_bytes(metadata) + 65536, bounds)
     refs = handle.saved.get('channels')
     if refs is None:
         refs = snapshot_channels(handle.channels, cut=command.cut, store=store)
@@ -302,6 +311,7 @@ def persist_snapshot(handle):
         work_id=handle.work.work_id, plan_revision=command.cut.plan_revision,
         inputs=saved_inputs, outputs=outputs, pending_inputs=[], gaps=gaps,
         state_ids=sorted(handle.images))
+    handle.frame_call(admit_workspace, 4 * metadata_bytes(local), bounds)
     raw = boundary_contract.encode_local_boundary(local, bounds=bounds)
     local_ref = _put(store, raw, boundary_contract.LOCAL_BOUNDARY_MEDIA)
     handle.check_deadline()
@@ -353,12 +363,25 @@ class CheckpointSaver:
                 handle, self._pending = self._pending, None
                 self._running = handle
             result = error = None
-            try:
-                result = persist_snapshot(handle)
-            except BaseException as failure:
-                # Do not retain a traceback and the save stack's temporary
-                # buffers after the actual call has left its finally blocks.
-                error = failure.with_traceback(None)
+            from contextlib import nullcontext
+            scope = nullcontext() if handle.workspace is None else handle.workspace.save_scope()
+            with scope:
+                try:
+                    result = persist_snapshot(handle)
+                except BaseException as failure:
+                    # Clear every error stack before returning the temporary
+                    # memory claim. A chained traceback can still own buffers
+                    # after the real writer has left its finally blocks.
+                    error = failure
+                    pending, seen = [failure], set()
+                    while pending:
+                        item = pending.pop()
+                        if id(item) in seen:
+                            continue
+                        seen.add(id(item))
+                        item.__traceback__ = None
+                        pending.extend(value for value in (item.__cause__, item.__context__) if value is not None)
+                    del item, pending, seen
             with self._condition:
                 self._running = None
                 self._completed = handle, result, error

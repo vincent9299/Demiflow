@@ -185,6 +185,11 @@ def test_original_p_saver_call_must_really_return_before_completion_and_close(tm
             (), (), {}, (source,), ChannelSetState((), bounds=bounds), b'{}',
             None, None, None, False, (), (), source.retained_bytes)
         entered, leave, wake = Event(), Event(), Event()
+        from demiflow.execution.worker.frame_workspace import FrameWorkspace
+        workspace = FrameWorkspace(bounds.max_resident_bytes, lambda owner: None)
+        workspace.hold_capture(capture_id, handle.retained_bytes)
+        handle = replace(handle, workspace=workspace)
+        fixed_room = workspace.query()
         put = view.put
         def blocked(chunks, **kwargs):
             entered.set()
@@ -195,16 +200,20 @@ def test_original_p_saver_call_must_really_return_before_completion_and_close(tm
         try:
             saver.submit(handle)
             assert entered.wait(2)
+            assert workspace.query() < fixed_room
+            busy_room = workspace.query()
             # Real source continues while the original write call remains live.
             assert reader.next_record().record.inline['id'] == 1
             assert saver.take_completed() is None and saver.busy
             with pytest.raises(DataflowError, match='still owns its original I/O'):
                 saver.stop(deadline=time.monotonic()+.02)
             assert saver._thread.is_alive() and saver.take_completed() is None
+            assert workspace.query() == busy_room
             leave.set()
             assert wake.wait(2)
             finished, contribution, error = saver.take_completed()
             assert error is None and finished is handle
+            assert workspace.query() == fixed_room  # Call exited, fixed capture still held.
             assert contribution.sources[0].next_sequence == 1
             assert contribution.local_boundary_ref.media_type == 'application/x-demiflow-local-boundary-v1'
             assert _amounts(service._journal)[0] == 2**20
@@ -303,8 +312,22 @@ def test_public_dataset_continues_while_original_capture_store_is_blocked(tmp_pa
             context.journal.close_checkpoint_storage(context.fence, cut_key=observed['cut_key'], bounds=execution._bounds)
             assert context.journal.retire_checkpoint_storage(context.fence, cut_key=observed['cut_key'],
                 bounds=execution._bounds, contributions={observed['capture_id']: (contribution,)})
+            # Inject only the trusted 03 receipt for this 09 lifecycle test;
+            # it is deliberately not evidence of a 13 proof/commit.
+            endpoint = execution._endpoints[value.allocation_id]
+            endpoint.send_business(dict(kind='receipt', cut_id=contribution.cut_id,
+                capture_id=observed['capture_id'], commit_id=identity('lifecycle-test-receipt'),
+                work_id=value.work_id, assignment_epoch=value.assignment_epoch))
+            endpoint.flush_business()
             from pathlib import Path
             Path(marker).touch()
+            return
+        if value.kind == 'checkpoint_released':
+            assert 'saved' in observed
+            endpoint = execution._endpoints[value.allocation_id]
+            endpoint.acknowledge_checkpoint_release(value)
+            assert value.payload['capture_id'] not in endpoint._checkpoint_captures
+            observed['released'] = value
             return
         if value.kind == 'terminal' and entered.is_set() and 'saved' not in observed:
             observed['rows_while_saving'] += value.payload['block']['row_count']
@@ -320,5 +343,108 @@ def test_public_dataset_continues_while_original_capture_store_is_blocked(tmp_pa
             assert data.range(8).map(callback).take_all(max_rows=8, max_bytes=65536) == [{'id': i} for i in range(8)]
         assert observed['captured'].payload['boundary_digest']
         assert observed['saved'].sources[0].next_sequence == 0
+        assert observed['released'].payload['capture_id'] == observed['capture_id']
     finally:
         resume_write.set()
+
+
+def test_actual_frame_codecs_cannot_both_claim_the_same_remaining_physical_memory():
+    from threading import Event, Thread
+    from demiflow.execution.contracts.record_codec import codec_workspace_scope, encode_frame
+    from demiflow.execution.worker.frame_workspace import FrameWorkspace
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from test_runtime_v3_k import rec
+    bounds = resolve_runtime_policy({}, {}, provider='local')[1]
+    row = rec({'value': 'x' * 4096})
+    peaks = []
+    with codec_workspace_scope(lambda peak, retained, maximum: peaks.append(peak)):
+        expected = encode_frame(row, bounds)
+    workspace = FrameWorkspace(max(peaks) + 1024, lambda owner: None)
+    workspace.hold_capture('original-capture', 1024)
+    entered, release = Event(), Event()
+    failures = []
+    def business():
+        try:
+            with workspace.business_scope(), codec_workspace_scope(
+                    lambda peak, retained, maximum: workspace.claim('business', peak, retained, maximum)):
+                assert encode_frame(row, bounds) == expected
+                entered.set()
+                assert release.wait(2)
+        except BaseException as error:
+            failures.append(error)
+            entered.set()
+    thread = Thread(target=business)
+    thread.start()
+    try:
+        assert entered.wait(2) and not failures
+        with pytest.raises(DataflowError, match='CAPACITY_PENDING'):
+            with workspace.save_scope():
+                encode_frame(row, bounds, retained=1024)
+        assert workspace.query() == 0  # Failed save did not refund the business codec.
+    finally:
+        release.set()
+        thread.join(2)
+    assert not failures and not thread.is_alive()
+    with workspace.save_scope():
+        assert encode_frame(row, bounds, retained=1024) == expected
+    assert workspace.query() == max(peaks)
+
+
+def test_nonzero_terminal_boundary_reuses_its_actual_saved_manifest(tmp_path):
+    """Actual terminal material and P writer; no fabricated sink ArtifactRef."""
+    import json
+    import time
+    from demiflow.execution.worker.snapshot import SnapshotHandle, persist_snapshot
+    from demiflow.execution.contracts.checkpoint_control import CheckpointCaptureCommand
+    from demiflow.execution.contracts.dataflow import CutRequest
+    from demiflow.execution.contracts.dataflow_codec import artifact_reference_fields, compute_participant_id
+    from demiflow.execution.contracts.local_boundary import checkpoint_output_id, decode_local_boundary
+    from demiflow.execution.exchange.dataflow_state import ChannelSetState
+    from demiflow.execution.outputs.terminal_blocks import TerminalBlocks
+    from demiflow.execution.storage.block_capture import capture_record_blocks
+    from demiflow.execution.storage.segments import block_chunks
+    from test_release_work_authority import _bound_worker
+    from test_checkpoint_capture_registration import _register, _scoped
+    from test_runtime_v3_c import make
+
+    with _bound_worker(tmp_path) as (_, service, lease, work, _, store):
+        root, _, capture_id, _ = _register(service, lease, work, size=2**20)
+        bounds = service._bounds
+        services = SimpleNamespace(store=store, bounds=bounds,
+            assignment=SimpleNamespace(lease=lease, stages=()), check_stop=lambda: None)
+        live = TerminalBlocks(services, work.partition_id, partitioned=False)
+        live.retain_columns(['n'])
+        live.append(make('Record'), b'{"n":1}\n')
+        live.flush()
+        frozen = capture_record_blocks(live, bounds=bounds)
+        # Business owns a later row. The saver must keep the captured prefix.
+        live.append(make('Record'), b'{"n":2}\n')
+        live.flush()
+        cut = CutRequest(root['cut_id'], 0, 0, 0,
+            (compute_participant_id(work.stage_id, work.partition_id),), False,
+            schema='demiflow.dataflow_cut_request.v4', work_specs={work.work_id: work},
+            work_assignments={work.work_id: (lease.allocation_id, lease.boot_id, 3)},
+            chunk_frontiers={}, handoff_completions={})
+        command = CheckpointCaptureCommand(cut, capture_id, 'business', work.work_id, 3, 5000, None)
+        terminal = identity('actual-terminal')
+        output = dict(output_id='0'*64, occurrence_id=terminal, partition_id=work.partition_id,
+            output_port='main', start_output=0, end_output=1, rows=1, input_slices=[], blocks=[])
+        output['output_id'] = checkpoint_output_id(output, work_id=work.work_id, bounds=bounds)
+        view = _scoped(store, root, capture_id)
+        capture_services = SimpleNamespace(**{**vars(services), 'store': view})
+        handle = SnapshotHandle(command, work, capture_services, time.monotonic()+5,
+            identity('terminal-boundary'), (), (output,), {}, (), ChannelSetState((), bounds=bounds), b'{}',
+            frozen, SimpleNamespace(kind='take_all', configuration={'sink_id': 'result'}), None,
+            False, (), (), frozen.retained_bytes, terminal_occurrences=(terminal,))
+        try:
+            contribution = persist_snapshot(handle)
+            raw = b''.join(view.read(contribution.local_boundary_ref, max_bytes=bounds.max_state_bytes))
+            boundary = decode_local_boundary(raw, bounds=bounds)
+            assert dict(boundary['outputs'][0]['data_ref']) == artifact_reference_fields(contribution.sinks['result'])
+            manifest = json.loads(b''.join(view.read(contribution.sinks['result'], max_bytes=bounds.max_state_bytes)))
+            assert manifest['rows'] == 1 and live.rows == 2
+            body = ArtifactRef(**manifest['partitions'][0]['data_ref'])
+            assert b''.join(block_chunks(view, body, bounds)) == b'{"n":1}\n'
+        finally:
+            view.close()
+            live.close()
