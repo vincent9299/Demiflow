@@ -46,6 +46,7 @@ PROMPT_WORK_ADAPTER = 'detachable_http'
 SHUFFLE_ORDER_FIELD = "shuffle_order_version"
 SHUFFLE_ORDER_VERSION = "typed-multiset-v1"
 REQUEST_SHARE_EVENTS = frozenset(('request_share_request', 'request_share_return'))
+EXECUTION_SHARE_EVENTS = frozenset(('execution_share_request', 'execution_share_return', 'execution_demand'))
 ARTIFACT_CLEANUP_KINDS = frozenset(('inspect', 'settle_staging', 'release_staging', 'unpin',
                                     'release_closure', 'retire_scope'))
 PROGRAM_SCRATCH_WRITE_KINDS = frozenset(('begin_staging', 'grow_staging'))

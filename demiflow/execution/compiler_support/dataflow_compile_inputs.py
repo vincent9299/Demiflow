@@ -2,7 +2,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Callable, Mapping
+
+from demiflow.execution.contracts.execution_shares import (
+    ExecutionLimits, freeze_control_bindings, freeze_control_replay,
+)
 
 
 @dataclass(frozen=True)
@@ -72,6 +76,12 @@ class CompileInputs:
     # Execution limits the caller declared rather than took by default. A
     # declared row/batch/state ceiling keeps a relational kernel's full window.
     explicit_limits: frozenset[str] = frozenset()
+    control_declarations: Mapping[str, str] = field(default_factory=dict)
+    control_replay: tuple[tuple[int, str, ExecutionLimits], ...] | None = None
+
+    def __post_init__(self):
+        object.__setattr__(self, 'control_declarations', freeze_control_bindings(self.control_declarations))
+        object.__setattr__(self, 'control_replay', freeze_control_replay(self.control_replay))
 
 
 def compile_inputs(request) -> CompileInputs:

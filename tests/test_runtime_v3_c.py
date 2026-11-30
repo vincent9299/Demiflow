@@ -70,6 +70,7 @@ _WIRE_OVERRIDE = {
     "KernelSpec": {"effect": "pure"},
     "ValueEdge": {"kind": "fixed_dataset", "output_port": "dataset", "input_port": "train"},
     "WorkerEvent": {"payload": {}},
+    "WorkerLease": {"partition_ids": ("p0",)},
     "ControlReply": {"status": "ok", "error_code": None},
     "QueueCommand": {"operation": "poll"},
     "ScheduleChoice": {"retry_after_ms": 1},
@@ -160,6 +161,12 @@ def make(type_name, **overrides):
     else:
         kwargs = _nonwire(type_name)
     kwargs.update(overrides)
+    if type_name == 'WorkCompletion':
+        if 'work_id' not in overrides:
+            kwargs['work_id'] = c.compute_whole_work_id(
+                kwargs['action_id'], kwargs['plan_revision'], kwargs['stage_id'], kwargs['partition_id'])
+        if 'participant_id' not in overrides:
+            kwargs['participant_id'] = c.compute_participant_id(kwargs['stage_id'], kwargs['partition_id'])
     return getattr(d, type_name)(**kwargs)
 
 

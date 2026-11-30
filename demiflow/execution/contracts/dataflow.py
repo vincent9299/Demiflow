@@ -39,7 +39,8 @@ from demiflow.resources.contracts import ResourceProfile
 
 from .dataflow_errors import DATAFLOW_ERROR_CODES, DataflowError
 from .operator_execution import HISTORICAL_KERNEL_EFFECTS, validate_execution_contract
-from .dataflow_kinds import REQUEST_SHARE_EVENTS
+from .dataflow_kinds import REQUEST_SHARE_EVENTS, EXECUTION_SHARE_EVENTS
+from .execution_shares import ExecutionSlots, freeze_control_bindings, freeze_execution_progress
 
 TERMINAL_WORKSPACE = 'demiflow.terminal_workspace.v1'
 
@@ -85,7 +86,7 @@ _EFFECT_STATUSES = frozenset({"absent", "reserved", "sent", "confirmed", "unknow
 JOURNAL_EVENT_KINDS = frozenset({
     "effect", "artifact", "reserve", "read_action", "read_configuration", "check_grant",
     "restrict_recovery", "queue", "native_request",
-}) | REQUEST_SHARE_EVENTS
+}) | REQUEST_SHARE_EVENTS | EXECUTION_SHARE_EVENTS
 _EVENT_KINDS = JOURNAL_EVENT_KINDS | frozenset({
     "ready", "work_started", "work_finished", "work_released", "progress", "cut", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait",
 })
@@ -613,7 +614,8 @@ def _value_ports(owner, job_type, schema_name):
             raise _err(name + " has incorrect member type")
         object.__setattr__(owner, name, tuple(value))
     expected_schema = schema_name + (".v4" if owner.jobs else ".v3")
-    if owner.schema != expected_schema or bool(owner.jobs) != bool(owner.value_edges):
+    current_physical = schema_name == 'demiflow.physical_dataflow' and owner.schema == schema_name + '.v5'
+    if (owner.schema != expected_schema and not current_physical) or bool(owner.jobs) != bool(owner.value_edges):
         raise _err("value ports require a training graph and its original format")
 
 
@@ -949,6 +951,7 @@ class ResidencyPlan:
     control_reserved_bytes: int
     consumer_reserved_slots: int
     required_spill_bytes: int
+    execution_progress: Mapping[str, Mapping[str, int]] = field(default_factory=dict)
 
     def __post_init__(self):
         groups = _tuple(self.simultaneous_groups, "ResidencyPlan.simultaneous_groups", lambda v, l: _str_tuple(v, l))
@@ -956,6 +959,7 @@ class ResidencyPlan:
         _int(self.control_reserved_bytes, "ResidencyPlan.control_reserved_bytes")
         _int(self.consumer_reserved_slots, "ResidencyPlan.consumer_reserved_slots")
         _int(self.required_spill_bytes, "ResidencyPlan.required_spill_bytes")
+        object.__setattr__(self, 'execution_progress', freeze_execution_progress(self.execution_progress))
 
 
 @dataclass(frozen=True)
@@ -976,7 +980,7 @@ class FiniteScope:
 
 @dataclass(frozen=True)
 class PhysicalDataflow:
-    schema: Literal["demiflow.physical_dataflow.v3", "demiflow.physical_dataflow.v4"]
+    schema: Literal["demiflow.physical_dataflow.v3", "demiflow.physical_dataflow.v4", "demiflow.physical_dataflow.v5"]
     dag_id: str
     plan_id: str
     plan_revision: int
@@ -994,9 +998,15 @@ class PhysicalDataflow:
 
     jobs: tuple[FitJobStage, ...] = ()
     value_edges: tuple[ValueEdge, ...] = ()
+    chunk_policies: Mapping[str, Json] = field(default_factory=dict)
 
     def __post_init__(self):
         _value_ports(self, FitJobStage, "demiflow.physical_dataflow")
+        if not isinstance(self.chunk_policies, _RuntimeMapping):
+            raise _err('PhysicalDataflow.chunk_policies must be a mapping')
+        if self.chunk_policies:
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Chunk policies require the D14 execution chain')
+        object.__setattr__(self, 'chunk_policies', MappingProxyType({}))
         _sha256(self.dag_id, "PhysicalDataflow.dag_id")
         _sha256(self.plan_id, "PhysicalDataflow.plan_id")
         _int(self.plan_revision, "PhysicalDataflow.plan_revision")
@@ -1004,6 +1014,8 @@ class PhysicalDataflow:
         object.__setattr__(self, "exchanges", _tuple(self.exchanges, "PhysicalDataflow.exchanges", lambda v, l: _is_exchange(v, l)))
         if not isinstance(self.residency, ResidencyPlan):
             raise _err("PhysicalDataflow.residency must be a ResidencyPlan")
+        if self.residency.execution_progress and self.schema != 'demiflow.physical_dataflow.v5':
+            raise _err('Execution progress requires the current physical schema')
         object.__setattr__(self, "scopes", _tuple(self.scopes, "PhysicalDataflow.scopes", lambda v, l: _is_scope(v, l)))
         object.__setattr__(self, "sources", _tuple(self.sources, "PhysicalDataflow.sources", lambda v, l: _is_snapshot(v, l)))
         object.__setattr__(self, "splits", _tuple(self.splits, "PhysicalDataflow.splits", lambda v, l: _is_split(v, l)))
@@ -1949,6 +1961,7 @@ class RuntimeServices:
     work: PartitionWork | None = None
     assignment_epoch: int | None = None
     sealed_bounds: Bounds | None = None
+    execution_slots: ExecutionSlots | None = None
 
     def __post_init__(self):
         if not isinstance(self.bounds, Bounds):
@@ -2059,6 +2072,8 @@ class DriverServices:
     clock_ms: Callable[[], int]
     job_resources: Callable[[str], ResourceManager] | None = None
     job_gpu: int = 0
+    # Borrowed from the run owner; private 07 state is never encoded or copied.
+    execution_shares: object | None = None
 
     def __post_init__(self):
         if not isinstance(self.policy, RuntimePolicy):
@@ -2464,10 +2479,12 @@ class CompiledDataflow:
     declarations: tuple[ProgramDeclaration, ...]
     report_bindings: tuple[Mapping[str, Json], ...] = ()
     observation_labels: Mapping[str, str] | None = None
+    control_bindings: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self):
         if not isinstance(self.graph, DataflowGraph):
             raise _err("CompiledDataflow.graph must be a DataflowGraph")
+        object.__setattr__(self, 'control_bindings', freeze_control_bindings(self.control_bindings))
         object.__setattr__(self, "declarations", _tuple(self.declarations, "CompiledDataflow.declarations", lambda v, l: _is_declaration(v, l)))
         object.__setattr__(self, "report_bindings", tuple(_json_map(v, "report binding") for v in self.report_bindings))
         if self.observation_labels is not None:
