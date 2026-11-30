@@ -38,7 +38,7 @@ def _with_one_policy(compiled):
 
 
 def _configuration():
-    return ExecutionConfig(workers=4, partitions=2, batch_rows=1, worker_mode='thread',
+    return ExecutionConfig(workers=5, partitions=2, batch_rows=1, worker_mode='thread',
         request_policies={'http-policy': RequestPolicyDeclaration(), 'other-policy': RequestPolicyDeclaration()},
         request_resources={'service': RequestResourceDeclaration('target', 'service',
             limit=QuotaLimit(2, RateLimit(1, .06)), origins=('http://example.test:8080',))})
@@ -200,7 +200,7 @@ def test_two_actual_local_workers_share_rate_and_report_authentic_reclaim(tmp_pa
             return original_push(self, occurrence, input_port, record)
 
         monkeypatch.setattr(WorkerGraphRunner, '_push_node', exercise)
-        dataset = data.range(20).repartition(2).map(lambda row: row)
+        dataset = data.range(20).select_columns(('id',))
         rows = dataset.take_all(max_rows=20, max_bytes=256 << 10)
         assert sorted(row['id'] for row in rows) == list(range(20))
         assert len(observations) == 2
@@ -275,7 +275,7 @@ def test_two_local_workers_wake_a_capacity_waiter_only_after_shared_slot_returns
             return original_push(self, occurrence, input_port, record)
 
         monkeypatch.setattr(WorkerGraphRunner, '_push_node', exercise)
-        dataset = data.range(20).repartition(2).map(lambda row: row)
+        dataset = data.range(20).select_columns(('id',))
         assert sorted(row['id'] for row in dataset.take_all(max_rows=20, max_bytes=256 << 10)) == list(range(20))
         assert len(set(participants)) == 2
         assert len(work_rpcs) == 2

@@ -338,7 +338,7 @@ def test_real_local_process_retirement_releases_exact_sender_shares(local_env, m
                       {'scope_id': 'scope-1', 'desired_workers': [], 'retirements': [release]})
         reconcile(manager, run)
         assert child.poll() is not None and resources.read_allocation('scope-1', 'a')['cleanup'] == 'CONFIRMED'
-        register, forget = state.register_sender, control._forget_worker
+        register, require_cleanup = state.register_sender, control._require_confirmed_worker_cleanup
         registration, retirement = Event(), Event()
 
         def pause_registration(binding):
@@ -346,16 +346,16 @@ def test_real_local_process_retirement_releases_exact_sender_shares(local_env, m
             assert retirement.wait(2)
             register(binding)
 
-        def observe_concurrent_retirement(lease):
-            # Authentication and registration must finish under the same
-            # lease lock before retirement can remove the registered birth.
-            synchronized = control._lock.locked()
+        def observe_concurrent_retirement(allocation_id, **kwargs):
+            proof = require_cleanup(allocation_id, **kwargs)
+            # The retirement has confirmed physical exit and is about to
+            # contend for the same authority lock as the paused registration.
+            assert control._lock.locked()
             retirement.set()
-            assert synchronized
-            return forget(lease)
+            return proof
 
         monkeypatch.setattr(state, 'register_sender', pause_registration)
-        monkeypatch.setattr(control, '_forget_worker', observe_concurrent_retirement)
+        monkeypatch.setattr(control, '_require_confirmed_worker_cleanup', observe_concurrent_retirement)
         with ThreadPoolExecutor(max_workers=2) as calls:
             late_binding = calls.submit(control.bind_request_sender, a)
             assert registration.wait(2)
