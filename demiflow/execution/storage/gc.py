@@ -157,6 +157,8 @@ _STRUCTURED = {'application/json',
 _LINES = {'application/x-demiflow-records-v3', 'application/x-demiflow-finite-records-v3', MATERIAL_RECORDS_MEDIA}
 _RECORD_FIELDS = {'v', 'sp', 'eb', 'p', 'r'}
 _FRAME_FIELDS = {'record_id', 'sequence', 'document'}
+_TUPLE_HEADER = getsizeof(())
+_REFERENCE_SLOT_BYTES = getsizeof((None,)) - _TUPLE_HEADER
 
 
 class _TraceBudget(UnprovenGC):
@@ -253,18 +255,35 @@ class _Trace:
     def _container_bytes(self):
         return tuple(map(getsizeof, (self.refs, self.sizes, self.pending, self.states, self._strings)))
 
+    def _metadata_bytes(self, containers, overhead, *, new_entries=0):
+        output = _TUPLE_HEADER + (len(self.refs) + new_entries) * _REFERENCE_SLOT_BYTES
+        return self._entry_bytes + sum(containers) + max(overhead, output)
+
+    def _reserve_metadata(self, container, entry_bytes=0, *, new_entries=0):
+        """Admit the next retained object and both tables during a possible resize."""
+        size = getsizeof(container)
+        if type(container) is list:
+            used = getsizeof([]) + len(container) * _REFERENCE_SLOT_BYTES
+            resize = 2 * size + 128 if size == used else 0
+        else:
+            # Dict growth rounds the new table to a power of two. Sets can
+            # grow fourfold; the fixed slack also covers the first allocation.
+            resize = (4 if type(container) is set else 3) * size + 256
+        if self._metadata_bytes(self._container_bytes(), resize, new_entries=new_entries) + entry_bytes > self._metadata_limit:
+            raise _TraceBudget('Typed closure exceeds its retained metadata workspace')
+
     def _check_metadata(self, previous):
         current = self._container_bytes()
         # Insertion can allocate the new table before discarding the old one.
         resize_peak = max((old for old, new in zip(previous, current) if new > old), default=0)
-        output = getsizeof(()) + len(self.refs) * (getsizeof((None,)) - getsizeof(()))
-        if self._entry_bytes + sum(current) + max(resize_peak, output) > self._metadata_limit:
+        if self._metadata_bytes(current, resize_peak) > self._metadata_limit:
             raise _TraceBudget('Typed closure exceeds its retained metadata workspace')
 
     def _canonical_string(self, value):
         previous = self._strings.get(value)
         if previous is not None:
             return previous
+        self._reserve_metadata(self._strings, getsizeof(value))
         self._strings[value] = value
         self._entry_bytes += getsizeof(value)
         return value
@@ -282,13 +301,17 @@ class _Trace:
         store = self._canonical_string(ref.store_id)
         digest = self._canonical_string(ref.digest)
         media = self._canonical_string(ref.media_type)
+        ref_bytes = getsizeof(ref) + getsizeof(ref.__dict__) + getsizeof(key)
+        self._reserve_metadata(self.refs, ref_bytes, new_entries=1)
         saved = ArtifactRef(digest, ref.size_bytes if known is None else known, store, digest, media)
         domain = (store, digest, media)
         self.refs[domain] = saved
-        self.pending.append(saved)
         self._entry_bytes += getsizeof(domain) + getsizeof(saved) + getsizeof(saved.__dict__)
+        self._reserve_metadata(self.pending)
+        self.pending.append(saved)
         if known is None:
             content = (store, digest)
+            self._reserve_metadata(self.sizes, getsizeof(content) + getsizeof(ref.size_bytes))
             self.sizes[content] = ref.size_bytes
             self._entry_bytes += getsizeof(content) + getsizeof(ref.size_bytes)
         self._check_metadata(previous)
@@ -348,7 +371,9 @@ class _Trace:
                         raise _TraceBudget('State carriers exceed trace budget')
                     if self._typed_roots:
                         previous = self._container_bytes()
-                        self.states.add(self._canonical_string(path))
+                        path = self._canonical_string(path)
+                        self._reserve_metadata(self.states)
+                        self.states.add(path)
                         self._check_metadata(previous)
                     else:
                         self.states.add(path)

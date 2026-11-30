@@ -91,3 +91,8 @@ def test_typed_closure_accounts_actual_members_and_reports_exhaustion_as_budget(
         with pytest.raises(DataflowError) as invalid:
             material_closure_members(run, bounds, (missing,))
         assert invalid.value.code == 'CORRUPT_ARTIFACT'
+
+        reader = _Trace(run.journal, replace(bounds, max_state_bytes=512), typed_roots=True)
+        with pytest.raises(UnprovenGC, match='retained metadata workspace'):
+            reader.add(refs[0])
+        assert not (reader.refs or reader.sizes or reader.pending or reader._strings)
