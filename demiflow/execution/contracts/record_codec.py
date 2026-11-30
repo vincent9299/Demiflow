@@ -647,6 +647,9 @@ def json_copy_workspace(value):
 
 def _typed_shape(value, maximum, *, depth=0, count=None):
     """Measure the existing tagged format before constructing its JSON tree."""
+    from demiflow.execution.contracts.buffer_layout import BufferRowRef, native_row_shape
+    if type(value) is BufferRowRef:
+        return native_row_shape(value, maximum, depth=depth, count=count)
     from demiflow.execution.contracts.dataflow import _FrozenRowList, _FrozenRowSet
     count = [0] if count is None else count
     count[0] += 1
@@ -1970,3 +1973,58 @@ def peer_chunk_bytes(bounds):
 def encode_record(record: Record, bounds, *, resident_bytes=None, retained=0) -> bytes:
     # Preserve the original no-newline helper contract and exact JSON bytes.
     return encode_frame(record, bounds, resident_bytes=resident_bytes, retained=retained)[:-1]
+
+
+RECORD_FRAMES_MEDIA_TYPE = 'application/x-demiflow-record-frames-v1'
+
+
+def iter_record_frames(chunks, bounds, *, max_bytes, max_rows, resident_bytes=None):
+    """Decode the original JSONL frames incrementally, never a second framing.
+
+    The media is concatenated ``encode_frame`` output, including each newline.
+    Every item is the original complete Record (including material_refs and
+    payload_ref); outer artifact digest verification remains the store owner's.
+    Callers must exhaust the iterator before trusting the enclosing artifact.
+    """
+    if (type(max_bytes) is not int or max_bytes < 0 or type(max_rows) is not int
+            or max_rows < 0):
+        raise DataflowError('INVALID_CONTRACT', 'record stream needs bounded byte/row ceilings')
+    pending = bytearray()
+    total = rows = 0
+    maximum = resident_limit(bounds, resident_bytes)
+    source = iter(chunks)
+    try:
+        for chunk in source:
+            if type(chunk) is not bytes or total + len(chunk) > max_bytes:
+                raise DataflowError('BUDGET_EXCEEDED', 'record stream exceeds byte ceiling')
+            total += len(chunk)
+            offset = 0
+            while offset < len(chunk):
+                end = chunk.find(b'\n', offset)
+                stop = len(chunk) if end < 0 else end + 1
+                if len(pending) + stop - offset > line_limit(bounds):
+                    _frame_budget_error('record stream frame exceeds row ceiling')
+                _admit(len(chunk) + 3 * (len(pending) + stop - offset) + 512, maximum)
+                pending.extend(memoryview(chunk)[offset:stop])
+                offset = stop
+                if end >= 0:
+                    if rows >= max_rows:
+                        raise DataflowError('BUDGET_EXCEEDED', 'record stream exceeds row ceiling')
+                    line = bytes(pending)
+                    pending.clear()
+                    raw, metadata = decode_frame(line, bounds, resident_bytes=resident_bytes,
+                                                 retained=len(chunk))
+                    record = decode_document(raw, record_id=metadata['record_id'],
+                        sequence=metadata['sequence'], bounds=bounds,
+                        resident_bytes=resident_bytes, retained=len(chunk) + len(line))
+                    rows += 1
+                    del line, raw, metadata
+                    yield record
+                    del record
+        if pending:
+            raise DataflowError('CORRUPT_ARTIFACT', 'record stream has an incomplete trailing frame')
+    finally:
+        pending.clear()
+        close = getattr(source, 'close', None)
+        if close is not None:
+            close()

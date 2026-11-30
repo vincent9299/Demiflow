@@ -332,6 +332,24 @@ def validate_event_transport(kind, payload, *, work_id, assignment_epoch):
         _sha256(work_id, 'transport acknowledgement original work')
         _integer(assignment_epoch, 'transport acknowledgement original assignment', minimum=1)
         validate_transport_ack(payload)
+    elif kind == 'eoi' and payload.get('scope') == 'edge':
+        _sha256(work_id, 'edge EOI original work')
+        _integer(assignment_epoch, 'edge EOI original assignment', minimum=1)
+        validate_edge_eoi(payload)
+
+
+def validate_edge_eoi(payload):
+    """Validate a real per-target edge tail; output_stopped is a separate fact."""
+    from .dataflow import _sha256, _ident
+    fields = {'scope', 'edge_id', 'producer_partition', 'target_partition', 'route_epoch', 'last_route_sequence'}
+    if not isinstance(payload, Mapping) or set(payload) != fields or payload['scope'] != 'edge':
+        _fail('edge EOI has unexpected fields')
+    _sha256(payload['edge_id'], 'edge EOI edge')
+    for name in ('producer_partition', 'target_partition'):
+        _ident(payload[name], 'edge EOI.' + name)
+    _integer(payload['route_epoch'], 'edge EOI route epoch')
+    if payload['last_route_sequence'] is not None:
+        _integer(payload['last_route_sequence'], 'edge EOI final route sequence')
 
 
 def validate_transport_business_command(command, *, bounds):

@@ -220,7 +220,8 @@ def route_record(record, *, spec, state):
     return _routed_records(record, spec=spec, ordinal=ordinal, window=window)
 
 
-def _route_record_document(record, *, spec, state, bounds, resident_bytes=None, retained=0):
+def _route_record_document(record, *, spec, state, bounds, resident_bytes=None, retained=0,
+                           producer_partition=None, encode=True):
     """One authenticated payload encoding for routing and worker publication.
 
     The payload channel window and the full document row bound are distinct.
@@ -232,12 +233,28 @@ def _route_record_document(record, *, spec, state, bounds, resident_bytes=None, 
     _, window = _route_context(record, spec=spec, state=state, advance=False, validate=False)
     if record.payload_ref is not None and record.encoded_bytes > window:
         _fail("BUDGET_EXCEEDED", "record exceeds the channel byte window")
-    from demiflow.execution.contracts.record_codec import encode_document
-    raw = encode_document(record, bounds, payload_limit=window, resident_bytes=resident_bytes, retained=retained)
+    from demiflow.execution.contracts.record_codec import encode_document, _typed_shape, _admit, resident_limit
+    if type(encode) is not bool:
+        _fail('INVALID_CONTRACT', 'routing encode flag must be bool')
+    if producer_partition is not None and producer_partition not in spec.producer_partitions:
+        _fail('FENCED', 'routing producer is outside the sealed channel')
+    if encode:
+        raw = encode_document(record, bounds, payload_limit=window, resident_bytes=resident_bytes, retained=retained)
+    else:
+        _validate_record(record)
+        if record.inline is not None:
+            size, native, _ = _typed_shape(record.inline, min(window, bounds.max_row_bytes))
+            if size != record.encoded_bytes:
+                _fail('INVALID_CONTRACT', 'record encoded_bytes misreports the immutable payload size')
+            _admit(retained + native, resident_limit(bounds, resident_bytes))
+        raw = None
     # Codec admission can wait for original peer ACKs. A refused/retried
     # workspace must not consume a routing ordinal or change delivery identity.
-    ordinal = state.next_ordinal(spec.channel_id)
-    return _routed_records(record, spec=spec, ordinal=ordinal, window=window), raw
+    ordinal = state.values().get(spec.channel_id, 0)
+    targets = _route_targets(record, spec=spec, ordinal=ordinal, window=window)
+    if state.next_ordinal(spec.channel_id) != ordinal:
+        _fail('FENCED', 'routing counter changed outside its original serial owner')
+    return _routed_records(record, spec=spec, ordinal=ordinal, window=window, targets=targets), raw
 
 
 def _route_context(record, *, spec, state, advance=True, validate=True):
@@ -261,8 +278,8 @@ def _route_context(record, *, spec, state, advance=True, validate=True):
     return ordinal, window
 
 
-def _routed_records(record, *, spec, ordinal, window):
-    targets = _route_targets(record, spec=spec, ordinal=ordinal, window=window)
+def _routed_records(record, *, spec, ordinal, window, targets=None):
+    targets = _route_targets(record, spec=spec, ordinal=ordinal, window=window) if targets is None else targets
     return tuple(RoutedRecord(reader_id=target,
                               delivery_id=identity(["dataflow-delivery-v3", record.record_id,
                                                     spec.edge_id, target, ordinal]),

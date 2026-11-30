@@ -445,6 +445,103 @@ def restore_buffer_block(layout, buffers, *, owner, bounds):
                  for index, item in enumerate(block.layout['records']))
 
 
+def borrow_record(record, *, owner):
+    """Make a reader shell whose extracted native arrays also retain owner."""
+    from .dataflow import Record, clone_record, _FrozenRowList
+    if type(record) is not Record:
+        _fail('borrowed row requires an exact original Record')
+    def attach(value):
+        if type(value) is BufferRowRef:
+            block = BufferBlock(value.block.layout, value.block.buffers, owner, value.block.resident_bytes)
+            return BufferRowRef(block, value.row_index, value.field_map)
+        if isinstance(value, Mapping):
+            return MappingProxyType({key: attach(child) for key, child in value.items()})
+        if type(value) in (tuple, _FrozenRowList):
+            items = tuple(attach(child) for child in value)
+            return _FrozenRowList(items) if type(value) is _FrozenRowList else items
+        from .array_values import numpy_value
+        if numpy_value(value) is not None:
+            import numpy as np
+            import pyarrow as pa
+            if type(value) is np.ndarray:
+                parent = value
+                while getattr(parent, 'base', None) is not None:
+                    parent = parent.base
+                while type(parent) is memoryview:
+                    parent = parent.obj
+                raw = pa.py_buffer(parent)
+                return np.ndarray(value.shape, dtype=value.dtype,
+                    buffer=pa.foreign_buffer(raw.address, raw.size, base=owner),
+                    offset=value.__array_interface__['data'][0] - raw.address, strides=value.strides)
+        return value
+    result = clone_record(record, _transport_hold=owner)
+    if record.inline is not None:
+        # Only an exact already-frozen Record is accepted above. Its immutable
+        # shell wrappers and owner-bearing array bases require no second freeze.
+        object.__setattr__(result, 'inline', attach(record.inline))
+    return result
+
+
+def native_row_shape(row, maximum, *, depth=0, count=None):
+    """Measure the original tagged codec from layout, without reading bytes leaves."""
+    import sys
+    from .record_codec import _typed_shape, _json_shape, _string_size, _decode_value, mapped_row_bytes
+    from .dataflow import thaw_json
+    if type(row) is not BufferRowRef:
+        _fail('native measurement requires a validated row view')
+    count = [0] if count is None else count
+    def measure(index, level):
+        count[0] += 1
+        if count[0] > 65536 or level > 32:
+            _fail('native measurement exceeds structural bounds', budget=True)
+        node = row.block.layout['values'][index]
+        kind = node['kind']
+        if kind == 'scalar':
+            size, _, tree = _typed_shape(_decode_value(thaw_json(node['value'])), maximum, depth=level, count=count)
+        elif kind == 'bytes':
+            encoded = 4 * ((node['length'] + 2) // 3)
+            size, tree = 20 + encoded, 320 + encoded
+        elif kind == 'ndarray':
+            import numpy as np
+            length = math.prod(node['shape']) * np.dtype(node['dtype']).itemsize
+            size = _json_shape(dict(t='numpy_array', dtype=node['dtype'], shape=node['shape'], v=''), maximum)[0]
+            size += 4 * ((length + 2) // 3)
+            tree = 256 + size + length
+        elif kind == 'mapping':
+            size, tree = mapping(node['fields'], level)
+        elif kind in ('list', 'tuple'):
+            size, tree = 15 + len(kind) + max(0, len(node['items']) - 1), 320 + 16 * len(node['items'])
+            for item in node['items']:
+                child_size, child_tree = measure(item, level + 1)
+                size, tree = size + child_size, tree + child_tree
+        elif kind == 'arrow_element':
+            import pyarrow as pa
+            array = _value(row.block, node['array_index'])
+            batch = pa.record_batch([array], names=['value'])
+            size = mapped_row_bytes(batch, node['row_index'], maximum) - 21 - _string_size('value')
+            tree = 256 + 2 * size
+        else:
+            _fail('an Arrow array must be addressed through its row element')
+        if size > maximum:
+            _fail('encoded native row exceeds original byte budget', budget=True)
+        return size, tree
+    def mapping(fields, level):
+        size, tree = 18 + max(0, len(fields) - 1), 320 + 16 * len(fields)
+        for key, index in fields:
+            child_size, child_tree = measure(index, level + 1)
+            size += 3 + _string_size(key) + child_size
+            tree += 80 + child_tree
+            if size > maximum:
+                _fail('encoded native row exceeds original byte budget', budget=True)
+        return size, tree
+    original = dict(row._fields())
+    fields = (tuple((name, original[source]) for name, source in row.field_map)
+              if row.field_map is not None else row._fields())
+    size, tree = mapping(fields, depth)
+    native = sys.getsizeof(row) + row.block.resident_bytes + 3 * len(layout_bytes(row.block.layout))
+    return size, native, tree
+
+
 class _Unsupported(Exception):
     pass
 

@@ -90,6 +90,73 @@ def test_native_array_crosses_layout_without_copy_and_child_view_owns_lifetime(b
     assert alive() is None
 
 
+def test_local_record_borrow_tracks_extracted_non_native_dtype_array(bounds):
+    from demiflow.execution.contracts.buffer_layout import borrow_record
+    source = record({'time': np.array([1, 2, 3], dtype='datetime64[ns]')})
+    owner = Owner(source)
+    alive = weakref.ref(owner)
+    borrowed = borrow_record(source, owner=owner)
+    array = borrowed.inline['time'][1:]
+    assert np.shares_memory(array, source.inline['time']) and not array.flags.writeable
+    del owner, borrowed
+    gc.collect()
+    assert alive() is not None
+    del array
+    gc.collect()
+    assert alive() is None
+
+
+def test_native_measurement_does_not_materialize_binary_or_array_fields(bounds, monkeypatch):
+    from demiflow.execution.contracts.record_codec import _typed_shape
+    source = record({'array': np.arange(8, dtype=np.float32), 'binary': b'x' * 4096, 'name': 'hello'})
+    expected = _typed_shape(source.inline, bounds.max_row_bytes)[0]
+    block = describe_buffer_block((source,), bounds=bounds)
+    row = BufferRowRef(block, 0)
+    monkeypatch.setattr(BufferRowRef, '__getitem__', lambda *args: pytest.fail('measurement copied a row field'))
+    actual, native, _ = _typed_shape(row, bounds.max_row_bytes)
+    assert actual == expected and native >= block.resident_bytes
+
+
+def test_native_routing_has_no_document_encoding_and_failed_target_keeps_ordinal(bounds, monkeypatch):
+    from test_runtime_v3_c import make
+    from demiflow.execution.contracts.record_codec import _typed_shape
+    from demiflow.execution.contracts import record_codec
+    from demiflow.execution.exchange.dataflow_channels import _route_record_document
+    from demiflow.execution.exchange.dataflow_state import RoutingCounters
+    source = record({'array': np.arange(8), 'target': 'p1'})
+    source = clone_record(source, encoded_bytes=_typed_shape(source.inline, bounds.max_row_bytes)[0])
+    block = describe_buffer_block((source,), bounds=bounds)
+    native = clone_record(source, inline=BufferRowRef(block, 0))
+    spec = make('ExchangeSpec', producer_partitions=('p0',), consumer_partitions=('p1',),
+                routing='target', keys=('target',), mode='memory_incremental', credit_rows=4,
+                credit_bytes=bounds.max_batch_bytes, storage_bytes=0)
+    counters = RoutingCounters(values={}, route_epoch=spec.route_epoch)
+    monkeypatch.setattr(record_codec, 'encode_document', lambda *args, **kwargs: pytest.fail('encoded a native route'))
+    routed, raw = _route_record_document(native, spec=spec, state=counters, bounds=bounds,
+                                         producer_partition='p0', encode=False)
+    assert raw is None and routed[0].record is native and counters.values()[spec.channel_id] == 1
+    bad = clone_record(native, inline={'missing': 1})
+    bad = clone_record(bad, encoded_bytes=_typed_shape(bad.inline, bounds.max_row_bytes)[0])
+    with pytest.raises(DataflowError, match='missing the target'):
+        _route_record_document(bad, spec=spec, state=counters, bounds=bounds, encode=False)
+    assert counters.values()[spec.channel_id] == 1
+
+
+def test_edge_eoi_wire_requires_target_and_original_tail(bounds):
+    from test_runtime_v3_c import make
+    payload = dict(scope='edge', edge_id='a' * 64, producer_partition='p0', target_partition='p1',
+                   route_epoch=2, last_route_sequence=4)
+    event = make('WorkerEvent', schema='demiflow.dataflow_event.v4', kind='eoi',
+                 work_id='b' * 64, assignment_epoch=1, payload=payload)
+    restored = decode_wire(encode_wire(event, type_name='WorkerEvent', bounds=bounds),
+                           type_name='WorkerEvent', bounds=bounds)
+    assert restored.payload['target_partition'] == 'p1'
+    malformed = dict(payload)
+    del malformed['target_partition']
+    with pytest.raises(DataflowError, match='unexpected fields'):
+        replace(event, payload=malformed)
+
+
 def test_same_body_clone_preserves_array_identity_and_private_hold_never_enters_wire(bounds):
     source = record({'array': np.arange(3)})
     hold = Owner()
@@ -348,3 +415,19 @@ def test_arrow_native_views_preserve_offsets_nulls_and_owner(bounds):
     del native
     gc.collect()
     assert alive() is None
+
+
+def test_record_frame_stream_uses_original_codec_and_preserves_materials(bounds):
+    from demiflow.execution.contracts.record_codec import encode_frame, iter_record_frames, _typed_shape
+    material = ArtifactRef('a' * 64, 3, 'store', 'a' * 64, 'application/octet-stream')
+    value = {'text': 'line\nquote"', 'bytes': b'ab'}
+    row = replace(record(value, material_refs=(material,)), encoded_bytes=_typed_shape(value, bounds.max_row_bytes)[0])
+    raw = encode_frame(row, bounds)
+    out = tuple(iter_record_frames((raw[:17], raw[17:] + raw), bounds,
+                                  max_bytes=2 * len(raw), max_rows=2))
+    assert len(out) == 2 and out[0].material_refs == (material,)
+    assert out[1].inline['text'] == value['text']
+    with pytest.raises(DataflowError, match='incomplete trailing'):
+        tuple(iter_record_frames((raw[:-1],), bounds, max_bytes=len(raw), max_rows=1))
+    with pytest.raises(DataflowError, match='row ceiling'):
+        tuple(iter_record_frames((raw + raw,), bounds, max_bytes=2 * len(raw), max_rows=1))
