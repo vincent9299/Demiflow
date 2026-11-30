@@ -97,4 +97,3 @@ def test_completed_controlled_action_rebuilds_ids_before_next_action_on_resume(t
         assert not resumed._execution_shares._admitted, 'completed output must not create a new Worker'
         assert sorted(rebuilt.take_all(max_rows=3, max_bytes=65536), key=lambda row: row['id']) == sorted(
             expected, key=lambda row: row['id'])
-
