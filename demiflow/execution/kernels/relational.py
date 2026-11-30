@@ -18,7 +18,6 @@ from demiflow.execution.contracts.relational_region import (
 from demiflow.operators.relational import merge_join_rows
 import itertools
 from collections.abc import Iterator, Mapping
-from dataclasses import replace
 from typing import Any
 
 from demiflow.execution.contracts.dataflow import (
@@ -245,22 +244,15 @@ def join_partitions(
             retain(0)
 
 
-def _group_sort_spec(spec: KernelSpec, on: tuple[str, ...]) -> KernelSpec:
-    from demiflow.execution.contracts.dataflow_codec import _thaw_json
-    configuration = _thaw_json(spec.configuration)
-    configuration["keys"] = list(on)
-    configuration["descending"] = False
-    return replace(spec, kind="SortOp", configuration=configuration)
-
-
 def _ordered_group_rows(
     records: Iterator[Record], on: tuple[str, ...], spec: KernelSpec, services: RuntimeServices, *, memory=None
 ) -> Iterator[tuple[str, dict[str, Any], Record]]:
-    sort_spec = _group_sort_spec(spec, on)
-    def keyed_records():
-        for record in records:
-            _group_key(_materialize_row(record, store=services.store, bounds=services.bounds, assignment=getattr(services, 'assignment', None)), on)
-            yield record
+    from demiflow.operators.ordering import field_sort_key
+
+    def group_sort_key(row):
+        _group_key(row, on)
+        return field_sort_key(row, on, False)
+
     from demiflow.operators.ordering import reducer_sort_window as sort_window
     from demiflow.execution.contracts.relational_region import reducer_contract as contract
     window = sort_window(services.bounds,key_only=False) if memory is not None or contract(spec) is not None else None
@@ -268,8 +260,8 @@ def _ordered_group_rows(
         from demiflow.operators.ordering import measured_reducer_sort_window
         order, _ = measured_reducer_shares(memory or contract(spec), services.bounds.max_resident_bytes)
         window = measured_reducer_sort_window(services.bounds, order)
-    runs = build_sort_runs(keyed_records(), spec=sort_spec, services=services,window=window)
-    for record in merge_sort_runs(runs, spec=sort_spec, services=services,window=window):
+    runs = build_sort_runs(records, spec=spec, services=services, window=window, key_for_row=group_sort_key)
+    for record in merge_sort_runs(runs, spec=spec, services=services, window=window):
         row = _materialize_row(record, store=services.store, bounds=services.bounds, assignment=getattr(services, 'assignment', None))
         yield _group_key(row, on), row, record
         del row, record

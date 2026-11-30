@@ -157,9 +157,9 @@ class RelationalRegionRuntime:
                 self.active = False
 
     def _ordered_groups(self, arena, chains, spec):
-        from .relational import _group_sort_spec, reduce_ordered_groups, batch_ordered_groups, admit_reducer
+        from .relational import reduce_ordered_groups, batch_ordered_groups, admit_reducer
         from .ordering import build_sort_runs, merge_sort_runs
-        from demiflow.operators.ordering import reducer_sort_window as sort_window
+        from demiflow.operators.ordering import field_sort_key, reducer_sort_window as sort_window
         from demiflow.operators.relational import group_key as group_key, group_key_values
         keys = tuple(spec.configuration['on'])
         if spec.kind == 'reduce':
@@ -181,15 +181,15 @@ class RelationalRegionRuntime:
                         del row
                     rid = _hash_id(['region-sort-v1', self.plan.region_id, offset])
                     yield _output_record(rid, {'join_index': header[4]}, keyrow, offset, self.services)
-        sort_spec = _group_sort_spec(spec, keys)
         window = sort_window(self.services.bounds,key_only=True)
-        runs = build_sort_runs(references(), spec=sort_spec, services=self.services, window=window)
+        runs = build_sort_runs(references(), spec=spec, services=self.services, window=window,
+                               key_for_row=lambda row: field_sort_key(row, keys, False))
         self.counters.update(sort_runs=len(runs), sort_window_bytes=window.resident_bytes,
             sort_run_bytes=window.run_bytes, sort_frame_bytes=window.frame_bytes,
             sort_read_chunk_bytes=window.read_chunk_bytes, sort_fan_in_limit=window.merge_fan_in)
         null_key = group_key(dict.fromkeys(keys), keys) if len(keys) == 1 else None
         def ordered():
-            for record in merge_sort_runs(runs, spec=sort_spec, services=self.services, window=window):
+            for record in merge_sort_runs(runs, spec=spec, services=self.services, window=window):
                 offset = record.sequence
                 header = arena.header(offset)
                 token = arena.key(offset, header)

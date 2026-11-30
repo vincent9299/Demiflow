@@ -260,7 +260,7 @@ def sort_with_body_references(records, *, spec, services, rows, window, retain, 
 
 
 def build_sort_runs(records, *, spec, services, window=None, key_for_record=None,
-                    sort_keys=None, frame_for_record=None, body_bytes=None):
+                    key_for_row=None, sort_keys=None, frame_for_record=None, body_bytes=None):
     """Bind partition values/codecs/storage to the original run-sort algorithm."""
     bounds = services.bounds
     def prepare_frame(record, ordinal, published):
@@ -268,7 +268,8 @@ def build_sort_runs(records, *, spec, services, window=None, key_for_record=None
             key, prov = sort_keys(record)
         elif key_for_record is None:
             row = _materialize_row(record, store=services.store, bounds=services.bounds, assignment=getattr(services, 'assignment', None))
-            key = _record_sort_key(record, row, spec, services, ordinal=ordinal)
+            key = (_record_sort_key(record, row, spec, services, ordinal=ordinal)
+                   if key_for_row is None else key_for_row(row))
             del row
             prov = _provenance(record)
         else:

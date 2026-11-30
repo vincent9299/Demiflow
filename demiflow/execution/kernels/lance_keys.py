@@ -1,5 +1,4 @@
 """Key-only anti join, scan-order reconstruction, then pinned payload hydration."""
-from dataclasses import replace
 from demiflow.execution.contracts.dataflow import clone_record
 
 from demiflow.execution.storage.record_schema import RecordSchemas
@@ -25,12 +24,10 @@ def exclude_keys(left, right, *, spec, services):
             order = source.scan_order(pos)
             yield _output_record(record.record_id, pos, {'ordinal':order, 'row_id':pos['row_id']},
                                  record.sequence, services)
-    from ..contracts.dataflow_codec import _thaw_json
-    config = _thaw_json(spec.configuration)
-    config.update(keys=['ordinal'], descending=False)
-    ordering = replace(spec, kind='SortOp', configuration=config)
-    runs = build_sort_runs(ids(), spec=ordering, services=services)
-    ordered = merge_sort_runs(runs, spec=ordering, services=services)
+    from demiflow.operators.ordering import field_sort_key
+    runs = build_sort_runs(ids(), spec=spec, services=services,
+                           key_for_row=lambda row: field_sort_key(row, ('ordinal',), False))
+    ordered = merge_sort_runs(runs, spec=spec, services=services)
     bulk = bool(spec.configuration.get('bulk_key_hydration'))
     batch_rows = source.hydration_rows(bulk=bulk)
     pending, sequence, budget = [], 0, _OutputBudget(spec, services, streaming=True)
