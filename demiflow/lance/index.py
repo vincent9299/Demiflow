@@ -6,11 +6,16 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
+import sys
 import tempfile
 import uuid
 
 from ..errors import LanceWriteConflict
-from demiflow.execution.hosts.datafusion import DataFusionOptions, DataFusionSession, _save
+from demiflow.execution.hosts.bounded_process import ProcessSlots, _directory_bytes, _save
+from demiflow.execution.hosts.native_preparation import (
+    PreparationExitUnknown, PreparationLimits, run_preparation,
+)
 from .control import control_directory
 from .storage import normalize_lance_uri, open_lance_dataset, require_lance, schema_hash
 
@@ -39,9 +44,37 @@ def vector_index_config(value=None):
 
 
 def _resource_options(cfg):
-    return DataFusionOptions(**{k: cfg[k] for k in (
+    return PreparationLimits(**{k: cfg[k] for k in (
         'threads', 'memory_bytes', 'max_rss_bytes', 'max_scratch_bytes',
-        'timeout_s', 'admission_timeout_s', 'cgroup_headroom_bytes')}, partitions=1, batch_rows=256)
+        'timeout_s', 'admission_timeout_s', 'cgroup_headroom_bytes')})
+
+
+def _index_slots(resources):
+    if not sys.platform.startswith('linux'):
+        raise ValueError('Managed Lance index preparation requires Linux process/lock support')
+    capacity = {'threads': resources.threads, 'rss': resources.max_rss_bytes}
+    group = hashlib.sha256(Path('/proc/self/cgroup').read_bytes() + json.dumps(capacity).encode()).hexdigest()[:16]
+    directory = Path(tempfile.gettempdir()) / f'demiflow-index-{os.getuid()}-{group}'
+    directory.mkdir(mode=0o700, exist_ok=True)
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise PermissionError('Lance index slot directory is not owned by the current user')
+    slots = ProcessSlots(directory, resources, label='Lance index')
+    slots.initialize()
+    return slots
+
+
+def _prepare_in_process(request, slots):
+    cfg = request['config']
+    stage = (None if request.get('inspect_only')
+             else Path(request['uri']) / '_indices' / request['uuid'])
+    return run_preparation(
+        worker='demiflow.lance.index_worker', job='lance_index', request=request, slots=slots,
+        diagnostics=control_directory(request['uri']) / 'index_jobs',
+        environment=dict(LANCE_MEM_POOL_SIZE=str(cfg['memory_bytes']),
+            LANCE_CPU_THREADS=str(cfg['threads']), LANCE_MAX_TEMP_DIRECTORY_SIZE=str(cfg['max_scratch_bytes']),
+            LANCE_INCLUDE_VECTOR_CENTROIDS='false', LANCE_BYPASS_SPILLING=None, CUDA_VISIBLE_DEVICES=''),
+        staged_directory=stage, max_staged_bytes=cfg['max_index_bytes'])
 
 
 def _parameters(cfg, column):
@@ -137,7 +170,7 @@ def _prepare_index(request):
         shuffle_partition_batches=8, shuffle_partition_concurrency=1, filter_nan=False)
     if str(segment.uuid) != request['uuid'] or set(segment.fragment_ids) != set(fragments):
         raise RuntimeError('Staged index identity or fragment coverage differs')
-    index_bytes = sum(p.stat().st_size for p in (Path(uri) / '_indices' / request['uuid']).rglob('*') if p.is_file())
+    index_bytes = _directory_bytes(Path(uri) / '_indices' / request['uuid'])
     if index_bytes > cfg['max_index_bytes']:
         raise ValueError('Built index exceeds max_index_bytes')
     removed = [Index(uuid=i['uuid'], name=i['name'], fields=segment.fields,
@@ -165,62 +198,61 @@ def ensure_lance_vector_index(uri, *, expected_version, vector_column='embedding
     if open_lance_dataset(uri, None).version != expected_version:
         raise LanceWriteConflict('Index target differs from expected_version')
     resources = _resource_options(cfg)
-    capacity = {'threads': resources.threads, 'rss': resources.max_rss_bytes}
-    group = hashlib.sha256(Path('/proc/self/cgroup').read_bytes() + json.dumps(capacity).encode()).hexdigest()[:16]
-    slots = Path(tempfile.gettempdir()) / f'demiflow-index-{os.getuid()}-{group}'
+    slots = _index_slots(resources)
     index_uuid = str(uuid.uuid4())
-    request = dict(uri=uri, version=expected_version, column=vector_column, config=cfg,
-                   resources=cfg, uuid=index_uuid)
+    request = dict(uri=uri, version=expected_version, column=vector_column,
+                   config=cfg, uuid=index_uuid)
     record = _record_path(uri, index_uuid)
     record.parent.mkdir(parents=True, exist_ok=True)
     commit_attempted = committed_index = False
     try:
-        with DataFusionSession(resource_directory=slots, options=resources,
-                diagnostics_directory=control_directory(uri) / 'index_jobs') as session:
-            prepared = session._prepare_lance_index(request)
-            version = expected_version
-            if prepared['action'] in {'build', 'rebuild'}:
-                if open_lance_dataset(uri, None).version != expected_version:
-                    raise LanceWriteConflict('Index target changed while building')
-                _save(record, {'uuid': index_uuid, 'contract': prepared['contract'],
-                    'source_version': expected_version, 'rows': prepared['rows'],
-                    'fragments_sha256': prepared['fragments_sha256']})
-                from .mutate import _VersionGuard
-                from .storage import lance_commit_conflict_error
-                lance = require_lance()
-                guard = _VersionGuard(expected_version)
-                try:
-                    commit_attempted = True
-                    committed = lance.LanceDataset.commit(uri,
-                        lance.LanceOperation.CreateIndex([prepared['segment']], prepared['removed']),
-                        read_version=expected_version, max_retries=0, commit_lock=guard)
-                except Exception as error:
-                    if guard.conflict:
-                        raise guard.conflict from error
-                    if isinstance(error, lance_commit_conflict_error()):
-                        raise LanceWriteConflict(str(error)) from error
-                    raise
-                committed_index = True
-                version = committed.version
-                checked = session._prepare_lance_index({**request, 'version': version, 'inspect_only': True})
-            else:
-                checked = prepared
-            if open_lance_dataset(uri, None).version != version:
-                raise LanceWriteConflict('Index target changed before returning the verified reference')
-            return dict(uri=uri, version=version, source_version=expected_version,
-                status='empty' if prepared['action'] == 'empty' else 'ready',
-                name=cfg['name'], index_type=cfg['index_type'], column=vector_column,
-                metric=cfg['metric'], parameters=prepared['parameters'],
-                rows=prepared['rows'], coverage=checked['coverage'], index_uuids=checked['indices'],
-                action=prepared['action'], reused=prepared['action'] == 'reuse',
-                resource_budget=asdict(resources), max_index_bytes=cfg['max_index_bytes'])
+        prepared = _prepare_in_process(request, slots)
+        version = expected_version
+        if prepared['action'] in {'build', 'rebuild'}:
+            if open_lance_dataset(uri, None).version != expected_version:
+                raise LanceWriteConflict('Index target changed while building')
+            _save(record, {'uuid': index_uuid, 'contract': prepared['contract'],
+                'source_version': expected_version, 'rows': prepared['rows'],
+                'fragments_sha256': prepared['fragments_sha256']})
+            from .mutate import _VersionGuard
+            from .storage import lance_commit_conflict_error
+            lance = require_lance()
+            guard = _VersionGuard(expected_version)
+            try:
+                commit_attempted = True
+                committed = lance.LanceDataset.commit(uri,
+                    lance.LanceOperation.CreateIndex([prepared['segment']], prepared['removed']),
+                    read_version=expected_version, max_retries=0, commit_lock=guard)
+            except Exception as error:
+                if guard.conflict:
+                    raise guard.conflict from error
+                if isinstance(error, lance_commit_conflict_error()):
+                    raise LanceWriteConflict(str(error)) from error
+                raise
+            committed_index = True
+            version = committed.version
+            checked = _prepare_in_process({**request, 'version': version, 'inspect_only': True}, slots)
+        else:
+            checked = prepared
+        if open_lance_dataset(uri, None).version != version:
+            raise LanceWriteConflict('Index target changed before returning the verified reference')
+        return dict(uri=uri, version=version, source_version=expected_version,
+            status='empty' if prepared['action'] == 'empty' else 'ready',
+            name=cfg['name'], index_type=cfg['index_type'], column=vector_column,
+            metric=cfg['metric'], parameters=prepared['parameters'],
+            rows=prepared['rows'], coverage=checked['coverage'], index_uuids=checked['indices'],
+            action=prepared['action'], reused=prepared['action'] == 'reuse',
+            # Preserve the existing receipt shape for index callers.
+            resource_budget={**asdict(resources), 'partitions': 1, 'batch_rows': 256,
+                             'prefer_hash_join': True, 'max_row_bytes': 8 << 20},
+            max_index_bytes=cfg['max_index_bytes'])
     except BaseException as error:
         # The native commit can succeed before a caller is interrupted. Never
         # delete a published segment; if inspection itself fails, retain evidence.
         try:
             # A later writer may replace our index in head while old snapshots
             # still reference it. Ambiguous commit errors also retain files.
-            published = (committed_index
+            published = (committed_index or isinstance(error, PreparationExitUnknown)
                 or (commit_attempted and not isinstance(error, LanceWriteConflict))
                 or any(i['uuid'] == index_uuid for i in open_lance_dataset(uri, None).list_indices()))
         except Exception:

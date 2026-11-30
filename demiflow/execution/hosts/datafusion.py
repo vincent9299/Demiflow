@@ -6,7 +6,7 @@ work through Dataset; only the ordinary writer publishes business destinations.
 from __future__ import annotations
 
 from demiflow.execution.hosts.capacity import sample_cgroup_memory as _cgroup_memory
-from demiflow.execution.journal.native_diagnostics import FILE_BYTES, write_document
+from demiflow.execution.journal.native_diagnostics import write_document
 
 from demiflow.execution.hosts.bounded_process import (
     LimitedWriter, PipeLog, ProcessSlots, mandatory_json, slot,
@@ -324,40 +324,7 @@ class DataFusionSession:
                 self._active -= 1
                 self._condition.notify_all()
 
-    def _prepare_lance_merge(self, spec, query, source_rows):
-        """Private storage job: stage files under admission, never commit here."""
-        with self._condition:
-            if self._closed:
-                raise RuntimeError('Native execution session is closed')
-            self._active += 1
-        try:
-            # A large merge borrows both existing reservations; total native
-            # capacity stays unchanged and another native job cannot overlap it.
-            slots = min(2, self.max_concurrent) if source_rows >= 2_000_000 else 1
-            with self._admit(slots_required=slots) as (slot, lock):
-                return self._run(None, {}, None, {}, None, 'lance-merge', slot, lock,
-                                 lance_merge=(spec, query, source_rows))
-        finally:
-            with self._condition:
-                self._active -= 1
-                self._condition.notify_all()
-
-    def _prepare_lance_index(self, request):
-        """Private bounded storage job; native index files are staged, never committed."""
-        with self._condition:
-            if self._closed:
-                raise RuntimeError('Native execution session is closed')
-            self._active += 1
-        try:
-            with self._admit() as (slot, lock):
-                return self._run(None, {}, None, {}, None, 'lance-index', slot, lock,
-                                 lance_index=request)
-        finally:
-            with self._condition:
-                self._active -= 1
-                self._condition.notify_all()
-
-    def _run(self, sql, bindings, schema, views, transform, label, slot, lock, dataset_spec=None, lance_merge=None, lance_index=None):
+    def _run(self, sql, bindings, schema, views, transform, label, slot, lock, dataset_spec=None):
         from demiflow.execution.hosts.datafusion import slot as diagnostic_slot
         query_id = label + '-' + uuid.uuid4().hex
         with ExitStack() as stack:
@@ -371,10 +338,10 @@ class DataFusionSession:
                     diagnostic=Path(stack.enter_context(tempfile.TemporaryDirectory(
                         prefix='diagnostics-',dir=self._temporary.name)))
             return self._run_query(sql, bindings, schema, views, transform, label, slot, lock,
-                dataset_spec, lance_merge, lance_index, query_id=query_id, managed_directory=diagnostic)
+                dataset_spec, query_id=query_id, managed_directory=diagnostic)
 
     def _run_query(self, sql, bindings, schema, views, transform, label, slot, lock,
-                   dataset_spec, lance_merge, lance_index, *, query_id, managed_directory):
+                   dataset_spec, *, query_id, managed_directory):
         import cloudpickle
         import psutil
         directory = Path(self._temporary.name) / query_id
@@ -398,16 +365,10 @@ class DataFusionSession:
                    'batch_transform': transform, 'options': asdict(options),
                    'directory': str(directory), 'diagnostic': str(ipc_directory),
                    'managed_diagnostics': self.managed_diagnostics,
-                   'parent_pid': os.getpid(), 'slot': slot, 'dataset_spec': dataset_spec,
-                   'lance_merge': lance_merge, 'lance_index': lance_index}
+                   'parent_pid': os.getpid(), 'slot': slot, 'dataset_spec': dataset_spec}
         payload = directory / 'request.pickle'
         payload.write_bytes(cloudpickle.dumps(request))
-        description = {k: v for k, v in request.items() if k not in {'schema', 'batch_transform', 'dataset_spec', 'lance_merge'}}
-        if lance_merge is not None:
-            spec, query, source_rows = lance_merge
-            description['lance_merge'] = {'target_uri': spec.uri, 'expected_version': spec.expected_version,
-                'source_uri': query.uri, 'source_version': query.version, 'source_rows': source_rows,
-                'on': spec.on, 'update_columns': spec.update_columns}
+        description = {k: v for k, v in request.items() if k not in {'schema', 'batch_transform', 'dataset_spec'}}
         save_diagnostic(diagnostic / 'request.json', description)
         if sql is not None:
             if self.managed_diagnostics:
@@ -416,24 +377,8 @@ class DataFusionSession:
                 (diagnostic / 'query.sql').write_text(sql)
         env = _worker_environment(self.options.threads)
         env['LANCE_MEM_POOL_SIZE'] = str(min(1024**3, self.options.memory_bytes // 4))
-        if lance_merge is not None:
-            # Lance embeds its own DataFusion runtime. Configure only this
-            # isolated child; do not race other operations through os.environ.
-            env['LANCE_MEM_POOL_SIZE'] = str(self.options.memory_bytes)
-            # Column rewriting sorts by row address. Limit its concurrent
-            # sort/merge buffers independently from the process CPU allowance.
-            env['LANCE_CPU_THREADS'] = '1'
-            env['LANCE_MAX_TEMP_DIRECTORY_SIZE'] = str(self.options.max_scratch_bytes)
-            env.pop('LANCE_BYPASS_SPILLING', None)
-            env['TMPDIR'] = str(directory)
-        if lance_index is not None:
-            env.update(LANCE_MEM_POOL_SIZE=str(self.options.memory_bytes),
-                       LANCE_CPU_THREADS=str(self.options.threads),
-                       LANCE_MAX_TEMP_DIRECTORY_SIZE=str(self.options.max_scratch_bytes),
-                       LANCE_INCLUDE_VECTOR_CENTROIDS='false', CUDA_VISIBLE_DEVICES='', TMPDIR=str(directory))
-            env.pop('LANCE_BYPASS_SPILLING', None)
         report = {'complete': False, 'success': False, 'query_id': query_id, 'diagnostic_directory': str(diagnostic),
-                  'job': 'lance_index' if lance_index is not None else 'lance_merge' if lance_merge is not None else 'query',
+                  'job': 'query',
                   'peak_index_bytes': 0,
                   'peak_rss_bytes': 0, 'peak_scratch_bytes': 0, 'guard': None, 'sample_interval_s': 0.1,
                   'cgroup_memory_policy': 'current-minus-clean-inactive-file-v1',
@@ -463,12 +408,6 @@ class DataFusionSession:
                     if elapsed - last_disk >= 1:
                         scratch = _directory_bytes(directory)
                         last_disk = elapsed
-                        if lance_index is not None and not lance_index.get('inspect_only'):
-                            index_directory = Path(lance_index['uri']) / '_indices' / lance_index['uuid']
-                            index_bytes = _directory_bytes(index_directory)
-                            report['peak_index_bytes'] = max(report['peak_index_bytes'], index_bytes)
-                            if index_bytes > lance_index['resources']['max_index_bytes']:
-                                report['guard'] = 'index_bytes'
                     report['peak_rss_bytes'] = max(report['peak_rss_bytes'], rss)
                     report['peak_scratch_bytes'] = max(report['peak_scratch_bytes'], scratch)
                     memory = _cgroup_memory()
@@ -500,29 +439,13 @@ class DataFusionSession:
             result_path = ipc_directory / 'worker_result.json'
             result = json.loads(result_path.read_text()) if result_path.exists() else {}
             report['worker'] = result
-            if not report['guard'] and lance_index is not None and result.get('error_origin') == 'lance_index':
-                raise cloudpickle.loads((ipc_directory / 'index_error.pickle').read_bytes())
-            if not report['guard'] and lance_merge is not None and result.get('error_origin') == 'lance_merge':
-                raise cloudpickle.loads((ipc_directory / 'merge_error.pickle').read_bytes())
             if (not report['guard'] and dataset_spec and result.get('error_origin') == 'python_callback'):
                 callback_error = cloudpickle.loads((ipc_directory / 'callback_error.pickle').read_bytes())
                 if isinstance(callback_error, Exception):
                     raise callback_error
             if report['guard'] or code or not result.get('complete') or not result.get('success'):
                 error = DataFusionQueryTimeout if report['guard'] == 'timeout' else DataFusionQueryError
-                kind = 'Lance index preparation' if lance_index is not None else 'Lance merge preparation' if lance_merge is not None else 'DataFusion query'
-                raise error(f"{kind} failed ({report['guard'] or result.get('error_type') or code}); see {diagnostic}", report)
-            if lance_index is not None:
-                prepared = cloudpickle.loads((directory / 'prepared_index.pickle').read_bytes())
-                report.update(success=True, job='lance_index')
-                return prepared
-            if lance_merge is not None:
-                prepared = cloudpickle.loads((directory / 'prepared_merge.pickle').read_bytes())
-                from demiflow.lance.mutate import _PreparedMerge
-                if not isinstance(prepared, _PreparedMerge):
-                    raise RuntimeError('Invalid prepared Lance merge response')
-                report.update(success=True, job='lance_merge', prepared_rows=prepared.input_rows)
-                return prepared
+                raise error(f"DataFusion query failed ({report['guard'] or result.get('error_type') or code}); see {diagnostic}", report)
             import lance
             output = directory / 'output.lance'
             ds = lance.dataset(str(output), version=1)

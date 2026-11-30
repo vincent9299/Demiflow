@@ -148,41 +148,6 @@ def main():
         result.update(values, seconds=time.monotonic()-started)
         _save(diagnostic / 'worker_result.json', result)
     try:
-        if request.get('lance_index') is not None:
-            from demiflow.lance.index import _prepare_index
-            note(phase='lance_index_prepare')
-            try:
-                prepared = _prepare_index(request['lance_index'])
-            except Exception as error:
-                _write_error(diagnostic / 'index_error.pickle', error, managed)
-                result['error_origin'] = 'lance_index'
-                raise
-            (directory / 'prepared_index.pickle').write_bytes(cloudpickle.dumps(prepared))
-            note(complete=True, success=True, phase='prepared', rows=prepared['rows'])
-            return 0
-        if request.get('lance_merge') is not None:
-            import lance
-            import pyarrow as pa
-            from demiflow.lance.read import iter_lance_batches
-            from demiflow.lance.mutate import _prepare_merge
-            pa.set_cpu_count(options['threads'])
-            pa.set_io_thread_count(min(options['threads'], 4))
-            spec, query, source_rows = request['lance_merge']
-            if getattr(lance, '__build_version__', None) != '12.0.0+demiflow.arrowfix1':
-                raise RuntimeError('This merge adapter is validated for pylance==12.0.0+demiflow.arrowfix1')
-            note(phase='lance_merge_prepare', rows=source_rows, lance_version=lance.__version__, lance_build_version=lance.__build_version__,
-                 lance_memory_pool_bytes=int(os.environ['LANCE_MEM_POOL_SIZE']),
-                 lance_cpu_threads=int(os.environ['LANCE_CPU_THREADS']))
-            try:
-                prepared = _prepare_merge(spec, iter_lance_batches(query, batch_size=options['batch_rows']),
-                                          _source_row_count=source_rows)
-            except Exception as error:
-                _write_error(diagnostic / 'merge_error.pickle', error, managed)
-                result['error_origin'] = 'lance_merge'
-                raise
-            (directory / 'prepared_merge.pickle').write_bytes(cloudpickle.dumps(prepared))
-            note(complete=True, success=True, phase='prepared', rows=prepared.input_rows)
-            return 0
         import datafusion
         import lance
         import pyarrow as pa
