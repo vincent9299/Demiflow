@@ -71,6 +71,8 @@ _EVENT_KINDS = frozenset({
 }) | REQUEST_SHARE_EVENTS | EXECUTION_SHARE_EVENTS
 from .checkpoint_kinds import CHECKPOINT_EVENTS
 _EVENT_KINDS |= CHECKPOINT_EVENTS
+from .checkpoint_storage_control import STORAGE_CHECKPOINT_EVENTS
+_EVENT_KINDS |= STORAGE_CHECKPOINT_EVENTS
 _COMPLETIONS = frozenset({"source_exhausted", "terminal_satisfied", "cancelled", "incomplete"})
 _PRODUCER_STATUSES = frozenset({"succeeded", "failed", "cancelled", "unknown"})
 _POLL_STATUSES = frozenset({"record", "pending", "eoi"})
