@@ -326,7 +326,7 @@ class _EndpointBase:
         # This is a live, per-boot control watermark, never a data identity or
         # durable frontier. ACK/receipt/lease traffic does not admit work and
         # must not repeatedly invalidate an otherwise current idle report.
-        if command.get('kind') not in ('data', 'finite_input', 'edge_eoi',
+        if command.get('kind') not in ('data', 'finite_input', 'edge_eoi', 'input_drained',
                 'close_output', 'satisfy', 'pause', 'park', 'resume', 'park_policy'):
             return command
         generation = getattr(self, '_activity_generation', 0) + 1

@@ -78,9 +78,13 @@ class WorkerGraphRunner:
         self._checkpoint_model_calls = set()
         self._closed_inputs = set()
         self._closed_outputs = set()
+        self._drained_inputs = set()
+        self._reported_output_stops = set()
+        self._inputs_sealed = False
         self._emitted_eoi = set()
         self._credits = {}
         self._credit_payloads = {}
+        self._parked_custody = {}
         self._consumed_deliveries = {}
         self._drained_reason = None
         self._completion_owner = None
@@ -686,17 +690,53 @@ class WorkerGraphRunner:
         if phase == 'release_body':
             self._send('ack', {'delivery_id': delivery, 'phase': 'producer_released'})
 
+    def _release_parked_custody(self, command):
+        if (set(command) != {'kind', 'work_id', 'assignment_epoch', 'delivery_id', 'ref', 'cut_id', 'commit_id'}
+                or any(type(command[key]) is not str or len(command[key]) != 64
+                       or any(ch not in '0123456789abcdef' for ch in command[key])
+                       for key in ('work_id', 'delivery_id', 'cut_id', 'commit_id'))
+                or type(command['assignment_epoch']) is not int or type(command['ref']) is not dict):
+            raise DataflowError('INVALID_CONTRACT', 'Invalid committed durable custody command')
+        work, epoch = self.e._work_binding or (None, None)
+        if (work is None or (work.work_id, epoch) != (command['work_id'], command['assignment_epoch'])
+                or self._pending_completion_ref is None):
+            raise DataflowError('FENCED', 'Committed custody belongs to another original producer')
+        delivery = command['delivery_id']
+        previous = self._parked_custody.get(delivery)
+        if previous is not None:
+            if previous != command:
+                raise DataflowError('FENCED', 'Durable custody replay changes the original committed transfer')
+            return
+        payload = self._credit_payloads.get(delivery)
+        lease, peer = self._credits.get(delivery, (None, None))
+        spec = self._exchange.get(payload['edge_id']) if payload is not None else None
+        if (payload is None or payload['ref'] != command['ref'] or lease is None or peer is not None
+                or spec is None or spec.mode != 'durable_incremental'):
+            raise DataflowError('FENCED', 'Committed custody does not match the original durable credit')
+        self.e._channels.release(lease)
+        del self._credits[delivery]
+        del self._credit_payloads[delivery]
+        self._parked_custody[delivery] = command
+
     def receive(self, command):
         kind = command['kind']
         with self._condition:
+            if (getattr(self, '_inputs_sealed', False)
+                    and kind in ('data', 'finite_input', 'edge_eoi', 'input_drained')):
+                raise DataflowError('FENCED', 'Delivery arrived after the authenticated input drain')
             if 'activity_generation' in command:
                 generation = command['activity_generation']
                 if (type(generation) is not int or not 0 < generation < 2**63
                         or generation <= getattr(self, '_activity_generation', 0)):
                     raise DataflowError('FENCED', 'worker activity generation is stale or invalid')
                 self._activity_generation = generation
+            if (getattr(self, '_inputs_sealed', False) and kind == 'close_output'
+                    and command['edge_id'] in self._emitted_eoi | self._reported_output_stops):
+                return  # The prior ordered tail already closed this exact output.
             if kind == 'ack':
                 self._acknowledge_delivery(command)
+            elif kind == 'parked_delivery_custody':
+                self._release_parked_custody(command)
             elif kind == 'park_policy':
                 self._park_wait_authorized = True
                 self._park_mode = True
@@ -743,7 +783,8 @@ class WorkerGraphRunner:
                 self._idle_sent = False
                 self._cut = None
                 self._sealed_cut = None
-            elif kind == 'receipt' or kind == 'cut' and self._sealed_cut is not None:
+            elif kind == 'receipt' or kind == 'cut' and (
+                    self._sealed_cut is not None or getattr(self, '_inputs_sealed', False)):
                 if len(self._cut_controls) >= 2:
                     raise DataflowError('BUDGET_EXCEEDED', 'worker cut control queue exceeds its bound')
                 # An active cut stays in the original FIFO so earlier data
@@ -1040,6 +1081,8 @@ class WorkerGraphRunner:
                 self._receive_finite(command)
             elif command['kind'] == 'edge_eoi':
                 self._edge_eoi(command['edge_id'], command['producer_partition'])
+            elif command['kind'] == 'input_drained':
+                self._input_drained(command['edge_id'], command['producer_partition'])
             elif command['kind'] == 'close_output':
                 self._close_output(command['edge_id'])
             elif command['kind'] == 'satisfy':
@@ -1141,6 +1184,7 @@ class WorkerGraphRunner:
                      and all(k.checkpoint_ready for k in self.e._kernels.values())
                      and (not self._park_mode or not any(k.pending_calls for k in self.e._kernels.values())))
             notify_done = (done and quiet and not self._done_sent
+                           and (getattr(self.e, '_work_binding', None) is None or self._closed_inputs_drained())
                            and not any(k.pending_calls for k in self.e._kernels.values()))
             notify_idle = quiet and (self._paused or done) and not self._idle_sent
             # Reserve this frontier before publishing. A pause/resume/input
@@ -1184,6 +1228,7 @@ class WorkerGraphRunner:
                 and set(self.e._node_specs) == self._finished
                 and set(self.e._readers) == self._finished_splits
                 and not self._queue and not self._cut_controls and self._cut is None
+                and self._closed_inputs_drained()
                 and not self._active_finishes and self._read_batch is None
                 and not (self._park_requested and self._park_finish_pending)
                 and set(self._credits) == set(self._credit_payloads)
@@ -1195,6 +1240,13 @@ class WorkerGraphRunner:
                 or any(not reader._eoi for reader in self.e._readers.values())):
             return 'terminal_satisfied'
         return 'source_exhausted'
+
+    def _closed_inputs_drained(self):
+        return all((spec.edge_id, producer) in self._finished_inputs
+                   or (spec.edge_id, producer) in self._drained_inputs
+                   for spec in self.e._input_specs
+                   if self.partition in spec.consumer_partitions and spec.edge_id in self._closed_inputs
+                   for producer in spec.producer_partitions)
 
     def _finish_source_split(self, split_id, source):
         self._finished_splits.add(split_id)
@@ -1611,12 +1663,26 @@ class WorkerGraphRunner:
             raise DataflowError('FENCED', 'closed output is not assigned to this worker')
         self._closed_outputs.add(edge_id)
         producer = edge.producer
+        if (edge_id in self._exchange and edge.consumer not in self.e._node_specs
+                and edge_id not in self._emitted_eoi and edge_id not in self._reported_output_stops):
+            # All prior sends on this producer's FIFO precede the stop. The
+            # closed edge can never receive another output from this runner.
+            self._send('eoi', {'scope': 'output_stopped', 'edge_id': edge_id,
+                               'producer_partition': self.partition})
+            self._reported_output_stops.add(edge_id)
         if all(e.edge_id in self._closed_outputs for e in self._outgoing[producer]):
             for split in self.e.assignment.source_splits:
                 if split.source_id == producer:
                     self._finished_splits.add(split.split_id)
             self._finish_node(producer)
             self._close_inputs(producer)
+
+    def _input_drained(self, edge_id, producer_partition):
+        spec = self._exchange.get(edge_id)
+        if (spec is None or spec not in self.e._input_specs or edge_id not in self._closed_inputs
+                or self.partition not in spec.consumer_partitions or producer_partition not in spec.producer_partitions):
+            raise DataflowError('FENCED', 'Stopped producer is outside the original closed input')
+        self._drained_inputs.add((edge_id, producer_partition))
 
     def _edge_eoi(self, edge_id, producer_partition):
         edge = next(e for e in self.e._graph.edges if e.edge_id == edge_id)
@@ -1814,11 +1880,15 @@ class WorkerGraphRunner:
             if edge.consumer in self.e._node_specs:
                 self._edge_eoi(edge.edge_id, self.partition)
             elif self._exchange[edge.edge_id].mode == 'finite_sealed':
+                from demiflow.execution.contracts.dataflow import ProducerCompletion
                 spec = self._exchange[edge.edge_id]
                 ref, count = self._seal_finite_producer(spec)
                 self._send('eoi', {'scope': 'finite', 'edge_id': edge.edge_id,
                     'producer_partition': self.partition, 'manifest_ref': _artifact_json(ref),
                     'last_sequence': count - 1})
+                self.e._channels.register_completion(spec.channel_id, ProducerCompletion(
+                    partition_id=self.partition, generation=spec.route_epoch, status='succeeded',
+                    manifest_ref=ref, last_sequence=count - 1))
                 self._emitted_eoi.add(edge.edge_id)
             else:
                 self._send('eoi', {'scope': 'edge', 'edge_id': edge.edge_id,
@@ -1937,6 +2007,8 @@ class WorkerGraphRunner:
         for spec in original.specs:
             channel = spec.channel_id
             captured.restore_channel(channel, original.snapshot_document(channel))
+            for completion in original.completions(channel).values():
+                captured.register_completion(channel, completion)
             for sequence, encoded in original.buffer_items(channel):
                 captured.enqueue(channel, sequence, encoded)
             seal = original.seal_ref(channel)
@@ -1977,6 +2049,7 @@ class WorkerGraphRunner:
                         and spec.edge_id not in self._emitted_eoi):
                     raise DataflowError('CAPACITY_PENDING', 'Whole work is missing original output EOI')
             channels, frontier = self._capture_channel_frontier()
+            self._inputs_sealed = True
         for reader in self.e._readers.values():
             reader.acknowledge_output()
         sources = tuple(reader.snapshot() for reader in self.e._readers.values())
@@ -1984,9 +2057,8 @@ class WorkerGraphRunner:
             raise DataflowError('CAPACITY_PENDING', 'Whole work has an unproven source EOF')
         store = self.services.store
         refs = snapshot_channels(channels, cut=None, store=store, work_id=work.work_id, frontier=frontier)
-        buffers = tuple(self._seal_finite_producer(spec)[0] for spec in self.e._output_specs
-                        if self.partition in spec.producer_partitions and spec.mode == 'finite_sealed'
-                        and spec.edge_id in self._emitted_eoi)
+        buffers = tuple(completion.manifest_ref for spec in self.e._output_specs
+                        for completion in channels.completions(spec.channel_id).values())
         sinks = self._terminal_manifests(final=True, retained=(refs, buffers, sources))
         completion = WorkCompletion(schema='demiflow.work_completion.v1', run_id=assignment.run_id,
             action_id=assignment.action_id, attempt=assignment.attempt, fence=assignment.fence, plan_id=assignment.plan_id,
@@ -2098,9 +2170,11 @@ class WorkerGraphRunner:
                 self._thread.join(timeout=self.bounds.timeout_ms / 1000)
                 if self._thread.is_alive():
                     raise DataflowError('DEADLINE_EXCEEDED', 'Business thread still owns its scratch buffers')
-        elif (self._pending_completion_ref is None or self._thread is None or self._thread.is_alive()
-              or self._credits or self._credit_payloads):
-            raise DataflowError('CAPACITY_PENDING', 'Finished work still has an original runner or delivery owner')
+        else:
+            with self._condition:
+                if (self._pending_completion_ref is None or self._thread is None or self._thread.is_alive()
+                        or not self._inputs_sealed or self._queue or self._credits or self._credit_payloads):
+                    raise DataflowError('CAPACITY_PENDING', 'Finished work still has an original runner or delivery owner')
         for iterator in self._active_finishes.values():
             iterator.close()
         self._active_finishes.clear()

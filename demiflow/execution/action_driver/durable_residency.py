@@ -52,8 +52,10 @@ class DurableResidency:
         self.active_index = choose_durable_phase(self._physical, self.groups, self.partition_groups,
             completed=self.completed, value_inputs=self._value_inputs, sources=self._sources,
             finite_seals=self._exchange.finite_seals, edge_eoi=self._exchange.edge_eoi,
-            waiting_for=self._exchange.waiting_for)
+            waiting_for=self._parked_work_ready)
 
+    def _parked_work_ready(self, partitions):
+        return self._exchange.parked_work_ready(partitions, self._physical.exchanges)
 
     def launched(self, endpoints, by_partition):
         assignments = ((endpoint, set(endpoint._assignment.lease.partition_ids)) for endpoint in endpoints.values())
@@ -87,13 +89,13 @@ class DurableResidency:
             satisfied_inputs=self._exchange.satisfied_inputs, bounds=self._bounds)
 
 
-    def committed(self, image, phase_done):
+    def committed(self, image, phase_done, *, residency):
         self.visited.update(self.partition_groups[self.active_index])
         if phase_done:
             self.completed.update(self.partition_groups[self.active_index])
-        self._exchange.committed_parked()
+        self._exchange.committed_parked(deliveries=residency['deliveries'], completed_producers=self.completed)
         self.epoch = image.cut.sequence
         self.active_index = choose_durable_phase(self._physical, self.groups, self.partition_groups,
             completed=self.completed, value_inputs=self._value_inputs, sources=self._sources,
             finite_seals=self._exchange.finite_seals, edge_eoi=self._exchange.edge_eoi,
-            waiting_for=self._exchange.waiting_for)
+            waiting_for=self._parked_work_ready)

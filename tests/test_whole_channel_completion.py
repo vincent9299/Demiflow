@@ -244,3 +244,29 @@ def test_completion_preserves_a_real_finite_seal_but_rejects_foreign_members(tmp
         with pytest.raises(DataflowError, match='original finite scope'):
             exchange.bind_completion_channels(completion, cut=_cut(completion), physical=physical,
                                                store=store, bounds=physical.bounds)
+
+
+def test_original_finite_producer_fact_survives_whole_completion_and_cut(tmp_path):
+    from demiflow.execution.storage.segments import SegmentForest
+    with store_fixture(tmp_path) as (_, store, _port):
+        finite = _channel('finite', 'p1', 'p2', mode='finite_sealed')
+        scope = FiniteScope(finite.scope_id, 1, ('p1',), 'input_eoi')
+        physical = _physical(store, (scope,), finite)
+        state = exchange.open_channels((finite,), services=_services(store))
+        manifest = SegmentForest(store, physical.bounds).seal()
+        member = ProducerCompletion('p1', finite.route_epoch, 'succeeded', -1, manifest)
+        state.register_completion(finite.channel_id, member)
+        value, refs = _snapshot(state, physical, store, _frontier(emitted=(finite.edge_id,)))
+        value = replace(value, buffers=(manifest,))
+        docs = exchange.read_completion_frontiers(value, physical=physical, store=store, bounds=physical.bounds)
+        assert exchange.channel_producer_completions(docs['finite']['channel_state']) == (member,)
+        wrapped = exchange.bind_completion_channels(value, cut=_cut(value), physical=physical,
+                                                     store=store, bounds=physical.bounds)
+        assert exchange.channel_material_refs(json.loads(_read(store, wrapped['finite'])),
+                                               media_type=STATE_MEDIA_TYPE) == (manifest,)
+        corrupted = json.loads(_read(store, refs['finite']))
+        corrupted['channel_state']['completions'][0]['last_sequence'] = 100
+        bad = _put(store, corrupted, exchange.CHANNEL_COMPLETION_MEDIA)
+        value = replace(value, channels={'finite': {'kind': 'whole_frontier', 'state_ref': asdict(bad)}})
+        with pytest.raises(DataflowError, match='original range'):
+            exchange.read_completion_frontiers(value, physical=physical, store=store, bounds=physical.bounds)

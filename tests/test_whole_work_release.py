@@ -12,6 +12,7 @@ from demiflow.execution.contracts.dataflow_codec import decode_wire, encode_wire
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.execution.exchange.dataflow_channels import open_channels, reserve_credit
+from demiflow.execution.exchange.deliveries import DeliveryExchange
 from demiflow.execution.worker.dataflow_execution import DataflowWorkerExecutor
 from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
 from demiflow.execution.worker.runtime import WorkerJournalClient
@@ -68,6 +69,8 @@ def _worker(run, store, port):
     runner._condition = threading.Condition()
     runner._wake_generation = 0
     runner._cut_controls = deque()
+    runner._queue = deque()
+    runner._inputs_sealed = True
     runner._credits, runner._credit_payloads = {}, {}
     runner._pending_completion_ref, runner._completion_owner = ref, owner
     runner._thread = threading.Thread(target=lambda: None)
@@ -176,3 +179,119 @@ def test_cancel_wakes_work_service_waiting_for_acceptance(tmp_path):
         assert not executor._work_start_thread.is_alive() and not mailbox.events
         executor.close()
         assert mailbox.cancelled == 1
+
+
+def test_committed_park_custody_releases_local_credit_before_the_next_resident_wave(tmp_path):
+    from demiflow.execution.contracts.record_codec import encode_document
+    from test_runtime_v3_x import make_record
+
+    with store_fixture(tmp_path) as (run, store, port):
+        executor, _, _, mailbox, _, _, spec, accepted = _worker(run, store, port)
+        runner = executor._runner
+        runner._exchange, runner._parked_custody = {spec.edge_id: spec}, {}
+        work, epoch = executor._work_binding
+        physical = executor.assignment.lease
+        row = make_record({'parked': 1})
+        wire = encode_document(row, bounds=store._bounds)
+        output = store.put(iter((wire,)), max_bytes=len(wire), media_type='application/x-demiflow-record-v3')
+        delivery = identity(['parked delivery'])
+        cut_id, commit_id = identity(['original cut']), identity(['original ACK'])
+        exchange = DeliveryExchange()
+        producer = SimpleNamespace(send_business=executor.receive)
+        payload = {'delivery_id': delivery, 'producer_partition': work.partition_id, 'target_partition': 'peer',
+                   'edge_id': spec.edge_id, 'route_epoch': spec.route_epoch, 'route_sequence': 0,
+                   'record_id': row.record_id, 'sequence': row.sequence, 'ref': asdict(output)}
+        lease = reserve_credit(spec.channel_id, 'peer', rows=1, size_bytes=output.size_bytes,
+                               operation_id=delivery, state=executor._channels)
+        runner._credits[delivery] = (lease, None)
+        runner._credit_payloads[delivery] = payload
+        assert exchange.route(payload, spec, producer, {}, parking=True, bounds=store._bounds) is None
+        exchange.prove_parked(cut_id, work.partition_id, {'durable_deliveries': {delivery: payload}})
+        completion = SimpleNamespace(work_id=work.work_id, allocation_id=physical.allocation_id,
+            boot_id=physical.boot_id, assignment_epoch=epoch, partition_id=work.partition_id)
+        cut = SimpleNamespace(cut_id=cut_id, work_assignments={work.work_id: (physical.allocation_id, physical.boot_id, epoch)})
+        image = SimpleNamespace(cut=cut, commit_id=commit_id, material_roots=())
+        executor._work_start_thread.start()
+        try:
+            executor.receive(accepted)
+            with pytest.raises(DataflowError, match='exact material root'):
+                exchange.transfer_parked_custody(image=image, deliveries=exchange.parked_snapshot(),
+                    producer=producer, completion=completion, frontier={delivery: payload})
+            assert executor._channels.outstanding_leases() == (lease,) and not mailbox.events
+            image.material_roots = (output,)
+            exchange.transfer_parked_custody(image=image, deliveries=exchange.parked_snapshot(),
+                producer=producer, completion=completion, frontier={delivery: payload})
+            assert mailbox.ready.wait(3)
+        finally:
+            executor._work_start_thread.join(3)
+        assert [event.kind for event in mailbox.events] == ['work_released']
+        original = exchange.parked_snapshot()[delivery]
+        assert not original['consumed'] and original['consumer_cut'] is None
+        assert exchange.snapshot_acks()[0] == 0
+        messages = []
+        consumer = SimpleNamespace(send_business=messages.append)
+        assert list(exchange.redeliver_parked({'peer': consumer})) == [consumer]
+        assert messages == [{**payload, 'kind': 'data'}]
+        exchange.acknowledge(delivery, consumer)
+        consumer_cut = identity(['later consumer cut'])
+        exchange.prove_parked(consumer_cut, 'peer', {'consumed_deliveries': {delivery: spec.channel_id}})
+        assert exchange.parked_snapshot()[delivery]['consumer_cut'] == consumer_cut
+        exchange.committed_parked(deliveries=exchange.parked_snapshot(), completed_producers={work.partition_id})
+        assert exchange.parked_snapshot() == {} and exchange.snapshot_acks()[0] == 1
+        executor.close()
+
+
+def test_closed_consumer_processes_its_real_inflight_delivery_before_the_ordered_tail(tmp_path):
+    from demiflow.execution.contracts.record_codec import encode_document
+    from test_runtime_v3_x import make_record
+
+    with store_fixture(tmp_path) as (_, store, _):
+        spec = _channel('early-close', 'producer', 'consumer')
+        edge = SimpleNamespace(edge_id=spec.edge_id, consumer='limit', input_port='input')
+        runner = WorkerGraphRunner.__new__(WorkerGraphRunner)
+        runner.partition, runner.bounds = 'consumer', store._bounds
+        runner.services = SimpleNamespace(store=store)
+        runner.e = SimpleNamespace(_graph=SimpleNamespace(edges=(edge,)), _node_specs={'limit': object()},
+                                   _input_specs=(spec,))
+        runner._exchange = {spec.edge_id: spec}
+        runner._closed_inputs, runner._drained_inputs, runner._finished_inputs = {spec.edge_id}, set(), set()
+        runner._finished, runner._consumed_deliveries = {'limit'}, {}
+        runner._condition, runner._queue, runner._wake_generation = threading.Condition(), deque(), 0
+        runner._frame_call = lambda fn, *args, **kwargs: fn(*args, **kwargs)
+        producer_feedback = []
+        runner._send = lambda kind, payload: producer_feedback.append((kind, payload))
+        exchange = DeliveryExchange()
+        received_by_producer = []
+        producer = SimpleNamespace(send_business=received_by_producer.append)
+        consumer = SimpleNamespace(send_business=runner.receive)
+        by_partition = {'producer': producer, 'consumer': consumer}
+
+        exchange.record_input_satisfied(spec.edge_id, 'consumer')
+        assert list(exchange.close_satisfied_outputs(spec, by_partition)) == [(producer,
+            {'kind': 'close_output', 'edge_id': spec.edge_id})]
+        assert not runner._closed_inputs_drained()
+        row = make_record({'n': 2}, sequence=0)
+        wire = encode_document(row, bounds=store._bounds)
+        ref = store.put(iter((wire,)), max_bytes=len(wire), media_type='application/x-demiflow-record-v3')
+        delivery_id = identity(['already sent before close'])
+        payload = {'delivery_id': delivery_id, 'producer_partition': 'producer', 'target_partition': 'consumer',
+                   'edge_id': spec.edge_id, 'record_id': row.record_id, 'sequence': row.sequence, 'ref': asdict(ref)}
+        exchange.route(payload, spec, producer, by_partition, parking=False, bounds=store._bounds)
+        for target, command in exchange.relay_output_stopped(spec, 'producer', by_partition):
+            target.send_business(command)
+        assert not runner._closed_inputs_drained() and exchange.snapshot_acks()[0] == 0
+        assert [command['kind'] for command in runner._queue] == ['data', 'input_drained']
+        runner._receive_delivery(runner._queue.popleft())
+        assert producer_feedback == [('ack', {'delivery_id': delivery_id, 'producer_partition': 'producer'})]
+        exchange.acknowledge(delivery_id, consumer)
+        assert received_by_producer == [{'kind': 'ack', 'delivery_id': delivery_id}]
+        tail = runner._queue.popleft()
+        runner._input_drained(tail['edge_id'], tail['producer_partition'])
+        assert runner._closed_inputs_drained() and runner._finished_inputs == set()
+        assert exchange.snapshot_acks()[0] == 1 and exchange.edge_eoi == set()
+        runner._inputs_sealed = True
+        with pytest.raises(DataflowError, match='authenticated input drain'):
+            runner.receive({'kind': 'data', **payload})
+        with pytest.raises(DataflowError, match='original producer tail'):
+            exchange.route({**payload, 'delivery_id': identity('late')}, spec, producer, by_partition,
+                           parking=False, bounds=store._bounds)

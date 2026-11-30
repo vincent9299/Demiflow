@@ -531,8 +531,14 @@ def _snapshot_completion(state, *, store, work_id, frontier):
     for spec in state.specs:
         fields = by_channel[spec.channel_id]
         _validate_frontier(fields, spec, state.snapshot_document(spec.channel_id), state.bounds)
-        doc = {"schema": _COMPLETION_SCHEMA, "work_id": work_id, **fields,
-               "channel_state": _snapshot_channel(state, spec, store=store, operation_id=work_id)}
+        channel_state = _snapshot_channel(state, spec, store=store, operation_id=work_id)
+        completions = state.completions(spec.channel_id)
+        if completions:
+            channel_state["completions"] = [
+                {"partition_id": part, "generation": item.generation, "status": item.status,
+                 "last_sequence": item.last_sequence, "manifest_ref": _ref_document(item.manifest_ref)}
+                for part, item in sorted(completions.items())]
+        doc = {"schema": _COMPLETION_SCHEMA, "work_id": work_id, **fields, "channel_state": channel_state}
         raw = _completion_document(doc, metadata_limit - used)
         saved[spec.channel_id] = _put_verified(store, raw, media_type=CHANNEL_COMPLETION_MEDIA)
         used += len(raw)
@@ -573,7 +579,7 @@ def _read_verified_json(ref, *, store, media_type, max_bytes):
 
 
 def _validate_completion_state(doc, spec, bounds):
-    if (type(doc) is not dict or set(doc) != _STATE_KEYS or doc["schema"] != _STATE_SCHEMA
+    if (type(doc) is not dict or set(doc) - {"completions"} != _STATE_KEYS or doc["schema"] != _STATE_SCHEMA
             or (doc["channel_id"], doc["edge_id"], doc["mode"], doc["routing"])
             != (spec.channel_id, spec.edge_id, spec.mode, spec.routing)):
         _fail("CORRUPT_ARTIFACT", "saved completion belongs to a different channel spec")
@@ -780,22 +786,40 @@ def _channel_evidence_state(value, media_type):
         state = value["channel_state"]
     elif media_type == STATE_MEDIA_TYPE:
         state_keys = _STATE_KEYS | {"cut_id", "plan_revision"}
-        if (set(value) not in (state_keys, state_keys | _FRONTIER_KEYS | {"work_id"})
+        if (set(value) - {"completions"} not in (state_keys, state_keys | _FRONTIER_KEYS | {"work_id"})
                 or not _is_digest(value["cut_id"]) or not _bounded_integer(value["plan_revision"])
                 or "work_id" in value and not _is_digest(value["work_id"])):
             _fail("CORRUPT_ARTIFACT", "artifact is not a recognized channel cut state")
-        state = {key: value[key] for key in _STATE_KEYS}
+        state = {key: value[key] for key in _STATE_KEYS | {"completions"} if key in value}
     else:
         _fail("CORRUPT_ARTIFACT", "artifact media does not carry channel evidence")
-    if type(state) is not dict or set(state) != _STATE_KEYS or state["schema"] != _STATE_SCHEMA:
+    if type(state) is not dict or set(state) - {"completions"} != _STATE_KEYS or state["schema"] != _STATE_SCHEMA:
         _fail("CORRUPT_ARTIFACT", "artifact has an invalid channel state")
     return state
+
+
+def channel_producer_completions(state):
+    """Read the finite producer facts stored in the original channel evidence."""
+    entries = state.get("completions", [])
+    if type(entries) is not list or ("completions" in state and len(entries) != 1):
+        _fail("CORRUPT_ARTIFACT", "whole channel has an invalid finite completion table")
+    result = []
+    for item in entries:
+        if (type(item) is not dict or set(item) != {"partition_id", "generation", "status", "last_sequence", "manifest_ref"}
+                or type(item["partition_id"]) is not str or not _bounded_integer(item["generation"])
+                or not _bounded_integer(item["last_sequence"], -1) or item["status"] != "succeeded"
+                or state["mode"] != "finite_sealed"):
+            _fail("CORRUPT_ARTIFACT", "whole channel lacks a successful finite producer")
+        result.append(ProducerCompletion(partition_id=item["partition_id"], generation=item["generation"],
+            status=item["status"], last_sequence=item["last_sequence"], manifest_ref=_ref_from_doc(item["manifest_ref"])))
+    return tuple(result)
 
 
 def channel_material_refs(value, *, media_type):
     """Project the typed durable children of channel evidence for ArtifactStore GC."""
     state = _channel_evidence_state(value, media_type)
     refs = [_ref_from_doc(state[key]) for key in ("buffer_segment", "seal_ref") if state[key] is not None]
+    refs.extend(item.manifest_ref for item in channel_producer_completions(state))
     deliveries = value.get("durable_deliveries", {})
     if type(deliveries) is not dict:
         _fail("CORRUPT_ARTIFACT", "channel evidence has an invalid durable delivery table")
@@ -832,6 +856,20 @@ def read_completion_frontiers(completion, *, physical, store, bounds):
             _fail("CAPACITY_PENDING", "whole completion is missing authenticated input EOI or closure")
         if output_owned and completion.completion_reason == "source_exhausted" and not doc["emitted_eoi"]:
             _fail("CAPACITY_PENDING", "whole completion is missing its original output EOI")
+        finite = channel_producer_completions(state)
+        if bool(finite) != (spec.mode == "finite_sealed" and output_owned and bool(doc["emitted_eoi"])):
+            _fail("CORRUPT_ARTIFACT", "finite output EOI and its original producer evidence must agree")
+        for item in finite:
+            from demiflow.execution.contracts.dataflow_codec import RECORDS_MEDIA
+            from demiflow.execution.storage.segments import block_totals
+            if (item.partition_id != partition or item.generation != spec.route_epoch
+                    or item.manifest_ref not in completion.buffers):
+                _fail("CORRUPT_ARTIFACT", "finite producer completion differs from its original bound output")
+            rows, size = block_totals(store, item.manifest_ref, bounds)
+            if rows is None and size == 0 and item.manifest_ref.media_type == RECORDS_MEDIA and store.inspect(item.manifest_ref):
+                rows = 0  # An empty original SegmentForest seals as an empty records artifact.
+            if rows != item.last_sequence + 1 or size > spec.storage_bytes:
+                _fail("CORRUPT_ARTIFACT", "finite producer manifest disagrees with its original range")
         _verify_completion_buffer(state, spec, store=store, bounds=bounds)
         _verify_completion_seal(state, spec, store=store, bounds=bounds)
         _verify_completion_deliveries(doc["durable_deliveries"], state, spec,

@@ -28,7 +28,9 @@ class DeliveryExchange:
         # enter a recovery carrier or substitute for a consumer's cut.
         self._parked = {}
         self._credited = set()
+        self._custody_transfers = set()
         self.edge_eoi = set()
+        self._output_stops = set()
         self.satisfied_inputs = set()  # Actual cut frontier proofs, not immediate events.
         self._satisfied_consumers = {}  # Immediate authenticated events, including internal edges.
         self._finite_completions = {}
@@ -49,6 +51,9 @@ class DeliveryExchange:
                 or payload['target_partition'] not in spec.consumer_partitions):
             raise DataflowError("FENCED", "delivery is outside physical channel membership")
         target = by_partition.get(payload['target_partition'])
+        output = (spec.edge_id, payload['producer_partition'])
+        if output in self.edge_eoi or output in self._output_stops:
+            raise DataflowError('FENCED', 'Delivery follows the original producer tail')
         if parking and spec.mode == 'durable_incremental':
             if 'ref' not in payload or 'peer' in payload:
                 raise DataflowError('INVALID_CONTRACT', 'only durable records can transfer to an absent stage')
@@ -136,6 +141,31 @@ class DeliveryExchange:
     def published(self, sampled_count):
         self._acked -= sampled_count
 
+    def transfer_parked_custody(self, *, image, deliveries, producer, completion, frontier):
+        """Transfer only the finished producer's exact, already committed parked records."""
+        work_id, epoch = completion.work_id, completion.assignment_epoch
+        if image.cut.work_assignments.get(work_id) != (completion.allocation_id, completion.boot_id, epoch):
+            raise DataflowError('FENCED', 'Parked custody does not belong to the committed producer')
+        from demiflow.execution.contracts.dataflow import ArtifactRef
+
+        roots = set(image.material_roots)
+        for key, payload in frontier.items():
+            entry = self._parked.get(key)
+            published = deliveries.get(key)
+            active = self._inflight.get(key)
+            if (entry is None or published != entry or entry['payload'] != payload
+                    or entry['producer_cut'] is None or key in self._credited or key in self._custody_transfers
+                    or active is not None and active.receiver is not None
+                    or payload['producer_partition'] != completion.partition_id):
+                continue
+            ref = ArtifactRef(**payload['ref'])
+            if ref not in roots:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Committed parked custody lacks its exact material root')
+            producer.send_business({'kind': 'parked_delivery_custody', 'work_id': work_id,
+                'assignment_epoch': epoch, 'delivery_id': key, 'ref': payload['ref'],
+                'cut_id': image.cut.cut_id, 'commit_id': image.commit_id})
+            self._custody_transfers.add(key)
+
     def edge_progress(self, baseline):
         return max((count - baseline.get(edge, 0) for edge, count in self._edge_acks.items()), default=0)
 
@@ -202,9 +232,17 @@ class DeliveryExchange:
             elif entry['consumed'] and entry['consumer_cut'] is None:
                 raise DataflowError('CORRUPT_ARTIFACT', 'consumer ACK has no matching input frontier')
 
-    def committed_parked(self):
+    def committed_parked(self, *, deliveries, completed_producers):
+        for key, entry in tuple(self._parked.items()):
+            if (entry['payload']['producer_partition'] in completed_producers
+                    and entry['consumed'] and entry['consumer_cut'] is not None and deliveries.get(key) == entry):
+                # The original producer can no longer reacquire a local
+                # credit. The matching committed consumer frontier now owns
+                # the true consumption; custody transfer never created it.
+                self._credited.add(key)
         for key in self._credited:
             del self._parked[key]
+            self._custody_transfers.discard(key)
         self._credited.clear()
 
     def restore_finite(self, seals):
@@ -228,8 +266,48 @@ class DeliveryExchange:
         if self.consumers_satisfied(spec.edge_id, spec.consumer_partitions):
             for producer in spec.producer_partitions:
                 target = by_partition.get(producer)
-                if target is not None:
+                if target is not None and not self._output_ended(spec, producer):
                     yield target, {'kind': 'close_output', 'edge_id': spec.edge_id}
+
+    def _output_ended(self, spec, producer):
+        member = (spec.edge_id, producer)
+        return (member in self.edge_eoi or member in self._output_stops
+                or spec.channel_id in self.finite_seals
+                or producer in self._finite_completions.get(spec.channel_id, ()))
+
+    def record_output_stopped(self, spec, producer):
+        """Preserve an authenticated output tail after every consumer has closed."""
+        if (producer not in spec.producer_partitions
+                or not self.consumers_satisfied(spec.edge_id, spec.consumer_partitions)):
+            raise DataflowError('FENCED', 'Producer stopped without every original consumer closing')
+        if self._output_ended(spec, producer):
+            return False
+        self._output_stops.add((spec.edge_id, producer))
+        return True
+
+    def relay_output_stopped(self, spec, producer, by_partition):
+        if self.record_output_stopped(spec, producer):
+            yield from self._relay_stopped_members(spec, producer, by_partition)
+
+    @staticmethod
+    def _relay_stopped_members(spec, producer, by_partition):
+        for partition in spec.consumer_partitions:
+            target = by_partition.get(partition)
+            if target is not None:
+                yield target, {'kind': 'input_drained', 'edge_id': spec.edge_id, 'producer_partition': producer}
+
+    def parked_work_ready(self, partitions, exchanges):
+        if self.waiting_for(partitions):
+            return True
+        for spec in exchanges:
+            if not self.consumers_satisfied(spec.edge_id, spec.consumer_partitions):
+                continue
+            if any(p in partitions and not self._output_ended(spec, p) for p in spec.producer_partitions):
+                return True  # Apply the pending close to the original producer.
+            if (set(spec.consumer_partitions) & partitions
+                    and all(self._output_ended(spec, p) for p in spec.producer_partitions)):
+                return True  # Replay the stopped tail after any parked data.
+        return False
 
     def record_finite_completion(self, spec, completion, *, store):
         from demiflow.execution.exchange.dataflow_channels import seal_scope
@@ -245,8 +323,12 @@ class DeliveryExchange:
         return None
 
     def relay_edge_eoi(self, payload, spec, by_partition, *, parking):
-        if parking:
-            self.edge_eoi.add((spec.edge_id, payload['producer_partition']))
+        member = (spec.edge_id, payload['producer_partition'])
+        if member in self._output_stops:
+            raise DataflowError('FENCED', 'Producer reported EOF after its stopped tail')
+        if member in self.edge_eoi:
+            return
+        self.edge_eoi.add(member)
         for target_id in spec.consumer_partitions:
             target = by_partition.get(target_id)
             if target is not None:
@@ -264,8 +346,8 @@ class DeliveryExchange:
         for endpoint, partitions in assignments:
             self.bind_parked_consumer(endpoint, partitions)
             for edge in exchanges:
-                if (set(edge.producer_partitions) & partitions and all(
-                        (edge.edge_id, p) in self.satisfied_inputs for p in edge.consumer_partitions)):
+                if (all((edge.edge_id, p) in self.satisfied_inputs for p in edge.consumer_partitions)
+                        and any(p in partitions and not self._output_ended(edge, p) for p in edge.producer_partitions)):
                     endpoint.send_business({'kind': 'close_output', 'edge_id': edge.edge_id})
             self.return_parked_credit(endpoint, partitions)
         yield from self.redeliver_parked(by_partition)
@@ -275,3 +357,7 @@ class DeliveryExchange:
                 target = by_partition.get(partition)
                 if target is not None:
                     target.send_business({'kind': 'edge_eoi', 'edge_id': edge_id, 'producer_partition': producer})
+        for edge_id, producer in sorted(self._output_stops):
+            spec = next(x for x in exchanges if x.edge_id == edge_id)
+            for target, command in self._relay_stopped_members(spec, producer, by_partition):
+                target.send_business(command)

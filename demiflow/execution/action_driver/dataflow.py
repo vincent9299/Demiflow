@@ -1085,7 +1085,8 @@ class DataflowExecution:
         from ..storage.staging import recover_staging
         recover_staging(self._request.action, bounds=self._bounds)
         if self._durable_residency is not None:
-            self._durable_residency.committed(image, set(self._endpoints) <= self._done)
+            self._durable_residency.committed(image, set(self._endpoints) <= self._done,
+                                              residency=self._checkpoint.residency)
         else:
             self._completed_stages.update(self._phases[phase_index])
             self._phase_index += 1
@@ -1503,6 +1504,15 @@ class DataflowExecution:
                 for target, command in self._exchange.close_satisfied_outputs(spec, self._by_partition):
                     self._idle.discard(target._allocation_id)
                     target.send_business(command)
+            elif payload['scope'] == 'output_stopped':
+                spec = next((e for e in self._physical.exchanges if e.edge_id == payload.get('edge_id')), None)
+                producer = payload.get('producer_partition')
+                if (set(payload) != {'scope', 'edge_id', 'producer_partition'} or spec is None
+                        or producer not in lease.partition_ids or producer not in spec.producer_partitions):
+                    raise DataflowError('FENCED', 'Stopped output differs from the original producer')
+                for target, command in self._exchange.relay_output_stopped(spec, producer, self._by_partition):
+                    self._idle.discard(target._allocation_id)
+                    target.send_business(command)
             elif payload["scope"] == "finite":
                 from ..contracts.dataflow import ProducerCompletion
                 spec = next(x for x in self._physical.exchanges if x.edge_id == payload["edge_id"])
@@ -1717,13 +1727,16 @@ class DataflowExecution:
             if (not cursor.end_of_input and not self._terminal_stop_authorized(event, cursor.split_id)
                     and not self._source_demand_satisfied(sources[cursor.split_id].source_id)):
                 raise DataflowError('FENCED', 'Finished source lacks original downstream stop authority')
-        read_completion_frontiers(value, physical=self._physical, store=self._store, bounds=self._bounds)
+        frontiers = read_completion_frontiers(value, physical=self._physical, store=self._store, bounds=self._bounds)
+        durable_deliveries = {key: payload for doc in frontiers.values()
+                              for key, payload in doc['durable_deliveries'].items()}
         hold = identity(['driver-work-completion-v1', value.run_id, value.action_id,
                          value.allocation_id, value.boot_id, value.work_id, value.assignment_epoch])
         receipt = self._store.retain_closure(ref, owner=hold)
         if receipt.present is not True or receipt.charged_bytes != 0:
             raise DataflowError('UNKNOWN_EFFECT', 'Driver has not fully adopted work completion material')
         self._pending_completions[work.work_id] = dict(ref=ref, completion=value, owner=hold,
+            durable_deliveries=durable_deliveries,
             accepted=False, released=False, committed=False, hold_released=False)
         self._idle.add(event.allocation_id)
         if (self._cut is not None and work.work_id in (self._cut.work_specs or {})
@@ -1941,6 +1954,15 @@ class DataflowExecution:
             if item is not None and item['ref'] == ref:
                 item['committed'] = True
                 self._release_completed_hold(item)
+        if durable is not None and not self._publication_stopping:
+            parked = self._checkpoint.residency['deliveries']
+            for work_id in self._phase_work_assignments:
+                item = self._pending_completions.get(work_id)
+                if item is not None and not item['released'] and item['durable_deliveries']:
+                    self._exchange.transfer_parked_custody(image=image, deliveries=parked,
+                        producer=self._endpoints[item['completion'].allocation_id],
+                        completion=item['completion'],
+                        frontier=item['durable_deliveries'])
         if (set(self._endpoints) <= self._completed_allocations()
                 and any(not item['released'] for key, item in self._pending_completions.items()
                         if key in self._phase_work_assignments)):
@@ -1985,7 +2007,7 @@ class DataflowExecution:
             elif not all_workers <= self._done and durable.can_drain_in_place():
                 # The same admitted owners can finish against their sealed
                 # inputs. ACK the real cut and keep their live output iterators.
-                durable.committed(image, False)
+                durable.committed(image, False, residency=self._checkpoint.residency)
                 self._continue_after_cut()
             else:
                 self._retire_phase(image)
