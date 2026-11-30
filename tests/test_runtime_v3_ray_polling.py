@@ -36,6 +36,7 @@ def endpoint(monkeypatch):
     monkeypatch.setattr(hosts, 'GetTimeoutError', TimeoutError, raising=False)
     ep = hosts.RayHostEndpoint.__new__(hosts.RayHostEndpoint)
     ep._pending_pull, ep._pull_limit, ep._pull_started = None, 0, 0.0
+    ep._pending_work_send = None
     ep._events, ep._allocation_id = deque(), 'owned'
     ep._services = NS(bounds=NS(max_pending_events=4), policy=NS(control_timeout_ms=1000),
                       journal_service=NS(poll_worker_replies=lambda **options: ()))
@@ -57,6 +58,29 @@ def test_empty_pending_polls_keep_one_read_without_blocking_get(endpoint):
     endpoint.ref.value, endpoint.ref.ready = ('first', 'second'), True
     assert ep.poll(max_events=4, deadline_ms=100) == ('first', 'second')
     assert ep._pending_pull is None and endpoint.calls == [4]
+
+
+def test_work_dispatch_does_not_block_the_original_ray_event_pump(endpoint):
+    ep = endpoint.endpoint
+    work_send = type(endpoint.ref)(None)
+    sent = []
+
+    def receive(command):
+        sent.append(command)
+        return work_send
+
+    endpoint.actor.receive = NS(remote=receive)
+    command = {'kind': 'assign_work'}
+    ep._send_business_frames(((command, b''),), batch=True)
+    ep._send_business_frames(((command, b''),), batch=True)
+    assert sent == [command]
+    assert ep.poll(max_events=4, deadline_ms=100) == ()
+    endpoint.ref.value, endpoint.ref.ready = ('other worker event',), True
+    assert ep.poll(max_events=4, deadline_ms=100) == ('other worker event',)
+    assert ep._pending_work_send[0] is work_send
+    work_send.ready = True
+    assert ep.poll(max_events=4, deadline_ms=100) == ('other worker event',)
+    assert ep._pending_work_send is None
 
 
 def test_smaller_pull_window_keeps_already_owned_remainder_in_order(endpoint):

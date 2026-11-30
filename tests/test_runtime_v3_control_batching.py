@@ -159,7 +159,12 @@ def test_large_frame_uses_one_bounded_pending_buffer_and_delivers_without_waitin
 
 def test_business_scope_flushes_on_end_exception_and_before_control():
     capture = Capture(); endpoint = _endpoint(capture)
-    commands = [{'kind': 'ack', 'delivery_id': str(i)} for i in range(12)]
+    endpoint._work_binding = ('b' * 64, 2)
+    endpoint._work_started = True
+    commands = [{'kind': 'ack', 'delivery_id': str(i), 'work_id': 'a' * 64, 'assignment_epoch': 1}
+                for i in range(12)]
+    with pytest.raises(DataflowError, match='original logical owner'):
+        endpoint.send_business({'kind': 'ack', 'delivery_id': 'missing-owner'})
     with endpoint.batch_business():
         for command in commands:
             endpoint.send_business(command)
@@ -190,7 +195,8 @@ def test_unknown_send_is_propagated_and_never_automatically_retried():
     socket = Lost(); endpoint = _endpoint(socket)
     with pytest.raises(OSError, match='unknown'):
         with endpoint.batch_business():
-            endpoint.send_business({'kind': 'ack', 'delivery_id': 'one'})
+            endpoint.send_business({'kind': 'ack', 'delivery_id': 'one',
+                                    'work_id': 'a' * 64, 'assignment_epoch': 1})
     assert socket.calls == 1 and endpoint._business_batch is None
 
 

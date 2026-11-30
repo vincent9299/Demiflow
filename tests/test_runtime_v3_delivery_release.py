@@ -83,3 +83,21 @@ def test_process_workers_confirm_peer_release_through_the_action_driver(tmp_path
         assert sorted(row['id'] for row in rows) == list(range(32))
         assert all(fact['status'] == 'acked' for fact in run.journal.execution_commits('action-1'))
     assert seen and len(seen) == len(set(seen))
+
+
+def test_local_process_cannot_dispatch_without_the_original_authenticated_worker_birth(tmp_path, monkeypatch):
+    from demiflow.execution.hosts.endpoints import DataflowLocalConnector
+
+    confirmed = []
+    def suppress_authentication(connector, provider, scope_id, allocation_id, boot_id, observation):
+        assert observation['boot_id'] is None
+        assert provider.owns_running_process(scope_id, allocation_id, observation)
+        assert not provider.owns_running_process(scope_id, allocation_id, {
+            **observation, 'provider_uid': 'different-managed-child'})
+        confirmed.append((allocation_id, boot_id))
+
+    monkeypatch.setattr(DataflowLocalConnector, 'confirm_worker_birth', suppress_authentication)
+    with pytest.raises(DataflowError, match='no current running physical allocation'), RunContext.start(
+            tmp_path / 'run'), data.local_execution(workers=1, partitions=1, worker_mode='process'):
+        data.range(1).map(lambda row: row).take_all(max_rows=1, max_bytes=64 << 10)
+    assert len(confirmed) == 1
