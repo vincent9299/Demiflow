@@ -193,6 +193,20 @@ class _EndpointBase:
                 "controller_epoch": run.attempt, "authority_ref": self._grant["grant_id"],
                 "allocation_id": self._allocation_id, "boot_id": self._boot_id, "payload": payload}
 
+    def _activate_assignment(self, assignment, grant, manifest_ref):
+        from demiflow.execution.contracts.worker import make_worker_control_assignment
+
+        control = make_worker_control_assignment(assignment, grant=grant, manifest_ref=manifest_ref,
+                                                 ready_deadline_ms=60000)
+        self._send_k3("VerifyArtifactAndCapabilities",
+                      {"artifact_manifest_ref": manifest_ref, "required_capabilities": ["cpu-map", "stream"]})
+        self._send_k3("Restore", {"assignment_ref": assignment.action_id,
+                                  "restore_point": control["restore_point"], "state_refs": []})
+        self._send_k3("Activate", {"grant_ref": grant["grant_id"], "controller_epoch": assignment.attempt,
+                                   "operation_id": uuid.uuid4().hex})
+        self._send_k3("Assign", {"assignment": control})
+        self._activated = True
+
     @contextmanager
     def batch_business(self):
         if self._business_batch is not None:
@@ -216,13 +230,7 @@ class _EndpointBase:
         # original execution failure/recovery path owns that outcome.
         self._business_batch = []
         self._business_bytes = 0
-        if hasattr(self, "_sock"):
-            from demiflow.execution.hosts.worker_bootstrap import _send_encoded_messages
-            _send_encoded_messages(self._sock, (raw for _, raw in pending))
-        else:
-            actor = self._connector._actor(self._allocation_id)
-            ray.get(actor.receive_many.remote(tuple(command for command, _ in pending)),
-                    timeout=self._services.policy.control_timeout_ms / 1000)
+        self._send_business_frames(pending, batch=True)
 
     def _activity_command(self, command):
         # This is a live, per-boot control watermark, never a data identity or
@@ -237,17 +245,13 @@ class _EndpointBase:
         return dict(command, activity_generation=generation)
 
     def send_business(self, command):
-        from demiflow.execution.hosts.worker_bootstrap import _send_encoded_messages, _MAX_CONTROL_BYTES, _CONTROL_BATCH_EVENTS
+        from demiflow.execution.hosts.worker_bootstrap import _MAX_CONTROL_BYTES, _CONTROL_BATCH_EVENTS
         from demiflow.execution.contracts.recovery_contract import document
         command = self._activity_command(command)
         raw = document({"type": "dataflow_command", "command": command})
         if getattr(self, '_business_batch', None) is None:
             self._activity_generation = command.get('activity_generation', getattr(self, '_activity_generation', 0))
-            if hasattr(self, '_sock'):
-                _send_encoded_messages(self._sock, (raw,))
-            else:
-                ray.get(self._connector._actor(self._allocation_id).receive.remote(command),
-                        timeout=self._services.policy.control_timeout_ms / 1000)
+            self._send_business_frames(((command, raw),), batch=False)
             return
         size = len(raw) + 4
         if (self._business_batch and self._business_bytes + size > _MAX_CONTROL_BYTES
@@ -345,15 +349,24 @@ class LocalHostEndpoint(_EndpointBase):
         self._sock = None
         self._argv = (sys.executable, "-B", "-m", 'demiflow.execution.hosts.worker_bootstrap')
 
-    def activate(self, assignment: "WorkerAssignment") -> None:
-
+    def _open_process_control(self):
         from demiflow.execution.hosts.worker_bootstrap import ControlFrameReader
-        from demiflow.execution.contracts.worker import make_worker_control_assignment
+
+        self._sock = self._connector.driver_socks[self._allocation_id]
+        timeout = self._services.policy.control_timeout_ms / 1000
+        self._sock.settimeout(timeout)
+        self._control_reader = ControlFrameReader(self._sock, timeout_s=timeout)
+
+    def _send_business_frames(self, frames, *, batch):
+        from demiflow.execution.hosts.worker_bootstrap import _send_encoded_messages
+
+        _send_encoded_messages(self._sock, (raw for _, raw in frames))
+
+    def activate(self, assignment: "WorkerAssignment") -> None:
         if self._assignment != assignment:
             raise DataflowError("FENCED", "worker assignment was not staged before allocation")
         _, grant, manifest_ref = self._build_launch(assignment)
-        self._sock = self._connector.driver_socks[self._allocation_id]
-        self._sock.settimeout(self._services.policy.control_timeout_ms / 1000.0)
+        self._open_process_control()
         run = self._services.action.context
         self._model = WorkerProtocolModel(
             scope_id=self._scope_id, run_id=run.ref.run_id, allocation_id=self._allocation_id,
@@ -361,18 +374,7 @@ class LocalHostEndpoint(_EndpointBase):
             capabilities=["cpu-map", "stream"])
         register = self._receive_registration()
         self._model.handle(register, now_ms=int(time.time() * 1000))
-        self._control_reader = ControlFrameReader(self._sock,
-            timeout_s=self._services.policy.control_timeout_ms / 1000)
-        control = make_worker_control_assignment(assignment, grant=grant, manifest_ref=manifest_ref,
-                                                 ready_deadline_ms=60000)
-        self._send_k3("VerifyArtifactAndCapabilities",
-                      {"artifact_manifest_ref": manifest_ref, "required_capabilities": ["cpu-map", "stream"]})
-        self._send_k3("Restore", {"assignment_ref": assignment.action_id,
-                                  "restore_point": control["restore_point"], "state_refs": []})
-        self._send_k3("Activate", {"grant_ref": grant["grant_id"], "controller_epoch": run.attempt,
-                                   "operation_id": uuid.uuid4().hex})
-        self._send_k3("Assign", {"assignment": control})
-        self._activated = True
+        self._activate_assignment(assignment, grant, manifest_ref)
 
     def _receive_registration(self):
         from demiflow.execution.hosts.worker_bootstrap import recv_message
@@ -401,7 +403,7 @@ class LocalHostEndpoint(_EndpointBase):
                                 context=context)
         return register
 
-    def _read_control(self, *, max_messages):
+    def _read_control(self, *, max_messages, deadline):
         try:
             return self._control_reader.read_ready(max_messages=max_messages)
         except (ConnectionResetError, ConnectionAbortedError) as exc:
@@ -411,18 +413,27 @@ class LocalHostEndpoint(_EndpointBase):
             # Framing, JSON, budget and timeout errors remain their own errors.
             raise DataflowError("UNKNOWN_EFFECT", "worker control connection terminated before confirmation") from exc
 
-    def _send_k3(self, kind: str, payload: dict) -> dict:
+    def _write_process_control(self, message, *, deadline):
         from demiflow.execution.hosts.worker_bootstrap import send_message
+
+        send_message(self._sock, message)
+
+    def _wait_for_process_control(self, remaining):
+        import select
+
+        select.select([self._sock], [], [], min(.05, remaining))
+
+    def _send_k3(self, kind: str, payload: dict) -> dict:
         self.flush_business()
         envelope = self._k3_envelope(kind, payload)
-        send_message(self._sock, envelope)
         deadline = time.monotonic() + self._services.policy.control_timeout_ms / 1000
+        self._write_process_control(envelope, deadline=deadline)
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise DataflowError("DEADLINE_EXCEEDED", "Local worker control command timed out")
             self._deliver_pending_journal_replies()
-            messages = self._read_control(max_messages=self._services.bounds.max_pending_events)
+            messages = self._read_control(max_messages=self._services.bounds.max_pending_events, deadline=deadline)
             if messages is None:
                 raise DataflowError("UNKNOWN_EFFECT", "local worker closed before responding")
             response = None
@@ -443,15 +454,15 @@ class LocalHostEndpoint(_EndpointBase):
                     self._cleanup_completed = True
                 return response["receipt"]
             if not messages:
-                import select
-                select.select([self._sock], [], [], min(.05, remaining))
+                self._wait_for_process_control(remaining)
 
     def poll(self, *, max_events: int, deadline_ms: int):
         events = []
         while self._events and len(events) < max_events:
             events.append(self._events.popleft())
         if len(events) < max_events:
-            frames = self._read_control(max_messages=max_events - len(events))
+            frames = self._read_control(max_messages=max_events - len(events),
+                                        deadline=time.monotonic() + deadline_ms / 1000)
             if frames is None:
                 raise DataflowError("UNKNOWN_EFFECT", "worker connection closed during execution")
             for frame in frames:
@@ -466,6 +477,69 @@ class LocalHostEndpoint(_EndpointBase):
         self._connector.deliver_control_reply(self._allocation_id, reply)
 
 
+class NativeHostEndpoint(LocalHostEndpoint):
+    """Use the same process Worker through an authenticated host session."""
+
+    def prepare(self, assignment: "WorkerAssignment", *, recovery_image=None) -> None:
+        self._connector.offer_lease(self._lease)
+        super().prepare(assignment, recovery_image=recovery_image)
+
+    def _open_process_control(self):
+        # The remote host owns the already staged socketpair and its reader.
+        if self._scope_id is None:
+            raise DataflowError('FENCED', 'native worker control has no admitted scope')
+
+    def _operation_deadline(self):
+        return time.monotonic() + self._services.policy.control_timeout_ms / 1000
+
+    def _receive_registration(self):
+        deadline = self._operation_deadline()
+        while time.monotonic() < deadline:
+            frames = self._read_control(max_messages=1, deadline=deadline)
+            if frames is None:
+                raise DataflowError('UNKNOWN_EFFECT', 'native worker closed before registration')
+            if frames:
+                register = frames[0]
+                if register.get('kind') != 'Register':
+                    raise DataflowError('INTERNAL_PROTOCOL', 'native worker control must begin with registration')
+                return register
+            self._wait_for_process_control(max(0, deadline - time.monotonic()))
+        raise DataflowError('DEADLINE_EXCEEDED', 'native worker registration exceeded its deadline')
+
+    def _read_control(self, *, max_messages, deadline):
+        from demiflow.execution.hosts.worker_bootstrap import _CONTROL_BATCH_EVENTS
+
+        messages = []
+        for _ in range(min(max_messages, _CONTROL_BATCH_EVENTS)):
+            # Leave partially read messages with the remote socket reader.
+            # A received prefix remains owned by this endpoint.
+            if time.monotonic() >= deadline:
+                break
+            result = self._connector.pull(self._allocation_id, deadline=deadline)
+            if result['status'] == 'empty':
+                break
+            if result['status'] == 'eof':
+                return messages or None
+            messages.append(result['message'])
+        return messages
+
+    def _write_process_control(self, message, *, deadline):
+        self._connector.send(self._allocation_id, message, deadline=deadline)
+
+    def _wait_for_process_control(self, remaining):
+        time.sleep(min(.01, max(0, remaining)))
+
+    def _send_business_frames(self, frames, *, batch):
+        deadline = self._operation_deadline()
+        for command, _ in frames:
+            self._write_process_control({'type': 'dataflow_command', 'command': command}, deadline=deadline)
+
+    def deliver_reply(self, reply: "ControlReply") -> None:
+        self.flush_business()
+        message = _reply_frame(reply, bounds=self._assignment.bounds)
+        self._write_process_control(message, deadline=self._operation_deadline())
+
+
 def make_host_endpoint(lease: "WorkerLease", *, services: "DriverServices"):
     host = next((h for h in services.hosts if h.host_id == lease.host_id), None)
     if host is None:
@@ -475,6 +549,8 @@ def make_host_endpoint(lease: "WorkerLease", *, services: "DriverServices"):
             from demiflow.execution.hosts.thread import ThreadHostEndpoint
             return ThreadHostEndpoint(lease, services=services)
         return LocalHostEndpoint(lease, services=services)
+    if host.provider == "native_remote":
+        return NativeHostEndpoint(lease, services=services)
     if host.provider == "ray_core":
         if not _RAY_AVAILABLE:
             raise DataflowError("UNSUPPORTED_CAPABILITY", "Ray Core provider requires the ray package")
@@ -610,6 +686,14 @@ class RayHostEndpoint(_EndpointBase):
             raise DataflowError('INVALID_CONTRACT', 'Ray mailbox exceeded its requested event credit')
         return tuple(events)
 
+    def _send_business_frames(self, frames, *, batch):
+        actor = self._connector._actor(self._allocation_id)
+        if batch:
+            pending = actor.receive_many.remote(tuple(command for command, _ in frames))
+        else:
+            pending = actor.receive.remote(frames[0][0])
+        ray.get(pending, timeout=self._services.policy.control_timeout_ms / 1000)
+
     def prepare(self, assignment: "WorkerAssignment", *, recovery_image=None) -> None:
         if self._assignment is None:
             from demiflow.execution.hosts.environment import allocation_environment
@@ -623,7 +707,6 @@ class RayHostEndpoint(_EndpointBase):
             raise
 
     def activate(self, assignment: "WorkerAssignment") -> None:
-        from demiflow.execution.contracts.worker import make_worker_control_assignment
         if self._assignment != assignment:
             raise DataflowError("FENCED", "worker assignment was not staged before allocation")
         binding = self._services.resources.state.read_allocation_identity(self._scope_id, self._allocation_id)
@@ -638,17 +721,7 @@ class RayHostEndpoint(_EndpointBase):
             'memory_bytes': effective['memory_bytes'],
             'resource_directory': str(self._services.action.context.directory / 'worker-cache' / self._allocation_id)}
         _, grant, manifest_ref = self._build_launch(assignment)
-        control = make_worker_control_assignment(assignment, grant=grant, manifest_ref=manifest_ref,
-                                                 ready_deadline_ms=60000)
-        run = self._services.action.context
-        self._send_k3("VerifyArtifactAndCapabilities",
-                      {"artifact_manifest_ref": manifest_ref, "required_capabilities": ["cpu-map", "stream"]})
-        self._send_k3("Restore", {"assignment_ref": assignment.action_id,
-                                  "restore_point": control["restore_point"], "state_refs": []})
-        self._send_k3("Activate", {"grant_ref": grant["grant_id"], "controller_epoch": run.attempt,
-                                   "operation_id": uuid.uuid4().hex})
-        self._send_k3("Assign", {"assignment": control})
-        self._activated = True
+        self._activate_assignment(assignment, grant, manifest_ref)
 
     def _send_k3(self, kind: str, payload: dict) -> dict:
         self.flush_business()

@@ -12,7 +12,7 @@ import re
 from typing import Mapping
 from demiflow.resources.contracts import ResourceProfile
 
-from demiflow.execution.contracts.dataflow import Bounds, RuntimePolicy
+from demiflow.execution.contracts.dataflow import Bounds, RuntimePolicy, WORKER_PROVIDERS
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.dataflow import BATCH_TARGET_BYTES, MAX_NATIVE_ROW_BYTES
 
@@ -95,7 +95,6 @@ def execution_limits(values=None):
 
 RUNTIME_POLICY_VERSION = "demiflow.runtime_policy.v3"
 
-_PROVIDERS = frozenset({"local", "ray_core"})
 _DURABILITY = frozenset({"ephemeral", "durable"})
 _RECOVERY = frozenset({"checkpoint", "final_commit", "delivery_only", "attempt_only"})
 
@@ -164,8 +163,8 @@ def resolve_runtime_policy(
     provider: str,
     explicit_limits: tuple[str, ...] = (),
 ) -> tuple[RuntimePolicy, Bounds]:
-    if provider not in _PROVIDERS:
-        raise _reject("provider must be local or ray_core", field="provider")
+    if provider not in WORKER_PROVIDERS:
+        raise _reject("unknown Worker provider", field="provider")
     if not isinstance(options, Mapping):
         raise _reject("options must be a mapping")
     if not isinstance(limits, Mapping):
@@ -415,7 +414,7 @@ PREFLIGHT_BOUNDS = Bounds(
 
 def explain_policy(provider, options, *, action_kinds):
     """Validate explain declarations without source I/O or runtime admission."""
-    if provider not in ("local", "ray_core"):
+    if provider not in WORKER_PROVIDERS:
         raise DataflowError("INVALID_CONTRACT", "unknown provider: " + str(provider))
     metadata_fields = {'action_kind', 'terminal_category', 'terminal_native_options',
                        'source_parallelism_cap', 'terminal_parallelism_cap'}

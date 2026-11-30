@@ -26,7 +26,7 @@ def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: 
             from demiflow.execution.seal.plan import load_dataflow
             _, physical, _ = load_dataflow(run.directory, action.action_id, store=store, bounds=bounds)
             policy = replace(policy, worker_mode=physical.policy.worker_mode)
-        resources, job_resources, job_gpu = driver_resources(action, policy)
+        resources, job_resources, job_gpu = driver_resources(action, policy, store=store, bounds=bounds)
         hosts = driver_hosts(action, policy, store, bounds, provider=resources.provider)
         journal_service = DriverJournalService(action, store=store, bounds=bounds)
         return DriverServices(action=action, journal_service=journal_service, store=store,
@@ -45,6 +45,8 @@ def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: 
 def resolve_action_runtime(request):
     """Intersect the frozen action settings with the run and per-action ceilings."""
     execution = request.execution
+    if request.provider == 'native_remote' and execution.worker_mode_explicit and execution.worker_mode == 'thread':
+        raise DataflowError("UNSUPPORTED_CAPABILITY", "Native multi-host execution requires managed processes")
     options = {}
     if execution.workers is not None:
         options['max_active_workers'] = execution.workers
