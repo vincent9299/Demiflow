@@ -196,3 +196,102 @@ def test_failed_next_batch_retains_original_prefix_without_recalculation(tmp_pat
     assert lines.read_bytes() == before
     assert lance.dataset(uri).version == 1 + int(competing_write)
     assert [fact['status'] for fact in _commit_scopes(run)] == ['acked', 'prepared']
+
+
+@pytest.mark.parametrize('damage_receipt', [False, True])
+def test_cold_resume_keeps_an_acknowledged_finished_write_while_other_work_continues(
+        tmp_path, monkeypatch, damage_receipt):
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
+    from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.execution.outputs.lance_sink import _BatchSink
+    from test_runtime_v3_public_budgets import _require_separate_stages
+
+    class Interrupted(Exception):
+        pass
+
+    _require_separate_stages(monkeypatch)
+    uri = str(tmp_path / 'table.lance')
+    target = LanceWriteSpec(uri, mode='create', schema=_SCHEMA)
+    scope = dict(workers=10, worker_mode='thread', batch_rows=2, memory_bytes=512 * 1024**2)
+    first = []
+    accepted = DataflowExecution._accept_work_completion
+    finished = DataflowExecution._finish_publication
+    prepares = DataflowExecution._prepare_launch
+
+    def pipeline():
+        return data.range(6).write(target, mode='create', commit_scope='batch').map(
+            _check_batch, fn_kwargs={'uri': uri}, execution='inline')
+
+    def write_occurrence(execution):
+        return next(node.occurrence_id for node in execution._graph.nodes if node.kernel.kind == 'WriteOp')
+
+    def write_stage(execution):
+        occurrence = write_occurrence(execution)
+        return next(stage for stage in execution._physical.stages if occurrence in stage.occurrences)
+
+    def observe_completion(execution, event):
+        accepted(execution, event)
+        stage = write_stage(execution)
+        member = execution._pending_completions[event.work_id]['completion']
+        if member.stage_id == stage.stage_id:
+            execution.request_checkpoint()
+
+    def interrupt_after_write(execution, image):
+        stage = write_stage(execution)
+        work_id = compute_whole_work_id(execution._action.action_id,
+            execution._physical.plan_revision, stage.stage_id, stage.partitions[0])
+        whole_count = sum(len(item.partitions) for item in execution._physical.stages)
+        if work_id in image.completed_work and len(image.completed_work) < whole_count and not image.cut.final:
+            first.append(image)
+            raise Interrupted
+        return finished(execution, image)
+
+    with pytest.raises(Interrupted), RunContext.start(tmp_path / 'run',
+            limits={'memory_bytes': scope['memory_bytes'], 'checkpoint_interval_ms': 60000, 'timeout_s': 45}) as run, \
+            data.local_execution(**scope):
+        ref = run.ref
+        with monkeypatch.context() as patch:
+            patch.setattr(DataflowExecution, '_accept_work_completion', observe_completion)
+            patch.setattr(DataflowExecution, '_finish_publication', interrupt_after_write)
+            pipeline().take_all(max_rows=128, max_bytes=256 * 1024)
+    original = _commit_scopes(run)
+    assert len(first) == 1
+    assert lance.dataset(uri).version == 3
+
+    def verify_launch(execution, lease, stage):
+        assert stage.stage_id != write_stage(execution).stage_id
+        return prepares(execution, lease, stage)
+
+    def no_write(*args, **kwargs):
+        pytest.fail('An already confirmed Write must not prepare or publish a second time')
+
+    if damage_receipt:
+        import json
+        fact = original[0]
+        marker = tmp_path / 'run' / 'materializations' / fact['action_id'] / 'lance' / (
+                fact['commit_id'] + '.receipt.json')
+        saved = json.loads(marker.read_bytes())
+        saved['data']['input_rows'] += 1
+        marker.write_text(json.dumps(saved))
+        with pytest.raises(DataflowError) as corrupt, RunContext.resume(ref) as run, data.local_execution(**scope):
+            with monkeypatch.context() as patch:
+                patch.setattr(DataflowExecution, '_prepare_launch', no_write)
+                patch.setattr(_BatchSink, 'prepare', no_write)
+                patch.setattr(_BatchSink, 'commit', no_write)
+                pipeline().take_all(max_rows=128, max_bytes=256 * 1024)
+        assert corrupt.value.code == 'CORRUPT_ARTIFACT'
+        assert _commit_scopes(run) == original and lance.dataset(uri).version == 3
+        return
+
+    with RunContext.resume(ref) as run, data.local_execution(**scope):
+        old = _commit_scopes(run)
+        assert old == original and len(old) == 4 and _receipt(old[-1])['no_effect']['reason'] == 'finish'
+        with monkeypatch.context() as patch:
+            patch.setattr(DataflowExecution, '_prepare_launch', verify_launch)
+            patch.setattr(_BatchSink, 'prepare', no_write)
+            patch.setattr(_BatchSink, 'commit', no_write)
+            rows = pipeline().take_all(max_rows=128, max_bytes=256 * 1024)
+        assert [row['id'] for row in rows] == list(range(6))
+        assert _commit_scopes(run) == old
+    assert lance.dataset(uri).version == 3

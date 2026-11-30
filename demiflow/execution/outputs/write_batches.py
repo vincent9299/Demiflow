@@ -1,9 +1,10 @@
 """Ordered graph write batches using the original journal and target CAS."""
 from dataclasses import asdict, replace
+import hashlib
 
 from demiflow.execution.contracts.dataflow import ArtifactRef, NativeJournalReply
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-from demiflow.execution.contracts.recovery_contract import SourcePosition, UnresolvedCommit, document, identity
+from demiflow.execution.contracts.recovery_contract import RecoveryContractError, SourcePosition, UnresolvedCommit, document, identity
 from demiflow.execution.storage.segments import MATERIAL_RECORDS_MEDIA, RECORDS_MEDIA
 
 BATCH_SCHEMA = 'demiflow.write-batch.v1'
@@ -59,12 +60,7 @@ class GraphWriteBatches:
         if ref.media_type != 'application/json' or ref.size_bytes > 2048:
             raise DataflowError('INVALID_CONTRACT', 'Invalid original write batch manifest reference')
         batch = json.loads(b''.join(self.store.read(ref, max_bytes=2048)))
-        if (type(batch) is not dict or set(batch) != _FIELDS or batch['schema'] != BATCH_SCHEMA
-                or type(batch['finish']) is not bool or type(batch['rows']) is not int
-                or not 0 <= batch['rows'] <= self.node.kernel.configuration['batch_size']
-                or batch['finish'] != (batch['rows'] == 0)
-                or batch['finish'] != (batch['data_ref'] is None)):
-            raise DataflowError('INVALID_CONTRACT', 'Write batch manifest differs from its closed scope')
+        self._check_batch(batch)
         if batch['finish']:
             if not set(self.edge.producer_partitions) <= self.producer_eoi:
                 raise DataflowError('FENCED', 'Batch finish requires the original input EOI')
@@ -72,25 +68,41 @@ class GraphWriteBatches:
             self._verify_members(body, batch)
         return batch
 
-    def _verify_members(self, body, batch):
+    def _check_batch(self, batch):
+        if (type(batch) is not dict or set(batch) != _FIELDS or batch['schema'] != BATCH_SCHEMA
+                or type(batch['finish']) is not bool or type(batch['rows']) is not int
+                or not 0 <= batch['rows'] <= self.node.kernel.configuration['batch_size']
+                or batch['finish'] != (batch['rows'] == 0)
+                or batch['finish'] != (batch['data_ref'] is None)):
+            raise DataflowError('INVALID_CONTRACT', 'Write batch manifest differs from its closed scope')
+
+    def _bound_members(self, body, batch):
         from demiflow.execution.contracts.dataflow_kinds import NATIVE_BATCH_SCHEMA
+
+        key = identity([NATIVE_BATCH_SCHEMA, self.action.action_id, self.node.occurrence_id,
+                        body['partition'], body['ordinal']])
+        binding = self.run.journal.source_binding(key)
+        if (type(binding) is not dict or binding.get('schema') != NATIVE_BATCH_SCHEMA
+                or binding.get('action') != self.action.action_id or binding.get('node') != self.node.occurrence_id
+                or binding.get('partition') != body['partition'] or binding.get('ordinal') != body['ordinal']
+                or type(binding.get('members')) is not list or len(binding['members']) != batch['rows']):
+            raise DataflowError('FENCED', 'Write batch has no original fixed membership')
+        return binding['members']
+
+    def _verify_members(self, body, batch):
         from demiflow.execution.contracts.record_codec import decode_document, decode_frame, line_limit, read_chunk_bytes
         from demiflow.execution.kernels.batch_membership import member
         from demiflow.execution.storage.gc import validate_material_closure
         from demiflow.execution.storage.streams import frame_stream
 
-        key = identity([NATIVE_BATCH_SCHEMA, self.action.action_id, self.node.occurrence_id,
-                        body['partition'], body['ordinal']])
-        binding = self.run.journal.source_binding(key)
-        if binding is None or binding['schema'] != NATIVE_BATCH_SCHEMA or len(binding['members']) != batch['rows']:
-            raise DataflowError('FENCED', 'Write batch has no original fixed membership')
+        members = self._bound_members(body, batch)
         ref = ArtifactRef(**batch['data_ref'])
         if ref.media_type not in (RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA) or ref.size_bytes > self.bounds.max_batch_bytes:
             raise DataflowError('INVALID_CONTRACT', 'Write batch data escaped its sealed batch byte limit')
         chunks = self.store.read(ref, max_bytes=self.bounds.max_batch_bytes, chunk_bytes=read_chunk_bytes(self.bounds))
         stream = frame_stream(chunks, self.bounds)
         try:
-            for expected in binding['members']:
+            for expected in members:
                 self.run.check_stop()
                 line = stream.readline(line_limit(self.bounds))
                 raw, item = decode_frame(line, self.bounds, retained=stream.buffered_bytes)
@@ -198,19 +210,87 @@ class GraphWriteBatches:
             raise UnresolvedCommit('Original batch write has no ACKed scope')
         return NativeJournalReply(operation, {'status': 'acked', 'receipt': fact['receipts'][sink_id]}, None)
 
+    def _verify_finished_scope(self, scope, declaration, fact, *, work_id, partition, previous):
+        from .write_operator import _FIELDS as write_fields, _invocation, write_scope_id
+        from demiflow.execution.checkpoint.commit import CommitCoordinator
+        from demiflow.execution.seal.program_identity import describe
+
+        occurrence = self.node.occurrence_id
+        body = declaration['request']
+        ordinal = body['ordinal']
+        batch = declaration['batch']
+        self._check_batch(batch)
+        raw = document(batch, self.bounds.max_control_bytes)
+        manifest = ArtifactRef(**body['manifest'])
+        if (set(body) != write_fields or type(ordinal) is not int
+                or body['schema'] != declaration['schema'] or body['scope'] != 'batch'
+                or body['eoi'] is not False or body['work_id'] != work_id or body['partition'] != partition
+                or body['invocation'] != _invocation(occurrence, work_id, ordinal)
+                or manifest.media_type != 'application/json' or manifest.size_bytes != len(raw)
+                or manifest.digest != hashlib.sha256(raw).hexdigest() or manifest.key != manifest.digest
+                or scope != write_scope_id(self.action.action_id, occurrence, work_id, ordinal)
+                or fact['action_id'] != scope or fact['sequence'] != 1
+                or fact['intent']['position'] != SourcePosition(work_id, ordinal + 1).to_dict()
+                or declaration['sink_id'] != occurrence
+                or declaration['previous_scope'] != (None if previous is None else list(previous[:2]))):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Completed write scope differs from the original fixed batch')
+        no_effect = reference = None
+        target = self.target
+        version = target.expected_version if previous is None else previous[2]
+        if batch['finish'] and (previous is not None or target.mode == 'append'):
+            reference = dict(uri=target.uri, version=version)
+            no_effect = dict(reason='finish', previous_scope_key=None if previous is None else previous[0],
+                previous_commit_id=None if previous is None else previous[1],
+                previous_sink_id=None if previous is None else occurrence)
+        elif previous is not None:
+            target = replace(target, mode='append', expected_version=version)
+        if (declaration['target'] != describe(target) or declaration['no_effect'] != no_effect
+                or declaration['reference'] != reference or declaration['write_options'] !=
+                dict(mode=target.mode, commit_scope='batch', request_policy=None)):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Completed batch target differs from its sealed CAS chain')
+        if not batch['finish']:
+            self._bound_members(body, batch)
+        action, sink = self._adapter(declaration, scope)
+        try:
+            verified = CommitCoordinator(action).inspect_completed(fact, {occurrence: sink})
+        except UnresolvedCommit as exc:
+            raise DataflowError('UNKNOWN_EFFECT', 'Cannot establish original confirmed batch write') from exc
+        except (OSError, ValueError, RecoveryContractError) as exc:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Confirmed batch write receipt differs') from exc
+        native = verified['receipts'][occurrence]['data']['native']
+        if no_effect is None:
+            if (native is None or native['data']['input_rows'] != batch['rows']
+                    or type(native['data']['committed_version']) is not int):
+                raise DataflowError('CORRUPT_ARTIFACT', 'Original target receipt differs from fixed batch row count')
+            version = native['data']['committed_version']
+        return scope, fact['commit_id'], version
+
     def verify_recovery(self, image):
         """Admit only the parent cut which proves the original emitted batch prefix."""
         from .write_operator import WRITE_SCHEMA
         from demiflow.execution.checkpoint.commit import CommitCoordinator
         from demiflow.execution.contracts import state_codec
-        from demiflow.execution.contracts.dataflow_codec import compute_participant_id
+        from demiflow.execution.contracts.dataflow import RECOVERY_IMAGE_SCHEMA
+        from demiflow.execution.contracts.dataflow_codec import compute_participant_id, compute_whole_work_id
         from demiflow.execution.journal.dataflow_stage_facts import stream_scopes
         from demiflow.execution.storage.streams import read_kernel_image
 
         if not self.action.replaying or image is not None and image.cut.final:
             return
         occurrence = self.node.occurrence_id
+        partition, = self.stage.partitions
+        participant = compute_participant_id(self.stage.stage_id, partition)
+        work_id = compute_whole_work_id(self.action.action_id, self.service.execution._physical.plan_revision,
+                                        self.stage.stage_id, partition)
+        completion = image.completed_work.get(work_id) if image is not None else None
+        if completion is not None and (
+                image.schema != RECOVERY_IMAGE_SCHEMA or not self.service.execution._checkpoint.is_latest_image(image)
+                or not any(c.participant_id == participant and c.work_id == work_id
+                           and c.completion_ref == completion for c in image.contributions)):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Completed write lacks its original ACKed work proof')
         highest = -1
+        finished = False
+        previous = None
         for scope, declaration in stream_scopes(self.run.journal, self.run.fence, self.action.action_id,
                 occurrence, max_commits=self.run.limits['max_commits'], max_control_bytes=self.bounds.max_control_bytes,
                 schema=WRITE_SCHEMA, write_scope='batch'):
@@ -224,14 +304,22 @@ class GraphWriteBatches:
                                  CommitCoordinator(own)._context(fact['commit_id']))
                 except UnresolvedCommit as exc:
                     raise DataflowError('UNKNOWN_EFFECT', 'Cannot establish original prepared batch write') from exc
-            if (fact is None or fact['status'] != 'acked' or declaration['batch']['finish']
+            if (fact is None or fact['status'] != 'acked' or finished
                     or ordinal != highest + 1):
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'Original batch effect lacks a recoverable output frontier')
+            if completion is not None:
+                previous = self._verify_finished_scope(scope, declaration, fact,
+                    work_id=work_id, partition=partition, previous=previous)
+            elif declaration['batch']['finish']:
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'Original batch effect lacks a recoverable output frontier')
+            finished = declaration['batch']['finish']
             highest = ordinal
+        if completion is not None:
+            if not finished:
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'Completed batch write lacks its original confirmed finish')
+            return
         if highest == -1:
             return
-        partition, = self.stage.partitions
-        participant = compute_participant_id(self.stage.stage_id, partition)
         ref = next((cut.operator_states.get(occurrence) for cut in image.contributions
                     if cut.participant_id == participant), None) if image else None
         if ref is not None:
