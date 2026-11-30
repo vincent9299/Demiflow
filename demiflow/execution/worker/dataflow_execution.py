@@ -79,6 +79,7 @@ class DataflowWorkerExecutor:
         if services is None or mailbox is None:
             raise _dataflow_error("INVALID_CONTRACT", "services and mailbox are required")
         self._services = services
+        self._instance_store = services.store
         self._mailbox = mailbox
         self.assignment: "WorkerAssignment | None" = None
         self._state = "constructed"
@@ -472,7 +473,9 @@ class DataflowWorkerExecutor:
                 return  # A retransmission never creates another business thread.
             if self._work_binding is not None or self._state not in ('loaded', 'restored'):
                 raise _dataflow_error('FENCED', 'Worker has no vacant slot for this work')
-            self._services.journal.bind_work(work, assignment_epoch=epoch)
+            journal = self._services.journal.bind_work(work, assignment_epoch=epoch)
+            store = self._instance_store.with_journal(journal)
+            self._services = self._services.with_journal(journal, store=store)
             self._work_binding = binding
             self._work_start_thread = threading.Thread(target=copy_context().run,
                 args=(self._run_assigned_work,), name='dataflow-work-start', daemon=True)
@@ -662,6 +665,8 @@ class DataflowWorkerExecutor:
         close_store = getattr(self._services.store, 'close', None)
         if close_store is not None:
             close_store()
+        if self._instance_store is not self._services.store:
+            self._instance_store.close()
         if self._owned_services_cache is not None:
             shutil.rmtree(self._owned_services_cache, ignore_errors=True)
             self._owned_services_cache = None
