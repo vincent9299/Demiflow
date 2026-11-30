@@ -2272,9 +2272,12 @@ class DataflowExecution:
         from ..journal.run_telemetry import committed_graph_metrics
         from ..outputs.terminals import graph_result
 
-        committed = committed_graph_metrics(self._graph, self._physical, self._restore_image,
-            self._store, max_state_bytes=self._bounds.max_state_bytes)
         action = self.request.action
+        live_rows = None if action.replaying else {
+            key: self._node_metrics[key]['rows_output'] for key in self._graph_finished
+        }
+        committed = committed_graph_metrics(self._graph, self._physical, self._restore_image,
+            self._store, max_state_bytes=self._bounds.max_state_bytes, live_rows=live_rows)
         return graph_result(self._graph, self._physical, committed, self._graph_finished,
             action.context.journal.execution_commits(action.action_id), result.result_ref,
             workers=self._observed_worker_count)

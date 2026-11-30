@@ -36,6 +36,25 @@ def _spec(directory):
             'routing': 'broadcast'}
 
 
+def test_partial_graph_observations_do_not_report_a_total():
+    from types import SimpleNamespace
+    from demiflow.execution.outputs.terminals import graph_result
+
+    config = {'ancestor': 'ancestor', 'targets': {
+        'reader': {'occurrence_id': 'target', 'partition_id': 'left'},
+    }}
+    graph = SimpleNamespace(dag_id='graph', nodes=(SimpleNamespace(
+        kernel=SimpleNamespace(configuration={'graph_result': config})),))
+    physical = SimpleNamespace(plan_id='plan', stages=(
+        SimpleNamespace(occurrences=('ancestor',), partitions=('left', 'right')),
+        SimpleNamespace(occurrences=('target',), partitions=('left',)),
+    ))
+    counts = {('ancestor', 'left'): {'rows_output': 4}, ('target', 'left'): {'rows_output': 0}}
+    result = graph_result(graph, physical, counts, {}, (), None, workers=2)
+    assert result['egress_rows'] is None
+    assert result['target_rows'] == {'reader': 0}
+
+
 def test_graph_legacy_location_cannot_override_executor_domain(graph_environment, monkeypatch):
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     executor = LocalDatasetExecutor(resource_root=graph_environment)
@@ -338,7 +357,8 @@ def test_reused_target_actor_is_independent_and_final_replay_starts_no_worker(gr
             action.complete({'kind': 'graph-materialized'})
         assert resumed.journal.execution_commits(action.action_id) == commits
     assert results[1] == results[0]
-    assert replayed['target_rows'] == summary['target_rows']
+    assert replayed['egress_rows'] is None
+    assert replayed['target_rows'] == {reader: None for reader in summary['target_rows']}
     assert replayed['dag_id'] == summary['dag_id'] and replayed['plan_id'] == summary['plan_id']
     assert replayed['workers'] == 0 and executions[-1]._endpoints == {}
     assert all(value is None for value in replayed['final_arrival'].values())

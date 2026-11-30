@@ -498,9 +498,10 @@ def observe_graph_progress(observations, graph, bounds, payload):
     if len(observations) < bounds.max_control_bytes // 512:
         observations.setdefault((occurrence, partition), time.monotonic())
 
-def committed_graph_metrics(graph, physical, image, store, *, max_state_bytes):
-    """Read counters from authenticated final contributions, including resume."""
+def committed_graph_metrics(graph, physical, image, store, *, max_state_bytes, live_rows=None):
+    """Project available output counts for the final image's authenticated Work."""
     import json
+    from demiflow.execution.contracts.dataflow import RECOVERY_IMAGE_SCHEMA
     from demiflow.execution.contracts.recovery_contract import identity
     from demiflow.execution.contracts.dataflow_codec import compute_participant_id
     if image is None or not image.cut.final:
@@ -513,21 +514,32 @@ def committed_graph_metrics(graph, physical, image, store, *, max_state_bytes):
         if contribution.participant_id not in owners:
             raise DataflowError('CORRUPT_ARTIFACT', 'unknown participant in graph final cut')
         stage, partition = owners[contribution.participant_id]
-        if not wanted.intersection(stage.occurrences):
+        occurrences = wanted.intersection(stage.occurrences)
+        if not occurrences:
+            continue
+        if image.schema == RECOVERY_IMAGE_SCHEMA:
+            if (live_rows is not None and contribution.chunk is None and contribution.completion_ref is not None
+                    and image.completed_work.get(contribution.work_id) == contribution.completion_ref):
+                for occurrence in occurrences:
+                    key = (occurrence, partition)
+                    count = live_rows.get(key)
+                    if type(count) is int and 0 <= count < 2**63:
+                        result[key] = {'rows_output': count}
             continue
         ref = contribution.operator_states.get(identity(['worker-frontier', partition]))
         if ref is None:
-            raise DataflowError('CORRUPT_ARTIFACT', 'graph contribution lacks its worker frontier')
+            continue
         frontier = json.loads(b''.join(store.read(ref, max_bytes=max_state_bytes)))
         if frontier.get('schema') != 'demiflow.worker-frontier.v3':
             raise DataflowError('CORRUPT_ARTIFACT', 'graph contribution has an unknown frontier')
-        for occurrence in wanted.intersection(stage.occurrences):
+        for occurrence in occurrences:
             values = frontier.get('metrics', {}).get(occurrence)
-            if (type(values) is not dict or set(values) != {'rows_input', 'rows_output'}
-                    or any(type(value) is not int or value < 0 for value in values.values())
-                    or occurrence not in frontier['nodes']):
+            if values is None:
+                continue
+            count = values.get('rows_output') if type(values) is dict else None
+            if type(count) is not int or not 0 <= count < 2**63 or occurrence not in frontier['nodes']:
                 raise DataflowError('CORRUPT_ARTIFACT', 'graph node has no committed completion counters')
-            result[(occurrence, partition)] = values
+            result[(occurrence, partition)] = {'rows_output': count}
     return result
 
 

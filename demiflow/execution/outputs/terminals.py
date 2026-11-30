@@ -611,14 +611,20 @@ def graph_result(graph, physical, committed, observations, facts, result_ref, *,
     """Project native counters, first EOI observations and original commit facts."""
     configuration = next(node.kernel.configuration['graph_result'] for node in graph.nodes
                          if 'graph_result' in node.kernel.configuration)
+    partitions = {occurrence: stage.partitions for stage in physical.stages for occurrence in stage.occurrences}
+
+    def members(occurrence, partition):
+        assigned = partitions.get(occurrence)
+        if assigned is None or (partition is not None and partition not in assigned):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Graph metric refers to an unassigned partition')
+        return (partition,) if partition is not None else assigned
+
     def rows(occurrence, partition=None):
-        values = [value['rows_output'] for (occ, part), value in committed.items()
-                  if occ == occurrence and (partition is None or part == partition)]
-        return sum(values) if values else None
+        values = [committed.get((occurrence, member)) for member in members(occurrence, partition)]
+        return sum(value['rows_output'] for value in values) if values and all(value is not None for value in values) else None
+
     def finished(occurrence, partition=None):
-        owners = [stage for stage in physical.stages if occurrence in stage.occurrences]
-        members = (partition,) if partition is not None else owners[0].partitions
-        values = [observations.get((occurrence, member)) for member in members]
+        values = [observations.get((occurrence, member)) for member in members(occurrence, partition)]
         return max(values) if values and all(value is not None for value in values) else None
     targets = configuration['targets']
     return {'workers': workers,
