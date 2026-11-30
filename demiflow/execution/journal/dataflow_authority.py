@@ -28,6 +28,7 @@ import time
 from typing import TYPE_CHECKING, Mapping
 
 from demiflow.execution.contracts.dataflow import JOURNAL_EVENT_KINDS, ArtifactCommand, ArtifactReply, CompletedControl, ControlReply, EffectCommand, EffectReply, NativeJournalCommand, NativeJournalReply, QueueCommand, QueueReply, WorkerEvent
+from demiflow.execution.contracts.dataflow import NATIVE_JOURNAL_OPERATIONS
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, document, identifier, identity
 
@@ -38,10 +39,6 @@ if TYPE_CHECKING:
 _EFFECT_KINDS = frozenset({"lookup", "reserve", "mark_sent", "confirm", "unknown", "release_unsent"})
 
 _QUEUE_OPS = frozenset({"poll", "acquire", "finalize", "status", "search"})
-_NATIVE_OPS = frozenset({"lookup", "reserve", "reserve_http_retry", "response", "failed",
-                         "references", "media_references", "bind_membership", "stage_image", "offline_lookup", "stream_lance", "batch_membership", "write"})
-
-
 _MAX_SERVICE_WORKERS = 4
 
 
@@ -89,6 +86,7 @@ class DriverJournalService:
         self._recovery_policy = None
         self._stream_lance = None
         self._graph_write = None
+        self._resource_budget = None
         self._leases = {}
         self._worker_occurrences = {}
         self._native_action_id = None
@@ -165,6 +163,21 @@ class DriverJournalService:
             raise DataflowError('FENCED', 'Graph writer differs from the original action binding')
         self._graph_write = writer
 
+    def bind_resource_budget_declarations(self, declarations, *, scope_id, plan_revision):
+        """Install sealed, driver-owned capabilities before issuing any worker grant."""
+        from demiflow.execution.journal.resource_budget import ResourceBudgetAuthority, ResourceBudgetDeclaration
+
+        if (not isinstance(declarations, Mapping) or not 0 < len(declarations) <= self._bounds.max_nodes
+                or any(type(value) is not ResourceBudgetDeclaration for value in declarations.values())):
+            raise DataflowError('INVALID_CONTRACT', 'Resource budget declarations must be sealed and bounded')
+        for occurrence in declarations:
+            identifier(occurrence)
+        with self._lock:
+            if self._closed or self._leases or self._resource_budget is not None:
+                raise DataflowError('FENCED', 'Resource budget declaration must precede worker admission')
+            self._resource_budget = ResourceBudgetAuthority(
+                self._action, self._store, declarations, scope_id=scope_id, plan_revision=plan_revision)
+
     def bind_stream_writer(self, writer) -> None:
         if writer.action is not self._action:
             raise DataflowError('FENCED', 'Stream writer belongs to another action')
@@ -190,10 +203,11 @@ class DriverJournalService:
             self._recovery_policy = policy
 
     def register_worker(self, lease, occurrences):
-        if len(self._leases) >= self._bounds.max_partitions and lease.allocation_id not in self._leases:
-            raise DataflowError('BUDGET_EXCEEDED', 'Worker authority table exceeds bound')
-        self._leases[lease.allocation_id] = lease
-        self._worker_occurrences[(lease.allocation_id, lease.boot_id)] = frozenset(occurrences)
+        with self._lock:
+            if len(self._leases) >= self._bounds.max_partitions and lease.allocation_id not in self._leases:
+                raise DataflowError('BUDGET_EXCEEDED', 'Worker authority table exceeds bound')
+            self._leases[lease.allocation_id] = lease
+            self._worker_occurrences[(lease.allocation_id, lease.boot_id)] = frozenset(occurrences)
         if self._native is not None and hasattr(self._native, 'register_worker'):
             self._native.register_worker(lease, occurrences)
 
@@ -471,8 +485,12 @@ class DriverJournalService:
                     raise DataflowError('INVALID_CONTRACT', 'Native command operation_id differs from its event')
                 if command.node_id not in self._worker_occurrences.get((lease.allocation_id, lease.boot_id), ()):
                     raise DataflowError('FENCED', 'Worker does not own the native request occurrence')
-                reply = (self._native_reserve_reply(event, command, lease=lease)
-                         if command.operation == 'reserve' else self.native_request(command, lease=lease))
+                if command.operation == 'reserve':
+                    reply = self._native_reserve_reply(event, command, lease=lease)
+                elif command.operation == 'resource_budget':
+                    reply = self.native_request(command, lease=lease, event=event)
+                else:
+                    reply = self.native_request(command, lease=lease)
                 from demiflow.execution.contracts.dataflow_codec import _thaw_json
                 value = {"operation_id": reply.operation_id, "value": _thaw_json(reply.value), "value_ref": _ref_to_json(reply.value_ref)}
             elif event.kind == "read_action":
@@ -603,14 +621,34 @@ class DriverJournalService:
             raise DataflowError('CANCELLED', 'model request admission is closed')
 
     # -- native model journal (H069) ----------------------------------------
-    def native_request(self, command: NativeJournalCommand, *, lease: "WorkerLease | None") -> NativeJournalReply:
-        if command.operation not in _NATIVE_OPS:
+    def native_request(self, command: NativeJournalCommand, *, lease: "WorkerLease | None",
+                       event: WorkerEvent | None = None) -> NativeJournalReply:
+        if command.operation not in NATIVE_JOURNAL_OPERATIONS:
             raise DataflowError("INVALID_CONTRACT", "unknown native journal operation")
         identifier(command.operation_id)
         identifier(command.action_id)
         identifier(command.node_id)
         if command.action_id != self._action.action_id:
             raise DataflowError("FENCED", "native command belongs to another action")
+        if command.operation == 'resource_budget':
+            if event is None:
+                raise DataflowError('FENCED', 'Resource budget requires an authenticated worker event')
+            _lease_matches(self._action, event)
+            with self._lock:
+                authority = self._resource_budget
+                if (authority is None or self._closed or lease is None
+                        or len(lease.partition_ids) != 1 or event.scope_id != authority.scope_id
+                        or event.plan_revision != authority.plan_revision
+                        or event.controller_epoch != self._action.context.attempt
+                        or event.kind != 'native_request' or event.operation_id != command.operation_id
+                        or (event.allocation_id, event.boot_id) != (lease.allocation_id, lease.boot_id)
+                        or self._leases.get(lease.allocation_id) != lease or lease.expires_at_ms <= _now_ms()
+                        or command.node_id not in self._worker_occurrences.get((lease.allocation_id, lease.boot_id), ())):
+                    raise DataflowError('FENCED', 'Resource budget requires a current sealed whole worker sender')
+                if command.options['step'] in {'open', 'start', 'extend'}:
+                    self._check_model_admission()
+                result = authority.apply(command, lease)
+            return NativeJournalReply(operation_id=command.operation_id, value=result, value_ref=None)
         if command.operation in {'reserve', 'reserve_http_retry'}:
             self._check_model_admission()
         request = self._native_request(command)

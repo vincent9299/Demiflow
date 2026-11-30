@@ -96,9 +96,10 @@ _SCOPE_CONDITIONS = frozenset({"input_eoi", "terminal_limit", "queue_drain_decla
 _QUEUE_MODES = frozenset({"sink", "explicit", "raw_fetch", "producer", "native_search"})
 _QUEUE_OPS = frozenset({"poll", "acquire", "finalize", "status", "search"})
 _QUEUE_STATUSES = frozenset({"record", "pending", "eoi", "confirmed", "unknown"})
-_JOURNAL_OPS = frozenset({
+NATIVE_JOURNAL_OPERATIONS = frozenset({
     "lookup", "reserve", "reserve_http_retry", "response", "failed",
     "references", "media_references", "bind_membership", "stage_image", "offline_lookup", "stream_lance", "batch_membership", "write",
+    "resource_budget",
 })
 _PROGRAM_KINDS = frozenset({"source", "callable", "aggregate", "sink", "native"})
 _ACTION_PROGRAM_KINDS = frozenset({"aggregate", "sink"})
@@ -1759,29 +1760,78 @@ class CompletedControl:
             raise _err("CompletedControl.reply must be a ControlReply")
 
 
+_RESOURCE_BUDGET_FIELDS = {
+    "open": {"record_id", "declaration_digest"},
+    "start": {"expected_attempt"},
+    "extend": {"attempt", "expected_grant", "requests", "bytes"},
+    "finish": {"attempt", "used_bytes"},
+    "release_storage": {"attempt", "stage_id"},
+    "totals": set(),
+}
+
+
+def resource_budget_scope(action_id, node_id, record_id, declaration_digest):
+    from .recovery_contract import identity
+    return identity(["resource-budget-scope-v1", action_id, node_id, record_id, declaration_digest])
+
+
+def resource_budget_operation_id(action_id, node_id, scope_id, step, sequence):
+    from .recovery_contract import identity
+    return identity(["native-journal-rpc", action_id, node_id, scope_id, "resource_budget", step, sequence])
+
+
+def _resource_budget_options(command, options):
+    step = options.get("step")
+    if type(step) is not str or step not in _RESOURCE_BUDGET_FIELDS:
+        raise _err("Invalid resource_budget step")
+    if set(options) != {"step", "scope_id", "sequence"} | _RESOURCE_BUDGET_FIELDS[step]:
+        raise _err("Invalid resource_budget step fields")
+    scope = _sha256(options["scope_id"], "resource_budget.scope_id")
+    sequence = _int(options["sequence"], "resource_budget.sequence", minimum=1, maximum=2**31-1)
+    if scope != command.request_key or command.operation_id != resource_budget_operation_id(
+            command.action_id, command.node_id, scope, step, sequence):
+        raise _err("resource_budget control identity differs")
+    if step == "open":
+        record = _sha256(options["record_id"], "resource_budget.record_id")
+        digest = _sha256(options["declaration_digest"], "resource_budget.declaration_digest")
+        if scope != resource_budget_scope(command.action_id, command.node_id, record, digest):
+            raise _err("resource_budget scope identity differs")
+    for name in _RESOURCE_BUDGET_FIELDS[step] - {"declaration_digest", "record_id", "stage_id"}:
+        _int(options[name], "resource_budget." + name,
+             minimum=int(name in {"expected_attempt", "attempt"}), maximum=2**63-1)
+    if step == "release_storage":
+        _sha256(options["stage_id"], "resource_budget.stage_id")
+
+
 @dataclass(frozen=True)
 class NativeJournalCommand:
     operation_id: str
-    operation: Literal["lookup", "reserve", "reserve_http_retry", "response", "failed", "references", "media_references", "bind_membership", "stage_image", "offline_lookup", "stream_lance", "batch_membership", "write"]
+    operation: Literal["lookup", "reserve", "reserve_http_retry", "response", "failed", "references", "media_references", "bind_membership", "stage_image", "offline_lookup", "stream_lance", "batch_membership", "write", "resource_budget"]
     action_id: str
     node_id: str
     request_key: str
-    request_ref: ArtifactRef
+    request_ref: ArtifactRef | None
     value_ref: ArtifactRef | None
     reservation: tuple[str, Mapping[str, tuple[int, int]]] | None
     options: Mapping[str, Json]
 
     def __post_init__(self):
         _sha256(self.operation_id, "NativeJournalCommand.operation_id")
-        _enum(self.operation, "NativeJournalCommand.operation", _JOURNAL_OPS)
+        _enum(self.operation, "NativeJournalCommand.operation", NATIVE_JOURNAL_OPERATIONS)
         _ident(self.action_id, "NativeJournalCommand.action_id")
         _ident(self.node_id, "NativeJournalCommand.node_id")
         _text(self.request_key, "NativeJournalCommand.request_key", max_len=512)
-        _ref(self.request_ref, "NativeJournalCommand.request_ref")
+        if self.operation == "resource_budget":
+            if self.request_ref is not None or self.value_ref is not None or self.reservation is not None:
+                raise _err("resource_budget carries only its closed options")
+        else:
+            _ref(self.request_ref, "NativeJournalCommand.request_ref")
         _opt_ref(self.value_ref, "NativeJournalCommand.value_ref")
         if self.reservation is not None:
             object.__setattr__(self, "reservation", _freeze_reservation(self.reservation))
         object.__setattr__(self, "options", _json_map(self.options, "NativeJournalCommand.options"))
+        if self.operation == "resource_budget":
+            _resource_budget_options(self, self.options)
 
 
 def _freeze_reservation(value):
