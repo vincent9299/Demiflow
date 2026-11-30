@@ -5,7 +5,7 @@ import pytest
 
 from demiflow import data
 from demiflow.execution.pipeline.checked import CheckedExecution, current as current_checked
-from demiflow.execution.compiler_support.dataflow_compile_inputs import executor_defaults
+from demiflow.execution.executors.dataflow_api import action_execution_inputs
 from demiflow.execution.executors.local import LocalDatasetExecutor
 from demiflow.execution.pipeline.run_context import RunContext, current_run
 from demiflow.execution.journal.run_journal import RunJournal
@@ -36,8 +36,8 @@ def test_host_configuration_reuses_journal_and_closes_on_exit(tmp_path, monkeypa
             assert context.report_digest == 'a' * 64
             assert executor.resource_root == tmp_path / 'source'
             assert executor.diagnostics_root == tmp_path / 'diagnostics'
-            assert executor_defaults(executor).block_size == 7
-            assert executor_defaults(executor).batch_rows == 11
+            assert action_execution_inputs(executor).block_size == 7
+            assert action_execution_inputs(executor).batch_rows == 11
             assert executor._planning_policy.max_parallelism == 1
             assert not executor.resource_root.exists() and not executor.diagnostics_root.exists()
             if failure is not None:
@@ -59,8 +59,8 @@ def test_ordinary_block_and_host_defaults(tmp_path):
         executor = data.range(1)._executor
         assert executor.resource_root == Path.cwd()
         assert executor.diagnostics_root is None
-        assert executor_defaults(executor).block_size == 256
-        assert executor_defaults(executor).batch_rows == 8192
+        assert action_execution_inputs(executor).block_size == 256
+        assert action_execution_inputs(executor).batch_rows == 8192
 
 
 @pytest.mark.parametrize('value', [0, -1, True, '4'])

@@ -43,47 +43,52 @@ def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: 
 
 
 def resolve_action_runtime(request):
-    """Bind the current public executor and run envelope to one action policy."""
-    executor = getattr(request, 'executor', None)
-    local = getattr(executor, '_local_kernel', None)
+    """Intersect the frozen action settings with the run and per-action ceilings."""
+    execution = request.execution
     options = {}
-    workers = getattr(executor, '_workers', None)
-    if workers is not None:
-        options['max_active_workers'] = workers
-    if local is not None:
-        options['memory_bytes'] = local.memory_bytes
-    mode = select_worker_mode(request, local)
+    if execution.workers is not None:
+        options['max_active_workers'] = execution.workers
+    if execution.memory_bytes is not None:
+        options['memory_bytes'] = execution.memory_bytes
+    run = request.action.context
+    if execution.limits is None:
+        # Internal callers may construct a request and supply policy separately.
+        # The SDK path always snapshots the active limits at admission.
+        limits = dict(run.limits)
+        explicit = set(run.explicit_limits)
+    else:
+        limits = dict(execution.limits)
+        explicit = set(execution.explicit_limits)
+    mode = select_worker_mode(request, limits)
     if mode is not None:
         options['worker_mode'] = mode
-    run = request.action.context
-    limits = dict(run.limits)
-    explicit = set(run.explicit_limits)
     from demiflow.execution.contracts.dataflow import EXECUTION_LIMITS, execution_ceilings
     ceilings = execution_ceilings(request.arguments.get(EXECUTION_LIMITS))
-    declared = getattr(executor, '_native_resources', None)
-    native_inherited = declared is None and getattr(local, 'native_resources_inherited', False)
-    if declared is None:
-        declared = getattr(local, 'native_resources', None)
     aggregate_sizes = None
     if request.kind == 'aggregate' and not request.action.replaying:
-        aggregate_sizes = (getattr(executor, '_block_size', limits['batch_rows']),
-                           limits['batch_rows'], getattr(local, 'batch_rows', limits['batch_rows']))
+        batch_rows = limits['batch_rows']
+        aggregate_sizes = (
+            execution.block_size if execution.block_size is not None else batch_rows,
+            batch_rows, execution.batch_rows if execution.batch_rows is not None else batch_rows,
+        )
     from demiflow.execution.scheduler.native_limits import resolve_action_limits
     return resolve_action_limits(options=options, limits=limits, explicit=explicit, ceilings=ceilings,
-        declared=declared, native_inherited=native_inherited, aggregate_sizes=aggregate_sizes,
+        declared=dict(execution.native_resources) if execution.native_resources is not None else None,
+        native_inherited=execution.native_resources_inherited, aggregate_sizes=aggregate_sizes,
         provider=request.provider)
 
 
-def select_worker_mode(request, local):
+def select_worker_mode(request, limits):
     """Explicit streaming thread scopes select a local host unless overridden."""
     if request.provider != 'local':
         return None
-    if local is not None and getattr(local, 'worker_mode_explicit', True):
-        return local.worker_mode
+    execution = request.execution
+    if execution.worker_mode_explicit:
+        return execution.worker_mode
     from demiflow.planning.dataflow_compile import expand_relational_inputs, expand_operation_inputs
     from demiflow.data.plan import AsyncMapOp, MapOp, BoundMapOp
     from demiflow.planning.dataflow_policy import resolve_runtime_policy
-    _, bounds = resolve_runtime_policy({}, request.action.context.limits, provider='local')
+    _, bounds = resolve_runtime_policy({}, limits, provider='local')
     pending = [(request.source, request.plan, ())]
     count = 0
     while pending:
@@ -99,4 +104,4 @@ def select_worker_mode(request, local):
             pending.extend((b.source, b.plan, b.path) for b in
                            expand_operation_inputs(operation, path=path, bounds=bounds))
         pending.extend((b.source, b.plan, b.path) for b in expand_relational_inputs(source, path=path, bounds=bounds))
-    return getattr(local, 'worker_mode', 'process')
+    return execution.worker_mode or 'process'

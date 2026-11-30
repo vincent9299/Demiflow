@@ -1,14 +1,20 @@
 """The compiler's inputs are explicit: request, bounds and CompileInputs.
 
-``compile_inputs(request)`` is the one place that reads the action's executor
-and the report context. ``lower_action`` resolves it once at entry when the
+``compile_inputs(request)`` is the one place that reads the frozen execution inputs
+and binds the report context. ``lower_action`` resolves it once at entry when the
 caller passes none, and uses exactly what it is given when the caller passes one.
 """
+import os
+
+import pytest
+
 from demiflow import data
+from demiflow.execution.executors.dataflow_api import action_execution_inputs
 from demiflow.execution.pipeline import checked
-from demiflow.execution.contracts.dataflow import ActionRequest
+from demiflow.execution.contracts.dataflow import ActionExecutionInputs, ActionRequest
 from demiflow.execution.contracts.dataflow_codec import encode_wire
-from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileDefaults, CompileInputs, ReportBindings, compile_inputs, executor_defaults
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileDefaults, CompileInputs, ReportBindings, compile_inputs
 from demiflow.planning.dataflow_compile import lower_action
 from demiflow.planning.dataflow_policy import resolve_runtime_policy
 
@@ -22,7 +28,7 @@ def _request(dataset, kind='take', arguments=None, executor=None, action_id='inp
     action = type('Action', (), {'action_id': action_id})()
     return ActionRequest(kind=kind, source=dataset._source, plan=dataset._plan,
                          arguments={'limit': 2} if arguments is None else arguments, sink=None, programs=(),
-                         provider='local', action=action, executor=executor)
+                         provider='local', action=action, execution=action_execution_inputs(executor))
 
 
 def _bytes(compiled):
@@ -33,12 +39,17 @@ def _configuration(compiled, kind):
     return next(node.kernel.configuration for node in compiled.graph.nodes if node.kernel.kind == kind)
 
 
-def test_executor_defaults_are_three_attribute_reads():
-    assert executor_defaults(None) == CompileDefaults() == CompileDefaults(None, None, None)
-    assert executor_defaults(object()) == CompileDefaults()
-    assert executor_defaults(corpus.EXECUTORS['local']()) == CompileDefaults(batch_rows=512, partitions=3)
-    assert executor_defaults(corpus.EXECUTORS['block_only']()) == CompileDefaults(block_size=128)
-    assert executor_defaults(corpus.EXECUTORS['local_without_rows']()) == CompileDefaults(block_size=64)
+def test_compile_defaults_come_from_the_sdk_projection():
+    assert action_execution_inputs(None) == action_execution_inputs(object())
+    assert action_execution_inputs(None) == action_execution_inputs(object())
+    dataset = data.from_items([])
+    for name, expected in (
+        ('local', CompileDefaults(batch_rows=512, partitions=3)),
+        ('block_only', CompileDefaults(block_size=128)),
+        ('local_without_rows', CompileDefaults(block_size=64)),
+    ):
+        request = _request(dataset, executor=corpus.EXECUTORS[name]())
+        assert compile_inputs(request).defaults == expected
 
 
 def test_fallbacks_are_the_ones_the_compiler_applied_before():
@@ -49,7 +60,7 @@ def test_fallbacks_are_the_ones_the_compiler_applied_before():
     assert CompileDefaults(batch_rows=512).task_batch_rows == 512
 
 
-def test_resolution_reads_the_action_executor_and_the_report_context():
+def test_resolution_uses_the_frozen_inputs_and_the_report_context():
     dataset = data.from_items([{'x': 1}]).map_batches(batch)
     assert compile_inputs(_request(dataset)) == CompileInputs()
     resolved = compile_inputs(_request(dataset, executor=corpus.EXECUTORS['local']()))
@@ -121,7 +132,7 @@ def test_explicit_inputs_are_used_instead_of_the_surroundings():
     assert _configuration(resolved, 'MapBatchesOp')['default_batch_size'] == 512
     assert _configuration(resolved, 'RandomShuffleOp')['num_blocks'] == 3
     assert _configuration(resolved, 'MapOp')['task_batch_rows'] == 512
-    # Given: the executor on the action is not consulted.
+    # Given: the request's default inputs are not consulted.
     given = lower_action(ambient, bounds=BOUNDS, inputs=CompileInputs(CompileDefaults(batch_rows=7, partitions=2)))
     assert _configuration(given, 'MapBatchesOp')['default_batch_size'] == 7
     assert _configuration(given, 'RandomShuffleOp')['num_blocks'] == 2
@@ -178,3 +189,48 @@ def test_report_questions_read_the_context_lazily():
     assert bindings.reused(['a', 'n', 0]) is False
     live['state'] = 'reused'                       # a later change is seen: the view is not a snapshot
     assert bindings.reused(['a', 'n', 0]) is True
+
+
+def test_action_execution_inputs_reject_invalid_values_and_freeze_limits():
+    limits = {'memory_bytes': 128 << 20}
+    native = {'batch_rows': 32}
+    inputs = ActionExecutionInputs(limits=limits, native_resources=native,
+                                   explicit_limits=frozenset(limits))
+    limits['memory_bytes'] = 256 << 20
+    native['batch_rows'] = 64
+    assert inputs.limits['memory_bytes'] == 128 << 20
+    assert inputs.native_resources['batch_rows'] == 32
+    with pytest.raises(DataflowError, match='explicit worker mode requires a mode'):
+        ActionExecutionInputs(worker_mode_explicit=True)
+    with pytest.raises(DataflowError, match='unknown native resource limit'):
+        ActionExecutionInputs(native_resources={'vendor_object': object()})
+
+
+def test_public_sdk_action_passes_driver_local_inputs_and_returns_worker_observations(tmp_path, monkeypatch):
+    from demiflow.execution.executors import dataflow_api
+    from demiflow.execution.pipeline.run_context import RunContext
+
+    requests = []
+    execute = dataflow_api.execute_action
+
+    def observe_request(request, **options):
+        requests.append(request)
+        return execute(request, **options)
+
+    monkeypatch.setattr(dataflow_api, 'execute_action', observe_request)
+    with RunContext.start(tmp_path / 'run'), data.local_execution(
+        workers=1, partitions=1, batch_rows=3, worker_mode='process'
+    ) as session:
+        dataset = data.from_items([{'x': 1}, {'x': 2}]).map(identity)
+        assert dataset.take_all() == [{'x': 1}, {'x': 2}]
+        stats = session.stats
+    (request,) = requests
+    assert not hasattr(request, 'executor')
+    assert request.execution.worker_mode == 'process'
+    assert request.execution.batch_rows == 3
+    assert compile_inputs(request).defaults.partitions == 1
+    assert stats['rows_output'] == 2
+    assert stats['workers_used']
+    assert any(pid != os.getpid() for pid, _ in stats['workers_used'])
+    with pytest.raises(DataflowError):
+        encode_wire(request, type_name='ActionRequest', bounds=BOUNDS)

@@ -10,9 +10,10 @@ worker, never here.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from functools import partial
 from typing import TYPE_CHECKING
 
-from demiflow.execution.contracts.dataflow import ActionProgram, ActionRequest, ArtifactRef, Bounds, CapabilityReport, NativeOperation, RuntimePolicy
+from demiflow.execution.contracts.dataflow import ActionExecutionInputs, ActionProgram, ActionRequest, ArtifactRef, Bounds, CapabilityReport, NativeOperation, RuntimePolicy
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.action_driver.dataflow import execute_action
 from demiflow.execution.seal.program_identity import describe, operation_identity, plan_identity, source_identity
@@ -81,6 +82,39 @@ def declare_action_v3(source: SourcePlan, plan: LogicalPlan, *, kind: str,
                 arguments=describe(args))
 
 
+def action_execution_inputs(executor, run=None) -> ActionExecutionInputs:
+    """Project the SDK adapter and current run scope into driver-local values."""
+    local = getattr(executor, "_local_kernel", None)
+    mode = getattr(local, "worker_mode", None)
+    native = getattr(executor, "_native_resources", None)
+    inherited = native is None and getattr(local, "native_resources_inherited", False)
+    if native is None:
+        native = getattr(local, "native_resources", None)
+    return ActionExecutionInputs(
+        workers=getattr(executor, "_workers", None),
+        memory_bytes=getattr(local, "memory_bytes", None),
+        batch_rows=getattr(local, "batch_rows", None),
+        block_size=getattr(executor, "_block_size", None),
+        partitions=getattr(local, "partitions", None),
+        worker_mode=mode,
+        worker_mode_explicit=mode is not None and getattr(local, "worker_mode_explicit", True),
+        native_resources=dict(native) if native is not None else None,
+        native_resources_inherited=inherited,
+        limits=run.limits if run is not None else None,
+        explicit_limits=frozenset(run.explicit_limits) if run is not None else frozenset(),
+    )
+
+
+def _retain_observation(executor, metadata, prompt_usage):
+    # Executor-held diagnostics are SDK projections, never a runtime authority.
+    from demiflow.execution.executors.observations import record_prompt_usage
+    record_prompt_usage(executor, prompt_usage)
+    executor._run_ref = metadata.run_ref
+    executor._last_metadata = metadata
+    if hasattr(executor, "_local_kernel_stats"):
+        executor._local_kernel_stats = {**metadata.diagnostics, "rows_output": metadata.rows_output}
+
+
 # -- E015 make_action_request ---------------------------------------------
 def make_action_request(executor: "DatasetExecutor", source: SourcePlan, plan: LogicalPlan, *,
                         kind: str, arguments: Mapping[str, object],
@@ -121,7 +155,8 @@ def make_action_request(executor: "DatasetExecutor", source: SourcePlan, plan: L
             action = created
     return ActionRequest(kind=kind, source=source, plan=plan, arguments=args, sink=sink,
                          programs=tuple(programs), provider=provider, action=action,
-                         executor=executor)
+                         execution=action_execution_inputs(executor, action.context),
+                         observe=partial(_retain_observation, executor))
 
 
 

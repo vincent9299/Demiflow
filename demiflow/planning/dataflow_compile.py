@@ -881,11 +881,7 @@ def _lower_request(request: ActionRequest) -> ActionRequest:
     """Zero-row take terminals become an explicit literal_empty zero-read plan."""
     if (request.kind == "take" and request.arguments.get("limit") == 0
             or request.kind == "take_batch" and request.arguments.get("batch_size") == 0):
-        return ActionRequest(
-            kind=request.kind, source=ItemsSource(()), plan=LogicalPlan(),
-            arguments=request.arguments, sink=request.sink, programs=request.programs,
-            provider=request.provider, action=request.action, executor=request.executor,
-        )
+        return replace(request, source=ItemsSource(()), plan=LogicalPlan())
     return request
 
 

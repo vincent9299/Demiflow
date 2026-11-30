@@ -14,6 +14,7 @@ from abc import ABC, abstractmethod
 
 from collections.abc import Mapping
 
+import ipaddress
 import math
 import re
 from collections.abc import Mapping as _RuntimeMapping
@@ -44,7 +45,7 @@ if TYPE_CHECKING:
     from demiflow.data.datasource import Datasource, ReadTask
     from demiflow.data.plan import CallableSpec, LogicalPlan
     from demiflow.data.sources import SourcePlan
-    from demiflow.execution.executors.base import DatasetExecutor
+    from demiflow.data.stats import ExecutionMetadata
     from demiflow.execution.contracts.recovery_contract import SourcePosition
     from demiflow.execution.pipeline.run_context import RunAction
     from demiflow.resources.contracts import WorkerLaunchSpec
@@ -1568,9 +1569,21 @@ class RuntimeServices:
     # snapshot here and does not load the sealed plan again.
     source_snapshots: Mapping[str, SourceSnapshot] | None = None
 
+    # The host supplies the actual address before this process runs an assignment.
+    # It is used for both the listener and its advertised peer locators.
+    peer_bind_host: str = "127.0.0.1"
+
     def __post_init__(self):
         if not isinstance(self.bounds, Bounds):
             raise _err("RuntimeServices.bounds must be a Bounds")
+        if type(self.peer_bind_host) is not str:
+            raise _err("RuntimeServices.peer_bind_host must be an IPv4 address")
+        try:
+            peer = ipaddress.IPv4Address(self.peer_bind_host)
+        except ValueError as exc:
+            raise _err("RuntimeServices.peer_bind_host must be an IPv4 address") from exc
+        if peer.is_unspecified or peer.is_multicast:
+            raise _err("RuntimeServices.peer_bind_host requires an advertised unicast address")
         if not isinstance(self.assignment, WorkerAssignment):
             raise _err("RuntimeServices.assignment must be a WorkerAssignment")
         object.__setattr__(self, "constants", _json_map(self.constants, "RuntimeServices.constants"))
@@ -1959,7 +1972,50 @@ def _is_declaration(value, label):
 
 
 @dataclass(frozen=True)
+class ActionExecutionInputs:
+    """In-process snapshot of the execution settings applied to one action.
+
+    SDK adapters translate their settings into these fields. Compile and
+    runtime code receive values and never inspect the originating executor.
+    """
+
+    workers: int | None = None
+    memory_bytes: int | None = None
+    batch_rows: int | None = None
+    block_size: int | None = None
+    partitions: int | None = None
+    worker_mode: Literal["process", "thread"] | None = None
+    worker_mode_explicit: bool = False
+    native_resources: Mapping[str, Json] | None = None
+    native_resources_inherited: bool = False
+    limits: Mapping[str, Json] | None = None
+    explicit_limits: frozenset[str] = frozenset()
+
+    def __post_init__(self):
+        for name in ("workers", "memory_bytes", "batch_rows", "block_size", "partitions"):
+            value = getattr(self, name)
+            if value is not None:
+                _int(value, "ActionExecutionInputs." + name, minimum=0 if name == "batch_rows" else 1)
+        if self.worker_mode is not None:
+            _enum(self.worker_mode, "ActionExecutionInputs.worker_mode", ("process", "thread"))
+        _bool(self.worker_mode_explicit, "ActionExecutionInputs.worker_mode_explicit")
+        _bool(self.native_resources_inherited, "ActionExecutionInputs.native_resources_inherited")
+        if self.worker_mode_explicit and self.worker_mode is None:
+            raise _err("An explicit worker mode requires a mode")
+        if self.native_resources is not None:
+            resources = _native_limits(self.native_resources)
+            object.__setattr__(self, "native_resources", resources)
+        if self.limits is not None:
+            object.__setattr__(self, "limits", _json_map(self.limits, "ActionExecutionInputs.limits"))
+        if type(self.explicit_limits) is not frozenset or any(
+            type(name) is not str or not name for name in self.explicit_limits
+        ):
+            raise _err("ActionExecutionInputs.explicit_limits must be a frozen set of limit names")
+
+
+@dataclass(frozen=True)
 class ActionRequest:
+    """Driver-local action declaration, execution inputs and observation endpoint."""
     kind: str
     source: SourcePlan
     plan: LogicalPlan
@@ -1968,9 +2024,8 @@ class ActionRequest:
     programs: tuple[ActionProgram, ...]
     provider: Provider
     action: RunAction
-    # The executor that issued this request. In-process only; each request keeps
-    # its own, so two requests under one action never read each other's settings.
-    executor: "DatasetExecutor | None" = None
+    execution: ActionExecutionInputs = ActionExecutionInputs()
+    observe: Callable[[ExecutionMetadata, Mapping[str, int]], None] | None = None
 
     def __post_init__(self):
         _enum(self.kind, "ActionRequest.kind", _ACTION_KINDS)
@@ -1979,6 +2034,10 @@ class ActionRequest:
             raise _err("ActionRequest.sink must be a Datasink")
         object.__setattr__(self, "programs", _tuple(self.programs, "ActionRequest.programs", lambda v, l: _is_action_program(v, l)))
         _enum(self.provider, "ActionRequest.provider", _PROVIDERS)
+        if not isinstance(self.execution, ActionExecutionInputs):
+            raise _err("ActionRequest.execution must be ActionExecutionInputs")
+        if self.observe is not None and not callable(self.observe):
+            raise _err("ActionRequest.observe must be callable")
 
 
 def _is_action_program(value, label):
