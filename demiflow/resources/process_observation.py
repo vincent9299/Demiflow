@@ -124,10 +124,20 @@ def transport_process_identity(key):
 
 def transport_process_alive(key):
     """Return true/false only for a visible exact birth; unknown remains an error."""
-    from .process_unit import _live
     identity, visible = transport_process_identity(key)
     if visible != visibility():
         raise ValueError('Transport reader process is outside this observation domain')
+    return process_birth_alive(identity)
+
+
+def process_birth_alive(identity):
+    """Observe an exact PID/start pair in this host's current process view.
+
+    A missing, reused or zombie PID is false. Observation errors remain errors;
+    this query does not establish remote reachability or signal permission.
+    """
+    from .process_unit import _live
+    transport_process_key(identity)
     return _live(identity['pid'], identity['start'])
 
 

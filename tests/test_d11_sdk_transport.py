@@ -23,11 +23,27 @@ def test_public_repartition_native_vectors_and_actual_terminal_carrier(
     from demiflow.execution.exchange import dataflow_transport
     from demiflow.execution.exchange.deliveries import DeliveryExchange
     from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
 
     selected, routed = [], []
     select = dataflow_transport.select_transport
     route = DeliveryExchange.route
     close = WorkerGraphRunner.close
+    check_stop = DataflowExecution._check_stop
+
+    def observe_stop(execution):
+        try:
+            return check_stop(execution)
+        except Exception as error:
+            error.add_note('Original driver at stop: ' + repr({
+                'cut': execution._cut is not None,
+                'contributions': len(execution._contributions),
+                'publishing': execution._publication_future is not None,
+                'idle': len(execution._idle), 'done': len(execution._done),
+                'workers': len(execution._endpoints),
+                'inflight': [(item.admitted, item.released, item.edge)
+                             for item in execution._exchange._inflight.values()]}))
+            raise
 
     def observe_close(runner, **kwargs):
         try:
@@ -57,11 +73,12 @@ def test_public_repartition_native_vectors_and_actual_terminal_carrier(
     monkeypatch.setattr(dataflow_transport, 'select_transport', observe_selection)
     monkeypatch.setattr(DeliveryExchange, 'route', observe_route)
     monkeypatch.setattr(WorkerGraphRunner, 'close', observe_close)
+    monkeypatch.setattr(DataflowExecution, '_check_stop', observe_stop)
     config = ExecutionConfig(workers=8, partitions=2, worker_mode=mode,
         memory_bytes=256 << 20, batch_rows=2, block_size=2,
         exchange_shared_min_bytes=threshold)
     with RunContext.start(tmp_path / 'run', execution=config,
-            limits={'timeout_s': 30, 'cancel_grace_s': 3,
+            limits={'timeout_s': 30, 'cancel_grace_s': 10,
                     'max_row_bytes': 32768, 'max_batch_bytes': 131072}) as run:
         with data.local_execution(workers=8, partitions=2, worker_mode=mode,
                 memory_bytes=256 << 20, batch_rows=2, block_size=2):

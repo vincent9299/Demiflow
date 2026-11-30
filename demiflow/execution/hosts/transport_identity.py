@@ -4,14 +4,14 @@ import os
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.transport import TransportEndpoint
 from demiflow.resources.process_observation import (
-    transport_process_key, transport_sharing_domain, visibility)
-from demiflow.resources.process_unit import process_identity, _live
+    process_birth_alive, transport_process_key, transport_sharing_domain, visibility)
+from demiflow.resources.process_unit import process_identity
 
 
 def observed_transport_facts(physical):
     """Read one actual process birth and candidate capabilities; no grant or I/O probe."""
     pid, start = physical['pid'], physical['start']
-    if not _live(pid, start):
+    if not process_birth_alive(physical):
         raise DataflowError('FENCED', 'transport process no longer matches its original birth')
     visible = {**visibility(), 'pid_namespace': os.readlink(f'/proc/{pid}/ns/pid')}
     carriers = ['local_ref', 'local_channel', 'tcp']
@@ -20,7 +20,7 @@ def observed_transport_facts(physical):
     if shared_memory_supported():
         domain = transport_sharing_domain(pid=pid)
         carriers.append('shm')
-    if not _live(pid, start):
+    if not process_birth_alive(physical):
         raise DataflowError('FENCED', 'transport process exited while observing its capabilities')
     return {'process_key': transport_process_key({'pid': pid, 'start': start}, visible=visible),
             'sharing_domain': domain, 'carriers': tuple(carriers),
