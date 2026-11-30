@@ -12,7 +12,7 @@ import tempfile
 import uuid
 
 from ..errors import LanceWriteConflict
-from demiflow.execution.hosts.bounded_process import ProcessSlots, _directory_bytes, _save
+from demiflow.execution.hosts.bounded_process import ProcessSlots, sample_directory_bytes, write_json_atomic
 from demiflow.execution.hosts.native_preparation import (
     PreparationExitUnknown, PreparationLimits, run_preparation,
 )
@@ -170,7 +170,7 @@ def _prepare_index(request):
         shuffle_partition_batches=8, shuffle_partition_concurrency=1, filter_nan=False)
     if str(segment.uuid) != request['uuid'] or set(segment.fragment_ids) != set(fragments):
         raise RuntimeError('Staged index identity or fragment coverage differs')
-    index_bytes = _directory_bytes(Path(uri) / '_indices' / request['uuid'])
+    index_bytes = sample_directory_bytes(Path(uri) / '_indices' / request['uuid'])
     if index_bytes > cfg['max_index_bytes']:
         raise ValueError('Built index exceeds max_index_bytes')
     removed = [Index(uuid=i['uuid'], name=i['name'], fields=segment.fields,
@@ -211,7 +211,7 @@ def ensure_lance_vector_index(uri, *, expected_version, vector_column='embedding
         if prepared['action'] in {'build', 'rebuild'}:
             if open_lance_dataset(uri, None).version != expected_version:
                 raise LanceWriteConflict('Index target changed while building')
-            _save(record, {'uuid': index_uuid, 'contract': prepared['contract'],
+            write_json_atomic(record, {'uuid': index_uuid, 'contract': prepared['contract'],
                 'source_version': expected_version, 'rows': prepared['rows'],
                 'fragments_sha256': prepared['fragments_sha256']})
             from .mutate import _VersionGuard

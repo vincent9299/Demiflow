@@ -17,7 +17,7 @@ import time
 import uuid
 
 from demiflow.execution.hosts.bounded_process import (
-    LimitedWriter, PipeLog, _directory_bytes, _stop, _worker_environment, mandatory_json, slot,
+    LimitedWriter, PipeLog, sample_directory_bytes, _stop, _worker_environment, mandatory_json, slot,
 )
 from demiflow.execution.hosts.capacity import sample_cgroup_memory
 from demiflow.execution.journal.native_diagnostics import FILE_BYTES, write_document
@@ -138,8 +138,8 @@ def _run_preparation(worker, job, request, options, diagnostics, environment,
         _note(diagnostic / 'request.json', request)
 
         def sample_disk():
-            scratch = _directory_bytes(directory)
-            staged = _directory_bytes(staged_directory) if staged_directory is not None else 0
+            scratch = sample_directory_bytes(directory)
+            staged = sample_directory_bytes(staged_directory) if staged_directory is not None else 0
             report['peak_scratch_bytes'] = max(report['peak_scratch_bytes'], scratch)
             report['peak_staged_bytes'] = max(report['peak_staged_bytes'], staged)
             if scratch > options.max_scratch_bytes:

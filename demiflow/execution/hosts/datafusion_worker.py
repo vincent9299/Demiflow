@@ -30,7 +30,7 @@ def main():
     # Periodic traceback dumping reproducibly crashed this runtime during Python
     # transforms. Keep fatal-error diagnostics; the parent enforces deadlines
     # and reports progress/RSS without asynchronously walking Python frames.
-    from demiflow.execution.hosts.bounded_process import _save
+    from demiflow.execution.hosts.bounded_process import write_json_atomic as _save
     managed = request.get('managed_diagnostics', False)
     if managed:
         from demiflow.execution.hosts.bounded_process import mandatory_json as _save
