@@ -1,23 +1,4 @@
-"""Everything the plan compiler needs besides the request and its bounds.
-
-The compiler used to read two things from its surroundings while it worked: the
-executor attached to the action, for three defaults, and the checked-execution
-context variable, for report bindings. Both are now handed to it as one explicit
-``CompileInputs`` value, and ``compile_inputs`` is the single place where the
-surroundings are read.
-
-``lower_action(request, bounds=..., inputs=...)`` accepts the value; when a
-caller passes none, the compiler calls ``compile_inputs(request)`` once, at its
-entry, before it captures anything. A caller that lowers the same request more
-than once may resolve the inputs once and pass the same value each time.
-
-Equivalence with the previous behaviour:
-
-* The defaults are the same three attribute reads with the same fallbacks.
-* The report bindings are asked through the same context object, lazily, when
-  the compiler reaches a source, an operation or the terminal, exactly as the
-  old code read the three mappings. Nothing is copied or cached.
-"""
+"""Explicit compile defaults and report context for one action."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -93,19 +74,15 @@ class CompileInputs:
     explicit_limits: frozenset[str] = frozenset()
 
 
-def executor_defaults(executor) -> CompileDefaults:
-    """The three defaults of an executor; every missing attribute is ``None``."""
-    local = getattr(executor, '_local_kernel', None)
-    return CompileDefaults(batch_rows=getattr(local, 'batch_rows', None),
-                           block_size=getattr(executor, '_block_size', None),
-                           partitions=getattr(local, 'partitions', None))
-
-
 def compile_inputs(request) -> CompileInputs:
-    """Read the compiler's inputs from the request's own executor and the current report context."""
+    """Resolve the compiler's report binding using the request's frozen inputs."""
     from demiflow.execution.pipeline.checked import current
     context = current()
-    run = getattr(getattr(request, 'action', None), 'context', None)
-    return CompileInputs(defaults=executor_defaults(getattr(request, 'executor', None)),
-                         report=ReportBindings(context) if context is not None else None,
-                         explicit_limits=frozenset(getattr(run, 'explicit_limits', None) or ()))
+    execution = request.execution
+    return CompileInputs(
+        defaults=CompileDefaults(batch_rows=execution.batch_rows,
+                                 block_size=execution.block_size,
+                                 partitions=execution.partitions),
+        report=ReportBindings(context) if context is not None else None,
+        explicit_limits=execution.explicit_limits,
+    )

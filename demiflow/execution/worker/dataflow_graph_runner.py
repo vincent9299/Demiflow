@@ -144,11 +144,8 @@ class WorkerGraphRunner:
         self._source_park_quantum = self._source_quantum
         self._source_live_quantum = (min(physical.policy.checkpoint_rows, aggregate_window)
                                     if windows else physical.policy.checkpoint_rows)
-        host = '127.0.0.1'
-        if executor._physical.policy.provider == 'ray_core':
-            import ray
-            host = ray.util.get_node_ip_address()
-        self._peer = PeerBuffers(bounds=self.bounds, host=host, store=self.services.store)
+        self._peer = PeerBuffers(bounds=self.bounds,
+                                 host=self.services.peer_bind_host, store=self.services.store)
         self._read_batch = None
         from demiflow.resources.capacity import track_owned_thread
         track_owned_thread(self._peer._thread)

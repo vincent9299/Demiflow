@@ -533,11 +533,10 @@ def committed_graph_metrics(graph, physical, image, store, *, max_state_bytes):
 
 def record_execution_metadata(request, execution):
     """Project only observed workers/counters and confirmed completion facts."""
-    executor = getattr(request, 'executor', None)
-    if executor is None:
+    observe = request.observe
+    if observe is None:
         return
-    from demiflow.execution.journal.dataflow_usage import publish_prompt_usage
-    publish_prompt_usage(executor, execution)
+    from demiflow.execution.journal.dataflow_usage import prompt_usage_delta
     from demiflow.data.stats import ExecutionMetadata, StageStats
     graph, physical = execution._graph, execution._physical
     kinds = {node.occurrence_id: node.kernel.kind for node in graph.nodes} if graph is not None else {}
@@ -590,12 +589,10 @@ def record_execution_metadata(request, execution):
             diagnostics.update(native)
         else:
             diagnostics['queue'] = dict(native)
-    executor._run_ref = request.action.context.ref
-    executor._last_metadata = ExecutionMetadata(source_name=type(request.source).__name__,
+    metadata = ExecutionMetadata(source_name=type(request.source).__name__,
         stages=stages, rows_output=execution._confirmed_rows, diagnostics=diagnostics,
         run_ref=request.action.context.ref)
-    if hasattr(executor, '_local_kernel_stats'):
-        executor._local_kernel_stats = {**diagnostics, 'rows_output': execution._confirmed_rows}
+    observe(metadata, prompt_usage_delta(execution))
 
 
 def observe_stream_progress(execution, stats):
