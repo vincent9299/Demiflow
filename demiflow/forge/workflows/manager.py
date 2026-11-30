@@ -1,4 +1,8 @@
-"""Public Workbench operations for declarative multi-pipeline cross-project workflows."""
+"""Workflow runs owned by Forge: list, inspect, start, show, stop, reconcile and resume.
+
+Every call takes the host that runs it (forge.workflows.projects): what it grants each project and which
+run authority acts. Without one, the trusted local host of the terminal and Agents applies.
+"""
 from __future__ import annotations
 
 from collections import deque
@@ -19,11 +23,13 @@ from demiflow.forge.workflow import (
     workflow_spec_digest,
 )
 from demiflow.forge.runs import manager as runs
-from demiflow.workbench.workflows import store
-from demiflow.workbench.workflows.resolver import (
+from demiflow.forge.workflows import store
+from demiflow.forge.workflows.projects import (
+    LocalHost,
+    bindings as host_bindings,
     build_project_resolver,
-    build_target_authority,
     check_workflow_permissions,
+    resolve_involved,
 )
 
 _NODE_TONE = {
@@ -159,24 +165,11 @@ def build_workflow_graph_model(spec: dict, *, run_view: dict | None = None,
     }
 
 
-def list_workflows(
-    host_root: Path | str,
-    *,
-    registry_path: Path | str | None = None,
-    registry_inventory: dict | None = None,
-    project_map: dict[str, str | Path] | None = None,
-    permission_ceiling: dict | None = None,
-) -> dict:
+def list_workflows(host_root: Path | str, *, host=None) -> dict:
     """List declared & discovered workflows in ``host_root`` with latest run summaries."""
     root = Path(host_root).absolute()
     _, control = load_project(root)
-    resolver, resolved_map, _ = build_project_resolver(
-        root,
-        registry_path=registry_path,
-        registry_inventory=registry_inventory,
-        project_map=project_map,
-        permission_ceiling=permission_ceiling,
-    )
+    resolver, resolved_map, _ = build_project_resolver(root, host=host)
     items = discover_workflows(root, control=control, project_resolver=resolver)
     latest_by_path: dict[str, dict] = {}
     for run in list_workflow_runs(root, limit=50)['runs']:
@@ -201,25 +194,11 @@ def list_workflows(
     }
 
 
-def inspect_workflow(
-    host_root: Path | str,
-    path: str,
-    *,
-    registry_path: Path | str | None = None,
-    registry_inventory: dict | None = None,
-    project_map: dict[str, str | Path] | None = None,
-    permission_ceiling: dict | None = None,
-) -> dict:
+def inspect_workflow(host_root: Path | str, path: str, *, host=None) -> dict:
     """Validate one workflow including cross-project resolution, permissions, and GraphModel."""
     root = Path(host_root).absolute()
     _, control = load_project(root)
-    resolver, resolved_map, _ = build_project_resolver(
-        root,
-        registry_path=registry_path,
-        registry_inventory=registry_inventory,
-        project_map=project_map,
-        permission_ceiling=permission_ceiling,
-    )
+    resolver, resolved_map, _ = build_project_resolver(root, host=host)
     spec = validate_workflow(root, path, control=control, project_resolver=resolver)
     perm_issues = check_workflow_permissions(spec, resolved_map, action='run_submit')
     projects_info = _public_projects(resolved_map, spec['involved_projects'])
@@ -266,18 +245,14 @@ def _validate_reuse_runs(spec: dict, resolved_map: dict[str, dict],
     return reused
 
 
-def _submission_bindings(manifest, source_scope):
-    """Bind each involved project's host authority for this workflow attempt."""
-    if source_scope is None:
-        return b''
-    bindings = {alias: build_target_authority(manifest, alias, 'run_submit', source_scope=source_scope).bootstrap()
-                for alias in manifest['resolved_projects']}
-    return bounded_json(bindings, store.MAX_MANIFEST_BYTES)
+def _submission_bindings(manifest, host):
+    """The run authorities the current host grants this workflow attempt, per involved project."""
+    return bounded_json(host_bindings(manifest, host), store.MAX_MANIFEST_BYTES)
 
 
-def _spawn_orchestrator(host_root: Path, wf_run_id: str, attempt: int, bindings: bytes) -> None:
+def _spawn_orchestrator(host_root: Path, wf_run_id: str, attempt: int, bindings: bytes, launcher=None) -> None:
     run_dir = store.run_directory(host_root, wf_run_id)
-    script = Path(__file__).resolve().with_name('orchestrator.py')
+    script = Path(launcher).resolve() if launcher is not None else Path(__file__).resolve().with_name('orchestrator.py')
     log_file = store.log_path(run_dir, attempt)
     env = dict(os.environ)
     env['PYTHONDONTWRITEBYTECODE'] = '1'
@@ -305,22 +280,13 @@ def start_workflow(
     *,
     inputs: dict | None = None,
     reuse_runs: dict[str, str] | None = None,
-    registry_path: Path | str | None = None,
-    registry_inventory: dict | None = None,
-    project_map: dict[str, str | Path] | None = None,
-    permission_ceiling: dict | None = None,
-    source_scope=None,
+    host=None,
 ) -> dict:
     """Validate, verify cross-project permissions & reuse targets, seal manifest, and spawn detached orchestrator."""
+    host = host or LocalHost()
     root = Path(host_root).absolute()
     _, control = load_project(root)
-    resolver, resolved_map, meta = build_project_resolver(
-        root,
-        registry_path=registry_path,
-        registry_inventory=registry_inventory,
-        project_map=project_map,
-        permission_ceiling=permission_ceiling,
-    )
+    resolver, resolved_map, meta = build_project_resolver(root, host=host)
     spec = validate_workflow(root, path, control=control, project_resolver=resolver)
     if spec['status'] != 'passed':
         detail = '; '.join(d['detail'] for d in spec['diagnostics'][:4])
@@ -353,7 +319,7 @@ def start_workflow(
         'permission_ceiling': meta['permission_ceiling'],
         'created_at': now,
     }
-    bindings = _submission_bindings(manifest, source_scope)
+    bindings = _submission_bindings(manifest, host)
     store.write_manifest(run_dir, manifest)
 
     nodes_init = []
@@ -390,7 +356,7 @@ def start_workflow(
     for nid, art in reused.items():
         store.append_event(run_dir, 1, 'node.reused', node_id=nid, detail={'child_run_id': art['run_id']})
 
-    _spawn_orchestrator(root, wf_run_id, 1, bindings)
+    _spawn_orchestrator(root, wf_run_id, 1, bindings, host.launcher)
     return show_workflow_run(root, wf_run_id)
 
 
@@ -533,23 +499,15 @@ def cancel_workflow_run(
     wf_run_id: str,
     *,
     expected_attempt: int | None = None,
-    registry_path: Path | str | None = None,
-    registry_inventory: dict | None = None,
-    permission_ceiling: dict | None = None,
+    host=None,
 ) -> dict:
     """Stop a running workflow and propagate cancellation to every active child run."""
+    host = host or LocalHost()
     root = Path(host_root).absolute()
     run_dir = store.run_directory(root, wf_run_id)
     manifest = store.read_manifest(run_dir)
-    if registry_path is not None or registry_inventory is not None or permission_ceiling is not None:
-        resolver, resolved_map, _ = build_project_resolver(
-            root,
-            registry_path=registry_path or manifest.get('registry_path'),
-            registry_inventory=registry_inventory,
-            permission_ceiling=permission_ceiling if permission_ceiling is not None else manifest.get('permission_ceiling'),
-        )
-        for alias, ref in (manifest['spec'].get('projects') or {}).items():
-            resolver(alias, ref)
+    if host.verifies_existing_runs:
+        resolved_map, _ = resolve_involved(root, manifest['spec'], host=host)
         perm_issues = check_workflow_permissions(manifest['spec'], resolved_map, action='run_control')
         if perm_issues:
             raise PermissionError('; '.join(d['detail'] for d in perm_issues[:4]))
@@ -560,7 +518,8 @@ def cancel_workflow_run(
         for nid, nr in snap['nodes'].items():
             if nr['status'] in {'running', 'preparing', 'waiting_project'} and nr.get('child_run_id'):
                 try:
-                    auth = build_target_authority(manifest, nr['project_alias'], 'run_control')
+                    auth = host.authority(nr['project_root'], nr.get('project_workspace_id'), 'run_control',
+                                          nr['project_alias'])
                     runs.cancel(nr['project_root'], nr['child_run_id'], expected_attempt=nr.get('child_attempt'), authority=auth)
                 except Exception:
                     pass
@@ -685,13 +644,10 @@ def resume_workflow_run(
     *,
     from_node: str | None = None,
     reuse_runs: dict[str, str] | None = None,
-    registry_path: Path | str | None = None,
-    registry_inventory: dict | None = None,
-    project_map: dict[str, str | Path] | None = None,
-    permission_ceiling: dict | None = None,
-    source_scope=None,
+    host=None,
 ) -> dict:
     """Create a new workflow attempt skipping verified succeeded/reused nodes and spawn a fresh orchestrator."""
+    host = host or LocalHost()
     root = Path(host_root).absolute()
     run_dir = store.run_directory(root, wf_run_id)
     if store.is_orchestrator_alive(run_dir):
@@ -706,28 +662,16 @@ def resume_workflow_run(
     if from_node is not None and from_node not in nodes_by_id:
         raise ForgeError(f'指定的起始重跑节点不存在：{from_node}', code='invalid_request')
 
-    # Re-verify current cross-project permissions before launching the new attempt.
-    eff_reg = registry_path or manifest.get('registry_path')
-    eff_ceiling = permission_ceiling if permission_ceiling is not None else manifest.get('permission_ceiling')
-    eff_map = project_map
-    if eff_map is None and manifest.get('authority_mode') == 'trusted_local':
-        eff_map = {
-            alias: info['root']
-            for alias, info in (manifest.get('resolved_projects') or {}).items()
-            if alias != 'self' and info.get('root')
-        }
-    resolver, resolved_map, _ = build_project_resolver(
-        root,
-        registry_path=eff_reg,
-        registry_inventory=registry_inventory,
-        project_map=eff_map,
-        permission_ceiling=eff_ceiling,
-    )
-    for alias, ref in (spec.get('projects') or {}).items():
-        resolver(alias, ref)
+    # Re-resolve every project through the current host and verify its permissions before the new attempt.
+    resolved_map, _ = resolve_involved(root, spec, host=host)
     perm_issues = check_workflow_permissions(spec, resolved_map, action='run_submit')
     if perm_issues:
         raise PermissionError('; '.join(d['detail'] for d in perm_issues[:4]))
+    for alias, recorded in (manifest.get('resolved_projects') or {}).items():
+        current = (resolved_map.get(alias) or {}).get('root')
+        if current != recorded.get('root'):
+            raise ForgeError(f'项目 {alias} 的路径现在指向 {current}，与本次编排记录的 {recorded.get("root")} 不同，'
+                             '不能续跑；请重新运行编排。', code='conflict')
 
     explicit_reused = _validate_reuse_runs(spec, resolved_map, reuse_runs)
     rerun_set = _downstream_closure(spec, from_node) if from_node is not None else set()
@@ -799,7 +743,31 @@ def resume_workflow_run(
         else:
             next_nodes.append({**base, 'status': 'pending'})
 
-    bindings = _submission_bindings(manifest, source_scope)
+    bindings = _submission_bindings(manifest, host)
     store.create_attempt(run_dir, attempt=new_attempt, from_node=from_node, nodes_init=next_nodes)
-    _spawn_orchestrator(root, wf_run_id, new_attempt, bindings)
+    _spawn_orchestrator(root, wf_run_id, new_attempt, bindings, host.launcher)
     return show_workflow_run(root, wf_run_id, attempt=new_attempt)
+
+
+_LOG_PAGE = 64 * 1024
+
+
+def workflow_log(host_root: Path | str, wf_run_id: str, *, attempt: int | None = None, offset: int = 0) -> dict:
+    """One 64 KiB page of an attempt's orchestrator log (the current attempt by default)."""
+    if type(offset) is not int or offset < 0:
+        raise ForgeError('Log offset must be a non-negative integer', code='invalid_request')
+    root = Path(host_root).absolute()
+    run_dir = store.run_directory(root, wf_run_id)
+    selected = store.read_run_snapshot(run_dir, attempt=attempt, event_limit=1)['attempt']
+    try:
+        fd = os.open(store.log_path(run_dir, selected), os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return dict(status='listed', wf_run_id=wf_run_id, attempt=selected, text='', offset=0, next_offset=0,
+                    truncated=False)
+    with os.fdopen(fd, 'rb') as stream:
+        size = os.fstat(stream.fileno()).st_size
+        start = min(offset, size)
+        stream.seek(start)
+        raw = stream.read(_LOG_PAGE)
+    return dict(status='listed', wf_run_id=wf_run_id, attempt=selected, text=raw.decode('utf-8', errors='replace'),
+                offset=start, next_offset=start + len(raw), truncated=start + len(raw) < size)

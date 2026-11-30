@@ -1,4 +1,9 @@
-"""Detached per-workflow DAG supervisor process (zero background daemon; exits on completion)."""
+"""Detached per-workflow DAG supervisor process (zero background daemon; exits on completion).
+
+It acts only with the run authorities its host passed on stdin (``--host-bindings``): one for submitting and one
+for stopping child runs, per involved project. A host that brings its own authority kinds (the Workbench) starts
+it through a launcher that passes ``from_bootstrap``.
+"""
 from __future__ import annotations
 
 import json
@@ -15,9 +20,8 @@ from demiflow.forge.schema import ForgeError
 from demiflow.forge.workflow import resolve_node_overrides
 from demiflow.forge.process import process_identity
 from demiflow.forge.runs import manager as runs
-from demiflow.workbench.runs.authority import from_bootstrap
-from demiflow.workbench.workflows import store
-from demiflow.workbench.workflows.resolver import build_target_authority
+from demiflow.forge.runs.authority import from_bootstrap as forge_from_bootstrap
+from demiflow.forge.workflows import store
 
 _POLL_INTERVAL_S = 0.15
 _BUSY_RETRY_S = 0.4
@@ -47,7 +51,7 @@ def _child_error_message(child: dict) -> str:
     return f'子管线结束状态：{child.get("status", "failed")}'
 
 
-def _cancel_active_children(manifest: dict, active: dict[str, dict], cancelled_sent: set[str],
+def _cancel_active_children(authority_for, active: dict[str, dict], cancelled_sent: set[str],
                             run_dir: Path, attempt: int) -> None:
     for node_id, info in list(active.items()):
         if node_id in cancelled_sent:
@@ -57,7 +61,7 @@ def _cancel_active_children(manifest: dict, active: dict[str, dict], cancelled_s
             continue
         cancelled_sent.add(node_id)
         try:
-            auth = build_target_authority(manifest, info['project_alias'], 'run_control')
+            auth = authority_for(info['project_alias'], info['project_root'], 'run_control')
             runs.cancel(info['project_root'], child_run_id, expected_attempt=info.get('child_attempt'), authority=auth)
             store.append_event(run_dir, attempt, 'node.cancel_requested', node_id=node_id,
                                detail={'child_run_id': child_run_id})
@@ -66,7 +70,15 @@ def _cancel_active_children(manifest: dict, active: dict[str, dict], cancelled_s
                                detail={'child_run_id': child_run_id, 'message': str(exc)[:512]})
 
 
-def run_attempt(host_root: Path | str, wf_run_id: str, attempt: int, *, host_bindings=None) -> int:
+def run_attempt(host_root: Path | str, wf_run_id: str, attempt: int, *, host_bindings: dict,
+                from_bootstrap=forge_from_bootstrap) -> int:
+    def authority_for(alias: str, root: str, action: str):
+        granted = (host_bindings or {}).get(alias) or {}
+        if action not in granted:
+            raise ForgeError(f'The workflow host granted no {action} authority for project {alias}',
+                             code='operation_rejected')
+        return from_bootstrap(granted[action], root)
+
     run_dir = store.run_directory(host_root, wf_run_id)
     manifest = store.read_manifest(run_dir)
     spec = manifest['spec']
@@ -118,7 +130,7 @@ def run_attempt(host_root: Path | str, wf_run_id: str, attempt: int, *, host_bin
             while True:
                 stop_requested = stop_signal[0] or store.is_stop_requested(run_dir, attempt)
                 if stop_requested:
-                    _cancel_active_children(manifest, active, cancelled_sent, run_dir, attempt)
+                    _cancel_active_children(authority_for, active, cancelled_sent, run_dir, attempt)
 
                 # 1. Poll active child runs.
                 for nid in list(active):
@@ -201,7 +213,7 @@ def run_attempt(host_root: Path | str, wf_run_id: str, attempt: int, *, host_bin
                             pass
 
                 if fail_fast_triggered and active:
-                    _cancel_active_children(manifest, active, cancelled_sent, run_dir, attempt)
+                    _cancel_active_children(authority_for, active, cancelled_sent, run_dir, attempt)
 
                 # 2. Skip downstream nodes whose upstream failed / skipped / cancelled / interrupted.
                 for nid in topo_order:
@@ -260,8 +272,7 @@ def run_attempt(host_root: Path | str, wf_run_id: str, attempt: int, *, host_bin
 
                         # Try launching this node!
                         try:
-                            submit_auth = (from_bootstrap(host_bindings[proj_alias], target_root) if host_bindings is not None
-                                           else build_target_authority(manifest, proj_alias, 'run_submit'))
+                            submit_auth = authority_for(proj_alias, target_root, 'run_submit')
                             started = None
 
                             # Case A: resume an interrupted child run preserving P2/P4 checkpoints.
@@ -481,27 +492,27 @@ def run_attempt(host_root: Path | str, wf_run_id: str, attempt: int, *, host_bin
             return 1
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, from_bootstrap=None) -> int:
     args = sys.argv[1:] if argv is None else argv
-    bindings = None
-    if args[-1:] == ['--host-bindings']:
-        raw = sys.stdin.buffer.read(store.MAX_MANIFEST_BYTES + 1)
-        if len(raw) > store.MAX_MANIFEST_BYTES:
-            raise ForgeError('Workflow host bindings exceed their byte budget', code='resource_limit')
-        bindings = json.loads(raw)
-        if not isinstance(bindings, dict):
-            raise ForgeError('Invalid workflow host bindings', code='invalid_request')
-        args = args[:-1]
-    if len(args) != 4 or args[0] != 'run':
-        sys.stderr.write('usage: orchestrator.py run <host_root> <wf_run_id> <attempt>\n')
+    if len(args) != 5 or args[0] != 'run' or args[4] != '--host-bindings':
+        sys.stderr.write('usage: orchestrator.py run <host_root> <wf_run_id> <attempt> --host-bindings '
+                         '(run authorities on stdin)\n')
         return 2
+    raw = sys.stdin.buffer.read(store.MAX_MANIFEST_BYTES + 1)
+    if len(raw) > store.MAX_MANIFEST_BYTES:
+        raise ForgeError('Workflow host bindings exceed their byte budget', code='resource_limit')
+    bindings = json.loads(raw)
+    if not isinstance(bindings, dict) or not all(isinstance(v, dict) for v in bindings.values()):
+        raise ForgeError('Invalid workflow host bindings', code='invalid_request')
+    args = args[:-1]
     _, host_root, wf_run_id, raw_attempt = args
     try:
         attempt = int(raw_attempt)
     except ValueError:
         sys.stderr.write('invalid attempt number\n')
         return 2
-    return run_attempt(host_root, wf_run_id, attempt, host_bindings=bindings)
+    return run_attempt(host_root, wf_run_id, attempt, host_bindings=bindings,
+                       from_bootstrap=from_bootstrap or forge_from_bootstrap)
 
 
 if __name__ == '__main__':

@@ -22,8 +22,9 @@ from demiflow.forge.workflow import WORKFLOW_FORMAT
 from demiflow.workbench.projects import registry as console
 from demiflow.forge.runs import manager as runs
 
-from demiflow.workbench.workflows import manager as wf_mgr
-from demiflow.workbench.workflows import store as wf_store
+from demiflow.forge.workflows import manager as wf_mgr
+from demiflow.forge.workflows import store as wf_store
+from demiflow.workbench.workflows.resolver import WorkbenchHost
 
 
 def _wait_workflow(host_root: Path, wf_run_id: str, *, attempt: int | None = None, timeout: float = 150.0) -> dict:
@@ -35,6 +36,11 @@ def _wait_workflow(host_root: Path, wf_run_id: str, *, attempt: int | None = Non
             return last
         time.sleep(0.15)
     raise AssertionError(f'Workflow {wf_run_id} did not reach terminal state in {timeout}s: {last}')
+
+
+def _web(reg_path, ceiling):
+    """The Workbench host as its HTTP API builds one: a fresh registry snapshot for every call."""
+    return WorkbenchHost(registry_path=reg_path, permission_ceiling=ceiling)
 
 
 def _setup_two_projects(tmp_path: Path):
@@ -185,7 +191,7 @@ def _write_cross_project_workflow(proj_b: Path) -> str:
         'name': '跨项目合成与双分支对比评测',
         'description': 'proj_a 合成数据 -> proj_b 复用同一 Flow 跑 base/tuned -> fan-in 汇总',
         'projects': {
-            'synth': 'proj_a_synth',
+            'synth': '../proj_a',
         },
         'inputs': {
             'multiplier': {'type': 'integer', 'default': 10, 'description': '合成数据倍率'},
@@ -304,11 +310,11 @@ def test_cross_project_dag_fanout_fanin_multi_instance_and_rerun_reuse(tmp_path,
     # 1. Permission guard (WF-05): revoking proj_a run_submit must block start_workflow BEFORE creating any run.
     inv = console.load_registry(reg_path)
     console.set_permissions(reg_path, ws_a, expected=content_digest(inv), run_submit=False, run_control=False, attach=False)
-    insp_denied = wf_mgr.inspect_workflow(proj_b, wf_rel, registry_path=reg_path, permission_ceiling=ceiling)
+    insp_denied = wf_mgr.inspect_workflow(proj_b, wf_rel, host=_web(reg_path, ceiling))
     assert insp_denied['can_run'] is False
     assert any(d['rule'] == 'WF-05' for d in insp_denied['permission_diagnostics'])
     with pytest.raises(PermissionError, match='跨项目权限不足'):
-        wf_mgr.start_workflow(proj_b, wf_rel, registry_path=reg_path, permission_ceiling=ceiling)
+        wf_mgr.start_workflow(proj_b, wf_rel, host=_web(reg_path, ceiling))
 
     # Restore proj_a permission.
     inv = console.load_registry(reg_path)
@@ -321,8 +327,7 @@ def test_cross_project_dag_fanout_fanin_multi_instance_and_rerun_reuse(tmp_path,
     started = wf_mgr.start_workflow(
         proj_b, wf_rel,
         inputs={'multiplier': 10},
-        registry_path=reg_path,
-        permission_ceiling=ceiling,
+        host=_web(reg_path, ceiling),
     )
     done = _wait_workflow(proj_b, started['wf_run_id'])
     assert done['status'] == 'succeeded', (
@@ -364,8 +369,7 @@ def test_cross_project_dag_fanout_fanin_multi_instance_and_rerun_reuse(tmp_path,
     resumed = wf_mgr.resume_workflow_run(
         proj_b, done['wf_run_id'],
         from_node='branch_tuned',
-        registry_path=reg_path,
-        permission_ceiling=ceiling,
+        host=_web(reg_path, ceiling),
     )
     assert resumed['attempt'] == 2
     done2 = _wait_workflow(proj_b, done['wf_run_id'], attempt=2)
@@ -381,8 +385,7 @@ def test_cross_project_dag_fanout_fanin_multi_instance_and_rerun_reuse(tmp_path,
         proj_b, wf_rel,
         inputs={'multiplier': 10},
         reuse_runs={'gen_synth': gen_r1},
-        registry_path=reg_path,
-        permission_ceiling=ceiling,
+        host=_web(reg_path, ceiling),
     )
     done_reused = _wait_workflow(proj_b, started_reused['wf_run_id'])
     assert done_reused['status'] == 'succeeded', done_reused
@@ -395,12 +398,9 @@ def test_orchestrator_crash_reconcile_and_cli_commands(tmp_path, monkeypatch):
     proj_a, proj_b, reg_path, _, _ = _setup_two_projects(tmp_path)
     wf_rel = _write_cross_project_workflow(proj_b)
 
-    # First run via CLI (`demiflow workbench workflow validate / list / run / status / runs`)
+    # Validate through the Forge CLI: the other project's path is written in the workflow file itself.
     runner = CliRunner()
-    v_res = runner.invoke(cli_main, [
-        'workbench', 'workflow', 'validate', str(proj_b), wf_rel,
-        '--project', f'synth={proj_a}', '--json',
-    ])
+    v_res = runner.invoke(cli_main, ['forge', 'workflow', 'validate', '--root', str(proj_b), '--path', wf_rel, '--json'])
     assert v_res.exit_code == 0, v_res.output
     v_data = json.loads(v_res.output)
     assert v_data['status'] == 'passed' and v_data['can_run'] is True
@@ -422,13 +422,13 @@ def test_orchestrator_crash_reconcile_and_cli_commands(tmp_path, monkeypatch):
     single_wf = {
         'format': WORKFLOW_FORMAT,
         'name': '崩溃对账验证',
-        'projects': {'synth': 'proj_a_synth'},
+        'projects': {'synth': '../proj_a'},
         'nodes': [
             {'id': 'gen', 'title': '生成', 'project': 'synth', 'entry': 'flows/generate.py:run', 'params': 'configs/generate.json'},
         ],
     }
     (proj_b / 'workflows' / 'crash_test.json').write_text(json.dumps(single_wf), encoding='utf-8')
-    insp = wf_mgr.inspect_workflow(proj_b, 'workflows/crash_test.json', project_map={'synth': str(proj_a)})
+    insp = wf_mgr.inspect_workflow(proj_b, 'workflows/crash_test.json')
     wf_run_id = wf_store.new_workflow_run_id()
     run_dir = wf_store.run_directory(proj_b, wf_run_id)
     wf_store.write_manifest(run_dir, {

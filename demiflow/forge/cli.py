@@ -596,3 +596,5 @@ def register(main: click.Group) -> None:
 
     from .runs.cli import register as register_runs
     register_runs(forge)
+    from .workflows.cli import register as register_workflows
+    register_workflows(forge)

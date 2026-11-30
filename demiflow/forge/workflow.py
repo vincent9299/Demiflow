@@ -14,6 +14,7 @@ from __future__ import annotations
 from collections import deque
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import re
 
@@ -64,17 +65,47 @@ def validate_workflow_path(root: Path | str, path: str) -> Path:
     return target
 
 
-def is_valid_project_reference(ref) -> bool:
-    """Logical project reference (registered project name or workspace id). Rejects filesystem paths."""
-    if type(ref) is not str or not ref or ref != ref.strip() or len(ref.encode('utf-8')) > 256:
-        return False
+MAX_PROJECT_REFERENCE_BYTES = 1024
+# The same roots a table binding may not read from (forge.project_bindings).
+PROJECT_FORBIDDEN_ROOTS = (Path('/etc'), Path('/proc'), Path('/sys'), Path('/dev'), Path('/root'))
+
+
+def project_reference_syntax_error(ref) -> str | None:
+    """Why ``ref`` cannot be a project path, judged by its spelling alone (None when it can)."""
+    if type(ref) is not str or not ref or ref != ref.strip() or len(ref.encode('utf-8')) > MAX_PROJECT_REFERENCE_BYTES:
+        return f'必须是非空、不超过 {MAX_PROJECT_REFERENCE_BYTES} 字节、首尾没有空格的路径'
     if any(ord(ch) < 32 for ch in ref):
-        return False
-    if ref.startswith(('/', '~', '.')) or '/' in ref or '\\' in ref or '://' in ref or '..' in ref:
-        return False
-    if len(ref) >= 2 and ref[1] == ':' and ref[0].isalpha():
-        return False
-    return True
+        return '不能包含控制字符'
+    if ref.startswith('~'):
+        return '不能以 "~" 开头'
+    if '://' in ref:
+        return '必须是文件路径，不能是网址'
+    if '\\' in ref or (len(ref) >= 2 and ref[1] == ':' and ref[0].isalpha()):
+        return '必须用 "/" 分隔，不能是 Windows 路径'
+    return None
+
+
+def normalized_project_reference(host_root: Path | str, ref: str) -> Path:
+    """Where ``ref`` points, lexically: an absolute path, or a path relative to ``host_root``."""
+    return Path(os.path.normpath(ref if os.path.isabs(ref) else Path(host_root).absolute() / ref))
+
+
+def project_reference_problem(host_root: Path | str, ref) -> str | None:
+    """Why ``ref`` cannot name a project, judged without touching the filesystem (None when it can)."""
+    problem = project_reference_syntax_error(ref)
+    if problem is not None:
+        return problem
+    target = normalized_project_reference(host_root, ref)
+    if any(part.startswith('.') for part in target.parts[1:]):
+        return f'进入了隐藏目录：{target}'
+    if any(target == root or root in target.parents for root in PROJECT_FORBIDDEN_ROOTS):
+        return f'指向系统目录：{target}'
+    return None
+
+
+def is_valid_project_reference(ref) -> bool:
+    """Project path as written in ``projects``: absolute, or relative to this project's root (spelling only)."""
+    return project_reference_syntax_error(ref) is None
 
 
 def parse_from_ref(expr: str) -> dict | None:
@@ -290,8 +321,8 @@ def validate_workflow(root: Path | str, path: str, *, control: dict | None = Non
                       project_resolver=None) -> dict:
     """Statically validate one ``workflows/<name>.json`` file and project its DAG structure.
 
-    ``project_resolver``, when provided (by Workbench or CLI), is called as
-    ``project_resolver(alias, logical_ref)`` and should return a dict::
+    ``project_resolver``, when provided (``forge.workflows.projects.build_project_resolver`` with the caller's
+    host), is called as ``project_resolver(alias, path_as_written)`` and should return a dict::
 
         {
             "resolved": True/False,
@@ -359,7 +390,7 @@ def validate_workflow(root: Path | str, path: str, *, control: dict | None = Non
     raw_projects = doc.get('projects', {})
     projects: dict[str, str] = {}
     if type(raw_projects) is not dict:
-        diagnostics.append(diagnostic('WF-01', rel_path, 'projects 必须为“别名 -> 注册项目名或工作区 ID”的对象。'))
+        diagnostics.append(diagnostic('WF-01', rel_path, 'projects 必须为“别名 -> 项目路径”的对象（绝对路径或相对本项目根目录的路径）。'))
     elif len(raw_projects) > MAX_WORKFLOW_PROJECTS:
         diagnostics.append(diagnostic('WF-01', rel_path, f'引用外部项目数超过上限 ({MAX_WORKFLOW_PROJECTS})。'))
     else:
@@ -367,10 +398,11 @@ def validate_workflow(root: Path | str, path: str, *, control: dict | None = Non
             if type(alias) is not str or alias == 'self' or not _ID_RE.fullmatch(alias):
                 diagnostics.append(diagnostic('WF-01', rel_path, f'项目别名无效或与保留名 "self" 冲突：{alias!r}。'))
                 continue
-            if not is_valid_project_reference(ref):
+            problem = project_reference_problem(root_path, ref)
+            if problem is not None:
                 diagnostics.append(diagnostic(
                     'WF-07', rel_path,
-                    f'项目引用 {alias!r} -> {ref!r} 禁止写入宿主机路径，必须使用已注册的项目名或工作区 ID。',
+                    f'项目引用 {alias!r} -> {ref!r} {problem}；请写对方项目的绝对路径或相对本项目根目录的路径。',
                 ))
                 continue
             projects[alias] = ref

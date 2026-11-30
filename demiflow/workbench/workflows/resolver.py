@@ -1,6 +1,12 @@
-"""Cross-project alias resolution and explicit per-project permission checks for workflows."""
+"""The Workbench as a workflow host: registered projects, registry permissions and the author catalog.
+
+Forge resolves every workflow project reference by path (``forge.workflows.projects``). The Workbench only
+admits a resolved directory when it is a registered project, grants the registry permissions under the web
+ceiling, and acts through ``WebAuthority``; it never maps names to directories for a run.
+"""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from demiflow.forge.runtime.context import flow_summary
@@ -8,11 +14,11 @@ from demiflow.forge.project_io import read_control, relative_path
 from demiflow.forge.schema import canonical
 
 from demiflow.forge.project import load_project
-from demiflow.forge.schema import diagnostic
 from demiflow.forge.schema import ForgeError
+from demiflow.forge.workflows.projects import resolve_reference
 from demiflow.workbench.projects import registry as console
 from demiflow.workbench.projects import workspace as ws
-from demiflow.workbench.runs.authority import LocalAuthority, WebAuthority
+from demiflow.workbench.runs.authority import WebAuthority
 
 
 def _effective_permissions(item: dict, ceiling: dict | None) -> dict[str, bool]:
@@ -22,8 +28,15 @@ def _effective_permissions(item: dict, ceiling: dict | None) -> dict[str, bool]:
     return {k: bool(base.get(k) and ceiling.get(k, True)) for k in console.PERMISSIONS}
 
 
-def _find_in_inventory(inventory: dict, logical_ref: str) -> tuple[str, dict] | None:
+def _find_in_inventory(inventory: dict, logical_ref: str, base: Path | None = None) -> tuple[str, dict] | None:
     projects = inventory.get('projects') or {}
+    # 0. A relative workflow path reference, resolved against the current project like a run resolves it.
+    #    Absolute host paths are never accepted here, as the catalog never shows them.
+    if (base is not None and not os.path.isabs(logical_ref)
+            and ('/' in logical_ref or logical_ref.startswith('.'))):
+        target = resolve_reference(base, logical_ref)
+        matches = [(ws_id, item) for ws_id, item in projects.items() if Path(item['root']).absolute() == target]
+        return matches[0] if len(matches) == 1 else None
     # 1. Exact workspace ID match.
     if logical_ref in projects:
         return logical_ref, projects[logical_ref]
@@ -46,7 +59,7 @@ def registered_project_catalog(authority, workspace, root, arguments):
     offset, limit = arguments.get('offset', 0), arguments.get('limit', 8)
     project = arguments.get('project')
     if (type(offset) is not int or not 0 <= offset <= 16384 or type(limit) is not int or not 1 <= limit <= 16
-            or ('project' in arguments and (not isinstance(project, str) or not 0 < len(project) <= 256))):
+            or ('project' in arguments and (not isinstance(project, str) or not 0 < len(project.encode()) <= 1024))):
         raise ForgeError('Invalid project selector or page', code='invalid_request')
     if any(not project or not isinstance(arguments[k], str) or not 0 < len(arguments[k]) <= 1024
            for k in ('entry', 'params') if k in arguments):
@@ -60,14 +73,18 @@ def registered_project_catalog(authority, workspace, root, arguments):
         raise ForgeError('Current project is unavailable in the registry', code='operation_rejected') from exc
 
     def summary(key, item):
-        return dict(workspace_id=key, name=item['name'],
+        # path (relative to the current project, never the host path) is what an author writes in projects.
+        return dict(workspace_id=key, name=item['name'], path=os.path.relpath(item['root'], Path(root).absolute()),
                     run_submit=bool(authority['run_submit'] and console.permissions(item)['run_submit']))
 
     if project is None:
         members = sorted(inventory['projects'].items())
         return dict(projects=[summary(key, item) for key, item in members[offset:offset + limit]],
                     next_offset=offset + limit if offset + limit < len(members) else None)
-    found = _find_in_inventory(inventory, project)
+    try:
+        found = _find_in_inventory(inventory, project, base=Path(root).absolute())
+    except ForgeError as exc:
+        raise ForgeError('Project is unavailable in the registry', code='not_found') from exc
     if found is None:
         raise ForgeError('Project is unavailable in the registry', code='not_found')
     key, item = found
@@ -136,234 +153,50 @@ def workflow_review_observations(catalog, definitions):
     return facts
 
 
-def _host_inventory_entry(inventory: dict | None, host_root: Path, host_ws_id: str) -> tuple[str | None, dict | None]:
-    if not inventory:
+class WorkbenchHost:
+    """What the Workbench grants a workflow: registered projects only, registry permissions under the web ceiling."""
+
+    mode = 'web'
+    launcher = str(Path(__file__).resolve().with_name('launcher.py'))
+    verifies_existing_runs = True
+
+    def __init__(self, *, registry_path=None, inventory=None, permission_ceiling=None, source_scope=None):
+        self.registry_path = str(Path(registry_path).absolute()) if registry_path is not None else None
+        if inventory is None and self.registry_path is not None:
+            inventory = console.load_registry(self.registry_path)
+        self.inventory = inventory or {}
+        self.ceiling = dict(permission_ceiling) if permission_ceiling is not None else None
+        self.source_scope = source_scope
+
+    def _member(self, root: Path):
+        for key, item in (self.inventory.get('projects') or {}).items():
+            if Path(item['root']).absolute() == root:
+                return key, item
         return None, None
-    projects = inventory.get('projects') or {}
-    if host_ws_id in projects:
-        return host_ws_id, projects[host_ws_id]
-    host_str = str(host_root)
-    for ws_id, item in projects.items():
-        if item.get('root') == host_str:
-            return ws_id, item
-    return None, None
 
+    def access(self, root: Path, control: dict, *, is_self: bool) -> dict:
+        key, item = self._member(Path(root).absolute())
+        if item is None:
+            if not is_self:
+                raise ForgeError(f'{root} 不是工作台已登记的项目；请先在工作台添加该项目并开启所需权限',
+                                 code='operation_rejected')
+            permissions = ({k: bool(self.ceiling.get(k, True)) for k in console.PERMISSIONS}
+                           if self.ceiling is not None else {k: True for k in console.PERMISSIONS})
+            return dict(workspace_id=ws.workspace_id(root, control), permissions=permissions)
+        if ws.workspace_id(root, control) != key:
+            raise ForgeError('目标项目身份与注册表记录不一致', code='conflict')
+        return dict(workspace_id=key, permissions=_effective_permissions(item, self.ceiling))
 
-def build_project_resolver(
-    host_root: Path | str,
-    *,
-    registry_path: Path | str | None = None,
-    registry_inventory: dict | None = None,
-    project_map: dict[str, str | Path] | None = None,
-    permission_ceiling: dict | None = None,
-):
-    """Build a resolver callback compatible with ``forge.workflow.validate_workflow`` plus full metadata."""
-    host = Path(host_root).absolute()
-    _, host_control = load_project(host)
-    host_ws_id = ws.workspace_id(host, host_control)
+    def manifest_fields(self) -> dict:
+        return dict(authority_mode=self.mode, registry_path=self.registry_path, permission_ceiling=self.ceiling)
 
-    inventory = registry_inventory
-    reg_path_str: str | None = None
-    if registry_path is not None:
-        reg_path_str = str(Path(registry_path).absolute())
-        if inventory is None:
-            inventory = console.load_registry(reg_path_str)
-
-    host_reg_id, host_item = _host_inventory_entry(inventory, host, host_ws_id)
-    if host_item is not None:
-        host_perms = _effective_permissions(host_item, permission_ceiling)
-    elif permission_ceiling is not None:
-        host_perms = {k: bool(permission_ceiling.get(k, True)) for k in console.PERMISSIONS}
-    else:
-        host_perms = {k: True for k in console.PERMISSIONS}
-
-    resolved_map: dict[str, dict] = {
-        'self': {
-            'alias': 'self',
-            'logical_ref': host_control['name'],
-            'resolved': True,
-            'workspace_id': host_reg_id or host_ws_id,
-            'name': host_control['name'],
-            'root': str(host),
-            'control': host_control,
-            'permissions': host_perms,
-            'is_self': True,
-            'error': None,
-        }
-    }
-
-    explicit_map = {}
-    if project_map:
-        for k, v in project_map.items():
-            explicit_map[str(k)] = Path(v).absolute()
-
-    def resolve(alias: str, logical_ref: str) -> dict:
-        if alias in resolved_map:
-            return resolved_map[alias]
-        # 1. Explicit CLI --project alias=/path mapping (trusted local CLI mode only).
-        if alias in explicit_map or logical_ref in explicit_map:
-            target_root = explicit_map.get(alias) or explicit_map[logical_ref]
-            try:
-                ws.no_symlinks(target_root)
-                _, ctrl = load_project(target_root)
-                ws_id = ws.workspace_id(target_root, ctrl)
-                info = {
-                    'alias': alias,
-                    'logical_ref': logical_ref,
-                    'resolved': True,
-                    'workspace_id': ws_id,
-                    'name': ctrl['name'],
-                    'root': str(target_root),
-                    'control': ctrl,
-                    'permissions': {k: True for k in console.PERMISSIONS},
-                    'is_self': target_root == host,
-                    'error': None,
-                }
-            except (ForgeError, OSError) as exc:
-                info = {
-                    'alias': alias,
-                    'logical_ref': logical_ref,
-                    'resolved': False,
-                    'workspace_id': None,
-                    'name': logical_ref,
-                    'root': str(target_root),
-                    'control': None,
-                    'permissions': {k: False for k in console.PERMISSIONS},
-                    'is_self': False,
-                    'error': str(exc),
-                }
-            resolved_map[alias] = info
-            return info
-
-        # 2. Match host project itself by name or workspace ID.
-        if logical_ref in {host_control['name'], host_ws_id}:
-            info = {**resolved_map['self'], 'alias': alias, 'logical_ref': logical_ref}
-            resolved_map[alias] = info
-            return info
-
-        # 3. Resolve through Workbench project registry.
-        if inventory is not None:
-            try:
-                found = _find_in_inventory(inventory, logical_ref)
-            except ForgeError as exc:
-                info = {
-                    'alias': alias,
-                    'logical_ref': logical_ref,
-                    'resolved': False,
-                    'workspace_id': None,
-                    'name': logical_ref,
-                    'root': None,
-                    'control': None,
-                    'permissions': {k: False for k in console.PERMISSIONS},
-                    'is_self': False,
-                    'error': str(exc),
-                }
-                resolved_map[alias] = info
-                return info
-            if found is not None:
-                ws_id, item = found
-                target_root = Path(item['root']).absolute()
-                try:
-                    ws.no_symlinks(target_root)
-                    _, ctrl = load_project(target_root)
-                    if ws.workspace_id(target_root, ctrl) != ws_id:
-                        raise ForgeError('目标项目身份与注册表记录不一致')
-                    perms = _effective_permissions(item, permission_ceiling)
-                    info = {
-                        'alias': alias,
-                        'logical_ref': logical_ref,
-                        'resolved': True,
-                        'workspace_id': ws_id,
-                        'name': ctrl['name'],
-                        'root': str(target_root),
-                        'control': ctrl,
-                        'permissions': perms,
-                        'is_self': target_root == host,
-                        'error': None,
-                    }
-                except (ForgeError, OSError) as exc:
-                    info = {
-                        'alias': alias,
-                        'logical_ref': logical_ref,
-                        'resolved': False,
-                        'workspace_id': ws_id,
-                        'name': item.get('name', logical_ref),
-                        'root': str(target_root),
-                        'control': None,
-                        'permissions': {k: False for k in console.PERMISSIONS},
-                        'is_self': False,
-                        'error': str(exc),
-                    }
-                resolved_map[alias] = info
-                return info
-
-        info = {
-            'alias': alias,
-            'logical_ref': logical_ref,
-            'resolved': False,
-            'workspace_id': None,
-            'name': logical_ref,
-            'root': None,
-            'control': None,
-            'permissions': {k: False for k in console.PERMISSIONS},
-            'is_self': False,
-            'error': f'未在工作台项目注册表中找到项目 {logical_ref!r}（CLI 模式可通过 --project {alias}=/abs/path 指定）',
-        }
-        resolved_map[alias] = info
-        return info
-
-    return resolve, resolved_map, {
-        'host_workspace_id': host_reg_id or host_ws_id,
-        'registry_path': reg_path_str,
-        'permission_ceiling': dict(permission_ceiling) if permission_ceiling is not None else None,
-        'authority_mode': 'web' if (registry_path is not None or permission_ceiling is not None) else 'trusted_local',
-    }
-
-
-def check_workflow_permissions(spec: dict, resolved_map: dict[str, dict], *,
-                               action: str = 'run_submit') -> list[dict]:
-    """Verify every project referenced by ``spec`` is resolved and grants ``action``."""
-    issues: list[dict] = []
-    label = {'run_submit': '管线运行 (run_submit)', 'run_control': '管线停止与控制 (run_control)'}.get(action, action)
-    seen: set[str] = set()
-    for alias in spec.get('involved_projects') or ('self',):
-        if alias in seen:
-            continue
-        seen.add(alias)
-        info = resolved_map.get(alias)
-        if info is None or not info.get('resolved'):
-            issues.append(diagnostic(
-                'WF-03', spec.get('path', ''),
-                f'项目 {alias} 未解析：{info.get("error") if info else "未知项目别名"}。',
-            ))
-            continue
-        perms = info.get('permissions') or {}
-        if not perms.get(action):
-            issues.append(diagnostic(
-                'WF-05', spec.get('path', ''),
-                f'跨项目权限不足：项目「{info["name"]}」（{alias}）未开启「{label}」权限，请先在该项目的项目设置中授权。',
-            ))
-    return issues
-
-
-def build_target_authority(manifest: dict, project_alias: str, action: str, *, source_scope=None):
-    """Construct the exact LocalAuthority or WebAuthority for a target project in a workflow run."""
-    proj = (manifest.get('resolved_projects') or {}).get(project_alias)
-    if proj is None or not proj.get('root'):
-        raise ForgeError(f'Workflow manifest missing target project: {project_alias}', code='conflict')
-    target_root = str(Path(proj['root']).absolute())
-    mode = manifest.get('authority_mode', 'trusted_local')
-    if mode != 'web':
-        return LocalAuthority(target_root)
-    reg_path = manifest.get('registry_path')
-    ceiling_map = manifest.get('permission_ceiling') or {}
-    ceiling = action == 'read' or bool(ceiling_map.get(action, False))
-    ws_id = proj.get('workspace_id')
-    if reg_path is not None:
-        inventory = console.load_registry(reg_path)
-        item = (inventory.get('projects') or {}).get(ws_id)
+    def authority(self, root: str, workspace: str | None, action: str, alias: str):
+        ceiling = action == 'read' or bool((self.ceiling or {}).get(action, False))
+        if self.registry_path is not None:
+            item = (console.load_registry(self.registry_path).get('projects') or {}).get(workspace)
+        else:
+            item = (self.inventory.get('projects') or {}).get(workspace)
         grant = action == 'read' or (item is not None and console.permissions(item).get(action) is True)
-    else:
-        grant = action == 'read' or bool((proj.get('permissions') or {}).get(action, False))
-    allowed, denied = source_scope(ws_id, Path(target_root)) if source_scope is not None else (None, ())
-    return WebAuthority(target_root, ws_id, reg_path, action, ceiling, grant, allowed, tuple(map(str, denied)))
+        allowed, denied = self.source_scope(workspace, Path(root)) if self.source_scope is not None else (None, ())
+        return WebAuthority(str(Path(root).absolute()), workspace, self.registry_path, action, ceiling, grant,
+                            allowed, tuple(map(str, denied)))
