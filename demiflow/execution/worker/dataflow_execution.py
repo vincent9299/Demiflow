@@ -503,9 +503,6 @@ class DataflowWorkerExecutor:
             from demiflow.execution.exchange.local_capture import read_saved_boundary
             self._restored_boundary, _ = read_saved_boundary(contribution, work=work,
                 graph=self._graph, physical=self._physical, store=services.store, bounds=services.bounds)
-            if self._restored_boundary['gaps'] or self._restored_boundary['pending_inputs']:
-                raise _dataflow_error('UNSUPPORTED_CAPABILITY',
-                    'Saved input materials require the original cooperative gap replay consumer')
         channel_refs = {key: ArtifactRef(**dict(value)) for key, value in contribution.channels.items()}
         self._channels = restore_channels(self._input_specs + self._output_specs, channel_refs, services=services)
         self._restored_cursors = {cursor.split_id: cursor for cursor in contribution.sources}

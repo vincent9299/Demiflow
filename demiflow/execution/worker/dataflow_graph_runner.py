@@ -109,7 +109,7 @@ class WorkerGraphRunner:
         self._checkpoint_output_blocks = {}
         self._checkpoint_prefix = {'inputs': [], 'outputs': [], 'output_positions': []}
         self._checkpoint_metadata_bytes = 0
-        self._restored_checkpoint_gaps = ()
+        self._checkpoint_replay = None
         boundary = getattr(executor, '_restored_boundary', None)
         # A legacy whole contribution has route counters, not the exact
         # descriptor certificate required for a mixed local candidate.
@@ -125,8 +125,11 @@ class WorkerGraphRunner:
                 for item in output['blocks']:
                     self._checkpoint_output_blocks.setdefault(item['stream']['edge_id'], {})[
                         item['block']['delivery_id']] = item
-            self._restored_checkpoint_gaps = boundary['gaps']
             self.install_checkpoint_prefix(next_boundary_prefix(boundary, bounds=self.bounds))
+            from demiflow.execution.worker.checkpoint_replay import CheckpointInputReplay
+            self._checkpoint_replay = CheckpointInputReplay(boundary, specs=executor._input_specs,
+                graph=executor._graph, partition=self.partition, bounds=self.bounds)
+            executor._restored_boundary = None
         self._terminal_delivery_sequence = 0
         physical = executor._physical
         from demiflow.planning.dataflow_place import batch_carrier
@@ -594,7 +597,8 @@ class WorkerGraphRunner:
             work, epoch = self._work_binding
             if (self.e._work_binding != self._work_binding or self._paused
                     or self._sealed_cut is not None or self._inputs_sealed or self._cut_controls
-                    or self.e._cancel_event.is_set() or self._queue or self._direct_context is None
+                    or self.e._cancel_event.is_set() or self._queue or self._replaying_checkpoint
+                    or self._direct_context is None
                     or (payload.get('work_id'), payload.get('assignment_epoch')) != (work.work_id, epoch)
                     or not self._step_lock.acquire(blocking=False)):
                 return False
@@ -952,7 +956,7 @@ class WorkerGraphRunner:
         """Metadata-only selection; never dequeue or read future payloads."""
         result, owner, size, limit = [], None, 0, MAX_PEER_BATCH
         with self._condition:
-            if self._sealed_cut is not None or self._cut_controls:
+            if self._sealed_cut is not None or self._cut_controls or self._replaying_checkpoint:
                 return result
             for command in islice(self._queue, MAX_PEER_BATCH):
                 peer = command.get('block', {}).get('peer')
@@ -1199,7 +1203,9 @@ class WorkerGraphRunner:
                     self._leave_node(previous)
         with self._condition:
             command = (self._cut_controls.popleft() if self._cut_controls else
-                       self._queue.popleft() if self._sealed_cut is None and self._queue else None)
+                       self._queue.popleft() if self._sealed_cut is None and self._queue
+                       and (not self._replaying_checkpoint or self._queue[0]['kind'] in
+                            ('cut', 'receipt', 'satisfy', 'close_output')) else None)
             if command is not None:
                 # receive() may enqueue while the previous step is publishing
                 # its idle notification. Consuming new work invalidates that
@@ -1242,7 +1248,11 @@ class WorkerGraphRunner:
             else:
                 raise DataflowError('INVALID_CONTRACT', 'unknown business command')
             processed += 1
-        if self._sealed_cut is None and not self._paused and not self._cut:
+        replayed = False
+        if self._sealed_cut is None and not self._paused and not self._cut and self._replaying_checkpoint:
+            processed += self._checkpoint_replay.step(self)
+            replayed = True
+        if self._sealed_cut is None and not self._paused and not self._cut and not replayed:
             if self._fixed_key_exclusion is not None:
                 processed += self._fixed_key_exclusion.step(self)
             for split_id, reader in (() if self._fixed_key_exclusion else self.e._readers.items()):
@@ -1304,6 +1314,7 @@ class WorkerGraphRunner:
                 if node.kind == 'source' and not any(s.source_id == occ for s in self._source_splits):
                     self._finish_node(occ)
         if (self._sealed_cut is None and not (self._paused and self._idle_sent)
+                and not self._replaying_checkpoint
                 and (command is None or command['kind'] not in ('cut', 'receipt'))):
             if self._fixed_key_exclusion is None:
                 processed += self._advance_input_completions(max_records=max_records, deadline_ms=deadline_ms)
@@ -1314,7 +1325,7 @@ class WorkerGraphRunner:
             # Late business belongs to the next generation. It neither
             # changes the sealed frontier nor blocks its receipt/final recut.
             quiet = ((self._sealed_cut is not None or not self._queue)
-                     and not self._cut_controls
+                     and not self._cut_controls and not self._replaying_checkpoint
                      and (not self._credits or self._parkable_credits())
                      and not (getattr(self, '_park_requested', False)
                               and getattr(self, '_park_finish_pending', False))
@@ -1368,7 +1379,7 @@ class WorkerGraphRunner:
                 and not self._queue and not self._cut_controls and self._cut is None
                 and self._closed_inputs_drained()
                 and (self.e._checkpoint_command is None or self.e._checkpoint_handle is not None)
-                and not self._active_finishes and self._read_batch is None
+                and not self._active_finishes and self._read_batch is None and not self._replaying_checkpoint
                 and not (self._park_requested and self._park_finish_pending)
                 and set(self._credits) == set(self._credit_payloads)
                 and all(lease is not None and peer_key is None for lease, peer_key in self._credits.values())
@@ -1503,7 +1514,7 @@ class WorkerGraphRunner:
                               route_sequence=route_sequence, validated_raw=raw)
 
     def _frame_call(self, function, *args, _frame_retained=0, _frame_reader_growth=False,
-                    _frame_source_reader_growth=None, _frame_check_stop=None, **kwargs):
+                    _frame_source_reader_growth=None, _frame_check_stop=None, _frame_checkpoint_reader=None, **kwargs):
         """Original peer ACKs release codec room; never add another grant."""
         deadline = time.monotonic() + self.bounds.timeout_ms / 1000
         while True:
@@ -1529,8 +1540,14 @@ class WorkerGraphRunner:
                     source_bytes -= getattr(source, 'pending_inline_bytes', 0)
             if _frame_source_reader_growth is not None:
                 source_bytes -= _frame_source_reader_growth.buffered_bytes
+            replay = getattr(self, '_checkpoint_replay', None)
+            replay_bytes = replay.retained_bytes if replay is not None else 0
+            if replay is not None and _frame_checkpoint_reader is replay:
+                replay_bytes -= replay.reader_bytes  # This reader's actual codec hook includes its own buffer.
+            if replay is not None and any(value is replay._yielded_record for value in args):
+                replay_bytes -= replay._yielded_bytes  # The codec already measures its actual Record argument.
             retained = (peer_bytes + kernel_bytes + reader_bytes + source_bytes + _frame_retained
-                        + self._checkpoint_metadata_bytes)
+                        + self._checkpoint_metadata_bytes + replay_bytes)
             terminal = getattr(self, '_terminal_blocks', None)
             if terminal is not None and terminal._workspace_limit is not None:
                 from demiflow.execution.contracts.record_codec import metadata_bytes
@@ -1864,6 +1881,37 @@ class WorkerGraphRunner:
         self._frame_call(admit_checkpoint_metadata, size, self.bounds)
         values[payload['delivery_id']] = value
         self._checkpoint_metadata_bytes += size
+
+    @property
+    def _replaying_checkpoint(self):
+        replay = getattr(self, '_checkpoint_replay', None)
+        return replay is not None and replay.pending
+
+    def _prepare_recovered_input(self, stream, block, index, spec):
+        """Validate and prepare metadata before invoking the original callback."""
+        from demiflow.execution.contracts.local_boundary import merge_checkpoint_ranges, checkpoint_block_matches
+        from demiflow.execution.contracts.record_codec import metadata_bytes
+        key = (stream['edge_id'], stream['producer_partition'])
+        values = self._checkpoint_input_blocks.setdefault(key, {})
+        previous = values.get(block['delivery_id'])
+        if previous is not None and not checkpoint_block_matches(previous, block):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Recovered input changed original block identity')
+        ranges = [] if previous is None else list(previous['rows'])
+        value = {**block, 'rows': merge_checkpoint_ranges(ranges + [[index, index + 1]])}
+        delta = metadata_bytes(value) - (metadata_bytes(previous) if previous else 0)
+        return stream, spec, values, value, delta
+
+    def _record_recovered_input(self, stream, spec, values, value, delta):
+        """Only actual whole-block completion advances its original route tail."""
+        values[value['delivery_id']] = value
+        self._checkpoint_metadata_bytes += delta
+        if list(map(list, value['rows'])) == [[0, value['row_count']]]:
+            if spec.mode == 'memory_incremental':
+                frontiers = self._memory_frontiers.setdefault(stream['edge_id'], {})
+                frontiers[stream['producer_partition']] = max(
+                    frontiers.get(stream['producer_partition'], -1), value['last_route_sequence'])
+            elif spec.mode == 'durable_incremental':
+                self._consumed_deliveries[value['delivery_id']] = spec.channel_id
 
     def checkpoint_exchange_coverage(self):
         """Project actual boundary streams, including reachable empty streams."""
@@ -2640,6 +2688,9 @@ class WorkerGraphRunner:
         if self._join_probe is not None:
             self._join_probe[3].close()
             self._join_probe_values = self._join_probe = None
+        replay = getattr(self, '_checkpoint_replay', None)
+        if replay is not None:
+            replay.close()
         self._finite_input.close()
         self._terminal_blocks.close()
         for stream in self._finite.values():

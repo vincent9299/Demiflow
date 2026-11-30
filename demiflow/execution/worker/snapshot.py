@@ -60,6 +60,7 @@ class SnapshotHandle:
     terminal_occurrences: tuple = ()
     workspace: object = None
     prefix: object = None
+    pending_inputs: tuple = ()
     saved: dict = field(default_factory=dict, compare=False)  # Single saver-owned persistence progress.
 
     @property
@@ -157,6 +158,8 @@ def _capture_snapshot(runner, command, *, deadline, captures):
             transport_tails=runner._transport_tail_document(), finite_reads=runner._finite_input.snapshot())
         worker_frontier_roots(frontier_value, bounds=bounds)
         frontier = document(frontier_value, bounds.max_state_bytes)
+    replay = getattr(runner, '_checkpoint_replay', None)
+    pending_inputs, old_gaps = replay.remaining() if replay is not None else ((), ())
     inputs, outputs = [], []
     states = sorted(images)
     for source in sources:
@@ -203,18 +206,23 @@ def _capture_snapshot(runner, command, *, deadline, captures):
         output['output_id'] = boundary_contract.checkpoint_output_id(output, work_id=work.work_id, bounds=bounds)
         outputs.append(output)
     digest = boundary_contract.local_boundary_digest(cut_id=command.cut.cut_id, work_id=work.work_id,
-        plan_revision=command.cut.plan_revision, inputs=inputs, outputs=outputs, pending_inputs=[],
+        plan_revision=command.cut.plan_revision, inputs=inputs, outputs=outputs, pending_inputs=pending_inputs,
         state_digests={key: hashlib.sha256(raw).hexdigest() for key, raw in images.items()}, bounds=bounds,
         prefix=prefix)
     gaps = tuple(GapCapture(cut_id=command.cut.cut_id, capture_id=command.capture_id,
         work_id=work.work_id, assignment_epoch=epoch, stream=value['stream'], downstream_boundary=digest,
-        processed=value['coverage'], pending=dict(kind='edge', through_route=0, blocks=[]), bounds=bounds)
+        processed=value['coverage'], pending=next((item['coverage'] for item in pending_inputs
+            if item['stream'] == value['stream']), dict(kind='edge', through_route=0, blocks=[])), bounds=bounds)
         for value in inputs if value['stream']['kind'] == 'edge')
+    for gap in gaps:
+        for previous in old_gaps:
+            if previous['stream'] == gap.stream:
+                gap.adopt_saved_gap(previous)
     from demiflow.execution.contracts.record_codec import metadata_bytes
     retained = (sum(len(raw) for raw in images.values()) + len(frontier) + terminal.retained_bytes
                 + sum(value.retained_bytes for _, value in finite)
-                + sum(value.retained_bytes for value in sources)
-                + metadata_bytes(dict(inputs=inputs, outputs=outputs, prefix=prefix,
+                + sum(value.retained_bytes for value in sources) + sum(gap.retained_bytes for gap in gaps)
+                + metadata_bytes(dict(inputs=inputs, outputs=outputs, prefix=prefix, pending_inputs=pending_inputs,
                     channels=[channels.snapshot_document(spec.channel_id) for spec in channels.specs])))
     runner._frame_call(admit_workspace, retained, bounds)
     scoped = services.store.scoped(None, bounds=bounds, checkpoint_id=command.cut.cut_id,
@@ -227,7 +235,7 @@ def _capture_snapshot(runner, command, *, deadline, captures):
         channels, frontier, terminal, runner._terminal_spec, runner._terminal_schema_ref,
         runner._terminal_non_mapping_values, finite, tuple(e._effect_refs), retained, gaps,
         tuple(occurrence for occurrence, node in e._node_specs.items() if node.kind == 'terminal'),
-        e._frame_workspace, prefix=prefix)
+        e._frame_workspace, prefix=prefix, pending_inputs=tuple(_freeze(item) for item in pending_inputs))
     from functools import partial
     object.__setattr__(captured_services, 'check_stop', partial(_check_deadline, deadline))
     return handle
@@ -353,7 +361,7 @@ def persist_snapshot(handle):
     local = dict(schema=(boundary_contract.LOCAL_BOUNDARY_SCHEMA_V2 if handle.prefix is not None
                          else boundary_contract.LOCAL_BOUNDARY_SCHEMA), cut_id=command.cut.cut_id,
         work_id=handle.work.work_id, plan_revision=command.cut.plan_revision,
-        inputs=saved_inputs, outputs=outputs, pending_inputs=[], gaps=gaps,
+        inputs=saved_inputs, outputs=outputs, pending_inputs=thaw_json(handle.pending_inputs), gaps=gaps,
         state_ids=sorted(handle.images))
     if handle.prefix is not None:
         local['prefix'] = thaw_json(handle.prefix)
