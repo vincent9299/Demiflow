@@ -577,6 +577,7 @@ class WorkerJournalClient:
         self._physical_lease = lease
         self._bounds = bounds
         self._pending = {}
+        self._capture_pending = set()
         self._lock = threading.Lock()
         self._grant_doc = None
         self._sealed_request_policy_refs = None
@@ -621,14 +622,20 @@ class WorkerJournalClient:
             return view
 
     def close_work(self):
-        """Retire this exact local work authority after its original RPCs drain."""
+        """Retire business admission; registered capture RPCs keep their real owner.
+
+        The shared pending table and its physical bound remain occupied until
+        each actual call returns. The old view may only use its original
+        registered capture purpose after this business authority has closed.
+        """
         root = self._root
         with root._lock:
             if self._work_closed:
                 return
             if self._work_binding is None or self._work_binding != root._active_work:
                 raise DataflowError('FENCED', 'Journal close differs from the original work')
-            if any(binding == self._work_binding for binding, _ in root._pending.values()):
+            if any(binding == self._work_binding and operation not in root._capture_pending
+                   for operation, (binding, _) in root._pending.items()):
                 raise DataflowError('CAPACITY_PENDING', 'Original work journal RPCs have not drained')
             root._active_work = None
             self._work_closed = True
@@ -668,10 +675,14 @@ class WorkerJournalClient:
 
     def _request(self, kind: str, operation_id: str, payload):
         identifier(operation_id)
-        capture = kind == 'artifact' and payload.get('checkpoint_id') is not None
+        capture = kind == 'artifact' and (payload.get('checkpoint_id') is not None
+                                              or payload.get('checkpoint_capture_id') is not None)
         if capture:
             from demiflow.execution.contracts.dataflow_codec import decode_artifact_command
-            decode_artifact_command(payload, work_wire=True)
+            decoded = decode_artifact_command(payload, work_wire=True)
+            # Only the registered capture purpose survives logical work release.
+            # A legacy cut id alone is still ordinary work-scoped traffic.
+            capture = (decoded.checkpoint_id is not None and decoded.checkpoint_capture_id is not None)
         root = self._root
         event = self._event(kind, operation_id, payload)
         wire_id = event.operation_id
@@ -698,6 +709,8 @@ class WorkerJournalClient:
                 raise DataflowError("BUDGET_EXCEEDED", "worker journal pending table is full")
             pending = (self._work_binding, time.monotonic() + deadline_ms / 1000.0)
             root._pending[wire_id] = pending
+            if capture:
+                root._capture_pending.add(wire_id)
         try:
             reply = root._transport.request(event, deadline_ms=deadline_ms)
             with root._lock:
@@ -707,6 +720,7 @@ class WorkerJournalClient:
             with root._lock:
                 if root._pending.get(wire_id) is pending:
                     del root._pending[wire_id]
+                    root._capture_pending.discard(wire_id)
         if reply.status == "error":
             if reply.payload:
                 from demiflow.execution.contracts.dataflow_failures import restore_failure
