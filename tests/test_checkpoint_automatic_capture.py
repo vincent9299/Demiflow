@@ -24,7 +24,8 @@ def slow_identity(row):
     return row
 
 
-def test_public_dataset_automatically_commits_local_boundary_before_final_completion(tmp_path, monkeypatch):
+@pytest.mark.parametrize('worker_mode', ['thread', 'process'])
+def test_public_dataset_automatically_commits_local_boundary_before_final_completion(tmp_path, monkeypatch, worker_mode):
     observations, published = [], []
     from demiflow.execution.worker import snapshot
     capture, waits = snapshot.capture_snapshot, set()
@@ -48,7 +49,7 @@ def test_public_dataset_automatically_commits_local_boundary_before_final_comple
         return finish(execution, image)
     monkeypatch.setattr(DataflowExecution, '_finish_publication', finish_observed)
     with RunContext.start(tmp_path / 'run', limits=LIMITS) as run, data.local_execution(
-            workers=1, partitions=1, worker_mode='thread'):
+            workers=1, partitions=1, worker_mode=worker_mode):
         try:
             result = pipeline().take_all(max_rows=16, max_bytes=65536)
         except BaseException as error:
@@ -101,7 +102,8 @@ def test_natural_completion_wins_delayed_original_capture_without_synthetic_save
     assert not deferred
 
 
-def test_public_dataset_cold_resume_from_actual_nonzero_local_boundary(tmp_path, monkeypatch):
+@pytest.mark.parametrize('worker_mode', ['thread', 'process'])
+def test_public_dataset_cold_resume_from_actual_nonzero_local_boundary(tmp_path, monkeypatch, worker_mode):
     from test_whole_work_sdk_recovery import InterruptedAfterAcknowledgement
     finish = DataflowExecution._finish_publication
     acknowledged = []
@@ -113,14 +115,14 @@ def test_public_dataset_cold_resume_from_actual_nonzero_local_boundary(tmp_path,
         return finish(execution, image)
     with pytest.raises(InterruptedAfterAcknowledgement):
         with RunContext.start(tmp_path / 'run', limits=LIMITS) as run, data.local_execution(
-                workers=1, partitions=1, worker_mode='thread'):
+                workers=1, partitions=1, worker_mode=worker_mode):
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, '_finish_publication', interrupt_after_ack)
                 pipeline().take_all(max_rows=16, max_bytes=65536)
     assert len(acknowledged) == 1
     assert any(0 < value.sources[0].next_sequence < 16 for value in acknowledged[0].contributions)
-    with RunContext.resume(ref) as run, data.local_execution(workers=1, partitions=1, worker_mode='thread'):
+    with RunContext.resume(ref) as run, data.local_execution(workers=1, partitions=1, worker_mode=worker_mode):
         before = run.journal.execution_commits('action-1')
         assert pipeline().take_all(max_rows=16, max_bytes=65536) == [{'id': i} for i in range(16)]
         assert run.journal.execution_commits('action-1')[:len(before)] == before
