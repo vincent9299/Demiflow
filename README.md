@@ -352,7 +352,7 @@ flowchart LR
 A project declares this graph in `workflows/*.json` and refers to the table or model artifact actually published upstream with `$from`. To redo only the candidate scoring:
 
 ```bash
-demiflow workbench workflow resume ./my_project RUN_ID --from-node eval_candidate
+demiflow forge workflow resume --root ./my_project RUN_ID --from-node eval_candidate
 ```
 
 It reruns that node and everything downstream of it and reuses the other successful results that still qualify.

@@ -352,7 +352,7 @@ flowchart LR
 项目在 `workflows/*.json` 里声明这张图，用 `$from` 引用上游实际发布的表或模型产物。只想重做候选评分时：
 
 ```bash
-demiflow workbench workflow resume ./my_project RUN_ID --from-node eval_candidate
+demiflow forge workflow resume --root ./my_project RUN_ID --from-node eval_candidate
 ```
 
 它重跑这个节点及其下游，其余符合条件的成功结果直接复用。

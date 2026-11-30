@@ -171,6 +171,19 @@ demiflow workbench run show ./experiment RUN_ID
 
 受管运行对 Flow 有额外要求，不满足时 `prepare` 会拒绝并说明原因。例如写 Lance 表必须用 `mode="create"` 并给出显式 `schema`（上面的例子已经这样写）；项目目录还需要位于部署允许的运行分区内。
 
+## 运行编排
+
+`workflows/*.json` 声明的多管线编排只用 Forge 就能运行，不需要工作台。编排里引用其他项目写对方项目的路径：绝对路径，或相对本项目根目录的路径。
+
+```bash
+demiflow forge workflow validate --root ./my_project --path workflows/eval.json
+demiflow forge workflow run --root ./my_project --path workflows/eval.json --inputs '{"scale": 2}'
+demiflow forge workflow status --root ./my_project WF_RUN_ID
+demiflow forge workflow resume --root ./my_project WF_RUN_ID --from-node eval_candidate
+```
+
+`validate` 解析每个项目路径并报告能否运行。其他子命令：`list`、`runs`、`logs`、`cancel`、`reconcile`；Agent 可用的 `workflow.*` 操作见 `demiflow forge workflow tools`。项目声明了依赖时，用 `--python 别名=解释器路径` 给出该项目的 Python（本项目写 `self=...`）。运行记录保存在本项目的 `.forge/workflow-runs/`，工作台的编排页面读写同一份记录；工作台只接纳已登记并开启运行权限的项目。
+
 ## 需要知道的限制
 
 - Forge 的检查和登记不提供沙箱：绕过 Forge 直接用 Python 执行的代码不受它约束。
