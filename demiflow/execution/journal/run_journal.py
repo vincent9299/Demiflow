@@ -1089,6 +1089,9 @@ class RunJournal:
                     raise DataflowError('INVALID_CONTRACT', 'Artifact closure operation belongs to another root')
                 if db.execute('SELECT count(*) FROM runtime_artifact_closures').fetchone()[0] >= _MAX_ARTIFACT_OWNERS:
                     raise DataflowError('BUDGET_EXCEEDED', 'Artifact closure receipt count exceeds the owner bound')
+                active_members = db.execute('SELECT count(*) FROM runtime_artifact_closure_members').fetchone()[0]
+                if active_members + len(entries) > _MAX_ARTIFACT_OWNERS:
+                    raise DataflowError('BUDGET_EXCEEDED', 'Run artifact closure membership exceeds the owner bound')
                 db.execute('INSERT INTO runtime_artifact_closures VALUES (?,?,?,?,?,?,?,?,?,\'registering\',NULL)',
                            (operation_id, store_id, digest, key, owner, root, origin, member_digest, len(entries)))
 
@@ -1111,6 +1114,8 @@ class RunJournal:
                     self._closure_owner(db, part_store, part_digest, part_key, owner)
                 if db.execute('SELECT count(*) FROM artifact_owner').fetchone()[0] > _MAX_ARTIFACT_OWNERS:
                     raise DataflowError('BUDGET_EXCEEDED', 'Artifact owner pin count exceeds budget')
+                if db.execute('SELECT count(*) FROM runtime_artifact_closure_members').fetchone()[0] > _MAX_ARTIFACT_OWNERS:
+                    raise DataflowError('BUDGET_EXCEEDED', 'Run artifact closure membership exceeds the owner bound')
 
         with self.execution_guard(fence) as db:
             self._artifact_worker_origin(db, binding)

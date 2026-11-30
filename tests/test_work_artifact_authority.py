@@ -76,6 +76,28 @@ def test_material_hold_rejects_missing_leaf_or_unknown_typed_carrier(tmp_path):
             assert db.execute('SELECT count(*) FROM runtime_artifact_closures').fetchone() == (0,)
 
 
+def test_repeated_leaf_across_roots_still_counts_in_the_original_membership_window(tmp_path, monkeypatch):
+    from demiflow.execution.journal import run_journal
+
+    monkeypatch.setattr(run_journal, '_MAX_ARTIFACT_OWNERS', 3)
+    with store_fixture(tmp_path) as (run, store, port):
+        leaf = put(store, b'one shared leaf')
+        first, second = (
+            put(store, encode_wire(completion(buffers=(leaf,), **options), type_name='WorkCompletion',
+                                   bounds=port._bounds), WORK_COMPLETION_MEDIA)
+            for options in ({}, {'completion_reason': 'terminal_satisfied'})
+        )
+        assert store.retain_closure(first, owner='same-owner').present
+        with pytest.raises(DataflowError, match='membership exceeds the owner bound'):
+            store.retain_closure(second, owner='same-owner')
+        with run.journal._connection() as db:
+            assert db.execute('SELECT count(*) FROM runtime_artifact_closure_members').fetchone() == (2,)
+            assert db.execute('SELECT status FROM runtime_artifact_closures').fetchall() == [('complete',)]
+        store.release_closure(first, owner='same-owner')
+        assert store.retain_closure(second, owner='same-owner').present
+        store.close()
+
+
 def test_handoff_and_cut_channel_wrappers_hold_the_same_actual_buffer(tmp_path):
     from demiflow.execution.exchange import dataflow_channels as exchange
     from test_runtime_v3_x import make_record
