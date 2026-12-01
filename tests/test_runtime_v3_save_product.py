@@ -172,7 +172,7 @@ def test_native_save_prepare_execute_and_fixed_result(root, monkeypatch):
 def test_stage_stays_visible_after_later_failure_and_reconcile_without_events(root):
     body=BODY.replace(
         ").write(\n        LanceWriteSpec(target['uri']",
-        ").run()\n    data.require(False, 'later failure')\n    rows.write(\n        LanceWriteSpec(target['uri']")
+        ").run()\n    raise ValueError('later failure')\n    rows.write(\n        LanceWriteSpec(target['uri']")
     prepared=prepare(root,body=body)
     result=execute(root,prepared)
     assert result['status']=='failed',result
