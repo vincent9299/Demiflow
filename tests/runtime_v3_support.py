@@ -111,7 +111,7 @@ SCENARIO_MODULES: dict[str, tuple[tuple[str, str], ...]] = {
     "model_effect_recovery": (('demiflow.execution.operator_bindings.dataflow_models', "M"), ('demiflow.execution.operator_bindings.dataflow_model_journal', "M")),
     "actor_state_lifecycle": (("demiflow.execution.kernels.operator", "K"), ("demiflow.execution.worker.runtime", "B")),
     "cache_materialize": (('demiflow.execution.operator_bindings.dataflow_models', "M"), ('demiflow.execution.outputs.dataflow_handles', "T")),
-    "queue_full_business": (('demiflow.execution.native_queue.dataflow_queue', "Q"), ('demiflow.execution.native_queue.queue_execution', "Q")),
+    "operator_full_business": (('demiflow.execution.operator_bindings.dataflow_search', "K"), ('demiflow.execution.operator_bindings.dataflow_fetch', "K"), ('demiflow.execution.outputs.write_operator', "K")),
     "memory_peak": (("demiflow.execution.action_driver.dataflow", "E"), ("demiflow.planning.dataflow_policy", "E")),
     "disk_gc": (("demiflow.execution.exchange.dataflow_channels", "X"), ("demiflow.execution.storage.objects", "H")),
     "remote_journal": (('demiflow.execution.journal.dataflow_authority', "H"), ('demiflow.execution.hosts.dataflow_worker_host', "H")),
@@ -551,7 +551,7 @@ class RuntimeV3Fixture:
         from demiflow.execution.pipeline.run_context import RunContext
         executor = LocalDatasetExecutor() if self.provider == "local" else RayDatasetExecutor()
         from contextlib import nullcontext
-        self_managed = scenario in {'commit_crash_matrix', 'model_effect_recovery', 'remote_journal', 'api_matrix',
+        self_managed = scenario in {'operator_full_business', 'commit_crash_matrix', 'model_effect_recovery', 'remote_journal', 'api_matrix',
             'multiworker_barrier', 'route_recovery', 'driver_restart', 'actor_state_lifecycle', 'performance',
             'history_identity', 'workbench_real_plan', 'product_regression', 'cpu_gpu_isolation', 'node_loss', 'two_hosts'}
         scope = nullcontext() if self_managed else RunContext.start(self.journal_dir / scenario)
@@ -1168,9 +1168,9 @@ def _s_cache_materialize(fx: RuntimeV3Fixture, fault: str | None) -> dict[str, A
     return {"historical_defects": results}
 
 
-def _s_queue_full_business(fx: RuntimeV3Fixture, fault: str | None) -> dict[str, Any]:
-    from runtime_v3_queue_business_scenarios import queue_full_business
-    return queue_full_business(fx, fault)
+def _s_operator_full_business(fx: RuntimeV3Fixture, fault: str | None) -> dict[str, Any]:
+    from runtime_v3_operator_business_scenarios import operator_full_business
+    return operator_full_business(fx, fault)
 
 
 def _s_memory_peak(fx: RuntimeV3Fixture, fault: str | None) -> dict[str, Any]:
@@ -1283,7 +1283,7 @@ _SCENARIO_FUNCS: dict[str, Callable[[RuntimeV3Fixture, str | None], dict[str, An
     "model_effect_recovery": _s_model_effect_recovery,
     "actor_state_lifecycle": _s_actor_state_lifecycle,
     "cache_materialize": _s_cache_materialize,
-    "queue_full_business": _s_queue_full_business,
+    "operator_full_business": _s_operator_full_business,
     "memory_peak": _s_memory_peak,
     "disk_gc": _s_disk_gc,
     "remote_journal": _s_remote_journal,

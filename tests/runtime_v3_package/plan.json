@@ -21260,15 +21260,15 @@
     {
       "lane": "V",
       "file": "tests/test_runtime_v3_acceptance.py",
-      "symbol": "test_queue_full_business",
+      "symbol": "test_operator_full_business",
       "signature": "(tmp_path, monkeypatch, runtime_v3_fixture) -> None",
       "contract": "C15",
       "intents": [
         "I07",
         "I09"
       ],
-      "behavior": "真实获取/校验/搜索→enqueue→claim→RawFetch→纯转换→QueueResultSink原子ACK→历史receipt读取→模型→Lance→后处理；显式ack_queue合法尾部另验",
-      "counterexample": "禁止把模型/Lance塞进原协议不支持的自动ACK拓扑；不是为调度手工materialize；保留frozen queue协议，空池开放继续等，lease失效不能ACK，legacy历史不升级认证",
+      "behavior": "真实普通search→flat_map→map_fetch内容校验→map转换→whole WriteOp→下游可见与原确认输出恢复；原共享sender与requests/wire账逐一核验",
+      "counterexample": "未知收费不能猜零或重发；业务算子不得创建子提交/第二账本；内容校验失败不得交付材料；whole输出未确认不能下游可见；恢复已确认结果不得重付费",
       "mode": "test",
       "environments": [
         "local",
@@ -21286,7 +21286,7 @@
       "callers": [],
       "status": "specified_not_implemented",
       "gate": "G-V",
-      "test_nodeid": "tests/test_runtime_v3_acceptance.py::test_queue_full_business",
+      "test_nodeid": "tests/test_runtime_v3_acceptance.py::test_operator_full_business",
       "errors": [
         "INVALID_CONTRACT",
         "BUDGET_EXCEEDED",

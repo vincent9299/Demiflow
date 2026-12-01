@@ -17,7 +17,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 from demiflow import data
 from demiflow.collect import FetchPolicy,HttpSource,CosSource
-from demiflow.objects import LocalObjectStore,ObjectRef
+from demiflow.objects import ObjectRef
 from demiflow.secrets import Secret
 
 
@@ -77,7 +77,7 @@ def test_cos_version_path_signing_if_match_and_known_failures(tmp_path,monkeypat
         requests=[{'uri':'cos://fixture-bucket/中文%20file','source_version':{'kind':'cos_version_id','value':'v1+&two'}},
             {'uri':'cos://fixture-bucket/etag','source_version':{'kind':'http_etag','value':'"version-etag"'}},
             {'uri':'cos://fixture-bucket/missing'},{'uri':'cos://fixture-bucket/denied'}]
-        rows=data.from_items([{'id':i,'request':r} for i,r in enumerate(requests)]).fetch(store=LocalObjectStore(tmp_path/'objects'),policy=p).take_all(max_rows=1_000_000, max_bytes=1024**3)
+        rows=data.from_items([{'id':i,'request':r} for i,r in enumerate(requests)]).map_fetch(policy=p,concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
         results={r['id']:r['result'] for r in rows}
         assert results[0]['status']=='ok' and ObjectRef(**results[0]['raw_ref']).read(max_bytes=1024)==body
         assert results[0]['source']['cos_version_id']=='v1+&two'
@@ -90,16 +90,16 @@ def test_cos_version_path_signing_if_match_and_known_failures(tmp_path,monkeypat
 
 
 @pytest.mark.parametrize('expired,hostname',[(True,False),(False,True)])
-def test_remote_tls_rejection_is_a_terminal_receipt(tmp_path,monkeypatch,expired,hostname):
+def test_remote_tls_rejection_is_a_terminal_result(tmp_path,monkeypatch,expired,hostname):
     with cos_origin(tmp_path,expired=expired,hostname=hostname) as (endpoint,cert,body,seen):
-        rows=data.from_items([{'request':{'uri':'cos://fixture-bucket/item'}}]).fetch(
-            store=LocalObjectStore(tmp_path/'objects'),policy=policy(endpoint,cert,monkeypatch)).take_all(max_rows=1_000_000, max_bytes=1024**3)
-        assert rows[0]['result']['reason']=='tls_peer_rejected' and rows[0]['result']['terminal']
+        rows=data.from_items([{'request':{'uri':'cos://fixture-bucket/item'}}]).map_fetch(
+            concurrency=1,policy=policy(endpoint,cert,monkeypatch)).take_all(max_rows=1_000_000, max_bytes=1024**3)
+        assert rows[0]['result']['reason']=='tls_peer_rejected' and rows[0]['result']['status']=='error'
         assert not seen
 
 
 def test_cos_version_mismatch_never_falls_back_to_current(tmp_path,monkeypatch):
     with cos_origin(tmp_path,wrong_version=True) as (endpoint,cert,body,seen):
-        row=data.from_items([{'request':{'uri':'cos://fixture-bucket/item','source_version':{'kind':'cos_version_id','value':'fixed'}}}]).fetch(
-            store=LocalObjectStore(tmp_path/'objects'),policy=policy(endpoint,cert,monkeypatch)).take(1)[0]
+        row=data.from_items([{'request':{'uri':'cos://fixture-bucket/item','source_version':{'kind':'cos_version_id','value':'fixed'}}}]).map_fetch(
+            concurrency=1,policy=policy(endpoint,cert,monkeypatch)).take(1)[0]
         assert row['result']['reason']=='source_version_mismatch' and len(seen)==1

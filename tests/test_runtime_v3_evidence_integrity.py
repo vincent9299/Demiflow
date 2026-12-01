@@ -10,7 +10,7 @@ import runtime_v3_support as support
     ('all_regressions', 'runtime_v3_regression_scenarios'),
     ('fairness_deadlock', 'runtime_v3_resource_scenarios'),
     ('memory_peak', 'runtime_v3_resource_scenarios'),
-    ('queue_full_business', 'runtime_v3_queue_business_scenarios'),
+    ('operator_full_business', 'runtime_v3_operator_business_scenarios'),
     ('history_identity', 'runtime_v3_product_scenarios'),
     ('workbench_real_plan', 'runtime_v3_product_scenarios'),
     ('product_regression', 'runtime_v3_product_scenarios'),

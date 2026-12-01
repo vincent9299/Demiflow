@@ -16,7 +16,7 @@ SCENARIOS = [
 ('model_effect_recovery','I07,I09','真实PromptActor/Embedding/Agent实现+本地transport，在发送前/已发/确认后断线','缺budget/coordinator、未知付费请求自动重试、跨attempt换key重复调用失败','local,ray'),
 ('actor_state_lifecycle','I07,I09','无钩子累加类、worker独立状态、共享状态并发、partial、锁、astartTask、close失败','运行资源不等业务无状态；任一owner失败不能阻止所有aclose','local,ray'),
 ('cache_materialize','I07,I09','原7个cache/asyncmaterialize失败全部真实复验，None/list/bytes/wide rows/取消/生命周期','不删7旧用例、不降低concurrency绕过缺陷；改变并发缓存可复用范围准确','local,ray'),
-('queue_full_business','I07,I09','真实获取/校验/搜索→enqueue→claim→RawFetch→纯转换→QueueResultSink原子ACK→历史receipt读取→模型→Lance→后处理；显式ack_queue合法尾部另验','禁止把模型/Lance塞进原协议不支持的自动ACK拓扑；不是为调度手工materialize；保留frozen queue协议，空池开放继续等，lease失效不能ACK，legacy历史不升级认证','local,ray'),
+('operator_full_business', 'I07,I09', '真实普通search→flat_map→map_fetch内容校验→map转换→whole WriteOp→下游可见与原确认输出恢复；原共享sender与requests/wire账逐一核验', '未知收费不能猜零或重发；业务算子不得创建子提交/第二账本；内容校验失败不得交付材料；whole输出未确认不能下游可见；恢复已确认结果不得重付费', 'local,ray'),
 ('memory_peak','I08','单行超限、宽行、Arrow等宽cast两副本、fanout、慢sink、状态+输出同时驻留','禁止分配后才check、用进程RSS替代payload预算、降低样本规模掩盖峰值','local,ray'),
 ('disk_gc','I03,I07,I08','durable/sealed通道容量耗尽、多crash、多个reader、effect/sink pin、取消reader','已提交引用不能删；孤儿须回收；manifest/evidence不得每cut全历史重写成O(n²)','local,ray'),
 ('remote_journal','I07,I10,I11','worker无driver数据库目录、禁止sqlite连接，实际跨进程effect/artifact/control请求','worker创建CommitCoordinator或第二账本、reserve写ref循环、丢响应二次计费失败','local,ray'),

@@ -128,8 +128,8 @@ def test_cache_materialize(runtime_v3_fixture):
     )
 
 
-def test_queue_full_business(runtime_v3_fixture):
-    _run_unified(runtime_v3_fixture, "queue_full_business")
+def test_operator_full_business(runtime_v3_fixture):
+    _run_unified(runtime_v3_fixture, "operator_full_business")
 
 
 def test_memory_peak(runtime_v3_fixture):
