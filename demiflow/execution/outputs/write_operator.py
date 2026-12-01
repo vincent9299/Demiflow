@@ -355,7 +355,7 @@ class GraphWriteService:
     def _inspect_whole(self, scope_id, declaration, fact, node, stage):
         from demiflow.execution.checkpoint.commit import CommitCoordinator
         from demiflow.execution.contracts.recovery_contract import RecoveryContractError
-        from demiflow.execution.pipeline.run_context import RunAction
+        from demiflow.execution.pipeline.run_context import RunAction, run_scope
         from demiflow.execution.outputs.sinks import resolve_native_target
         from .write_projection import NoEffectSink
 
@@ -389,7 +389,8 @@ class GraphWriteService:
         sink = (NoEffectSink(scope, sink_id) if empty else
                 resolve_native_target(scope, target, write_options=options, schema_merge_disk_bytes=disk_bytes))
         try:
-            CommitCoordinator(scope).inspect_completed(fact, {sink_id: sink})
+            with run_scope(self.run):
+                CommitCoordinator(scope).inspect_completed(fact, {sink_id: sink})
         except UnresolvedCommit as exc:
             raise DataflowError('UNKNOWN_EFFECT', 'Cannot establish original confirmed whole write') from exc
         except (OSError, ValueError, RecoveryContractError) as exc:
@@ -444,7 +445,7 @@ class GraphWriteService:
 
     def _commit(self, command, body, node, spec, ref, *, selection=None):
         from demiflow.execution.checkpoint.commit import CommitCoordinator
-        from demiflow.execution.pipeline.run_context import RunAction, payload_scope
+        from demiflow.execution.pipeline.run_context import RunAction, payload_scope, run_scope
         from demiflow.execution.outputs.sinks import resolve_native_target
 
         config = thaw_json(node.kernel.configuration)
@@ -456,7 +457,9 @@ class GraphWriteService:
         scope = RunAction(self.run, scope_id, declaration)
         limits = dict(memory_bytes=bounds.max_resident_bytes,
                       max_row_bytes=bounds.max_row_bytes, max_batch_bytes=bounds.max_batch_bytes)
-        with payload_scope(self.run, None, owner_limits=limits):
+        # This request may run on the original journal service thread. Bind
+        # its already authenticated driver owner, never the worker's context.
+        with run_scope(self.run), payload_scope(self.run, None, owner_limits=limits):
             from .write_projection import NoEffectSink
             sink = (NoEffectSink(scope, sink_id) if selection is not None and selection['selected'] == 0
                     and config['mode'] not in {'create', 'overwrite'}

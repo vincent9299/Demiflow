@@ -63,7 +63,7 @@ def test_locked_page_geometry_and_concurrent_growth_are_reserved(tmp_path, monke
 
     monkeypatch.setattr(_kv_sink, '_connection', raced)
     with RunContext.start(tmp_path/'run'), data.local_execution(workers=1, worker_mode='thread'):
-        data.from_items([{'key':'new','value':1}]).write_datasink(store.datasink())
+        data.from_items([{'key':'new','value':1}]).write(store.datasink(), mode='write').run()
     assert audits and all(item[0] == 65536 for item in audits)
     assert store.get('history')['value'] == 'keep' and store.get('new')['value'] == 1
     if grow:
