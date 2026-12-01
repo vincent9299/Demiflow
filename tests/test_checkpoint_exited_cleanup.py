@@ -5,6 +5,7 @@ import pytest
 
 from demiflow import data
 from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.recovery_contract import RecoveryContractError
 from demiflow.execution.journal.run_journal import RunJournal
 from demiflow.execution.pipeline.local_kernel import local_execution
 from demiflow.execution.pipeline.run_context import RunContext
@@ -36,7 +37,8 @@ def test_interrupted_real_capture_requires_exact_physical_exit_and_retires_once(
     monkeypatch.setattr(RunJournal, 'register_checkpoint_capture', interrupted)
     monkeypatch.setattr(RunJournal, 'cleanup_checkpoint_storage',
                         lambda *a, **kw: {'retired': (), 'blocked': (('deferred-test', 'observer'),)})
-    with RunContext.start(tmp_path / 'run', limits=LIMITS) as run, local_execution(
+    with pytest.raises(RecoveryContractError, match='unconfirmed actions'), RunContext.start(
+            tmp_path / 'run', limits=LIMITS) as run, local_execution(
             workers=1, partitions=1, worker_mode='thread'):
         with pytest.raises(InterruptedCapture):
             pipeline().take_all(max_rows=16, max_bytes=65536)
