@@ -127,6 +127,8 @@ def collect_rows(handle: "ActionHandle", *, limit: "int | None", bounds: "Bounds
                 rows.append(row)
                 retained_bytes += native
                 admit_bytes(reserve)
+                if isinstance(handle, RuntimeActionHandle):
+                    handle.mark_consumed(1)
                 del record, row
                 if not verify_complete and len(rows) == maximum_rows:
                     if hasattr(handle._execution, "satisfy_terminal"):
@@ -252,6 +254,12 @@ def iterate_batches(
         batch_bytes = 0
         window_bytes = min(handle.bounds.max_batch_bytes, handle.bounds.max_resident_bytes)
         schema_ref = None
+        def deliver_batch():
+            dropped = drop_last and len(batch) < size
+            result = None if dropped else _convert_batch(batch, batch_format, handle, schema=schemas.read(schema_ref))
+            if isinstance(handle, RuntimeActionHandle):
+                handle.mark_consumed(len(batch))
+            return dropped, result
         if hasattr(handle, 'set_read_admission'):
             def admit_read(record_bytes, pending_rows, pending_bytes):
                 # Current business batch and the next decoded read window must
@@ -265,8 +273,10 @@ def iterate_batches(
             for record in rows_iter:
                 current_ref = getattr(record, 'schema_ref', None)
                 if batch and current_ref != schema_ref:
-                    if not (drop_last and len(batch) < size):
-                        yield _convert_batch(batch, batch_format, handle, schema=schemas.read(schema_ref))
+                    dropped, result = deliver_batch()
+                    if not dropped:
+                        yield result
+                    del result
                     batch = []
                     batch_bytes = 0
                 schema_ref = current_ref
@@ -277,11 +287,15 @@ def iterate_batches(
                 batch_bytes = next_bytes
                 del record
                 if len(batch) >= size:
-                    yield _convert_batch(batch, batch_format, handle, schema=schemas.read(schema_ref))
+                    _, result = deliver_batch()
+                    yield result
+                    del result
                     batch = []
                     batch_bytes = 0
-            if batch and not (drop_last and len(batch) < size):
-                yield _convert_batch(batch, batch_format, handle, schema=schemas.read(schema_ref))
+            if batch:
+                dropped, result = deliver_batch()
+                if not dropped:
+                    yield result
         except GeneratorExit:
             raise
         except BaseException:
@@ -381,6 +395,9 @@ class TerminalSubscription:
         self._transport_closed = False
         self._queue = deque()
         self._replay = None
+        self._read_rows = self._consumed_rows = 0
+        self._publication = None
+        self._drained_work = None
         self.closed = False
 
     def bind_transport(self, receiver, transport):
@@ -397,7 +414,85 @@ class TerminalSubscription:
 
     def restore(self, publication, *, store):
         from demiflow.execution.outputs.replay import PublishedRecordReader
+        self._require_empty_reader()
         self._replay = PublishedRecordReader(publication, store=store, bounds=self._bounds)
+
+    def _require_empty_reader(self):
+        if self.closed:
+            raise DataflowError('CANCELLED', 'Terminal subscription is closed')
+        if (self._replay is not None or self._queue or self._live_arrow is not None
+                or self._live_block is not None or self._publication is not None
+                or self._drained_work is not None or self._read_rows != self._consumed_rows):
+            raise DataflowError('CAPACITY_PENDING', 'Terminal still owns its previous read or consumption window')
+
+    def append_publication(self, publication, *, work_id, start_row=0):
+        """Install one authenticated consecutive work; prefetch is not consumption."""
+        from .replay import PublishedRecordReader, work_publication
+        self._require_empty_reader()
+        publication, total = work_publication(publication, work_id=work_id, bounds=self._bounds)
+        if type(start_row) is not int or not 0 <= start_row <= total:
+            raise DataflowError('INVALID_CONTRACT', 'Terminal start row exceeds its original work output')
+        reader = PublishedRecordReader(publication, store=self._store, bounds=self._bounds)
+        def workspace(size):
+            if size > self._bounds.max_resident_bytes:
+                raise DataflowError('BUDGET_EXCEEDED', 'Terminal confirmed prefix exceeds its read workspace')
+        try:
+            for _ in range(start_row):
+                reader.peek(check_workspace=workspace)
+                reader.pop()
+        except StopIteration as error:
+            reader.close()
+            raise DataflowError('CORRUPT_ARTIFACT', 'Terminal prefix exceeds its actual output') from error
+        except BaseException:
+            reader.close()
+            raise
+        self._replay = reader
+        self._publication = dict(work_id=work_id, total=total, read=start_row, consumed=start_row, eof=False)
+
+    def _record_read(self, count):
+        current = self._publication
+        if current is not None:
+            if current['read'] + count > current['total']:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Terminal reader exceeded its manifest rows')
+            current['read'] += count
+        self._read_rows += count
+        self._mark_drained()
+
+    def _record_eof(self, pending):
+        current = self._publication
+        if current is not None:
+            if current['read'] + pending != current['total']:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Terminal reader ended before its manifest rows')
+            current['eof'] = True
+
+    def _mark_drained(self):
+        current = self._publication
+        if current is not None and current['eof'] and current['consumed'] == current['total']:
+            self._drained_work = current['work_id']
+
+    def mark_consumed(self, count):
+        """Confirm only the contiguous prefix actually accepted by this adapter."""
+        if self.closed:
+            raise DataflowError('CANCELLED', 'Closed terminal cannot confirm consumption')
+        if type(count) is not int or not 0 <= count <= self._read_rows - self._consumed_rows:
+            raise DataflowError('INVALID_CONTRACT', 'Terminal consumption exceeds its actual read prefix')
+        self._consumed_rows += count
+        if self._publication is not None:
+            self._publication['consumed'] += count
+        self._mark_drained()
+
+    def publication_progress(self):
+        """Return the actual consumed position; no prefetch or release is implied."""
+        current = self._publication
+        return (current['work_id'], current['consumed']) if current is not None else None
+
+    def poll_drained_work(self):
+        """Take one fully consumed work marker; leave physical release to its owner."""
+        if self.closed or self._drained_work is None:
+            return None
+        work, self._drained_work = self._drained_work, None
+        self._publication = None
+        return work
 
     def receive(self, payload, producer, *, work_id, assignment_epoch):
         if not self.closed and len(self._queue) >= self._bounds.max_pending_events:
@@ -465,7 +560,11 @@ class TerminalSubscription:
             while not self.closed and self._replay is not None and len(records) < max_records:
                 try:
                     unit = self._replay.peek_unit(check_workspace=workspace)
-                    if batch_values and not records and (arrow := self._replay.pop_batch()) is not None:
+                    from .arrow_rows import PublishedArrowRows
+                    if (batch_values and not records and isinstance(unit, PublishedArrowRows)
+                            and unit.batch.num_rows - unit.index <= max_records
+                            and (arrow := self._replay.pop_batch()) is not None):
+                        self._record_read(arrow.batch.num_rows - arrow.index)
                         return (arrow,)
                     if admit is not None:
                         # A real pending unit proves there is a next row. For
@@ -474,6 +573,7 @@ class TerminalSubscription:
                     del unit
                     raw, record_id, sequence, size = self._replay.peek(check_workspace=workspace)
                 except StopIteration:
+                    self._record_eof(len(records))
                     self._replay.close()
                     self._replay = None
                     break
@@ -510,7 +610,8 @@ class TerminalSubscription:
                             rows=header['rows'], first=header['sequence'], schema_ref=ArtifactRef(**header['schema_ref']),
                             schemas=RecordSchemas(store=self._store, bounds=self._bounds))
                     arrow = self._live_arrow
-                    if batch_values:
+                    as_batch = batch_values and arrow.batch.num_rows - arrow.index <= max_records
+                    if as_batch:
                         records.append(arrow)
                     else:
                         while arrow.index < arrow.batch.num_rows and len(records) < max_records:
@@ -527,7 +628,7 @@ class TerminalSubscription:
                             workspace(arrow.bytes)
                             records.append(record)
                             arrow.index += 1
-                    if batch_values or arrow.index == arrow.batch.num_rows:
+                    if as_batch or arrow.index == arrow.batch.num_rows:
                         self._live_arrow = None
                         self._queue.popleft()
                         self._acknowledge_arrow(header)
@@ -562,6 +663,9 @@ class TerminalSubscription:
                         self._live_block = None
                     continue
                 raise DataflowError('INVALID_CONTRACT', 'Live terminal input requires its declared block format')
+            from .arrow_rows import PublishedArrowRows
+            self._record_read(sum(record.batch.num_rows - record.index
+                if isinstance(record, PublishedArrowRows) else 1 for record in records))
             return tuple(records)
         finally:
             if self._live_block is not None:

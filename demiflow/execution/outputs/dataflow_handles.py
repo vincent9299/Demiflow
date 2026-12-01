@@ -98,6 +98,7 @@ class RuntimeActionHandle:
         self._failure: BaseException | None = None
         self._cleanup_errors: list[BaseException] = []
         self._yielded_rows = 0
+        self._read_rows = self._handed_rows = self._consumed_rows = 0
         self._yielded_bytes = 0
         self._read_admission = None
         self._read_count = None
@@ -199,7 +200,7 @@ class RuntimeActionHandle:
         if self._closed:
             return 0
         sizes = getattr(self, '_conversion_read_sizes', ())
-        consumed = max(0, self._yielded_rows - getattr(self, '_conversion_read_start', self._yielded_rows))
+        consumed = max(0, self._handed_rows - getattr(self, '_conversion_read_start', self._handed_rows))
         retained = sum(sizes[max(0, min(len(sizes), consumed) - 1):])
         return self.read_buffer_reserve() + retained
 
@@ -207,7 +208,7 @@ class RuntimeActionHandle:
         kind = getattr(self.request, 'kind', None)
         if kind not in {'take', 'take_all'}:
             return
-        count = self._yielded_rows + pending_rows
+        count = self._read_rows + pending_rows
         if size is not None:
             if kind == 'take_all':
                 maximum = self.request.arguments['max_rows']
@@ -226,7 +227,7 @@ class RuntimeActionHandle:
         if kind == 'take':
             limit = self.request.arguments.get('limit', 20)
             if limit is not None:
-                maximum = min(maximum, max(1, limit - self._yielded_rows))
+                maximum = min(maximum, max(1, limit - self._read_rows))
         if self._read_count is not None:
             maximum = min(maximum, max(1, self._read_count()))
         def admit(size, pending_rows, pending_bytes):
@@ -248,7 +249,10 @@ class RuntimeActionHandle:
                                admit_workspace=workspace if bounded else None, **options)
             else:
                 records = self._subscription.read(max_records=maximum, deadline_ms=0)
-            self._conversion_read_start = self._yielded_rows
+            from .arrow_rows import PublishedArrowRows
+            self._read_rows += sum(record.batch.num_rows - record.index
+                if isinstance(record, PublishedArrowRows) else 1 for record in records)
+            self._conversion_read_start = self._handed_rows
             self._conversion_read_sizes = () if values else tuple(record.encoded_bytes for record in records)
             return records
         except BaseException as exc:
@@ -264,6 +268,14 @@ class RuntimeActionHandle:
     def values(self):
         """Incremental public row values; keep the same ACK, result and early-close lifecycle."""
         return self._start_rows(values=True)
+
+    def mark_consumed(self, count):
+        """Confirm the original adapter's accepted prefix, never unread prefetch."""
+        self._check_open()
+        if type(count) is not int or not 0 <= count <= self._handed_rows - self._consumed_rows:
+            raise _error('INVALID_CONTRACT', 'Consumption exceeds records handed to the result adapter')
+        self._subscription.mark_consumed(count)
+        self._consumed_rows += count
 
     def _start_rows(self, *, values):
         self._check_open()
@@ -281,13 +293,21 @@ class RuntimeActionHandle:
             try:
                 if isinstance(record, PublishedArrowRows):
                     for row in record.values():
+                        self._handed_rows += 1
+                        self.mark_consumed(1)
                         self._yielded_rows += 1
                         yield row
                     self._yielded_bytes += record.batch.nbytes
                 else:
-                    self._yielded_rows += 1
+                    self._handed_rows += 1
                     self._yielded_bytes += record.encoded_bytes
-                    yield _record_row(record, self) if values else record
+                    if values:
+                        row = _record_row(record, self)
+                        self.mark_consumed(1)
+                        self._yielded_rows += 1
+                        yield row
+                    else:
+                        yield record
             finally:
                 # GeneratorExit can retain its traceback through the outer
                 # result drain. Release this frame's own borrow first; a user
@@ -338,7 +358,10 @@ class RuntimeActionHandle:
             if completed:
                 with self._lock:
                     self._finished = True
-                self._release_subscription()
+                # The outer adapter may still need to convert its final
+                # business batch after this Record iterator reports EOF.
+                if self._handed_rows == self._consumed_rows:
+                    self._release_subscription()
             elif not self._finished:
                 # A consumer's normal early close is a bounded terminal demand,
                 # not a failed run. Seal the delivered prefix and all already

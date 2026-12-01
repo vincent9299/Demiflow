@@ -12,6 +12,65 @@ from demiflow.execution.contracts.dataflow import ArtifactRef, BlockPartition
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 
+def work_publication(value, *, work_id, bounds):
+    """Validate one already authenticated work's original terminal manifest.
+
+    This read description grants neither publication nor recovery authority.
+    The driver retains the completion and its closure; no commit is fabricated.
+    Source lineage is decoded as the existing WorkChunk without reading it.
+    """
+    from demiflow.execution.contracts.dataflow import _sha256, _ident
+    from demiflow.execution.contracts.dataflow_codec import (
+        decode_wire_document, decode_sink_reference, sink_non_mapping_values, _MANIFEST_SCHEMA)
+    from demiflow.execution.contracts.recovery_contract import document
+    _sha256(work_id, 'terminal work identity')
+    document(value, bounds.max_control_bytes)
+    if type(value) is not dict or set(value) != {'work_id', 'chunk', 'manifest'} or value['work_id'] != work_id:
+        raise DataflowError('FENCED', 'Terminal publication differs from its original work')
+    decode_wire_document(dict(schema='demiflow.runtime_wire.v6', type='WorkChunk', payload=value['chunk']),
+                         type_name='WorkChunk', bounds=bounds)
+    manifest = value['manifest']
+    required = {'schema', 'sink_id', 'partition_id', 'rows', 'bytes', 'columns', 'partitions'}
+    if (type(manifest) is not dict or not required <= set(manifest)
+            or set(manifest) - required - {'schema_ref', 'non_mapping_values', 'scalar'}
+            or manifest['schema'] != _MANIFEST_SCHEMA):
+        raise DataflowError('INVALID_CONTRACT', 'Terminal work requires its original closed sink manifest')
+    _ident(manifest['sink_id'], 'terminal sink')
+    _ident(manifest['partition_id'], 'terminal partition')
+    parts = manifest['partitions']
+    if type(parts) is not list or not 1 <= len(parts) <= bounds.max_partitions:
+        raise DataflowError('BUDGET_EXCEEDED', 'Terminal manifest exceeds its partition window')
+    for key in ('rows', 'bytes'):
+        if type(manifest[key]) is not int or manifest[key] < 0:
+            raise DataflowError('INVALID_CONTRACT', 'Terminal totals must be nonnegative integers')
+    if manifest['rows'] > bounds.max_pending_events:
+        raise DataflowError('BUDGET_EXCEEDED', 'Terminal chunk exceeds its complete row window')
+    columns = manifest['columns']
+    if columns is not None and (type(columns) is not list or any(type(name) is not str for name in columns)
+                                or len(set(columns)) != len(columns)):
+        raise DataflowError('INVALID_CONTRACT', 'Terminal columns must be distinct strings')
+    sink_non_mapping_values(manifest)
+    if 'schema_ref' in manifest:
+        decode_sink_reference(manifest['schema_ref'])
+    seen = set()
+    for part in parts:
+        fields = {'partition_id', 'rows', 'bytes', 'data_ref'}
+        if type(part) is not dict or not fields <= set(part) or set(part) - fields - {'block_partition'}:
+            raise DataflowError('INVALID_CONTRACT', 'Terminal partition has unexpected fields')
+        _ident(part['partition_id'], 'terminal logical partition')
+        if part['partition_id'] in seen:
+            raise DataflowError('INVALID_CONTRACT', 'Terminal partition is duplicated')
+        seen.add(part['partition_id'])
+        if any(type(part[key]) is not int or part[key] < 0 for key in ('rows', 'bytes')):
+            raise DataflowError('INVALID_CONTRACT', 'Terminal partition has invalid counts')
+        decode_sink_reference(part['data_ref'])
+        if 'block_partition' in part:
+            BlockPartition(**part['block_partition'])
+    if any(sum(part[key] for part in parts) != manifest[key] for key in ('rows', 'bytes')):
+        raise DataflowError('CORRUPT_ARTIFACT', 'Terminal partition totals differ from their manifest')
+    return value, manifest['rows']
+
+
 
 
 
