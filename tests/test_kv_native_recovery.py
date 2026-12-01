@@ -32,7 +32,7 @@ import json, os, sys
 from pathlib import Path
 import demiflow
 from demiflow import data
-from demiflow.kv import SQLiteKV, KVDatasink
+from demiflow.kv import SQLiteKV
 from demiflow.execution.contracts.recovery_contract import UnresolvedCommit
 from demiflow.execution.checkpoint import commit
 from demiflow.execution.pipeline.run_context import current_run
@@ -55,14 +55,14 @@ if mode=='crash':
                 json.dump({'name':name,'commit_id':commit_id},stream);stream.flush();os.fsync(stream.fileno())
             os._exit(79)
     commit.fault_point=at
-original_inspect=KVDatasink.inspect
-def inspect(self, prepared, context):
+original_finish=commit.CommitCoordinator._finish
+def finish(self, fact, sinks, acknowledge, *, initial_dispatch=False):
     try:
-        return original_inspect(self, prepared, context)
+        return original_finish(self, fact, sinks, acknowledge, initial_dispatch=initial_dispatch)
     except UnresolvedCommit as error:
         (root/'inspection-error').write_text(str(error))
         raise
-KVDatasink.inspect=inspect
+commit.CommitCoordinator._finish=finish
 store=SQLiteKV(root/'index.sqlite','test',missing='empty')
 with _scope(root/'run') as run, data.local_execution(workers=1):
     sink=store.datasink(batch_rows=1,batch_bytes=32)
