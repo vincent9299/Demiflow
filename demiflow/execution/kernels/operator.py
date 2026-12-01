@@ -1646,15 +1646,15 @@ class OperatorKernel:
                 self.observations.release_output()
 
     # -- K020 snapshot ------------------------------------------------------
-    def snapshot(self) -> bytes:
+    def snapshot(self, *, capture_bytes=None, capture_workspace=None) -> bytes:
         """Fix semantic state at the caller's safe point; perform no storage I/O.
 
         The Worker owns the returned immutable bytes. Persistence may outlive
         this work and must never invoke the live kernel a second time.
         """
-        return self._snapshot_bytes()
+        return self._snapshot_bytes(capture_bytes=capture_bytes, capture_workspace=capture_workspace)
 
-    def _snapshot_bytes(self):
+    def _snapshot_bytes(self, *, capture_bytes=None, capture_workspace=None):
         self._require_started()
         if not self.checkpoint_ready:
             raise _err('INVALID_CONTRACT', 'Checkpoint requires drained non-native invocations')
@@ -1734,8 +1734,17 @@ class OperatorKernel:
             retained = self._task_state_bytes() + metadata_bytes(image)
             def admit(workspace):
                 self._admit_task_workspace(retained + workspace)
+        if capture_bytes is not None:
+            try:
+                state_codec.measure(image, max_bytes=capture_bytes, workspace_bytes=capture_workspace)
+            except Exception as exc:
+                if getattr(exc, 'code', None) == 'BUDGET_EXCEEDED':
+                    raise _err('CAPACITY_PENDING', 'Original stable image exceeds its reserved capture subwindow') from exc
+                raise
+            admit = lambda size: None if size <= capture_workspace else (_ for _ in ()).throw(
+                _err('CAPACITY_PENDING', 'Original stable image exceeds its reserved encoding subwindow'))
         return state_codec.dumps(image, max_bytes=min(self._services.bounds.max_state_bytes,
-            kernel_image_bound(self._spec, bounds=self._services.bounds)),
+            capture_bytes if capture_bytes is not None else kernel_image_bound(self._spec, bounds=self._services.bounds)),
                                  occurrence=self._occurrence, admit=admit)
 
     def _state_owner(self, instance=None, *, retain_partial=False):

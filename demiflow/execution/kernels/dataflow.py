@@ -152,7 +152,7 @@ def invocation_output_bound(spec: KernelSpec, *, bounds, input_rows=1):
     if pending is not None:
         if input_rows > pending['input_rows']:
             return None
-        return pending['output_rows'], pending['output_rows'] * bounds.max_row_bytes
+        return pending['output_rows'], min(spec.output_bound_bytes, pending['output_rows'] * bounds.max_row_bytes)
     kind, cfg = spec.kind, spec.configuration
     if cfg.get('completion_barrier') == 'ordered_fixed_write':
         return input_rows, input_rows * bounds.max_row_bytes

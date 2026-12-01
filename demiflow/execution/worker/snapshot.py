@@ -186,6 +186,10 @@ def _capture_snapshot(runner, command, *, deadline, captures):
         raise DataflowError('CAPACITY_PENDING', 'Capture awaits original restored output occupancy')
     if runner._checkpoint_finishes:
         raise DataflowError('CAPACITY_PENDING', 'Capture awaits original finite invocation safe point')
+    dynamic = None if window is None else window.spec.capture_limits
+    if dynamic is not None:
+        from dataclasses import replace
+        bounds = replace(bounds, max_state_bytes=dynamic['forest'])
     terminal = capture_record_blocks(runner._terminal_blocks, bounds=bounds)
     captures.append(terminal)
     finite = []
@@ -206,13 +210,15 @@ def _capture_snapshot(runner, command, *, deadline, captures):
         physical = e._physical
         stage = next(value for value in physical.stages if value.stage_id == work.stage_id)
         image_bounds = checkpoint_kernel_image_bounds(e._graph, stage, exchanges=physical.exchanges,
-            policy=physical.policy, bounds=bounds)
+            policy=physical.policy, bounds=physical.bounds, stages=physical.stages)
         encoding_workspace = checkpoint_kernel_capture_workspace(e._graph, stage,
-            exchanges=physical.exchanges, policy=physical.policy, bounds=bounds)
+            exchanges=physical.exchanges, policy=physical.policy, bounds=physical.bounds, stages=physical.stages)
     maximum = sum(image_bounds.values()) + encoding_workspace
     maximum += terminal.retained_bytes + sum(value.retained_bytes for _, value in finite)
     runner._frame_call(admit_workspace, maximum, bounds)
-    images = {key[0]: kernel.snapshot() for key, kernel in e._kernels.items()}
+    images = {key[0]: kernel.snapshot(capture_bytes=image_bounds[key[0]],
+        capture_workspace=encoding_workspace) if dynamic is not None else kernel.snapshot()
+        for key, kernel in e._kernels.items()}
     if any(len(image) > image_bounds[occurrence] for occurrence, image in images.items()):
         raise DataflowError('INVALID_CONTRACT', 'Kernel image exceeds its original passive format proof')
     for reader in e._readers.values():

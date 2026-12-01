@@ -2096,7 +2096,12 @@ class WorkerGraphRunner:
         from demiflow.execution.contracts.record_codec import metadata_bytes
         metadata = metadata_bytes(payload) + 256
         wire = block.peer['bytes'] if block.peer is not None else block.artifact.size_bytes
-        if (wire > limit.frame_bytes // limit.rows
+        dynamic = self._checkpoint_window.spec.capture_limits is not None
+        proposed_body = 64 * wire + 4096 if dynamic else limit.body_bytes // limit.rows
+        if dynamic and (wire > limit.frame_bytes
+                or proposed_body > limit.body_bytes or metadata > limit.metadata_bytes):
+            return 0  # Legal business data can proceed without optional eager gap adoption.
+        if not dynamic and (wire > limit.frame_bytes // limit.rows
                 or metadata > limit.metadata_bytes // limit.rows):
             raise DataflowError('INVALID_CONTRACT', 'Original transfer exceeds its sealed material admission bound')
         if (len(originals) + 1 > limit.descriptor_limit
@@ -2104,7 +2109,7 @@ class WorkerGraphRunner:
                 or sum(item['payload']['block']['encoded_bytes'] for item in originals) + block.encoded_bytes > limit.payload_bytes
                 or sum(item['metadata_bytes'] for item in originals) + metadata > limit.metadata_bytes
                 or sum(item['wire_bytes'] for item in originals) + wire > limit.frame_bytes
-                or sum(item['body_bytes'] for item in originals) + limit.body_bytes // limit.rows > limit.body_bytes):
+                or sum(item['body_bytes'] for item in originals) + proposed_body > limit.body_bytes):
             return 0
         release = self.e._transport.consumer(command, owner=(work.work_id, epoch), rows=block.row_count)
         delivery = payload['delivery_id']
@@ -2136,7 +2141,7 @@ class WorkerGraphRunner:
             if (count, logical_bytes) != (block.row_count, block.encoded_bytes):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Material admission differs from original transfer body')
             body_bytes = borrowed.held_bytes if borrowed is not None else len(raw)
-            if body_bytes > limit.body_bytes // limit.rows:
+            if body_bytes > (proposed_body if dynamic else limit.body_bytes // limit.rows):
                 raise DataflowError('INVALID_CONTRACT', 'Original body exceeds its sealed material admission bound')
             self.e._capture_delivery_gap(payload, borrowed)
             with self._condition:
