@@ -40,7 +40,7 @@ def test_memory_window_advances_beyond_W_only_after_actual_confirmed_release(tmp
                     and entry.chunk_position[1:] < state['released_position']
                     for entry in ex._exchange._inflight.values())
         assert values == list(range(10))
-        assert len(requested) >= 2 and state['released_position'] > (0, policy.max_pending_chunks)
+        assert ex._restore_image.cut.sequence >= 2 and state['released_position'] > (0, policy.max_pending_chunks)
         assert len(state['ready']) + len(state['active']) + len(state['completed']) + len(state['retained']) <= policy.max_pending_chunks
 
 
@@ -54,19 +54,27 @@ def test_confirmed_memory_window_waits_for_its_last_real_material_holder(tmp_pat
         policy, = ex._physical.chunk_policies.values()
         values = []
         deadline = time.monotonic() + 10
-        while len(state['retained']) < policy.max_pending_chunks and time.monotonic() < deadline:
+        while not state['retained'] and time.monotonic() < deadline:
             ex.pump(deadline_ms=10)
             rows = ex._terminal.read(max_records=1, deadline_ms=1)
             if rows:
                 values.extend(dict(row.inline)['id'] for row in rows)
                 ex._terminal.mark_consumed(len(rows))
                 rows = ()
-        assert len(state['retained']) == policy.max_pending_chunks
+        assert (0, 0) in state['retained']
         entry = state['retained'][(0, 0)]
         source_work, (allocation, _, epoch) = entry['source_owner']
         executor = ex._endpoints[allocation]._connector._host(allocation)._runtime._v3_executor
         held = executor._transport.capture_published(entry['chunk'].input_ref, owner=(source_work, epoch))
         try:
+            while len(state['retained']) < policy.max_pending_chunks and time.monotonic() < deadline:
+                ex.pump(deadline_ms=10)
+                rows = ex._terminal.read(max_records=1, deadline_ms=1)
+                if rows:
+                    values.extend(dict(row.inline)['id'] for row in rows)
+                    ex._terminal.mark_consumed(len(rows))
+                    rows = ()
+            assert len(state['retained']) == policy.max_pending_chunks
             original = next(iter(state['source_cursors'].values())).next_sequence
             ex.request_checkpoint()
             deadline = time.monotonic() + 10
@@ -92,3 +100,25 @@ def test_confirmed_memory_window_waits_for_its_last_real_material_holder(tmp_pat
                 rows = ()
         assert values == list(range(len(values))) and len(values) > original
         assert state['released_position'] > (0, 0)
+
+
+@pytest.mark.parametrize('mode', ['thread', 'process'])
+def test_full_W_requests_the_original_cut_without_waiting_for_larger_trigger(tmp_path, monkeypatch, mode):
+    candidate_compile(monkeypatch)
+    with prepared(tmp_path, data.range(256).select_columns(['id']),
+            limits={**LIMITS, 'checkpoint_rows': 1000, 'checkpoint_interval_ms': 60000},
+            options={'max_active_workers': 3, 'default_partitions': 1, 'worker_mode': mode}) as ex:
+        ex.start()
+        state, = ex._chunk_domains.values()
+        values = []
+        deadline = time.monotonic() + 15
+        while len(values) < 10 and time.monotonic() < deadline:
+            ex.pump(deadline_ms=10)
+            rows = ex._terminal.read(max_records=1, deadline_ms=1)
+            if rows:
+                values.extend(dict(row.inline)['id'] for row in rows)
+                ex._terminal.mark_consumed(len(rows))
+                rows = ()
+        assert values == list(range(10))
+        assert state['released_position'] > (0, 2)
+        assert ex._restore_image.cut.sequence >= 2
