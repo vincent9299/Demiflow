@@ -55,7 +55,7 @@ def test_kind_table_preserved():
         (ops.FilterOp(_spec()), "filter"),
         (ops.FlatMapOp(_spec()), "flat_map"),
         (ops.MapBatchesOp(_spec()), "map_batches"),
-        (ops.AsyncMapOp(_spec()), "async_map"),
+        (ops.MapOp(_spec(), stream_options=ops.MapStreamOptions()), "map"),
         (ops.MapBatchesOp(_spec()), "map_batches"),
         (ops.LimitOp(3), "limit"),
         (ops.SelectColumnsOp(("a",)), "project"),
@@ -76,7 +76,7 @@ def test_native_specializations_preserved():
 
 
 def test_third_party_subclass_rejected():
-    class ForeignAsync(ops.AsyncMapOp):
+    class ForeignAsync(ops.MapOp):
         pass
 
     class ForeignBatch(ops.MapBatchesOp):
@@ -115,7 +115,7 @@ def test_bound_flag():
 
 
 def test_async_and_batch_driver_is_stream():
-    assert operation_capability(ops.AsyncMapOp(_spec()))["driver"] == "stream"
+    assert operation_capability(ops.MapOp(_spec(), stream_options=ops.MapStreamOptions()))["driver"] == "stream"
     assert operation_capability(ops.MapBatchesOp(_spec()))["driver"] == "stream"
     assert operation_capability(ops.EmbeddingMapOp(_spec()))["driver"] == "stream"
     assert operation_capability(ops.LimitOp(1))["driver"] == "pull"

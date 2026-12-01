@@ -454,7 +454,7 @@ def test_checkpoint_supports_async_operator_plan(tmp_path):
         await asyncio.sleep(0)
         return {**row,'n':row['n']*2}
     def execute():
-        return _write_pinned(ds([{'k':'a','n':1},{'k':'b','n':2}]).map_async(double), uri)
+        return _write_pinned(ds([{'k':'a','n':1},{'k':'b','n':2}]).map(double), uri)
     with pytest.raises(_Interrupted):
         with RunContext.start(tmp_path/'run') as run:
             reference = run.ref

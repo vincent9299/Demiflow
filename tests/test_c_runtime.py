@@ -183,10 +183,10 @@ class TestScenario5IdentityBridge:
 
 class TestScenario6GraphDag:
     def test_same_function_distinct_targets(self):
-        from demiflow.data.plan import AsyncMapOp, CallableSpec, LogicalPlan
+        from demiflow.data.plan import MapOp, MapStreamOptions, CallableSpec, LogicalPlan
         from demiflow.data.sources import ItemsSource
         from demiflow.planning.graph_dag import compile_graph_logical_dag
-        ops = (AsyncMapOp(CallableSpec.create(lambda r: r), 1, 1, (), "op0", None, "inline"),)
+        ops = (MapOp(CallableSpec.create(lambda r: r), stream_options=MapStreamOptions(concurrency=1, queue_depth=1, label="op0")),)
         plan = LogicalPlan(ops)
         source = ItemsSource(items=(1, 2))
         ancestor = {"plan": plan}
@@ -201,11 +201,10 @@ class TestScenario6GraphDag:
         assert t1_ops[0]["logical_node_id"] != t2_ops[0]["logical_node_id"]
 
     def test_shared_ancestor_once(self):
-        from demiflow.data.plan import AsyncMapOp, CallableSpec, LogicalPlan
+        from demiflow.data.plan import MapOp, MapStreamOptions, CallableSpec, LogicalPlan
         from demiflow.data.sources import ItemsSource
         from demiflow.planning.graph_dag import compile_graph_logical_dag
-        ops = tuple(AsyncMapOp(CallableSpec.create(lambda r: r), 1, 1, (),
-                               f"op{i}", None, "inline") for i in range(2))
+        ops = tuple(MapOp(CallableSpec.create(lambda r: r), stream_options=MapStreamOptions(concurrency=1, queue_depth=1, label=f"op{i}")) for i in range(2))
         plan = LogicalPlan(ops)
         source = ItemsSource(items=(1, 2))
         ancestor = {"plan": plan}
@@ -304,7 +303,7 @@ class TestScenario9LegacyPath:
     def test_run_stream_default_no_limits(self):
         from demiflow import data
         rows = [{'x': 1}, {'x': 2}]
-        ds = data.from_items(rows).map_async(lambda row: row)
+        ds = data.from_items(rows).map(lambda row: row)
         assert ds.run_stream().emitted == len(rows)
 
 

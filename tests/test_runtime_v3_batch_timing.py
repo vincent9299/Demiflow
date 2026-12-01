@@ -55,7 +55,7 @@ def test_first_batch_reaches_downstream_before_slow_source_eoi(tmp_path,kind,mon
                 from demiflow.embeddings import EmbeddingModel
                 ds=ds.map_embeddings(model=EmbeddingModel('fixture','v1',3,url+'/v1'),inputs={'text':'text'},
                     batch_size=8,concurrency=1,flush_interval=.04,max_requests=2)
-            rows=ds.map_async(Observe,concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
+            rows=ds.map(Observe,concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert [row['id'] for row in rows]==['a','b']
         assert json.loads(seen.read_text())=={'source_eoi':False}
         if kind=='embedding':assert [len(request['body']['input']) for request in requests]==[1,1]
@@ -152,7 +152,7 @@ context=RunContext.resume(RunRef(str(directory),prior['run_id'])) if prior else 
 with context as run,data.local_execution(workers=8,**({'worker_mode':os.environ['DF_BATCH_TIMER_WORKER']}
         if 'DF_BATCH_TIMER_WORKER' in os.environ else {})):
     run_holder.append(run)
-    ds=data.from_items([{'id':'a','value':1,'text':'one'},{'id':'b','value':2,'text':'two'}]).map_async(Slow,concurrency=1)
+    ds=data.from_items([{'id':'a','value':1,'text':'one'},{'id':'b','value':2,'text':'two'}]).map(Slow,concurrency=1)
     if kind=='write':
         ds=ds.write(LanceWriteSpec(str(root/'table.lance'),
             schema=pa.schema([('id',pa.string()),('value',pa.int64())]),mode='create'),
@@ -162,7 +162,7 @@ with context as run,data.local_execution(workers=8,**({'worker_mode':os.environ[
         from demiflow.embeddings import EmbeddingModel
         ds=ds.map_embeddings(model=EmbeddingModel('fixture','v1',3,sys.argv[4]),inputs={'text':'text'},
             batch_size=8,concurrency=1,flush_interval=.04,max_requests=2)
-    rows=ds.map_async(Observe,concurrency=1).take_all(max_rows=128, max_bytes=65536)
+    rows=ds.map(Observe,concurrency=1).take_all(max_rows=128, max_bytes=65536)
     result={'rows':rows,'attempt':run.attempt,'fence':run.fence,'native':_native_calls(run.journal)}
     with run.journal._connection() as db:
         result['memberships']=[json.loads(raw) for raw, in db.execute('SELECT document FROM runtime_sources')

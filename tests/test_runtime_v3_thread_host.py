@@ -91,7 +91,7 @@ async def _async_pid(row):
 
 def test_real_async_and_default_pool_inherit_same_grant(tmp_path):
     with RunContext.start(tmp_path/'run'), data.local_execution(worker_mode='thread', workers=3):
-        rows = data.from_items([{'n': n} for n in range(4)]).map_async(_async_pid).take_all(max_rows=1_000_000, max_bytes=1024**3)
+        rows = data.from_items([{'n': n} for n in range(4)]).map(_async_pid).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert [r['n'] for r in rows] == list(range(4))
     assert {r['pid'] for r in rows} == {os.getpid()}
     assert len({r['allocation'] for r in rows}) == 1
@@ -383,7 +383,7 @@ async def _raise_group(row):
 def test_business_failure_group_crosses_real_worker_event(tmp_path):
     with pytest.raises(ExceptionGroup) as captured:
         with RunContext.start(tmp_path/'run'), data.local_execution(workers=2, worker_mode='thread'):
-            data.from_items([{'n':1}]).map_async(_raise_group).take_all(max_rows=1_000_000, max_bytes=1024**3)
+            data.from_items([{'n':1}]).map(_raise_group).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert [type(e) for e in captured.value.exceptions] == [ValueError, RuntimeError]
 
 

@@ -202,7 +202,7 @@ def test_native_lance_row_trigger_counts_business_frontier_once(tmp_path, monkey
     monkeypatch.setattr(LanceSink, 'prepare', native_prepare)
     with RunContext.start(tmp_path/'run', limits={'timeout_s': 45, 'checkpoint_rows': 8,
             'checkpoint_interval_ms': 60000}) as run:
-        data.from_items([{'id': i} for i in range(64)]).map_async(record).write_lance(
+        data.from_items([{'id': i} for i in range(64)]).map(record).write_lance(
             str(tmp_path/'out.lance'), mode='create')
         facts = run.journal.execution_commits('action-1')
         first = StateArtifacts(run).read(facts[0]['prepared']['state']['dataflow-cut-v3'])
@@ -251,7 +251,7 @@ def test_take_during_old_publication_commits_the_new_delivered_prefix(tmp_path, 
     monkeypatch.setattr(CommitCoordinator, '_finish', slow)
     with RunContext.start(tmp_path/'run', limits={'timeout_s': 30, 'checkpoint_rows': 1,
             'checkpoint_interval_ms': 60000}) as run:
-        actual = data.from_items([{'id': i} for i in range(20)]).map_async(record).take(3)
+        actual = data.from_items([{'id': i} for i in range(20)]).map(record).take(3)
         assert actual == [{'id': i} for i in range(3)]
         execution = executions[0]
         assert len(checked) == 1

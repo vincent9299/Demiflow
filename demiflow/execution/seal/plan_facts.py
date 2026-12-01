@@ -84,7 +84,6 @@ def operation_capability(operation):
         ops.ReadDocumentsOp: "map", ops.FilterOp: "filter",
         ops.FlatMapOp: "flat_map", ops.MapBatchesOp: "map_batches", ops.EmbeddingMapOp: "map_batches",
         ops.StreamGroupBatchesOp: "map_batches", ops.RegisterDocumentsBatchOp: "map_batches", ops.PredictOp: "predict",
-        ops.AsyncMapOp: "async_map",
         ops.LimitOp: "limit", ops.SelectColumnsOp: "project", ops.DropColumnsOp: "drop",
         ops.RenameColumnsOp: "rename",
         ops.RandomSampleOp: "sample",
@@ -93,11 +92,6 @@ def operation_capability(operation):
         ops.AggregateOp: "aggregate",
     }
     kind = kinds.get(type(operation))
-    # Native specializations have their own domain facts, while sharing the
-    # same actual stream lowering. No arbitrary third-party subclass qualifies.
-    if kind is None and type(operation).__module__ == ops.__name__:
-        if isinstance(operation, ops.AsyncMapOp):
-            kind = "async_map"
     if kind is None:
         kind = "unknown"
     native = getattr(operation, "native_options", None) if type(operation) in kinds else None
@@ -105,7 +99,7 @@ def operation_capability(operation):
         native = operation.native_options or operation.fit.recipe.predictor.native_options
     stream = operation.stream_options if type(operation) in {ops.MapOp, ops.BoundMapOp, ops.VectorSearchOp, ops.AgentMapOp,
         ops.SearchWebOp, ops.DeduplicateOp, ops.RegisterDocumentsOp, ops.ReadDocumentsOp} else None
-    fact = {"kind": kind, "driver": "stream" if kind in {"async_map", "map_batches"} or stream is not None else "pull",
+    fact = {"kind": kind, "driver": "stream" if kind == "map_batches" or stream is not None else "pull",
             "native_options": native is not None, "stream_options": stream is not None,
             "bound": type(operation) is ops.BoundMapOp}
     if native is not None:
@@ -177,12 +171,6 @@ def operation_facts(operation):
                     arguments[field.name] = value
             arguments["catch"] = _catch_facts(arguments["catch"])
             arguments["queue_depth"] = arguments["queue_depth"] or arguments["concurrency"]
-    elif kind == "async_map":
-        names = ("concurrency", "queue_depth", "catch", "label", "hard_timeout")
-        arguments.update({name: getattr(operation, name) for name in names})
-        arguments["catch"] = _catch_facts(arguments["catch"])
-        arguments["queue_depth"] = arguments["queue_depth"] or arguments["concurrency"]
-        arguments["execution"] = operation.execution
     elif kind == "limit":
         arguments["limit"] = operation.limit
     elif kind in {"project", "drop"}:
@@ -244,7 +232,7 @@ def operation_facts(operation):
         if operation.request_policy != target.request_policy_ref:
             raise RuntimeContractError('Search request policy differs from the sealed declaration')
         domain=search_facts(target)
-    if type(operation) in (ops.AsyncMapOp, ops.MapOp):
+    if type(operation) is ops.MapOp:
         from demiflow.operators.lookup import LanceLookup
         from demiflow.lance.flow_contract import lookup_facts
         from demiflow.operator_llm.native_actor import is_native_prompt_actor

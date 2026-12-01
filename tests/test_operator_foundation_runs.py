@@ -23,7 +23,7 @@ class Output(TypedDict):
         operator = declaration + '''async def transform(row: Input) -> Output | list[Output] | None:
     return [{'case_id': str(row['case_id']) + '-a'}, {'case_id': str(row['case_id']) + '-b'}]
 '''
-        wiring = '.map_async(transform, concurrency=1, queue_depth=1)'
+        wiring = '.map(transform, concurrency=1, queue_depth=1)'
     elif family in {'flat_batch', 'flat_batch_bounded'}:
         operator = declaration + '''def transform(row: Input) -> list[Output]:
     return [{'case_id': str(row['case_id']) + '-a'}, {'case_id': str(row['case_id']) + '-b'}]
@@ -56,10 +56,10 @@ def transform(row: Input) -> Iterator[Output]:
     async def aclose(self) -> None:
         self.ready = False
 '''
-        wiring = '.map_async(transform, concurrency=1, queue_depth=1)'
+        wiring = '.map(transform, concurrency=1, queue_depth=1)'
         if family == 'actor_instance':
             operator = operator.replace('def __init__(self):', 'def __init__(self, ready: bool):').replace('self.ready = False', 'self.ready = ready', 1)
-            wiring = '.map_async(transform(False), concurrency=1, queue_depth=1)'
+            wiring = '.map(transform(False), concurrency=1, queue_depth=1)'
     names = 'transform, batch' if family in {'flat_batch', 'flat_batch_bounded'} else 'transform'
     flow = f'''from operators.custom import {names}
 def run(*, source, target):

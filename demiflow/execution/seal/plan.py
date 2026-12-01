@@ -306,9 +306,9 @@ def stage_dataflow_programs(compiled: CompiledDataflow, *, action: RunAction,
                               or owned_factory_declaration(declaration.callable_spec)))
         force_live = bool(worker_mode == 'thread' and (live_iterator
                           or thread_stream and not owned_factory or shared_stream
-                          and node.kernel.kind == 'AsyncMapOp' and not config.get('task_batch_rows')))
+                          and config.get('streaming_map') and not config.get('task_batch_rows')))
         eligible = worker_mode == 'thread' and not config.get('task_batch_rows') and (
-            thread_stream or force_live or node.kernel.kind == 'AsyncMapOp')
+            config.get('streaming_map') or force_live)
         from demiflow.execution.seal.thread_programs import owner
         ref = _stage_one_program(declaration, store=store, bounds=bounds,
             live_binding=owner(action) if eligible else None, force_live=force_live,

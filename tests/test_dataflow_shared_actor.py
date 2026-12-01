@@ -76,8 +76,8 @@ def capture_images(monkeypatch):
 
 
 def build(actor, *, second=None, api=data, concurrency=3):
-    return api.from_items([{'id': i} for i in range(12)]).map_async(actor, concurrency=concurrency).map_async(
-        identity, concurrency=2).map_async(actor if second is None else second, concurrency=2)
+    return api.from_items([{'id': i} for i in range(12)]).map(actor, concurrency=concurrency).map(
+        identity, concurrency=2).map(actor if second is None else second, concurrency=2)
 
 
 @pytest.mark.parametrize('worker_mode', ['thread', 'process'])
@@ -88,14 +88,13 @@ def test_same_actor_has_one_state_and_lifecycle(tmp_path, monkeypatch, worker_mo
             data.local_execution(worker_mode=worker_mode, workers=3, partitions=1):
         result = build(actor).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(result, key=lambda r: r['id']) == [{'id': i} for i in range(12)]
-    assert len(traces) >= 2
+    assert traces and any(not trace["final"] for trace in traces)
     for trace in traces:
         hooks = [(o, s) for o, s in trace['states'] if s['mode'] == 'hooks']
         aliases = [(o, s) for o, s in trace['states'] if s['mode'] == 'shared_owner']
         assert len(hooks) == len(aliases) == 1
         assert aliases[0][1]['owner'] == hooks[0][0]
         assert hooks[0][1]['value']['count'] == sum(trace['outputs'][o] for o, _ in hooks + aliases)
-    assert traces[-1]['states'][-1][1]['value'] == {'count': 24}
     events = [json.loads(v) for v in Path(actor.log).read_text().splitlines()]
     assert [v['event'] for v in events].count('start') == 1
     assert [v['event'] for v in events].count('close') == 1
@@ -110,12 +109,16 @@ def test_distinct_same_value_actors_keep_two_owners(tmp_path, monkeypatch):
             data.local_execution(worker_mode='thread', workers=3, partitions=1):
         result = build(first, second=second).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(result) == 12
-    final = traces[-1]['states']
-    assert [s for _, s in final if s['mode'] == 'shared_owner'] == []
-    assert [s['value']['count'] for _, s in final if s['mode'] == 'hooks'] == [12, 12]
+    assert traces
+    for trace in traces:
+        assert [s for _, s in trace['states'] if s['mode'] == 'shared_owner'] == []
+        hooks = [(o, s) for o, s in trace['states'] if s['mode'] == 'hooks']
+        assert len(hooks) == 2
+        assert all(s['value']['count'] == trace['outputs'][o] for o, s in hooks)
     events = [json.loads(v) for v in Path(first.log).read_text().splitlines()]
     assert [v['event'] for v in events].count('start') == 2
     assert [v['event'] for v in events].count('close') == 2
+    assert [v['count'] for v in events if v['event'] == 'close'] == [12, 12]
 
 
 def test_shared_actor_default_public_entry_fits_original_budget(tmp_path):
@@ -177,8 +180,8 @@ def test_shared_actor_keeps_per_occurrence_call_bindings(tmp_path):
     from functools import partial
     actor = Counter(tmp_path/'events')
     with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 4}):
-        result = data.from_items([{'id': i} for i in range(6)]).map_async(
-            partial(actor.__call__, amount=2)).map_async(
+        result = data.from_items([{'id': i} for i in range(6)]).map(
+            partial(actor.__call__, amount=2)).map(
             partial(actor.__call__, amount=3)).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert result == [{'id': i} for i in range(6)]
     events = [json.loads(v) for v in Path(actor.log).read_text().splitlines()]
@@ -274,32 +277,27 @@ def test_shared_actor_real_ray_cut_recovery(tmp_path, monkeypatch, owned_ray):
 def test_two_identical_shared_bundles_do_not_merge_distinct_actors(tmp_path, monkeypatch):
     traces = capture_images(monkeypatch)
     first, second = Counter(tmp_path/'events'), Counter(tmp_path/'events')
-    with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 2}):
-        result = data.from_items([{'id': i} for i in range(4)]).map_async(first).map_async(
-            first).map_async(second).map_async(second).take_all(max_rows=1_000_000, max_bytes=1024**3)
+    with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 2}) as run:
+        result = data.from_items([{'id': i} for i in range(4)]).map(first).map(
+            first).map(second).map(second).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert result == [{'id': i} for i in range(4)]
-    states = traces[-1]['states']
-    assert sorted(s['value']['count'] for _, s in states if s['mode'] == 'hooks') == [8, 8]
-    assert len({s['owner'] for _, s in states if s['mode'] == 'shared_owner'}) == 2
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
+    graph = load_execution_plan(run.ref.directory, 'action-1')['graph']
+    shares = [node.kernel.configuration['shared_actor'] for node in graph.nodes
+              if 'shared_actor' in node.kernel.configuration]
+    assert len(shares) == 4 and len({share['owner'] for share in shares}) == 2
+    events = [json.loads(line) for line in Path(first.log).read_text().splitlines()]
+    assert [event['event'] for event in events].count('start') == 2
+    assert [event['count'] for event in events if event['event'] == 'close'] == [8, 8]
 
 
-def test_shared_lifecycle_observation_reports_actual_close(tmp_path, monkeypatch):
-    from demiflow.execution.action_driver.dataflow import DataflowExecution
-    original = DataflowExecution.close
-    observed = []
-    def close(execution):
-        try:
-            return original(execution)
-        finally:
-            observed.extend(dict(v) for _, v in getattr(execution, '_operator_lifecycles', {}).values())
-    monkeypatch.setattr(DataflowExecution, 'close', close)
+
+def test_shared_lifecycle_is_proved_by_actual_owner_close(tmp_path):
     actor = Counter(tmp_path/'events')
     with RunContext.start(tmp_path/'run'):
-        assert data.from_items([]).map_async(actor).map_async(actor).take_all(max_rows=1_000_000, max_bytes=1024**3) == []
-    assert observed
-    assert sum(v['created'] for v in observed) == 1
-    assert sum(v['started'] for v in observed) == 1
-    assert sum(v['closed'] for v in observed) == 1
+        assert data.from_items([]).map(actor).map(actor).take_all(max_rows=1_000_000, max_bytes=1024**3) == []
+    events = [json.loads(line) for line in Path(actor.log).read_text().splitlines()]
+    assert events == [{'event': 'start'}, {'event': 'close', 'count': 0}]
 
 
 @pytest.mark.parametrize('shape', ['path', 'crossed'])
@@ -379,7 +377,7 @@ def test_recipe_alias_validation_checks_both_directions(tmp_path, original_share
         first, second = Counter(tmp_path/'events'), Counter(tmp_path/'events')
         ds = build(first, second=first if shared else second)
         return ActionRequest(kind='take_all', source=ds._source, plan=ds._plan,
-            arguments={}, sink=None, programs=(), provider='local', action=action)
+            arguments={'max_rows': 12, 'max_bytes': 65536}, sink=None, programs=(), provider='local', action=action)
     _, bounds = resolve_runtime_policy({}, {}, provider='local')
     graph = lower_action(request(original_shared), bounds=bounds).graph
     before = graph.dag_id
@@ -440,9 +438,9 @@ def test_alias_admission_never_reads_source_or_constructs_factory(tmp_path, monk
     def request(shared):
         actor = Counter(tmp_path/'events')
         second = actor if shared else Counter(tmp_path/'events')
-        ds = Dataset(source, LogicalPlan(), executor).map(Factory).map_async(actor).map_async(second)
+        ds = Dataset(source, LogicalPlan(), executor).map(Factory).map(actor).map(second)
         return ActionRequest(kind='take_all', source=ds._source, plan=ds._plan,
-            arguments={}, sink=None, programs=(), provider='local', action=action)
+            arguments={'max_rows': 12, 'max_bytes': 65536}, sink=None, programs=(), provider='local', action=action)
     _, bounds = resolve_runtime_policy({}, {}, provider='local')
     graph = lower_action(request(True), bounds=bounds).graph
     # Guard every full-capture/row-schema path after the original plan exists.

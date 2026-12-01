@@ -176,7 +176,7 @@ def test_cancel_keeps_real_thread_permit_until_exit_and_releases_resources(tmp_p
         try:
             with execution(tmp_path / 'run', mode='thread', workers=3) as run:
                 references.append(run.ref)
-                data.range(2).map_async(callback, concurrency=1, node_concurrency=1).take_all(
+                data.range(2).map(callback, concurrency=1, node_concurrency=1).take_all(
                     max_rows=2, max_bytes=1 << 20)
         except BaseException as error:
             failures.append(error)

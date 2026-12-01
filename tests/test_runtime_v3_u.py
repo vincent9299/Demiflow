@@ -291,7 +291,7 @@ def test_u009():
 def test_u010(pack):
     _bind()
     result = _ds().map_prompt("enrich", config=pack, inputs={"payload": "item"}, output="answer")
-    assert _op_names(result) == ["AsyncMapOp"]
+    assert _op_names(result) == ["MapOp"]
     assert RECORD.native_kinds() == ["prompt", "prompt"]
     decl = RECORD.native[0]
     assert decl.configuration["prompt_name"] == "enrich"
@@ -321,7 +321,7 @@ def test_prompt_call_spec_is_a_passive_value_not_an_alternate_logical_node(pack)
 def test_u011(pack):
     _bind()
     result = _ds().map_prompt("enrich", config=pack, inputs={"payload": "item"}, output="answer")
-    assert _op_names(result)[-1] == "AsyncMapOp"
+    assert _op_names(result)[-1] == "MapOp"
     assert "prompt" in RECORD.native_kinds()
     assert result._stages  # config-only prompt actor staged, no driver request
 
@@ -568,7 +568,7 @@ def test_u031():
     assert RECORD.native == []
     # Removed public-entry backend guard: the run_stream declaration is emitted
     # and the plan drives to completion through the unified entry (local lambda).
-    stats = _ds([{"x": 1}, {"x": 2}]).map_async(lambda r: r, concurrency=1).run_stream()
+    stats = _ds([{"x": 1}, {"x": 2}]).map(lambda r: r, concurrency=1).run_stream()
     assert ("run_stream", {"action": "run_stream"}) in [
         (op.kind, op.configuration) for op in RECORD.native]
     assert stats.emitted == 2

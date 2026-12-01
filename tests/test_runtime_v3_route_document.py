@@ -144,7 +144,7 @@ def test_real_worker_uses_validated_document_without_changing_results_or_ack(tmp
     monkeypatch.setattr(WorkerGraphRunner,'_publish',observe)
     async def transform(row):return {**row,'out':row['n']*2}
     with RunContext.start(tmp_path/'run') as run,data.local_execution(workers=4,worker_mode='thread'):
-        result=data.from_items([{'n':i} for i in [3,1,2]]).sort('n').map_async(transform,concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
+        result=data.from_items([{'n':i} for i in [3,1,2]]).sort('n').map(transform,concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert result==[{'n':i,'out':2*i} for i in [1,2,3]]
         assert seen and 'finite_sealed' in seen
         assert run.journal.execution_commits('action-1')[-1]['status']=='acked'

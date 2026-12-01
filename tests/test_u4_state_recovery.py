@@ -71,7 +71,7 @@ def test_precheck_plan_accepts_adapter_actor_stream(tmp_path):
     from demiflow import data
     with RunContext.start(tmp_path / "run", limits={"checkpoint_rows": 2,
                                                    "checkpoint_interval_ms": 60000}):
-        result = data.from_items([{"id": i} for i in range(6)]).map_async(
+        result = data.from_items([{"id": i} for i in range(6)]).map(
             _AdapterActor(), concurrency=1).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(result, key=lambda r: r["id"]) == [{"id": i} for i in range(6)]
 

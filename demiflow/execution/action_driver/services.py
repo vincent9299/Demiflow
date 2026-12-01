@@ -108,7 +108,7 @@ def select_worker_mode(request, limits):
     if execution.worker_mode_explicit:
         return execution.worker_mode
     from demiflow.planning.dataflow_compile import expand_relational_inputs
-    from demiflow.data.plan import AsyncMapOp, MapOp, BoundMapOp
+    from demiflow.data.plan import MapOp, BoundMapOp
     from demiflow.planning.dataflow_policy import resolve_runtime_policy
     _, bounds = resolve_runtime_policy({}, limits, provider='local')
     pending = [(request.source, request.plan, ())]
@@ -120,8 +120,7 @@ def select_worker_mode(request, limits):
             raise DataflowError('BUDGET_EXCEEDED', 'thread mode selection exceeds graph budget')
         for operation in plan.operations:
             stream = operation.stream_options if isinstance(operation, (MapOp, BoundMapOp)) else None
-            if (stream is not None and stream.execution == 'thread'
-                    or isinstance(operation, AsyncMapOp) and operation.execution == 'thread'):
+            if stream is not None and stream.execution == 'thread':
                 return 'thread'
         pending.extend((b.source, b.plan, b.path) for b in expand_relational_inputs(source, path=path, bounds=bounds))
     return execution.worker_mode or 'process'

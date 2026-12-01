@@ -61,8 +61,8 @@ def test_bound_map_facts_match_sealed_baseline():
     (ops.BoundMapOp(_spec(), inputs={"a": "a"}, output="b"), "map", {"inputs", "output", "outputs"}),
     (ops.FilterOp(_spec()), "filter", set()),
     (ops.FlatMapOp(_spec()), "flat_map", set()),
-    (ops.AsyncMapOp(_spec()), "async_map",
-     {"concurrency", "queue_depth", "catch", "label", "hard_timeout", "execution"}),
+    (ops.MapOp(_spec(), stream_options=ops.MapStreamOptions(row_result="mapping")), "map",
+     {"inputs", "output", "outputs", "concurrency", "node_concurrency", "concurrency_group", "queue_depth", "catch", "label", "execution", "callable_scope", "row_result"}),
     (ops.MapBatchesOp(_spec()), "map_batches",
      {"concurrency", "node_concurrency", "concurrency_group", "queue_depth", "catch", "label", "hard_timeout",
       "batch_size", "batch_format", "zero_copy_batch", "batch_semantics", "flush_interval", "request_policy"}),
@@ -80,15 +80,15 @@ def test_supported_kind_arguments_shape(op, kind, argkeys):
 
 
 def test_supported_facts_deterministic_across_constructions():
-    a = ops.AsyncMapOp(_spec(), concurrency=3, label="x")
-    b = ops.AsyncMapOp(_spec(), concurrency=3, label="x")
+    a = ops.MapOp(_spec(), stream_options=ops.MapStreamOptions(concurrency=3, label="x"))
+    b = ops.MapOp(_spec(), stream_options=ops.MapStreamOptions(concurrency=3, label="x"))
     assert document(operation_facts(a)) == document(operation_facts(b))
 
 
 # --- T3: admission stays bounded; no arbitrary third-party subclass ---
 
 def test_third_party_subclass_rejected():
-    class Evil(ops.AsyncMapOp):
+    class Evil(ops.MapOp):
         pass
 
     class Evil2(ops.MapBatchesOp):

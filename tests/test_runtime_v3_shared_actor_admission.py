@@ -13,7 +13,7 @@ def test_public_resume_rejects_changed_actor_relation_before_worker_start(tmp_pa
     def pipeline(shared):
         first = Counter(tmp_path/'events')
         second = first if shared else Counter(tmp_path/'events')
-        return data.from_items([{'id': 1}]).map_async(first).map_async(second)
+        return data.from_items([{'id': 1}]).map(first).map(second)
 
     with pytest.raises(RuntimeError, match='after-original-action'):
         with RunContext.start(tmp_path/'run') as run:

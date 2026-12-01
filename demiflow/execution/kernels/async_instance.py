@@ -350,7 +350,7 @@ class AsyncInstance:
         if not self.await_calls and inspect.isawaitable(result):
             if inspect.iscoroutine(result):
                 result.close()
-            raise TypeError('map synchronous callable returned an awaitable; use map_async')
+            raise TypeError('synchronous callable declaration returned an awaitable')
         result = self.resolve(result, callback_timeout=self.callback_timeout)
         return self.validation.output(result) if self.validation is not None else result
 

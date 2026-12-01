@@ -166,7 +166,7 @@ def _cases(source):
     neg('empty-read-records','read_records','readers',lambda r:data.read_records([]),match='requires paths')
     pos('map-bindings','Dataset.map','transforms',lambda r:_same([{'id':x['id'],'k':x['k'],'v':x['v'],'out':x['v']*2} for x in ROWS],_ds().map(lambda value,factor:value*factor,inputs={'value':'v'},output='out',fn_kwargs={'factor':2}).take_all(max_rows=1_000_000, max_bytes=1024**3)), 'inputs/output/fn_kwargs')
     pos('flat-map','Dataset.flat_map','transforms',lambda r:_same([x for row in ROWS for x in (row,row)],_ds().flat_map(_flat).take_all(max_rows=1_000_000, max_bytes=1024**3)), 'duplicate expansion')
-    pos('map-async','Dataset.map_async','transforms',lambda r:_same([_inc(x) for x in ROWS],_ds().map_async(_ainc,concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)), 'async callable')
+    pos('map-async','Dataset.map','transforms',lambda r:_same([_inc(x) for x in ROWS],_ds().map(_ainc,concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)), 'async callable')
     pos('batch-map','Dataset.map_batches','transforms',lambda r:_same([_inc(x) for x in ROWS],_ds().map_batches(_abatch,batch_size=2,concurrency=1, batch_format='rows').take_all(max_rows=1_000_000, max_bytes=1024**3)), 'bounded async batches and final partial batch')
     pos('map-batches-arrow','Dataset.map_batches','transforms',lambda r:_same([_inc(x) for x in ROWS],_ds().map_batches(_arrow_batch,batch_size=2,batch_format='pyarrow').take_all(max_rows=1_000_000, max_bytes=1024**3)), 'Arrow format; final partial batch')
     pos('projection-filter','Dataset.filter,Dataset.select_columns,Dataset.drop_columns,Dataset.rename_columns,Dataset.limit','transforms',lambda r:_same([{'value':3}],_ds().filter(_filter).select_columns(['id','v']).drop_columns('id').rename_columns({'v':'value'}).limit(1).take_all(max_rows=1_000_000, max_bytes=1024**3)), 'predicate, projection, rename mapping, early limit')
@@ -174,7 +174,7 @@ def _cases(source):
     pos('random-sample-full','Dataset.random_sample','transforms',lambda r:take(_ds().random_sample(1.,seed=5)), 'fraction 1 preserves all duplicates')
     for name in ('map','flat_map','filter'):
         neg('not-callable-'+name,'Dataset.'+name,'transforms',lambda r,n=name:getattr(_ds(),n)(None),match='callable')
-    neg('async-bad-concurrency','Dataset.map_async','transforms',lambda r:_ds().map_async(_ainc,concurrency=0),match='concurrency')
+    neg('async-bad-concurrency','Dataset.map','transforms',lambda r:_ds().map(_ainc,concurrency=0),match='concurrency')
     neg('batch-map-zero','Dataset.map_batches','transforms',lambda r:_ds().map_batches(_abatch,batch_size=0, batch_format='rows'),match='batch_size')
     neg('map-batches-format','Dataset.map_batches','transforms',lambda r:_ds().map_batches(_arrow_batch,batch_format='invalid'),match='batch_format')
     for name, arg in [('select_columns',[]),('drop_columns',['id','id']),('rename_columns',{'id':'v','k':'v'}),('limit',-1)]:
@@ -485,7 +485,7 @@ def _extra_cases(source):
     neg('union-invalid-order','Dataset.union',lambda r:_ds().union(_ds(),ordered=1),'bool')
     pos('native-stream-write','Dataset.save_lance,Dataset.run_stream',_save_stream)
     neg('save-invalid-batch','Dataset.save_lance',lambda r:_ds().save_lance(r/'out.lance',schema=pa.Table.from_pylist(ROWS).schema,key='id',stage='out',max_batch=0),'max_batch')
-    neg('run-stream-negative-log','Dataset.run_stream',lambda r:_ds().map_async(_ainc).run_stream(log_every=-1),'log_every')
+    neg('run-stream-negative-log','Dataset.run_stream',lambda r:_ds().map(_ainc).run_stream(log_every=-1),'log_every')
     from demiflow.lance import LanceVectorSource
     pos('vector-native-source','Dataset.map_search_vectors',lambda r:_vectors(source,False))
     pos('vector-per-row','Dataset.map_search_vectors',lambda r:_vectors(source,True))

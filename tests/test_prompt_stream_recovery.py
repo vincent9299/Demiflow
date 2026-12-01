@@ -160,7 +160,7 @@ def test_downstream_block_corruption_is_not_silently_skipped(tmp_path):
     with pytest.raises(RuntimeError, match='later'):
         with RunContext.start(tmp_path/'run') as run:
             reference=run.ref
-            data.from_items([{'id':1}]).map_async(Counter()).materialize()
+            data.from_items([{'id':1}]).map(Counter()).materialize()
             raise RuntimeError('later')
     receipt=json.loads(next((tmp_path/'run/materializations').rglob('.receipts/*.json')).read_text())
     block=tmp_path/'run/.dataflow-store/local/objects'/receipt['data']['ref']['key']
@@ -168,14 +168,14 @@ def test_downstream_block_corruption_is_not_silently_skipped(tmp_path):
     block.write_bytes(b'corrupt')
     with pytest.raises(DataflowError, match='artifact size differs from its reference'):
         with RunContext.resume(reference):
-            data.from_items([{'id':1}]).map_async(Counter()).materialize()
+            data.from_items([{'id':1}]).map(Counter()).materialize()
 
 
 def test_output_capacity_fails_before_progress(tmp_path):
     from test_execution_recovery_stream import Counter
     with pytest.raises(DataflowError, match='BUDGET_EXCEEDED: artifact exceeds max_bytes'):
         with RunContext.start(tmp_path/'run', limits={'max_scratch_bytes':32}):
-            data.from_items([{'id':1}]).map_async(Counter()).materialize()
+            data.from_items([{'id':1}]).map(Counter()).materialize()
     journal=RunJournal(tmp_path/'run')
     assert not journal.execution_commits('action-1')
     assert journal.execution_status()['status']=='failed'

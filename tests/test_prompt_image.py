@@ -110,7 +110,7 @@ def test_slow_consumer_applies_finite_queue_backpressure(tmp_path,fixture_http):
     entered,release=threading.Event(),threading.Event()
     def execute():
         with RunContext.start(tmp_path/'run',limits=run_limits()):
-            return native_dataset(tmp_path/'assets',fixture_http,16).map_async(SlowConsumer(entered,release),
+            return native_dataset(tmp_path/'assets',fixture_http,16).map(SlowConsumer(entered,release),
                 concurrency=1,queue_depth=1).take(16)
     with ThreadPoolExecutor(max_workers=1) as pool:
         future=pool.submit(execute)

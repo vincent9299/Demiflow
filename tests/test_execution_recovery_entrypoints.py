@@ -148,7 +148,7 @@ def test_plain_python_stream_admission_precedes_source_and_actor_calls(tmp_path)
         # and the terminal must run together; this run cannot hold them.
         with RunContext.start(tmp_path/'run',limits={'memory_bytes':32*1024,
                 'max_batch_bytes':8192,'max_row_bytes':4096,'max_state_bytes':8192}):
-            data.from_iter(source).map_async(Convert,concurrency=8,queue_depth=1).materialize()
+            data.from_iter(source).map(Convert,concurrency=8,queue_depth=1).materialize()
     assert not calls.exists()
     assert RunJournal(tmp_path/'run').execution_commits('action-1')==[]
     assert not list((tmp_path / 'run').rglob('*.pkl'))

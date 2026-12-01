@@ -619,7 +619,7 @@ def test_module_function_alias_preserves_definition(composition):
 
 def test_async_shape_and_checkpoint_effect_are_explicit(tmp_path, catalog):
     operator = 'from typing import TypedDict\nclass Row(TypedDict):\n    x: int\nasync def op(row: Row) -> Row:\n    return {"x": row["x"]}\n'
-    flow = 'from demiflow import data\nfrom operators.rules import op\ndef run():\n    result = data.read_lance("/fixture/source.lance",version=1).map_async(op).materialize()\n    return result.write_lance("/fixture/out.lance",mode="create",return_receipt=True)\n'
+    flow = 'from demiflow import data\nfrom operators.rules import op\ndef run():\n    result = data.read_lance("/fixture/source.lance",version=1).map(op).materialize()\n    return result.write_lance("/fixture/out.lance",mode="create",return_receipt=True)\n'
     good = simple_flow(tmp_path, catalog, flow, operator)
     assert good["status"] == "checked", good["diagnostics"]
     bad = simple_flow(

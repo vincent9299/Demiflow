@@ -463,7 +463,7 @@ def stream_residency(facts, limits):
         args = fact['arguments']
         concurrency = args.get('concurrency') or 1
         depth = args.get('queue_depth') or concurrency
-        batched = fact['kind'] in {'batch_map', 'map_batches', 'predict'}
+        batched = fact['kind'] in {'map_batches', 'predict'}
         if fact['kind'] in {'map_batches', 'predict'}:
             # Managed execution seals this same batch_rows default. An absent
             # explicit size must not become a one-row estimate for a full batch.

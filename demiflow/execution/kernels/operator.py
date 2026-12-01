@@ -781,10 +781,6 @@ class OperatorKernel:
                     minimum = self._spec.configuration.get('codec_min_bytes')
                     credit = self._spec.configuration.get('call_input_min_bytes')
                     reserve = self._spec.configuration.get('call_output_min_bytes')
-                    if credit is None and self._spec.kind == 'AsyncMapOp' and minimum is not None:
-                        # Sealed before the credit was declared: only async map
-                        # had a one-row input credit inside its minimum.
-                        credit = self._services.bounds.max_row_bytes
                     if reserve is not None and credit is None:
                         raise _err('INVALID_CONTRACT', 'call output reserve has no sealed input credit')
                     if credit is not None:

@@ -208,7 +208,7 @@ def test_folded_predicate_uses_actual_stage_concurrency(tmp_path):
             with observed.open('a') as file:
                 file.write(str(self.count) + '\n')
             return True
-    ds = data.from_items([{'i': i} for i in range(6)]).map_async(
+    ds = data.from_items([{'i': i} for i in range(6)]).map(
         lambda row: row, concurrency=3).filter(Predicate())
     with RunContext.start(tmp_path/'run'):
         assert sorted(ds.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3), key=lambda r: r['i']) == [{'i': i} for i in range(6)]

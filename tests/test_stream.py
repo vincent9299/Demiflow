@@ -26,9 +26,9 @@ def test_expand_none_and_set_equality():
     """展开/认缺语义 + 与串行计算集合全等。"""
     ctx, items = build(60)
     ds = (ctx.from_items(items)
-          .map_async(lambda r: [r, {**r, "dup": True}] if r["i"] % 3 else None,
+          .flat_map(lambda r: [r, {**r, "dup": True}] if r["i"] % 3 else [],
                      concurrency=4)
-          .map_async(lambda r: {**r, "v": r["i"] * 2}, concurrency=4,
+          .map(lambda r: {**r, "v": r["i"] * 2}, concurrency=4,
                      label="second"))
     stats = ds.run_stream(log_every=0)
     assert stats.emitted == 80          # 20 认缺、40 行各展开 2
@@ -42,7 +42,7 @@ def test_sync_fn_supported():
     def double(r):
         return {**r, "v": r["i"] * 2}
 
-    ds = ctx.from_items(items).map_async(double, concurrency=2)
+    ds = ctx.from_items(items).map(double, concurrency=2)
     stats = ds.run_stream()
     assert stats.emitted == 10
 
@@ -52,8 +52,8 @@ def test_repeated_nodes_keep_distinct_counts_and_processing_times():
         await asyncio.sleep(.01)
         return row
     stats = (DataAPI().from_items([{'i':i} for i in range(3)])
-             .map_async(same, concurrency=2)
-             .map_async(same, concurrency=1).run_stream())
+             .map(same, concurrency=2)
+             .map(same, concurrency=1).run_stream())
     assert list(stats.stages) == ['same','same#2']
     assert [v['emitted'] for v in stats.stages.values()] == [3,3]
     assert stats.emitted == 3
@@ -80,7 +80,7 @@ def test_unordered_emission_no_head_of_line_blocking(tmp_path):
             gate.touch()
         return row
     start = time.monotonic()
-    stats = ctx.from_items(items).map_async(op, concurrency=6).map(consume).run_stream()
+    stats = ctx.from_items(items).map(op, concurrency=6).map(consume).run_stream()
     emit(observed, 'elapsed', seconds=time.monotonic() - start)
     order = [e['value'] for e in events(observed) if e['event'] == 'output']
     assert sorted(order) == list(range(6)) and stats.emitted == 6
@@ -109,8 +109,8 @@ def test_bounded_backpressure(tmp_path):
         return r
 
     ds = (ctx.from_items(items)
-          .map_async(mid, concurrency=4, queue_depth=4)
-          .map_async(slow, concurrency=1))
+          .map(mid, concurrency=4, queue_depth=4)
+          .map(slow, concurrency=1))
     ds.run_stream()
     actual = [e["current"] for e in events(observed)]
     assert len(actual) == 40 and 1 < max(actual) <= 4 + 4            # 深度+并发之外被 put 阻塞挡住
@@ -132,7 +132,7 @@ def test_catch_whitelist_miss_and_fatal_terminates(tmp_path):
             raise Soft("soft")
         return r
 
-    ds = ctx.from_items(items).map_async(flaky, concurrency=4, catch=(Soft,))
+    ds = ctx.from_items(items).map(flaky, concurrency=4, catch=(Soft,))
     stats = ds.run_stream()
     assert stats.emitted == 10
     assert stats.miss["flaky:Soft"] == 10
@@ -142,7 +142,7 @@ def test_catch_whitelist_miss_and_fatal_terminates(tmp_path):
             raise Hard("fatal")
         return r
 
-    ds2 = ctx.from_items(items).map_async(bomb, concurrency=1)
+    ds2 = ctx.from_items(items).map(bomb, concurrency=1)
     with pytest.raises(DataflowError, match='fatal') as failure:
         with RunContext.start(tmp_path / 'fatal-run'):
             ds2.run_stream()
@@ -158,9 +158,9 @@ def test_filter_folding_head_and_between():
     ctx, items = build(30)
     ds = (ctx.from_items(items)
           .filter(lambda r: r["i"] % 2 == 0)                 # 首级前：15 行
-          .map_async(lambda r: {**r, "v": r["i"]}, concurrency=3)
+          .map(lambda r: {**r, "v": r["i"]}, concurrency=3)
           .filter(lambda r: r["v"] % 4 == 0)                 # 级间后过滤
-          .map_async(lambda r: r, concurrency=3, label="sink"))
+          .map(lambda r: r, concurrency=3, label="sink"))
     stats = ds.run_stream()
     assert stats.emitted == 8                  # {0,4,8,...,28} 共 8 个
 
@@ -179,7 +179,7 @@ def test_on_drain_runs_on_success_and_failure(tmp_path):
     def drain(stats):
         drained.append("ok")
 
-    ds = ctx.from_items(items).map_async(lambda r: r, concurrency=2)
+    ds = ctx.from_items(items).map(lambda r: r, concurrency=2)
     ds.run_stream(on_drain=drain)
 
     class Boom(Exception):
@@ -188,7 +188,7 @@ def test_on_drain_runs_on_success_and_failure(tmp_path):
     async def bomb(r):
         raise Boom()
 
-    ds2 = ctx.from_items(items).map_async(bomb, concurrency=1)
+    ds2 = ctx.from_items(items).map(bomb, concurrency=1)
     with pytest.raises(DataflowError, match='Boom') as failure:
         with RunContext.start(tmp_path / 'drain-failure'):
             ds2.run_stream(on_drain=lambda s: drained.append("fail"))
@@ -206,7 +206,7 @@ def test_progress_hook():
     def prog(stats):
         seen.append(stats.emitted)
 
-    ds = ctx.from_items(items).map_async(lambda r: r, concurrency=2,
+    ds = ctx.from_items(items).map(lambda r: r, concurrency=2,
                                               label="first")
     ds.run_stream(on_progress=prog, log_every=5)
     assert len(seen) >= 4            # 5/10/15/20/25 触发点至少命中多个
@@ -228,9 +228,9 @@ def test_multi_stage_sentinel_drain():
         return r
 
     ds = (ctx.from_items(items)
-          .map_async(a, concurrency=5)
-          .map_async(b, concurrency=5)
-          .map_async(c, concurrency=5, label="last"))
+          .map(a, concurrency=5)
+          .map(b, concurrency=5)
+          .map(c, concurrency=5, label="last"))
     stats = ds.run_stream()
     assert stats.stage("last")["emitted"] == 100
 
@@ -258,7 +258,7 @@ def test_map_async_actor_policy_from_class():
 
     ctx = DataAPI()
     ds = (ctx.from_items([{"i": i} for i in range(5)])
-          .map_async(Doubler()))
+          .map(Doubler()))
     stats = ds.run_stream(log_every=0)
     assert stats.emitted == 4
     assert stats.miss["double:Soft"] == 1
@@ -286,7 +286,7 @@ def test_stage_bound_deps_not_deepcopied(tmp_path):
             return row
         async def aclose(self):
             emit(observed, 'close', count=self.count)
-    stats = DataAPI().from_items([{'i': i} for i in range(4)]).map_async(Toucher).run_stream()
+    stats = DataAPI().from_items([{'i': i} for i in range(4)]).map(Toucher).run_stream()
     actual = events(observed)
     assert [e['event'] for e in actual].count('construct') == 1
     assert sorted(e['value'] for e in actual if e['event'] == 'call') == list(range(4))
@@ -305,7 +305,7 @@ def test_map_async_actor_sync_call_and_label_default():
             return [row, row] if row["i"] % 2 else None
 
     ctx = DataAPI()
-    ds = ctx.from_items([{"i": i} for i in range(4)]).map_async(SyncPassthrough())
+    ds = ctx.from_items([{"i": i} for i in range(4)]).map(SyncPassthrough())
     stats = ds.run_stream()
     assert stats.emitted == 4
     assert "SyncPassthrough" in stats.stages      # label 缺省取类名
@@ -334,7 +334,7 @@ def test_stage_aclose_lifecycle_hook(tmp_path):
 
     ctx = DataAPI()
     (ctx.from_items([{"i": 1}])
-     .map_async(Plain()).map_async(Resourced())
+     .map(Plain()).map(Resourced())
      .run_stream())
     assert [e["owner"] for e in events(closed)] == ["res"]
 
@@ -351,9 +351,9 @@ def test_queue_factory_transport_seam(tmp_path):
         factories.append(depth)
         raise AssertionError('private queue factory was invoked')
     with pytest.raises(UnsupportedExecutionOptionError, match='owned by the unified engine'):
-        DataAPI().from_iter(source).map_async(lambda row: row).run_stream(queue_factory=forbidden_factory)
+        DataAPI().from_iter(source).map(lambda row: row).run_stream(queue_factory=forbidden_factory)
     assert not factories and not events(observed)
-    stats = DataAPI().from_items([{'i': i} for i in range(5)]).map_async(
+    stats = DataAPI().from_items([{'i': i} for i in range(5)]).map(
         lambda row: row, concurrency=2).run_stream()
     assert stats.emitted == 5
     handoffs = stats.metrics['queues']
@@ -383,8 +383,8 @@ def test_map_async_plain_class_partial_fields():
             return row
 
     stats = (ctx.from_items([{"i": i} for i in range(4)])
-             .map_async(PlainActor())
-             .map_async(PartialCatch())
+             .map(PlainActor())
+             .map(PartialCatch())
              .run_stream())
     assert stats.emitted == 3                     # 漏字段没有误判 fn 路径
     assert stats.miss["PartialCatch:ValueError"] == 1
@@ -400,7 +400,7 @@ def test_hard_timeout_counts_miss_not_fatal():
     async def hang(r):
         await asyncio.sleep(3600)
 
-    ds = ctx.from_items(items).map_async(
+    ds = ctx.from_items(items).map(
         hang, concurrency=2, hard_timeout=0.1, label="hang")
     stats = ds.run_stream()
     assert stats.miss["hang:hard_timeout"] == 6
@@ -414,7 +414,7 @@ def test_stall_watchdog_raises():
     async def hang(r):
         await asyncio.sleep(3600)
 
-    ds = ctx.from_items(items).map_async(hang, concurrency=2, label="hang")
+    ds = ctx.from_items(items).map(hang, concurrency=2, label="hang")
     with pytest.raises(StallError, match=r'no observed progress for 0\.6s; \d+ input rows observed'):
         ds.run_stream(stall_timeout=0.6)
 

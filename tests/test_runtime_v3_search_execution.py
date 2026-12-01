@@ -114,7 +114,7 @@ def test_ordinary_stream_lifecycle_does_not_import_http_client():
 
         actor = Actor()
         rows = [{'id': 1}]
-        ds = data.from_items(rows).map_async(actor, concurrency=1, queue_depth=1)
+        ds = data.from_items(rows).map(actor, concurrency=1, queue_depth=1)
         assert ds.take_all(max_rows=128, max_bytes=65536) == [{'id': 2}]
         assert ds.run_stream().emitted == 1
         assert 'demiflow.collect.operators' not in sys.modules

@@ -27,7 +27,7 @@ async def _twice(row):
 
 
 def _pipeline(count):
-    return data.range(count).map_async(_add, concurrency=1).map(_identity).map_async(_twice, concurrency=1)
+    return data.range(count).map(_add, concurrency=1).map(_identity).map(_twice, concurrency=1)
 
 
 def _compiled():

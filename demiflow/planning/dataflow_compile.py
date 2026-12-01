@@ -1238,7 +1238,7 @@ def validate_stream_plan(plan, *, source=None):
             raise DataflowError('BUDGET_EXCEEDED', 'stream preflight exceeds edge budget')
         pending.extend((item.source, item.plan, item.path) for item in children)
     if not streaming:
-        raise ValueError('run_stream requires map_async/batch_map or explicit map streaming options')
+        raise ValueError('stream preflight requires a common map or map_batches declaration')
 
 
 def iter_declared_operations(source, plan, *, bounds):

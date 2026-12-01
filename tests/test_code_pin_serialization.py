@@ -216,8 +216,8 @@ def test_f7c_default_edit_same_run_resume_refuses(tmp_path, monkeypatch, form):
     rows_in = [{"x": i} for i in range(8)]
 
     def pipeline():
-        return (data.from_items(rows_in).map_async(transform, concurrency=1)
-                .map_async(hook, concurrency=1))
+        return (data.from_items(rows_in).map(transform, concurrency=1)
+                .map(hook, concurrency=1))
 
     root = tmp_path / "run"
     with pytest.raises(DataflowError) as crashed:
@@ -288,7 +288,7 @@ def test_f7c_default_clean_run_succeeds(tmp_path, monkeypatch, form):
     root = tmp_path / "run"
     with RunContext.start(root, limits=LIMITS):
         with data.local_execution(workers=1, worker_mode="thread", partitions=1):
-            out = (data.from_items(rows_in).map_async(transform, concurrency=1)
+            out = (data.from_items(rows_in).map(transform, concurrency=1)
                    .materialize().take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert {r["input"]: r["value"] for r in out} == {i: i + 1 for i in range(8)}
 

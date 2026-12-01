@@ -137,12 +137,12 @@ def test_streamed_write_seals_executed_plan(tmp_path):
     async def double(row):
         return {**row, "v": row["i"] * 2}
 
-    ds = data.from_items([{"i": i} for i in range(6)]).map_async(double)
+    ds = data.from_items([{"i": i} for i in range(6)]).map(double)
     target = tmp_path / "stream.lance"
     with RunContext.start(tmp_path / "run") as run:
         ds.write_lance(str(target), mode="create", return_receipt=True)
         assert_sealed_readable(tmp_path / "run", run,
-                               ["materialized", "AsyncMapOp", "write_lance"])
+                               ["materialized", "MapOp", "write_lance"])
     rows = lance.dataset(str(target)).to_table().to_pylist()
     assert sorted(r["v"] for r in rows) == [0, 2, 4, 6, 8, 10]
 
@@ -243,7 +243,7 @@ def test_streamed_consumes_sealed_checkpoint_and_stage_limits(tmp_path, monkeypa
     async def double(row):
         return {**row, "v": row["i"] * 2}
 
-    ds = data.from_items([{"i": i} for i in range(6)]).map_async(double)
+    ds = data.from_items([{"i": i} for i in range(6)]).map(double)
     target = tmp_path / "stream.lance"
     limits = {"max_row_bytes": 1024 ** 2, "max_batch_bytes": 4 * 1024 ** 2,
               "batch_rows": 16, "checkpoint_rows": 4, "checkpoint_interval_ms": 60000,
@@ -436,7 +436,7 @@ def test_streamed_wide_row_rejected_by_sealed_byte_budget(tmp_path):
     async def widen(row):
         return {"wide": "x" * (2 * 1024 * 1024), "i": row["i"]}
 
-    ds = data.from_items([{"i": 0}]).map_async(widen)
+    ds = data.from_items([{"i": 0}]).map(widen)
     target = tmp_path / "wide.lance"
     limits = {"max_row_bytes": 1 * 1024 ** 2, "max_batch_bytes": 4 * 1024 ** 2,
               "batch_rows": 16, "checkpoint_rows": 4, "checkpoint_interval_ms": 60000,
@@ -525,7 +525,7 @@ def test_catch_nonempty_canonical_strict_json():
     async def callback(row):
         return row
 
-    ds = data.from_items([{"id": 1}]).map_async(callback, catch=(TimeoutError,), label="probe")
+    ds = data.from_items([{"id": 1}]).map(callback, catch=(TimeoutError,), label="probe")
     facts = operation_facts(ds._plan.operations[0])
     assert facts["arguments"]["catch"] == ["builtins.TimeoutError"]
     identity(facts)  # must not raise "Execution metadata must be strict JSON"
@@ -556,7 +556,7 @@ def test_catch_empty_dag_id_unchanged(monkeypatch):
     async def callback(row):
         return row
 
-    ds = data.from_items([{"id": 1}]).map_async(callback, catch=(), label="probe")
+    ds = data.from_items([{"id": 1}]).map(callback, catch=(), label="probe")
     source, operations = ds._source, ds._plan.operations
 
     def dag_id():

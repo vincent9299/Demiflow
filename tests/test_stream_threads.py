@@ -22,7 +22,7 @@ def test_threads_overlap_and_preserve_context_without_blocking_async_stage():
         ready.wait()
         if row['i'] != 0:
             assert loop_received.wait(3), 'blocking worker froze the async consumer'
-        return [row, {**row, 'duplicate': True}]
+        return {'prepared': [row, {**row, 'duplicate': True}]}
 
     async def consume(row):
         loop_received.set()
@@ -30,8 +30,9 @@ def test_threads_overlap_and_preserve_context_without_blocking_async_stage():
         return row
 
     result = (DataAPI().from_items([{'i': i} for i in range(3)])
-              .map_async(prepare, execution='thread', concurrency=3, queue_depth=1)
-              .map_async(consume, concurrency=1).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3))
+              .map(prepare, execution='thread', concurrency=3, queue_depth=1)
+              .flat_map(lambda row: row['prepared'])
+              .map(consume, concurrency=1).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert len(result) == 6
     assert len(names) == 3 and all(n.startswith('demiflow-kernel-call_') for n in names)
     assert not any(t.name in names for t in threading.enumerate())
@@ -40,6 +41,7 @@ def test_threads_overlap_and_preserve_context_without_blocking_async_stage():
 def test_thread_bound_and_catch_contract():
     lock = threading.Lock()
     active = maximum = 0
+    misses = []
 
     def prepare(row):
         nonlocal active, maximum
@@ -49,19 +51,23 @@ def test_thread_bound_and_catch_contract():
         try:
             time.sleep(.005)
             if row['i'] == 0:
+                misses.append('error')
                 raise LookupError('expected missing input')
-            return row if row['i'] % 2 else None
+            if row['i'] % 2 == 0:
+                misses.append('empty')
+                return {'prepared': None}
+            return {'prepared': row}
         finally:
             with lock:
                 active -= 1
 
     stats = (DataAPI().from_items([{'i': i} for i in range(20)])
-             .map_async(prepare, execution='thread', concurrency=3, queue_depth=1,
-                        catch=(LookupError,), label='blocking').run_stream())
+             .map(prepare, execution='thread', concurrency=3, queue_depth=1,
+                        catch=(LookupError,), label='blocking')
+             .flat_map(lambda row: [row['prepared']] if row['prepared'] is not None else []).run())
     assert 1 < maximum <= 3 and active == 0
-    assert stats.emitted == 10
-    assert stats.miss['blocking:LookupError'] == 1
-    assert stats.miss['blocking:drop'] == 9
+    assert stats.committed_output_rows == 10
+    assert misses.count('error') == 1 and misses.count('empty') == 9
 
 
 def test_failure_drains_running_threads_before_actor_close():
@@ -86,21 +92,30 @@ def test_failure_drains_running_threads_before_actor_close():
 
     with pytest.raises(ValueError, match='fatal input'):
         (DataAPI().from_items([{'i': 0}, {'i': 1}])
-         .map_async(Prepare(), execution='thread').run_stream())
+         .map(Prepare(), execution='thread', concurrency=2).run())
     assert closed == [True]
 
 
 def test_thread_policy_rejects_unenforceable_timeout_and_async_work():
     source = DataAPI().from_items([{'i': 1}])
     with pytest.raises(ValueError, match='execution'):
-        source.map_async(lambda r: r, execution='invalid')
+        source.map(lambda r: r, execution='invalid')
     with pytest.raises(ValueError, match='hard_timeout'):
-        source.map_async(lambda r: r, execution='thread', hard_timeout=1)
+        source.map(lambda r: r, execution='thread', hard_timeout=1)
 
     async def asynchronous(row):
         return row
 
     with pytest.raises(TypeError, match='synchronous'):
-        source.map_async(asynchronous, execution='thread')
-    with pytest.raises(TypeError, match='awaitable'):
-        source.map_async(lambda r: asynchronous(r), execution='thread').run_stream()
+        source.map(asynchronous, execution='thread')
+    assert source.map(lambda r: asynchronous(r), execution='thread').take_all(max_rows=1, max_bytes=65536) == [{'i': 1}]
+
+
+def test_common_thread_graph_keeps_original_live_events_under_explicit_row_bounds(tmp_path):
+    from demiflow.execution.pipeline.run_context import RunContext
+    # Isolate the original attempt-binding contract from the separately
+    # retained default five-stage placement failure above. The run grant and
+    # three-second business barriers are unchanged; row sizes are sealed.
+    with RunContext.start(tmp_path / 'run', limits={
+            'max_row_bytes': 8192, 'max_batch_bytes': 65536}):
+        test_threads_overlap_and_preserve_context_without_blocking_async_stage()

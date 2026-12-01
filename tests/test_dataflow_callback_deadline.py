@@ -149,7 +149,7 @@ def test_real_stream_deadline_preserves_catch_statistics_and_dead_rows(tmp_path,
     source=data.from_items([{'id':i} for i in range(3)])
     options=dict(concurrency=1,hard_timeout=.01,label='probe',catch=(TimeoutError,) if caught else ())
     ds=(source.map_batches(actor,batch_size=2,**options, batch_format='rows') if kind=='batch'
-        else source.map_async(actor,**options))
+        else source.map(actor,**options))
     stats=ds.run_stream()
     calls=2 if kind=='batch' else 3
     reason='TimeoutError' if caught else 'hard_timeout'

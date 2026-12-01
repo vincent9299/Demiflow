@@ -232,24 +232,11 @@ class FilterOp(LogicalOp):
 
 
 class StreamStage:
-    """流式算子便利基类（**非承重件**，2026-09-07 定位降级）。
+    """Optional defaults for ordinary callable actors; no runtime inheritance is required.
 
-    平台对零继承零依赖：map_async 的 actor 检测是韧性鸭子（任一策略
-    属性在场即按 actor 解析，缺失字段逐项回落默认）。本类只提供字段
-    默认值与协议文档——想省样板的算子继承它，追求纯粹的普通类自带
-    label/concurrency/queue_depth/catch 声明即可（漏声明的字段走默认，
-    不会被误判为 fn 路径）。
-
-    设计分类学：平台注入形态二元——fn（无状态函数，map/map_async）与
-    actor（有状态可调用类）。本基类即 actor 槽位的便利形态（Ray 执行器
-    对 callable class 保 actor 语义，ray.py 同源）：状态经 __init__ 绑定
-    （浏览器/锁/池），aclose 生命周期钩子由 run_stream 退出期统一调用。
-
-    与 SearchEngine 协议的分工：协议适合无状态源实现（结构化鸭子类型）；
-    本基类适合管线级算子——并发/队列深度/认缺白名单/统计名随算子声明
-    （子类可给默认值，组装层可覆写），依赖经 __init__ 绑定，逻辑写在
-    __call__（row -> row | None | list[row]，None=认缺、list=展开，
-    同步或异步皆可）。Dataset.map_async（actor 形态）读取策略字段构造 AsyncMapOp。
+    Dataset.map reads passive policy fields, with explicit arguments taking
+    precedence. The actor owns its callback and lifecycle; the shared kernel
+    owns admission, state and cleanup. Descriptor-based policies are rejected.
     """
 
     label: str = ""
@@ -262,33 +249,6 @@ class StreamStage:
 
     async def __call__(self, row):
         raise NotImplementedError
-
-
-@dataclass(frozen=True)
-class AsyncMapOp(LogicalOp):
-    """async 流式算子（streaming 执行路径专用，2026-09-04 新增）。
-
-    fn(row) -> row | None | list[row]：None=认缺丢弃并计数；list=展开
-    （flat 语义合一）。concurrency=该级 worker 数（并发封顶）；
-    queue_depth=本级输入缓冲行数（None=concurrency，不是字节或 RSS 上限）；
-    catch=认缺异常白名单（命中只计数不断链，白名单外
-    异常终止整链）；label=统计名（缺省取函数名）。
-    Dataset.run_stream() 或本地 materialize() 消费；普通惰性路径显式拒绝。
-    """
-    callable: CallableSpec
-    concurrency: int = 1
-    queue_depth: int | None = None
-    catch: Tuple[type[BaseException], ...] = ()
-    label: str | None = None
-    hard_timeout: float | None = None   # 单行硬超时；超时计 miss（活性层）
-    execution: str = "inline"          # thread: 同步阻塞 fn，由本级专用线程池执行
-    native_options: NativeOptions | None = field(default=None, kw_only=True)
-    node_concurrency: int | None = field(default=None, kw_only=True)
-    concurrency_group: str | None = field(default=None, kw_only=True)
-    _execution_token: str | None = field(default=None, repr=False, compare=False, kw_only=True)
-
-    def __post_init__(self):
-        _initialize_execution_control(self)
 
 
 @dataclass(frozen=True)
@@ -577,7 +537,7 @@ class StandardCallable:
 
 def is_stream_operation(operation) -> bool:
     """One dispatch predicate shared by streaming actions and checkpoint bridges."""
-    return isinstance(operation, (AsyncMapOp, MapBatchesOp)) or (
+    return isinstance(operation, MapBatchesOp) or (
         isinstance(operation, (MapOp, BoundMapOp)) and operation.stream_options is not None
     )
 

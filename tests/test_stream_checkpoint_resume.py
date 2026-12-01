@@ -44,7 +44,7 @@ def test_append_preserves_fixed_history_and_requires_explicit_original_cas(tmp_p
 def test_prepend_injects_pending_at_boundary_even_when_upstream_empty(tmp_path):
     seen = str(tmp_path / 'pending-seen.jsonl')
     upstream = str(tmp_path / 'upstream-seen.jsonl')
-    source = ((data.from_items([{'id': 'pending', 'value': 'saved'}])).union(data.from_items([]).map_async(lambda r: emit(upstream, 'row', row=r) or r), ordered=True)
+    source = ((data.from_items([{'id': 'pending', 'value': 'saved'}])).union(data.from_items([]).map(lambda r: emit(upstream, 'row', row=r) or r), ordered=True)
         .map(lambda r: emit(seen, 'seen', value=r['id']) or r))
     write(source, tmp_path / 'out.lance').run()
     assert events(upstream) == [] and [e['value'] for e in events(seen)] == ['pending']
@@ -64,7 +64,7 @@ def test_prepend_streams_without_waiting_for_upstream(tmp_path, monkeypatch, res
         emit(seen, 'seen', value=row['id'])
         released.touch()
         return row
-    source = ((data.from_items([{'id': 'old', 'value': 'y'}])).union(data.from_items([{'id': 'new', 'value': 'x'}]).map_async(wait), ordered=True).map(consume))
+    source = ((data.from_items([{'id': 'old', 'value': 'y'}])).union(data.from_items([{'id': 'new', 'value': 'x'}]).map(wait), ordered=True).map(consume))
     def execute():
         write(source, tmp_path / 'out.lance').run()
     if restart_after_prefix:
@@ -185,7 +185,7 @@ def test_checkpoint_rejects_changed_graph_and_keeps_confirmed_history_after_head
     original_version = lance.dataset(str(uri)).version
     with pytest.raises(RecoveryContractError, match='identity|changed|declaration'):
         with RunContext.resume(reference):
-            data.from_items([]).map_async(lambda r: r).run()
+            data.from_items([]).map(lambda r: r).run()
     foreign = [{'id': 'foreign', 'value': 'unrelated'}]
     lance.write_dataset(pa.Table.from_pylist(foreign, schema=SCHEMA), str(uri), mode='overwrite')
     foreign_version = lance.dataset(str(uri)).version

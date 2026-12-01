@@ -256,12 +256,12 @@ def _pipeline_items(biz, rows, crash_hook=None):
 
 
 def _maps(biz, ds, crash_hook=None):
-    ds = (ds.map_async(biz.fetch_request, concurrency=1)
-            .map_async(biz.fetch, concurrency=1)
-            .map_async(biz.analyze, concurrency=1)
-            .map_async(biz.fetch_result, concurrency=1))
+    ds = (ds.map(biz.fetch_request, concurrency=1)
+            .map(biz.fetch, concurrency=1)
+            .map(biz.analyze, concurrency=1)
+            .map(biz.fetch_result, concurrency=1))
     if crash_hook is not None:
-        ds = ds.map_async(crash_hook, concurrency=1)
+        ds = ds.map(crash_hook, concurrency=1)
     return ds
 
 
@@ -631,8 +631,8 @@ def test_f7b_helper_only_edit_same_run_resume_refuses(tmp_path, monkeypatch):
     rows_in = [{"x": i} for i in range(8)]
 
     def pipeline():
-        return (data.from_items(rows_in).map_async(biz.transform, concurrency=1)
-                .map_async(hook, concurrency=1))
+        return (data.from_items(rows_in).map(biz.transform, concurrency=1)
+                .map(hook, concurrency=1))
 
     root = tmp_path / "run"
     with pytest.raises(DataflowError, match="UNKNOWN_EFFECT"):
@@ -749,7 +749,7 @@ def test_f8a_chain_load_failure_identifiable_releases_capacity(tmp_path, monkeyp
         with RunContext.start(root, limits=LIMITS):
             with data.local_execution(workers=1, worker_mode="thread", partitions=1):
                 (data.from_items([{"x": i} for i in range(4)])
-                 .map_async(biz.transform, concurrency=1).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3))
+                 .map(biz.transform, concurrency=1).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert not isinstance(excinfo.value, TimeoutError)
     _assert_capacity_released(root)
 
@@ -791,7 +791,7 @@ def test_f8c_chain_row_error_identifiable_releases_capacity(tmp_path, monkeypatc
         with RunContext.start(root, limits=LIMITS):
             with data.local_execution(workers=1, worker_mode="thread", partitions=1):
                 (data.from_items([{"x": i} for i in range(4)])
-                 .map_async(biz.boom, concurrency=1).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3))
+                 .map(biz.boom, concurrency=1).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3))
     _assert_capacity_released(root)
 
 

@@ -339,9 +339,9 @@ def actor_state_lifecycle(fx,fault=None):
             error = None
             try:
                 with RunContext.start(fx.journal_dir/('lifecycle-'+phase),limits={'timeout_s':60}):
-                    pipeline = data.from_items([{'i':0}]).map_async(Actor,concurrency=1)
+                    pipeline = data.from_items([{'i':0}]).map(Actor,concurrency=1)
                     if phase=='close_failure':
-                        pipeline = pipeline.map_async(SecondActor,concurrency=1)
+                        pipeline = pipeline.map(SecondActor,concurrency=1)
                     pipeline.take_all(max_rows=1_000_000, max_bytes=1024**3)
             except BaseException as exc:
                 error = exc

@@ -206,10 +206,10 @@ def _execute(root, provider):
                 thread = threading.Thread(target=watch); thread.start()
                 try:
                     rows = [{'n':i,'events':str(events),'payload':'x'*4096} for i in range(64)]
-                    output = data.from_items(rows).map_async(_prepare,concurrency=1,queue_depth=1).map(
+                    output = data.from_items(rows).map(_prepare,concurrency=1,queue_depth=1).map(
                         ResidentModel,fn_constructor_args=[str(events),provider],execution='thread',
                         concurrency=1,queue_depth=1,callable_scope='stage',backend_options={'ray':{
-                            'worker_resources':{'gpu':1,'memory_bytes':2*1024**3}}}).map_async(
+                            'worker_resources':{'gpu':1,'memory_bytes':2*1024**3}}}).map(
                                 _io,concurrency=1,queue_depth=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
                     commits = run.journal.execution_commits('action-1')
                 finally:

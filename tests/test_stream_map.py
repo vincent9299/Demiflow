@@ -65,7 +65,7 @@ def test_thread_map_allows_async_consumer_to_release_other_workers(data):
 
     stats = (data.from_items([{'i': i} for i in range(3)])
              .map(prepare, execution='thread', concurrency=3, queue_depth=1)
-             .map_async(consume).run())
+             .map(consume).run())
     assert stats.committed_output_rows == 3
 
 
@@ -82,7 +82,7 @@ def test_default_map_remains_lazy_and_single_inline_stream_stage(data, tmp_path,
     def record(row):
         emit(path, 'call', i=row['i'], tid=threading.get_native_id())
         return row
-    pipeline = source.map_async(lambda row: row).map(record)
+    pipeline = source.map(lambda row: row).map(record)
     assert events(path) == []
     from demiflow.execution.journal import run_telemetry
     original_record=run_telemetry.record_execution_metadata
@@ -313,7 +313,7 @@ def test_slow_consumer_bounds_wide_rows_and_inflight_calls(data, tmp_path):
     observed=[]
     with RunContext.start(tmp_path/'run', execution=ExecutionConfig(batch_rows=1)):
         result = (data.from_iter(source).map(work, execution='thread', concurrency=3, queue_depth=2)
-            .map_async(consume, concurrency=1, queue_depth=1).run(on_drain=observed.append))
+            .map(consume, concurrency=1, queue_depth=1).run(on_drain=observed.append))
     stats=observed[0]
     # Consumer (1) + its queue (1) + workers (3) + input queue (2) + feeder (1).
     assert pause_snapshot[0] <= 8
@@ -632,7 +632,7 @@ def test_concurrent_map_emits_fast_row_before_blocked_predecessor(data):
         fast_consumed.set()
         return row
     stats = (data.from_items([{'i': 0}, {'i': 1}]).map(work, concurrency=2, execution='thread')
-             .map_async(consume, concurrency=1).run())
+             .map(consume, concurrency=1).run())
     assert seen == [1, 0] and stats.committed_output_rows == 2
 
 
@@ -660,7 +660,7 @@ def test_cleanup_failure_still_closes_all_workers_and_native_actors(data, hook):
             events.append('native_close')
     with pytest.raises(ExceptionGroup):
         (data.from_items([{'i': 0}, {'i': 1}]).map(Worker, concurrency=2, execution='thread',
-               callable_scope='worker').map_async(Native()).materialize())
+               callable_scope='worker').map(Native()).materialize())
     assert Counter(events) == {'stop': 2, 'close': 2, 'native_close': 1}
 
 
@@ -690,7 +690,7 @@ def test_external_cancel_drains_map_calls_before_action_cleanup(data):
             await self.interrupt
     with pytest.raises(asyncio.CancelledError):
         (data.from_items([{'i': 1}]).map(Work, execution='thread')
-         .map_async(CancelAction()).materialize())
+         .map(CancelAction()).materialize())
     assert events == ['closed']
 
 

@@ -17,7 +17,7 @@ def test_async_calls_really_overlap_without_losing_outputs(tmp_path):
             await asyncio.sleep((2 - row['n'] % 3) * .01)
             return {'n': row['n']}
     with RunContext.start(tmp_path / 'run'), data.local_execution():
-        actual = data.from_items([{'n': i} for i in range(6)]).map_async(Actor, concurrency=3).take_all(max_rows=1_000_000, max_bytes=1024**3)
+        actual = data.from_items([{'n': i} for i in range(6)]).map(Actor, concurrency=3).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert sorted(actual, key=lambda r: r['n']) == [{'n': i} for i in range(6)]
 
 

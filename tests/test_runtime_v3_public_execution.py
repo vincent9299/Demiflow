@@ -374,7 +374,7 @@ def test_public_async_lifecycle_same_loop_and_cleanup(tmp_path):
                 pass
             Path(closed).write_text('closed')
     with RunContext.start(tmp_path / 'run'), data.local_execution():
-        rows = data.from_items([{'n': 0}, {'n': 1}, {'n': 2}]).map_async(Actor).take_all(max_rows=1_000_000, max_bytes=1024**3)
+        rows = data.from_items([{'n': 0}, {'n': 1}, {'n': 2}]).map(Actor).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows == [{'n': 1}, {'n': 10}, {'n': 2}, {'n': 20}]
     assert Path(closed).read_text() == 'closed'
 
@@ -487,7 +487,7 @@ def test_run_stream_uses_real_workers_and_commit_with_driver_hooks(tmp_path):
         assert os.getpid() == driver
         progress.append(stats.emitted)
     with RunContext.start(tmp_path / 'run') as run, data.local_execution():
-        stats = data.from_items(_rows()).map_async(worker).run_stream(on_progress=report, on_drain=drained.append)
+        stats = data.from_items(_rows()).map(worker).run_stream(on_progress=report, on_drain=drained.append)
         assert stats.emitted == 6
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
         assert run.journal.source_binding('action-1-dataflow-sealed')

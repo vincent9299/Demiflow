@@ -91,3 +91,25 @@ def test_sync_stage_owner_is_not_recreated_at_transport_batch_boundaries(tmp_pat
         rows = data.range(6).map(SyncStage(tmp_path / 'events')).take_all(max_rows=6, max_bytes=65536)
     assert rows == [{'id': n, 'call': n + 1} for n in range(6)]
     assert (tmp_path / 'events').read_text().splitlines() == ['{"count": 6}']
+
+
+@pytest.mark.parametrize('kind', ['async_map', 'batch_map', 'run_stream'])
+def test_retired_execution_kind_is_not_an_alternate_action(kind):
+    from demiflow.execution.compiler_support.capabilities import check_action, require_action
+    from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+    assert check_action(kind)['supported'] is False
+    with pytest.raises(RecoveryContractError, match='retired'):
+        require_action(kind)
+
+
+@pytest.mark.parametrize('kind', ['async_map', 'batch_map'])
+def test_retired_callable_metadata_only_survives_explicit_historical_read(kind):
+    from demiflow.data.flow_contract import flow_api, validate_semantics
+    @flow_api(kind, datasets=('self',), callable='fn', execution='stream')
+    def legacy(self, fn):
+        raise AssertionError('historical declaration must not execute')
+    value = legacy.__demiflow_flow__
+    parameters = [{'name': 'self'}, {'name': 'fn'}]
+    with pytest.raises(ValueError, match='Retired callable declaration'):
+        validate_semantics(value, parameters)
+    assert validate_semantics(value, parameters, historical=True) == value

@@ -142,7 +142,7 @@ def test_concurrent_profile_must_fit_before_any_upstream_launch(tmp_path, monkey
         with RunContext.start(tmp_path/'run', limits={
                 'max_row_bytes': 32 * 1024, 'max_batch_bytes': 32 * 1024}), \
                 data.local_execution(workers=1, memory_bytes=96 * 1024):
-            data.from_items([{'n': 1}]).map_async(lambda row: row, concurrency=4).take_all(max_rows=1_000_000, max_bytes=1024**3)
+            data.from_items([{'n': 1}]).map(lambda row: row, concurrency=4).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert launches == []
 
 

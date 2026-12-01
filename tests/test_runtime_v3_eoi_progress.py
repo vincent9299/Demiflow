@@ -35,8 +35,8 @@ def test_eoi_keeps_polling_a_downstream_timer_while_upstream_waits(tmp_path, bat
     if batch:
         ds = ds.map_batches(upstream, batch_size=2, concurrency=2, queue_depth=1, batch_format='rows')
     else:
-        ds = ds.map_async(upstream, concurrency=3, queue_depth=1)
-    ds.group_batches('key', max_rows=4, flush_interval=.5, chunk_bytes=4096, buffer_bytes=8192).map_async(
+        ds = ds.map(upstream, concurrency=3, queue_depth=1)
+    ds.group_batches('key', max_rows=4, flush_interval=.5, chunk_bytes=4096, buffer_bytes=8192).map(
         downstream, concurrency=1, queue_depth=1).run_stream()
     observed = events(observed)
     assert sorted(event['id'] for event in observed if event['event'] == 'result') == [1, 2, 3]

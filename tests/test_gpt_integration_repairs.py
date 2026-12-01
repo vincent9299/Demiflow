@@ -19,7 +19,7 @@ def _identity(row):
 def test_run_stream_uses_the_sealed_worker_limits(tmp_path):
     from demiflow.execution.seal.sealed_plans import load_sealed_plan
     with RunContext.start(tmp_path/'run', limits={'checkpoint_rows':2}) as run:
-        stats = data.from_items([{'id': 1}, {'id': 2}]).map_async(lambda row: row).run_stream()
+        stats = data.from_items([{'id': 1}, {'id': 2}]).map(lambda row: row).run_stream()
         physical = load_sealed_plan(run.directory, 'action-1', version='v3')['physical']
         assert physical.policy.checkpoint_rows == 2
         assert stats.emitted == 2

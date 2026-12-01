@@ -37,7 +37,7 @@ def evaluate(ctx, tmp_path, images=()):
         .map_prompt('author', config=parse_prompt_pack(PACK), options={'offline_dir':str(tmp_path)}, max_requests=0, inputs=['task', 'images'],
                           output='answer', call_output='call', error_output='error')
         .map(lambda row: {**row, 'applied': True})
-        .map_async(lambda row: row).take_all(max_rows=1_000_000, max_bytes=1024**3))
+        .map(lambda row: row).take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert rows[0]['applied']
     return rows[0]
 
@@ -113,7 +113,7 @@ def test_sync_map_after_async_preserves_arguments_and_failure_boundary(tmp_path)
     def add(row, increment, *, suffix):
         return {'value': row['value'] + increment, 'label': suffix}
     target = tmp_path / 'ok.lance'
-    (data.from_items([{'value': 2}]).map_async(lambda row: row)
+    (data.from_items([{'value': 2}]).map(lambda row: row)
         .map(add, fn_args=[3], fn_kwargs={'suffix': 'mapped'})
         .write_lance(str(target)))
     actual = data.read_lance(str(target)).take_all(max_rows=1_000_000, max_bytes=1024**3)
@@ -121,6 +121,6 @@ def test_sync_map_after_async_preserves_arguments_and_failure_boundary(tmp_path)
     def fail(row):
         raise ValueError('business validation failed')
     with pytest.raises(ValueError, match='business validation failed'):
-        (data.from_items([{'value': 2}]).map_async(lambda row: row).map(fail)
+        (data.from_items([{'value': 2}]).map(lambda row: row).map(fail)
          .write_lance(str(tmp_path / 'failed.lance')))
     assert not (tmp_path / 'failed.lance').exists()

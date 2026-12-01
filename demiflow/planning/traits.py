@@ -109,7 +109,7 @@ def check_call(fact, *, backend="local", driver="pull"):
     """
     from demiflow.planning.dataflow_registry import operator_registry
     aliases = {
-        'map': 'MapOp', 'async_map': 'AsyncMapOp',
+        'map': 'MapOp',
         'flat_map': 'FlatMapOp', 'filter': 'FilterOp', 'project': 'SelectColumnsOp',
         'drop': 'DropColumnsOp', 'rename': 'RenameColumnsOp', 'limit': 'LimitOp',
         'map_batches': 'MapBatchesOp', 'predict': 'PredictOp',

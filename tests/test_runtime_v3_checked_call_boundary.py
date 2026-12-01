@@ -29,7 +29,7 @@ def test_real_call_rejects_wrong_value_before_sink_commit(tmp_path,kind,invalid)
     async def awaiting(row):return result(row)
     def batch(rows):return [result(row) for row in rows]
     rows=data.from_items([{'x':'wrong' if invalid=='input' else 1}])
-    ds=rows.map(result) if kind=='sync' else rows.map_async(awaiting,concurrency=1) if kind=='await' else rows.map_batches(batch,batch_size=2, batch_format='rows')
+    ds=rows.map(result) if kind=='sync' else rows.map(awaiting,concurrency=1) if kind=='await' else rows.map_batches(batch,batch_size=2, batch_format='rows')
     ds=checked(ds,batch=kind=='batch')
     target=tmp_path/'out.lance'
     with pytest.raises(RuntimeContractError,match='expected int'):
@@ -48,7 +48,7 @@ def test_original_actor_state_owner_is_closed_after_output_rejection(tmp_path):
         async def __call__(self,row):return {'x':'wrong'}
         async def aclose(self):
             with open(self.marker,'a') as f:f.write('close\n')
-    ds=checked(data.from_items([{'x':1}]).map_async(Actor,concurrency=1))
+    ds=checked(data.from_items([{'x':1}]).map(Actor,concurrency=1))
     with pytest.raises(RuntimeContractError,match='expected int'):
         with RunContext.start(tmp_path/'run'),data.local_execution(workers=4):ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert Path(marker).read_text().splitlines()==['start','close']

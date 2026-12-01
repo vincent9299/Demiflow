@@ -95,7 +95,7 @@ def test_cancelled_await_keeps_real_thread_share_from_other_action_until_exit(tm
         with observed(path,'B'):
             return row
     with execution(tmp_path/'run',groups={'shared':1},mode=mode,workers=8) as run:
-        first=data.range(1).map_async(first_callback,concurrency=1,node_concurrency=1,concurrency_group='shared')
+        first=data.range(1).map(first_callback,concurrency=1,node_concurrency=1,concurrency_group='shared')
         second=data.range(1).map(second_callback,concurrency=1,node_concurrency=1,concurrency_group='shared')
         first_threads,first_results,first_failures=run_actions((first,))
         threads=first_threads

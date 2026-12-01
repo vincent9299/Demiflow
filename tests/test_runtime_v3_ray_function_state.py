@@ -21,12 +21,12 @@ def _count(row, *, state, log):
 
 
 def _pipeline(log, form):
-    source = data.from_items([{'i': i} for i in range(4)]).map_async(_identity, concurrency=1)
+    source = data.from_items([{'i': i} for i in range(4)]).map(_identity, concurrency=1)
     state = [0]
     if form == 'cell':
         def callback(row):
             return _count(row, state=state, log=log)
-        return source.map_async(callback, concurrency=1)
+        return source.map(callback, concurrency=1)
     return source.map(_count, fn_kwargs={'state': state, 'log': log})
 
 

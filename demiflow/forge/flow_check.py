@@ -1546,7 +1546,7 @@ class FlowChecker:
         from demiflow.planning.traits import check_composition, check_call
 
         capability_fact = {
-            "kind": analysis.get('kind', "async_map" if kind == "map" and sem["execution"] == "stream" else kind),
+            "kind": analysis.get('kind', kind),
             "driver": analysis["driver"],
             "bound": values.get("inputs") is not None,
             "native_options": native_options is not None,

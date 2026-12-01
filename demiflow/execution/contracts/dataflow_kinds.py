@@ -114,8 +114,6 @@ _RECORDS = (
     _kind("MapBatchesOp", TYPED, ("batch", "instance", "batch_instance", "keeps_layout"), (_COMPILE, _BATCH, ("main",)), ("auto_json", "pure", "cpu", False)),
     _kind("BoundMapOp", TYPED, ("unary", "instance", "task", "keeps_layout"), (_COMPILE, _UNARY, ("main",)), ("none", "pure", "cpu", True)),
     _kind("FilterOp", TYPED, ("unary", "instance", "task", "keeps_layout"), (_COMPILE, _UNARY, ("main",)), ("none", "pure", "cpu", True)),
-    _kind("AsyncMapOp", TYPED, ("model", "instance"), (_COMPILE, _UNARY, ("main",)),
-          ("none", "pure", "cpu", False)),
     _kind("DeduplicateOp", TYPED, ("model", "instance"), (_COMPILE, _UNARY, ("main",)), ("adapter", "journaled", "cpu", False)),
     _kind("AgentMapOp", TYPED, ("model", "instance", "finite_complete"), (_MODEL_COMPILE, _MODEL_KERNEL, ("main",)), ("adapter", "journaled", "remote_api", False)),
     _kind("EmbeddingMapOp", TYPED, ("batch", "model", "instance", "batch_instance", "batch_membership", "keeps_layout", "finite_complete"), (_MODEL_COMPILE, _MODEL_KERNEL, ("main",)), ("adapter", "journaled", "remote_api", False)),

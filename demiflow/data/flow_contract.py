@@ -85,6 +85,8 @@ def flow_api(kind, *, datasets=(), callable=None, effects=(), execution="lazy",
 def validate_semantics(value, parameters, *, historical=False):
     if value == {"status": "unknown"}:
         return value
+    if not historical and type(value) is dict and value.get('kind') in {'batch_map', 'async_map'}:
+        raise ValueError('Retired callable declaration; use map or map_batches')
     legacy = historical and type(value) is dict and value.get("format") == "demiflow_api_flow_v1"
     keys = {
         "format",

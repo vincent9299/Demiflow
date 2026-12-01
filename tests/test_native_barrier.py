@@ -98,7 +98,7 @@ def test_upstream_continues_before_commit_and_snapshot_is_detached(tmp_path, mon
     monkeypatch.setattr(DataflowExecution, '_start_publication', capture)
     monkeypatch.setattr(CommitCoordinator, '_finish', slow_commit)
     with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 4, 'checkpoint_interval_ms': 60000}):
-        result = data.from_items([{'id': i} for i in range(12)]).map_async(ObservedCounter()).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
+        result = data.from_items([{'id': i} for i in range(12)]).map(ObservedCounter()).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert result == [{'id': i} for i in range(12)]
     assert len(recorded) == 1
 
@@ -147,8 +147,8 @@ def test_shared_actor_uses_one_snapshot_at_last_owner(tmp_path, monkeypatch):
     traces = capture_images(monkeypatch)
     actor = SharedCounter()
     with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 4, 'checkpoint_interval_ms': 60000}):
-        result = data.from_items([{'id': i} for i in range(12)]).map_async(actor, concurrency=3).map_async(
-            identity, concurrency=2).map_async(actor, concurrency=2).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
+        result = data.from_items([{'id': i} for i in range(12)]).map(actor, concurrency=3).map(
+            identity, concurrency=2).map(actor, concurrency=2).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(traces) >= 2
     for trace in traces:
         hooks = [(o, state) for o, state in trace['states'] if state['mode'] == 'hooks']
@@ -236,7 +236,7 @@ def test_snapshot_failure_stops_without_confirming_output(tmp_path):
             return self.state
     with pytest.raises(RuntimeError, match='snapshot failed'):
         with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 2}):
-            data.from_items([{'id': i} for i in range(6)]).map_async(Broken()).materialize()
+            data.from_items([{'id': i} for i in range(6)]).map(Broken()).materialize()
     assert RunJournal(tmp_path/'run').execution_commits('action-1') == []
 
 
@@ -285,7 +285,7 @@ def test_direct_lance_prepares_before_source_finishes_and_publishes_once(tmp_pat
     monkeypatch.setattr(_DataflowArtifactSink, 'prepare', prepare)
     monkeypatch.setattr(LanceSink, 'commit', publish)
     with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 64, 'checkpoint_interval_ms': 60000}):
-        data.from_items([{'id': i} for i in range(1024)]).map_async(ObservedCounter(str(progress))).write_lance(
+        data.from_items([{'id': i} for i in range(1024)]).map(ObservedCounter(str(progress))).write_lance(
             str(tmp_path/'out.lance'), mode='overwrite')
     assert observed and int(progress.read_text()) == 1024
     dataset = lance.dataset(str(tmp_path/'out.lance'))
@@ -328,7 +328,7 @@ def test_enospc_does_not_confirm_checkpoint_or_return_partial_result(tmp_path, m
     monkeypatch.setattr(sinks, 'atomic_bytes', fail)
     with pytest.raises(OSError, match='full disk'):
         with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 2}):
-            data.from_items([{'id': i} for i in range(8)]).map_async(identity).materialize()
+            data.from_items([{'id': i} for i in range(8)]).map(identity).materialize()
     journal = RunJournal(tmp_path/'run')
     facts = journal.execution_commits('action-1')
     # Immutable prepared input survives for explicit recovery, but no sink
@@ -353,7 +353,7 @@ def test_checkpoint_deadline_fails_and_drains_publication_thread(tmp_path, monke
     monkeypatch.setattr(_DataflowArtifactSink, 'commit', slow)
     with pytest.raises(TimeoutError):
         with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 2, 'checkpoint_timeout_s': 1}):
-            data.from_items([{'id': i} for i in range(8)]).map_async(identity).materialize()
+            data.from_items([{'id': i} for i in range(8)]).map(identity).materialize()
     # A started native write is drained before ownership/cleanup is released.
     journal = RunJournal(tmp_path/'run')
     assert completed, 'the actual native publication must have drained'
@@ -399,7 +399,7 @@ def test_unified_checkpoint_deadline_includes_alignment_before_publication(tmp_p
     with pytest.raises(TimeoutError, match='Checkpoint coordination'):
         with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 1,
                 'checkpoint_timeout_s': 1, 'checkpoint_interval_ms': 60000}), data.local_execution(workers=2):
-            data.from_items([{'id': i} for i in range(3)]).map_async(slow, concurrency=1).materialize()
+            data.from_items([{'id': i} for i in range(3)]).map(slow, concurrency=1).materialize()
     assert not published, 'timeout must include waiting for the first aligned cut'
     assert RunJournal(tmp_path/'run').execution_action('action-1')['result'] is None
 
@@ -623,12 +623,12 @@ def test_recovery_rows_are_in_final_checkpoint_and_not_republished(tmp_path, mon
     with pytest.raises(RuntimeError, match='stop after recovered outputs'):
         with RunContext.start(tmp_path/'run') as run:
             reference = run.ref
-            data.from_items([]).map_async(RecoveryEmitter()).materialize()
+            data.from_items([]).map(RecoveryEmitter()).materialize()
     assert len(stopped) == 1
     before = RunJournal(tmp_path/'run').execution_commits('action-1')
     monkeypatch.setattr(protocol, 'fault_point', lambda *args: None)
     with RunContext.resume(reference):
-        rows = data.from_items([]).map_async(RecoveryEmitter()).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
+        rows = data.from_items([]).map(RecoveryEmitter()).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert rows == [{'id': 101}, {'id': 102}]
     assert RunJournal(tmp_path/'run').execution_commits('action-1') == before
 
@@ -653,10 +653,10 @@ def test_aggregate_state_admission_applies_across_alignment_groups(tmp_path):
     # image fits; the pair exceeds the original whole-cut state allowance.
     limits = {'max_state_bytes': 64 * 1024, 'checkpoint_rows': 1}
     with RunContext.start(tmp_path/'single', limits=limits), data.local_execution(workers=4):
-        assert data.from_items([{'id': 1}]).map_async(WideState(40000)).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'id': 1}]
+        assert data.from_items([{'id': 1}]).map(WideState(40000)).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'id': 1}]
     with pytest.raises(DataflowError, match='Aggregate checkpoint state'):
         with RunContext.start(tmp_path/'run', limits=limits), data.local_execution(workers=4):
-            data.from_items([{'id': 1}]).map_async(WideState(40000)).map_async(WideState(40000)).materialize()
+            data.from_items([{'id': 1}]).map(WideState(40000)).map(WideState(40000)).materialize()
     assert not RunJournal(tmp_path/'run').execution_commits('action-1')
 
 

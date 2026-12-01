@@ -110,7 +110,7 @@ def test_callback_cancel_preserves_exception_closes_actor_and_does_not_commit(tm
         with RunContext.start(tmp_path / 'run') as run, data.local_execution():
             ds = data.from_items([{'i': 1}])
             if async_callback:
-                ds.map_async(Cancel(), execution=execution, catch=(Exception,)).take_all(max_rows=1_000_000, max_bytes=1024**3)
+                ds.map(Cancel(), execution=execution, catch=(Exception,)).take_all(max_rows=1_000_000, max_bytes=1024**3)
             else:
                 ds.map(Cancel, execution=execution, catch=(Exception,)).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert [item['event'] for item in events(path)] == ['close']
@@ -129,7 +129,7 @@ def test_thread_callback_returning_an_awaitable_is_rejected_closes_actor_and_doe
             emit(path, 'close')
     with pytest.raises(TypeError, match='awaitable'):
         with RunContext.start(tmp_path / 'run') as run, data.local_execution():
-            data.from_items([{'i': 1}]).map_async(Hidden(), execution='thread').take_all(max_rows=1_000_000, max_bytes=1024**3)
+            data.from_items([{'i': 1}]).map(Hidden(), execution='thread').take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert [item['event'] for item in events(path)] == ['close']
     assert not run.journal.execution_commits('action-1')
 

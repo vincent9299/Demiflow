@@ -116,7 +116,7 @@ class PassiveActor:
 
 def test_actor_material_comes_from_bound_class_without_construction():
     path = Path(__file__)
-    compiled = capture_pipeline(lambda: data.from_items([{'item': 'x'}]).map_async(PassiveActor).take_all(max_rows=1_000_000, max_bytes=1024**3), {}).compiled
+    compiled = capture_pipeline(lambda: data.from_items([{'item': 'x'}]).map(PassiveActor).take_all(max_rows=1_000_000, max_bytes=1024**3), {}).compiled
     details = build_plan_details(compiled, sources={path.name: hashlib.sha256(path.read_bytes()).hexdigest()}, root=path.parent)
     item = next(v['implementation'] for v in details.values() if v['implementation'].get('referenced'))
     assert item['availability'] == 'available', item

@@ -48,7 +48,7 @@ with context as run,data.local_execution(workers=8,worker_mode='thread',batch_ro
     schema=pa.schema([('id',pa.string()),('value',pa.int64())])
     # Each original row fits the publication carrier proof; sixteen pending
     # records exceed the same original 64 KiB replay window on resume.
-    rows=data.from_items([{'id':key,'value':1,'padding':'x'*5000} for key in 'abcdefghijklmnop']).map_async(Reorder,concurrency=16)
+    rows=data.from_items([{'id':key,'value':1,'padding':'x'*5000} for key in 'abcdefghijklmnop']).map(Reorder,concurrency=16)
     result=rows.write(LanceWriteSpec(str(root/'stage.lance'),schema=schema,mode='create'),
         mode='create',commit_scope='batch',output_ref='saved').take_all(max_rows=128, max_bytes=256*1024)
     (root/'result.json').write_text(json.dumps(result))

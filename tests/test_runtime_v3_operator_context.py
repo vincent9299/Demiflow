@@ -48,8 +48,8 @@ def test_operator_context_is_scoped_across_real_invocation_threads(tmp_path, mod
         with data.local_execution(worker_mode=mode):
             source = data.range(4)
             dataset = (source.map(sync) if kind == 'sync' else
-                       source.map_async(sync, execution='thread', concurrency=2) if kind == 'async_thread' else
-                       source.map_async(asynchronous, concurrency=2))
+                       source.map(sync, execution='thread', concurrency=2) if kind == 'async_thread' else
+                       source.map(asynchronous, concurrency=2))
             assert sorted(dataset.take_all(max_rows=1_000_000, max_bytes=1024**3), key=lambda row: row['id']) == [{'id': i} for i in range(4)]
         assert current_run() is run
         facts = [json.loads(line) for line in open(audit)]
@@ -100,10 +100,10 @@ def test_operator_constructor_hooks_snapshot_restore_and_close_have_same_view(tm
         with pytest.raises(AfterAck, match='nonfinal ACK'):
             with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 2}) as run:
                 reference = run.ref
-                data.range(12).map_async(Counter, concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
+                data.range(12).map(Counter, concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert acknowledged and current_run() is None
     with RunContext.resume(reference) as run:
-        rows = data.range(12).map_async(Counter, concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
+        rows = data.range(12).map(Counter, concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows == [dict(id=i, n=i+1) for i in range(12)]
         assert current_run() is run
     assert current_run() is None

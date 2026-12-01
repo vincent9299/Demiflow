@@ -35,7 +35,7 @@ def test_final_prompt_usage_does_not_depend_on_progress_delivery(server, monkeyp
     if action == 'run_stream' and method == 'map_prompt':
         # run_stream needs an explicit streaming operation; retain the sync
         # prompt upstream while making the public action admissible.
-        ds = ds.map_async(lambda row: row, concurrency=1)
+        ds = ds.map(lambda row: row, concurrency=1)
     if exhausted:
         with pytest.raises(PromptBudgetExceededError):
             getattr(ds, action)()
@@ -123,7 +123,7 @@ def test_final_metadata_failure_is_not_suppressed_after_success(server, monkeypa
     ds = api.from_items([{'item': 1}]).map_prompt(
         'enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'item'}, output='answer', max_requests=1)
     if action == 'run_stream':
-        ds = ds.map_async(lambda row: row, concurrency=1)
+        ds = ds.map(lambda row: row, concurrency=1)
     def execute():
         with pytest.raises(RuntimeError, match='actual final metadata failure'):
             getattr(ds, action)()

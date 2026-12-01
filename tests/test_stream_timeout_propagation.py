@@ -21,7 +21,7 @@ def mapped(rows, kind, callback, **options):
     options = dict(concurrency=1, queue_depth=1, label='probe', **options)
     if kind == 'batch':
         return source.map_batches(callback, batch_size=2, **options, batch_format='rows')
-    return source.map_async(callback, **options)
+    return source.map(callback, **options)
 
 
 @pytest.mark.parametrize('kind', ['row', 'batch'])
@@ -273,7 +273,7 @@ def test_failed_row_materialization_keeps_confirmed_prefix(tmp_path):
 def test_native_intentional_results_remain_successful(tmp_path, kind, action, outcome):
     async def callback(value):
         if outcome == 'empty':
-            return []
+            return [] if kind == 'batch' else {**value, 'keep': False}
         if outcome == 'caught':
             raise TimeoutError('explicit native miss')
         if outcome == 'deadline':
@@ -284,6 +284,8 @@ def test_native_intentional_results_remain_successful(tmp_path, kind, action, ou
         ds = mapped([{'id': i} for i in range(3)], kind, callback,
             hard_timeout=.01 if outcome == 'deadline' else 30,
             catch=(TimeoutError,) if outcome == 'caught' else ())
+        if kind == 'row' and outcome == 'empty':
+            ds = ds.filter(lambda row: row['keep'])
         if action == 'materialize':
             count = ds.materialize().count()
         else:

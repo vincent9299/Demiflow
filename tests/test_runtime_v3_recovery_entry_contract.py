@@ -26,7 +26,7 @@ def test_plain_stream_seal_without_native_cut_does_not_authorize_recovery(tmp_pa
     async def callback(row):
         with events.open('a') as output: output.write('call\n')
         return row
-    def execute(): return data.range(2).map_async(callback).run()
+    def execute(): return data.range(2).map(callback).run()
     class Interrupted(Exception): pass
     def stop_before_workers(execution): raise Interrupted()
     with pytest.raises(Interrupted):

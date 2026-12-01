@@ -425,8 +425,7 @@ def plan_exchanges(
                          if nodes[occ].kernel.configuration.get('task_batch_rows')]
             edge_credit_rows = min([credit_rows, *task_rows])
             config = consumer_node.kernel.configuration
-            if (config.get('streaming_map') or 'concurrency' in config
-                    or consumer_node.kernel.kind in ('AsyncMapOp',)):
+            if config.get('streaming_map') or 'concurrency' in config:
                 # The receiving worker owns its active calls separately. The
                 # cross-worker window is the declared input queue, not a second
                 # generic 256-row prefetch allowance ahead of that queue.
@@ -1341,7 +1340,7 @@ def _bind_execution_progress(graph, physical, *, node_groups):
     ready = deque(key for key, count in remaining.items() if not count)
     live, progress, group_progress = {}, {}, {}
     visited = 0
-    scalar = {'MapOp', 'BoundMapOp', 'FilterOp', 'MapBatchesOp', 'AsyncMapOp',
+    scalar = {'MapOp', 'BoundMapOp', 'FilterOp', 'MapBatchesOp',
               'prompt', 'embedding', 'agent', 'fetch', 'document'}
     relay = {'SelectColumnsOp', 'DropColumnsOp', 'RenameColumnsOp',
              'RandomSampleOp', 'LimitOp', 'RepartitionOp'}

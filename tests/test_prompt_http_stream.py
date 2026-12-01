@@ -250,7 +250,7 @@ def test_service_stop_drains_paid_response_but_does_not_publish_partial_success(
         # upstream. Nothing follows the prompt: a later operator lets a finite action run
         # the prompt only after its whole input is complete, and no call would be in flight.
         with RunContext.start(tmp_path/'run'), data.local_execution(batch_rows=1, block_size=1):
-            prompt(data.from_items([{'item':'paid'},{'item':'stop'}]).map_async(upstream,concurrency=2),
+            prompt(data.from_items([{'item':'paid'},{'item':'stop'}]).map(upstream,concurrency=2),
                    options={'stream':True,'trust_env':False,'timeout_s':request_timeout}).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert received.exists() and len(sse_server['requests']) == 1
     # No partial success is published: no action result and no final sink manifest.

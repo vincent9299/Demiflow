@@ -84,7 +84,7 @@ def test_v3_local_caller_seals_and_persists(tmp_path):
         return {**row, "x": row["x"] * 2}
     with RunContext.start(root, limits=LIMITS):
         with data.local_execution(workers=1, worker_mode="thread", partitions=1):
-            data.from_items([{"x": i} for i in range(6)]).map_async(
+            data.from_items([{"x": i} for i in range(6)]).map(
                 double, concurrency=1).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert load_sealed_plan(root, "action-1", version="v3")["version"] == "v3"
 

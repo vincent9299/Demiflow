@@ -76,13 +76,13 @@ def test_actual_function_keeps_stage_state_across_worker_parking(tmp_path, worke
     with RunContext.start(tmp_path/'run', limits={'checkpoint_rows':2,
             'checkpoint_interval_ms':60000}) as run, data.local_execution(
                 workers=workers, worker_mode='thread', partitions=1):
-        flow = data.from_items([{'i':i} for i in range(8)]).map_async(identity, concurrency=1).map_async(
+        flow = data.from_items([{'i':i} for i in range(8)]).map(identity, concurrency=1).map(
             counter(path, form), concurrency=1)
         materialized = flow.materialize()
         assert materialized.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'i':i, 'count':i+1} for i in range(8)]
         from demiflow.execution.seal.sealed_plans import load_sealed_plan
         bundle = load_sealed_plan(run.ref.directory, 'action-1')
-        maps = [node for node in bundle['graph'].nodes if node.kernel.kind == 'AsyncMapOp']
+        maps = [node for node in bundle['graph'].nodes if node.kernel.kind == 'MapOp']
         assert len(maps) == 2 and maps[0].kernel.state == 'none' and maps[1].kernel.state == 'adapter'
         assert all('task_batch_rows' not in node.kernel.configuration for node in maps)
         assert len(bundle['physical'].splits) == 1
@@ -164,8 +164,8 @@ def test_actual_function_restore_uses_committed_counter_and_no_prefix_reexecutio
             stream.write(json.dumps({'i':row['i'],'count':owned[0]})+'\n')
         return {**row,'count':owned[0]}
     def build():
-        source = data.from_items([{'i':i} for i in range(8)]).map_async(identity, concurrency=1)
-        return (source.map_async(counter(path), concurrency=1) if form == 'cell' else
+        source = data.from_items([{'i':i} for i in range(8)]).map(identity, concurrency=1)
+        return (source.map(counter(path), concurrency=1) if form == 'cell' else
                 source.map(bound,fn_kwargs={'owned':[0]},execution='inline',concurrency=1))
     original = DataflowCheckpointCoordinator.commit
     captured = {}
@@ -224,8 +224,8 @@ def test_instances_do_not_mutate_sealed_importable_function_or_other_occurrence(
     assert b({})['count'] == 1 and attributed_counter.count == 0
     before = declared_counter.__defaults__[0][:]
     with RunContext.start(tmp_path/'run'), data.local_execution(workers=4, worker_mode='thread',partitions=1):
-        flow = data.from_items([{'i':i} for i in range(8)]).map_async(
-            declared_counter,concurrency=1).map_async(declared_counter,concurrency=1)
+        flow = data.from_items([{'i':i} for i in range(8)]).map(
+            declared_counter,concurrency=1).map(declared_counter,concurrency=1)
         assert flow.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'i':i,'counts':[i+1,i+1]} for i in range(8)]
     assert declared_counter.__defaults__[0] == before == [0]
 
@@ -248,7 +248,7 @@ def test_nonrecoverable_alias_can_run_resident_but_never_silently_park(tmp_path,
             with open(path,'a') as stream:
                 stream.write(str(row['i'])+'\n')
             return {**row,'count':len(owned[1])}
-        return data.from_items([{'i':i} for i in range(3)]).map_async(identity,concurrency=1).map_async(callback,concurrency=1)
+        return data.from_items([{'i':i} for i in range(3)]).map(identity,concurrency=1).map(callback,concurrency=1)
     with pytest.raises(DataflowError,match='cannot safely park') as failed:
         with RunContext.start(tmp_path/'small'), data.local_execution(workers=1,worker_mode='thread',partitions=1):
             build().take_all(max_rows=1_000_000, max_bytes=1024**3)
@@ -314,7 +314,7 @@ def test_explicit_bound_function_data_is_owned_and_survives_park(tmp_path,form,w
         return state[0]
     with RunContext.start(tmp_path/'run',limits={'checkpoint_rows':1,'checkpoint_interval_ms':60000}), data.local_execution(
             workers=workers,worker_mode='thread',partitions=1):
-        source=data.from_items([{'i':i} for i in range(3)]).map_async(identity,concurrency=1)
+        source=data.from_items([{'i':i} for i in range(3)]).map(identity,concurrency=1)
         options={'execution':'inline','concurrency':1}
         if form=='field':
             flow=source.map(field,inputs={'i':'i'},output='count',fn_kwargs={'state':state},**options)

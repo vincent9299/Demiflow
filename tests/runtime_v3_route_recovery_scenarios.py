@@ -330,7 +330,7 @@ def public_shared_models(fx):
             routes={name:{'config':parse_prompt_pack(PACK.replace('local-fixture','route-'+name)),
                           'concurrency':1,'max_requests':6} for name in ('a','b')},route='route',
             options={'max_response_bytes':65536,'max_event_bytes':65536,'trust_env':False})
-        return routed.map(_model_result).union(source.map_async(_echo,concurrency=1,queue_depth=1))
+        return routed.map(_model_result).union(source.map(_echo,concurrency=1,queue_depth=1))
     with _model_server() as calls:
         result=_recover(fx,'public-shared-model-routes',build,eligible=lambda facts:0<len(calls)<12)
         assert len(calls)==12
@@ -363,7 +363,7 @@ def public_hash_rebalance(fx):
     def build():
         left=data.from_items([{'k':i%2,'i':i} for i in range(12)])
         right=data.from_items([{'k':0},{'k':1}])
-        return left.join(right,on='k').repartition(2,shuffle=True).map_async(_identity,concurrency=1)
+        return left.join(right,on='k').repartition(2,shuffle=True).map(_identity,concurrency=1)
     result=_recover(fx,'public-hash-rebalance',build)
     assert sorted(result['rows'],key=lambda r:r['i'])==[{'k':i%2,'i':i} for i in range(12)]
     assert {'hash','rebalance'} <= {s['routing'] for s in result['physical']['exchanges']}

@@ -33,7 +33,7 @@ def test_model_wait_requires_driver_parking_and_native_model_kind():
     runner._park_mode = True  # A worker's smaller local grant is not authorization.
     assert runner._checkpoint_wait_notification() is None
     runner._park_wait_authorized = True
-    kernel._spec.kind = 'AsyncMapOp'
+    kernel._spec.kind = 'MapOp'
     assert runner._checkpoint_wait_notification() is None
     kernel._spec.kind = 'embedding'
     assert runner._checkpoint_wait_notification()['occurrence_id'] == 'model'

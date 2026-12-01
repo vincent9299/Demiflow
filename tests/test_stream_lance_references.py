@@ -64,9 +64,9 @@ def test_stream_flat_map_is_lazy_filtered_and_closes_on_failure(tmp_path):
         if consumed==3:raise ValueError('stop expansion')
         return row
     with pytest.raises(ValueError,match='stop expansion'):
-        (data.from_items([{}]).map_async(identity,concurrency=1,queue_depth=1)
+        (data.from_items([{}]).map(identity,concurrency=1,queue_depth=1)
             .flat_map(expand).filter(lambda r:r['i']%2==0)
-            .map_async(consume,concurrency=1,queue_depth=1).run())
+            .map(consume,concurrency=1,queue_depth=1).run())
     actual=events(observed)
     assert [e['value'] for e in actual if e['event']=='seen']==[0,2,4]
     assert 0 < sum(e['event']=='advanced' for e in actual) < 100

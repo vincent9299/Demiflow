@@ -32,7 +32,7 @@ def test_single_worker_does_not_colocate_async_with_arbitrary_blocking_source(tm
         return row
     with pytest.raises(DataflowError) as failure:
         with data.local_execution(workers=1,partitions=1):
-            data.from_iter(source).map_async(call).take_all(max_rows=1_000_000, max_bytes=1024**3)
+            data.from_iter(source).map(call).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert failure.value.code=='RESOURCE_INFEASIBLE'
     assert not (tmp_path/'opened').exists()
 

@@ -72,7 +72,7 @@ def run_graph(root, window=None):
             stack.enter_context(patch('demiflow.execution.checkpoint.commit.fault_point', interrupt))
         run = stack.enter_context(scope)
         rows = [{"id": i} for i in range(1093)] + [{"id": 1}] * 7
-        materialized = data.from_items(rows).map_async(Counter(), concurrency=1).materialize()
+        materialized = data.from_items(rows).map(Counter(), concurrency=1).materialize()
         result = materialized.take_all(max_rows=1_000_000, max_bytes=1024**3)
         return result, run.ref
 
@@ -167,7 +167,7 @@ def test_actor_without_state_contract_fails_before_first_call(tmp_path, monkeypa
     monkeypatch.setattr(action_limits, 'resolve_runtime_policy', checkpoint)
     with pytest.raises(RecoveryContractError, match="snapshot_state"):
         with RunContext.start(tmp_path / "run") as run:
-            data.range(10).map_async(UnsafeCounter).materialize()
+            data.range(10).map(UnsafeCounter).materialize()
     assert not calls.exists()
     assert not run.journal.execution_commits('action-1')
     assert run.journal.source_binding('action-1-state-recovery-restriction') is None
@@ -214,7 +214,7 @@ def test_checkpoint_factory_rejection_closes_started_resources_once(tmp_path, mo
     monkeypatch.setattr(action_limits, 'resolve_runtime_policy', checkpoint)
     with pytest.raises(RecoveryContractError, match='required_recovery=checkpoint'):
         with RunContext.start(tmp_path/'run') as run:
-            data.from_items([{'id': 1}]).map_async(ResourceActor).materialize()
+            data.from_items([{'id': 1}]).map(ResourceActor).materialize()
     assert events.read_text().splitlines() == ['created', 'started', 'stopped'] + (
         ['task-drained'] if resource == 'task' else []) + ['closed']
     assert not run.journal.execution_commits('action-1')
@@ -240,7 +240,7 @@ def test_checkpoint_accepts_plain_state_and_explicit_hooks(tmp_path, monkeypatch
         return resolve({**options, 'required_recovery': 'checkpoint'}, limits, **kwargs)
     monkeypatch.setattr(action_limits, 'resolve_runtime_policy', checkpoint)
     with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 2}) as run:
-        rows = data.from_items([{'id': i} for i in range(4)]).map_async(
+        rows = data.from_items([{'id': i} for i in range(4)]).map(
             HookCounter if hooks else PlainCounter).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows == [{'id': i, 'n': i+1} for i in range(4)]
         assert run.journal.source_binding('action-1-state-recovery-restriction') is None
@@ -259,7 +259,7 @@ def test_opaque_actor_default_attempt_only_is_recorded_and_cannot_resume(tmp_pat
                 stream.write(json.dumps({'id': row['id'], 'n': self.n})+'\n')
             return {**row, 'n': self.n}
     def dataset():
-        return data.from_items([{'id': i} for i in range(10)]).map_async(UnsafeCounter)
+        return data.from_items([{'id': i} for i in range(10)]).map(UnsafeCounter)
     class StoppedAfterAck(Exception):
         pass
     commit = DataflowCheckpointCoordinator.commit
@@ -307,7 +307,7 @@ def test_resume_keeps_sealed_checkpoint_requirement_over_current_default(tmp_pat
                 stream.write(str(self.n)+'\n')
             return {**row, 'n': self.n}
     def dataset():
-        return data.from_items([{'id': i} for i in range(10)]).map_async(RuntimeResourceCounter)
+        return data.from_items([{'id': i} for i in range(10)]).map(RuntimeResourceCounter)
     resolve = action_limits.resolve_runtime_policy
     def checkpoint(options, limits, **kwargs):
         return resolve({**options, 'required_recovery': 'checkpoint'}, limits, **kwargs)
@@ -352,8 +352,8 @@ def test_fixed_source_is_reused_after_source_capture_commit(tmp_path):
     with pytest.raises(RuntimeError):
         with RunContext.start(tmp_path / "run") as run:
             reference = run.ref
-            result = data.from_iter(source).map_async(Counter()).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
+            result = data.from_iter(source).map(Counter()).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
             raise RuntimeError("later action failed")
     path.write_text('[{"id":999}]')
     with RunContext.resume(reference):
-        assert data.from_iter(source).map_async(Counter()).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3) == result
+        assert data.from_iter(source).map(Counter()).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3) == result

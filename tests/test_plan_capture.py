@@ -138,7 +138,7 @@ def test_stream_callbacks_and_cancellation_are_not_entered(no_execution):
     async def transform(row):
         forbidden()
 
-    captured = capture_pipeline(lambda: data.range(2).map_async(transform).run_stream(
+    captured = capture_pipeline(lambda: data.range(2).map(transform).run_stream(
         on_progress=forbidden, on_drain=forbidden, cancellation=Cancellation()), {})
     assert captured.kind == 'run_stream'
 

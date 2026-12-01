@@ -3,7 +3,7 @@ import pytest
 
 from demiflow.data.native_options import NativeOptions
 from demiflow.data.plan import (
-    AsyncMapOp, CallableSpec, FilterOp, LogicalPlan, MapBatchesOp, MapOp,
+    CallableSpec, FilterOp, LogicalPlan, MapBatchesOp, MapOp,
     MapStreamOptions,
 )
 from demiflow.planning.dataflow_compile import validate_stream_plan
@@ -29,7 +29,7 @@ def test_streaming_map_plan_passes():
 
 
 def test_async_map_plan_passes():
-    assert validate_stream_plan(_plan(AsyncMapOp(_spec()))) is None
+    assert validate_stream_plan(_plan(MapOp(_spec(), stream_options=MapStreamOptions()))) is None
 
 
 def test_synchronous_prefix_before_stream_passes():
@@ -38,9 +38,9 @@ def test_synchronous_prefix_before_stream_passes():
 
 
 def test_no_stream_operation_rejected():
-    with pytest.raises(ValueError, match="run_stream requires"):
+    with pytest.raises(ValueError, match="stream preflight requires"):
         validate_stream_plan(_plan(MapOp(_spec())))
-    with pytest.raises(ValueError, match="run_stream requires"):
+    with pytest.raises(ValueError, match="stream preflight requires"):
         validate_stream_plan(_plan())
 
 
@@ -67,13 +67,12 @@ def test_worker_scope_requires_callable_class():
         validate_stream_plan(_plan(_stream_map(callable_scope="worker")))
 
 
-def test_stream_map_rejects_async_callable():
+def test_stream_map_accepts_async_callable():
     async def fn(row):
         return row
 
-    plan = _plan(MapOp(_spec(fn), stream_options=MapStreamOptions()))
-    with pytest.raises(TypeError, match="synchronous callable"):
-        validate_stream_plan(plan)
+    plan = _plan(MapOp(_spec(fn), stream_options=MapStreamOptions(row_result="mapping")))
+    assert validate_stream_plan(plan) is None
 
 
 def test_composition_limit_enforced():

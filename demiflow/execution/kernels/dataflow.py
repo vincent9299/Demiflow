@@ -159,7 +159,7 @@ def invocation_output_bound(spec: KernelSpec, *, bounds, input_rows=1):
         # all call _OutputBudget, so a smaller spec.output_bound_bytes is not a
         # substitute for the max_row_bytes actually enforced on that Record.
         return (1, bounds.max_row_bytes) if input_rows == 1 else None
-    unary = kind in ('FlatMapOp', 'MapOp', 'BoundMapOp', 'AsyncMapOp', 'DeduplicateOp',
+    unary = kind in ('FlatMapOp', 'MapOp', 'BoundMapOp', 'DeduplicateOp',
         'AgentMapOp', 'prompt', 'agent', 'fetch', 'document',
         'VectorSearchOp', 'SearchWebOp', 'RegisterDocumentsOp', 'ReadDocumentsOp')
     batch = kind in ('MapBatchesOp', 'embedding', 'EmbeddingMapOp',
@@ -348,7 +348,7 @@ def invoke_unary(
             close = getattr(iterator, "close", None)
             if close is not None:
                 close()
-    elif kind in ("MapOp", "BoundMapOp", "AsyncMapOp", "DeduplicateOp", "AgentMapOp",
+    elif kind in ("MapOp", "BoundMapOp", "DeduplicateOp", "AgentMapOp",
                   "prompt", "agent", "fetch", "document", "VectorSearchOp", "SearchWebOp",
                   "RegisterDocumentsOp", "ReadDocumentsOp"):
         one_row = cfg.get('row_result') == 'mapping'

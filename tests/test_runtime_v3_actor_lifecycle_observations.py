@@ -44,7 +44,7 @@ def test_real_process_hooks_survive_cleanup_and_preserve_failures(tmp_path, monk
             if phase in {'close', 'call_and_close'}: raise LookupError('actual close failure')
     def execute():
         with RunContext.start(tmp_path/'run'), data.local_execution(workers=4, worker_mode='process'):
-            return data.from_items([] if phase == 'empty' else [{'x':1}]).map_async(Actor, concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
+            return data.from_items([] if phase == 'empty' else [{'x':1}]).map(Actor, concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
     if phase in {'success', 'empty'}:
         assert execute() == ([] if phase == 'empty' else [{'x':1}])
     elif phase == 'call_and_close':

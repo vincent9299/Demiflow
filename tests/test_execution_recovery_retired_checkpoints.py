@@ -69,8 +69,8 @@ def test_legacy_ledger_controls_cannot_allocate_or_recover(entry, cached, tmp_pa
         target.write_bytes(b'old-run-evidence-must-remain-untouched')
     async def convert(row):
         pytest.fail('retired checkpoint must reject before calling the operator')
-    error = ImportError if entry == 'stream_checkpoint' else AttributeError if entry == 'batch_map' else RecoveryContractError
-    message = 'StreamCheckpoint' if entry == 'stream_checkpoint' else 'batch_map' if entry == 'batch_map' else 'Explicit checkpoint orchestration is retired'
+    error = ImportError if entry == 'stream_checkpoint' else AttributeError
+    message = 'StreamCheckpoint' if entry == 'stream_checkpoint' else entry
     with pytest.raises(error, match=message):
         if entry == 'stream_checkpoint':
             from demiflow import StreamCheckpoint
@@ -92,7 +92,7 @@ def test_retired_ledger_options_are_not_silently_ignored(entry, options):
         return row
     if entry == 'batch_map':
         options = dict(options, max_batch=1)
-    error = AttributeError if entry == 'batch_map' else RecoveryContractError
-    message = 'batch_map' if entry == 'batch_map' else 'Explicit checkpoint orchestration is retired'
+    error = AttributeError
+    message = entry
     with pytest.raises(error, match=message):
         getattr(data.from_items([]), entry)(convert, **options)

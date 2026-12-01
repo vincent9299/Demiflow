@@ -83,7 +83,7 @@ def test_actual_input_material_reuses_verified_bytes_without_a_second_http_attem
         with data.local_execution(workers=2, partitions=1, worker_mode='process'):
             source = (data.from_items([{'request': url + '/file'}])
                       .map_fetch(policy=policy(), concurrency=1)
-                      .map_async(select_material, concurrency=1))
+                      .map(select_material, concurrency=1))
             if exchange:
                 source = source.repartition(2)
             rows = (source.map_fetch(request='existing', output='copy', policy=policy(),
@@ -100,7 +100,7 @@ def test_existing_material_is_still_subject_to_max_bytes(tmp_path):
     with origin_server() as (url, calls), RunContext.start(tmp_path / 'run'):
         with data.local_execution(workers=1, partitions=1, worker_mode='thread'):
             rows = (data.from_items([{'request': url + '/file'}])
-                    .map_fetch(policy=policy(), concurrency=1).map_async(select_material, concurrency=1)
+                    .map_fetch(policy=policy(), concurrency=1).map(select_material, concurrency=1)
                     .map_fetch(request='existing', output='copy', policy=policy(), max_bytes=1024,
                                concurrency=1).take_all(max_rows=1, max_bytes=2*1024**2))
         assert rows[0]['copy']['reason'] == 'object_too_large' and calls == {'/file': 1}
@@ -131,7 +131,7 @@ def test_real_sidecar_does_not_authorize_same_digest_in_a_different_domain(tmp_p
         with data.local_execution(workers=1, partitions=1, worker_mode='thread'):
             with pytest.raises(DataflowError, match='not an authenticated input material'):
                 (data.from_items([{'request': url + '/file'}]).map_fetch(policy=policy(), concurrency=1)
-                 .map_async(move_material_to_another_domain, concurrency=1)
+                 .map(move_material_to_another_domain, concurrency=1)
                  .map_fetch(request='existing', output='copy', policy=policy(), concurrency=1)
                  .take_all(max_rows=1, max_bytes=2*1024**2))
         assert calls == {'/file': 1}
@@ -160,7 +160,7 @@ def test_materialized_input_retains_authenticated_dependencies(tmp_path, mode):
         with data.local_execution(workers=1, partitions=1, worker_mode=mode):
             saved = data.from_items([{'request': url + '/file'}]).map_fetch(
                 policy=policy(), concurrency=1).materialize()
-            rows = (saved.map_async(select_material, concurrency=1)
+            rows = (saved.map(select_material, concurrency=1)
                     .map_fetch(request='existing', output='copy', policy=policy(), concurrency=1)
                     .take_all(max_rows=1, max_bytes=2*1024**2))
             assert rows[0]['copy']['attempts'] == rows[0]['copy']['http_requests'] == 0

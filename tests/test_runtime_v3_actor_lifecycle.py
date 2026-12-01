@@ -57,7 +57,7 @@ def test_public_plain_actor_owner_is_the_lifecycle_owner(tmp_path, form):
         else:
             target = {"instance": actor, "method": actor.__call__,
                       "partial": functools.partial(actor.__call__, plus=0)}[form]
-            ds = ds.map_async(target)
+            ds = ds.map(target)
         assert ds.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{"n": 1}, {"n": 2}]
     observed = events(path)
     assert [e["event"] for e in observed] == ["start", "call", "call", "stop", "close"]

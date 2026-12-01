@@ -127,14 +127,13 @@ class CheckedExecution:
         description = self.operators[(operator['module'].replace('.', '/') + '.py', operator['name'])]
         contract = {k: description[k] for k in ('parameters', 'returns')}
         contract.update(label=node['id'] + ':' + operator['name'], max_row_bytes=self.limits['max_row_bytes'])
-        contract['awaitable'] = (node['analysis'].get('callable_form') == 'awaitable'
-                                 or node['capability_fact']['kind'] in {'async_map', 'batch_map'})
+        contract['awaitable'] = node['analysis'].get('callable_form') == 'awaitable'
         contract['max_output_rows'] = self.limits['max_output_rows']
         if observation is not None:
             contract['observation'] = list(observation)
         if contract['awaitable']:
             contract['max_return_bytes'] = self.limits['max_batch_bytes']
-        if node['capability_fact']['kind'] in {'batch_map', 'map_batches'}:
+        if node['capability_fact']['kind'] == 'map_batches':
             contract['max_input_bytes'] = self.limits['max_batch_bytes']
         return replace(spec, runtime_contract=contract)
 
@@ -207,7 +206,7 @@ class CheckedExecution:
                 from demiflow.data.flow_contract import scalar
                 row = {**scalar('record'), 'fields': self.nodes[self.parents[identity][0]]['fields']}
                 result = {**scalar('record'), 'fields': node['fields']}
-                batch = facts['kind'] in {'batch_map', 'map_batches'}
+                batch = facts['kind'] == 'map_batches'
                 contract = {'label': identity, 'parameters': [{'name': 'rows' if batch else 'row',
                             'type': {**scalar('list'), 'item': row} if batch else row}],
                             'returns': {**scalar('list'), 'item': result} if batch else result,

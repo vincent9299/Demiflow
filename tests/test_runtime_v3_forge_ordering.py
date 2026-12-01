@@ -57,7 +57,7 @@ def test_checked_registry_accepts_mixed_finite_and_stream_without_second_engine(
 
 
 def test_async_join_sort_is_one_checked_pipeline(tmp_path,catalog,monkeypatch):
-    body = ('    enriched = rows.map_async(identity, concurrency=1)\n'
+    body = ('    enriched = rows.map(identity, concurrency=1)\n'
             '    return enriched.join(rows, on="x").sort("x").write_lance(target, mode="create", return_receipt=True)\n')
     path,_,args=fixture(tmp_path,catalog,body=body)
     (tmp_path/'operators/identity.py').write_text('from typing import TypedDict\n'

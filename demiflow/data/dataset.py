@@ -27,7 +27,6 @@ from ..operator_llm import packing as _prompt_packing
 from .datasink import Datasink
 from .plan import (
     AggregateOp,
-    AsyncMapOp,
     BoundMapOp,
     CallableSpec,
     DropColumnsOp,
@@ -476,110 +475,6 @@ class Dataset:
         return Dataset(
             self._source, self._plan.append(operation), self._executor, self._stages,
         )
-
-    @_flow_api("map", datasets=("self",), callable="fn", execution="stream")
-    def map_async(
-        self,
-        fn: Callable[..., Any],
-        *,
-        concurrency: Optional[int] = None,
-        queue_depth: Optional[int] = None,
-        catch: Optional[tuple] = None,
-        label: Optional[str] = None,
-        hard_timeout: Optional[float] = None,
-        execution: str = "inline",
-        checkpoint=None,
-        checkpoint_operator: Optional[str] = None,
-        checkpoint_lease_s: float = 300.0,
-        node_concurrency: int | None = None, concurrency_group: str | None = None,
-    ) -> "Dataset":
-        """Append one async streaming transformation（**推模型**执行路径）。
-
-        执行模型（两轴定版）：每级 N 个 worker 协程从有界输入队列取行、
-        算完推给下一级队列——节点解耦、级间并发、背压由 queue_depth 承载；
-        与 map 族（拉模型：终结动作按需向上游要行）相对。"async" 标记
-        callable 形态轴：同步/异步函数皆可（awaitable 会被等待）。
-
-        fn(row) -> row | None | list[row]，同步或异步函数均可（awaitable
-        会被等待）。None = 认缺丢弃并计数；list = 展开（flat 语义合一，
-        不设单独 flat 变体）。concurrency = 该级 worker 数即并发封顶；
-        queue_depth = 该级输入缓冲深度（None = concurrency；载字节载荷时
-        深度×载荷即内存上界，按需收窄）。catch = 认缺异常白名单：命中只
-        计数不断链（网络类瞬态/确定性失败），白名单外异常终止整链。
-        用 run_stream() 执行，或 materialize() 固定结果后连接标准 writer；
-        普通惰性动作不直接执行异步链。
-
-        输入多态（fn/actor 二元注入，2026-09-07 收敛 map_stage 入此）：
-        fn 为裸函数时策略取 kwargs（concurrency 缺省 1）；fn 为 actor
-        形态（带齐 label/concurrency/queue_depth/catch/__call__ 的可调用
-        类实例，StreamStage 即其继承式基类）时策略随对象，显式 kwargs
-        覆盖对象声明；actor 记入计划算子表供 run_stream 退出期 aclose。
-
-        ``execution='thread'`` runs a synchronous blocking callable in a
-        stage-owned thread pool, with at most ``concurrency`` calls in flight.
-        It preserves contextvars and the row/None/list/catch contract. The
-        callable is shared and must be thread-safe. Async callables and
-        hard_timeout are rejected: threads cannot be forcibly stopped. Supply
-        I/O deadlines inside the callable; cancellation drains running calls
-        before actor cleanup. The default 'inline' preserves existing behavior.
-        """
-        from demiflow.execution.compiler_support.capabilities import require_action
-        require_action('async_map', dict(checkpoint=checkpoint,
-            checkpoint_operator=checkpoint_operator, checkpoint_lease_s=checkpoint_lease_s))
-        from .plan import _validate_execution_limits
-        import inspect
-        owner = fn.__self__ if inspect.ismethod(fn) else fn
-        policy_attrs = ("label", "concurrency", "queue_depth", "catch",
-                        "hard_timeout")
-        is_actor = not inspect.isclass(owner) and not (
-            inspect.isfunction(owner) or inspect.isbuiltin(owner)
-        )
-        if any(hasattr(owner, a) for a in policy_attrs):
-            conc = concurrency if concurrency is not None else getattr(owner, "concurrency", 1)
-            depth = (queue_depth if queue_depth is not None
-                     else getattr(owner, "queue_depth", None))
-            ctch = tuple(catch) if catch is not None \
-                else tuple(getattr(owner, "catch", ()))
-            lbl = label or getattr(owner, "label", None) or type(owner).__name__
-            hto = (hard_timeout if hard_timeout is not None
-                   else getattr(owner, "hard_timeout", None))
-        else:
-            conc = concurrency if concurrency is not None else 1
-            depth = queue_depth
-            ctch = tuple(catch) if catch is not None else ()
-            lbl = label
-            hto = hard_timeout
-        _validate_execution_limits(conc, node_concurrency, concurrency_group)
-        from .flow_contract import normalize_stream_parameters
-        policy = normalize_stream_parameters(dict(concurrency=conc, queue_depth=depth,
-            hard_timeout=hto, execution=execution), effective=False)
-        conc, depth, hto = policy['concurrency'], policy['queue_depth'], policy['hard_timeout']
-        if execution == 'thread':
-            import inspect
-            if hto is not None:
-                raise ValueError('thread execution cannot enforce hard_timeout; use callable I/O deadlines')
-            if inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(getattr(fn, '__call__', None)):
-                raise TypeError('thread execution requires a synchronous callable')
-        operation = AsyncMapOp(
-            CallableSpec.create(fn.__call__ if is_actor and not inspect.ismethod(fn) else fn),
-            conc,
-            None if depth is None else int(depth),
-            ctch,
-            lbl,
-            None if hto is None else float(hto),
-            execution,
-            node_concurrency=node_concurrency, concurrency_group=concurrency_group,
-        )
-        return Dataset(
-            self._source, self._plan.append(operation), self._executor,
-            self._stages + (owner,) if is_actor else self._stages,
-        )
-
-
-
-    # map_stage 已于 2026-09-07 移除：actor 形态输入由 map_async 多态承接
-    # （策略随对象、显式 kwargs 覆盖、记入计划算子表供 aclose）。注入
-    # Domain declarations share the ordinary row contract and owner lifecycle.
 
     def _native_web_node(self, actor, node_type, fields, concurrency, queue_depth, label, node_concurrency=None, concurrency_group=None):
         declared = self.map(actor, concurrency=concurrency, queue_depth=queue_depth, label=label, node_concurrency=node_concurrency, concurrency_group=concurrency_group)

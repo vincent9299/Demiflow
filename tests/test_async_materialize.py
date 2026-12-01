@@ -54,7 +54,7 @@ def test_async_materialize_spills_reuses_and_writes(tmp_path):
     data, actor = DataAPI(executor), CountingActor(event_path)
     cached = (
         data.from_items([{'i': i} for i in range(5)])
-        .map_async(actor, concurrency=2, queue_depth=2)
+        .map(actor, concurrency=2, queue_depth=2)
         .filter(lambda row: row['i'] != 3)
         .map(lambda row: {'i': row['i'], 'value': row['value'] + 1})
         .materialize()
@@ -96,7 +96,7 @@ def test_failed_materialize_cleans_only_its_spills(tmp_path):
     event_path = tmp_path / 'failed-events'
     actor = CountingActor(event_path, fail_at=2)
     with pytest.raises(ValueError, match='injected materialize failure'):
-        data.from_items([{'i': i} for i in range(4)]).map_async(actor, concurrency=1).materialize()
+        data.from_items([{'i': i} for i in range(4)]).map(actor, concurrency=1).materialize()
     assert any(e['event'] == 'close' for e in events(event_path))
     failed = RunJournal(executor._run_ref.directory)
     assert failed.execution_status()['status'] == 'failed'
@@ -133,7 +133,7 @@ def test_empty_async_materialize_closes_actor(tmp_path):
     executor = LocalDatasetExecutor(workers=1)
     event_path = tmp_path / 'empty-events'
     actor = CountingActor(event_path)
-    cached = DataAPI(executor).from_items([]).map_async(actor).materialize()
+    cached = DataAPI(executor).from_items([]).map(actor).materialize()
     assert cached.count() == 0 and cached.take_all(max_rows=1_000_000, max_bytes=1024**3) == []
     observed = events(event_path)
     assert not [e for e in observed if e['event'] == 'call']

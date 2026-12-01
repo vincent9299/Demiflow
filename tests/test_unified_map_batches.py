@@ -140,12 +140,12 @@ def test_over_budget_fixed_batch_is_rejected_before_call_without_splitting(tmp_p
                 must_not_invoke_batch, batch_size=2, batch_format='rows').run()
 
 
-@pytest.mark.parametrize('name', ['batch_map', 'add_column'])
+@pytest.mark.parametrize('name', ['map_async', 'batch_map', 'add_column'])
 def test_old_batch_and_column_entry_cannot_start_business(name):
     from demiflow.data import plan
     from demiflow.planning.dataflow_registry import operator_registry
     assert not hasattr(data.range(1), name)
-    retired_kind = 'BatchMapOp' if name == 'batch_map' else 'AddColumnOp'
+    retired_kind = {'map_async': 'AsyncMapOp', 'batch_map': 'BatchMapOp', 'add_column': 'AddColumnOp'}[name]
     assert not hasattr(plan, retired_kind) and retired_kind not in operator_registry()
 
 
