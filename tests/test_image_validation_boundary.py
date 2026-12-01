@@ -8,6 +8,7 @@ import pytest
 
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError
 from demiflow.execution.operator_bindings.image_validation import ImageValidator
+from demiflow.execution.operator_bindings.dataflow_model_media import BoundOutputImageWriter
 from demiflow.execution.outputs.object_sink import ObjectSink
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.storage.temporary_bytes import owned_temporary_bytes
@@ -27,6 +28,24 @@ def png(size=4):
 def scope(run, raw):
     return owned_temporary_bytes(run, raw, max_bytes=4096,
                                  metadata_file_bytes=32768, max_metadata_files=2)
+
+
+def store_received(sink, raw, options):
+    # This fixture binds real original resources, while domain code receives
+    # only their narrow callables. Driver grant admission is tested separately.
+    action, run = sink.action, sink.run
+    validator = getattr(action, '_test_image_validator', None)
+    if validator is None:
+        validator = action._test_image_validator = ImageValidator()
+    limits = media_limits(options)
+    writer = BoundOutputImageWriter(options=options,
+        policy=image_decode_policy(limits, memory_bytes=run.limits['max_rss_bytes'],
+                                   timeout_s=options['timeout_s']),
+        validator=validator,
+        temporary_bytes=lambda raw, **kw: owned_temporary_bytes(run, raw, **kw),
+        persist_received=run.persist_admitted_effect,
+        publish_received=lambda raw: sink.stage(raw, admitted=True))
+    return writer.store_image(raw, options)
 
 
 def test_metadata_is_reserved_before_files_and_released_only_after_removal(tmp_path):
@@ -101,7 +120,7 @@ def test_metadata_budget_is_checked_before_decoder_process(tmp_path, monkeypatch
         with run.action({'kind': 'image-boundary-fixture'}) as action:
             sink = ObjectSink(action, max_object_bytes=4096)
             with pytest.raises(RecoveryContractError, match='scratch admission'):
-                sink.store_image(png(), OPTIONS)
+                store_received(sink, png(), OPTIONS)
             assert started == [] and run.journal.storage_usage() == 0
             action.complete({'fixture': True})
 
@@ -117,14 +136,14 @@ def test_proof_covers_complete_decoder_policy_and_never_replaces_object_check(tm
         with run.action({'kind': 'image-boundary-fixture'}) as action:
             sink = ObjectSink(action, max_object_bytes=4096)
             raw = png()
-            reference = sink.store_image(raw, OPTIONS)
-            assert sink.store_image(raw, OPTIONS) == reference and len(calls) == 1
-            assert sink.store_image(raw, {**OPTIONS, 'timeout_s': 9}) == reference
+            reference = store_received(sink, raw, OPTIONS)
+            assert store_received(sink, raw, OPTIONS) == reference and len(calls) == 1
+            assert store_received(sink, raw, {**OPTIONS, 'timeout_s': 9}) == reference
             assert len(calls) == 2
             target = sink.root / reference['sha256'][:2] / reference['sha256']
             target.write_bytes(b'x' * len(raw))
             with pytest.raises(RecoveryContractError, match='checksum'):
-                sink.store_image(raw, OPTIONS)
+                store_received(sink, raw, OPTIONS)
             assert len(calls) == 2
             target.write_bytes(raw)
             action.complete({'fixture': True})
@@ -152,7 +171,7 @@ def test_invalid_content_never_publishes_an_object(tmp_path, raw, match):
         with run.action({'kind': 'image-boundary-fixture'}) as action:
             sink = ObjectSink(action, max_object_bytes=4096)
             with pytest.raises(ValueError, match=match):
-                sink.store_image(raw, OPTIONS)
+                store_received(sink, raw, OPTIONS)
             assert not sink.root.exists()
             assert run.journal.storage_usage() == 0
             action.complete({'fixture': True})
@@ -168,7 +187,7 @@ def test_received_effect_can_finish_after_cooperative_stop(tmp_path):
             try:
                 with pytest.raises(RecoveryContractError, match='cooperative stop'):
                     sink.stage(png())
-                reference = sink.store_image(png(), OPTIONS)
+                reference = store_received(sink, png(), OPTIONS)
                 assert ObjectRef(**reference).read(max_bytes=4096) == png()
             finally:
                 run.check_stop_callback = None
@@ -180,6 +199,6 @@ def test_decoder_floor_does_not_expand_original_memory_ceiling(tmp_path):
         with run.action({'kind': 'image-boundary-fixture'}) as action:
             sink = ObjectSink(action, max_object_bytes=4096)
             with pytest.raises(RecoveryContractError, match='at least 64 MiB'):
-                sink.store_image(png(), OPTIONS)
+                store_received(sink, png(), OPTIONS)
             assert not (run.directory / 'scratch').exists()
             action.complete({'fixture': True})

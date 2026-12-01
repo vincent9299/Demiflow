@@ -16,19 +16,20 @@ from demiflow.execution.outputs.block_sink import BlockSink
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, UnresolvedCommit, document, identifier, identity
 from demiflow.execution.storage.state_artifacts import atomic_bytes
 from demiflow.execution.storage.object_resources import object_name, stage_object, verify_object
-from demiflow.execution.contracts.dataflow_codec import image_request_budget
-from demiflow.execution.contracts.dataflow import BoundImageWriter
 
 
 def fault_point(name, commit_id):
     """Internal test seam, never a caller-selected recovery mode."""
 
 
-class ObjectSink(Datasink, BoundImageWriter):
+class ObjectSink(Datasink):
     """One action's immutable blobs; bytes and metadata have separate quotas."""
     def __init__(self, action, *, logical_root=None, sink_id='objects', max_object_bytes=32*1024**2, max_objects=128,
-                 object_action_id=None):
+                 object_action_id=None, effect_watermark=None):
         self.action, self.run = action, action.context
+        if effect_watermark is not None and not callable(effect_watermark):
+            raise RecoveryContractError('Object effect watermark must be a bound reader')
+        self._effect_watermark = effect_watermark
         self.sink_id = identifier(sink_id)
         if type(max_object_bytes) is not int or not 1 <= max_object_bytes <= 64*1024**2:
             raise RecoveryContractError('Object byte ceiling must be 1..64 MiB')
@@ -57,37 +58,6 @@ class ObjectSink(Datasink, BoundImageWriter):
 
     def write(self, blocks, context):
         raise RecoveryContractError('Objects require the native commit protocol')
-
-    def reserve_capacity(self,maximum,byte_limit,node_id):
-        """Conservative admission; actual bytes remain separately metered."""
-        self.run.reserve('output_admission_bytes',maximum*byte_limit,
-            reservation_id='images-'+identity(node_id),ceiling=self.run.limits['max_output_bytes'])
-        self.run.reserve('image_scratch_admission_bytes',maximum*(3*byte_limit+65536)+1024,
-            reservation_id='images-'+identity(node_id),ceiling=self.run.limits['max_scratch_bytes'])
-        self.run.journal.storage_usage()
-
-    def store_image(self, raw, options):
-        from demiflow.operator_llm.media import media_limits, image_decode_policy
-        from demiflow.execution.operator_bindings.image_validation import ImageValidator
-        from demiflow.execution.storage.temporary_bytes import owned_temporary_bytes
-        # Transitional trusted assembly: the following slice moves this binding
-        # to the common operator entry; the validator never receives the run.
-        run, maximum = self.run, self.maximum
-        with run._object_resource_lock:
-            validator = getattr(self.action, '_image_validator', None)
-            if validator is None:
-                validator = self.action._image_validator = ImageValidator()
-        def scratch(encoded):
-            return owned_temporary_bytes(run, encoded, max_bytes=maximum,
-                                         metadata_file_bytes=32768, max_metadata_files=2)
-        # Received effects must be persisted even after a cooperative stop.
-        with run.persist_admitted_effect():
-            limits = media_limits(options)
-            memory_bytes, timeout_s = run.limits['max_rss_bytes'], options['timeout_s']
-            validator.validate(raw, limits=limits, scratch=scratch,
-                policy_factory=lambda: image_decode_policy(limits,
-                    memory_bytes=memory_bytes, timeout_s=timeout_s))
-            return self.stage(raw, admitted=True)
 
     def stage(self, raw, *, admitted=False):
         reference, fact = stage_object(self.run, raw, root=self.root, resource=self.resource,
@@ -173,7 +143,7 @@ class ObjectSink(Datasink, BoundImageWriter):
             prepared = {**self.recovery_identity(), 'objects': self._descriptor(),
                         'image_requests':getattr(self, 'image_requests', None)}
             if prepared['image_requests'] is None:
-                prepared['image_requests'] = self.run.journal.budget_consumed(image_request_budget(self.action.action_id))
+                prepared['image_requests'] = self._effect_watermark() if self._effect_watermark is not None else 0
             # Seal transfers this generation. Later producers append to fresh
             # pages; reset of this receipt cannot erase their equal-hash rows.
             self.objects, self.manifest = {}, None
@@ -230,7 +200,7 @@ class ObjectSink(Datasink, BoundImageWriter):
         with self._objects_lock:
             sealed = copy(self)
             sealed._objects_lock = threading.RLock()
-            sealed.image_requests = self.run.journal.budget_consumed(image_request_budget(self.action.action_id))
+            sealed.image_requests = self._effect_watermark() if self._effect_watermark is not None else 0
             self.objects = {}
             self.manifest = None
             return sealed
@@ -245,7 +215,7 @@ class ObjectSink(Datasink, BoundImageWriter):
 class ObjectRowsSink(Datasink):
     """A single native participant: objects publish before their row references."""
     def __init__(self, action, *, object_specs=None, rows_sink=None, input_factory=None,
-                 object_action_id=None, **object_limits):
+                 object_action_id=None, effect_watermark=None, **object_limits):
         self.rows = rows_sink or BlockSink(action,'rows')
         self.sink_id=getattr(rows_sink,'sink_id','output')
         self.input_factory=input_factory
@@ -254,10 +224,12 @@ class ObjectRowsSink(Datasink):
         if object_specs:
             for index,(root,maximum) in enumerate(sorted(object_specs.items())):
                 self.object_sinks[root]=ObjectSink(action,logical_root=root,max_object_bytes=maximum,
-                    max_objects=1024,sink_id='objects' if index==0 else 'objects-'+str(index), object_action_id=object_action_id)
+                    max_objects=1024,sink_id='objects' if index==0 else 'objects-'+str(index),
+                    object_action_id=object_action_id, effect_watermark=effect_watermark)
             self.objects=next(iter(self.object_sinks.values()))
         else:
-            self.objects=ObjectSink(action,object_action_id=object_action_id,**object_limits)
+            self.objects=ObjectSink(action,object_action_id=object_action_id,
+                                    effect_watermark=effect_watermark,**object_limits)
             self.object_sinks[self.objects.resource['logical_root']]=self.objects
 
     @classmethod
@@ -384,43 +356,31 @@ class ObjectRowsSink(Datasink):
         self.objects.abort(prepared['objects'], context)
 
 
-def bind_image_sinks(graph, *, services, sinks):
-    """Resolve object roots and policy from sealed nodes, never RPC arguments."""
-    from demiflow.execution.contracts.dataflow import thaw_record_value
-    declarations, specs = {}, {}
-    for node in graph.nodes:
-        config = node.kernel.configuration
-        if node.kernel.kind != 'prompt' or config.get('response_format') != 'image':
-            continue
-        from demiflow.operator_llm.media import media_limits, image_decode_policy
-        options = thaw_record_value(config['options'])
-        limits = media_limits(options)
-        image_decode_policy(limits, memory_bytes=services.action.context.limits['max_rss_bytes'],
-                            timeout_s=options['timeout_s'])
-        maximum = limits['max_image_bytes']
-        root = options['object_store']
-        specs[root] = max(specs.get(root, 0), maximum)
-        declarations[node.occurrence_id] = options
-    if not specs:
-        return
+def bind_object_outputs(action, sinks, passive_specs, effect_watermark):
+    """Bind finite object destinations before the original row participant.
+
+    Trusted assembly binds ``action`` and ``sinks``. The domain sees only a
+    root-to-received-byte writer mapping, never a participant or run owner.
+    Existing object query consumers keep the original action.object_sinks.
+    """
+    from functools import partial
+    from collections.abc import Mapping
+    if (not isinstance(passive_specs, Mapping) or not 1 <= len(passive_specs) <= 64
+            or any(type(root) is not str or not root or len(root.encode()) > 4096
+                   or type(size) is not int or not 1 <= size <= 64 * 1024**2
+                   for root, size in passive_specs.items())):
+        raise DataflowError('INVALID_CONTRACT', 'Object destinations require bounded passive facts')
     if len(sinks) != 1:
-        raise DataflowError('INVALID_CONTRACT', 'An image action must have one native terminal owner')
+        raise DataflowError('INVALID_CONTRACT', 'Object outputs require one native terminal owner')
     key, rows = next(iter(sinks.items()))
-    owner = ObjectRowsSink(services.action, object_specs=specs, rows_sink=rows)
+    owner = ObjectRowsSink(action, object_specs=passive_specs, rows_sink=rows,
+                           effect_watermark=effect_watermark)
     owner.sink_id = key
     sinks[key] = owner
-    services.action.object_sinks = owner.object_sinks
-    services.action.native_image_effects = True
-    services.journal_service.bind_image_declarations(declarations)
-    # Per-node admission remains the original ObjectSink authority.
-    for node in graph.nodes:
-        if node.occurrence_id in declarations:
-            options = declarations[node.occurrence_id]
-            maximum = media_limits(options)['max_image_bytes']
-            requests = node.kernel.configuration.get('max_requests')
-            if requests is None:
-                requests = services.action.context.limits['max_requests']
-            owner.object_sinks[options['object_store']].reserve_capacity(requests, maximum, node.occurrence_id)
+    action.object_sinks = owner.object_sinks
+    return {root: partial(sink.stage, admitted=True)
+            for root, sink in owner.object_sinks.items()}
+
 
 def row_preparation(sink, prepared):
     """The confirmed row artifact is inside the original composite protocol."""

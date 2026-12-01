@@ -351,7 +351,8 @@ def image_decode_policy(limits, *, memory_bytes, timeout_s):
 
 
 def store_image(raw, options, *, store=None):
-    from demiflow.execution.contracts.dataflow import BoundImageWriter, inherits_bound_port
+    from demiflow.operator_llm.image_port import BoundImageWriter
+    from demiflow.execution.contracts.dataflow import inherits_bound_port
     if store is not None:
         if not inherits_bound_port(store, BoundImageWriter):
             raise TypeError('Image output requires a bound image writer')

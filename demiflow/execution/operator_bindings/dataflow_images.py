@@ -1,7 +1,7 @@
 """Native image ownership through the driver and the existing object/row sink."""
 from dataclasses import asdict
 
-from demiflow.execution.contracts.dataflow import BoundImageWriter
+from demiflow.operator_llm.image_port import BoundImageWriter
 
 
 class RemoteImageStore(BoundImageWriter):

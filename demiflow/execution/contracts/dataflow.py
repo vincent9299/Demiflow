@@ -3388,17 +3388,6 @@ class PrivatePromptJournalPort(PromptJournalPort):
     @abstractmethod
     def route(self): raise NotImplementedError
 
-class BoundImageWriter(ABC):
-    """Write already-received image bytes under the bound output's authority.
-
-    Return the original ObjectRef dictionary. Remote writers stage and request;
-    local writers validate/publish under their existing run owner. Neither
-    grants run/database access to the image algorithm.
-    """
-    @abstractmethod
-    def store_image(self, raw, options): raise NotImplementedError
-
-
 BATCH_TARGET_BYTES = 8 * 1024**2
 MAX_NATIVE_ROW_BYTES = 128 * 1024**2
 PAYLOAD_FIELDS = ('memory_bytes', 'max_rss_bytes', 'max_row_bytes', 'max_batch_bytes', 'batch_rows')
