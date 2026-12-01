@@ -2,6 +2,9 @@ import lance
 import pyarrow as pa
 import pytest
 from demiflow import data
+from demiflow.lance.model import LanceWriteSpec
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.pipeline.run_context import RunContext
 from _worker_event_fixtures import emit, events
 
 
@@ -12,28 +15,35 @@ def test_microbatch_references_allow_downstream_before_final_commit(tmp_path):
         assert row['id'] in table.to_table(columns=['id'])['id'].to_pylist()
         assert 'source' not in table.schema.names
         emit(seen,'reference',id=row['id'],version=ref['version']);return row
-    stats=(data.from_items([{'id':'a'},{'id':'b'}])
-        .save_lance(tmp_path/'first.lance',schema=schema,key='id',stage='first',max_batch=1,output_ref='source')
-        .map(verify)
-        .save_lance(tmp_path/'second.lance',schema=pa.schema([*schema,('source',pa.struct([('uri',pa.string()),('version',pa.int64())]))]),key='id',stage='second',max_batch=1)
-        .run_stream())
+    first = LanceWriteSpec(str(tmp_path/'first.lance'), schema=schema, mode='create')
+    second_schema = pa.schema([*schema, ('source', pa.struct([('uri', pa.string()), ('version', pa.int64())]))])
+    second = LanceWriteSpec(str(tmp_path/'second.lance'), schema=second_schema, mode='create')
+    with RunContext.start(tmp_path/'run'), data.local_execution(workers=4, worker_mode='thread', batch_rows=1):
+        stats=(data.from_items([{'id':'a'},{'id':'b'}])
+            .write(first, mode='create', commit_scope='batch', output_ref='source')
+            .map(verify)
+            .write(second, mode='create', commit_scope='batch')
+            .run())
     # The first real microbatch creates v1; no empty initialization publication.
     assert [(e['id'],e['version']) for e in events(seen)]==[('a',1),('b',2)]
     assert lance.dataset(str(tmp_path/'first.lance'),version=1).to_table()['id'].to_pylist()==['a']
     assert lance.dataset(str(tmp_path/'first.lance'),version=2).to_table()['id'].to_pylist()==['a','b']
     assert lance.dataset(str(tmp_path/'first.lance')).version==2
-    assert lance.dataset(**stats.outputs['second']).count_rows()==2
+    references={receipt['data']['reference']['uri']:dict(receipt['data']['reference'])
+                for receipt in stats.write_receipts.values()}
+    assert lance.dataset(**references[str(tmp_path/'second.lance')]).count_rows()==2
 
 
 def test_reference_field_collision_fails_before_row_commit(tmp_path):
     schema=pa.schema([('id',pa.string())]);uri=tmp_path/'out.lance'
-    with pytest.raises(ValueError,match='overwrite'):
-        (data.from_items([{'id':'a','source':None}])
-            .save_lance(uri,schema=schema,key='id',stage='out',output_ref='source').run_stream())
+    target=LanceWriteSpec(str(uri),schema=schema,mode='create')
+    with pytest.raises(DataflowError,match='overwrite'), RunContext.start(tmp_path/'run'), data.local_execution():
+        data.from_items([{'id':'a','source':None}]).write(
+            target,mode='create',commit_scope='batch',output_ref='source').run()
     # Collision is rejected before even an empty table is published.
     assert not uri.exists()
     with pytest.raises(ValueError,match='outside'):
-        data.from_items([]).save_lance(uri,schema=schema,key='id',stage='out',output_ref='id')
+        data.from_items([]).write(target,mode='create',output_ref='id')
 
 
 def test_stream_flat_map_is_lazy_filtered_and_closes_on_failure(tmp_path):
@@ -56,7 +66,7 @@ def test_stream_flat_map_is_lazy_filtered_and_closes_on_failure(tmp_path):
     with pytest.raises(ValueError,match='stop expansion'):
         (data.from_items([{}]).map_async(identity,concurrency=1,queue_depth=1)
             .flat_map(expand).filter(lambda r:r['i']%2==0)
-            .map_async(consume,concurrency=1,queue_depth=1).run_stream())
+            .map_async(consume,concurrency=1,queue_depth=1).run())
     actual=events(observed)
     assert [e['value'] for e in actual if e['event']=='seen']==[0,2,4]
     assert 0 < sum(e['event']=='advanced' for e in actual) < 100
