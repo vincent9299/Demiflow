@@ -84,6 +84,7 @@ PLANNING_MAY_IMPORT = {
     'demiflow.execution.compiler_support.dataflow_schema',
     'demiflow.execution.compiler_support.capabilities',  # original pure capability vocabulary
     'demiflow.execution.contracts.record_schema',
+    'demiflow.execution.contracts.request_shares',  # 16 closed pure policy reference values; no authority
     'demiflow.execution.compiler_support.operator_policy',
     'demiflow.execution.seal.plan_facts',
     'demiflow.execution.contracts.recovery_contract',

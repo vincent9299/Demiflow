@@ -61,3 +61,9 @@ def require_action(kind, arguments=None):
     if not capability['supported']:
         from demiflow.execution.contracts.recovery_contract import RecoveryContractError
         raise RecoveryContractError(capability['reason'])
+
+
+def minimum_record_storage(*, bounds):
+    """Ask the original segment format for one ordinary retained record extent."""
+    from demiflow.execution.storage.segments import record_tail_storage_bound
+    return record_tail_storage_bound(bounds=bounds)

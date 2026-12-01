@@ -409,3 +409,15 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
         replay_equivalence='exact' if field_only else 'unproven')
     ordered = kind in {'SortOp', 'WriteOp'}
     return dict(execution_contract=contract, ordered_output=ordered, binding_adapter=adapter), effect
+
+
+def graph_write_declaration(operation):
+    """Return the cold ordinary write predicate factory without instantiating it."""
+    from demiflow.execution.operator_bindings.write_selection import write_declaration
+    return write_declaration(operation)
+
+
+def graph_write_state(operation):
+    """Query the ordinary write predicate's passive semantic state policy."""
+    from demiflow.execution.operator_bindings.write_selection import write_state
+    return write_state(operation)

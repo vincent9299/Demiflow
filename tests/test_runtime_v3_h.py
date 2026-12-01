@@ -343,6 +343,10 @@ class FakeExecutor:
     def request_cut(self, r):
         self.cuts.append(r)
 
+    def receive(self, command):
+        assert command['kind'] == 'receipt'
+        self.accept_receipt(command['commit_id'], cut_id=command['cut_id'])
+
     def accept_receipt(self, commit_id, *, cut_id):
         self.receipts.append((commit_id, cut_id))
 
@@ -354,7 +358,8 @@ class FakeExecutor:
 
 
 class FakeRuntime(WORKER_SERVICES.WorkerRuntime):
-    def __init__(self, launch_spec, *, control=None, manifest_loader=None):
+    def __init__(self, launch_spec, *, control=None, manifest_loader=None, peer_bind_host="127.0.0.1"):
+        assert peer_bind_host == "127.0.0.1"
         self._control = control
         self._v3_config = dict(launch_spec.get('dataflow_v3') or {})
         self._v3_executor = None
@@ -743,11 +748,15 @@ def test_h018():
     with driver_env('h018') as e:
         services = NS(action=e.action, policy=POLICY, bounds=BIG, hosts=(LOCAL_HOST,))
         ep = doubled_endpoint(HOSTS.LocalHostEndpoint, services)
-        cut = NS(cut_id='cut-1', sequence=1, plan_revision=1, route_epoch=0, participants=('s:p0',), final=False)
+        cut = NS(cut_id='cut-1', sequence=1, plan_revision=1, route_epoch=0, participants=('s:p0',), final=False,
+                 work_assignments={oid('work'): (ep._allocation_id, ep._boot_id, 1)})
         with pytest.raises(DataflowError) as ei:
             ep.request_cut(cut)
         assert ei.value.code == 'FENCED'
         ep._activated = True
+        with pytest.raises(DataflowError, match='original active work'):
+            ep.request_cut(cut)
+        ep._work_binding, ep._work_started = (oid('work'), 1), True
         ep.request_cut(cut)
         ep.request_cut(cut)
         assert len(ep._connector.cuts) == 1
@@ -850,11 +859,15 @@ def test_h023():
                                  store_domains=('store-1',), logical_resources={}, isolation_capabilities=())
         services = NS(action=e.action, policy=POLICY, bounds=BIG, hosts=(rayh,))
         ep = doubled_endpoint(RAY_HOSTS.RayHostEndpoint, services)
-        cut = NS(cut_id='cut-1', sequence=1, plan_revision=1, route_epoch=0, participants=('s:p0',), final=False)
+        cut = NS(cut_id='cut-1', sequence=1, plan_revision=1, route_epoch=0, participants=('s:p0',), final=False,
+                 work_assignments={oid('work'): (ep._allocation_id, ep._boot_id, 1)})
         with pytest.raises(DataflowError) as ei:
             ep.request_cut(cut)
         assert ei.value.code == 'FENCED'
         ep._activated = True
+        with pytest.raises(DataflowError, match='original active work'):
+            ep.request_cut(cut)
+        ep._work_binding, ep._work_started = (oid('work'), 1), True
         ep.request_cut(cut)
         ep.request_cut(cut)
         assert len(ep._connector.cuts) == 1

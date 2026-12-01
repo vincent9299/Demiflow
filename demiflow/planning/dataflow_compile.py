@@ -267,8 +267,8 @@ def compile_write(operation, *, program_ref, bounds):
     from .dataflow_budget import payload_workspace
 
     config = graph_write_configuration(operation)
-    from demiflow.execution.operator_bindings.write_selection import write_state
-    state = write_state(operation)
+    from demiflow.execution.compiler_support.dataflow_native import graph_write_state
+    state = graph_write_state(operation)
     batch = operation.commit_scope == 'batch'
     config['completion_barrier'] = 'ordered_fixed_write' if batch else 'authenticated_finite_input'
     if batch:
@@ -853,8 +853,8 @@ class _Capture:
                     raise _error('BUDGET_EXCEEDED', 'logical block count exceeds max_partitions')
             callable_spec = getattr(operation, "callable", None)
             if type(operation) is ops.WriteOp:
-                from demiflow.execution.operator_bindings.write_selection import write_declaration
-                callable_spec = write_declaration(operation)
+                from demiflow.execution.compiler_support.dataflow_native import graph_write_declaration
+                callable_spec = graph_write_declaration(operation)
             from demiflow.execution.operator_bindings.dataflow_model_factory import native_model_declaration
             native_declaration = native_model_declaration(operation)
             if native_declaration is not None:

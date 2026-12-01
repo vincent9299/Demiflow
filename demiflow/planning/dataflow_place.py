@@ -1440,13 +1440,13 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
         # business storage; P and one ordinary completion extent must remain
         # outside those quotas in the same original run budget.
         from demiflow.execution.compiler_support.capabilities import checkpoint_business_minimum
-        from demiflow.execution.storage.segments import record_tail_storage_bound
+        from demiflow.execution.compiler_support.capabilities import minimum_record_storage
         ordinary = bounds.max_spill_bytes - checkpoint_bytes - checkpoint_business_minimum(bounds=bounds)
         if ordinary < sum(exchange.mode in _DURABLE_MODES for exchange in exchanges):
             checkpoint_bytes = None
         else:
             candidate = _share_exchange_storage(exchanges, replace(bounds, max_spill_bytes=ordinary))
-            minimum_frame = record_tail_storage_bound(bounds=bounds)
+            minimum_frame = minimum_record_storage(bounds=bounds)
             if any(exchange.mode in _DURABLE_MODES and exchange.storage_bytes < minimum_frame
                    for exchange in candidate):
                 checkpoint_bytes = None
