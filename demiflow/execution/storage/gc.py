@@ -5,7 +5,7 @@ an incomplete bounded trace leave both bytes and quota alone. It is deliberately
 not an unrestricted collector for active actions. A generation-bound pause can
 reclaim only retired checkpoint allocations under the same physical protocol.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, closing
 import hashlib
 import json
 import os
@@ -81,17 +81,115 @@ def _verify_file(path, item, *, deadline=None, object_lease=None):
             os.close(fd)
 
 
-def _reconcile(journal, fence, item, *, deadline=None):
+def _reclamation_binding(journal, store_id):
+    """Read the original provider observation, never select a claimed host."""
+    from ..contracts.recovery_contract import identity
+    from .lease import validate_reclamation_binding
+    binding = validate_reclamation_binding(journal.source_binding(
+        identity(['artifact-reclamation-binding-v1', store_id])), store_id=store_id)
+    # 08 currently proves this complete local participant set only. A remote
+    # provider must add its real collector identity and cross-host observation
+    # before it can use this path; the first claimed host is not that evidence.
+    if (binding is None or binding['root_identity']['provider_id'] != 'local'
+            or binding['root_identity']['host_ids'] != ('local',)):
+        raise UnprovenGC('Online reclamation lacks an authenticated collector host')
+    protocol = journal.dataflow_gc_protocol()
+    if (protocol is None or not protocol[2]
+            or binding['root_identity']['root_v2'] != journal_identity(protocol)):
+        raise UnprovenGC('Online reclamation differs from the original physical root')
+    return binding
+
+
+def _reclamation_proof(binding, item):
+    """Authenticate the original durable witness without inventing a lease."""
+    from ..contracts.recovery_contract import identity
+    proof = item.get('physical_proof')
+    if (type(proof) is not dict or set(proof) != {
+            'schema', 'capability_digest', 'lock_domain', 'object_version', 'creator_host'}
+            or proof['schema'] != 'demiflow.object_lease_proof.v1'
+            or proof['capability_digest'] != binding['capability_digest']
+            or proof['lock_domain'] != identity(['artifact-lock-domain-v1',
+                binding['reclamation_protocol'], binding['root_identity']['root_v2']])
+            or proof['creator_host'] not in binding['root_identity']['host_ids']
+            or type(proof['object_version']) is not str or len(proof['object_version']) != 64
+            or any(c not in '0123456789abcdef' for c in proof['object_version'])):
+        raise UnprovenGC('GC intent lacks its original provider object witness')
+    return proof
+
+
+@contextmanager
+def _chunk_object(journal, item, *, path, binding, expected_version=None):
+    """Keep root SH and the actual single object EX through the refund."""
+    from .lease import shared_access, ObjectFileLease, held_object_exclusive
+    root = journal.directory / '.dataflow-store'
+    with shared_access(root, binding['root_identity']['root_v2'], require_protocol=True) as root_lease:
+        with closing(ObjectFileLease(path=path, expected_size=item['bytes'], exclusive=True,
+                content_digest=item['digest'], expected_object_version=expected_version,
+                root_lease=root_lease)) as lease:
+            with held_object_exclusive(lease):
+                yield lease
+
+
+def _reconcile(journal, fence, item, *, deadline=None, object_lease=None):
     _check_time(deadline)
+    mode = item.get('mode', 'run_exclusive')
+    if mode == 'chunk_object':
+        binding = _reclamation_binding(journal, item['store_id'])
+        proof = _reclamation_proof(binding, item)
+        target, quarantine = gc_paths(journal, item)
+        if item['status'] == 'done':
+            return 0
+        if item['status'] not in ('prepared', 'quarantined'):
+            raise UnprovenGC('Unknown original GC intent state')
+        if object_lease is not None:
+            from .lease import exclusive_object_here
+            path = target if target.exists() else quarantine
+            if not exclusive_object_here(journal.directory / '.dataflow-store', item['store_id'],
+                    item['digest'], proof['object_version'], path=path):
+                raise UnprovenGC('GC has no original held object EX')
+            return _reconcile_physical(journal, fence, item, deadline=deadline,
+                                       object_lease=object_lease, physical_proof=proof)
+        if not target.exists() and not quarantine.exists():
+            if item['status'] != 'quarantined':
+                raise UnprovenGC('Prepared GC object is missing without physical proof')
+            # The durable quarantine fact and tombstone are checked again by
+            # 15 in its original publication transaction. Absence creates no
+            # fabricated content descriptor or caller-selected byte refund.
+            from .lease import shared_access
+            with shared_access(journal.directory / '.dataflow-store',
+                    binding['root_identity']['root_v2'], require_protocol=True):
+                _check_time(deadline)
+                return journal.finish_dataflow_gc(fence, item['gc_id'], physical_proof=proof)
+        path = target if target.exists() else quarantine
+        with _chunk_object(journal, item, path=path, binding=binding,
+                           expected_version=proof['object_version']) as lease:
+            return _reconcile_physical(journal, fence, item, deadline=deadline,
+                                       object_lease=lease, physical_proof=proof)
+    if mode != 'run_exclusive' or object_lease is not None:
+        raise UnprovenGC('Unknown physical GC protocol')
     if not exclusive_here(journal.directory / '.dataflow-store'):
         raise UnprovenGC('GC requires its original exclusive physical inode')
+    if item['status'] == 'done':
+        return 0
+    return _reconcile_physical(journal, fence, item, deadline=deadline)
+
+
+def _reconcile_physical(journal, fence, item, *, deadline, object_lease=None, physical_proof=None):
+    """The same immutable object stays locked across rename, unlink and settle."""
     target, quarantine = gc_paths(journal, item)
+    options = {} if physical_proof is None else {'physical_proof': physical_proof}
+
+    def verify(path):
+        _check_time(deadline)
+        if object_lease is None and not exclusive_here(journal.directory / '.dataflow-store'):
+            raise UnprovenGC('GC lost its original exclusive physical inode')
+        _verify_file(path, item, deadline=deadline, object_lease=object_lease)
+
     if item['status'] == 'prepared':
         if target.exists():
             if quarantine.exists():
                 raise UnprovenGC('GC target and quarantine both exist')
-            _verify_file(target, item, deadline=deadline)
-            exclusive_here(journal.directory / '.dataflow-store')
+            verify(target)
             quarantine.parent.mkdir(exist_ok=True)
             _no_symlink(quarantine.parent)
             os.rename(target, quarantine)
@@ -101,21 +199,21 @@ def _reconcile(journal, fence, item, *, deadline=None):
         if not quarantine.exists():
             # No verified quarantine fact: absence alone grants no refund.
             raise UnprovenGC('Prepared GC object is missing without physical proof')
-        _verify_file(quarantine, item, deadline=deadline)
-        journal.confirm_dataflow_gc_quarantine(fence, item['gc_id'])
+        verify(quarantine)
+        journal.confirm_dataflow_gc_quarantine(fence, item['gc_id'], **options)
         _fault('after_quarantine')
     if target.exists():
         raise UnprovenGC('Quarantined GC object was republished')
     if quarantine.exists():
-        _verify_file(quarantine, item, deadline=deadline)
-        exclusive_here(journal.directory / '.dataflow-store')
+        verify(quarantine)
         quarantine.unlink()
         _sync_directory(quarantine.parent)
     # After a crash in unlink->finish, the original *verified quarantine* fact,
     # its unique owned path and this exclusive original inode prove removal.
     # This is not an arbitrary missing file being treated as free space.
     _fault('after_unlink')
-    released = journal.finish_dataflow_gc(fence, item['gc_id'])
+    _check_time(deadline)
+    released = journal.finish_dataflow_gc(fence, item['gc_id'], **options)
     _fault('after_refund')
     return released
 
@@ -690,6 +788,87 @@ def collect_retired_checkpoint_material(action, *, pause_id, bounds, max_objects
         return _insufficient_time()
     return _collect(journal, fence, bounds=bounds, max_objects=max_objects, deadline=deadline,
         checkpoint=(action.action_id, pause_id, bounds), action=action)
+
+
+def collect_retired_chunks(action, *, bounds, max_objects=64):
+    """Reclaim a bounded page authorized by the original chunk-scope ledger.
+
+    Each object has its own actual EX descriptor. Other workers and model
+    instances keep their root SH leases; no logical completion substitutes for
+    either a physical reader exit or the journal's final scope settlement.
+    """
+    if type(max_objects) is not int or not 1 <= max_objects <= 64:
+        raise ValueError('GC object page exceeds budget')
+    journal, fence = action.context.journal, action.context.fence
+    deadline = _maintenance_deadline(action.context, bounds)
+    result = {'removed': 0, 'bytes': 0, 'settled_scopes': (), 'blocked': None}
+    if deadline is None:
+        result['blocked'] = _insufficient_time()['blocked']
+        return result
+    from .staging import recover_staging
+    from .lease import object_lease_proof
+    from demiflow.execution.journal.run_reader import gc_object_page
+
+    @contextmanager
+    def files(item):
+        binding = _reclamation_binding(journal, item['store_id'])
+        with closing(RunArtifactStore(root=journal.directory / '.dataflow-store',
+                store_id=item['store_id'], journal=None, bounds=bounds, readonly=True,
+                reclamation_binding=binding)) as view:
+            # Same process/root account as all existing views. Peak: root SH,
+            # one content EX and one transient directory fsync descriptor.
+            with view.file_slots(3):
+                yield binding
+
+    try:
+        _check_time(deadline)
+        recover_staging(action, bounds=bounds, max_items=max_objects, deadline=deadline)
+        scanned = 0
+        for item in journal.dataflow_gc_intents(limit=max_objects, mode='chunk_object',
+                                               action_id=action.action_id):
+            _check_time(deadline)
+            scanned += 1
+            with files(item):
+                result['bytes'] += _reconcile(journal, fence, item, deadline=deadline)
+                result['removed'] += 1
+        if scanned < max_objects:
+            # Only two bounded cursors live on this original action. They are
+            # scan hints, never facts used for refund/released-position proof.
+            after = getattr(action, '_chunk_gc_after', ('', ''))
+            rows = gc_object_page(journal, after=after, mode='chunk_object', action_id=action.action_id)
+            action._chunk_gc_after = ('', '')
+            for item in rows[:max_objects - scanned]:
+                _check_time(deadline)
+                action._chunk_gc_after = (item['store_id'], item['digest'])
+                try:
+                    target = journal.directory / '.dataflow-store' / item['store_id'] / 'objects' / item['digest']
+                    with files(item) as binding:
+                        with _chunk_object(journal, item, path=target, binding=binding) as lease:
+                            proof = object_lease_proof(lease, binding=binding, creator_host='local')
+                            physical = dict(item, device=lease.inode[0], inode=lease.inode[1],
+                                            status='prepared', physical_proof=proof)
+                            _verify_file(target, physical, deadline=deadline, object_lease=lease)
+                            physical['gc_id'] = journal.prepare_dataflow_gc(fence,
+                                store_id=item['store_id'], digest=item['digest'], size=item['bytes'],
+                                charge_id=item['charge_id'], inode=lease.inode, mode='chunk_object',
+                                allocation_scope_id=item['allocation_scope_id'],
+                                root_revision=item['root_revision'], physical_proof=proof)
+                            _fault('after_prepare')
+                            result['bytes'] += _reconcile(journal, fence, physical,
+                                deadline=deadline, object_lease=lease)
+                            result['removed'] += 1
+                except Exception as exc:
+                    # A live reader or newly acquired necessary owner blocks
+                    # this candidate, not the other bounded page candidates.
+                    result['blocked'] = result['blocked'] or str(exc)
+        _check_time(deadline)
+        settled, after = journal.settled_artifact_scopes(fence, action.action_id,
+            after=getattr(action, '_chunk_gc_scope_after', ''), limit=max_objects)
+        action._chunk_gc_scope_after = after or ''
+        result['settled_scopes'] = settled
+    except Exception as exc:
+        result['blocked'] = result['blocked'] or str(exc)
+    return result
 
 
 def _collect(journal, fence, *, bounds, max_objects=64, deadline=None, checkpoint=None, action=None):
