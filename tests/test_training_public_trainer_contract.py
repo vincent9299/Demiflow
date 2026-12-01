@@ -140,7 +140,7 @@ def test_zero_internal_import_trainer_passes_forge_check_and_predictor_reads_sea
         '    fitted = data.from_items([{"x": 1}]).fit(recipe=recipe)\n'
         '    holdout = data.from_items([{"x": 5}, {"x": 7}])\n'
         '    scores = holdout.map_batches(fitted.select(steps=[400, 800]))\n'
-        '    return scores.write(LanceWriteSpec(target["uri"], mode=target.get("mode", "create")), mode=target.get("mode", "create")).run()\n',
+        '    return scores.write(LanceWriteSpec(target["uri"], mode="create"), mode="create").run()\n',
         encoding='utf-8',
     )
 
