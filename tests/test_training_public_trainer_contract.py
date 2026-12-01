@@ -55,9 +55,11 @@ def _public_recipe(trainer, *, save_steps=(1, 3), optimizer_updates=3, parameter
     )
 
 
-def test_zero_internal_import_trainer_passes_forge_check_and_predictor_reads_sealed_weights(tmp_path, monkeypatch):
+@pytest.mark.parametrize('sequential', [False, True], ids=['same-action', 'later-action'])
+def test_zero_internal_import_trainer_passes_forge_check_and_predictor_reads_sealed_weights(tmp_path, monkeypatch, sequential):
     """Acceptance chain #1: zero-internal-import trainer passes full DF-02 Forge check,
     runs through native workbench execution, and Predictor reads sealed weights from ModelStore."""
+    monkeypatch.setenv('DEMIFLOW_FORGE_DOMAIN', str(tmp_path / 'runtime-domain'))
     monkeypatch.setenv('DEMIFLOW_RESOURCE_ROOT', str(tmp_path / 'private-resources'))
     proj = tmp_path / 'clean_train_proj'
     initialize_project(proj, name='public-trainer-e2e')
@@ -151,6 +153,11 @@ def test_zero_internal_import_trainer_passes_forge_check_and_predictor_reads_sea
         }),
         encoding='utf-8',
     )
+
+    if sequential:
+        flow = proj / 'flows/train.py'
+        flow.write_text(flow.read_text().replace('def run(digest: str, target: dict):\n',
+            'def run(digest: str, target: dict):\n    data.range(1).run()\n'))
 
     register_flow(proj, 'flows/train.py:run', params='configs/train.json')
 

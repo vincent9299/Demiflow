@@ -167,8 +167,8 @@ def select(report, deployment, *, workspace, training_deployment=None):
     requested = any((n.get('capability_fact', {}).get('resource_declaration') or {}).get('gpu', 0)
                     for n in report['nodes'])
     if training_deployment and training_deployment['hosting'] == 'EngineManaged':
-        requested |= any(node.get('analysis', {}).get('topology', {}).get('gpus_per_node', 0) > 0
-                         for node in report['nodes'] if node.get('kind') == 'fit')
+        from .sequence_permissions import training_topologies
+        requested |= any(topology.get('gpus_per_node', 0) > 0 for topology in training_topologies(report))
     if not requested:
         return None
     if deployment is None:

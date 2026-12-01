@@ -122,6 +122,28 @@ def test_later_helper_is_passively_sealed_and_changed_bytes_rejected(tmp_path, c
         pin_passive_sources(sources, report)
 
 
+def test_materialized_boundary_is_an_original_prior_action_not_reexecution(tmp_path, catalog):
+    report = inspect_flow(tmp_path, catalog,
+        '    saved = data.range(3).materialize()\n    return saved.run()\n')
+    assert report['status'] == 'checked', report['diagnostics']
+    permissions = action_permissions(report)
+    first, second = permissions['actions']
+    assert first['source_refs'] and second['source_refs'] == []
+    assert second['value_refs'] == [first['declaration_ref']]
+    # A later result cannot become available by changing action order, and its
+    # original inputs cannot be relabelled as new sources of this consumption.
+    future = deepcopy(permissions)
+    future['actions'].reverse()
+    for ordinal, action in enumerate(future['actions'], 1):
+        action.update(ordinal=ordinal, action_id='action-' + str(ordinal))
+    with pytest.raises(ValueError, match='earlier|owner'):
+        validate_action_permissions(future)
+    replay = deepcopy(permissions)
+    replay['actions'][1]['source_refs'] = first['source_refs']
+    with pytest.raises(ValueError, match='closure'):
+        validate_action_permissions(replay)
+
+
 def test_readonly_native_inspection_captures_first_graph_and_pins_later_permission(tmp_path):
     import json
     from _forge_project_fixtures import declare_existing_flow

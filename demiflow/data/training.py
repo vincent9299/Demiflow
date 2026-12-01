@@ -393,3 +393,69 @@ def declare_fit(dataset, recipe, monitors, retrain_id, resume_from):
             raise ValueError("invalid published parent digest")
         training_steps((resume_from["step"],))
     return FitRef(FitDeclaration(tuple(sources), recipe, dataset._executor, retrain_id, resume_from))
+
+
+def _passive_recipe(recipe):
+    """Read original frozen fields and callable names, without construction."""
+    from dataclasses import fields
+    if type(recipe) is not TrainingRecipe or type(recipe.predictor) is not PredictorSpec:
+        raise TypeError('Unknown passive training recipe')
+    def declared(value):
+        if not (inspect.isfunction(value) or inspect.isclass(value)):
+            raise TypeError('Passive training callable must be an original function or class')
+        return {'callable': value.__module__ + ':' + value.__name__}
+    predictor = {f.name: getattr(recipe.predictor, f.name)
+                 for f in fields(PredictorSpec) if f.name != 'factory'}
+    predictor['factory'] = declared(recipe.predictor.factory)
+    result = {f.name: getattr(recipe, f.name)
+              for f in fields(TrainingRecipe) if f.name not in {'trainer', 'predictor'}}
+    return {**result, 'trainer': declared(recipe.trainer), 'predictor': predictor}
+
+
+def training_binding_facts(value):
+    """Project actual training declarations into passive identity and input ports.
+
+    Return None for ordinary operations. References are the existing immutable
+    SDK declarations, not an executable plan or a newly constructed factory.
+    The host compares fields and traverses these data/value ports using the
+    same bounded permission closure as other declarations.
+    """
+    if type(value) is PredictOp:
+        return dict(kind='predict', arguments=dict(selection=dict(steps=list(value.steps),
+                    recipe=_passive_recipe(value.fit.recipe))), inputs=(), values=(value.fit,), callables=())
+    if type(value) is not FitDeclaration:
+        return None
+    parent = value.parent
+    dependencies = ()
+    if type(parent) is ModelSelection:
+        dependencies = (parent.declaration,)
+        parent = dict(steps=list(parent.steps), recipe=_passive_recipe(parent.declaration.recipe))
+    return dict(kind='fit', arguments=dict(recipe=_passive_recipe(value.recipe),
+        retrain_id=value.retrain_id, resume_from=parent), inputs=value.inputs,
+        values=dependencies, callables=(value.recipe.trainer, value.recipe.predictor.factory))
+
+
+def training_permission_facts(row):
+    """Project original source-level training facts without importing business code."""
+    raw = row['arguments']
+    if row['kind'] == 'fit' and row['role'] == 'value':
+        recipe, parent = raw['recipe'], raw['resume_from']
+        dependencies = ()
+        if type(parent) is dict and 'fit_node' in parent:
+            if set(parent) != {'fit_node', 'recipe', 'steps'}:
+                raise ValueError('Invalid passive parent selection')
+            dependencies = (parent['fit_node'],)
+            parent = {key: parent[key] for key in ('recipe', 'steps')}
+        monitors = raw['monitors'] or {}
+        if set(monitors) != set(recipe['monitor_schemas']):
+            raise ValueError('Passive training monitor ports differ')
+        return dict(kind='fit', arguments=dict(recipe=recipe, retrain_id=raw['retrain_id'],
+                    resume_from=parent), inputs=('train', *sorted(monitors)),
+                    input_refs=row['inputs'], values=dependencies)
+    selection = raw.get('fn') if row['kind'] in {'map', 'map_batches'} else raw.get('self') if row['kind'] == 'predict' else None
+    if type(selection) is not dict or 'fit_node' not in selection:
+        return None
+    if set(selection) != {'fit_node', 'recipe', 'steps'}:
+        raise ValueError('Invalid passive model selection')
+    return dict(kind='predict', arguments=dict(selection={key: selection[key] for key in ('recipe', 'steps')}),
+                inputs=(), input_refs=(), values=(selection['fit_node'],))

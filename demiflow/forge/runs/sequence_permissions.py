@@ -28,27 +28,14 @@ def action_permissions(report):
                              arguments=row['analysis'].get('stream_arguments', row['normalized_parameters']),
                              native=row['analysis'].get('native'), operator=row['operator'],
                              callbacks=row['callbacks'])) for row in report['nodes']]
-    actions = []
+    from demiflow.execution.contracts.pipeline import passive_action_closure
+    indexed = {row['id']: row for row in declarations}
+    actions, prior = [], set()
     for ordinal, reference in enumerate(report['actions'], 1):
-        reached, pending = set(), [reference]
-        while pending:
-            current = pending.pop()
-            if current in reached:
-                continue
-            reached.add(current)
-            # Materialized handles are earlier action results, not permission
-            # to rerun their source or repeat their writes in the next action.
-            if current != reference and nodes[current]['kind'] == 'materialize':
-                continue
-            pending.extend(parents[current])
-        ordered = [row['id'] for row in report['nodes'] if row['id'] in reached]
-        value_refs = {origin for node in reached for origin in values[node]}
-        value_refs.update(node for node in reached if node != reference and nodes[node]['kind'] == 'materialize')
         actions.append(dict(ordinal=ordinal, action_id='action-' + str(ordinal),
             kind=nodes[reference]['kind'], declaration_ref=reference,
-            source_refs=[node for node in ordered if nodes[node]['role'] == 'source'],
-            target_refs=[node for node in ordered if nodes[node]['kind'] == 'write'],
-            value_refs=[node for node in report['actions'] if node in value_refs]))
+            **passive_action_closure(indexed, reference, prior)))
+        prior.add(reference)
     return validate_action_permissions(dict(actions=actions, declarations=declarations))
 
 
@@ -70,6 +57,28 @@ def permitted_outputs(permissions):
     if len(outputs) > 32 or len({row['uri'] for row in outputs}) != len(outputs):
         raise ForgeError('Managed sequence outputs must be unique and bounded to 32')
     return outputs
+
+
+def training_topologies(report):
+    """Read declared training requirements from the first graph and later values.
+
+    Only dependencies actually used by a permitted consumption participate.
+    These are requests for the existing trusted deployment, never host grants
+    or compiled occurrences for a later action.
+    """
+    from demiflow.execution.contracts.pipeline import NATIVE_SEQUENCE_SUBMISSION_FORMAT
+    result = [node['analysis']['topology'] for node in report['nodes'] if node.get('kind') == 'fit']
+    contract = report.get('native_contract', {})
+    if contract.get('format') == NATIVE_SEQUENCE_SUBMISSION_FORMAT:
+        from demiflow.data.training import training_permission_facts
+        permissions = validate_action_permissions(contract['permissions'])
+        used = {ref for action in permissions['actions'] for ref in action['value_refs']}
+        for row in permissions['declarations']:
+            if row['id'] in used and row['role'] == 'value':
+                fact = training_permission_facts(row)
+                if fact is not None:
+                    result.append(fact['arguments']['recipe']['topology'])
+    return result
 
 
 def inspect_permissions(root, entry, arguments, tables, targets, *, control):

@@ -482,8 +482,9 @@ def _prepare(root, entry, *, params, outputs=None, new_outputs=True, limits=None
     from demiflow.forge.runs.domain import MANAGEMENT_RESERVE, SEALED_BYTES
     from demiflow.forge.runs import native_resources
     from demiflow.execution.host.control import training_deployment_reference
+    from .sequence_permissions import training_topologies
     training_deployment = None
-    if any(node.get('kind') == 'fit' for node in report['nodes']):
+    if training_topologies(report):
         if not training_location:
             raise ForgeError('Training run requires its project deployment')
         training_deployment = training_deployment_reference(training_location, project_root=root)

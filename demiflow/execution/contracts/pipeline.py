@@ -285,6 +285,43 @@ NATIVE_SEQUENCE_SUBMISSION_FORMAT = 'demiflow.managed_native_submission.v3'
 NATIVE_CONSUMPTION_KINDS = frozenset({'take', 'take_all', 'iter_rows', 'iter_batches', 'materialize', 'run'})
 
 
+def passive_action_closure(indexed, reference, prior):
+    """Project bounded data/value dependencies, stopping at prior consumptions.
+
+    Same-action values remain declarations and bring their own dependencies.
+    A consumption result is usable only after its original action; walking its
+    inputs would instead authorize repeated execution. No domain kind grants
+    execution here.
+    """
+    if len(indexed) > 1024 or reference not in indexed:
+        raise ValueError('Invalid passive dependency closure')
+    reached, values, pending = set(), set(), [(reference, False, 0)]
+    while pending:
+        ref, value_edge, depth = pending.pop()
+        if depth > 128 or ref not in indexed:
+            raise ValueError('Passive dependency exceeds its bounded closure')
+        row = indexed[ref]
+        consumption = row['kind'] in NATIVE_CONSUMPTION_KINDS
+        if ref != reference and consumption:
+            if ref not in prior:
+                raise ValueError('Passive dependency requires an earlier completed action')
+            values.add(ref)
+            continue
+        if value_edge:
+            if row['role'] != 'value':
+                raise ValueError('Passive value dependency changes its owner')
+            values.add(ref)
+        if ref in reached:
+            continue
+        reached.add(ref)
+        pending.extend((item, False, depth + 1) for item in row['inputs'])
+        pending.extend((item, True, depth + 1) for item in row['value_inputs'])
+    return {name: [ref for ref in indexed if ref in selected] for name, selected in (
+        ('source_refs', {ref for ref in reached if indexed[ref]['role'] == 'source'}),
+        ('target_refs', {ref for ref in reached if indexed[ref]['kind'] == 'write'}),
+        ('value_refs', values))}
+
+
 def validate_action_permissions(value):
     """Validate bounded source-level permissions, never an executable graph.
 
@@ -354,22 +391,10 @@ def validate_action_permissions(value):
                 raise ValueError('Invalid managed permission reference')
         if (any(indexed[ref]['role'] != 'source' for ref in action['source_refs'])
                 or any(indexed[ref]['kind'] != 'write' for ref in action['target_refs'])
-                or any(ref not in prior for ref in action['value_refs'])):
+                or any(ref not in prior and indexed[ref]['role'] != 'value' for ref in action['value_refs'])):
             raise ValueError('Managed source/target/value reference changes its owner')
-        reached, pending = set(), [reference]
-        while pending:
-            ref = pending.pop()
-            if ref in reached:
-                continue
-            reached.add(ref)
-            if ref != reference and indexed[ref]['kind'] == 'materialize':
-                continue
-            pending.extend(indexed[ref]['inputs'])
-        required_values = {origin for ref in reached for origin in indexed[ref]['value_inputs']}
-        required_values.update(ref for ref in reached if ref != reference and indexed[ref]['kind'] == 'materialize')
-        if (set(action['source_refs']) != {ref for ref in reached if indexed[ref]['role'] == 'source'}
-                or set(action['target_refs']) != {ref for ref in reached if indexed[ref]['kind'] == 'write'}
-                or set(action['value_refs']) != required_values):
+        expected = passive_action_closure(indexed, reference, prior)
+        if any(set(action[name]) != set(refs) for name, refs in expected.items()):
             raise ValueError('Managed permission references differ from their passive input closure')
         prior.add(reference)
     # The host report already has this bound. The 128 list limit above does

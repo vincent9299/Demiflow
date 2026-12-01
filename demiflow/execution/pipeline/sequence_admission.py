@@ -11,6 +11,32 @@ from demiflow.execution.pipeline.checked import _equal
 from demiflow.execution.pipeline.values import resolve
 
 
+def _equal_value_fields(actual, expected, label, depth=0):
+    """Compare frozen SDK fields without copying an untrusted replacement tree.
+
+    The original permission bounds expected metadata. Each actual container
+    must match its shape before descent; no serialization or large actual
+    value is materialized just to discover that it was not declared.
+    """
+    from types import MappingProxyType
+    if depth > 32:
+        raise DataflowError('FENCED', 'Passive value metadata exceeds its depth bound')
+    if type(expected) is dict and type(actual) in (dict, MappingProxyType):
+        if actual.keys() == expected.keys():
+            for key in expected:
+                _equal_value_fields(actual[key], expected[key], label + '.' + key, depth + 1)
+            return
+    elif type(expected) is list and type(actual) in (list, tuple):
+        if len(actual) == len(expected):
+            for left, right in zip(actual, expected):
+                _equal_value_fields(left, right, label, depth + 1)
+            return
+    elif type(actual) is type(expected) and type(actual) in (str, int, float, bool, type(None)):
+        if actual == expected:
+            return
+    raise DataflowError('FENCED', 'Actual passive value differs at ' + label)
+
+
 def check_callsite(declaration, source_root):
     """The consumption must come from its pinned Python call, not another site."""
     site = declaration['site']
@@ -69,13 +95,15 @@ def _source_matches(source, declared, values, handles):
         return handles.get(id(source.handle)) == declared['id']
     elif (type(source) is MaterializedSource and declared['kind'] == 'from_items'
             and type(source.handle) is InputMaterializedHandle):
-        actual = [row for block in source.handle.blocks for row in block]
         expected = args['items']
+        if sum(len(block) for block in source.handle.blocks) != len(expected):
+            return False
+        actual = [row for block in source.handle.blocks for row in block]
     else:
         return False
     try:
-        _equal(actual, expected, 'source.' + declared['id'])
-    except (ValueError, TypeError):
+        _equal_value_fields(actual, expected, 'source.' + declared['id'])
+    except (DataflowError, ValueError, TypeError):
         return False
     return True
 
@@ -111,8 +139,40 @@ def check_logical_declarations(source, plan, permission, declarations, values, h
     """
     from demiflow.data import plan as ops
     from demiflow.data.sources import KeyedSource, UnionSource, MaterializedSource
+    from demiflow.data.training import training_binding_facts, training_permission_facts
     from demiflow.execution.seal.plan_facts import operation_facts, source_facts
-    checked, visiting = set(), set()
+    checked, visiting, value_bindings = set(), set(), {}
+
+    def binding_matches(actual, expected, row, depth):
+        if actual is None or expected is None:
+            raise DataflowError('FENCED', 'Actual value declaration differs from its passive owner')
+        label = row['id']
+        _equal(actual['kind'], expected['kind'], label + '.value_kind')
+        _equal_value_fields(actual['arguments'], resolve(expected['arguments'], values), label + '.value_arguments')
+        _equal([name for name, _, _ in actual['inputs']], list(expected['inputs']), label + '.input_ports')
+        if len(actual['inputs']) != len(expected['input_refs']):
+            raise DataflowError('FENCED', 'Value declaration input count differs')
+        for target in actual['callables']:
+            if Path(inspect.getfile(target)).resolve() != source_root / (target.__module__.replace('.', '/') + '.py'):
+                raise DataflowError('FENCED', 'Training callable is outside its sealed source closure')
+        for (_, child_source, child_plan), ref in zip(actual['inputs'], expected['input_refs']):
+            chain(child_source, child_plan, ref, depth + 1)
+        if len(actual['values']) != len(expected['values']):
+            raise DataflowError('FENCED', 'Value declaration dependencies differ')
+        for child, ref in zip(actual['values'], expected['values']):
+            if (ref not in permission['value_refs'] or ref not in row['value_inputs']
+                    or declarations[ref]['role'] != 'value'):
+                raise DataflowError('FENCED', 'Value dependency is outside the original permission')
+            prior = value_bindings.get(ref)
+            if prior is not None:
+                if prior is not child:
+                    raise DataflowError('FENCED', 'Passive value changed its original declaration')
+                continue
+            if depth >= 128 or len(value_bindings) >= 1024 or any(item is child for item in value_bindings.values()):
+                raise DataflowError('FENCED', 'Actual value dependencies exceed their bounded original identities')
+            value_bindings[ref] = child
+            binding_matches(training_binding_facts(child), training_permission_facts(declarations[ref]),
+                            declarations[ref], depth + 1)
 
     def callable_matches(spec, expected, raw, label):
         target = spec.target
@@ -139,8 +199,11 @@ def check_logical_declarations(source, plan, permission, declarations, values, h
             _equal(actual, resolve(raw.get(name) or ([] if name.endswith('args') and not name.endswith('kwargs') else {}), values),
                    label + '.' + name)
 
-    def operation_matches(operation, row):
+    def operation_matches(operation, row, depth):
         label, evidence = row['id'], row['admission']
+        actual_binding, expected_binding = training_binding_facts(operation), training_permission_facts(row)
+        if actual_binding is not None or expected_binding is not None:
+            binding_matches(actual_binding, expected_binding, row, depth)
         if row['kind'] == 'write':
             if type(operation) is not ops.WriteOp:
                 raise DataflowError('FENCED', 'Passive WriteOp changed its actual operation')
@@ -153,7 +216,8 @@ def check_logical_declarations(source, plan, permission, declarations, values, h
                 _equal(actual['kind'], 'aggregate', label + '.kind')
                 _equal(actual['arguments'], {'names': ['count'], 'row_count': True}, label + '.count')
             else:
-                _equal(actual['kind'], evidence['capability']['kind'], label + '.kind')
+                _equal(actual['kind'], expected_binding['kind'] if expected_binding is not None
+                       else evidence['capability']['kind'], label + '.kind')
                 for key, value in actual['arguments'].items():
                     desired = expected.get(key)
                     if key == 'catch':
@@ -184,7 +248,7 @@ def check_logical_declarations(source, plan, permission, declarations, values, h
             row = declarations[reference]
             if len(row['inputs']) != 1 or row['kind'] in {'materialize', *NATIVE_KINDS}:
                 raise DataflowError('FENCED', 'Actual operation differs from its passive input structure')
-            operation_matches(operation, row)
+            operation_matches(operation, row, depth)
             reference = row['inputs'][0]
         row = declarations[reference]
         if type(current_source) in (KeyedSource, UnionSource):
@@ -227,3 +291,8 @@ def check_logical_declarations(source, plan, permission, declarations, values, h
     if len(parents) != 1:
         raise DataflowError('FENCED', 'Consumption has no unique passive Dataset input')
     chain(source, plan, parents[0])
+    expected_values = {ref for ref in permission['value_refs']
+                       if declarations[ref]['role'] == 'value'
+                       and declarations[ref]['kind'] not in NATIVE_KINDS}
+    if set(value_bindings) != expected_values:
+        raise DataflowError('FENCED', 'Actual value dependencies differ from the complete passive closure')
