@@ -15,6 +15,7 @@ from demiflow.execution.seal.program_identity import describe
 from demiflow.planning.dataflow_policy import PREFLIGHT_BOUNDS
 
 _BASE = json.loads((Path(__file__).parent / 'fixtures/passive_identity_fc310.json').read_text())
+_FETCH_ADDITIONS = json.loads((Path(__file__).parent / 'fixtures/passive_identity_fetch_additions.json').read_text())
 
 
 def _record(call):
@@ -23,6 +24,19 @@ def _record(call):
         return {'ok': {'canonical': raw.decode(), 'sha256': hashlib.sha256(raw).hexdigest()}}
     except Exception as error:
         return {'error': type(error).__module__ + '.' + type(error).__qualname__, 'message': str(error)}
+
+
+def _original_identity(name, call):
+    actual = _record(call)
+    if name in _FETCH_ADDITIONS:
+        # Ordinary fetch now seals its real reference/bytes layout, policy and
+        # fixed residency. Keep the original fixture byte-for-byte and verify
+        # these reviewed additions exactly; all previous identity stays fixed.
+        value = json.loads(actual['ok']['canonical'])
+        for key, expected in _FETCH_ADDITIONS[name].items():
+            assert value.pop(key) == expected
+        actual = _record(lambda: value)
+    return actual
 
 
 @pytest.fixture(scope='module')
@@ -37,9 +51,9 @@ def test_original_fixed_identity_and_kernel_bytes(name, cold):
     operation = cold[name]
     before = _BASE['values'][name]
     assert _record(lambda: operation_capability(operation)) == before['capability']
-    assert _record(lambda: operation_facts(operation)) == before['identity']
-    assert _record(lambda: describe_operator(operation, projection='operation_identity',
-                                             describe_value=describe)) == before['identity']
+    assert _original_identity(name, lambda: operation_facts(operation)) == before['identity']
+    assert _original_identity(name, lambda: describe_operator(operation, projection='operation_identity',
+                                                            describe_value=describe)) == before['identity']
     def kernel():
         spec = compile_kernel_spec(operation, program_ref=None, bounds=PREFLIGHT_BOUNDS)
         return json.loads(encode_wire(spec, type_name='KernelSpec', bounds=PREFLIGHT_BOUNDS))
@@ -56,6 +70,17 @@ def test_original_fixed_identity_and_kernel_bytes(name, cold):
             max_requests=declaration['max_requests'], http_error_retry=None, image=False)]
         encoded = json.loads(actual['ok']['canonical'])
         assert encoded['payload']['configuration'].pop('request_budgets') == expected
+        actual = _record(lambda: encoded)
+    pending = {'map_prompt:0': (1, 1), 'map_prompt_async_options:0': (2, 1),
+               'map_embeddings:0': (1, 16), 'map_embeddings_options:0': (2, 4)}
+    if name in pending:
+        # The original adapter now declares complete invocation-image bounds.
+        # These are physical capture capabilities, not changed business identity.
+        calls, members = pending[name]
+        encoded = json.loads(actual['ok']['canonical'])
+        assert encoded['payload']['configuration']['execution_contract'].pop('pending_image') == {
+            'concurrent_calls': calls, 'input_rows': members, 'output_rows': members,
+            'material_refs': 64, 'snapshot_pending': True}
         actual = _record(lambda: encoded)
     assert actual == before['kernel']
     if 'nested' in before:

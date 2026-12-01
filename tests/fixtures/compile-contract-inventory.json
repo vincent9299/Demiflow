@@ -177,6 +177,7 @@
    "batch_size": [
     "execution/journal/dataflow_authority.py",
     "execution/kernels/operator.py",
+    "execution/operator_bindings/checkpoint.py",
     "execution/outputs/write_batches.py",
     "execution/worker/checkpoint_budget.py",
     "planning/dataflow_compile.py",
@@ -237,8 +238,10 @@
    ],
    "concurrency": [
     "execution/action_driver/dataflow.py",
+    "execution/contracts/operator_execution.py",
     "execution/journal/dataflow_model_observations.py",
     "execution/kernels/operator.py",
+    "execution/operator_bindings/checkpoint.py",
     "planning/dataflow_budget.py",
     "planning/dataflow_compile.py",
     "planning/dataflow_finite_fusion.py",
@@ -276,12 +279,18 @@
    "execution_contract": [
     "execution/contracts/operator_execution.py",
     "execution/kernels/operator.py",
+    "execution/operator_bindings/checkpoint.py",
     "execution/seal/plan.py",
     "planning/dataflow_compile.py",
     "planning/dataflow_distribution.py",
     "planning/dataflow_place.py",
     "planning/dataflow_single_worker.py",
     "planning/dataflow_thread_fusion.py"
+   ],
+   "fixed_dataset_source": [
+    "execution/action_driver/fit.py",
+    "planning/dataflow_compile.py",
+    "planning/dataflow_training.py"
    ],
    "fixed_input_batch_rows": [
     "planning/dataflow_compile.py"
@@ -381,12 +390,10 @@
    "limits": [
     "execution/hosts/execution_recovery.py",
     "execution/journal/run_journal.py",
-    "execution/pipeline/run_context.py",
-    "execution/worker/runtime.py"
+    "execution/pipeline/run_context.py"
    ],
    "limits_explicit": [
-    "execution/pipeline/run_context.py",
-    "execution/worker/runtime.py"
+    "execution/pipeline/run_context.py"
    ],
    "local_read_roots": [
     "execution/contracts/dataflow.py",
@@ -403,8 +410,10 @@
     "planning/dataflow_place.py"
    ],
    "max_batch": [
+    "execution/contracts/operator_execution.py",
     "execution/journal/dataflow_authority.py",
     "execution/kernels/operator.py",
+    "execution/operator_bindings/checkpoint.py",
     "execution/operator_bindings/dataflow_embedding_journal.py"
    ],
    "max_requests": [
@@ -457,12 +466,12 @@
     "execution/kernels/relational.py",
     "execution/kernels/relational_region.py",
     "execution/worker/dataflow_graph_runner.py",
-    "execution/worker/key_exclusion.py",
     "operators/relational_region.py",
     "planning/dataflow_place.py",
     "planning/dataflow_relational_regions.py"
    ],
    "options": [
+    "execution/compiler_support/dataflow_native.py",
     "execution/operator_bindings/driver_model_records.py"
    ],
    "ordered": [
@@ -494,6 +503,7 @@
     "execution/kernels/operator.py"
    ],
    "parent": [
+    "execution/action_driver/fit.py",
     "planning/dataflow_training.py"
    ],
    "payload_columns": [
@@ -514,7 +524,7 @@
     "planning/dataflow_training.py"
    ],
    "private_journal": [
-    "execution/journal/dataflow_embedding_journal.py",
+    "execution/operator_bindings/checkpoint.py",
     "execution/operator_bindings/dataflow_embedding_journal.py",
     "execution/operator_bindings/dataflow_models.py",
     "execution/operator_bindings/dataflow_prompt_journal.py",
@@ -533,6 +543,9 @@
    ],
    "query": [
     "execution/journal/program_materials.py"
+   ],
+   "record_material_refs_max": [
+    "execution/worker/checkpoint_budget.py"
    ],
    "reducer_kwargs": [
     "execution/kernels/relational.py"
@@ -557,8 +570,7 @@
     "execution/operator_bindings/work.py"
    ],
    "response_format": [
-    "execution/operator_bindings/dataflow_models.py",
-    "execution/outputs/sinks.py"
+    "execution/operator_bindings/dataflow_models.py"
    ],
    "right_on": [
     "execution/kernels/operator.py",
@@ -579,8 +591,7 @@
     "execution/hosts/execution_recovery.py",
     "execution/journal/run_journal.py",
     "execution/journal/run_reader.py",
-    "execution/pipeline/run_context.py",
-    "execution/worker/runtime.py"
+    "execution/pipeline/run_context.py"
    ],
    "seed": [
     "execution/kernels/dataflow.py"
@@ -626,8 +637,7 @@
     "operators/ordering.py"
    ],
    "started_at": [
-    "execution/pipeline/run_context.py",
-    "execution/worker/runtime.py"
+    "execution/pipeline/run_context.py"
    ],
    "stream_protocol": [
     "execution/pipeline/run_context.py"
@@ -654,6 +664,7 @@
     "execution/outputs/write_projection.py"
    ],
    "target_kind": [
+    "execution/action_driver/fit.py",
     "execution/outputs/write_batches.py",
     "planning/dataflow_compile.py"
    ],

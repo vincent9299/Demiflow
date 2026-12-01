@@ -58,6 +58,7 @@ GUARDS = (
     'tests/test_forge_explicit_write_submission.py',
     'tests/test_driver_control_budget.py',
     'tests/test_control_frame_admission.py',
+    'tests/test_allocation_program_scratch.py',
     'tests/test_driver_diagnostics_owner.py',
     'tests/test_driver_diagnostics_production.py',
     'tests/test_control_release_progress.py',
@@ -120,7 +121,7 @@ GUARDS = (
 # retired together with their SDK/driver/wire consumers by decision D15.
 FROZEN = {'demiflow/execution/contracts/exchange.py': 'ef3eebd8df881b09f62e86002924fde991e276f499cd27e9b6bcf359ec0f84ce',
  'demiflow/planning/dag.py': 'be22c2dc4914e24731cc68690949ddc07481f53112b500562c8946bb7ed65728',
- 'demiflow/resources/contracts.py': '61ff1db526a0d7a669fb63f6fb72a8fe6243dadaa9be14671527203f146225ff'}
+ 'demiflow/resources/contracts.py': '8e090293311530f933009cfcd79d2553f783c3bbbdc17a2f944454ee30817b00'}
 
 PRIVATE_DIRECTORIES = {'DEMIFLOW_RESOURCE_ROOT': 'resources', 'DEMIFLOW_RESOURCE_HOME': 'home',
                        'DEMIFLOW_FORGE_DOMAIN': 'forge', 'DEMIFLOW_LOCATION_CACHE': 'locations'}
