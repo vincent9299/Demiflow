@@ -1732,8 +1732,8 @@ class CutRequest:
     schema: str = 'demiflow.dataflow_cut_request.v3'
     work_assignments: Mapping[str, tuple[str, str, int]] | None = None
     work_specs: Mapping[str, PartitionWork] | None = None
-    chunk_frontiers: Mapping[str, Json] | None = None
-    handoff_completions: Mapping[str, ArtifactRef] | None = None
+    chunk_frontiers: Mapping[str, Json | ChunkFrontier] | None = None
+    handoff_completions: Mapping[str, ArtifactRef | WorkCompletion] | None = None
 
     def __post_init__(self):
         _sha256(self.cut_id, "CutRequest.cut_id")
@@ -1744,6 +1744,11 @@ class CutRequest:
         if len(self.participants) != len(set(self.participants)):
             raise _err("CutRequest.participants must be unique")
         _bool(self.final, "CutRequest.final")
+
+        from .chunk_checkpoint import CUT_SCHEMA, freeze_cut
+        if self.schema == CUT_SCHEMA:
+            freeze_cut(self)
+            return
 
         extras = (self.work_assignments, self.work_specs, self.chunk_frontiers, self.handoff_completions)
         if self.schema == 'demiflow.dataflow_cut_request.v3':
@@ -1797,7 +1802,7 @@ class CutContribution:
     work_id: str | None = None
     allocation_id: str | None = None
     assignment_epoch: int | None = None
-    chunk: None = None
+    chunk: WorkChunk | None = None
     completion_ref: ArtifactRef | None = None
     local_boundary_ref: ArtifactRef | None = None
 
@@ -1824,7 +1829,10 @@ class CutContribution:
                     self.assignment_epoch, self.chunk, self.completion_ref, self.local_boundary_ref)):
                 raise _err('Legacy contribution cannot carry inferred logical work')
             return
-        if self.schema not in ('demiflow.dataflow_cut_contribution.v4', 'demiflow.dataflow_cut_contribution.v5') or self.chunk is not None:
+        from .chunk_checkpoint import CONTRIBUTION_SCHEMA
+        chunk_version = self.schema == CONTRIBUTION_SCHEMA
+        if (self.schema not in ('demiflow.dataflow_cut_contribution.v4', 'demiflow.dataflow_cut_contribution.v5', CONTRIBUTION_SCHEMA)
+                or (self.chunk is not None and (not chunk_version or type(self.chunk) is not WorkChunk))):
             raise _err('Unsupported work contribution schema')
         _sha256(self.work_id, 'CutContribution.work_id')
         _ident(self.allocation_id, 'CutContribution.allocation_id')
@@ -1832,7 +1840,7 @@ class CutContribution:
         _opt_ref(self.completion_ref, 'CutContribution.completion_ref')
         if self.completion_ref is not None and self.operator_states:
             raise _err('Completion contribution cannot carry resumable operator state')
-        if self.schema == 'demiflow.dataflow_cut_contribution.v5':
+        if self.schema == 'demiflow.dataflow_cut_contribution.v5' or chunk_version and self.local_boundary_ref is not None:
             from .local_boundary import LOCAL_BOUNDARY_MEDIA, LOCAL_BOUNDARY_MEDIA_V2
             if (not isinstance(self.local_boundary_ref, ArtifactRef)
                     or self.local_boundary_ref.media_type not in (LOCAL_BOUNDARY_MEDIA, LOCAL_BOUNDARY_MEDIA_V2)
@@ -1840,6 +1848,8 @@ class CutContribution:
                 raise _err('Local contribution requires its own boundary material and no completion substitute')
         elif self.local_boundary_ref is not None:
             raise _err('Legacy contribution cannot acquire a local boundary by inference')
+        if chunk_version and self.completion_ref is None and self.local_boundary_ref is None:
+            raise _err('Chunk contribution requires actual captured boundary or completion evidence')
 
 
 def _is_cursor(value, label):
@@ -1859,11 +1869,11 @@ class RecoveryImage:
     model_bindings: Mapping[str, Json] | None = None
     schema: str = 'demiflow.dataflow_recovery_image.v3'
     completed_work: Mapping[str, ArtifactRef] = field(default_factory=dict)
-    chunk_frontiers: Mapping[str, Json] = field(default_factory=dict)
+    chunk_frontiers: Mapping[str, Json | ChunkFrontier] = field(default_factory=dict)
     resume_work_ids: tuple[str, ...] = ()
     material_roots: tuple[ArtifactRef, ...] = ()
     evidence_refs: tuple[ArtifactRef, ...] = ()
-    drained_outputs: tuple[()] = ()
+    drained_outputs: tuple[DrainedDomainOutput, ...] = ()
 
     def __post_init__(self):
         if self.model_bindings is not None:
@@ -1876,6 +1886,10 @@ class RecoveryImage:
         object.__setattr__(self, "source_vector", _tuple(self.source_vector, "RecoveryImage.source_vector", _is_cursor))
         completed = _ref_map(self.completed_work, 'RecoveryImage.completed_work')
         object.__setattr__(self, 'completed_work', completed)
+        from .chunk_checkpoint import IMAGE_SCHEMA, freeze_image
+        if self.schema == IMAGE_SCHEMA:
+            freeze_image(self)
+            return
         object.__setattr__(self, 'chunk_frontiers', _json_map(self.chunk_frontiers, 'RecoveryImage.chunk_frontiers'))
         if self.chunk_frontiers or self.drained_outputs or type(self.drained_outputs) is not tuple:
             raise _err('RecoveryImage currently supports whole work only')

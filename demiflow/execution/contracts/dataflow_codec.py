@@ -757,6 +757,21 @@ def _wire_fields(type_name, payload, *, wire_schema=None):
         return (("work", _dto('PartitionWork')), ("resident_bytes", _i()))
     if type_name == "NativeJournalCommand" and payload.get("operation") == "resource_budget":
         return tuple((name, ("lit", None) if name == "request_ref" else spec) for name, spec in original)
+    from .chunk_checkpoint import CUT_SCHEMA, CONTRIBUTION_SCHEMA, IMAGE_SCHEMA
+    if type_name == 'CutRequest' and payload.get('schema') == CUT_SCHEMA:
+        return (("schema", ("lit", CUT_SCHEMA)), *original,
+                ("work_assignments", _JM), ("work_specs", ('dtomap', 'PartitionWork')),
+                ("chunk_frontiers", ('dtomap', 'ChunkFrontier')),
+                ("handoff_completions", ('unionmap', ('ArtifactRef', 'WorkCompletion'))))
+    if type_name == 'CutContribution' and payload.get('schema') == CONTRIBUTION_SCHEMA:
+        return (("schema", ("lit", CONTRIBUTION_SCHEMA)), *original,
+                ("work_id", _S), ("allocation_id", _I), ("assignment_epoch", _i(1)),
+                ("chunk", _odto('WorkChunk')), ("completion_ref", _OR), ("local_boundary_ref", _OR))
+    if type_name == 'RecoveryImage' and payload.get('schema') == IMAGE_SCHEMA:
+        return (("schema", ("lit", IMAGE_SCHEMA)), *original,
+                ("completed_work", _RM), ("chunk_frontiers", ('dtomap', 'ChunkFrontier')),
+                ("resume_work_ids", _STRS), ("material_roots", _RS), ("evidence_refs", _RS),
+                ("drained_outputs", _dtos('DrainedDomainOutput')), ("model_bindings", _OJM))
     work_schema = {'CutRequest': 'demiflow.dataflow_cut_request.v4',
                    'CutContribution': 'demiflow.dataflow_cut_contribution.v4'}.get(type_name)
     if type_name == 'CutContribution' and payload.get('schema') == 'demiflow.dataflow_cut_contribution.v5':
@@ -786,6 +801,11 @@ def _wire_fields(type_name, payload, *, wire_schema=None):
 
 
 def _frame_schema(type_name, payload):
+    from .chunk_checkpoint import CUT_SCHEMA, CONTRIBUTION_SCHEMA, IMAGE_SCHEMA
+    if (type_name, payload.get('schema')) in {
+            ('CutRequest', CUT_SCHEMA), ('CutContribution', CONTRIBUTION_SCHEMA),
+            ('RecoveryImage', IMAGE_SCHEMA)}:
+        return 'demiflow.runtime_wire.v6'
     if type_name == 'WorkerAssignment' and payload.get('schema') == 'demiflow.dataflow_assignment.v9':
         return 'demiflow.runtime_wire.v6'
     if type_name == 'WorkerEvent' and payload.get('schema') == 'demiflow.dataflow_event.v5':
@@ -1053,6 +1073,10 @@ def _cross_finitescope(p):
 
 
 def _cross_cutrequest(p):
+    from .chunk_checkpoint import CUT_SCHEMA
+    if p.get('schema') == CUT_SCHEMA:
+        _construct_payload(p, 'CutRequest')
+        return
     from .transport import reject_runtime_transport
     reject_runtime_transport(p)
     if (p.get('chunk_frontiers') or p.get('handoff_completions')
@@ -1065,15 +1089,18 @@ def _cross_cutrequest(p):
 
 
 def _cross_recoveryimage(payload):
+    from .chunk_checkpoint import IMAGE_SCHEMA
     from .transport import reject_runtime_transport
     reject_runtime_transport(payload)
-    if payload.get('schema') != RECOVERY_IMAGE_SCHEMA:
+    if payload.get('schema') not in (RECOVERY_IMAGE_SCHEMA, IMAGE_SCHEMA):
         return
     material = tuple(ArtifactRef(**value) for value in payload['material_roots'])
     evidence = tuple(ArtifactRef(**value) for value in payload['evidence_refs'])
     if (material, evidence) != canonical_recovery_roots(material, evidence):
         raise _err('RecoveryImage wire roots must already be canonical')
-    if payload['chunk_frontiers'] or payload['drained_outputs']:
+    if payload.get('schema') == IMAGE_SCHEMA:
+        _construct_payload(payload, 'RecoveryImage')
+    elif payload['chunk_frontiers'] or payload['drained_outputs']:
         raise _err('RecoveryImage currently supports whole work only')
 
 
@@ -1502,7 +1529,8 @@ def decode_wire_document(frame: dict, *, type_name: str, bounds: Bounds) -> obje
 
 
 def recovery_image_roots(image, *, bounds: Bounds) -> tuple[tuple[ArtifactRef, ...], tuple[ArtifactRef, ...]]:
-    """Read the material/evidence roles from the closed whole-work v5 shape."""
+    """Read material/evidence roles from the explicit reliable v5/v6 shapes."""
+    from .chunk_checkpoint import IMAGE_SCHEMA
     _check_bounds(bounds)
     if type(image) is RecoveryImage:
         payload = _project_payload(image, 'RecoveryImage')
@@ -1510,9 +1538,9 @@ def recovery_image_roots(image, *, bounds: Bounds) -> tuple[tuple[ArtifactRef, .
         payload = image
     else:
         raise _err('RecoveryImage root extraction requires a DTO or its closed payload')
-    if payload.get('schema') != RECOVERY_IMAGE_SCHEMA:
+    if payload.get('schema') not in (RECOVERY_IMAGE_SCHEMA, IMAGE_SCHEMA):
         raise DataflowError('INCOMPATIBLE_HISTORY', 'Recovery image has no v5 artifact roles')
-    frame = dict(schema='demiflow.runtime_wire.v5', type='RecoveryImage', payload=payload)
+    frame = dict(schema=_frame_schema('RecoveryImage', payload), type='RecoveryImage', payload=payload)
     _measure_document(frame, bounds)
     _validate_payload(payload, 'RecoveryImage')
     if type(image) is not RecoveryImage:
