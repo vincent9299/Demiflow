@@ -231,7 +231,8 @@ class Dataset:
                     raise ValueError('Invalid streaming grouping bound: ' + name)
             if buffer_bytes < chunk_bytes:
                 raise ValueError('buffer_bytes must cover one chunk_bytes batch')
-            declared = self.batch_map(partial(pack_group, on=keys, output=output), max_batch=max_rows,
+            declared = self.map_batches(partial(pack_group, on=keys, output=output),
+                batch_size=max_rows, batch_format='rows',
                 flush_interval=flush_interval, concurrency=1, queue_depth=1, label='group_batches')
             operation = declared._plan.operations[-1]
             return Dataset(self._source, self._plan.append(StreamGroupBatchesOp(**vars(operation),
@@ -794,7 +795,7 @@ class Dataset:
         if batch_size>1:
             actor=BatchRegisterDocuments(request,output,library,when,max_bytes,max_document_bytes,
                                          prepare_workers=prepare_workers,index_cache_mb=index_cache_mb,publish_pause_s=publish_pause_s)
-            declared=self.batch_map(actor,max_batch=batch_size,concurrency=concurrency,
+            declared=self.map_batches(actor.__call__,batch_size=batch_size,batch_format='rows',concurrency=concurrency,
                                     queue_depth=queue_depth,label=label)
             operation=declared._plan.operations[-1]
             return Dataset(self._source,self._plan.append(RegisterDocumentsBatchOp(

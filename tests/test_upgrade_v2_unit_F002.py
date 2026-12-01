@@ -139,7 +139,7 @@ def test_group_batches_admitted_with_domain():
     assert type(op) is ops.StreamGroupBatchesOp
     fact = operation_facts(op)
     document(fact)
-    assert fact["kind"] == "batch_map"
+    assert fact["kind"] == "map_batches"
     assert fact["native"]["contract"] == "demiflow.stream_group_batches"
     assert {"on", "output", "chunk_bytes", "max_groups", "buffer_bytes"} <= set(fact["native"]["arguments"])
 

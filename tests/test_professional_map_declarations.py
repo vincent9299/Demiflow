@@ -77,3 +77,45 @@ def test_domain_rows_share_mapping_contract_without_starting_resources(tmp_path)
         assert fact['kind'] == 'map' and fact['arguments']['row_result'] == 'mapping'
     assert not (tmp_path / 'admission.sqlite').exists()
     assert not (tmp_path / 'search.sqlite').exists()
+
+
+def test_group_and_document_batch_use_common_format_without_opening_library(tmp_path):
+    from demiflow.collect.document_library import DocumentLibrary
+    from demiflow.data.plan import StreamGroupBatchesOp, RegisterDocumentsBatchOp
+    from demiflow.execution.seal.plan_facts import operation_facts
+    source = data.from_items([{'key': 'a', 'request': {'text': 'one'}}])
+    library = DocumentLibrary(index_path=tmp_path / 'index.sqlite', object_directory=tmp_path / 'objects')
+    plans = [source.group_batches('key', max_rows=3, flush_interval=.1),
+             source.register_documents(request='request', output='document', library=library, batch_size=3)]
+    assert [type(ds._plan.operations[-1]) for ds in plans] == [StreamGroupBatchesOp, RegisterDocumentsBatchOp]
+    for ds in plans:
+        operation = ds._plan.operations[-1]
+        assert isinstance(operation, MapBatchesOp) and operation.batch_size == 3
+        assert operation.batch_format == 'rows' and operation.batch_semantics == 'batch_dependent'
+        assert operation_facts(operation)['kind'] == 'map_batches'
+    assert not (tmp_path / 'index.sqlite').exists() and not (tmp_path / 'objects').exists()
+
+
+def test_checked_grouping_preserves_original_shape_and_common_batch_contract(tmp_path, monkeypatch):
+    from demiflow.forge.flow_check import FlowChecker
+    from demiflow.forge.platform import discover_catalog
+    from demiflow.forge.runs.manager import DEFAULT_LIMITS
+    path = tmp_path / 'grouping_program.py'
+    path.write_text('from demiflow import data\ndef run():\n'
+        "    return data.from_items([{'key':'a','id':1},{'key':'a','id':2}]).group_batches("
+        "'key',max_rows=2,flush_interval=.1,chunk_bytes=4096,buffer_bytes=8192)"
+        ".take_all(max_rows=2,max_bytes=65536)\n")
+    report = FlowChecker(tmp_path, discover_catalog(['demiflow.data']), {}, []).inspect(path.name + ':run', {})
+    assert report['status'] == 'checked', report['diagnostics']
+    node = next(item for item in report['nodes'] if item['kind'] == 'group_batches')
+    assert node['capability_fact']['kind'] == 'map_batches'
+    spec = importlib.util.spec_from_file_location('grouping_program', path)
+    program = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, program)
+    spec.loader.exec_module(program)
+    checked = CheckedExecution(**{key: report[key] for key in ('nodes', 'edges', 'actions', 'operators')},
+        source_root=tmp_path, limits=DEFAULT_LIMITS, record=lambda *args: None, check_stop=lambda: None)
+    with RunContext.start(tmp_path / 'run', limits={'max_row_bytes': 8192, 'max_batch_bytes': 65536},
+            execution=ExecutionConfig(worker_mode='thread', resource_root=tmp_path)), checked.bind_context():
+        groups = program.run()
+    assert groups == [{'key': 'a', 'items': [{'key': 'a', 'id': 1}, {'key': 'a', 'id': 2}]}]

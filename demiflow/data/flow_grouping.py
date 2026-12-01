@@ -39,8 +39,10 @@ def analyze_grouping(arguments, *, inputs, callables, resources):
     if not timed:
         grouped.update(group_index=field(scalar('int')),group_last=field(scalar('bool')))
     else:
-        result.update(kind='batch_map',native={'contract':'demiflow.stream_group_batches',
+        result.update(kind='map_batches',native={'contract':'demiflow.stream_group_batches',
             'arguments':{name:a[name] for name in ('on','output','chunk_bytes','max_groups','buffer_bytes')}},
-            stream_arguments={'max_batch':a['max_rows'],'flush_interval':a['flush_interval'],
-                'concurrency':1,'queue_depth':1,'catch':[],'label':'group_batches','hard_timeout':None})
+            stream_arguments={'batch_size':a['max_rows'],'batch_format':'rows','zero_copy_batch':False,
+                'batch_semantics':'batch_dependent','request_policy':None,'flush_interval':a['flush_interval'],
+                'concurrency':1,'node_concurrency':None,'concurrency_group':None,
+                'queue_depth':1,'catch':[],'label':'group_batches','hard_timeout':None})
     return result

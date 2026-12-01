@@ -69,10 +69,10 @@ def test_kind_table_preserved():
 
 
 def test_native_specializations_preserved():
-    # Real data.plan subclasses of AsyncMapOp/BatchMapOp keep their stream kind.
-    assert operation_capability(ops.EmbeddingMapOp(_spec()))["kind"] == "batch_map"
-    assert operation_capability(ops.DeduplicateOp(_spec()))["kind"] == "async_map"
-    assert operation_capability(ops.StreamGroupBatchesOp(_spec()))["kind"] == "batch_map"
+    # Trusted domain declarations keep their common row/batch capability.
+    assert operation_capability(ops.EmbeddingMapOp(_spec()))["kind"] == "map_batches"
+    assert operation_capability(ops.DeduplicateOp(_spec()))["kind"] == "map"
+    assert operation_capability(ops.StreamGroupBatchesOp(_spec()))["kind"] == "map_batches"
 
 
 def test_third_party_subclass_rejected():

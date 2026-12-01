@@ -342,7 +342,7 @@ class EmbeddingMapOp(MapBatchesOp):
 
 
 @dataclass(frozen=True)
-class StreamGroupBatchesOp(BatchMapOp):
+class StreamGroupBatchesOp(MapBatchesOp):
     on: Tuple[str, ...] = ()
     output: str = 'items'
     chunk_bytes: int = 32 * 1024**2
@@ -658,7 +658,7 @@ class RegisterDocumentsOp(MapOp):
 
 
 @dataclass(frozen=True)
-class RegisterDocumentsBatchOp(BatchMapOp):
+class RegisterDocumentsBatchOp(MapBatchesOp):
     request: str = ''
     output: str = ''
 
