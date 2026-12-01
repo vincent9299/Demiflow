@@ -29,8 +29,8 @@ def physical(graph, policy, bounds):
                                      hosts=(_host(),), constants_ref=_constants())
 
 
-@pytest.mark.parametrize('memory,row,batch', [(192,8,32),(256,16,32),(80,8,20)])
-def test_fixed_payloads_and_terminal_metadata_fit_the_same_stream_group(memory,row,batch):
+@pytest.mark.parametrize('memory,row,batch,groups', [(192,8,32,2),(256,16,32,1),(80,8,20,2)])
+def test_original_payload_bounds_and_measured_terminal_stay_within_each_admitted_phase(memory,row,batch,groups):
     policy,bounds=resolve_runtime_policy({}, {'memory_bytes':memory*1024,
         'max_row_bytes':row*1024,'max_batch_bytes':batch*1024}, provider='local')
     action=request(data.from_items([{'value':1}]))
@@ -38,13 +38,21 @@ def test_fixed_payloads_and_terminal_metadata_fit_the_same_stream_group(memory,r
     selected = physical(graph, policy, bounds)
     assert selected.bounds == bounds
     control=min(bounds.max_control_bytes,bounds.max_resident_bytes//8)
-    assert len(selected.residency.simultaneous_groups) == 1
-    assert sum(s.profile.requests['memory_bytes'] for s in selected.stages) <= memory*1024-control
+    assert len(selected.residency.simultaneous_groups) == groups
+    by_id = {stage.stage_id: stage for stage in selected.stages}
+    for group in selected.residency.simultaneous_groups:
+        assert sum(by_id[key].profile.requests['memory_bytes'] for key in group) <= memory*1024-control
+    assert selected.bounds.max_row_bytes == row*1024
+    assert selected.bounds.max_batch_bytes == batch*1024
     terminal=next(n.kernel for n in graph.nodes if n.kind=='terminal')
     contract=terminal.configuration['terminal_memory']
-    assert contract['metadata_bytes']>=3072
-    assert contract['payload_bytes']>=bounds.max_batch_bytes+bounds.max_row_bytes
-    assert sum(contract.values())==terminal.profile.requests['memory_bytes']
+    from demiflow.execution.contracts.dataflow import TERMINAL_WORKSPACE, MIN_TERMINAL_WORKSPACE
+    # Current 12 owns one measured window for input, codec and forest metadata.
+    # Smaller original run ceilings may require phases; no window is inflated.
+    assert set(contract) == {'schema', 'resident_bytes'}
+    assert contract['schema'] == TERMINAL_WORKSPACE
+    assert MIN_TERMINAL_WORKSPACE <= contract['resident_bytes'] <= memory*1024-control
+    assert contract['resident_bytes'] == terminal.profile.requests['memory_bytes']
 
 
 def test_finite_boundary_does_not_charge_all_phases_or_activate_generator():
@@ -89,8 +97,11 @@ def test_optional_codec_slack_preserves_placeable_multi_host_group():
         'max_row_bytes': 8192, 'max_batch_bytes': 24576}, provider='local')
     graph = lower_action(request(data.from_items([{'n': 1}]).map(lambda row: row)), bounds=bounds).graph
     snapshots = tuple(SourceSnapshot(occ, 'items', {}, True, 'seek', None) for occ in graph.sources)
+    # One host fits one actual current kernel; neither fits the complete group.
+    # The old 64KiB fixture is below the current terminal's declared minimum.
+    per_host = max(node.kernel.profile.requests['memory_bytes'] for node in graph.nodes)
     hosts = tuple(replace(_host(name), logical_resources={'cpu_millis': 16000,
-        'memory_bytes': 65536, 'gpu': 0}) for name in ('first', 'second'))
+        'memory_bytes': per_host, 'gpu': 0}) for name in ('first', 'second'))
     selected = compile_physical_dataflow(graph, snapshots, (), policy=policy, bounds=bounds,
                                          hosts=hosts, constants_ref=_constants())
     scheduler = DataflowScheduler(selected, resources=SimpleNamespace(), hosts=hosts)
@@ -98,3 +109,5 @@ def test_optional_codec_slack_preserves_placeable_multi_host_group():
     placed = scheduler._place_demands([(stage.stage_id, stage.profile, stage.stage_id, stage.resident_bytes)
                                       for stage in selected.stages])
     assert set(placed.values()) == {'first', 'second'}
+    assert max(stage.profile.requests['memory_bytes'] for stage in selected.stages) <= per_host
+    assert sum(stage.profile.requests['memory_bytes'] for stage in selected.stages) > per_host
