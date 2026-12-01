@@ -103,8 +103,7 @@ class Counter:
 
 def test_plain_instance_auto_state_and_prepend_public_composition(tmp_path):
     with RunContext.start(tmp_path / 'run'):
-        ds = data.from_items([{'id': 1}, {'id': 2}]).prepend(
-            data.from_items([{'id': 0}]), max_rows=1).map(Counter(), concurrency=1)
+        ds = (data.from_items([{'id': 0}])).union(data.from_items([{'id': 1}, {'id': 2}]), ordered=True).map(Counter(), concurrency=1)
         assert ds.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3) == [dict(id=i, count=i+1) for i in range(3)]
 
 
@@ -131,8 +130,7 @@ def test_auto_json_state_restores_with_committed_prepend_frontier(tmp_path, monk
     from demiflow.execution.checkpoint import commit
     from demiflow.execution.journal.run_journal import RunJournal
     def build():
-        return data.from_items([{'id': i} for i in range(1, 9)]).prepend(
-            data.from_items([{'id': 0}]), max_rows=1).map(Counter(), concurrency=1).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
+        return (data.from_items([{'id': 0}])).union(data.from_items([{'id': i} for i in range(1, 9)]), ordered=True).map(Counter(), concurrency=1).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     def crash(name, commit_id):
         fact = RunJournal(tmp_path / 'run').execution_commit(commit_id)
         if name == 'after_acked' and fact['intent']['sinks'] == ['materialize']:

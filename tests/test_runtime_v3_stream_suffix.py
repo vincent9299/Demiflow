@@ -149,7 +149,7 @@ def test_nonfinal_live_checkpoint_cannot_recreate_retired_attempt(tmp_path, monk
     assert events.read_text() == before
 
 
-def test_shared_prepend_has_four_real_workers_one_source_and_original_ports(tmp_path, monkeypatch):
+def test_shared_ordered_union_keeps_one_source_and_original_ports(tmp_path, monkeypatch):
     plans, allocations = _capture(monkeypatch)
     seen = tmp_path/'reads'
     def once(row):
@@ -157,14 +157,14 @@ def test_shared_prepend_has_four_real_workers_one_source_and_original_ports(tmp_
         return row
     with RunContext.start(tmp_path/'run',limits={'checkpoint_rows':2,'timeout_s':15}), data.local_execution(workers=4):
         source = data.from_items([{'n':n} for n in range(1,5)]).map(once)
-        assert source.prepend(source.limit(3),max_rows=3).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n':n} for n in (1,2,3,1,2,3,4)]
+        assert (source.limit(3)).union(source, ordered=True).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n':n} for n in (1,2,3,1,2,3,4)]
     graph, physical = plans[0]
-    assert len(physical.stages) == len(allocations) == 4
+    assert len(allocations) == sum(len(stage.partitions) for stage in physical.stages)
     assert seen.read_text().splitlines() == ['1','2','3','4']
-    prepend = next(n for n in graph.nodes if n.kernel.kind == 'StreamPrependOp')
+    prepend = next(n for n in graph.nodes if n.kernel.kind == 'union')
     stage = next(s for s in physical.stages if prepend.occurrence_id in s.occurrences)
-    assert len(stage.occurrences) == 2
-    assert {e.input_port for e in graph.edges if e.consumer == prepend.occurrence_id} == {'main','prefix'}
+    assert len(stage.occurrences) == 1  # Keep the original multiport input admission.
+    assert {e.input_port for e in graph.edges if e.consumer == prepend.occurrence_id} == {'0','1'}
     assert any(e.mode == 'finite_sealed' for e in physical.exchanges)
     assert all(e.mode != 'durable_incremental' for e in physical.exchanges)
     _check_profiles(graph, physical)

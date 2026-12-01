@@ -1062,8 +1062,6 @@ class FlowChecker:
                 self.fail("FL-04", "predict requires a model selection", node, module)
             model_dependencies.add(selection.value["fit_node"])
         runtime_values.update(model_dependencies)
-        if kind == 'prepend' and (len(inputs)!=2 or inputs[1].stream):
-            self.fail('FL-08','Prepend prefix must be a finite synchronous Dataset without actors',node,module)
         stream = sem["execution"] == "stream" or any(ds.stream for ds in inputs)
         resource_declaration = None
         native_options = values.get('backend_options')

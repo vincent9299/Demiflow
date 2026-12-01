@@ -61,7 +61,7 @@ def _recipe_actor_relation(request, *, bounds):
     from demiflow.data.plan import CallableSpec
     from demiflow.data.sources import KeyedSource, UnionSource
     from demiflow.execution.contracts.dataflow import NativeOperation
-    from demiflow.planning.dataflow_compile import expand_relational_inputs, expand_operation_inputs, _hash
+    from demiflow.planning.dataflow_compile import expand_relational_inputs, _hash
     from demiflow.execution.operator_bindings.dataflow_model_factory import native_model_declaration
     if request.kind == 'take' and request.arguments.get('limit') == 0:
         from demiflow.planning.dataflow_compile import _lower_request
@@ -121,8 +121,6 @@ def _recipe_actor_relation(request, *, bounds):
             if isinstance(operation, NativeOperation):
                 spec = operation.factory
             occurrence = add(spec)
-            for item in expand_operation_inputs(operation, path=path, bounds=bounds):
-                chain(item.source, item.plan, item.path)
             operations[key] = occurrence
         return occurrence
     chain(request.source, request.plan, ())
@@ -406,7 +404,7 @@ def operation_identity(operation):
                                "hard_timeout": operation.hard_timeout, "request_policy": operation.request_policy}}
     from demiflow.execution.seal.plan_facts import operation_facts
     specialized = type(operation) in {ops.EmbeddingMapOp, ops.VectorSearchOp,
-        ops.StreamGroupBatchesOp, ops.DeduplicateOp, ops.StreamPrependOp}
+        ops.StreamGroupBatchesOp, ops.DeduplicateOp}
     try:
         fact = operation_facts(operation)
     except (RuntimeError, ValueError, TypeError):

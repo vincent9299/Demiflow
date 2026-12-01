@@ -904,36 +904,6 @@ class Dataset:
         return self.map_async(LanceLookup(source, on, columns, output, max_matches, max_bytes),
             concurrency=1, queue_depth=1, label='lookup_'+output, node_concurrency=node_concurrency, concurrency_group=concurrency_group)
 
-    @_flow_api('prepend', datasets=('self','other'), execution='stream',
-               normalize=_flow_grouping.normalize_prepend, analyze=_flow_grouping.analyze_prepend)
-    def prepend(self, other, *, max_rows, max_row_bytes=1024**2):
-        """Inject a finite synchronous Dataset into this point of a live stream.
-
-        The prefix is read one row at a time on a reader thread, with downstream
-        backpressure. It must contain no streaming actors or external requests.
-        This is useful for pending rows from fixed checkpoints; no upstream live
-        stage is materialized or restarted. Bounds cover returned Python rows,
-        not allocations inside the source reader (configure its scan budgets).
-        """
-        from .plan import StreamPrependOp
-        if not isinstance(other, Dataset) or other._stages or any(
-                is_stream_operation(op) for op in other._plan.operations):
-            raise ValueError('prepend requires a finite synchronous Dataset without actors')
-        if type(max_rows) is not int or not 0 <= max_rows <= 10000000:
-            raise ValueError('prepend max_rows must be 0..10000000')
-        if type(max_row_bytes) is not int or not 1 <= max_row_bytes <= 64*1024**2:
-            raise ValueError('Invalid prepend max_row_bytes')
-        node = self.map_async(lambda row: row, concurrency=1, queue_depth=1, label='prepend')
-        op = node._plan.operations[-1]
-        from ..planning.dataflow_declaration import validate_native_operation
-        validate_native_operation("prepend",
-            configuration={"max_rows": max_rows, "max_row_bytes": max_row_bytes},
-            bindings={})
-        return Dataset(self._source, self._plan.append(StreamPrependOp(**vars(op),
-            source_dataset=other, max_rows=max_rows, max_row_bytes=max_row_bytes)),
-            self._executor, self._stages)
-
-
     @_flow_api("run", datasets=("self",), execution="action")
     def run(self, *, on_progress=None, on_drain=None, log_every: int = 0,
             cancellation=None, stall_timeout: float | None = None, stop_file=None):

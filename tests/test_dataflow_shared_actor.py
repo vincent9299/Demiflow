@@ -478,9 +478,9 @@ def test_passive_actor_relation_matches_multi_input_occurrences(tmp_path, monkey
         if shape == 'union':
             ds = base.map(first).union(base.map(second))
         else:
-            ds = base.map(first).prepend(data.from_items([{'id': 1}]).map(second), max_rows=1).map(first)
+            ds = (data.from_items([{'id': 1}]).map(second)).union(base.map(first), ordered=True).map(first)
         return ActionRequest(kind='take_all', source=ds._source, plan=ds._plan,
-            arguments={}, sink=None, programs=(), provider='local', action=action)
+            arguments={'max_rows': 4, 'max_bytes': 65536}, sink=None, programs=(), provider='local', action=action)
     _, bounds = resolve_runtime_policy({}, {}, provider='local')
     graph = lower_action(request(True), bounds=bounds).graph
     import demiflow.execution.sources.materialized_input as schema

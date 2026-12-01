@@ -19,13 +19,15 @@ def _capture(monkeypatch):
 
 def test_repeated_real_failure_releases_driver_sockets_with_tracebacks_alive(tmp_path,monkeypatch):
     executions=_capture(monkeypatch);errors=[]
+    def fail(row):
+        raise RuntimeError('original callback failure')
     for number in range(3):
         try:
             with RunContext.start(tmp_path/str(number)),data.local_execution():
-                data.from_items([{'id':3}]).prepend(data.from_items([{'id':1},{'id':2}]),max_rows=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
+                (data.from_items([{'id':1},{'id':2}]).map(fail)).union(data.from_items([{'id':3}]), ordered=True).take_all(max_rows=1_000_000, max_bytes=1024**3)
         except Exception as exc:
-            assert 'max_rows' in str(exc);errors.append(exc)
-        else:pytest.fail('oversized prefix was accepted')
+            assert 'original callback failure' in str(exc);errors.append(exc)
+        else:pytest.fail('callback failure was swallowed')
         connector=executions[-1].services.resources.provider._control
         assert connector.driver_socks=={}
         assert connector._pending=={} and connector._staged=={}

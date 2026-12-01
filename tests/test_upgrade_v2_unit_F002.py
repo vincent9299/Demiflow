@@ -141,14 +141,13 @@ def test_group_batches_admitted_with_domain():
     assert {"on", "output", "chunk_bytes", "max_groups", "buffer_bytes"} <= set(fact["native"]["arguments"])
 
 
-def test_prepend_admitted_with_bounded_source_identity():
-    ds = data.from_items([{"id": "a"}]).prepend(data.from_items([{"id": "z"}]), max_rows=10)
-    op = ds._plan.operations[-1]
-    assert type(op) is ops.StreamPrependOp
-    fact = operation_facts(op)
+def test_ordered_union_has_passive_source_identity_and_all_inputs():
+    from demiflow.execution.seal.plan_facts import source_facts
+    ds = data.from_items([{"id": "z"}]).union(data.from_items([{"id": "a"}]), ordered=True)
+    fact = source_facts(ds._source)
     document(fact)
-    assert fact["native"]["contract"] == "demiflow.stream_prepend"
-    assert {"max_rows", "max_row_bytes", "source"} <= set(fact["native"]["arguments"])
+    assert fact['kind'] == 'union' and fact['arguments']['ordered'] is True
+    assert len(ds._source.inputs) == 2 and not ds._plan.operations
 
 
 def test_embedding_admitted_with_domain():

@@ -15,11 +15,11 @@ from test_forge_native_values import catalog,fixture
         {'x':2,'items':[{'x':2}],'group_index':0,'group_last':True}]),
     ("rows.group_batches('x', max_rows=2, flush_interval=.04)",[
         {'x':1,'items':[{'x':1}]},{'x':2,'items':[{'x':2}]}]),
-    ("rows.prepend(rows.limit(1), max_rows=1)",[{'x':1},{'x':1},{'x':2}]),
+    ("rows.limit(1).union(rows, ordered=True)",[{'x':1},{'x':1},{'x':2}]),
 ])
 def test_group_and_prefix_checked_actual_receipt(tmp_path,catalog,expression,expected):
     path,report,args=fixture(tmp_path,catalog,body=
-        f'    return {expression}.write_lance(target, mode="create", return_receipt=True)\n')
+        f'    return {expression}.write(target, mode="create").run()\n')
     assert report['status']=='checked',report['diagnostics']
     spec=importlib.util.spec_from_file_location('flows.values',path)
     module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
@@ -31,26 +31,26 @@ def test_group_and_prefix_checked_actual_receipt(tmp_path,catalog,expression,exp
     with RunContext.start(tmp_path/'run') as run,data.local_execution(workers=8),checked.bind_context():
         receipt=module.run(**args)
         assert run.journal.execution_commits(report['actions'][0])[-1]['status']=='acked'
-    assert lance.dataset(receipt.uri).to_table().to_pylist()==expected
+    assert lance.dataset(str(args['target'].uri)).to_table().to_pylist()==expected
     assert observations
 
 
 @pytest.mark.parametrize('expression',[
     "rows.group_batches('missing')", "rows.group_batches('x', output='x')",
     "rows.group_batches('x', flush_interval=0)","rows.group_batches('x',max_rows=0)",
-    "rows.prepend(rows.limit(1),max_rows=-1)",
-    "rows.prepend(rows.rename_columns({'x':'different'}),max_rows=1)",
+    "rows.limit(1).union(rows, ordered=1)",
+    "rows.rename_columns({'x':'different'}).union(rows, ordered=True)",
 ])
 def test_invalid_group_and_prefix_are_rejected_without_execution(tmp_path,catalog,expression):
     _,report,_=fixture(tmp_path,catalog,body=
-        f'    return {expression}.write_lance(target, mode="create", return_receipt=True)\n')
+        f'    return {expression}.write(target, mode="create").run()\n')
     assert report['status']!='checked'
     assert not (tmp_path/'output.lance').exists()
 
 
 def test_prepend_actual_prefix_is_recursively_checked(tmp_path,catalog):
     path,report,args=fixture(tmp_path,catalog,body=
-        '    return rows.prepend(rows.limit(1), max_rows=2).write_lance(target, mode="create", return_receipt=True)\n')
+        '    return rows.limit(1).union(rows, ordered=True).write(target, mode="create").run()\n')
     assert report['status']=='checked',report['diagnostics']
     # Runtime wiring changes the prefix only; main, declared bounds and sink
     # remain identical. This must fail before publishing the target.

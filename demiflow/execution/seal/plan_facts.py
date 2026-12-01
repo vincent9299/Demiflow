@@ -333,12 +333,6 @@ def _specialization_domain(operation):
     if type(operation) is ops.EmbeddingMapOp:
         from demiflow.embeddings.flow_contract import embedding_facts
         return embedding_facts(operation)
-    if type(operation) is ops.StreamPrependOp:
-        from demiflow.execution.seal.program_identity import plan_identity
-        other = operation.source_dataset
-        return {'contract': 'demiflow.stream_prepend',
-                'arguments': dict(max_rows=operation.max_rows, max_row_bytes=operation.max_row_bytes,
-                                  source=plan_identity('input', other._source, other._plan))}
     return None
 
 

@@ -44,8 +44,7 @@ def test_append_preserves_fixed_history_and_requires_explicit_original_cas(tmp_p
 def test_prepend_injects_pending_at_boundary_even_when_upstream_empty(tmp_path):
     seen = str(tmp_path / 'pending-seen.jsonl')
     upstream = str(tmp_path / 'upstream-seen.jsonl')
-    source = (data.from_items([]).map_async(lambda r: emit(upstream, 'row', row=r) or r)
-        .prepend(data.from_items([{'id': 'pending', 'value': 'saved'}]), max_rows=1)
+    source = ((data.from_items([{'id': 'pending', 'value': 'saved'}])).union(data.from_items([]).map_async(lambda r: emit(upstream, 'row', row=r) or r), ordered=True)
         .map(lambda r: emit(seen, 'seen', value=r['id']) or r))
     write(source, tmp_path / 'out.lance').run()
     assert events(upstream) == [] and [e['value'] for e in events(seen)] == ['pending']
@@ -65,27 +64,24 @@ def test_prepend_streams_without_waiting_for_upstream(tmp_path, monkeypatch, res
         emit(seen, 'seen', value=row['id'])
         released.touch()
         return row
-    source = (data.from_items([{'id': 'new', 'value': 'x'}]).map_async(wait)
-        .prepend(data.from_items([{'id': 'old', 'value': 'y'}]), max_rows=1).map(consume))
+    source = ((data.from_items([{'id': 'old', 'value': 'y'}])).union(data.from_items([{'id': 'new', 'value': 'x'}]).map_async(wait), ordered=True).map(consume))
     def execute():
         write(source, tmp_path / 'out.lance').run()
     if restart_after_prefix:
-        from demiflow.execution.checkpoint import commit
-        from demiflow.execution.journal.run_journal import RunJournal
-        def stop_after_prefix(name, commit_id):
-            if name == 'after_acked':
-                fact = RunJournal(tmp_path / 'run').execution_commit(commit_id)
-                if fact['sequence'] == 2 and fact['intent']['sinks'] == ['run']:
-                    # Prefix source and prepend have each saved their original
-                    # whole frontier; the downstream callback is still parked.
-                    assert not released.exists()
-                    raise RuntimeError('prefix frontier acknowledged')
-        monkeypatch.setattr(commit, 'fault_point', stop_after_prefix)
+        from demiflow.execution.action_driver.dataflow import DataflowExecution
+        finish = DataflowExecution._finish_publication
+        def stop_after_prefix(execution, image):
+            if image.completed_work and not image.cut.final and not released.exists():
+                # The original prefix producer has ACKed its whole output;
+                # the live consumer cohort has not started business yet.
+                raise RuntimeError('prefix frontier acknowledged')
+            return finish(execution, image)
+        monkeypatch.setattr(DataflowExecution, '_finish_publication', stop_after_prefix)
         with pytest.raises(RuntimeError, match='prefix frontier acknowledged'):
             with RunContext.start(tmp_path / 'run') as run:
                 reference = run.ref
                 execute()
-        monkeypatch.setattr(commit, 'fault_point', lambda *args: None)
+        monkeypatch.setattr(DataflowExecution, '_finish_publication', finish)
         with RunContext.resume(reference):
             execute()
     else:
@@ -93,14 +89,11 @@ def test_prepend_streams_without_waiting_for_upstream(tmp_path, monkeypatch, res
     assert [e['value'] for e in events(seen)] == ['old', 'new']
 
 
-@pytest.mark.parametrize('rows,bounds,error', [
-    ([{'id': 'a'}], {'max_rows': 0}, 'max_rows'),
-    ([{'id': 'a', 'payload': 'x'*1000}], {'max_rows': 1, 'max_row_bytes': 512}, 'max_row_bytes'),
-])
-def test_prepend_bounds(rows, bounds, error):
-    with pytest.raises(DataflowError, match=error) as failure:
-        data.from_items([]).prepend(data.from_items(rows), **bounds).run()
-    assert failure.value.code == 'BUDGET_EXCEEDED'
+@pytest.mark.parametrize('bounds', [{'max_rows': 1}, {'max_row_bytes': 512}])
+def test_ordered_union_has_no_private_prefix_budget(bounds):
+    # These retired per-prefix options do not masquerade as generic run bounds.
+    with pytest.raises(TypeError, match='unexpected keyword'):
+        data.from_items([{'id': 'a'}]).union(data.from_items([]), ordered=True, **bounds)
 
 
 def test_selected_write_preserves_unsaved_rows_without_private_target_row_quota(tmp_path):

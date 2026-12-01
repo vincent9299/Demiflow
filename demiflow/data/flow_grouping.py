@@ -1,7 +1,7 @@
-"""Passive group/prefix declarations for the existing Dataset operations."""
+"""Passive group declarations for the existing Dataset operations."""
 import copy
 import math
-from .flow_contract import field, scalar, require_fields, transfer_fields
+from .flow_contract import field, scalar, require_fields
 
 
 def normalize_grouping(arguments):
@@ -44,21 +44,3 @@ def analyze_grouping(arguments, *, inputs, callables, resources):
             stream_arguments={'max_batch':a['max_rows'],'flush_interval':a['flush_interval'],
                 'concurrency':1,'queue_depth':1,'catch':[],'label':'group_batches','hard_timeout':None})
     return result
-
-
-def normalize_prepend(arguments):
-    values=dict(arguments)
-    for name,lower,upper in [('max_rows',0,10000000),('max_row_bytes',1,64*1024**2)]:
-        if type(values[name]) is not int or not lower<=values[name]<=upper:
-            raise ValueError('Invalid prepend bound: '+name)
-    return values
-
-
-def analyze_prepend(arguments, *, inputs, callables, resources):
-    schema=transfer_fields('union',inputs[0],{},other=inputs[1])
-    return {'fields':schema,'driver':'stream','input_driver':'either','kind':'async_map',
-        'cardinality':'zero_or_more','order':'prefix_then_main',
-        'native':{'contract':'demiflow.stream_prepend',
-            'arguments':{name:arguments[name] for name in ('max_rows','max_row_bytes')}},
-        'stream_arguments':{'concurrency':1,'queue_depth':1,'execution':'inline',
-            'catch':[],'label':'prepend','hard_timeout':None}}

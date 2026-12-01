@@ -9,7 +9,7 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 @pytest.mark.parametrize('main,prefix', [([{'n':3}],[{'n':1},{'n':2}]),([],[]),([],[{'n':1}]),([{'n':3}],[])])
 def test_prepend_exact_order_including_empty_ports(tmp_path,main,prefix):
     with RunContext.start(tmp_path/'run'),data.local_execution():
-        assert data.from_items(main).prepend(data.from_items(prefix),max_rows=2).take_all(max_rows=1_000_000, max_bytes=1024**3)==prefix+main
+        assert (data.from_items(prefix)).union(data.from_items(main), ordered=True).take_all(max_rows=1_000_000, max_bytes=1024**3)==prefix+main
 
 
 def test_prefix_reaches_downstream_before_live_main_can_start(tmp_path):
@@ -27,16 +27,21 @@ def test_prefix_reaches_downstream_before_live_main_can_start(tmp_path):
         if row['n']==1: ready.write_text('seen')
         return row
     with RunContext.start(tmp_path/'run'),data.local_execution():
-        result=data.from_iter(main).prepend(data.from_items([{'n':1},{'n':2}]),max_rows=2).map(observed).take(3)
+        result=(data.from_items([{'n':1},{'n':2}])).union(data.from_iter(main), ordered=True).map(observed).take(3)
         assert result==[{'n':1},{'n':2},{'n':3}]
         assert 1<=len(reads.read_text().splitlines())<500
 
 
-def test_prepend_bound_rejects_without_any_result_commit(tmp_path):
-    with pytest.raises(DataflowError,match='max_rows'):
-        with RunContext.start(tmp_path/'run') as run,data.local_execution():
-            data.from_items([{'n':3}]).prepend(data.from_items([{'n':1},{'n':2}]),max_rows=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
-    assert not run.journal.execution_action('action-1')['result']
+def test_retired_prefix_entry_is_absent_before_execution(tmp_path):
+    from demiflow.data.dataset import Dataset
+    from demiflow.data import plan
+    from demiflow.planning.dataflow_declaration import validate_native_operation
+    from demiflow.planning.dataflow_registry import operator_registry
+    assert not hasattr(Dataset, 'prepend') and not hasattr(plan, 'StreamPrependOp')
+    assert 'StreamPrependOp' not in operator_registry()
+    for name in ('prepend', 'stream_prepend'):
+        with pytest.raises(DataflowError, match='unknown native operation'):
+            validate_native_operation(name, configuration={}, bindings={})
 
 
 @pytest.mark.parametrize('shared',[False,True])
@@ -63,12 +68,12 @@ with scope as run,data.local_execution():
             facts=run.journal.execution_commits('action-1')
             fact=next(f for f in facts if f['commit_id']==commit_id)
             carrier=StateArtifacts(run).read(fact['prepared']['state']['dataflow-cut-v3'])
-            if carrier['cut']['final']: return
+            if carrier['image']['payload']['cut']['final']: return
             (root/'checkpoint.json').write_text(json.dumps({'commit':commit_id,'fence':run.fence}))
             os._exit(78)
         commit.fault_point=boundary
     base=data.from_items([{'n':n} for n in range(1,15)])
-    ds=base.prepend(base.limit(3),max_rows=3) if shared else data.from_items([{'n':n} for n in range(3,15)]).prepend(data.from_items([{'n':1},{'n':2}]),max_rows=2)
+    ds=base.limit(3).union(base, ordered=True) if shared else data.from_items([{'n':1},{'n':2}]).union(data.from_items([{'n':n} for n in range(3,15)]), ordered=True)
     rows=ds.take_all(max_rows=128, max_bytes=65536)
     (root/'result.json').write_text(json.dumps({'rows':rows,'attempt':run.attempt,'fence':run.fence,'commits':run.journal.execution_commits('action-1')}))
 '''
@@ -108,7 +113,7 @@ def test_prepend_cancel_after_prefix_reaches_downstream(tmp_path):
             thread=threading.Thread(target=cancel);thread.start()
             try:
                 with pytest.raises(Exception,match='[Cc]ancel'):
-                    data.from_iter(endless).prepend(data.from_items([{'n':1},{'n':2}]),max_rows=2).map(observe).take_all(max_rows=1_000_000, max_bytes=1024**3)
+                    (data.from_items([{'n':1},{'n':2}])).union(data.from_iter(endless), ordered=True).map(observe).take_all(max_rows=1_000_000, max_bytes=1024**3)
             finally: thread.join(12)
             assert ready.exists() and not thread.is_alive()
             assert not run.journal.execution_action('action-1')['result']
@@ -121,6 +126,6 @@ def test_shared_source_prefix_runs_original_source_once(tmp_path):
         return row
     with RunContext.start(tmp_path/'run',limits={'checkpoint_rows':2,'timeout_s':15}),data.local_execution():
         shared=data.from_items([{'n':n} for n in range(1,5)]).map(record)
-        result=shared.prepend(shared.limit(3),max_rows=3).take_all(max_rows=1_000_000, max_bytes=1024**3)
+        result=(shared.limit(3)).union(shared, ordered=True).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert result==[{'n':n} for n in (1,2,3,1,2,3,4)]
     assert seen.read_text().splitlines()==['1','2','3','4']

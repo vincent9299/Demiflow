@@ -234,7 +234,7 @@ def _lowering(symbol: str):
 
 
 def _input_port(name: str, kind: str) -> InputPort:
-    finite = kind in _FINITE_COMPLETE_KINDS or name in {"left", "right", "prefix"}
+    finite = kind in _FINITE_COMPLETE_KINDS or name in {"left", "right"}
     ordering = "global" if kind in _ORDERING_KINDS else "none"
     return InputPort(
         name=name,
@@ -442,24 +442,6 @@ def expand_relational_inputs(
             PlanInputBinding(str(i), item.source, item.plan, path + (str(i),))
             for i, item in enumerate(source.inputs)
         )
-    return ()
-
-
-def expand_operation_inputs(
-    operation: LogicalOp, *, path: tuple[str, ...], bounds: Bounds
-) -> tuple[PlanInputBinding, ...]:
-    """Capture extra Dataset inputs (StreamPrependOp prefix) as explicit ports."""
-    if len(path) > bounds.max_depth:
-        raise _error("BUDGET_EXCEEDED", "operation input path exceeds depth budget")
-    if isinstance(operation, ops.StreamPrependOp):
-        dataset = operation.source_dataset
-        if dataset is None:
-            return ()
-        source = getattr(dataset, "_source", None)
-        plan = getattr(dataset, "_plan", None)
-        if not isinstance(source, SourcePlan) or not isinstance(plan, LogicalPlan):
-            raise _error("INVALID_CONTRACT", "prepend source must be a real Dataset")
-        return (PlanInputBinding("prefix", source, plan, path + ("prefix",)),)
     return ()
 
 
@@ -923,9 +905,6 @@ class _Capture:
                     action_program=ActionProgram(name="aggregates", kind="aggregate", value=operation.aggregates),
                     code_identity={"program_kind": "aggregate", "name": "aggregates"},
                 )))
-            for binding in expand_operation_inputs(operation, path=path, bounds=self.bounds):
-                child = self.capture_chain(binding.source, binding.plan, binding.path)
-                self._add_edge(child, "main", new_index, binding.port)
             self.alias_op[op_key] = new_index
             index = new_index
         return index
@@ -1224,7 +1203,7 @@ def validate_stream_plan(plan, *, source=None):
     which registered kernels can be composed.
     """
     from demiflow.data import plan as ops
-    from demiflow.planning.dataflow_compile import compile_kernel_spec, expand_relational_inputs, expand_operation_inputs
+    from demiflow.planning.dataflow_compile import compile_kernel_spec, expand_relational_inputs
     from demiflow.planning.dataflow_policy import resolve_runtime_policy
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     from demiflow.data.native_options import validate_stream_native_options
@@ -1250,7 +1229,6 @@ def validate_stream_plan(plan, *, source=None):
             if isinstance(operation, (ops.MapOp, ops.BoundMapOp)) and operation.stream_options is not None:
                 operation.stream_options.validate_callable(operation.callable)
             compile_kernel_spec(operation, program_ref=None, bounds=bounds)
-            children.extend(expand_operation_inputs(operation, path=path, bounds=bounds))
             if edges + len(children) > bounds.max_edges:
                 raise DataflowError('BUDGET_EXCEEDED', 'stream preflight exceeds edge budget')
         edges += len(children)
@@ -1274,7 +1252,5 @@ def iter_declared_operations(source, plan, *, bounds):
             raise DataflowError('BUDGET_EXCEEDED', 'Native declaration traversal exceeds graph bound')
         for operation in plan.operations:
             yield operation
-            pending.extend((binding.source, binding.plan) for binding in
-                expand_operation_inputs(operation, path=(), bounds=bounds))
         pending.extend((binding.source, binding.plan) for binding in
             expand_relational_inputs(source, path=(), bounds=bounds))

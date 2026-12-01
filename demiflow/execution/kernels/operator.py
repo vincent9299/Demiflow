@@ -646,7 +646,7 @@ class OperatorKernel:
         self._ports: dict[str, _SpoolPort] = {
             port.name: _SpoolPort(port.name, self._finite_services, self._segment_rows)
             for port in spec.inputs
-            if port.requirement == "finite_complete" or spec.kind in ("union", "StreamPrependOp")
+            if port.requirement == "finite_complete" or spec.kind == "union"
         }
         if spec.kind == 'RandomShuffleOp' and 'shuffle_order_version' in spec.configuration:
             from demiflow.execution.kernels.shuffle_order import shuffle_windows
@@ -1023,7 +1023,7 @@ class OperatorKernel:
     def cooperative_finish(self):
         from demiflow.execution.kernels.recovery_rows import hook_owner
         return (self._recovery_rows is not None or hook_owner(self) is not None
-                or bool(self._ports) and self._spec.kind not in {'union', 'StreamPrependOp'})
+                or bool(self._ports) and self._spec.kind != 'union')
 
     @property
     def recovery_waits_for_live_drain(self):
@@ -1137,7 +1137,7 @@ class OperatorKernel:
             check_stop=self._finite_services.check_stop)
 
     def accepts_finite_reference(self, port):
-        return (self._spec.kind not in {'union', 'StreamPrependOp'} and port in self._ports
+        return (self._spec.kind != 'union' and port in self._ports
                 and any(p.name == port and p.requirement == 'finite_complete' for p in self._spec.inputs))
 
     def adopt_finite_reference(self, port, entry):
@@ -1168,25 +1168,6 @@ class OperatorKernel:
             from demiflow.execution.kernels.relational import union_inputs
             yield from self._emit(preserve_block(
                 union_inputs((iter((record,)),), spec=self._spec, services=self._services), None))
-            return
-        if kind == 'StreamPrependOp':
-            if port == 'prefix':
-                if self._ports[port].count >= self._spec.configuration['max_rows']:
-                    raise _err('BUDGET_EXCEEDED', 'prepend exceeds max_rows')
-                if record.encoded_bytes > self._spec.configuration['max_row_bytes']:
-                    raise _err('BUDGET_EXCEEDED', 'prepend exceeds max_row_bytes')
-                self._ports[port].push(record)
-                return
-            if port != 'main':
-                raise _err('INVALID_CONTRACT', 'prepend has only prefix and main inputs')
-            if not self._ports['prefix'].eoi:
-                # Shared source branches must progress to the prefix's EOI.
-                # Persist in the existing bounded port before returning an ACK;
-                # its original snapshot restores this exact un-emitted prefix.
-                self._ports['main'].push(record)
-                self._ports['main']._flush()
-                return
-            yield from self._emit(iter((record,)))
             return
         if port in self._ports:
             self._ports[port].push(record)
@@ -1426,17 +1407,6 @@ class OperatorKernel:
             if port not in self._ports:
                 raise _err('INVALID_CONTRACT', 'Union finish names an unknown input port')
             self._ports[port].finish()
-            return
-        if kind == 'StreamPrependOp':
-            if port == 'prefix':
-                if self._ports[port].eoi:
-                    return
-                self._ports[port].finish()
-                yield from self._emit(self._ports[port].records())
-                yield from self._emit(self._ports['main'].records())
-                self._ports['main'].release()
-            elif port == 'main':
-                self._ports['main'].finish()
             return
         if port in self._ports:
             self._ports[port].finish()

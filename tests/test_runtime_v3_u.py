@@ -515,14 +515,14 @@ def test_u028(pack):
 
 
 # ---------------------------------------------------------------------------
-# U029 prepend
+# U029 ordered union
 # ---------------------------------------------------------------------------
 def test_u029():
     _bind()
-    result = _ds().prepend(_ds([{"x": 0}]), max_rows=10)
-    assert _op_names(result)[-1] == "StreamPrependOp"
-    assert RECORD.native_kinds() == ["prepend"]
-    assert RECORD.native[0].configuration["max_rows"] == 10
+    result = (_ds([{"x": 0}])).union(_ds(), ordered=True)
+    assert result._source.ordered is True
+    assert len(result._source.inputs) == 2
+    assert _op_names(result) == [] and RECORD.native_kinds() == []
 
 
 # ---------------------------------------------------------------------------

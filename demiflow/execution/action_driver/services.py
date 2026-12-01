@@ -107,7 +107,7 @@ def select_worker_mode(request, limits):
     execution = request.execution
     if execution.worker_mode_explicit:
         return execution.worker_mode
-    from demiflow.planning.dataflow_compile import expand_relational_inputs, expand_operation_inputs
+    from demiflow.planning.dataflow_compile import expand_relational_inputs
     from demiflow.data.plan import AsyncMapOp, MapOp, BoundMapOp
     from demiflow.planning.dataflow_policy import resolve_runtime_policy
     _, bounds = resolve_runtime_policy({}, limits, provider='local')
@@ -123,7 +123,5 @@ def select_worker_mode(request, limits):
             if (stream is not None and stream.execution == 'thread'
                     or isinstance(operation, AsyncMapOp) and operation.execution == 'thread'):
                 return 'thread'
-            pending.extend((b.source, b.plan, b.path) for b in
-                           expand_operation_inputs(operation, path=path, bounds=bounds))
         pending.extend((b.source, b.plan, b.path) for b in expand_relational_inputs(source, path=path, bounds=bounds))
     return execution.worker_mode or 'process'

@@ -189,10 +189,6 @@ class CheckedExecution:
         _equal(facts.get('resource_declaration'), node['capability_fact'].get('resource_declaration'),
                identity + '.resource_declaration')
         native = facts.get('native')
-        if type(op) is ops.StreamPrependOp:
-            # The second actual Dataset was recursively checked in plan(); its
-            # engine semantic hash is never independently rebuilt from the AST.
-            native = {**native, 'arguments': {k:v for k,v in native['arguments'].items() if k!='source'}}
         _equal(native, node['analysis'].get('native'), identity + '.native')
         expected = node['analysis'].get('stream_arguments', node['normalized_parameters'])
         for name, value in facts['arguments'].items():
@@ -260,13 +256,6 @@ class CheckedExecution:
                 if len(parents) != 1:
                     raise RuntimeContractError('Prediction requires one checked holdout')
                 op = replace(op, fit=self._checked_fit(op.fit, selection['fit_node'], depth+1))
-            elif type(op) is ops.StreamPrependOp:
-                if len(parents) != 2:
-                    raise RuntimeContractError('Prepend requires main and finite prefix ports')
-                other: PlanView = op.source_dataset
-                prefix_source, prefix_plan = self.plan(other._source,other._plan,parents[1],depth+1)
-                prefix = other.replace_plan(prefix_source, prefix_plan)
-                op = replace(op,source_dataset=prefix)
             elif len(parents) != 1:
                 raise RuntimeContractError('Unary native plan has invalid ports')
             changed.append(self._operation(op, node))

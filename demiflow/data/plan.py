@@ -373,14 +373,6 @@ class StreamGroupBatchesOp(BatchMapOp):
 
 
 @dataclass(frozen=True)
-class StreamPrependOp(AsyncMapOp):
-    """Read a finite synchronous Dataset at this node before its upstream rows."""
-    source_dataset: Any = None
-    max_rows: int = 100000
-    max_row_bytes: int = 1024**2
-
-
-@dataclass(frozen=True)
 class LimitOp(LogicalOp):
     limit: int
 

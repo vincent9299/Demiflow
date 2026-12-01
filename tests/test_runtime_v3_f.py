@@ -172,11 +172,6 @@ def _fake_expand_relational_inputs(source, *, path, bounds):
     return ()
 
 
-def _fake_expand_operation_inputs(operation, *, path, bounds):
-    STATE.operation_calls.append({"operation": operation, "path": path, "bounds": bounds})
-    return ()
-
-
 def _real_module_available(name):
     try:
         importlib.import_module(name)
@@ -220,7 +215,6 @@ def _install_fakes():
 
     comp = _make_module("demiflow.planning.dataflow_compile")
     comp.expand_relational_inputs = _fake_expand_relational_inputs
-    comp.expand_operation_inputs = _fake_expand_operation_inputs
 
 
 from demiflow.execution.contracts.dataflow_errors import DataflowError as _FakeDataflowError
@@ -245,7 +239,6 @@ def _reset_state(monkeypatch):
     if hasattr(driver, "resolve_runtime_policy"):
         monkeypatch.setattr(driver, "resolve_runtime_policy", _fake_resolve_runtime_policy)
     monkeypatch.setattr(compiler, "expand_relational_inputs", _fake_expand_relational_inputs)
-    monkeypatch.setattr(compiler, "expand_operation_inputs", _fake_expand_operation_inputs)
     STATE.reset()
     yield
 

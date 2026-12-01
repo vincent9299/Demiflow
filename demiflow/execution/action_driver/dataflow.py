@@ -1104,13 +1104,12 @@ class DataflowExecution:
                 restore_outputs=self._restore_completed_channels)
             self._phases = self._durable_residency.groups
         else:
-            # A prepend cannot consume its live input until its finite prefix
+            # An ordered union cannot consume its live input until its finite prefix
             # has reached EOI. Admit that prefix's existing finite phase first.
             finite_consumers = {edge.consumer for edge in self._graph.edges
                 if any(spec.edge_id == edge.edge_id and spec.mode == 'finite_sealed'
                        for spec in self._physical.exchanges)}
-            needs_prefix = any(n.kernel.kind == 'StreamPrependOp'
-                or n.kernel.kind == 'union' and n.kernel.configuration.get('ordered')
+            needs_prefix = any(n.kernel.kind == 'union' and n.kernel.configuration.get('ordered')
                    and n.occurrence_id in finite_consumers
                 or n.kernel.configuration.get('completion_barrier') == 'authenticated_finite_input'
                 for n in self._graph.nodes)

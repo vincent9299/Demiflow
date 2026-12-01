@@ -47,7 +47,7 @@ def fuse_thread_suffix(graph, stages, *, policy, bounds, hosts):
     # A default four-worker linear pipeline must not park every pure map just
     # because it has more than four logical stages. Reuse the already supported
     # source + suffix ownership, preserving every original logical kernel.
-    # Broader/shared DAGs retain their existing small-worker/prepend rules.
+    # Broader/shared DAGs retain their existing small-worker rules.
     linear_suffix = (policy.provider == 'local' and policy.max_active_workers is not None
         and policy.max_active_workers >= 2 and over_workers
         and len(graph.sources) == len(graph.terminals) == 1
@@ -60,12 +60,6 @@ def fuse_thread_suffix(graph, stages, *, policy, bounds, hosts):
     # boundaries, including atomic expansion into a downstream batch consumer.
     bounded_suffix = pure_dag_suffix or linear_suffix or (policy.provider == 'local' and policy.max_active_workers == 2
         and over_workers)
-    # A shared upstream feeding both prepend ports must run once. Preserve all
-    # input owners/ports, but put the prepend and its result consumer together
-    # when that removes an otherwise unnecessary worker-budget phase boundary.
-    prepend_tail = (policy.provider == 'local' and policy.max_active_workers is not None
-        and sum(len(s.partitions) for s in stages) > policy.max_active_workers
-        and any(n.kernel.kind == 'StreamPrependOp' for n in graph.nodes))
     # Both providers execute these kernels through the same GraphRunner. Keep
     # the independent source and summed concurrent CPU/memory grant on Ray too;
     # provider choice alone must not force an unparkable queue past its worker
@@ -73,7 +67,7 @@ def fuse_thread_suffix(graph, stages, *, policy, bounds, hosts):
     async_suffix = (policy.max_active_workers is not None
         and sum(len(s.partitions) for s in stages) > policy.max_active_workers
         and any(n.kernel.kind in {'AsyncMapOp', 'DeduplicateOp'} for n in graph.nodes))
-    if policy.worker_mode != 'thread' and not bounded_suffix and not prepend_tail and not async_suffix:
+    if policy.worker_mode != 'thread' and not bounded_suffix and not async_suffix:
         return stages
     owner = {occ: stage for stage in stages for occ in stage.occurrences}
     used, replacements = set(), {}
@@ -100,12 +94,9 @@ def fuse_thread_suffix(graph, stages, *, policy, bounds, hosts):
                 native_committing = (kernel.effect == 'committing'
                     and kernel.state in {'adapter', 'auto_json', 'nonrecoverable'}
                     and kernel.kind == 'DeduplicateOp' and kernel.resource_role == 'cpu')
-                prepend = (prepend_tail and kernel.kind == 'StreamPrependOp'
-                           and {port.name: port.requirement for port in kernel.inputs}
-                           == {'main': 'incremental', 'prefix': 'finite_complete'})
                 if (not (node.kind == 'transform' or node.kind == 'relational' and kernel.kind == 'union')
                         or not (kernel.effect == 'pure' and kernel.resource_role == 'cpu' or native_committing)
-                        or not (prepend or kernel.inputs
+                        or not (kernel.inputs
                                 and all(port.requirement == 'incremental' for port in kernel.inputs))
                         or not bounded_suffix and len(outgoing.get(candidate, ())) != 1
                         or len(stage.occurrences) != 1 or len(stage.partitions) != 1
@@ -122,8 +113,7 @@ def fuse_thread_suffix(graph, stages, *, policy, bounds, hosts):
                     or s.profile.limits or s.profile.requirements
                     or set(s.profile.requests) - {'cpu_millis', 'memory_bytes'} for s in members)
                 or not (bounded_suffix or any(nodes[o].kernel.configuration.get('streaming_map')
-                           or nodes[o].kernel.kind in {'AsyncMapOp', 'DeduplicateOp'}
-                           or prepend_tail and nodes[o].kernel.kind == 'StreamPrependOp' for o in suffix))):
+                           or nodes[o].kernel.kind in {'AsyncMapOp', 'DeduplicateOp'} for o in suffix))):
             continue
         resident = sum(max(s.resident_bytes, s.profile.requests['memory_bytes']) for s in members)
         # GraphRunner passes the very same immutable Record directly into a

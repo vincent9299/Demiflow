@@ -405,13 +405,26 @@ def test_ray_explain_accepts_stream_options_and_rejects_legacy_tuning_before_io(
         executor.close()
 
 
-def test_prepend_rejects_configured_maps_but_accepts_plain_map(data):
+def test_ordered_union_accepts_plain_and_configured_maps_with_original_owners(data):
     source = data.from_items([{'i': 1}])
     live = source.map(lambda row: row, execution='thread')
-    with pytest.raises(ValueError, match='synchronous Dataset'):
-        live.prepend(live, max_rows=1)
-    stats = live.prepend(source.map(lambda row: row), max_rows=1).run()
+    assert live.union(live, ordered=True).run().committed_output_rows == 2
+    stats = (source.map(lambda row: row)).union(live, ordered=True).run()
     assert stats.committed_output_rows == 2
+
+
+def test_ordered_finite_source_handoff_keeps_original_spill_ceiling(data, tmp_path):
+    from demiflow.execution.pipeline.run_context import RunContext
+    called = tmp_path / 'called'
+    def observed(row):
+        called.write_text('called')
+        return row
+    with pytest.raises(DataflowError) as failure:
+        with RunContext.start(tmp_path / 'run', limits={'max_scratch_bytes': 1}):
+            source = data.from_items([{'i': 1}])
+            source.map(observed).union(source.map(observed, execution='thread'), ordered=True).run()
+    assert failure.value.code in {'RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'}
+    assert not called.exists()
 
 
 @pytest.mark.parametrize('kind', ['json', 'lance'])

@@ -19,8 +19,8 @@ async def batch_identity(rows):
     return [{**row, 'group': [r['id'] for r in rows]} for row in rows]
 
 
-def _recover(tmp_path, monkeypatch, build, *, kind, pending):
-    limits = {'checkpoint_rows': 2, 'checkpoint_interval_ms': 60000}
+def _recover(tmp_path, monkeypatch, build, *, kind, pending, limits=None):
+    limits = limits or {'checkpoint_rows': 2, 'checkpoint_interval_ms': 60000}
     holders = []
     with crash_with_remainder(monkeypatch, holders, kind=kind, pending=pending) as fired:
         with pytest.raises(RuntimeError, match='crash after publication'):
@@ -69,15 +69,15 @@ def test_prepend_crash_does_not_republish_emitted_prefix(tmp_path, monkeypatch):
     upstream = [{'id': i} for i in range(6)]
     prefix = [{'id': 'p0'}, {'id': 'p1'}]
     def build():
-        return data.from_items(upstream).prepend(data.from_items(prefix), max_rows=2).map_async(identity)
-    rows, images = _recover(tmp_path, monkeypatch, build, kind='StreamPrependOp',
-        pending=lambda image: image['ports']['prefix']['eoi'] and image['output_cursor'] >= 2)
-    assert any(image['ports']['prefix']['eoi'] for image in images)
+        return (data.from_items(prefix)).union(data.from_items(upstream), ordered=True).map(identity, concurrency=1, node_concurrency=1)
+    from test_checkpoint_automatic_capture import LIMITS
+    rows, images = _recover(tmp_path, monkeypatch, build, kind='union', limits=LIMITS,
+        pending=lambda image: image['ports']['0']['eoi'] and image['output_cursor'] >= 2)
+    assert any(image['ports']['0']['eoi'] for image in images)
     assert [row['id'] for row in rows] == ['p0', 'p1', 0, 1, 2, 3, 4, 5]
 
 
 def test_empty_source_prepend_materializes_prefix_under_checkpoints(tmp_path):
     with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 2, 'checkpoint_interval_ms': 60000}):
-        rows = data.from_items([]).prepend(data.from_items([{'id': 'p0'}, {'id': 'p1'}]),
-            max_rows=2).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
+        rows = (data.from_items([{'id': 'p0'}, {'id': 'p1'}])).union(data.from_items([]), ordered=True).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert [row['id'] for row in rows] == ['p0', 'p1']

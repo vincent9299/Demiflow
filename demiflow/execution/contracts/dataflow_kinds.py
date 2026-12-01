@@ -57,7 +57,7 @@ NATIVE = "native"
 # Authoring aliases only affect admission, not the declared operation.kind.
 # Declaration-only names are not additional runtime kernel registrations.
 NATIVE_DECLARATION_ALIASES = MappingProxyType({
-    "embeddings": "embedding", "lookup": "lance_lookup", "prepend": "stream_prepend",
+    "embeddings": "embedding", "lookup": "lance_lookup",
     "read_object": "read_local_object", "admit": "deduplicate",
 })
 NATIVE_DECLARATION_ONLY = frozenset({"cache"})
@@ -103,8 +103,7 @@ def _kind(name, entry, roles, operator, traits, *, row_local_adapters=(), reside
     return KindRecord(name, entry, frozenset(roles), operator, traits, row_local_adapters, resident_adapters)
 
 
-# Unary operations take a single ``main`` port; StreamPrependOp adds a finite
-# ``prefix`` port ahead of ``main``. Model, acquisition and cache nodes are
+# Unary operations take a single ``main`` port. Model, acquisition and cache nodes are
 # assembled inside workers from the sealed CallableSpec factory.
 _RECORDS = (
     # -- registered operators, in registry order ---------------------------------
@@ -122,7 +121,6 @@ _RECORDS = (
     _kind("BatchMapOp", TYPED, ("batch", "instance", "batch_instance", "keeps_layout"), (_COMPILE, _BATCH, ("main",)), ("auto_json", "pure", "cpu", False)),
     _kind("EmbeddingMapOp", TYPED, ("batch", "model", "instance", "batch_instance", "batch_membership", "keeps_layout", "finite_complete"), (_MODEL_COMPILE, _MODEL_KERNEL, ("main",)), ("adapter", "journaled", "remote_api", False)),
     _kind("StreamGroupBatchesOp", TYPED, ("stream_group",), (_COMPILE, _BATCH, ("main",)), ("auto_json", "pure", "cpu", False)),
-    _kind("StreamPrependOp", TYPED, ("model", "instance"), (_COMPILE, _UNARY, ("main", "prefix")), ("none", "pure", "cpu", False)),
     _kind("LimitOp", TYPED, ("unary", "keeps_layout"), (_COMPILE, _UNARY, ("main",)), ("none", "pure", "cpu", False)),
     _kind("SelectColumnsOp", TYPED, ("unary", "keeps_layout"), (_COMPILE, _UNARY, ("main",)),
           ("none", "pure", "cpu", True), row_local_adapters=('',)),
@@ -159,7 +157,6 @@ _RECORDS = (
     _kind("map_search_web", NATIVE, (), (_COMPILE, _UNARY, ("main",)), ("adapter", "journaled", "remote_api", False)),
     _kind("deduplicate", NATIVE, (), (_COMPILE, _UNARY, ("main",)), ("adapter", "journaled", "cpu", False)),
     _kind("group_batches", NATIVE, (), (_COMPILE, _BATCH, ("main",)), ("auto_json", "pure", "cpu", False)),
-    _kind("stream_prepend", NATIVE, (), (_COMPILE, _UNARY, ("main", "prefix")), ("none", "pure", "cpu", False)),
     _kind("register_documents", NATIVE, (), (_COMPILE, _UNARY, ("main",)), ("adapter", "journaled", "io", False)),
     _kind("register_documents_batch", NATIVE, (), (_COMPILE, _BATCH, ("main",)), ("adapter", "journaled", "io", False)),
     _kind("read_documents", NATIVE, (), (_COMPILE, _UNARY, ("main",)), ("adapter", "journaled", "io", False)),

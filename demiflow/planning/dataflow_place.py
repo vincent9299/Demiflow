@@ -1040,6 +1040,34 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
         owners = _partition_owner(stages)
         candidates = [e for e in exchanges if e.mode == _MEMORY_MODE
                       and owners[e.producer_partitions[0]].stage_id != owners[e.consumer_partitions[0]].stage_id]
+        if (not eligible and bounds.max_spill_bytes > 0
+                and any('ordered_port_requires_finite_material;' in edge.reason for edge in exchanges)):
+            # Finish a real finite source before starting its downstream
+            # resident cohort. This does not park or restore any callback:
+            # a nonrecoverable downstream owner still runs one whole lifetime.
+            nodes = _node_map(graph)
+            finite_sources = {source.source_id for source in snapshots if source.finite}
+            source_stages = {stage.stage_id for stage in stages if all(
+                occurrence in finite_sources and nodes[occurrence].kind == 'source'
+                and nodes[occurrence].kernel.effect == 'pure'
+                and nodes[occurrence].kernel.state == 'none' for occurrence in stage.occurrences)}
+            material = {edge.edge_id for edge in candidates
+                        if owners[edge.producer_partitions[0]].stage_id in source_stages}
+            if material:
+                proposal = _share_exchange_storage(tuple(replace(edge,
+                    mode='finite_sealed', scope_id='scope-' + edge.edge_id,
+                    storage_bytes=bounds.max_spill_bytes,
+                    reason='ordered_finite_source_completion;' + edge.reason)
+                    if edge.edge_id in material else edge for edge in exchanges), bounds)
+                try:
+                    selected = solve_residency(stages, proposal, hosts=hosts, bounds=bounds,
+                        max_active_workers=policy.max_active_workers, max_cpu_millis=cpu_ceiling,
+                        publication_workspace_bytes=publication, publication_reservation=reservation)
+                except DataflowError as failure:
+                    if failure.code != 'RESOURCE_INFEASIBLE':
+                        raise
+                else:
+                    return proposal, selected
         if not eligible or not candidates or bounds.max_spill_bytes <= 0:
             raise _error("RESOURCE_INFEASIBLE",
                          "memory group cannot fit and its source/state cannot safely park", **original.context) from original
@@ -1441,11 +1469,11 @@ def _ordered_union_material_edges(graph, snapshots, *, all_ordered=False):
         live_tail = not last_sources <= finite
         if not (all_ordered or shared or live_tail):
             continue
-        # A final live branch has no later port to unblock. Keep its original
+        # The final independent branch has no later port to unblock. Keep its original
         # incremental cohort; only its finite prerequisites need material.
         # Materializing that tail would destroy take/cancel on unknown streams.
         material = list(zip(edges, branches))
-        if live_tail and not shared:
+        if not shared and material:
             material.pop()
         sources = {occ for _, branch in material for occ in branch if nodes[occ].kind == 'source'}
         if not sources <= finite:
