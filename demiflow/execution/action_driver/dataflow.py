@@ -624,15 +624,12 @@ class DataflowExecution:
             # The saved active work's cumulative counter is already present in
             # restored node metrics. Its first new-epoch event must not add it
             # a second time as the previous completed-work base.
-            from demiflow.execution.contracts.recovery_contract import identity
-            saved, = (value for value in self._restore_image.contributions if value.work_id == work.work_id)
-            ref = saved.operator_states[identity(['worker-frontier', work.partition_id])]
-            frontier = json.loads(b''.join(self._store.read(ref, max_bytes=self._bounds.max_state_bytes)))
-            for occurrence, local in frontier['metrics'].items():
-                key = occurrence, work.partition_id
+            local_rows = self._restored_chunk_metric_rows.pop(work.work_id)
+            for key, rows_output in local_rows.items():
+                occurrence, partition = key
                 old = self._node_metrics[key]
-                base = old['rows_output'] - local['rows_output']
-                if occurrence not in stage.occurrences or base < 0:
+                base = old['rows_output'] - rows_output
+                if occurrence not in stage.occurrences or partition != work.partition_id or base < 0:
                     raise DataflowError('FENCED', 'Restored work counter exceeds its original occurrence total')
                 self._chunk_metric_origins[key] = (work.work_id, epoch), dict(old, rows_output=base)
         journal.register_worker(lease, stage.occurrences, work=work, assignment_epoch=epoch)

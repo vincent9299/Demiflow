@@ -152,7 +152,7 @@ def restore_node_metrics(execution, image):
                 raise DataflowError('FENCED', 'Multiple active chunks cannot overwrite the same original unit counters')
             chunk_owners[unit] = work.work_id
         frontiers.setdefault((ref, partition), set()).update(stage.occurrences)
-    restored = {}
+    restored, chunk_metrics = {}, {}
     for (ref, partition), assigned in frontiers.items():
         frontier = json.loads(b''.join(execution._store.read(ref,
             max_bytes=execution._bounds.max_state_bytes)))
@@ -174,8 +174,16 @@ def restore_node_metrics(execution, image):
             if key in restored and restored[key] != value:
                 raise DataflowError('FENCED', 'conflicting restored node counters')
             restored[key] = value
+            if image.schema == 'demiflow.dataflow_recovery_image.v6':
+                owner = next((work_id for (stage_id, part), work_id in chunk_owners.items()
+                              if part == partition and occurrence in stages[stage_id].occurrences), None)
+                if owner is not None:
+                    chunk_metrics.setdefault(owner, {})[key] = value['rows_output']
         del frontier
     execution._node_metrics = restored
+    # Only the already authenticated current-window scalar counters survive;
+    # dispatch consumes each work entry once instead of reopening its image.
+    execution._restored_chunk_metric_rows = chunk_metrics
 
 
 class _ObservedTiming:
