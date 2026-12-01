@@ -61,3 +61,23 @@ def test_wrong_ports_and_unimplemented_range_cannot_invent_layout():
     with pytest.raises(DataflowError, match='Range'):
         infer_output_distribution(value, {'main': replace(HASH, kind='range', boundaries_ref=aref())},
                                   output_partitions=P)
+
+
+def test_actual_hash_router_uses_the_same_mapping_equality_as_relational_kernels():
+    import hashlib
+    from demiflow.execution.contracts.record_codec import _encode_payload
+    from demiflow.execution.contracts.relational_keys import group_key
+    from demiflow.execution.exchange.dataflow_channels import route_record
+    from demiflow.execution.exchange.dataflow_state import RoutingCounters
+    consumers = tuple('bucket-' + str(i) for i in range(29))
+    distribution = replace(HASH, partitions=consumers)
+    edge = make('ExchangeSpec', routing='hash', keys=('k',), consumer_partitions=consumers,
+                distribution=distribution, mode='memory_incremental', credit_bytes=65536)
+    for key in ({'a': 1, 'b': [2, None]}, {'b': [2, None], 'a': 1}, -0.0, 0.0, 1, True, (1,), [1]):
+        row = {'k': key}
+        record = make('Record', inline=row, encoded_bytes=len(_encode_payload(row, max_bytes=65536)))
+        routed, = route_record(record, spec=edge, state=RoutingCounters(values={}, route_epoch=0))
+        expected = int.from_bytes(hashlib.sha256(group_key(row, ('k',)).encode()).digest()[:8], 'big') % len(consumers)
+        assert routed.reader_id == consumers[expected]
+    assert group_key({'k': {'a': 1, 'b': 2}}, ('k',)) == group_key({'k': {'b': 2, 'a': 1}}, ('k',))
+    assert len({group_key({'k': x}, ('k',)) for x in (-0.0, 0.0, 1, True, (1,), [1])}) == 6

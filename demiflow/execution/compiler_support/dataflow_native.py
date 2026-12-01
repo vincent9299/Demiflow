@@ -343,7 +343,7 @@ def _effect(spec, operation, ordinary_fetch):
 
 
 def _distribution(spec):
-    from demiflow.execution.contracts.record_codec import RECORD_ENCODING
+    from demiflow.execution.contracts.distribution import HASH_FUNCTION
 
     config = spec.configuration
     output = {}
@@ -356,8 +356,8 @@ def _distribution(spec):
         elif port.ordering == 'global':
             kind = 'single'
         output[port.name] = dict(kind=kind, keys=list(keys),
-            key_encoding_version=RECORD_ENCODING if keys else None,
-            partition_function='demiflow.exchange.sha256-modulo.v3' if keys else None)
+            key_encoding_version='relational-key-v1' if keys else None,
+            partition_function=HASH_FUNCTION if keys else None)
     return output
 
 
