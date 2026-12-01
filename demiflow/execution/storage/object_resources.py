@@ -209,56 +209,6 @@ def stage_object(run, raw, *, root, resource, store, maximum, synced, admitted=F
     return ref, fact
 
 
-def validate_image_bytes(run, raw, *, limits, decode_policy, decode):
-    """Validate through bounded owned scratch; retain only the content proof.
-
-    The caller supplies the original content decoder. This owns run files,
-    their budgets, publication fencing, and the existing bounded proof cache.
-    """
-    import tempfile
-    from collections import OrderedDict
-    if len(raw)>limits['max_image_bytes']:raise ValueError('Image exceeds max_image_bytes')
-    # Validation is content/policy specific. Retain only a bounded proof,
-    # never decoded pixels; stage() still verifies the owned immutable blob.
-    validation_key = (hashlib.sha256(raw).hexdigest(), tuple(sorted(limits.items())))
-    with run._object_resource_lock:
-        validated = getattr(run, '_validated_images', None)
-        if validated is None:
-            validated = run._validated_images = OrderedDict()
-        known = validation_key in validated
-        if known:
-            validated.move_to_end(validation_key)
-    if known:
-        return
-    scratch=run.directory/'scratch'
-    scratch.mkdir(parents=True,exist_ok=True)
-    with run.temporary_artifacts() as allocate, tempfile.TemporaryDirectory(prefix='image-pixels-',dir=scratch) as directory:
-        path=Path(directory)/'encoded'
-        allocate(path)
-        run.reserve_artifact_bytes(path, len(raw))
-        with run.journal.publication_guard(run.fence):
-            run.journal.storage_usage()
-            descriptor=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
-            with os.fdopen(descriptor,'wb') as output:output.write(raw)
-        policy = decode_policy()
-        try:
-            def allocate_decoder(path):
-                allocate(path)
-                # Decoder metadata is independently bounded before the
-                # child process allocates either JSON file.
-                run.reserve_artifact_bytes(path, 32768)
-            decode(path.as_uri(),hashlib.sha256(raw).hexdigest(),policy,
-                temporary_directory=scratch,allocate=allocate_decoder)
-        except OSError as exc:
-            raise ValueError('Invalid image pixels: '+str(exc)) from exc
-        except (MemoryError,RuntimeError) as exc:
-            raise RecoveryContractError('Image decoder resource failure: '+str(exc)) from exc
-    with run._object_resource_lock:
-        validated[validation_key] = True
-        while len(validated) > 256:
-            validated.popitem(last=False)
-
-
 def object_namespace(run_id, logical_root):
     """The object-root record a run with ``run_id`` owns under ``logical_root``.
 

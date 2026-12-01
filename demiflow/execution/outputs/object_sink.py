@@ -68,15 +68,25 @@ class ObjectSink(Datasink, BoundImageWriter):
 
     def store_image(self, raw, options):
         from demiflow.operator_llm.media import media_limits, image_decode_policy
-        from demiflow.collect.image_decode import decode_image
-        from demiflow.execution.storage.object_resources import validate_image_bytes
+        from demiflow.execution.operator_bindings.image_validation import ImageValidator
+        from demiflow.execution.storage.temporary_bytes import owned_temporary_bytes
+        # Transitional trusted assembly: the following slice moves this binding
+        # to the common operator entry; the validator never receives the run.
+        run, maximum = self.run, self.maximum
+        with run._object_resource_lock:
+            validator = getattr(self.action, '_image_validator', None)
+            if validator is None:
+                validator = self.action._image_validator = ImageValidator()
+        def scratch(encoded):
+            return owned_temporary_bytes(run, encoded, max_bytes=maximum,
+                                         metadata_file_bytes=32768, max_metadata_files=2)
         # Received effects must be persisted even after a cooperative stop.
-        with self.run.persist_admitted_effect():
+        with run.persist_admitted_effect():
             limits = media_limits(options)
-            validate_image_bytes(self.run, raw, limits=limits,
-                decode_policy=lambda: image_decode_policy(limits,
-                    memory_bytes=self.run.limits['max_rss_bytes'], timeout_s=options['timeout_s']),
-                decode=decode_image)
+            memory_bytes, timeout_s = run.limits['max_rss_bytes'], options['timeout_s']
+            validator.validate(raw, limits=limits, scratch=scratch,
+                policy_factory=lambda: image_decode_policy(limits,
+                    memory_bytes=memory_bytes, timeout_s=timeout_s))
             return self.stage(raw, admitted=True)
 
     def stage(self, raw, *, admitted=False):
@@ -382,9 +392,12 @@ def bind_image_sinks(graph, *, services, sinks):
         config = node.kernel.configuration
         if node.kernel.kind != 'prompt' or config.get('response_format') != 'image':
             continue
-        from demiflow.operator_llm.media import media_limits
+        from demiflow.operator_llm.media import media_limits, image_decode_policy
         options = thaw_record_value(config['options'])
-        maximum = media_limits(options)['max_image_bytes']
+        limits = media_limits(options)
+        image_decode_policy(limits, memory_bytes=services.action.context.limits['max_rss_bytes'],
+                            timeout_s=options['timeout_s'])
+        maximum = limits['max_image_bytes']
         root = options['object_store']
         specs[root] = max(specs.get(root, 0), maximum)
         declarations[node.occurrence_id] = options
