@@ -7,6 +7,7 @@ Latency is measured around the callback, excluding downstream delivery waits.
 import time
 from demiflow.data.runtime_contract import RuntimeContractError
 from threading import Lock
+from .diagnostic_buffer import DiagnosticBuffer
 
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
