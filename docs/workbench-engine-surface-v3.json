@@ -11,17 +11,29 @@
   },
   "exports": {
     "control": {
+      "retained_process_units": [
+        "demiflow.execution.hosts.execution_recovery",
+        "retained_process_units"
+      ],
+      "training_deployment_reference": [
+        "demiflow.execution.pipeline.training_deployment",
+        "training_deployment_reference"
+      ],
+      "reconcile_stopped_fits": [
+        "demiflow.execution.pipeline.training_maintenance",
+        "reconcile_stopped_fits"
+      ],
       "CheckedExecution": [
         "demiflow.execution.pipeline.checked",
         "CheckedExecution"
       ],
-      "DEFAULT_LIMITS": [
-        "demiflow.planning.dataflow_policy",
-        "DEFAULT_LIMITS"
-      ],
       "NativeExecution": [
         "demiflow.execution.pipeline.managed_native",
         "NativeExecution"
+      ],
+      "DEFAULT_LIMITS": [
+        "demiflow.planning.dataflow_policy",
+        "DEFAULT_LIMITS"
       ],
       "RunContext": [
         "demiflow.execution.pipeline.run_context",
@@ -39,6 +51,10 @@
         "demiflow.execution.pipeline.run_context",
         "clean_stopped_execution"
       ],
+      "local_execution": [
+        "demiflow.execution.pipeline.local_kernel",
+        "local_execution"
+      ],
       "local_capacity": [
         "demiflow.execution.hosts.capacity",
         "local_capacity"
@@ -47,32 +63,32 @@
         "demiflow.execution.hosts.capacity",
         "local_capacity_domain"
       ],
-      "local_execution": [
-        "demiflow.execution.pipeline.local_kernel",
-        "local_execution"
-      ],
       "observe": [
         "demiflow.execution.journal.run_telemetry",
         "observe"
       ],
-      "reconcile_stopped_fits": [
-        "demiflow.execution.pipeline.training_maintenance",
-        "reconcile_stopped_fits"
-      ],
       "resolve_payload_bounds": [
         "demiflow.planning.dataflow_policy",
         "resolve_payload_bounds"
-      ],
-      "retained_process_units": [
-        "demiflow.execution.hosts.execution_recovery",
-        "retained_process_units"
-      ],
-      "training_deployment_reference": [
-        "demiflow.execution.pipeline.training_deployment",
-        "training_deployment_reference"
       ]
     },
     "inspection": {
+      "verify_graph_write_output": [
+        "demiflow.execution.journal.graph_publications",
+        "verify_graph_write_output"
+      ],
+      "verify_graph_write_no_effect": [
+        "demiflow.execution.journal.graph_publications",
+        "verify_graph_write_no_effect"
+      ],
+      "admit_graph_write_target": [
+        "demiflow.execution.journal.graph_publications",
+        "admit_graph_write_target"
+      ],
+      "prepare_write_target": [
+        "demiflow.execution.outputs.target_grants",
+        "prepare_write_target"
+      ],
       "OBSERVATION_COUNT": [
         "demiflow.execution.journal.run_journal",
         "OBSERVATION_COUNT"
@@ -97,10 +113,6 @@
         "demiflow.execution.journal.run_reader",
         "action_recovery_facts"
       ],
-      "admit_graph_write_target": [
-        "demiflow.execution.journal.graph_publications",
-        "admit_graph_write_target"
-      ],
       "admit_prepared_stage": [
         "demiflow.execution.journal.publication_facts",
         "admit_prepared_stage"
@@ -109,13 +121,17 @@
         "demiflow.execution.journal.program_materials",
         "build_logical_plan_view"
       ],
+      "capture_pipeline": [
+        "demiflow.execution.pipeline.managed_native",
+        "capture_pipeline"
+      ],
       "capture_managed_pipeline": [
         "demiflow.execution.pipeline.managed_native",
         "capture_managed_pipeline"
       ],
-      "capture_pipeline": [
-        "demiflow.execution.pipeline.managed_native",
-        "capture_pipeline"
+      "native_submission_view": [
+        "demiflow.execution.journal.dataflow_history",
+        "native_submission_view"
       ],
       "compile_declared_dag": [
         "demiflow.planning.dag",
@@ -141,29 +157,21 @@
         "demiflow.execution.journal.run_telemetry",
         "latest"
       ],
-      "native_submission_view": [
-        "demiflow.execution.journal.dataflow_history",
-        "native_submission_view"
-      ],
       "observe_storage": [
         "demiflow.execution.journal.run_reader",
         "observe_storage"
-      ],
-      "prepare_write_target": [
-        "demiflow.execution.outputs.target_grants",
-        "prepare_write_target"
       ],
       "read_action_plan": [
         "demiflow.execution.journal.sealed_plan_facts",
         "read_action_plan"
       ],
-      "read_run": [
-        "demiflow.execution.journal.run_reader",
-        "read_run"
-      ],
       "read_run_call_evidence": [
         "demiflow.execution.journal.run_reader",
         "read_run_call_evidence"
+      ],
+      "read_run": [
+        "demiflow.execution.journal.run_reader",
+        "read_run"
       ],
       "read_verified_identity_bridge": [
         "demiflow.execution.journal.sealed_plan_facts",
@@ -176,14 +184,6 @@
       "series": [
         "demiflow.execution.journal.run_telemetry",
         "series"
-      ],
-      "verify_graph_write_no_effect": [
-        "demiflow.execution.journal.graph_publications",
-        "verify_graph_write_no_effect"
-      ],
-      "verify_graph_write_output": [
-        "demiflow.execution.journal.graph_publications",
-        "verify_graph_write_output"
       ],
       "verify_published_output": [
         "demiflow.execution.journal.publication_facts",
@@ -237,20 +237,6 @@
         "demiflow/workbench/runs/worker.py"
       ]
     },
-    "demiflow.execution.hosts.datafusion": {
-      "DataFusionOptions": [
-        "demiflow/workbench/analysis/case_worker.py",
-        "demiflow/workbench/analysis/materialize.py",
-        "demiflow/workbench/analysis/query.py",
-        "demiflow/workbench/analysis/read_worker.py"
-      ],
-      "DataFusionSession": [
-        "demiflow/workbench/analysis/case_worker.py",
-        "demiflow/workbench/analysis/materialize.py",
-        "demiflow/workbench/analysis/query.py",
-        "demiflow/workbench/analysis/read_worker.py"
-      ]
-    },
     "demiflow.execution.journal.output_watch": {
       "OutputWatch": [
         "demiflow/workbench/runs/worker.py"
@@ -268,17 +254,17 @@
       ]
     },
     "demiflow.lance.preview": {
-      "describe_table": [
-        "demiflow/workbench/projects/workspace.py"
-      ],
-      "image_bytes_preview": [
-        "demiflow/workbench/catalog.py"
-      ],
       "preview_value": [
         "demiflow/workbench/conversations/inputs.py"
       ],
       "sample_open_table": [
         "demiflow/workbench/conversations/inputs.py"
+      ],
+      "describe_table": [
+        "demiflow/workbench/projects/workspace.py"
+      ],
+      "image_bytes_preview": [
+        "demiflow/workbench/catalog.py"
       ]
     },
     "demiflow.lance.refs": {
@@ -504,6 +490,9 @@
       "entry_completed",
       "submission"
     ],
+    "NativeExecution": [
+      "bind_context"
+    ],
     "Catalog": [
       "versions"
     ],
@@ -522,11 +511,6 @@
       "configuration",
       "implementation",
       "prompts"
-    ],
-    "DataFusionSession": [
-      "borrow_resources",
-      "query",
-      "options"
     ],
     "DataflowGraph": [
       "dag_id",
@@ -557,9 +541,6 @@
       "_open",
       "_rows",
       "_json_value"
-    ],
-    "NativeExecution": [
-      "bind_context"
     ],
     "NodeConfigurationMaterial": [
       "availability",
@@ -675,6 +656,12 @@
     }
   },
   "parameter_origins": {
+    "demiflow/workbench/runs/worker.py:_execute": {
+      "run": "RunJournal"
+    },
+    "demiflow/workbench/runs/worker.py:_supervise": {
+      "run": "RunJournal"
+    },
     "demiflow/workbench/graph/plan_callsite.py:_observe": {
       "receiver": "Dataset",
       "returned": "Dataset"
@@ -700,32 +687,39 @@
     "demiflow/workbench/runs/storage.py:clean_stopped": {
       "run": "RunJournal"
     },
-    "demiflow/workbench/runs/worker.py:_execute": {
-      "run": "RunJournal"
-    },
-    "demiflow/workbench/runs/worker.py:_supervise": {
-      "run": "RunJournal"
-    },
     "demiflow/workbench/runs/worker.py:sample_output": {
       "output_watch": "OutputWatch"
     }
   },
   "record_fields": {
+    "record:NativeSubmission": {
+      "format": "value",
+      "action_id": "value",
+      "kind": "value",
+      "graph": "opaque:compiled_wire",
+      "outputs": "seq:record:NativeOutput",
+      "object_roots": "value",
+      "credential_names": "value"
+    },
     "record:NativeOutput": {
-      "commit_scope": "value",
-      "expected_version": "value",
-      "max_index_bytes": "value",
-      "mode": "value",
       "node_id": "value",
       "occurrence_id": "value",
-      "parent_action_id": "value",
-      "schema_identity": "value",
-      "stage": "value",
-      "target": "opaque:write_target",
-      "target_kind": "value",
       "uri": "value",
+      "parent_action_id": "value",
+      "target_kind": "value",
+      "target": "opaque:write_target",
+      "commit_scope": "value",
+      "mode": "value",
+      "expected_version": "value",
+      "schema_identity": "value",
       "write_spec": "value",
-      "writer_mode": "value"
+      "writer_mode": "value",
+      "stage": "value",
+      "max_index_bytes": "value"
+    },
+    "record:WriteTargetGrant": {
+      "output": "record:NativeOutput",
+      "baseline": "value"
     },
     "record:NativeRecording": {
       "action_id": "value",
@@ -733,23 +727,15 @@
       "kind": "value",
       "value": "opaque:native_recording"
     },
-    "record:NativeSubmission": {
-      "action_id": "value",
-      "credential_names": "value",
-      "format": "value",
-      "graph": "opaque:compiled_wire",
-      "kind": "value",
-      "object_roots": "value",
-      "outputs": "seq:record:NativeOutput"
-    },
     "record:VerifiedPublication": {
       "action_id": "value",
+      "kind": "value",
+      "receipt": "value",
+      "write_fact": "value",
       "action_sequence": "value",
       "attempt": "value",
       "checkpoint_node": "value",
       "current_attempt": "value",
-      "kind": "value",
-      "receipt": "value",
       "recording": "record:NativeRecording",
       "reference": "value",
       "result_kind": "value",
@@ -759,27 +745,24 @@
       "schema_hash": "value",
       "schema_identity": "value",
       "uri": "value",
-      "version": "value",
-      "write_fact": "value"
-    },
-    "record:WriteTargetGrant": {
-      "baseline": "value",
-      "output": "record:NativeOutput"
+      "version": "value"
     }
   },
   "reexport_origins": {
     "demiflow.workbench.runs.manager.RunJournal": "demiflow.execution.host.control.RunJournal"
   },
   "reflection_sites": {
+    "demiflow/workbench/runs/native_submission.py:inspect_submission": "Registered business entry imported in disposable read-only compiler worker; never an engine module loader.",
     "demiflow/workbench/analysis/trusted_entry.py:main": "Fixed local worker dispatcher selects one of four existing workbench.analysis modules from validated operation/role; independent of Pipeline surface.",
     "demiflow/workbench/graph/plan_callsite.py:__init__": "vars(owner) enumerates exact DataAPI/Dataset/MaterializedDataset methods and passive FunctionType code/signature; no declaration state.",
     "demiflow/workbench/graph/preview.py:preview": "Existing authorized import of pinned project entry in isolated compiler worker; not an engine dependency loader.",
-    "demiflow/workbench/runs/native_submission.py:inspect_submission": "Registered business entry imported in disposable read-only compiler worker; never an engine module loader.",
     "demiflow/workbench/runs/worker.py:execute": "Existing authorized import of pinned project entry after worker guards; not an engine dependency loader."
   },
   "result_origins": {
+    "RunJournal.connection_scope": "RunJournal",
     "CapturedAction.compiled": "CompiledDataflow",
     "CapturedAction.submission": "record:NativeSubmission",
+    "NativeExecution.bind_context": "NativeExecution",
     "CheckedExecution.bind_context": "CheckedExecution",
     "CompiledDataflow.declarations": "opaque:declarations",
     "CompiledDataflow.graph": "DataflowGraph",
@@ -789,11 +772,9 @@
     "CompiledNodeMaterials.prompts": "ProgramPromptMaterials",
     "CompiledNodeMaterials.schema": "NodeSchemaMaterial",
     "DataflowGraph.nodes": "seq:GraphNode",
-    "NativeExecution.bind_context": "NativeExecution",
     "NodeConfigurationMaterial.engine_configuration": "opaque:configuration",
     "ProgramPromptMaterials.prompts": "seq:PromptMaterial",
     "PromptMaterial.definition": "PromptDefinition",
-    "RunJournal.connection_scope": "RunJournal",
     "contextlib.ExitStack": "stdlib:ExitStack",
     "demiflow.data.dataset.Dataset": "Dataset",
     "demiflow.data.dataset.MaterializedDataset": "Dataset",
@@ -802,16 +783,15 @@
     "demiflow.execution.host.control.RunContext": "RunContext",
     "demiflow.execution.host.control.RunContext.attach": "RunContext",
     "demiflow.execution.host.control.RunJournal": "RunJournal",
-    "demiflow.execution.host.inspection.capture_managed_pipeline": "CapturedAction",
     "demiflow.execution.host.inspection.capture_pipeline": "CapturedAction",
+    "demiflow.execution.host.inspection.capture_managed_pipeline": "CapturedAction",
     "demiflow.execution.host.inspection.compiled_node_materials": "map:CompiledNodeMaterials",
     "demiflow.execution.host.inspection.observe_storage": "StorageObservation",
-    "demiflow.execution.host.inspection.prepare_write_target": "record:WriteTargetGrant",
     "demiflow.execution.host.inspection.read_run": "RunReader",
-    "demiflow.execution.host.inspection.verify_graph_write_output": "record:VerifiedPublication",
     "demiflow.execution.host.inspection.verify_published_output": "record:VerifiedPublication",
     "demiflow.execution.host.inspection.verify_write_receipt": "record:VerifiedPublication",
-    "demiflow.execution.hosts.datafusion.DataFusionSession": "DataFusionSession",
+    "demiflow.execution.host.inspection.verify_graph_write_output": "record:VerifiedPublication",
+    "demiflow.execution.host.inspection.prepare_write_target": "record:WriteTargetGrant",
     "demiflow.execution.journal.output_watch.OutputWatch": "OutputWatch",
     "demiflow.lance.preview": "LancePreview",
     "demiflow.lance.refs.DatasetRef": "DatasetRef",
@@ -822,6 +802,54 @@
     "demiflow.workbench.runs.view._reading": "tuple:unknown,RunReader"
   },
   "return_contracts": {
+    "prepare_write_target": {
+      "signature": "prepare_write_target(output) -> WriteTargetGrant",
+      "result": {
+        "output": "exact sealed graph-write target descriptor",
+        "baseline": "original Lance version, File inode/size/time identity, or None"
+      },
+      "authority": "Read-only preparation. No sink construction, publication or journal change."
+    },
+    "admit_graph_write_target": {
+      "signature": "admit_graph_write_target(directory, output, *, report_digest, attempt=None, deadline=None, metadata_reader=None) -> bool",
+      "result": "True only for the original unchanged grant or proven original prepared/ACKed target; False before original binding is available.",
+      "authority": "Original scope and target evidence only; never reconciles, publishes, ACKs or executes business code."
+    },
+    "verify_graph_write_output": {
+      "signature": "verify_graph_write_output(directory, output, *, report_digest, attempt=None, recover=False, require_current_head=False, deadline=None, metadata_reader=None) -> VerifiedPublication|None",
+      "result": {
+        "kind": "file or lance",
+        "uri": "exact original target",
+        "action_id": "original write occurrence",
+        "row_count": "fixed total output rows",
+        "reference": "fixed file identity or Lance uri/version",
+        "version": "Lance only, fixed committed version",
+        "schema_hash": "Lance only",
+        "schema_identity": "Lance only",
+        "write_fact": "original parent_action_id/occurrence_id/scope_id/commit_id/ordinal pointer",
+        "receipt": "original ACKed target receipt",
+        "recording": "None",
+        "result_kind": "result"
+      },
+      "authority": "Read-only original ACK projection; historical attempts retain their original pointer. Progress of other scopes cannot select a different historical result."
+    },
+    "verify_graph_write_no_effect": {
+      "signature": "verify_graph_write_no_effect(directory, output, *, report_digest, attempt=None, deadline=None, metadata_reader=None) -> bool",
+      "result": "True only for an original ACKed finished write with inspected no-effect preparation and no native publication.",
+      "authority": "Same original graph-write verifier; no result reference, new receipt, target creation or journal change."
+    },
+    "RunReader.published_models": {
+      "signature": "published_models()",
+      "result": "At most 32 sha256-verified committed model manifests from this run journal, with final_step, steps, and files metadata (never opens weight files or external indexes), at most 1 MiB"
+    },
+    "RunReader.training_provenance": {
+      "signature": "training_provenance(attempt, action_id, occurrence)",
+      "result": "One recorded scoring-table version, model/weight/base and training/evaluation source facts, at most 1 MiB"
+    },
+    "RunReader.training_outputs": {
+      "signature": "training_outputs(attempt, action_id)",
+      "result": "None or at most eight immutable table/model facts for this attempt, with has_more"
+    },
     "RunReader.execution_view": {
       "result": {
         "actions": "dict[action_id, dict[kind,JsonValue]], full compatibility diagnostics assembled natively",
@@ -888,18 +916,6 @@
       },
       "signature": "preparation_evidence() -> PreparationEvidence"
     },
-    "RunReader.published_models": {
-      "result": "At most 32 sha256-verified committed model manifests from this run journal, with final_step, steps, and files metadata (never opens weight files or external indexes), at most 1 MiB",
-      "signature": "published_models()"
-    },
-    "RunReader.training_outputs": {
-      "result": "None or at most eight immutable table/model facts for this attempt, with has_more",
-      "signature": "training_outputs(attempt, action_id)"
-    },
-    "RunReader.training_provenance": {
-      "result": "One recorded scoring-table version, model/weight/base and training/evaluation source facts, at most 1 MiB",
-      "signature": "training_provenance(attempt, action_id, occurrence)"
-    },
     "action_recovery_facts": {
       "result": {
         "absence_eligible": "bool",
@@ -913,11 +929,6 @@
         "revision": "int"
       },
       "signature": "action_recovery_facts(directory, action_id, *, attempt=None, deadline=None) -> ActionRecoveryFacts"
-    },
-    "admit_graph_write_target": {
-      "authority": "Original scope and target evidence only; never reconciles, publishes, ACKs or executes business code.",
-      "result": "True only for the original unchanged grant or proven original prepared/ACKed target; False before original binding is available.",
-      "signature": "admit_graph_write_target(directory, output, *, report_digest, attempt=None, deadline=None, metadata_reader=None) -> bool"
     },
     "observe_storage": {
       "related_types": {
@@ -943,14 +954,6 @@
       },
       "signature": "observe_storage(directory=None, *, directory_fd=None, deadline=None) -> contextmanager[StorageObservation]"
     },
-    "prepare_write_target": {
-      "authority": "Read-only preparation. No sink construction, publication or journal change.",
-      "result": {
-        "baseline": "original Lance version, File inode/size/time identity, or None",
-        "output": "exact sealed graph-write target descriptor"
-      },
-      "signature": "prepare_write_target(output) -> WriteTargetGrant"
-    },
     "read_action_plan": {
       "result": {
         "action_id": "str original",
@@ -973,29 +976,6 @@
         "ref": "original validated carrier reference {sha256:str,path:str,bytes:int}"
       },
       "signature": "read_verified_identity_bridge(directory, action_id, *, expected_dag_id, expected_report_digest, max_bytes, deadline=None) -> VerifiedBridge|None"
-    },
-    "verify_graph_write_no_effect": {
-      "authority": "Same original graph-write verifier; no result reference, new receipt, target creation or journal change.",
-      "result": "True only for an original ACKed finished write with inspected no-effect preparation and no native publication.",
-      "signature": "verify_graph_write_no_effect(directory, output, *, report_digest, attempt=None, deadline=None, metadata_reader=None) -> bool"
-    },
-    "verify_graph_write_output": {
-      "authority": "Read-only original ACK projection; historical attempts retain their original pointer. Progress of other scopes cannot select a different historical result.",
-      "result": {
-        "action_id": "original write occurrence",
-        "kind": "file or lance",
-        "receipt": "original ACKed target receipt",
-        "recording": "None",
-        "reference": "fixed file identity or Lance uri/version",
-        "result_kind": "result",
-        "row_count": "fixed total output rows",
-        "schema_hash": "Lance only",
-        "schema_identity": "Lance only",
-        "uri": "exact original target",
-        "version": "Lance only, fixed committed version",
-        "write_fact": "original parent_action_id/occurrence_id/scope_id/commit_id/ordinal pointer"
-      },
-      "signature": "verify_graph_write_output(directory, output, *, report_digest, attempt=None, recover=False, require_current_head=False, deadline=None, metadata_reader=None) -> VerifiedPublication|None"
     },
     "verify_published_output": {
       "result": {

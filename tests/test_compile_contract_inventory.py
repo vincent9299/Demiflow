@@ -94,7 +94,8 @@ def test_registry_and_runtime_disagree_only_in_these_known_ways():
 
 def test_each_admitted_kind_is_pushed_in_at_most_one_way():
     admitted = [kind for kind, row in PREDICATES.items() if row['admitted']]
-    assert len(admitted) == 39
+    assert len(admitted) == 36
+    assert not set(admitted) & {'AsyncMapOp', 'BatchMapOp', 'AddColumnOp'}
     for kind in admitted:
         row = PREDICATES[kind]
         assert row['row_call'] + row['batch_call'] + row['stream_group'] <= 1, kind

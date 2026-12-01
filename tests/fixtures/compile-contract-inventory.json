@@ -16,11 +16,11 @@
    "VectorSearchOp"
   ],
   "execution.plan_facts": [
-   "AsyncMapOp",
-   "BatchMapOp",
+   "AgentMapOp",
    "BoundMapOp",
    "Count",
    "DecodeDocument",
+   "DeduplicateOp",
    "EncodeImage",
    "LanceLookup",
    "MapOp",
@@ -29,7 +29,9 @@
    "ParseWikitext",
    "PredictOp",
    "PromptActor",
+   "ReadDocumentsOp",
    "ReadLocalObject",
+   "RegisterDocumentsOp",
    "SearchWeb",
    "SearchWebOp",
    "VectorSearchOp"
@@ -57,9 +59,7 @@
    "WriteOp"
   ],
   "planning.legacy_traits": [
-   "AddColumnOp",
    "AggregateOp",
-   "BatchMapOp",
    "BoundMapOp",
    "EmbeddingMapOp",
    "FilterOp",
@@ -82,9 +82,6 @@
    ],
    "chunk_bytes": [
     "execution/kernels/operator.py"
-   ],
-   "column": [
-    "execution/kernels/dataflow.py"
    ],
    "columns": [
     "execution/kernels/dataflow.py"
@@ -220,9 +217,6 @@
     "planning/dataflow_place.py",
     "planning/dataflow_thread_fusion.py"
    ],
-   "column": [
-    "planning/dataflow_distribution.py"
-   ],
    "columns": [
     "execution/contracts/relational_region.py",
     "operators/relational.py",
@@ -282,7 +276,8 @@
     "execution/seal/plan.py",
     "planning/dataflow_compile.py",
     "planning/dataflow_distribution.py",
-    "planning/dataflow_place.py"
+    "planning/dataflow_place.py",
+    "planning/dataflow_thread_fusion.py"
    ],
    "fixed_worker_min_bytes": [
     "execution/worker/checkpoint_budget.py",
@@ -954,22 +949,6 @@
  ],
  "predicate_scope": "kind-only defaults; conditional use sites recorded separately",
  "predicates": {
-  "AddColumnOp": {
-   "admitted": true,
-   "aggregate_finish": false,
-   "batch_call": false,
-   "input_finite_complete": false,
-   "input_global_ordering": false,
-   "layout_preserving": true,
-   "native_batch_membership": false,
-   "needs_instance": true,
-   "ordering_finish": false,
-   "row_call": true,
-   "row_call_uses_slot_instance": true,
-   "sealable_without_program_as_transform": true,
-   "stream_group": false,
-   "task_scoped": true
-  },
   "AgentMapOp": {
    "admitted": true,
    "aggregate_finish": false,
@@ -998,38 +977,6 @@
    "ordering_finish": false,
    "row_call": false,
    "row_call_uses_slot_instance": false,
-   "sealable_without_program_as_transform": true,
-   "stream_group": false,
-   "task_scoped": false
-  },
-  "AsyncMapOp": {
-   "admitted": true,
-   "aggregate_finish": false,
-   "batch_call": false,
-   "input_finite_complete": false,
-   "input_global_ordering": false,
-   "layout_preserving": false,
-   "native_batch_membership": false,
-   "needs_instance": true,
-   "ordering_finish": false,
-   "row_call": true,
-   "row_call_uses_slot_instance": true,
-   "sealable_without_program_as_transform": true,
-   "stream_group": false,
-   "task_scoped": false
-  },
-  "BatchMapOp": {
-   "admitted": true,
-   "aggregate_finish": false,
-   "batch_call": true,
-   "input_finite_complete": false,
-   "input_global_ordering": false,
-   "layout_preserving": true,
-   "native_batch_membership": false,
-   "needs_instance": true,
-   "ordering_finish": false,
-   "row_call": false,
-   "row_call_uses_slot_instance": true,
    "sealable_without_program_as_transform": true,
    "stream_group": false,
    "task_scoped": false
@@ -2176,12 +2123,6 @@
    "WriteOp"
   ],
   "compiler.traits": {
-   "AddColumnOp": [
-    "none",
-    "pure",
-    "cpu",
-    true
-   ],
    "AgentMapOp": [
     "adapter",
     "journaled",
@@ -2190,18 +2131,6 @@
    ],
    "AggregateOp": [
     "none",
-    "pure",
-    "cpu",
-    false
-   ],
-   "AsyncMapOp": [
-    "none",
-    "pure",
-    "cpu",
-    false
-   ],
-   "BatchMapOp": [
-    "auto_json",
     "pure",
     "cpu",
     false
@@ -2352,13 +2281,6 @@
    ]
   },
   "registry.operators": {
-   "AddColumnOp": {
-    "compiler_symbol": "demiflow.planning.dataflow_compile:compile_kernel_spec",
-    "inputs": [
-     "main"
-    ],
-    "kernel_symbol": "demiflow.execution.kernels.dataflow:invoke_unary"
-   },
    "AgentMapOp": {
     "compiler_symbol": "demiflow.planning.dataflow_models:build_model_factory",
     "inputs": [
@@ -2372,20 +2294,6 @@
      "main"
     ],
     "kernel_symbol": "demiflow.execution.kernels.aggregate:finish_aggregate"
-   },
-   "AsyncMapOp": {
-    "compiler_symbol": "demiflow.planning.dataflow_compile:compile_kernel_spec",
-    "inputs": [
-     "main"
-    ],
-    "kernel_symbol": "demiflow.execution.kernels.dataflow:invoke_unary"
-   },
-   "BatchMapOp": {
-    "compiler_symbol": "demiflow.planning.dataflow_compile:compile_kernel_spec",
-    "inputs": [
-     "main"
-    ],
-    "kernel_symbol": "demiflow.execution.kernels.dataflow:invoke_batch"
    },
    "BoundMapOp": {
     "compiler_symbol": "demiflow.planning.dataflow_compile:compile_kernel_spec",
@@ -2776,14 +2684,12 @@
    "aggregate"
   ],
   "runtime.batch_instance_kinds": [
-   "BatchMapOp",
    "EmbeddingMapOp",
    "MapBatchesOp",
    "RegisterDocumentsBatchOp",
    "embedding"
   ],
   "runtime.batch_kinds": [
-   "BatchMapOp",
    "EmbeddingMapOp",
    "MapBatchesOp",
    "RegisterDocumentsBatchOp"
@@ -2793,10 +2699,7 @@
    "embedding"
   ],
   "runtime.instance_kinds": [
-   "AddColumnOp",
    "AgentMapOp",
-   "AsyncMapOp",
-   "BatchMapOp",
    "BoundMapOp",
    "DeduplicateOp",
    "EmbeddingMapOp",
@@ -2816,11 +2719,8 @@
    "prompt"
   ],
   "runtime.kernel_kinds": [
-   "AddColumnOp",
    "AgentMapOp",
    "AggregateOp",
-   "AsyncMapOp",
-   "BatchMapOp",
    "BoundMapOp",
    "DeduplicateOp",
    "DropColumnsOp",
@@ -2857,8 +2757,6 @@
    "union"
   ],
   "runtime.layout_preserving_kinds": [
-   "AddColumnOp",
-   "BatchMapOp",
    "BoundMapOp",
    "DropColumnsOp",
    "EmbeddingMapOp",
@@ -2877,7 +2775,6 @@
   ],
   "runtime.model_kinds": [
    "AgentMapOp",
-   "AsyncMapOp",
    "DeduplicateOp",
    "EmbeddingMapOp",
    "ReadDocumentsOp",
@@ -2908,14 +2805,12 @@
    "StreamGroupBatchesOp"
   ],
   "runtime.task_kinds": [
-   "AddColumnOp",
    "BoundMapOp",
    "FilterOp",
    "FlatMapOp",
    "MapOp"
   ],
   "runtime.unary_kinds": [
-   "AddColumnOp",
    "BoundMapOp",
    "DropColumnsOp",
    "FilterOp",
