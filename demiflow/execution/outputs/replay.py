@@ -27,9 +27,19 @@ def work_publication(value, *, work_id, bounds):
     document(value, bounds.max_control_bytes)
     if type(value) is not dict or set(value) != {'work_id', 'chunk', 'manifest'} or value['work_id'] != work_id:
         raise DataflowError('FENCED', 'Terminal publication differs from its original work')
-    decode_wire_document(dict(schema='demiflow.runtime_wire.v6', type='WorkChunk', payload=value['chunk']),
-                         type_name='WorkChunk', bounds=bounds)
+    chunk = decode_wire_document(dict(schema='demiflow.runtime_wire.v6', type='WorkChunk', payload=value['chunk']),
+                                 type_name='WorkChunk', bounds=bounds)
     manifest = value['manifest']
+    from .manifests import WORK_SCHEMA, validate_work_manifest
+    if type(manifest) is dict and manifest.get('schema') == WORK_SCHEMA:
+        from demiflow.execution.contracts.dataflow import PartitionWork
+        work = PartitionWork('demiflow.partition_work.v1', work_id, manifest.get('stage_id'),
+            manifest.get('partition_id'), (chunk.start_cursor.split_id,), (chunk.input_ref,), chunk)
+        validate_work_manifest(manifest, action_id=manifest.get('action_id'), sink_id=manifest.get('sink_id'),
+                               expected_work=work, bounds=bounds)
+        if manifest['rows'] > bounds.max_pending_events:
+            raise DataflowError('BUDGET_EXCEEDED', 'Terminal chunk exceeds its complete row window')
+        return value, manifest['rows']
     required = {'schema', 'sink_id', 'partition_id', 'rows', 'bytes', 'columns', 'partitions'}
     if (type(manifest) is not dict or not required <= set(manifest)
             or set(manifest) - required - {'schema_ref', 'non_mapping_values', 'scalar'}
@@ -104,6 +114,8 @@ class PublishedRecordReader:
         from demiflow.execution.outputs.arrow_rows import PublishedArrowRows
         schemas = None
         schema_ref = publication['manifest'].get('schema_ref')
+        from .manifests import WORK_SCHEMA, COMBINED_SCHEMA
+        scoped_sequences = publication['manifest'].get('schema') in (WORK_SCHEMA, COMBINED_SCHEMA)
         for partition in publication['manifest']['partitions']:
             root = ArtifactRef(**partition['data_ref'])
             entries = (tree_refs(self._store, root, self._bounds, leaves_only=True, with_offsets=True)
@@ -117,7 +129,9 @@ class PublishedRecordReader:
                         schemas = RecordSchemas(store=self._store, bounds=self._bounds)
                     for ref, offset, rows in leaves:
                         self._workspace(6 * ref.size_bytes + 65536)
-                        yield PublishedArrowRows(ref, rows=rows, first=offset, schema_ref=ArtifactRef(**schema_ref),
+                        # v4 concatenates original works. A record's original
+                        # sequence is independent of this cumulative row offset.
+                        yield PublishedArrowRows(ref, rows=rows, first=None if scoped_sequences else offset, schema_ref=ArtifactRef(**schema_ref),
                                                  schemas=schemas)
                 else:
                     def chunks():

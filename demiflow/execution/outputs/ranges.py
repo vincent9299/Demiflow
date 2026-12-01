@@ -1,0 +1,186 @@
+"""Bounded output ranges over original record/Arrow leaves and segment indexes."""
+from dataclasses import asdict
+from types import SimpleNamespace
+
+from demiflow.execution.contracts.dataflow import ArtifactRef
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.storage.segments import SegmentForest, SEGMENTS_MEDIA, ARROW_STREAM_MEDIA, range_segments
+from demiflow.execution.storage.segment_prefix import verify_segment_head, verify_segment_prefix
+from .manifests import WORK_SCHEMA
+from .replay import PublishedRecordReader
+
+
+def _reader(store, bounds, ref, rows, schema_ref):
+    return PublishedRecordReader({'manifest': dict(schema=WORK_SCHEMA, schema_ref=schema_ref,
+        partitions=[dict(data_ref=asdict(ref), rows=rows)])}, store=store, bounds=bounds)
+
+
+def _native_arrow(ref, rows, *, store, bounds, schema_ref):
+    """Recognize the original native-writer IPC shape without converting rows."""
+    import pyarrow as pa
+    from demiflow.execution.contracts.record_codec import _uncompressed_ipc
+    from demiflow.execution.storage.record_schema import RecordSchemas
+    if not 0 < ref.size_bytes <= bounds.max_batch_bytes or 6 * ref.size_bytes + 65536 > bounds.max_resident_bytes:
+        raise DataflowError('BUDGET_EXCEEDED', 'Output Arrow leaf exceeds its original read window')
+    raw = b''.join(store.read(ref, max_bytes=ref.size_bytes))
+    buffer = pa.py_buffer(raw)
+    _uncompressed_ipc(buffer, bounds)
+    with pa.ipc.open_stream(buffer, options=pa.ipc.IpcReadOptions(ensure_alignment=pa.ipc.Alignment.DataTypeSpecific)) as stream:
+        result = stream.read_next_batch()
+        try:
+            stream.read_next_batch()
+        except StopIteration:
+            pass
+        else:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Output Arrow leaf has more than its original single batch')
+    result.validate(full=True)
+    if result.num_rows != rows:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Output Arrow rows differ from their original descriptor')
+    if b'demiflow.result.positions.v1' in (result.schema.metadata or {}):
+        return None  # The ordinary Record reader authenticates original lineage.
+    schema = RecordSchemas(store=store, bounds=bounds).read(ArtifactRef(**schema_ref)) if schema_ref is not None else None
+    if schema is None or not schema.equals(result.schema, check_metadata=True):
+        raise DataflowError('CORRUPT_ARTIFACT', 'Native output Arrow schema differs from its descriptor')
+    return result
+
+
+def verify_prefix(previous, current, *, store, bounds, schema_ref):
+    def boundary(old, old_rows, new, new_rows):
+        if old.media_type == new.media_type == ARROW_STREAM_MEDIA:
+            if 6 * (old.size_bytes + new.size_bytes) + 131072 > bounds.max_resident_bytes:
+                raise DataflowError('BUDGET_EXCEEDED', 'Output prefix Arrow leaves exceed their shared read window')
+            old_batch = _native_arrow(old, old_rows, store=store, bounds=bounds, schema_ref=schema_ref)
+            new_batch = _native_arrow(new, new_rows, store=store, bounds=bounds, schema_ref=schema_ref)
+            if old_batch is not None or new_batch is not None:
+                if (old_batch is None or new_batch is None
+                        or not old_batch.equals(new_batch.slice(0, old_rows), check_metadata=True)):
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Native output boundary changed confirmed records')
+                return
+        left, right = (_reader(store, bounds, old, old_rows, schema_ref),
+                       _reader(store, bounds, new, new_rows, schema_ref))
+        try:
+            for _ in range(old_rows):
+                if left.pop() != right.pop():
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Output boundary changed already confirmed records')
+            try:
+                left.peek()
+            except StopIteration:
+                pass
+            else:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Confirmed boundary row count differs from its actual leaf')
+        except StopIteration as exc:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Output boundary has fewer records than its original range') from exc
+        finally:
+            left.close()
+            right.close()
+    verify_segment_prefix(store, ArtifactRef(**previous['data_ref']), ArtifactRef(**current['data_ref']), bounds,
+        previous_rows=previous['rows'], previous_bytes=previous['bytes'], current_rows=current['rows'],
+        current_bytes=current['bytes'], compare_boundary=boundary)
+
+
+def _slice_leaf(ref, rows, start, end, *, store, bounds, schema_ref):
+    """Rewrite only a boundary leaf, preserving original row identities/materials."""
+    from .terminal_blocks import TerminalBlocks
+    from .arrow_rows import PublishedArrowRows, pack_result
+    from demiflow.execution.contracts.record_codec import decode_document, encode_frame
+    reader = _reader(store, bounds, ref, rows, schema_ref)
+    blocks = TerminalBlocks(SimpleNamespace(store=store, bounds=bounds, check_stop=lambda: None),
+                            'boundary', partitioned=False)
+    try:
+        native = (_native_arrow(ref, rows, store=store, bounds=bounds, schema_ref=schema_ref)
+                  if ref.media_type == ARROW_STREAM_MEDIA else None)
+        if native is not None:
+            blocks.append_arrow_batch(native.slice(start, end-start))
+            return blocks.manifest_partitions()[0]
+        first = reader.peek_unit()
+        if isinstance(first, PublishedArrowRows):
+            lineage = first.lineage
+            packed = pack_result(first.batch.slice(start, end-start), first.positions.slice(start, end-start),
+                source_id=lineage['source'], split_id=lineage['split'], version=lineage['version'],
+                occurrence=lineage['occurrence'], sequence=lineage['sequence'] + start, bounds=bounds)
+            blocks.append_arrow_batch(packed)
+        else:
+            for index in range(rows):
+                raw, record_id, sequence, _ = reader.pop()
+                if start <= index < end:
+                    record = decode_document(raw, record_id=record_id, sequence=sequence, bounds=bounds,
+                                             retained=reader.buffered_bytes)
+                    blocks.append(record, encode_frame(record, bounds, retained=reader.buffered_bytes))
+            try:
+                reader.peek()
+            except StopIteration:
+                pass
+            else:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Output leaf has more rows than its original range')
+        return blocks.manifest_partitions()[0]
+    except StopIteration as exc:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Output leaf has fewer rows than its original range') from exc
+    finally:
+        blocks.close()
+        reader.close()
+
+
+def _verify_leaf(ref, rows, *, store, bounds, schema_ref):
+    from .arrow_rows import PublishedArrowRows
+    if ref.media_type == ARROW_STREAM_MEDIA and _native_arrow(
+            ref, rows, store=store, bounds=bounds, schema_ref=schema_ref) is not None:
+        return
+    reader = _reader(store, bounds, ref, rows, schema_ref)
+    actual = 0
+    try:
+        while True:
+            try:
+                value = reader.peek_unit()
+            except StopIteration:
+                break
+            if isinstance(value, PublishedArrowRows):
+                actual += value.batch.num_rows
+                reader.pop_batch()
+            else:
+                reader.pop()
+                actual += 1
+            if actual > rows:
+                break
+        if actual != rows:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Output leaf actual rows differ from its descriptor')
+    finally:
+        reader.close()
+
+
+def append_range(forest, part, *, start, end, store, bounds, schema_ref):
+    """Append actual new leaves, never an index root disguised as a data leaf."""
+    root = ArtifactRef(**part['data_ref'])
+    if type(start) is not int or type(end) is not int or not 0 <= start <= end <= part['rows']:
+        raise DataflowError('INVALID_CONTRACT', 'Output range is outside its original partition')
+    verify_segment_head(store, root, bounds, rows=part['rows'], size=part['bytes'])
+    if not part['rows'] and root.media_type != SEGMENTS_MEDIA:
+        _verify_leaf(root, 0, store=store, bounds=bounds, schema_ref=schema_ref)
+    entries = (range_segments(store, root, bounds, start=start, end=end)
+               if root.media_type == SEGMENTS_MEDIA else iter(((root, 0, part['rows']),)))
+    copied = 0
+    try:
+        for ref, offset, rows in entries:
+            lo, hi = max(0, start-offset), min(rows, end-offset)
+            if lo >= hi:
+                continue
+            if lo == 0 and hi == rows:
+                _verify_leaf(ref, rows, store=store, bounds=bounds, schema_ref=schema_ref)
+                forest.append(ref, rows=rows)
+            else:
+                selected = _slice_leaf(ref, rows, lo, hi, store=store, bounds=bounds, schema_ref=schema_ref)
+                # The boundary writer also returns an index, so append its
+                # leaves through this same original traversal.
+                append_range(forest, selected, start=0, end=hi-lo, store=store, bounds=bounds, schema_ref=schema_ref)
+            copied += hi-lo
+    finally:
+        close = getattr(entries, 'close', None)
+        if close is not None:
+            close()
+    if copied != end-start:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Output index did not cover its original new row range')
+
+
+def range_part(part, *, start, end, store, bounds, schema_ref):
+    forest = SegmentForest(store, bounds)
+    append_range(forest, part, start=start, end=end, store=store, bounds=bounds, schema_ref=schema_ref)
+    return dict(part, data_ref=asdict(forest.seal()), rows=forest.rows, bytes=forest.bytes)

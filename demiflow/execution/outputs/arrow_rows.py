@@ -80,7 +80,8 @@ class PublishedArrowRows:
         try:
             self.lineage = json.loads((result.schema.metadata or {})[b'demiflow.result.positions.v1'])
             if (set(self.lineage) != {'source','split','version','occurrence','sequence'}
-                    or type(self.lineage['sequence']) is not int or self.lineage['sequence'] != first
+                    or type(self.lineage['sequence']) is not int or not 0 <= self.lineage['sequence'] < 2**63
+                    or first is not None and self.lineage['sequence'] != first
                     or type(self.lineage['version']) is not int
                     or any(not isinstance(self.lineage[k], str) or not self.lineage[k]
                            for k in ('source','split','occurrence'))):
