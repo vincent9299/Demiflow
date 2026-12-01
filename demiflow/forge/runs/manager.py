@@ -764,7 +764,7 @@ def _describe(run_id, value):
                 from demiflow.execution.host.inspection import verify_graph_write_no_effect
                 if verify_graph_write_no_effect(directory(m['root'], run_id), spec,
                         report_digest=m['report_digest'], attempt=state.get('attempt'),
-                        deadline=operation_budget.current_deadline()):
+                        deadline=operation_budget.current_deadline(), metadata_reader=_output_metadata):
                     status = 'no_effect'
         if spec.get('publication') == 'graph_write_v1' and result is not None:
             # The same original verified ACK supplies both views. A stopped

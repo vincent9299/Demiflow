@@ -98,10 +98,11 @@ def verify_graph_write_output(directory, output, *, report_digest, attempt=None,
     return None if result is not None and result['kind'] == 'no_effect' else result
 
 
-def verify_graph_write_no_effect(directory, output, *, report_digest, attempt=None, deadline=None):
+def verify_graph_write_no_effect(directory, output, *, report_digest, attempt=None, deadline=None,
+                                 metadata_reader=None):
     """Original ACKed empty-selection/finish proof, never a published result."""
     result = _verified_graph_write(directory, output, report_digest=report_digest,
-        attempt=attempt, deadline=deadline)
+        attempt=attempt, deadline=deadline, metadata_reader=metadata_reader)
     return result is not None and result['kind'] == 'no_effect'
 
 
