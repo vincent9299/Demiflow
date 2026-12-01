@@ -358,7 +358,7 @@ class FakeExecutor:
 
 
 class FakeRuntime(WORKER_SERVICES.WorkerRuntime):
-    def __init__(self, launch_spec, *, control=None, manifest_loader=None, peer_bind_host="127.0.0.1"):
+    def __init__(self, launch_spec, *, control=None, peer_bind_host="127.0.0.1"):
         assert peer_bind_host == "127.0.0.1"
         self._control = control
         self._v3_config = dict(launch_spec.get('dataflow_v3') or {})

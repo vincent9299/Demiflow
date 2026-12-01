@@ -153,7 +153,17 @@ def inspect_submission(root, *, table_resolver, entry, parameters, limits, expli
     view = native_submission_view(captured)
     for index, path in enumerate(captured.submission['object_roots']):
         resources['objects-' + str(index)] = dict(kind='objects', root=path, access='write')
-    result = dict(format=FORMAT, status='compiled', entry=entry,
+    # Host credentials are names from the original generic resource facts.
+    # Keep the first graph's native contract exact: later sealed declarations
+    # only extend the existing host environment allowlist, never that graph.
+    credentials = set(captured.submission['credential_names'])
+    if sequence:
+        for node in passive['nodes']:
+            credentials.update(resource['name'] for resource in node['analysis'].get('resources', ())
+                               if resource['kind'] == 'credential')
+    from .native_resources import environment_names
+    credential_names = environment_names(sorted(credentials))
+    result = dict(format=FORMAT, status='compiled', entry=entry, credential_names=credential_names,
         **{k: view[k] for k in ('nodes', 'edges', 'value_edges', 'actions', 'operators') if k in view},
         native_contract=contract, native_dag=view['dag'], native_details=details,
         pipeline_detail=pipeline,
@@ -269,7 +279,8 @@ def verify_basis(root, manifest, report, *, sealed_packages=()):
     verify_shared_sources(binding, sealed_packages=sealed_packages)
     for resource in binding['resources'].values():
         if resource['kind'] in {'config', 'file'} and hashlib.sha256(read_bounded(
-                ws.relative_path(base, resource['path']), resource['max_bytes'])).hexdigest() != resource['sha256']:
+                ws.relative_path(base, resource['path']),
+                1024**2 if resource['kind'] == 'config' else resource['max_bytes'])).hexdigest() != resource['sha256']:
             raise ForgeError('Native prepared resource changed', code='conflict')
     if manifest['parameter_path'] and ws.read_control(root / manifest['parameter_path']) != manifest['original_parameters']:
         raise ForgeError('Native prepared parameters changed', code='conflict')

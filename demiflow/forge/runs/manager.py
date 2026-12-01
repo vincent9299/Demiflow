@@ -477,7 +477,7 @@ def _prepare(root, entry, *, params, outputs=None, new_outputs=True, limits=None
         metadata=metadata, declared_outputs=output_specs, explicit_limits=explicit_limits,
         source_modules=source_modules, dependencies=dependencies,
         inspector_op=authority.inspector_operation)
-    ledgers, budgets, credentials = [], {}, set(report['native_contract']['credential_names'])
+    ledgers, budgets, credentials = [], {}, set(report['credential_names'])
     observation_instances = report['observation_instances']
     from demiflow.forge.runs.domain import MANAGEMENT_RESERVE, SEALED_BYTES
     from demiflow.forge.runs import native_resources

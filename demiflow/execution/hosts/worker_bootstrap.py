@@ -19,7 +19,6 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 
-from demiflow.execution.storage.artifacts import read
 from demiflow.execution.contracts.errors import ProtocolError
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, document
 from demiflow.execution.worker.runtime import validate_worker_launch
@@ -216,12 +215,6 @@ def recv_message(sock):
     return json.loads(raw)
 
 
-def _manifest_loader(directory):
-    def load(ref):
-        return read(Path(directory) / (ref["sha256"] + ".json"))
-    return load
-
-
 def _run_v3_worker(launch_spec, sock):
     """One socket reader serves replies while the command thread verifies/restores.
 
@@ -342,39 +335,10 @@ def _run_v3_worker(launch_spec, sock):
 
 
 def run_worker(launch_spec, sock):
-    if "dataflow_v3" in launch_spec:
-        return _run_v3_worker(launch_spec, sock)
-    from demiflow.execution.worker.runtime import WorkerRuntime
-
-    def send(frame):
-        send_message(sock, frame)
-
-    runtime = WorkerRuntime(
-        launch_spec, control=send,
-        manifest_loader=_manifest_loader(launch_spec["directory"]))
-    runtime.register()
-    try:
-        while True:
-            message = recv_message(sock)
-            if message is None:
-                break
-            if "kind" not in message:
-                continue
-            operation_id = message["operation_id"]
-            try:
-                receipt = runtime.handle(message, now_ms=int(time.time() * 1000))
-                send({"response_to": operation_id, "receipt": receipt})
-            except ProtocolError as exc:
-                send({"response_to": operation_id, "error": exc.to_dict()})
-            kind = message["kind"]
-            if kind == "Restore":
-                runtime.ready(message["payload"]["assignment_ref"])
-            if kind in ("Drain", "Quiesce", "Cancel"):
-                break
-    finally:
-        runtime.close()
-        sock.close()
-    return runtime
+    """Serve only the current sealed Worker through the common socket protocol."""
+    validate_worker_launch(launch_spec)
+    _validate_v3_launch(launch_spec)
+    return _run_v3_worker(launch_spec, sock)
 
 
 def _validate_v3_launch(launch_spec):
@@ -394,16 +358,18 @@ def _validate_v3_launch(launch_spec):
 
 
 def main():
-    launch_path = os.environ[LAUNCH_ENV]
+    launch_path = Path(os.environ[LAUNCH_ENV])
     control_fd = int(os.environ[CONTROL_FD_ENV])
-    raw = Path(launch_path).read_bytes()
-    if len(raw) > _MAX_LAUNCH_BYTES:
-        raise RecoveryContractError("Worker launch spec exceeds byte budget")
-    launch_spec = json.loads(raw)
-    Path(launch_path).unlink(missing_ok=True)
-    if "dataflow_v3" in launch_spec:
-        _validate_v3_launch(launch_spec)
-    run_worker(launch_spec, socket.socket(fileno=control_fd))
+    with socket.socket(fileno=control_fd) as sock:
+        try:
+            with launch_path.open('rb') as stream:
+                raw = stream.read(_MAX_LAUNCH_BYTES + 1)
+            if len(raw) > _MAX_LAUNCH_BYTES:
+                raise RecoveryContractError("Worker launch spec exceeds byte budget")
+            launch_spec = json.loads(raw)
+        finally:
+            launch_path.unlink(missing_ok=True)
+        run_worker(launch_spec, sock)
 
 
 def spawn_local_worker(launch_spec, *, log_path=None):

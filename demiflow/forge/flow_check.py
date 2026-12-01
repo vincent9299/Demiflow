@@ -1311,7 +1311,7 @@ class FlowChecker:
                         node,
                         module,
                     )
-                if description["async"] and kind not in ('map', 'map_batches') and sem["execution"] != "stream":
+                if description["async"] and kind not in ('map', 'flat_map', 'map_batches') and sem["execution"] != "stream":
                     self.fail(
                         "OP-02",
                         "Synchronous node cannot accept an async callable",

@@ -393,7 +393,7 @@ def test_b011(tmp_path):
         item = env.make(load=False)
         launch = _launch(item, tmp_path)
         runtime = WorkerRuntime(launch)
-        assert runtime._v3 and runtime.state == 'REGISTERED' and runtime.authority is None
+        assert runtime.state == 'REGISTERED' and not hasattr(runtime, 'authority')
         assert runtime._v3_executor is None and runtime._limits
         no_limits = dict(launch, dataflow_v3=dict(launch['dataflow_v3']))
         del no_limits['dataflow_v3']['limits']
@@ -422,13 +422,13 @@ def test_b012(tmp_path, monkeypatch):
             with monkeypatch.context() as patch:
                 patch.setattr('demiflow.execution.seal.plan.RunJournal', forbidden)
                 runtime._verify({'manifest_id': pin, 'sha256': pin})
-            assert runtime._v3_executor._state == 'loaded' and runtime.authority is None
-            runtime._v3 = False
+            assert runtime._v3_executor._state == 'loaded' and not hasattr(runtime, 'authority')
+            legacy = dict(_launch(item, tmp_path))
+            del legacy['dataflow_v3']
             with pytest.raises(ProtocolError) as exc:
-                runtime._verify({'manifest_id': pin, 'sha256': pin})
-            assert exc.value.code == 'INVALID_SPEC'
+                WorkerRuntime(legacy)
+            assert exc.value.code == 'UNSUPPORTED_CAPABILITY'
         finally:
-            runtime._v3 = True
             runtime.close()
 
 
@@ -457,7 +457,7 @@ def test_b014(tmp_path):
             runtime.activate_assignment(item.assignment)
             executor = runtime._v3_executor
             assert runtime.state == 'ACTIVATED' and executor._state == 'restored'
-            assert runtime.authority is None and executor._work_start_thread.is_alive()
+            assert not hasattr(runtime, 'authority') and executor._work_start_thread.is_alive()
             assert not hasattr(executor, '_runner') and not executor._readers and not executor._kernels
         finally:
             runtime.close()
@@ -476,7 +476,7 @@ def test_b015(tmp_path):
                 {'artifact_manifest_ref': {'manifest_id': pin, 'sha256': pin},
                  'required_capabilities': ['cpu']}, int(time.time() * 1000))
             assert receipt['kind'] == 'Verified' and runtime.state == 'VERIFIED'
-            assert runtime._v3_executor.assignment == item.assignment and runtime.authority is None
+            assert runtime._v3_executor.assignment == item.assignment and not hasattr(runtime, 'authority')
         finally:
             runtime.close()
 
@@ -489,7 +489,8 @@ def test_b016(tmp_path):
             _activate(runtime, item)
             runtime._drain({'reason': 'done', 'deadline_ms': 100})
             assert not runtime._admit_open and runtime._v3_executor._state == 'draining'
-            assert runtime._v3_executor.step(max_records=1, deadline_ms=100).end_of_input
+            with pytest.raises(DataflowError, match='business step requires activation'):
+                runtime._v3_executor.step(max_records=1, deadline_ms=100)
         finally:
             runtime.close()
 
@@ -509,7 +510,8 @@ def test_b017(tmp_path):
             _activate(runtime, item)
             runtime._cancel({'reason': 'stop', 'deadline_ms': 100})
             assert runtime._v3_executor._cancel_event.is_set()
-            assert runtime._v3_executor.step(max_records=1, deadline_ms=100).processed == 0
+            with pytest.raises(DataflowError, match='business step requires activation'):
+                runtime._v3_executor.step(max_records=1, deadline_ms=100)
         finally:
             runtime.close()
 

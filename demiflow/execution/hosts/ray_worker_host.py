@@ -7,12 +7,10 @@ host and transport.
 import threading
 import time
 from collections import deque
-from pathlib import Path
 
 import ray
 from ray.exceptions import GetTimeoutError, RayActorError
 
-from demiflow.execution.storage.artifacts import read as _read_artifact
 from ..contracts.errors import ProtocolError
 from ..worker.runtime import WorkerRuntime, validate_worker_launch
 
@@ -35,13 +33,8 @@ class _RayWorkerHost:
                     raise RuntimeError("Worker outbox exceeded its bounded budget")
                 self._outbox.append(frame)
 
-        directory = launch_spec["directory"]
-
-        def manifest_loader(ref):
-            return _read_artifact(Path(directory) / (ref["sha256"] + ".json"))
-
         self.runtime = WorkerRuntime(
-            launch_spec, control=send, manifest_loader=manifest_loader)
+            launch_spec, control=send)
         self.runtime.register()
 
     def identity(self):

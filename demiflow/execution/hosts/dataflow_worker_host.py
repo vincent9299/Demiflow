@@ -19,7 +19,6 @@ from collections import deque
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from demiflow.execution.storage.artifacts import read as _read_artifact
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 
@@ -75,18 +74,13 @@ class HostedDataflowWorker:
         config["transport"] = self._mailbox
         launch_spec = dict(launch_spec)
         launch_spec["dataflow_v3"] = config
-        directory = launch_spec["directory"]
-
-        def manifest_loader(ref):
-            return _read_artifact(Path(directory) / (ref["sha256"] + ".json"))
-
         def control(envelope):
             with self._lock:
                 if len(self._control_outbox) >= _MAX_CONTROL_OUTBOX:
                     raise DataflowError("BUDGET_EXCEEDED", "worker control outbox exceeded its budget")
                 self._control_outbox.append(envelope)
 
-        self._runtime = WorkerRuntime(launch_spec, control=control, manifest_loader=manifest_loader,
+        self._runtime = WorkerRuntime(launch_spec, control=control,
                                       peer_bind_host=peer_bind_host)
         self._runtime.register()
 

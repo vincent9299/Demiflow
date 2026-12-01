@@ -1,19 +1,10 @@
-"""Worker-side lifecycle command executor (U2/S3).
+"""K3 lifecycle for the common sealed dataflow Worker.
 
-Consumes the frozen E2 contracts (K3 worker messages, K1 manifest, envelope
-fencing) without redefining them. The driver owns a WorkerProtocolModel per
-worker for receipts/idempotency/fence; this runtime performs the actual side
-effects: K1 recheck, read-only state restore, granted-fence authority attach at
-Activate, the business-input gate, and drain/cancel. Sealed dataflow workers
-run the v3 assignment. Standalone K3 workers only hold their granted authority.
+Physical activation verifies the delivered grant but grants no business work.
+The original executor owns work activation through authenticated RuntimeServices;
+this host never opens a driver RunJournal or restores legacy worker authority.
 """
 
-from contextlib import contextmanager
-from demiflow.errors import ExecutionConflict
-from demiflow.execution.contracts.envelope import validate_grant
-from demiflow.execution.pipeline.run_context import current_run, run_scope, action_scope, persisting_effect_scope, is_persisting_effect, active_limits
-from demiflow.execution.journal.run_journal import RunJournal
-from demiflow.execution.contracts.recovery_contract import RunRef
 
 import json
 import threading
@@ -32,19 +23,10 @@ import time
 import uuid
 from pathlib import Path
 
-from ..contracts.artifact import verify_manifest
 from demiflow.execution.contracts.envelope import WORKER_PROTOCOL_VERSION, check_boot, check_controller_epoch, check_grant, require_capabilities
 from demiflow.execution.worker.control_receipts import OperationReceipts
 from ..contracts.errors import ProtocolError
 from ..contracts.worker import apply_assignment, next_worker_state, validate_message
-from demiflow.execution.contracts.recovery_contract import RecoveryContractError
-
-
-class _ReadContext:
-    """Read-only directory/limits view for state restore before Activate."""
-
-    def __init__(self, directory, limits):
-        self.directory, self.limits = directory, limits
 
 
 def _decode_v3_ref(value, *, type_name, media_type, store, bounds):
@@ -124,12 +106,16 @@ def _build_v3_executor(config, *, control, peer_bind_host):
 
 def validate_worker_launch(launch_spec):
     """Reject the retired business worker before allocating a host or opening its journal."""
-    if "execution" in launch_spec:
-        raise ProtocolError("INVALID_SPEC", "pre-v3 worker execution has been retired")
+    if not isinstance(launch_spec, dict):
+        raise ProtocolError("INVALID_SPEC", "worker launch must be a mapping")
+    if "execution" in launch_spec or "dataflow_v3" not in launch_spec:
+        raise ProtocolError("UNSUPPORTED_CAPABILITY", "pre-v3 worker execution has been retired")
+    if type(launch_spec["dataflow_v3"]) is not dict or not launch_spec["dataflow_v3"]:
+        raise ProtocolError("INVALID_SPEC", "worker launch requires a sealed dataflow payload")
 
 
 class WorkerRuntime:
-    def __init__(self, launch_spec, *, control=None, manifest_loader=None, peer_bind_host="127.0.0.1"):
+    def __init__(self, launch_spec, *, control=None, peer_bind_host="127.0.0.1"):
         validate_worker_launch(launch_spec)
         self.directory = Path(launch_spec["directory"]).absolute()
         self.run_id = launch_spec["run_id"]
@@ -143,38 +129,25 @@ class WorkerRuntime:
         self.receipts = OperationReceipts()
         self.plan_revision = 0
         self.assignment = None
-        self.authority = None
         self._control = control
         self._peer_bind_host = peer_bind_host
-        self._manifest_loader = manifest_loader
-        self._restored = {}
         self._admit_open = False
         self._draining = False
         self._v3_config = launch_spec.get("dataflow_v3")
-        self._v3 = self._v3_config is not None
         self._v3_executor = None
-        if self._v3:
-            # v3 workers never open the driver RunJournal database; limits and
-            # the code pin come from the sealed launch payload and are mandatory
-            # (no silent empty default — finite-resource premise I08 / code-pin).
-            from ..contracts.dataflow_errors import DataflowError
-            config = self._v3_config or {}
-            limits = config.get("limits")
-            if type(limits) is not dict or not limits:
-                raise DataflowError("INVALID_CONTRACT", "v3 launch payload missing limits")
-            self._limits = dict(limits)
-            digest = launch_spec.get("artifact_digest_observed") or config.get("code_pin")
-            if not digest:
-                raise DataflowError("CODE_MISMATCH", "v3 launch payload missing code pin observation")
-            self._artifact_digest_observed = digest
-        else:
-            from demiflow.execution.journal.run_journal import RunJournal
-            config = RunJournal(self.directory).recovery_identity()
-            if config is None or config["run_id"] != self.run_id:
-                raise RecoveryContractError("Worker launch run identity differs")
-            self._limits = config["limits"]
-            self._artifact_digest_observed = launch_spec.get(
-                "artifact_digest_observed", config["platform_revision"])
+        # v3 workers never open the driver RunJournal database; limits and
+        # the code pin come from the sealed launch payload and are mandatory
+        # (no silent empty default — finite-resource premise I08 / code-pin).
+        from ..contracts.dataflow_errors import DataflowError
+        config = self._v3_config or {}
+        limits = config.get("limits")
+        if type(limits) is not dict or not limits:
+            raise DataflowError("INVALID_CONTRACT", "v3 launch payload missing limits")
+        self._limits = dict(limits)
+        digest = launch_spec.get("artifact_digest_observed") or config.get("code_pin")
+        if not digest:
+            raise DataflowError("CODE_MISMATCH", "v3 launch payload missing code pin observation")
+        self._artifact_digest_observed = digest
 
     # ---- worker->driver events (K3 envelopes; driver model validates) ----
     def _envelope(self, kind, payload):
@@ -237,12 +210,10 @@ class WorkerRuntime:
         if kind == "Assign":
             self.plan_revision = apply_assignment(self.plan_revision, payload["assignment"])
             self.assignment = payload["assignment"]
-            if self._v3:
-                self._v3_ensure_executor().start_work_service()
+            self._v3_ensure_executor().start_work_service()
             return {"kind": "Assigned", "plan_revision": self.plan_revision}
         if kind == "CheckpointRequest":
-            if self._v3:
-                self._v3_ensure_executor().request_cut(payload["cut"])
+            self._v3_ensure_executor().request_cut(payload["cut"])
             return {"kind": "CheckpointAck", "state_refs": [], "inflight_desc": [],
                     "channel_cuts": []}
         if kind in ("Quiesce", "Drain"):
@@ -264,36 +235,21 @@ class WorkerRuntime:
         return self._v3_executor
 
     def _verify(self, ref):
-        if self._v3:
-            from ..contracts.dataflow_errors import DataflowError
-            assignment = _decode_v3_assignment(self._v3_config)
-            if ref.get("sha256") != assignment.sealed.code_pin_ref.digest:
-                raise DataflowError("CODE_MISMATCH", "Control manifest differs from sealed assignment")
-            # Loads and hashes the original sealed refs, and verifies the installed
-            # platform and user programs. This path never opens RunJournal.
-            self._v3_ensure_executor()
-            return
-        # Fail-closed for v2 and v3 alike: VerifyArtifactAndCapabilities runs
-        # before Assign/load, so nothing has been verified yet at this point.
-        if self._manifest_loader is None:
-            raise ProtocolError("INVALID_SPEC", "manifest loader is not wired")
-        verify_manifest(self._manifest_loader(ref), ref)
+        from ..contracts.dataflow_errors import DataflowError
+        assignment = _decode_v3_assignment(self._v3_config)
+        pin = assignment.sealed.code_pin_ref.digest
+        if ref.get("sha256") != pin or ref.get("manifest_id") != pin:
+            raise DataflowError("CODE_MISMATCH", "Control manifest differs from sealed assignment")
+        # Load and hash original sealed refs and installed programs, without a DB.
+        self._v3_ensure_executor()
 
     def _restore(self, state_refs):
-        if self._v3:
-            config = self._v3_config or {}
-            from ..contracts.dataflow_errors import DataflowError
-            if state_refs or set(config) & {'recovery_image', 'recovery_image_wire', 'recovery_image_ref'}:
-                raise DataflowError('INCOMPATIBLE_HISTORY', 'Physical restore cannot open business recovery material')
-            self._v3_ensure_executor().restore()
-            return []
-        from demiflow.execution.storage.state_artifacts import StateArtifacts
-        artifacts = StateArtifacts(_ReadContext(self.directory, self._limits))
-        checksums = []
-        for ref in state_refs:
-            self._restored[ref["state_id"]] = artifacts.read(ref)
-            checksums.append(ref["sha256"])
-        return checksums
+        config = self._v3_config
+        from ..contracts.dataflow_errors import DataflowError
+        if state_refs or set(config) & {'recovery_image', 'recovery_image_wire', 'recovery_image_ref'}:
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Physical restore cannot open business recovery material')
+        self._v3_ensure_executor().restore()
+        return []
 
     def _activate(self, payload, now_ms):
         if self.grant is None:
@@ -302,17 +258,7 @@ class WorkerRuntime:
             raise ProtocolError("GRANT_REVOKED", "activation grant_ref differs from delivered grant")
         check_grant(self.grant, controller_epoch=self.controller_epoch,
                     allocation_id=self.allocation_id, boot_id=self.boot_id, now_ms=now_ms)
-        if self._v3:
-            # Physical activation never opens readers or starts user code.
-            return
-        # Attaching verifies journal runtime_owner==(attempt, granted fence); a
-        # driver restart that replaced the fence fails here (ExecutionConflict).
-        # Bind only after a successful enter so a rejected attach leaves no
-        # dangling authority and cannot poison a later activation.
-
-        authority = WorkerAuthority(self.directory, self.grant)
-        authority.__enter__()
-        self.authority = authority
+        # Physical activation never opens readers or starts user code.
 
     def _drain(self, payload):
         self._admit_open = False
@@ -326,8 +272,6 @@ class WorkerRuntime:
         if self._v3_executor is not None:
             self._v3_executor.cancel(payload.get("reason", "cancel"),
                                      deadline_ms=int(payload.get("deadline_ms", 1000)))
-        elif self.authority is not None:
-            self.authority.cancel_local()
         # In-flight converges under the existing cancel_grace; unconfirmed
         # effects are never declared successful.
 
@@ -340,15 +284,9 @@ class WorkerRuntime:
 
     def close(self):
         self._admit_open = False
-        if self._v3:
-            if self._v3_executor is not None:
-                self._v3_executor.close()
-                self._v3_executor = None
-            return
-        if self.authority is not None:
-            self.authority.__exit__(None, None, None)
-            self.authority = None
-
+        if self._v3_executor is not None:
+            self._v3_executor.close()
+            self._v3_executor = None
 
     def activate_assignment(self, assignment: "WorkerAssignment") -> None:
         from demiflow.execution.contracts.worker import make_worker_control_assignment
@@ -1046,189 +984,3 @@ class WorkerJournalClient:
                 or expiry <= lease.expires_at_ms):
             raise DataflowError('FENCED', 'Stale, foreign or expired lease renewal')
         self._root._physical_lease = replace(lease, expires_at_ms=expiry)
-
-
-class WorkerAuthority:
-    """The fenced subset of RunContext a worker may use; lifecycle stays driver-only."""
-
-    def __init__(self, directory, grant, *, check_stop=None):
-        validate_grant(grant)
-        self._grant = dict(grant)
-        raw = Path(directory).absolute()
-        if any(p.is_symlink() for p in (raw, *raw.parents)):
-            raise RecoveryContractError("Run directory contains a symlink")
-        self.directory = raw
-        self.fence = grant["fence"]
-        self.attempt = grant["attempt"]
-        self.scope_id = grant["scope_id"]
-        self.allocation_id = grant["allocation_id"]
-        self.boot_id = grant["boot_id"]
-        self.controller_epoch = grant["controller_epoch"]
-        self.check_stop_callback = check_stop
-        self.journal = RunJournal(self.directory, attempt=self.attempt)
-        self._object_resource_lock = threading.RLock()
-        self._quarantined_workers = []
-        self._local_cancel = False
-        self._draining = False
-        self.active = False
-        self.position = 0
-        self._connections = None
-        self._run_scope = None
-
-    def _verify_owner(self):
-        from demiflow.execution.journal.run_reader import read_runtime_owner
-        row = read_runtime_owner(self.journal)
-        if row is None or tuple(row) != (self.attempt, self.fence):
-            raise ExecutionConflict("Worker grant is not the current execution owner")
-
-    def __enter__(self):
-        if current_run() is not None:
-            raise RecoveryContractError("A worker cannot nest an independent run context")
-        configuration = self.journal.recovery_identity()
-        if configuration is None:
-            raise RecoveryContractError("Worker run has no unified recovery contract")
-        if configuration["run_id"] != self._grant["run_id"]:
-            raise RecoveryContractError("Worker grant run identity differs")
-        self._verify_owner()
-        self.ref = RunRef(str(self.directory), configuration["run_id"])
-        self._limits = configuration["limits"]
-        self.explicit_limits = frozenset(configuration.get("limits_explicit", ()))
-        self.deadline = configuration["started_at"] + self._limits["timeout_s"]
-        self.started = time.monotonic()
-        self._connections = self.journal.connection_scope()
-        self._connections.__enter__()
-        self.active = True
-        self._run_scope = run_scope(self)
-        self._run_scope.__enter__()
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        self.active = False
-        try:
-            if self._connections is not None:
-                self._connections.__exit__(exc_type, exc, tb)
-        finally:
-            if self._run_scope is not None:
-                self._run_scope.__exit__(exc_type, exc, tb)
-        return False
-
-    @property
-    def limits(self):
-        return active_limits(self, self._limits)
-
-    @limits.setter
-    def limits(self, value):
-        self._limits = value
-
-    def cancel_local(self):
-        self._local_cancel = True
-
-    def check_stop(self):
-        if not self.active:
-            raise RecoveryContractError("Execution context is closed")
-        if self._local_cancel:
-            raise RecoveryContractError("Worker cancellation requested")
-        if int(time.time() * 1000) >= self._grant["expires_at_ms"]:
-            raise RecoveryContractError("Worker grant expired")
-        if time.time() > self.deadline or time.monotonic() - self.started > self._limits["timeout_s"]:
-            raise RecoveryContractError("Execution time budget exhausted")
-        if is_persisting_effect(self):
-            return
-        if self._draining:
-            raise RecoveryContractError("Execution is draining an isolated native writer")
-        if self.check_stop_callback is not None:
-            self.check_stop_callback()
-        self._verify_owner()
-        state = self.journal.execution_status()
-        if state["status"] in {"stopping", "cancelled"}:
-            raise RecoveryContractError("Execution cancellation requested")
-
-    @contextmanager
-    def persist_admitted_effect(self):
-        with persisting_effect_scope(self):
-            yield
-
-    @contextmanager
-    def action_scope(self, action_id):
-        """Bind the driver's pre-bound child action read-only; never bind a new one."""
-        record = self.journal.execution_action(action_id)
-        if record is None:
-            raise RecoveryContractError("Worker action was not bound by the driver")
-        action = WorkerAction(self, action_id, record["declaration"])
-        action.replaying = record["result"] is not None
-        with action_scope(action):
-            yield action
-
-    def quarantine_worker(self, worker):
-        if worker not in self._quarantined_workers:
-            self._quarantined_workers.append(worker)
-
-    def allocate_artifact(self, path, *, commit_id=None, size=0, atomic=True):
-        self.journal.allocate_artifact(self.fence,
-            self.journal.artifact_name(path), commit_id=commit_id, size=size, atomic=atomic)
-
-    def reserve_artifact_bytes(self, path, size, *, atomic=False):
-        self.journal.resize_artifact(self.fence, self.journal.artifact_name(path), size, atomic=atomic)
-
-    def release_temporaries(self, paths):
-        names = []
-        for path in paths:
-            name = self.journal.artifact_name(path)
-            names.extend((name, name + ".staging"))
-        self.journal.release_temporaries(self.fence, names)
-
-    @contextmanager
-    def temporary_artifacts(self):
-        paths = []
-        def allocate(path):
-            if len(paths) >= 64:
-                raise RecoveryContractError("Temporary producer allocation count exceeds budget")
-            self.allocate_artifact(path, atomic=False)
-            paths.append(path)
-        try:
-            yield allocate
-        finally:
-            self.release_temporaries(paths)
-
-    def object_namespace(self, logical_root):
-        from demiflow.execution.storage.object_resources import bind_namespace
-        with self._object_resource_lock:
-            return bind_namespace(self, logical_root)
-
-    def publication_guard(self):
-        return self.journal.publication_guard(self.fence)
-
-    def reserve(self, name, amount=1, *, reservation_id=None, ceiling=None):
-        import uuid
-        self.check_stop()
-        ceiling = self.limits["max_requests"] if ceiling is None else ceiling
-        return self.journal.reserve_budget(self.fence, name,
-            reservation_id or uuid.uuid4().hex, amount, ceiling)
-
-    def reserve_output(self, component, amount, *, reservation_id=None, admitted=False):
-        import uuid
-        self.check_stop()
-        if component not in {"row_bytes", "object_bytes"}:
-            raise RecoveryContractError("Unknown native output component")
-        limit = self.limits["max_output_bytes"]
-        charges = {component: (amount, limit), "output_bytes": (amount, limit)}
-        if not admitted:
-            charges["output_admission_bytes"] = (amount, limit)
-        return self.journal.reserve_budgets(self.fence, reservation_id or uuid.uuid4().hex, charges)
-
-class WorkerAction:
-    """Read-only proxy of the driver-bound child action; completion stays driver-only."""
-
-    def __init__(self, authority, action_id, declaration):
-        self.context = authority
-        self.action_id = action_id
-        self.declaration = declaration
-        self.semantic_id = identity(declaration)
-        self.replaying = False
-        self.object_sinks = {}
-        self.native_image_effects = False
-        self._image_replay_checked = False
-
-    @property
-    def record(self):
-        return self.context.journal.execution_action(self.action_id)

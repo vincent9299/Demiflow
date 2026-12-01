@@ -419,20 +419,34 @@ def test_f011(tmp_path):
 # ---------------------------------------------------------------------------
 # F012 driver
 # ---------------------------------------------------------------------------
-def test_f012(monkeypatch, tmp_path):
+@pytest.mark.parametrize("backend", ["local", "ray"])
+def test_f012(monkeypatch, tmp_path, backend):
     _binding_assertion()
     import demiflow.execution.pipeline.driver as driver
 
     captured = {}
 
     class _Exec:
-        NAME = "local"
+        NAME = backend
         def __init__(self, **kw):
             captured["init"] = kw
         def close(self):
             captured["closed"] = True
 
     monkeypatch.setattr(driver, "LocalDatasetExecutor", _Exec)
+    from demiflow.execution.executors import ray as ray_executor
+    from demiflow.execution.hosts import ray_connection
+    from contextlib import contextmanager
+    monkeypatch.setattr(ray_executor, 'RayDatasetExecutor', _Exec)
+    @contextmanager
+    def connect(*, namespace):
+        captured['connection'] = namespace
+        try:
+            yield
+        finally:
+            assert captured.get('closed')
+            captured['connection_closed'] = True
+    monkeypatch.setattr(ray_connection, 'connect_ray_core', connect)
 
     class _Pipeline:
         def run(self, *, dataset_executor):
@@ -472,14 +486,20 @@ def test_f012(monkeypatch, tmp_path):
 
     request = driver.PipelineDriverRequest(
         run_id="r", bundle=driver.PipelineBundleRef(root=str(tmp_path), content_digest="digest", runtime_abi="abi"),
-        bundle_root=str(tmp_path), backend="local", platform_preflight_imports=("os",),
+        bundle_root=str(tmp_path), backend=backend, namespace="test-deployment" if backend == "ray" else "", platform_preflight_imports=("os",),
         planning_policy={}, planning_policy_digest="d", planning_rule_version="v1")
     driver.execute_driver(request)
     assert len(STATE.policy_calls) == 1
-    assert STATE.policy_calls[0]["provider"] == "local"
+    assert STATE.policy_calls[0]["provider"] == ("local" if backend == "local" else "ray_core")
     ex = captured["executor"]
     assert ex.run_dataset_action is not None
-    assert ex.runtime_policy.provider == "local"
+    assert ex.runtime_policy.provider == ("local" if backend == "local" else "ray_core")
+
+
+    if backend == 'ray':
+        assert captured['connection'] == 'test-deployment' and captured['connection_closed']
+    else:
+        assert 'connection' not in captured
 
 
 # ---------------------------------------------------------------------------

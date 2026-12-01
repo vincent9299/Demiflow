@@ -140,12 +140,8 @@ def execute_driver(request: PipelineDriverRequest) -> None:
                 candidate_execution=definition.execution,
             )
         elif request.backend == "ray":
-            import ray
-            if not ray.is_initialized():
-                ray.init(
-                    address="auto", namespace=request.namespace,
-                    ignore_reinit_error=True, logging_level="ERROR",
-                )
+            from demiflow.execution.hosts.ray_connection import connect_ray_core
+            resources.enter_context(connect_ray_core(namespace=request.namespace))
             from demiflow.execution.executors.ray import RayDatasetExecutor
             dataset_executor = RayDatasetExecutor(
                 resource_root=bundle_root / "pipeline", planning_policy=policy,

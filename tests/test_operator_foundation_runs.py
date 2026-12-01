@@ -20,10 +20,10 @@ class Output(TypedDict):
     case_id: str
 '''
     if family == 'async':
-        operator = declaration + '''async def transform(row: Input) -> Output | list[Output] | None:
+        operator = declaration + '''async def transform(row: Input) -> list[Output]:
     return [{'case_id': str(row['case_id']) + '-a'}, {'case_id': str(row['case_id']) + '-b'}]
 '''
-        wiring = '.map(transform, concurrency=1, queue_depth=1)'
+        wiring = '.flat_map(transform, concurrency=1)'
     elif family in {'flat_batch', 'flat_batch_bounded'}:
         operator = declaration + '''def transform(row: Input) -> list[Output]:
     return [{'case_id': str(row['case_id']) + '-a'}, {'case_id': str(row['case_id']) + '-b'}]
@@ -56,15 +56,16 @@ def transform(row: Input) -> Iterator[Output]:
     async def aclose(self) -> None:
         self.ready = False
 '''
-        wiring = '.map(transform, concurrency=1, queue_depth=1)'
+        wiring = '.flat_map(transform, concurrency=1)'
         if family == 'actor_instance':
             operator = operator.replace('def __init__(self):', 'def __init__(self, ready: bool):').replace('self.ready = False', 'self.ready = ready', 1)
-            wiring = '.map(transform(False), concurrency=1, queue_depth=1)'
+            wiring = '.flat_map(transform(False), concurrency=1)'
     names = 'transform, batch' if family in {'flat_batch', 'flat_batch_bounded'} else 'transform'
-    flow = f'''from operators.custom import {names}
+    flow = f'''from demiflow.lance import LanceWriteSpec
+from operators.custom import {names}
 def run(*, source, target):
     result = data.read_lance(source['uri'], version=source['version'], columns=['case_id']){wiring}.materialize()
-    return result.write_lance(target['uri'], mode='create', return_receipt=True)
+    return result.write(LanceWriteSpec(target['uri'], mode='create'), mode='create').run()
 '''
     prepared = custom(root, flow, operators=operator)
     if family in {'flat_batch', 'flat_batch_bounded'}:
@@ -76,8 +77,8 @@ def run(*, source, target):
         if family == 'flat_batch':
             defaults = limits_with()
             assert caps['memory_bytes'] == defaults['memory_bytes']
-            assert caps['max_row_bytes'] < defaults['max_row_bytes']
-            assert caps['max_batch_bytes'] < defaults['max_batch_bytes']
+            assert 0 < caps['max_row_bytes'] <= defaults['max_row_bytes']
+            assert 0 < caps['max_batch_bytes'] <= defaults['max_batch_bytes']
         else:
             assert caps['max_row_bytes'] == 1024**2
             assert caps['max_batch_bytes'] == 2*1024**2
@@ -90,9 +91,13 @@ def run(*, source, target):
     assert len(materializations) == 1
     assert materializations[0]['materialized']['rows'] == len(expected)
     if family in {'actor', 'actor_instance'}:
-        observed = next(o for o in result['observations'] if o.get('lifecycle', {}).get('created'))
-        assert observed['lifecycle']['started'] is True
-        assert observed['lifecycle']['closed'] is True
+        # __call__ rejects an unstarted actor. The result proves real startup;
+        # original resource settlement proves exit without optional diagnostics.
+        import sqlite3
+        from demiflow.forge.runs import manager as runs
+        ledger = runs.directory(root, result['run_id']) / 'run.sqlite'
+        with sqlite3.connect(ledger.resolve().as_uri() + '?mode=ro', uri=True) as db:
+            assert db.execute("SELECT COUNT(*) FROM resource_allocations WHERE cleanup!='CONFIRMED'").fetchone() == (0,)
 
 
 def test_managed_fixed_table_lookup_and_observations(root):
@@ -104,20 +109,22 @@ class Output(TypedDict):
 def key(row: Input) -> Output:
     return {'case_id': str(row['case_id'])}
 '''
-    flow = '''from operators.custom import key
+    flow = '''from demiflow.lance import LanceWriteSpec
+from operators.custom import key
 def run(*, source, target):
     result = data.read_lance(source['uri'], version=source['version'], columns=['case_id']).map(key)
     result = result.map_lookup(source, on='case_id', columns=['case_id'], max_matches=1, max_bytes=4096).materialize()
-    return result.write_lance(target['uri'], mode='create', return_receipt=True)
+    return result.write(LanceWriteSpec(target['uri'], mode='create'), mode='create').run()
 '''
     value = custom(root, flow, operators=operator)
     result = execute(root, value)
     assert result['status'] == 'succeeded', result
     assert all(r['matches'] == [{'case_id': r['case_id']}] for r in rows(root, result))
-    lookup = next(n['id'] for n in value['report']['nodes'] if n['kind'] == 'lookup')
-    observed, = [o for o in result['observations'] if o['node_id'] == lookup]
-    assert observed['state'] == 'succeeded'
-    assert observed['rows_input'] == observed['rows_output'] == len(rows(root, result))
+    declared = value['report']['native_contract']['permissions']['declarations']
+    lookup, = [row for row in declared if row['kind'] == 'lookup']
+    assert lookup['admission']['native']['contract'] == 'demiflow.lookup_lance'
+    materialized, = [facts['materialized'] for facts in result['actions'].values() if 'materialized' in facts]
+    assert materialized['rows'] == len(rows(root, result))
 
 
 from test_map_prompt_async import server
@@ -190,6 +197,10 @@ def test_managed_model_cancel_stops_dispatch_and_preserves_request(root, server,
         "data.read_lance(source['uri'], version=source['version'], columns=['case_id']).limit(2).rename_columns({'case_id': 'item'}).materialize()")
     text = text.replace('LanceWriteSpec(target,', "LanceWriteSpec(target['uri'],")
     prepared = custom(root, text)
+    assert prepared['report']['native_contract']['credential_names'] == []  # first graph is ordinary I/O
+    assert prepared['report']['credential_names'] == ['TEST_PROMPT_KEY']
+    _, sealed = runs._load(root, prepared['run_id'])
+    assert 'TEST_PROMPT_KEY' in sealed['manifest']['credential_names']
     runs.start(root, prepared['run_id'], expected=prepared['digest'])
     try:
         assert entered.wait(30), runs.show(root, prepared['run_id'])

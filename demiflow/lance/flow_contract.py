@@ -82,11 +82,16 @@ def analyze_lookup(arguments, *, inputs, callables, resources):
     result = {**schema, arguments['output']: field({**scalar('list'), 'item': {**scalar('record'), 'fields': {c: table[c] for c in columns}}},
                                                  required=arguments.get('when') is None)}
     return {'fields': result, 'cardinality': 'one', 'order': 'preserved', 'driver': 'stream',
-            'kind': 'async_map', 'callable_form': 'awaitable', 'placement': 'inline', 'scope': 'stage',
-            'native': {'contract': 'demiflow.lookup_lance', 'arguments': arguments},
+            'kind': 'map', 'callable_form': 'awaitable', 'placement': 'inline', 'scope': 'stage',
+            'native': {'contract': 'demiflow.lookup_lance', 'arguments': {name: arguments.get(name) for name in
+                ('source', 'on', 'columns', 'output', 'max_matches', 'max_bytes', 'when')}},
             'resources': [{'kind': 'table', 'access': 'read', 'value': arguments['source']}],
             'reserved_bytes': 8 * 1024**2 + 2 * arguments['max_bytes'],
-            'stream_arguments': {'concurrency': arguments.get('concurrency', 1), 'queue_depth': arguments.get('queue_depth', 1), 'catch': [], 'label': 'lookup_' + arguments['output'], 'execution': 'inline', 'hard_timeout': None}}
+            'stream_arguments': dict(inputs=None, output=None, outputs=None,
+                concurrency=arguments.get('concurrency', 1), queue_depth=arguments.get('queue_depth', 1),
+                catch=[], label='lookup_' + arguments['output'], execution='inline', hard_timeout=None,
+                callable_scope='stage', row_result='mapping', node_concurrency=arguments.get('node_concurrency'),
+                concurrency_group=arguments.get('concurrency_group'))}
 
 
 def lookup_facts(actor):
