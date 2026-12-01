@@ -35,13 +35,22 @@ def write_graph(root, mode, crash=None):
     if crash:
         from demiflow.execution.checkpoint import commit
         def fault(point, commit_id):
-            if point == crash:
+            # Target the original graph-write child commit, not an earlier
+            # parent checkpoint without the native publication under test.
+            fact = context.journal.execution_commit(commit_id)
+            if point == crash and fact['action_id'] != 'action-1':
                 os._exit(37)
         commit.fault_point = fault
+    from demiflow.lance.model import LanceWriteSpec
+    target = LanceWriteSpec(str(root / 'out.lance'), mode='create',
+                            schema=pa.schema([('value', pa.int64())]))
     with context, _local_execution(workers=2, worker_mode=mode):
-        return data.from_items([{'value': 2}, {'value': None}, {'value': 2}]).write_lance(
-            str(root / 'out.lance'), mode='create',
-            schema=pa.schema([('value', pa.int64())]), return_receipt=True)
+        result = data.from_items([{'value': 2}, {'value': None}, {'value': 2}]).write(
+            target, mode='create', commit_scope='whole').run()
+        assert result.completion == 'source_exhausted' and result.committed_output_rows == 3
+        receipt, = result.write_receipts.values()
+        assert receipt['status'] == 'committed'
+        return result
 
 
 def crash_graph(root, mode='process', window='after_sink_commit_before_receipt'):
@@ -70,7 +79,7 @@ def test_crash_then_receipt_replay_returns_original_capacity(tmp_path, monkeypat
     assert pool.snapshot()['charged']['cpu_millis'] > 0
     before = RunJournal(tmp_path / 'run').execution_commits('action-1')
     receipt = write_graph(tmp_path, mode)
-    assert receipt.status == 'committed'
+    assert receipt.completion == 'source_exhausted'
     target = lance.dataset(str(tmp_path / 'out.lance'))
     assert target.version == 1
     assert target.to_table()['value'].to_pylist() == [2, None, 2]
@@ -502,7 +511,7 @@ def test_full_original_pool_is_freed_before_replay_and_next_normal_run(tmp_path,
     # needs no spare worker, and subsequent ordinary SDK work can use it again.
     capacity = {'cpu_millis': charged['cpu_millis'], 'memory_bytes': 8 * 1024 ** 3}
     monkeypatch.setattr(dataflow_capacity, 'local_capacity', lambda: (domain, capacity))
-    assert write_graph(tmp_path, 'process').status == 'committed'
+    assert write_graph(tmp_path, 'process').completion == 'source_exhausted'
     assert pool.snapshot()['charged']['cpu_millis'] == 0
     with RunContext.start(tmp_path / 'next'), _local_execution(workers=2):
         assert data.from_items([{'value': 9}]).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'value': 9}]
@@ -519,7 +528,7 @@ def test_legacy_thread_scope_recovers_only_matching_original_evidence(tmp_path, 
             value = json.loads(raw)
             value['provider_binding'] = {'provider': 'local'}
             db.execute('UPDATE resource_scopes SET document=? WHERE scope_id=?', (json.dumps(value), scope))
-    assert write_graph(tmp_path, 'thread').status == 'committed'
+    assert write_graph(tmp_path, 'thread').completion == 'source_exhausted'
     assert pool_for(domain).snapshot()['charged'] == {'cpu_millis': 0, 'memory_bytes': 0}
 
 

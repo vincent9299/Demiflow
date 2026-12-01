@@ -29,21 +29,23 @@ def test_physical_assignment_opens_no_business_and_work_is_exactly_bound(tmp_pat
         assert not executor._kernels and not executor._readers
         assert not hasattr(executor, '_runner')
 
-    def assign(endpoint, work, *, assignment_epoch):
+    def assign(endpoint, work, *, assignment_epoch, restore_ref=None):
         assignment = endpoint._assignment
         assert work.work_id == compute_whole_work_id(
             assignment.action_id, assignment.plan_revision, work.stage_id, work.partition_id)
         host = endpoint._connector._host(endpoint._allocation_id)
-        original_assign(endpoint, work, assignment_epoch=assignment_epoch)
+        original_assign(endpoint, work, assignment_epoch=assignment_epoch, restore_ref=restore_ref)
         command = {'kind': 'assign_work', 'work': encode_wire(work, type_name='PartitionWork',
-                   bounds=assignment.bounds).decode(), 'assignment_epoch': assignment_epoch,
+                   bounds=assignment.bounds).decode(), 'assignment_epoch': assignment_epoch, 'restore_ref': None,
                    **host._runtime._v3_executor._identity()}
         # A retransmitted original dispatch cannot create another runner.
-        thread = host._runtime._v3_executor._runner._thread
+        assert restore_ref is None  # This run has no historical contribution.
+        thread = host._runtime._v3_executor._work_start_thread
         host.receive(command)
-        assert host._runtime._v3_executor._runner._thread is thread
-        with pytest.raises(DataflowError, match='FENCED'):
+        assert host._runtime._v3_executor._work_start_thread is thread
+        with pytest.raises(DataflowError, match='CAPACITY_PENDING'):
             host.receive(dict(command, assignment_epoch=assignment_epoch + 1))
+        assert host._runtime._v3_executor._work_start_thread is thread
         with pytest.raises(DataflowError, match='FENCED'):
             host.receive(dict(command, boot_id='other-boot'))
 
@@ -107,8 +109,10 @@ def test_cancel_during_work_construction_keeps_control_live_and_resources_owned(
     activate, make_kernel = ThreadHostEndpoint.activate, kernels.make_kernel
     make_services = driver.make_driver_services
 
-    def services(action, *, policy, bounds):
-        return make_services(action, policy=replace(policy, control_timeout_ms=500), bounds=bounds)
+    def services(action, *, policy, bounds, exchange_shared_min_bytes):
+        assert type(exchange_shared_min_bytes) is int and exchange_shared_min_bytes > 0
+        return make_services(action, policy=replace(policy, control_timeout_ms=500), bounds=bounds,
+                             exchange_shared_min_bytes=exchange_shared_min_bytes)
 
     def capture(endpoint, assignment):
         activate(endpoint, assignment)

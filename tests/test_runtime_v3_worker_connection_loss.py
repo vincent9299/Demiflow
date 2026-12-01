@@ -19,6 +19,7 @@ from demiflow.execution.hosts.worker_bootstrap import ControlFrameReader, recv_m
 def _endpoint(sock):
     value = LocalHostEndpoint.__new__(LocalHostEndpoint)
     value._sock = sock
+    value._frame_admission = None  # Socket-only framing test, no admitted run control scope.
     value._events = deque()
     value._business_batch = None
     value._business_bytes = 0
@@ -247,6 +248,7 @@ def test_registration_timeout_is_distinct_from_eof(monkeypatch):
     from demiflow.execution.hosts import worker_bootstrap as bootstrap
     endpoint = LocalHostEndpoint.__new__(LocalHostEndpoint)
     endpoint._sock = object()
+    endpoint._frame_admission = None
     endpoint._allocation_id = 'allocation-before-register'
     endpoint._boot_id = 'original-boot'
 

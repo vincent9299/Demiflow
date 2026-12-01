@@ -30,18 +30,27 @@ def _pipeline(count):
     return data.range(count).map(_add, concurrency=1).map(_identity).map(_twice, concurrency=1)
 
 
-def _compiled():
+def _compiled(*, bounded_rows=True):
     dataset = _pipeline(8)
     request = ActionRequest(kind='take_all', source=dataset._source, plan=dataset._plan,
-        arguments={}, sink=None, programs=(), provider='ray_core',
+        arguments={'max_rows': 8, 'max_bytes': 65536}, sink=None, programs=(), provider='ray_core',
         action=RunAction(_CompileContext(), 'ray-async-suffix', {}))
-    policy, bounds = resolve_runtime_policy({'max_active_workers': 4}, {}, provider='ray_core')
+    policy, bounds = resolve_runtime_policy({'max_active_workers': 4},
+        {'max_row_bytes': 64 << 10, 'max_batch_bytes': 256 << 10} if bounded_rows else {}, provider='ray_core')
     graph = lower_action(request, bounds=bounds).graph
     stages = partition_stages(graph, policy=policy, bounds=bounds)
     host = HostDescriptor(host_id='one-real-host', provider='ray_core', runtime_revision='test',
         store_domains=(), logical_resources={'cpu_millis': 8000, 'memory_bytes': 2**30},
         isolation_capabilities=())
     return graph, stages, policy, bounds, host
+
+
+def test_default_wide_row_suffix_cannot_borrow_an_unreserved_aggregate_grant():
+    graph, stages, policy, bounds, host = _compiled(bounded_rows=False)
+    members = [stage for stage in stages if graph.sources[0] not in stage.occurrences]
+    assert sum(max(stage.resident_bytes, stage.profile.requests['memory_bytes'])
+               for stage in members) > bounds.max_resident_bytes
+    assert fuse_thread_suffix(graph, stages, policy=policy, bounds=bounds, hosts=(host,)) == stages
 
 
 def test_ray_cpu_async_suffix_uses_same_owner_and_summed_grant_as_local():
@@ -102,7 +111,8 @@ def test_real_ray_async_pipeline_uses_original_result_ack_and_cleanup(tmp_path, 
     monkeypatch.setattr(DataflowExecution, 'start', capture)
     executor = RayDatasetExecutor(workers=4)
     try:
-        with RunContext.start(tmp_path / 'run') as run, _use_executor(executor):
+        with RunContext.start(tmp_path / 'run', limits={
+                'max_row_bytes': 64 << 10, 'max_batch_bytes': 256 << 10}) as run, _use_executor(executor):
             assert list(_pipeline(8).iter_rows()) == [{'id': i * 2} for i in range(1, 9)]
             assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
         execution, = captured

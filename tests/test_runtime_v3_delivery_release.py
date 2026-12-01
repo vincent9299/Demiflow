@@ -10,40 +10,71 @@ from demiflow.execution.exchange.deliveries import DeliveryExchange
 from demiflow.execution.pipeline.run_context import RunContext
 
 
-def test_peer_receipt_holds_release_responsibility_and_counts_admission_once():
+@pytest.fixture
+def peer_block():
+    from demiflow.execution.contracts.dataflow import TransferBlock
+    from demiflow.execution.exchange.dataflow_transport import PeerBuffers
+    from test_d11_transports import endpoint
+    from test_runtime_v3_c import bounds
+    peer = PeerBuffers(bounds=bounds(), endpoint=endpoint('release-producer'))
+    try:
+        locator = peer.put(b'body', format='record_frames', row_count=1, encoded_bytes=4,
+                           carriers=('tcp',), deadline_ms=1000)
+        yield TransferBlock('demiflow.transfer_block.v1', 'd' * 64, 1, 4, None, locator)
+    finally:
+        peer.close(cancelled=True)
+
+
+def test_peer_receipt_holds_release_responsibility_and_counts_admission_once(peer_block):
     commands = []
     producer = SimpleNamespace(logical_worker_identity=(('p', 'boot-p'), ('work-p', 1)), send_business=commands.append)
     receiver = SimpleNamespace(logical_worker_identity=(('c', 'boot-c'), ('work-c', 2)), send_business=lambda _: None)
     old_producer = SimpleNamespace(logical_worker_identity=(('p', 'retired-boot'), ('work-p', 1)))
     exchange = DeliveryExchange()
-    spec = SimpleNamespace(edge_id='edge', mode='memory_incremental', producer_partitions=('0',),
-                           consumer_partitions=('1',))
-    exchange.route({'delivery_id': 'delivery', 'producer_partition': '0', 'target_partition': '1', 'peer': {}},
-                   spec, producer, {'1': receiver}, parking=False, bounds=SimpleNamespace(max_pending_events=8))
+    spec = SimpleNamespace(edge_id='e' * 64, mode='memory_incremental', producer_partitions=('0',),
+                           consumer_partitions=('1',), route_epoch=0)
+    payload = dict(delivery_id='d' * 64, producer_partition='0', target_partition='1',
+        edge_id='e' * 64, route_epoch=0, first_route_sequence=0, last_route_sequence=0, block=peer_block)
+    from demiflow.execution.contracts.transport import endpoint_from_document
+    producer._transport_endpoint = endpoint_from_document(peer_block.peer['producer'])
+    exchange.route(payload, spec, producer, {'1': receiver}, parking=False,
+                   bounds=SimpleNamespace(max_pending_events=8))
 
-    with pytest.raises(DataflowError, match='precedes consumer admission'):
-        exchange.confirm_release('delivery', producer)
-    exchange.acknowledge('delivery', receiver)
-    exchange.acknowledge('delivery', receiver)
+    with pytest.raises(DataflowError, match='precedes real reader release'):
+        exchange.confirm_release('d' * 64, producer, work_id=producer.logical_worker_identity[1][0],
+        assignment_epoch=producer.logical_worker_identity[1][1], producer_partition='0')
+    exchange.acknowledge('d' * 64, receiver, work_id=receiver.logical_worker_identity[1][0],
+        assignment_epoch=receiver.logical_worker_identity[1][1], producer_partition='0',
+        consumed_rows=1, admitted=True, released=True)
+    exchange.acknowledge('d' * 64, receiver, work_id=receiver.logical_worker_identity[1][0],
+        assignment_epoch=receiver.logical_worker_identity[1][1], producer_partition='0',
+        consumed_rows=1, admitted=True, released=True)
     assert [command['phase'] for command in commands] == ['input_admitted', 'release_body']
-    assert exchange.snapshot_acks() == (1, {'edge': 1})
+    assert exchange.snapshot_acks() == (1, {'e' * 64: 1})
     assert not exchange.can_cut()
     with pytest.raises(DataflowError, match='original producer'):
-        exchange.confirm_release('delivery', old_producer)
+        exchange.confirm_release('d' * 64, old_producer, work_id='work-p', assignment_epoch=1, producer_partition='0')
     assert not exchange.can_cut()
 
-    exchange.confirm_release('delivery', producer)
-    exchange.confirm_release('delivery', producer)
-    exchange.acknowledge('delivery', receiver)
-    assert exchange.can_cut() and exchange.snapshot_acks() == (1, {'edge': 1})
+    exchange.confirm_release('d' * 64, producer, work_id=producer.logical_worker_identity[1][0],
+        assignment_epoch=producer.logical_worker_identity[1][1], producer_partition='0')
+    exchange.confirm_release('d' * 64, producer, work_id=producer.logical_worker_identity[1][0],
+        assignment_epoch=producer.logical_worker_identity[1][1], producer_partition='0')
+    exchange.acknowledge('d' * 64, receiver, work_id=receiver.logical_worker_identity[1][0],
+        assignment_epoch=receiver.logical_worker_identity[1][1], producer_partition='0',
+        consumed_rows=1, admitted=True, released=True)
+    assert exchange.can_cut() and exchange.snapshot_acks() == (1, {'e' * 64: 1})
     assert len(commands) == 2
     assert all((command['work_id'], command['assignment_epoch']) == ('work-p', 1) for command in commands)
     producer.logical_worker_identity = (('p', 'boot-p'), ('new-p', 3))
     receiver.logical_worker_identity = (('c', 'boot-c'), ('new-c', 4))
     with pytest.raises(DataflowError, match='original producer'):
-        exchange.confirm_release('delivery', producer)
-    with pytest.raises(DataflowError, match='expected consumer'):
-        exchange.acknowledge('delivery', receiver)
+        exchange.confirm_release('d' * 64, producer, work_id=producer.logical_worker_identity[1][0],
+        assignment_epoch=producer.logical_worker_identity[1][1], producer_partition='0')
+    with pytest.raises(DataflowError, match='ack has no original delivery'):
+        exchange.acknowledge('d' * 64, receiver, work_id=receiver.logical_worker_identity[1][0],
+        assignment_epoch=receiver.logical_worker_identity[1][1], producer_partition='0',
+        consumed_rows=1, admitted=True, released=True)
 
 
 def test_ack_carries_original_work_even_if_physical_endpoint_was_rebound():
@@ -51,11 +82,18 @@ def test_ack_carries_original_work_even_if_physical_endpoint_was_rebound():
     producer = SimpleNamespace(logical_worker_identity=(('p', 'boot'), ('old-work', 1)),
                                send_business=commands.append)
     exchange = DeliveryExchange()
-    exchange.terminal('original-delivery', producer)
+    from demiflow.execution.contracts.dataflow import ArtifactRef, TransferBlock
+    key='a' * 64
+    block=TransferBlock('demiflow.transfer_block.v1', key, 1, 4,
+        ArtifactRef('f' * 64, 4, 'store', 'objects/' + 'f' * 64, 'application/octet-stream'), None)
+    receiver=('controller', 'original-controller', 'controller-boot', 'process')
+    payload=dict(delivery_id=key, producer_partition='partition', target_partition=None,
+        edge_id=None, route_epoch=0, first_route_sequence=0, last_route_sequence=0, block=block)
+    exchange.terminal(key, producer, payload=payload, work_id='old-work', assignment_epoch=1, receiver=receiver)
     producer.logical_worker_identity = (('p', 'boot'), ('new-work', 2))
-    exchange.acknowledge('original-delivery', None)
-    assert commands == [dict(kind='ack', delivery_id='original-delivery',
-                             work_id='old-work', assignment_epoch=1)]
+    exchange.acknowledge(key, receiver, producer_partition='partition', consumed_rows=1,
+                         admitted=True, released=True)
+    assert commands == [dict(kind='ack', delivery_id=key, work_id='old-work', assignment_epoch=1)]
 
 
 def test_process_workers_confirm_peer_release_through_the_action_driver(tmp_path, monkeypatch):

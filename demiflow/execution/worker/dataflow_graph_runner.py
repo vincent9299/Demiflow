@@ -51,6 +51,8 @@ class WorkerGraphRunner:
         self._source_splits = executor.source_splits
         self._restore_contribution = executor._restore_contribution
         self._queue = deque()
+        self._queue_metadata_bytes = 0
+        self._frame_input_hold_bytes = 0
         # At most the sole driver's receipt and sealed-frontier recut can be pending.
         # Keep these bounded control messages reachable even when the next
         # generation fills the business queue behind a sealed frontier.
@@ -657,6 +659,23 @@ class WorkerGraphRunner:
             return False
         return command['kind'] != 'data' or self.input_ready(edge.consumer, edge.input_port)
 
+    def _queued_command_bytes(self, command):
+        if command['kind'] == 'cut':
+            # CutRequest is the original closed control DTO, not record JSON.
+            from demiflow.execution.contracts.control_memory import owned_control_memory
+            return owned_control_memory(command, maximum=self.bounds.max_resident_bytes)
+        from demiflow.execution.contracts.record_codec import metadata_bytes
+        return metadata_bytes(command)
+
+    def _remove_queued(self, command):
+        # All four enqueue/dequeue sites hold the original condition lock.
+        # Commands are closed platform metadata and remain unchanged until
+        # dispatch. Charge them once per ownership transition, rather than
+        # traversing every queued descriptor for each codec operation.
+        charged = self._queued_command_bytes(command)
+        self._queue.remove(command)
+        self._queue_metadata_bytes -= charged
+
     def _next_input_command(self):
         # Preserve FIFO within every original stream. An unrelated future
         # union port cannot hide the current port or its actual EOI.
@@ -987,10 +1006,12 @@ class WorkerGraphRunner:
             else:
                 if len(self._queue) >= self.bounds.max_pending_events:
                     raise DataflowError('BUDGET_EXCEEDED', 'worker input queue exceeds credit')
+                queued_bytes = self._queued_command_bytes(command)
                 if kind in ('close_output', 'satisfy'):
                     self._queue.appendleft(command)
                 else:
                     self._queue.append(command)
+                self._queue_metadata_bytes = getattr(self, '_queue_metadata_bytes', 0) + queued_bytes
                 self._idle_sent = False
             self._wake_generation += 1
             self._condition.notify_all()
@@ -1453,7 +1474,7 @@ class WorkerGraphRunner:
             command = (self._cut_controls.popleft() if self._cut_controls else
                        head if not head_blocked and self._sealed_cut is None else None)
             if command is head and command is not None:
-                self._queue.remove(command)
+                self._remove_queued(command)
             if command is not None:
                 # receive() may enqueue while the previous step is publishing
                 # its idle notification. Consuming new work invalidates that
@@ -1826,9 +1847,8 @@ class WorkerGraphRunner:
                     for item in getattr(self, '_checkpoint_ingress', {}).values())
             terminal = getattr(self, '_terminal_blocks', None)
             if terminal is not None and terminal._workspace_limit is not None:
-                from demiflow.execution.contracts.record_codec import metadata_bytes
                 with self._condition:
-                    queued = sum(metadata_bytes(command) for command in self._queue)
+                    queued = self._queue_metadata_bytes
                 retained += terminal.retained_bytes + queued
             workspace = self.e._frame_workspace
             workspace.observe_business(retained)
@@ -1843,8 +1863,12 @@ class WorkerGraphRunner:
                 peak = exc.context.get('codec_workspace_bytes')
                 limit = exc.context.get('resident_limit_bytes')
                 checkpoint_bytes = exc.context.get('checkpoint_workspace_bytes', 0)
-                if (exc.code != 'BUDGET_EXCEEDED' or peak is None or not (peer_bytes or checkpoint_bytes)
-                        or peak - peer_bytes - checkpoint_bytes > limit):
+                # This synchronous input cannot exit before this codec/callback
+                # returns. Only other peers can release credit while we wait.
+                pinned = min(peer_bytes, getattr(self, '_frame_input_hold_bytes', 0))
+                waitable_peer = peer_bytes - pinned
+                if (exc.code != 'BUDGET_EXCEEDED' or peak is None or not (waitable_peer or checkpoint_bytes)
+                        or peak - waitable_peer - checkpoint_bytes > limit):
                     raise
                 if time.monotonic() >= deadline:
                     raise DataflowError('DEADLINE_EXCEEDED', 'record codec credit deadline') from exc
@@ -1983,7 +2007,7 @@ class WorkerGraphRunner:
             if command is None:
                 return False
             enqueue_only = material_only or command is not self._queue[0]
-            self._queue.remove(command)
+            self._remove_queued(command)
         if enqueue_only:
             self.e._deliver_local(command, direct=False)
         else:
@@ -2141,6 +2165,7 @@ class WorkerGraphRunner:
                 self._checkpoint_ingress.pop(delivery, None)
             self.wake()
         borrowed = raw = records = None
+        previous_input_hold = getattr(self, '_frame_input_hold_bytes', 0)
         try:
             if block.peer is not None:
                 from demiflow.execution.contracts.record_codec import admit_workspace
@@ -2148,6 +2173,7 @@ class WorkerGraphRunner:
                 self._frame_call(admit_workspace, 2 * size + min(size, 65536) + 256, self.bounds)
                 borrowed = read_peer(block.peer, bounds=self.bounds, receiver=self._peer.endpoint,
                     transport=self._peer, deadline_ms=self.bounds.timeout_ms, on_released=physical_release)
+                self._frame_input_hold_bytes = max(previous_input_hold, borrowed.held_bytes)
                 records = self._transfer_records(borrowed.body, borrowed.format)
             else:
                 raw = self._frame_call(read_document, block.artifact, self.services.store,
@@ -2174,10 +2200,13 @@ class WorkerGraphRunner:
             release.admit(0)
             return 1
         finally:
-            if records is not None:
-                records.close()
-            if borrowed is not None:
-                borrowed.close()
+            try:
+                if records is not None:
+                    records.close()
+                if borrowed is not None:
+                    borrowed.close()
+            finally:
+                self._frame_input_hold_bytes = previous_input_hold
 
     def _receive_delivery(self, command, *, prefetched=None):
         from demiflow.execution.contracts.transport import validate_transfer_payload
@@ -2218,6 +2247,7 @@ class WorkerGraphRunner:
             prefetched, release = staged['borrowed'], staged['release']
         borrowed = prefetched
         records = None
+        previous_input_hold = getattr(self, '_frame_input_hold_bytes', 0)
         try:
             if prefetched is not None and staged is None:
                 borrowed.bind_release(release.release)
@@ -2245,6 +2275,9 @@ class WorkerGraphRunner:
                 if staged is None:
                     release.release()
             else:
+                # Nested direct delivery may alias a native parent. The largest
+                # original live borrow is a safe floor, not another byte charge.
+                self._frame_input_hold_bytes = max(previous_input_hold, borrowed.held_bytes)
                 records = self._transfer_records(borrowed.body, borrowed.format)
             self.e._capture_delivery_gap(payload, borrowed)
             count = logical_bytes = 0
@@ -2266,17 +2299,20 @@ class WorkerGraphRunner:
             self._remember_checkpoint_block(payload, output=False)
             release.admit(count)
         finally:
-            if records is not None:
-                records.close()
-            if borrowed is not None:
-                if staged is not None:
-                    staged['borrowed'] = None
-                borrowed.close()
-            elif staged is not None:
-                staged['raw'] = None
-                raw = None
-                self._checkpoint_ingress.pop(command['delivery_id'], None)
-                release.release()
+            try:
+                if records is not None:
+                    records.close()
+                if borrowed is not None:
+                    if staged is not None:
+                        staged['borrowed'] = None
+                    borrowed.close()
+                elif staged is not None:
+                    staged['raw'] = None
+                    raw = None
+                    self._checkpoint_ingress.pop(command['delivery_id'], None)
+                    release.release()
+            finally:
+                self._frame_input_hold_bytes = previous_input_hold
 
     def _remember_checkpoint_block(self, payload, *, output):
         """Keep exact original block ranges until their checkpoint proof exists.

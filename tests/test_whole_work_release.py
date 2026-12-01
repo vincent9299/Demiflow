@@ -39,9 +39,17 @@ class Mailbox:
     def cancel_pending(self):
         self.cancelled += 1
 
+    def try_send(self, event):
+        self.send(event)
+        return True
+
+    def take_transport_acks(self, *, max_bytes):
+        assert max_bytes > 0
+        return ()  # This immediate mailbox has no unsent transport ACKs.
+
 
 def _worker(run, store, port):
-    completion_value = completion(run_id=run.ref.run_id)
+    completion_value = replace(completion(run_id=run.ref.run_id), boot_id='boot-' + run.ref.run_id)
     wire = encode_wire(completion_value, type_name='WorkCompletion', bounds=store._bounds)
     ref = store.put(iter((wire,)), max_bytes=len(wire), media_type=WORK_COMPLETION_MEDIA)
     work = PartitionWork('demiflow.partition_work.v1', completion_value.work_id,
@@ -51,11 +59,18 @@ def _worker(run, store, port):
     physical_journal = WorkerJournalClient(transport=object(), lease=lease, bounds=store._bounds,
                                           action_id=completion_value.action_id)
     mailbox = Mailbox()
-    physical = SimpleNamespace(bounds=store._bounds, store=store, journal=physical_journal)
-    executor = DataflowWorkerExecutor(services=physical, mailbox=mailbox)
-    executor.assignment = SimpleNamespace(**{key: getattr(completion_value, key)
+    assignment = SimpleNamespace(**{key: getattr(completion_value, key)
         for key in ('plan_id', 'plan_revision', 'run_id', 'action_id', 'attempt', 'fence')},
         lease=lease, bounds=store._bounds)
+    physical = SimpleNamespace(assignment=assignment, bounds=store._bounds, store=store, journal=physical_journal)
+    executor = DataflowWorkerExecutor(services=physical, mailbox=mailbox)
+    executor.assignment = assignment
+    from demiflow.execution.contracts.dataflow import TransportEndpoint
+    from demiflow.execution.exchange.dataflow_transport import PeerBuffers
+    from demiflow.execution.worker.transport import WorkerTransport
+    executor._peer = PeerBuffers(bounds=store._bounds, serve=False, endpoint=TransportEndpoint(
+        lease.allocation_id, None, lease.boot_id, 'local', 'process', None, ('local_ref',), ('records',)))
+    executor._transport = WorkerTransport(executor, executor._peer)
     view = store.with_journal(port)
     journal = physical_journal.bind_work(work, assignment_epoch=completion_value.assignment_epoch)
     executor._services = SimpleNamespace(bounds=store._bounds, store=view, journal=journal, check_stop=lambda: None)
@@ -68,6 +83,8 @@ def _worker(run, store, port):
     runner = WorkerGraphRunner.__new__(WorkerGraphRunner)
     runner.e, runner.bounds = executor, store._bounds
     runner._condition = threading.Condition()
+    runner._step_lock = threading.Lock()
+    runner._fixed_key_exclusion = runner._join_probe = None
     runner._wake_generation = 0
     runner._cut_controls = deque()
     runner._queue = deque()
@@ -79,7 +96,8 @@ def _worker(run, store, port):
     runner._thread = threading.Thread(target=lambda: None)
     runner._thread.start()
     runner._active_finishes, runner._finite = {}, {}
-    runner._finite_input = runner._peer = runner._terminal_blocks = SimpleNamespace(close=lambda: None)
+    runner._peer = executor._peer
+    runner._finite_input = runner._terminal_blocks = SimpleNamespace(close=lambda: None)
     runner._metrics_payload = lambda occurrence: {}
     executor._runner = runner
     executor._relational_regions = {}
@@ -178,16 +196,17 @@ def test_cancel_wakes_work_service_waiting_for_acceptance(tmp_path):
         executor, _, _, mailbox, _, _, _, _ = _worker(run, store, port)
         ready = threading.Event()
         wait = executor._work_condition.wait_for
-        def observed(predicate):
+        def observed(predicate, timeout=None):
             ready.set()
-            return wait(predicate)
+            return wait(predicate, timeout=timeout)
         executor._work_condition.wait_for = observed
         executor._work_start_thread.start()
         assert ready.wait(2)
         executor.cancel('test cancellation', deadline_ms=500)
-        executor._work_start_thread.join(1)
-        assert not executor._work_start_thread.is_alive() and not mailbox.events
+        assert executor._cancel_event.is_set() and not mailbox.events
+        assert executor._work_start_thread.is_alive()
         executor.close()
+        assert not executor._work_start_thread.is_alive()
         assert mailbox.cancelled == 1
 
 
@@ -195,10 +214,14 @@ def test_work_restore_reads_the_exact_original_contribution_from_the_run_store(t
     with store_fixture(tmp_path) as (run, store, port):
         executor, _, _, _, _, _, _, _ = _worker(run, store, port)
         work, epoch = executor._work_binding
+        import json
+        frontier_bytes = json.dumps({'schema': 'demiflow.worker-frontier.v3'}).encode()
+        frontier = store.put(iter((frontier_bytes,)), max_bytes=len(frontier_bytes), media_type='application/json')
         original = CutContribution(cut_id=identity('original cut'),
             participant_id=compute_participant_id(work.stage_id, work.partition_id),
             boot_id='original-boot', allocation_id='original-allocation', work_id=work.work_id,
-            assignment_epoch=epoch + 5, sources=(), operator_states={}, channels={}, buffers=(), effects=(), sinks={},
+            assignment_epoch=epoch + 5, sources=(), operator_states={identity(['worker-frontier', work.partition_id]): frontier},
+            channels={}, buffers=(), effects=(), sinks={},
             final=False, schema='demiflow.dataflow_cut_contribution.v4')
 
         def put(value):
@@ -216,8 +239,20 @@ def test_work_restore_reads_the_exact_original_contribution_from_the_run_store(t
         executor.close()
 
 
+def _durable_delivery(store, spec, row, delivery):
+    from demiflow.execution.contracts.record_codec import encode_frame, RECORD_FRAMES_MEDIA_TYPE
+    from demiflow.execution.contracts.dataflow import TransferBlock
+    from demiflow.execution.contracts.transport import transfer_document
+    frame = encode_frame(row, store._bounds)
+    ref = store.put(iter((frame,)), max_bytes=len(frame), media_type=RECORD_FRAMES_MEDIA_TYPE)
+    block = TransferBlock('demiflow.transfer_block.v1', delivery, 1, row.encoded_bytes, ref, None)
+    return dict(delivery_id=delivery, producer_partition=spec.producer_partitions[0],
+        target_partition=spec.consumer_partitions[0], edge_id=spec.edge_id, route_epoch=spec.route_epoch,
+        first_route_sequence=row.sequence, last_route_sequence=row.sequence,
+        block=transfer_document(block)), ref
+
+
 def test_committed_park_custody_releases_local_credit_before_the_next_resident_wave(tmp_path):
-    from demiflow.execution.contracts.record_codec import encode_document
     from test_runtime_v3_x import make_record
 
     with store_fixture(tmp_path) as (run, store, port):
@@ -227,15 +262,11 @@ def test_committed_park_custody_releases_local_credit_before_the_next_resident_w
         work, epoch = executor._work_binding
         physical = executor.assignment.lease
         row = make_record({'parked': 1})
-        wire = encode_document(row, bounds=store._bounds)
-        output = store.put(iter((wire,)), max_bytes=len(wire), media_type='application/x-demiflow-record-v3')
         delivery = identity(['parked delivery'])
+        payload, output = _durable_delivery(store, spec, row, delivery)
         cut_id, commit_id = identity(['original cut']), identity(['original ACK'])
         exchange = DeliveryExchange()
         producer = SimpleNamespace(send_business=executor.receive)
-        payload = {'delivery_id': delivery, 'producer_partition': work.partition_id, 'target_partition': 'peer',
-                   'edge_id': spec.edge_id, 'route_epoch': spec.route_epoch, 'route_sequence': 0,
-                   'record_id': row.record_id, 'sequence': row.sequence, 'ref': asdict(output)}
         lease = reserve_credit(spec.channel_id, 'peer', rows=1, size_bytes=output.size_bytes,
                                operation_id=delivery, state=executor._channels)
         runner._credits[delivery] = (lease, None)
@@ -269,7 +300,8 @@ def test_committed_park_custody_releases_local_credit_before_the_next_resident_w
             logical_worker_identity=(('consumer-alloc', 'consumer-boot'), ('consumer-work', 2)))
         assert list(exchange.redeliver_parked({'peer': consumer})) == [consumer]
         assert messages == [{**payload, 'kind': 'data'}]
-        exchange.acknowledge(delivery, consumer)
+        exchange.acknowledge(delivery, consumer, work_id='consumer-work', assignment_epoch=2,
+            producer_partition=work.partition_id, consumed_rows=1, admitted=True, released=True)
         consumer_cut = identity(['later consumer cut'])
         exchange.prove_parked(consumer_cut, 'peer', {'consumed_deliveries': {delivery: spec.channel_id}})
         assert exchange.parked_snapshot()[delivery]['consumer_cut'] == consumer_cut
@@ -279,22 +311,24 @@ def test_committed_park_custody_releases_local_credit_before_the_next_resident_w
 
 
 def test_closed_consumer_processes_its_real_inflight_delivery_before_the_ordered_tail(tmp_path):
-    from demiflow.execution.contracts.record_codec import encode_document
     from test_runtime_v3_x import make_record
 
-    with store_fixture(tmp_path) as (_, store, _):
+    with store_fixture(tmp_path) as (run, store, port):
+        executor, _, _, mailbox, _, _, _, _ = _worker(run, store, port)
         spec = _channel('early-close', 'producer', 'consumer')
         edge = SimpleNamespace(edge_id=spec.edge_id, consumer='limit', input_port='input')
         runner = WorkerGraphRunner.__new__(WorkerGraphRunner)
         runner.partition, runner.bounds = 'consumer', store._bounds
         runner.services = SimpleNamespace(store=store)
-        runner.e = SimpleNamespace(_graph=SimpleNamespace(edges=(edge,)), _node_specs={'limit': object()},
-                                   _input_specs=(spec,))
+        runner.e = executor
+        executor._graph, executor._node_specs, executor._input_specs = SimpleNamespace(edges=(edge,)), {'limit': object()}, (spec,)
+        runner._work_binding = executor._work_binding
+        runner._checkpoint_exact = False
         runner._exchange = {spec.edge_id: spec}
         runner._closed_inputs, runner._drained_inputs, runner._finished_inputs = {spec.edge_id}, set(), set()
         runner._finished, runner._consumed_deliveries = {'limit'}, {}
         runner._condition, runner._queue, runner._wake_generation = threading.Condition(), deque(), 0
-        runner._frame_call = lambda fn, *args, **kwargs: fn(*args, **kwargs)
+        runner._frame_call = lambda fn, *args, _frame_retained=0, **kwargs: fn(*args, retained=_frame_retained, **kwargs)
         producer_feedback = []
         runner._send = lambda kind, payload: producer_feedback.append((kind, payload))
         exchange = DeliveryExchange()
@@ -310,19 +344,20 @@ def test_closed_consumer_processes_its_real_inflight_delivery_before_the_ordered
             {'kind': 'close_output', 'edge_id': spec.edge_id})]
         assert not runner._closed_inputs_drained()
         row = make_record({'n': 2}, sequence=0)
-        wire = encode_document(row, bounds=store._bounds)
-        ref = store.put(iter((wire,)), max_bytes=len(wire), media_type='application/x-demiflow-record-v3')
         delivery_id = identity(['already sent before close'])
-        payload = {'delivery_id': delivery_id, 'producer_partition': 'producer', 'target_partition': 'consumer',
-                   'edge_id': spec.edge_id, 'record_id': row.record_id, 'sequence': row.sequence, 'ref': asdict(ref)}
+        payload, _ = _durable_delivery(store, spec, row, delivery_id)
         exchange.route(payload, spec, producer, by_partition, parking=False, bounds=store._bounds)
         for target, command in exchange.relay_output_stopped(spec, 'producer', by_partition):
             target.send_business(command)
         assert not runner._closed_inputs_drained() and exchange.snapshot_acks()[0] == 0
         assert [command['kind'] for command in runner._queue] == ['data', 'input_drained']
         runner._receive_delivery(runner._queue.popleft())
-        assert producer_feedback == [('ack', {'delivery_id': delivery_id, 'producer_partition': 'producer'})]
-        exchange.acknowledge(delivery_id, consumer)
+        ack, = mailbox.events
+        assert dict(ack.payload) == dict(phase='consumer', delivery_id=delivery_id,
+            producer_partition='producer', consumed_rows=1, admitted=True, released=True)
+        assert (ack.work_id, ack.assignment_epoch) == (executor._work_binding[0].work_id, executor._work_binding[1])
+        exchange.acknowledge(delivery_id, consumer, work_id='consumer-work', assignment_epoch=2,
+            producer_partition='producer', consumed_rows=1, admitted=True, released=True)
         assert received_by_producer == [{'kind': 'ack', 'delivery_id': delivery_id,
                                          'work_id': 'producer-work', 'assignment_epoch': 1}]
         tail = runner._queue.popleft()
@@ -336,16 +371,18 @@ def test_closed_consumer_processes_its_real_inflight_delivery_before_the_ordered
             runner.receive({'kind': 'edge_eoi', 'edge_id': spec.edge_id, 'producer_partition': 'producer'})
         runner._finished_inputs.add((spec.edge_id, 'producer'))  # A real EOF restored from its earlier cut.
         runner.receive({'kind': 'edge_eoi', 'edge_id': spec.edge_id, 'producer_partition': 'producer'})
-        assert not runner._queue and len(producer_feedback) == 1
+        assert not runner._queue and mailbox.events == [ack]
         with pytest.raises(DataflowError, match='authenticated input drain'):
             runner.receive({**tail, 'producer_partition': 'foreign'})
         with pytest.raises(DataflowError, match='authenticated input drain'):
             runner.receive({'kind': 'finite_input', 'edge_id': spec.edge_id})
         with pytest.raises(DataflowError, match='authenticated input drain'):
             runner.receive({'kind': 'data', **payload})
-        with pytest.raises(DataflowError, match='original producer tail'):
+        with pytest.raises(DataflowError, match='original target tail'):
             exchange.route({**payload, 'delivery_id': identity('late')}, spec, producer, by_partition,
                            parking=False, bounds=store._bounds)
+        executor._work_start_thread = None
+        executor.close()
 
 
 def test_finite_delivery_replay_keeps_the_original_ack_and_refuses_a_new_seal(tmp_path):
@@ -419,7 +456,14 @@ def test_local_sdk_returns_the_actual_late_peer_before_releasing_a_closed_consum
                 deliveries.append(kwargs['delivery'])
                 if len(deliveries) == 2:
                     second.set()
-                    assert closed.wait(10), trace
+                    # The producer still serves transport for its first issued
+                    # body while the test delays its next publication.
+                    import time
+                    deadline = time.monotonic() + 10
+                    while not closed.is_set() and time.monotonic() < deadline:
+                        if not runner._advance_local_delivery():
+                            closed.wait(.005)
+                    assert closed.is_set(), trace
         return publish(runner, record, **kwargs)
 
     def observe(driver, event):
@@ -428,7 +472,7 @@ def test_local_sdk_returns_the_actual_late_peer_before_releasing_a_closed_consum
         if own_edge and payload.get('scope') == 'output_stopped':
             trace.append('stopped')
         if event.kind == 'ack' and len(deliveries) > 1 and payload.get('delivery_id') == deliveries[1]:
-            trace.append(payload.get('phase', 'late_ack'))
+            trace.append('late_ack' if payload.get('phase') == 'consumer' else payload.get('phase'))
         if event.kind == 'work_released' and event.allocation_id in consumers:
             trace.append('consumer_released')
         result = handle(driver, event)
@@ -458,7 +502,13 @@ def test_one_local_worker_transfers_actual_parked_roots_and_next_wave_consumes_t
     from demiflow.execution.pipeline.run_context import RunContext
 
     transfer, acknowledge = DeliveryExchange.transfer_parked_custody, DeliveryExchange.acknowledge
-    transferred, consumed = set(), set()
+    transferred, consumed, parked = {}, set(), {}
+    route = DeliveryExchange.route
+    def observe_route(exchange, payload, spec, producer, by_partition, **kwargs):
+        result = route(exchange, payload, spec, producer, by_partition, **kwargs)
+        if kwargs['parking']:
+            parked[payload['delivery_id']] = payload['block']['row_count']
+        return result
 
     def observe_custody(exchange, **kwargs):
         previous = exchange._custody_transfers.copy()
@@ -469,22 +519,34 @@ def test_one_local_worker_transfers_actual_parked_roots_and_next_wave_consumes_t
             assert exchange._inflight[key].receiver is None
             park = exchange.parked_snapshot()[key]
             assert not park['consumed'] and park['consumer_cut'] is None
-            transferred.add(key)
+            transferred[key] = park['payload']['block']['row_count']
 
-    def observe_ack(exchange, key, receiver):
-        acknowledge(exchange, key, receiver)
-        if key in transferred:
-            assert key not in consumed
+    def observe_ack(exchange, key, receiver, *, work_id=None, assignment_epoch=None,
+                    producer_partition=None, consumed_rows=None, admitted=True, released=True):
+        result = acknowledge(exchange, key, receiver, work_id=work_id, assignment_epoch=assignment_epoch,
+            producer_partition=producer_partition, consumed_rows=consumed_rows, admitted=admitted, released=released)
+        if key in parked and admitted and key not in consumed:
             consumed.add(key)
+        return result
 
+    import json
+    source = tmp_path / 'whole-input.jsonl'
+    source.write_text(''.join(json.dumps({'n': i}) + '\n' for i in range(3)))
+    # Unknown source extent keeps this whole-work test on the ordinary path;
+    # from_items now has a real passive proof and selects chunk parking.
     monkeypatch.setattr(DeliveryExchange, 'transfer_parked_custody', observe_custody)
     monkeypatch.setattr(DeliveryExchange, 'acknowledge', observe_ack)
+    monkeypatch.setattr(DeliveryExchange, 'route', observe_route)
     with RunContext.start(tmp_path / 'run', limits={'timeout_s': 45, 'checkpoint_rows': 64,
             'checkpoint_unconfirmed_rows': 64, 'checkpoint_interval_ms': 60000}) as run:
         with _local_execution(workers=1, worker_mode='thread'):
-            rows = data.from_items([{'n': i} for i in range(3)]).map(lambda row: row).take_all(
+            rows = data.read_json(str(source)).map(lambda row: row).take_all(
                 max_rows=16, max_bytes=65536)
         assert rows == [{'n': i} for i in range(3)]
-        assert len(transferred) == 6 and transferred == consumed
+        assert sum(parked.values()) == 6 and set(parked) == consumed
+        assert transferred and set(transferred) <= consumed
         facts = run.journal.execution_commits('action-1')
-        assert len(facts) == 3 and all(fact['status'] == 'acked' for fact in facts)
+        # Online ACKs can return earlier parked credit before whole work exits.
+        assert len(facts) >= 3 and all(fact['status'] == 'acked' for fact in facts)
+        from demiflow.execution.storage.state_artifacts import StateArtifacts
+        assert StateArtifacts(run).read(facts[-1]['prepared']['state']['dataflow-cut-v3'])['image']['payload']['cut']['final']

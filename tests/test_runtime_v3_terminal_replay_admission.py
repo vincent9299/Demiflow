@@ -14,6 +14,32 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.pipeline.run_context import RunContext
 
 
+
+# The process carrier reserves 3*(64KiB+4) raw bytes, seven 64KiB
+# reply workspaces, 20KiB framing and 64KiB optional tail. The original
+# compiler reserves 1/8 of the run for control: round that finite minimum
+# upward to a MiB and retain exactly the original collection/read windows.
+CONTROL_MINIMUM = 3 * (64 * 1024 + 4) + 7 * 64 * 1024 + 20 * 1024 + 64 * 1024
+# One additional finite MiB funds this small graph's retained metadata and
+# actual event processing; the minimum alone is only a bootstrap proof.
+EXECUTION_BYTES = ((8 * (CONTROL_MINIMUM + (1 << 20)) + (1 << 20) - 1) // (1 << 20)) * (1 << 20)
+
+
+@pytest.mark.parametrize('tiny', [30, 40, 96, 192, 256])
+def test_original_tiny_run_cannot_fund_control_carrier_and_replies(tmp_path, tiny):
+    from demiflow.execution.action_driver import dataflow as driver
+    from unittest.mock import patch
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Infeasible control must fail before business launch')
+    with patch.object(driver.DataflowExecution, '_launch_phase', forbidden):
+        with pytest.raises(DataflowError, match=('Host probe has no original metadata workspace' if tiny == 30
+                                                 else 'Original control reservation')), RunContext.start(
+                tmp_path / 'run', limits={'timeout_s': 30, 'max_row_bytes': 8 << 10,
+                                         'max_batch_bytes': 16 << 10, 'memory_bytes': tiny * 1024}) as run:
+            with _local_execution():
+                data.range(1).take_all(max_rows=1, max_bytes=64 << 10)
+    assert run.journal.execution_commits('action-1') == []
+
 class InterruptedAfterAction(Exception):
     pass
 
@@ -38,11 +64,18 @@ def test_final_ack_replay_admits_each_window_and_preserves_result(tmp_path, monk
     source.write_text(''.join(json.dumps(row) + '\n' for row in rows))
     limits = {'timeout_s': 30, 'max_row_bytes': 16 * 1024, 'max_batch_bytes': 32 * 1024}
     with pytest.raises(InterruptedAfterAction):
-        with RunContext.start(tmp_path / 'run', limits=limits) as run, _local_execution(memory_bytes=256*1024):
+        with RunContext.start(tmp_path / 'run', limits=limits) as run, _local_execution(memory_bytes=EXECUTION_BYTES):
             ref = run.ref
             assert data.read_json(str(source)).take_all(max_rows=1_000_000, max_bytes=1024**3) == rows
             previous = run.journal.execution_commits('action-1')
             raise InterruptedAfterAction()
+    from demiflow.execution.outputs import terminals
+    collect_rows = terminals.collect_rows
+    def bounded_collection(handle, *, limit, bounds, schema_receiver=None, verify_complete=False, max_bytes=None):
+        # Resume the identical sealed action. The original consumer's narrower
+        # read window remains independently enforceable without changing identity.
+        return collect_rows(handle, limit=limit, bounds=bounds, schema_receiver=schema_receiver,
+            verify_complete=verify_complete, max_bytes=min(max_bytes, (96 if limited else 256) * 1024))
     decoder = record_codec._decode_record_document
     read = TerminalSubscription.read_admitted
     decoded, windows, coexistence = [], [], []
@@ -60,13 +93,15 @@ def test_final_ack_replay_admits_each_window_and_preserves_result(tmp_path, monk
     def forbidden_launch(*args, **kwargs):
         raise AssertionError('ACKed final result must not launch a worker')
     with monkeypatch.context() as patch:
+        patch.setattr(terminals, 'collect_rows', bounded_collection)
         patch.setattr(record_codec, '_decode_record_document', observe_decode)
         patch.setattr(TerminalSubscription, 'read_admitted', observe_read)
         patch.setattr(dataflow.DataflowExecution, '_launch_phase', forbidden_launch)
         def replay():
             with RunContext.resume(ref) as run, _local_execution(workers=1,
-                    memory_bytes=(96 if limited else 256)*1024):
-                result = data.read_json(str(source)).take_all(max_rows=1_000_000, max_bytes=1024**3)
+                    memory_bytes=EXECUTION_BYTES):
+                result = data.read_json(str(source)).take_all(max_rows=1_000_000,
+                    max_bytes=1024**3)
                 assert result == rows
                 assert run.journal.execution_commits('action-1') == previous
         if limited:
@@ -104,31 +139,38 @@ def test_shared_source_respects_total_limit(tmp_path,limit,overflow):
 def test_checkpoint_prefix_counts_toward_limit(tmp_path,monkeypatch,count,overflow):
     from demiflow.execution.action_driver.dataflow import DataflowExecution
     from demiflow.execution.storage.state_artifacts import StateArtifacts
-    limits={'memory_bytes':40*1024,'max_batch_bytes':16*1024,'max_row_bytes':8*1024,'max_state_bytes':128*1024,'timeout_s':30,'checkpoint_rows':2,'checkpoint_interval_ms':60000,'max_output_rows':4}
+    limits={'memory_bytes':EXECUTION_BYTES,'max_batch_bytes':16*1024,'max_row_bytes':8*1024,'max_state_bytes':128*1024,'timeout_s':30,'checkpoint_rows':2,'checkpoint_interval_ms':60000,'max_output_rows':4}
     original=DataflowExecution._retire_phase;prefix=[]
+    from dataclasses import replace
+    from demiflow.execution.action_driver import services
+    resolve=services.resolve_action_runtime
+    def unfused(request):
+        policy,bounds=resolve(request)
+        return replace(policy,fusion=False),bounds
+    monkeypatch.setattr(services,'resolve_action_runtime',unfused)
     class Interrupted(Exception):pass
-    def stop(ex,image):
-        rows=ex._publication(image)['manifest']['total_rows']
+    def stop(ex,image, *, chunk_next=None):
+        rows=(ex._publication(image)['manifest']['total_rows'] if 'take_all' in image.confirmed_sinks else 0)
         if rows:
             prefix.append(rows)
             raise Interrupted()
-        return original(ex,image)
+        return original(ex,image,chunk_next=chunk_next)
     rows=[{'i':i} for i in range(count)]
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path/'run',limits=limits) as run,_local_execution():
+        with RunContext.start(tmp_path/'run',limits=limits) as run,_local_execution(workers=1):
             ref=run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution,'_retire_phase',stop)
                 data.from_items(rows).take_all(max_rows=4, max_bytes=1024**3)
     assert prefix and prefix[0]==2
     def resume():
-        with RunContext.resume(ref) as run,_local_execution():
+        with RunContext.resume(ref) as run,_local_execution(workers=1):
             old=run.journal.execution_commits('action-1')
             result=data.from_items(rows).take_all(max_rows=4, max_bytes=1024**3)
             assert result==rows
             new=run.journal.execution_commits('action-1')
             assert new[:len(old)]==old
-            assert StateArtifacts(run).read(new[-1]['prepared']['state']['dataflow-cut-v3'])['cut']['final']
+            assert StateArtifacts(run).read(new[-1]['prepared']['state']['dataflow-cut-v3'])['image']['payload']['cut']['final']
     if overflow:
         with pytest.raises(ValueError,match='take_all limit'):resume()
     else:resume()
@@ -180,11 +222,20 @@ def test_original_published_blocks_probe_limit_without_decoding_payload(tmp_path
 
 
 @pytest.mark.parametrize('mode', ['rows', 'batches'])
-def test_streaming_does_not_accumulate_the_entire_action_budget(tmp_path, mode):
+def test_streaming_does_not_accumulate_the_entire_action_budget(tmp_path, monkeypatch, mode):
     source = tmp_path/'stream.jsonl'
     source.write_text(''.join(json.dumps({'i':i,'payload':'x'*6000})+'\n' for i in range(64)))
     limits={'timeout_s':30,'max_row_bytes':8*1024,'max_batch_bytes':32*1024}
-    with RunContext.start(tmp_path/'run',limits=limits), _local_execution(workers=2,memory_bytes=192*1024):
+    from demiflow.execution.outputs.terminals import TerminalSubscription
+    read=TerminalSubscription.read_admitted
+    held=[]
+    def observed(subscription, **kwargs):
+        result=read(subscription, **kwargs)
+        held.append(subscription.buffered_bytes + sum(record.encoded_bytes for record in result))
+        assert held[-1] <= 192 * 1024
+        return result
+    monkeypatch.setattr(TerminalSubscription,'read_admitted',observed)
+    with RunContext.start(tmp_path/'run',limits=limits), _local_execution(workers=2,memory_bytes=EXECUTION_BYTES):
         ds=data.read_json(str(source))
         if mode=='rows':
             count=0
@@ -198,4 +249,5 @@ def test_streaming_does_not_accumulate_the_entire_action_budget(tmp_path, mode):
                 assert batch['i'].to_pylist()==list(range(count,count+2))
                 count+=2
         assert count==64
+    assert held and max(held) < 64 * 6000
     assert _fd_count(tmp_path/'run')==0
