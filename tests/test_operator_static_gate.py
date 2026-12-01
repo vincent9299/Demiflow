@@ -738,3 +738,24 @@ def test_unused_caller_and_ownership_definitions_are_checked(repos, definition):
     result = check(repos, policy_commit=protected)
     assert any(row['actual'] == caller(COMMON, definition)
                for row in violations(result, 'invalid_policy_definition')), result
+
+
+@pytest.mark.parametrize('distinct', [False, True])
+def test_policy_alias_paths_compare_original_targets_without_accumulating_paths(repos, distinct):
+    candidate, _, _, _, rules = repos
+    fixed = candidate.commit({
+        CONTRACT: 'class Narrow: pass\nclass Different: pass\n',
+        FIRST: 'from .ports import Narrow as FarSide\n',
+        SECOND: 'from .relay_first import FarSide as Public\nfrom .ports import '
+                + ('Different' if distinct else 'Narrow') + ' as Public\n',
+        COMMON: '',
+    })
+    protected = rules_with(repos, identity_symbols=[['demiflow.relay_second:Public']],
+        allowed_edges=[*rules['allowed_edges'], [caller(FIRST), 'demiflow.ports:Narrow'],
+                       [caller(SECOND), 'demiflow.ports:Narrow'], [caller(SECOND), 'demiflow.ports:Different']])
+    result = check(repos, fixed, policy_commit=protected)
+    if distinct:
+        assert any(row['actual'] == 'demiflow.relay_second:Public'
+                   for row in violations(result, 'invalid_policy_definition')), result
+    else:
+        assert result['status'] == 'passed', result

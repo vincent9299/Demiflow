@@ -882,12 +882,17 @@ def _validate_policy_definitions(modules, exports, policy, findings, budget):
 
     def resolved(reference):
         module, _, name = reference.partition(":")
-        targets = list(_trace(Ref(module, name), modules, exports, budget))
-        if len(targets) != 1 or targets[0][0] is None:
-            findings.add("invalid_policy_definition", POLICY_PATH, 1, reference,
-                         "one existing original runtime definition, including unused policy entries")
-            return reference
-        return targets[0][0].text
+        original = None
+        for target, _ in _trace(Ref(module, name), modules, exports, budget):
+            if target is None or original is not None and original != target:
+                break
+            original = target
+        else:
+            if original is not None:
+                return original.text
+        findings.add("invalid_policy_definition", POLICY_PATH, 1, reference,
+                     "one existing original runtime definition, including unused policy entries")
+        return reference
 
     policy["edges"] = {(caller, resolved(target)) for caller, target in sorted(policy["edges"])}
     for key in ("identity_symbols", "operator_calls", "narrow_ports"):
