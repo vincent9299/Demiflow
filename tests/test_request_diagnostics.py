@@ -68,6 +68,29 @@ def test_real_prompt_http_attempt_uses_original_worker_ring(tmp_path, fixture_ht
                for _, duration, size, error, epoch in samples)
 
 
+def test_default_sdk_has_no_parallel_usage_or_timing_report_authority(tmp_path):
+    from demiflow.data.api import DataAPI
+    from demiflow.execution.executors.local import LocalDatasetExecutor
+    from demiflow.execution.executors.ray import RayDatasetExecutor
+    from demiflow.execution.journal import dataflow_operator_observations as observations
+    from demiflow.execution.journal import dataflow_model_observations as model_observations
+    for owner in (LocalDatasetExecutor, RayDatasetExecutor):
+        assert not hasattr(owner, 'operator_llm_usage')
+    assert not hasattr(DataAPI, 'prompt_usage')
+    for name in ('BusyClock', 'observe_busy', 'observe_publication', 'observe_operator',
+                 'restore_operator_observations'):
+        assert not hasattr(observations, name)
+    assert not hasattr(model_observations, 'finish_journal_audit')
+    executor = LocalDatasetExecutor(workers=1)
+    with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(worker_mode='thread')) as run:
+        assert DataAPI(executor).from_items([{'i': 1}]).take_all(max_rows=1, max_bytes=4096) == [{'i': 1}]
+    metadata = executor._last_metadata
+    assert metadata.run_ref == run.ref and metadata.rows_output == 1
+    assert metadata.stages == () and not hasattr(executor, '_dataflow_prompt_usage')
+    assert not {'models', 'operators', 'workers', 'call_concurrency', 'stage_processing_latency'} & metadata.diagnostics.keys()
+    assert not (run.directory / 'telemetry.sqlite').exists()
+
+
 def test_real_native_embedding_attempt_uses_original_worker_ring(server, tmp_path, monkeypatch):
     samples = _capture(monkeypatch)
     with RunContext.start(tmp_path / 'run', execution=_config()):

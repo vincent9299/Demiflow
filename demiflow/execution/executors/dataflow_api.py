@@ -126,10 +126,8 @@ def action_execution_inputs(executor, run=None) -> ActionExecutionInputs:
     )
 
 
-def _retain_observation(executor, metadata, prompt_usage):
+def _retain_observation(executor, metadata):
     # Executor-held diagnostics are SDK projections, never a runtime authority.
-    from demiflow.execution.executors.observations import record_prompt_usage
-    record_prompt_usage(executor, prompt_usage)
     executor._run_ref = metadata.run_ref
     executor._last_metadata = metadata
     if hasattr(executor, "_local_kernel_stats"):

@@ -4,7 +4,7 @@ import pytest
 
 from demiflow import data
 from demiflow.execution.pipeline.run_context import RunContext
-from demiflow.execution.journal.dataflow_operator_observations import CallbackObservations, observe_operator
+from demiflow.execution.journal.dataflow_operator_observations import CallbackObservations, validated
 
 
 def transform(row):
@@ -63,21 +63,15 @@ def test_display_labels_are_sealed_without_changing_execution_identity(tmp_path)
     assert plans[0] == plans[1]
 
 
-def test_callback_fact_validation_and_new_boot_replace_committed_prefix():
+def test_historical_callback_facts_remain_readable_without_new_report_writer():
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     value = dict(count=100, total_ns=4950, min_ns=0, max_ns=99, miss={'LookupError': 100})
-    execution = SimpleNamespace()
-    def emit(boot, value):
-        observe_operator(execution, SimpleNamespace(boot_id=boot), {
-            'occurrence_id':'o', 'partition_id':'p', 'callback_observations':value})
-    emit('first', value)
+    assert validated(value) == value
     smaller = dict(count=1, total_ns=3, min_ns=3, max_ns=3, miss={'drop': 1})
-    with pytest.raises(DataflowError, match='backwards'):
-        emit('first', smaller)
-    emit('new', smaller)
-    assert execution._operator_observations[('o','p')][1]['count'] == 1
+    assert validated(smaller) == smaller
+    assert value['count'] == 100  # Reading a different sample never rewrites history.
     with pytest.raises(DataflowError, match='invalid'):
-        emit('new', {**smaller, 'count':True})
+        validated({**smaller, 'count':True})
 
 
 def test_actual_output_handoff_stays_bounded_without_default_queue_report(tmp_path):
@@ -85,8 +79,7 @@ def test_actual_output_handoff_stays_bounded_without_default_queue_report(tmp_pa
         observed = []
         flow().run(on_drain=observed.append)
         stats, = observed
-    queues = [q for q in stats.metrics['queues'] if q['stage'] == 'prepare']
-    assert not queues
+    assert 'queues' not in stats.metrics
     facts = CallbackObservations()
     facts.hold_output(37)
     assert facts.output_handoff() == {'current': 1, 'encoded_bytes': 37}

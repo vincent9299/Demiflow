@@ -100,10 +100,6 @@ class LocalDatasetExecutor(DatasetExecutor):
         self.resource_root = Path(resource_root or '.').resolve()
         self.diagnostics_root = Path(diagnostics_root).resolve() if diagnostics_root is not None else None
 
-    def operator_llm_usage(self) -> dict[str, int]:
-        from demiflow.execution.executors.observations import executor_prompt_usage
-        return executor_prompt_usage(self)
-
     def plan(
         self, source, plan, action_kind, *, terminal_category="action",
         terminal_native_options=None, source_parallelism_cap=None,

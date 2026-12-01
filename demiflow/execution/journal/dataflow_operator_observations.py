@@ -57,42 +57,6 @@ def validated(value):
     return result
 
 
-class BusyClock:
-    """Cumulative busy time of one node (or one fused group) in one executor.
-
-    ``begin``/``end`` nest, so overlapping causes of activity (the worker loop
-    running this node, in-flight concurrent calls) count once: the result is
-    the union of busy intervals, never a sum of overlapping latencies. Only
-    the monotonic clock is read; nothing per row is retained.
-    """
-    __slots__ = ('_lock', '_depth', '_since', '_total')
-
-    def __init__(self):
-        self._lock = Lock()
-        self._depth = 0
-        self._since = 0
-        self._total = 0
-
-    def begin(self):
-        with self._lock:
-            if not self._depth:
-                self._since = time.monotonic_ns()
-            self._depth += 1
-
-    def end(self):
-        with self._lock:
-            if self._depth <= 0:
-                raise DataflowError('INTERNAL_PROTOCOL', 'busy clock ended more often than begun')
-            self._depth -= 1
-            if not self._depth:
-                self._total += time.monotonic_ns() - self._since
-
-    def snapshot(self):
-        """Cumulative nanoseconds, including a still-open interval."""
-        with self._lock:
-            return self._total + (time.monotonic_ns() - self._since if self._depth else 0)
-
-
 class CallbackObservations:
     """Borrow one optional instance sampler; retain only actual output holding."""
     def __init__(self, *, diagnostics=None, occurrence=None, assignment_epoch=None):
@@ -135,148 +99,6 @@ class CallbackObservations:
     def output_handoff(self):
         with self._lock:
             return {'current': int(self._held is not None), 'encoded_bytes': self._held or 0}
-
-
-def observe_busy(execution, event, payload):
-    """Project a worker's measured node busy time onto the checked observation.
-
-    ``busy_ns`` is cumulative per worker boot and is never restored, so a new
-    boot starts from zero and its whole value is new time. A fused relational
-    region reports one shared clock for all members (``busy_group``); it is
-    projected once as group timing, never split into invented per-node values.
-    """
-    value = payload.get('busy_ns')
-    if value is None:
-        return
-    if type(value) is not int or not 0 <= value < 2**63:
-        raise DataflowError('INVALID_CONTRACT', 'invalid node busy time observation')
-    group = payload.get('busy_group')
-    occurrence = payload['occurrence_id']
-    if group is not None:
-        assigned = {n for stage in execution._endpoints[event.allocation_id]._assignment.stages
-                    for n in stage.occurrences}
-        if (type(group) is not list or not 1 <= len(group) <= 128 or occurrence not in group
-                or len(set(group)) != len(group) or not set(group) <= assigned):
-            raise DataflowError('INVALID_CONTRACT', 'invalid fused group busy observation')
-        slot_key = (tuple(sorted(group)), payload['partition_id'])
-    else:
-        slot_key = (occurrence, payload['partition_id'])
-    slots = getattr(execution, '_operator_busy', None)
-    if slots is None:
-        execution._operator_busy = slots = {}
-    previous = slots.get(slot_key)
-    delta = value
-    if previous is not None and previous[0] == event.boot_id:
-        if value < previous[1]:
-            raise DataflowError('FENCED', 'node busy time moved backwards within one boot')
-        delta = value - previous[1]
-    slots[slot_key] = (event.boot_id, value)
-    checked = getattr(execution, '_checked', None)
-    if checked is None or (not delta and previous is not None):
-        return
-    if group is None:
-        key = execution._report_keys.get(occurrence)
-        if key is not None:
-            checked.duration(key, delta / 1e9)
-        return
-    keys = [execution._report_keys[o] for o in slot_key[0] if o in execution._report_keys]
-    if keys:
-        checked.group_duration(keys, delta / 1e9)
-
-
-def observe_publication(execution, elapsed):
-    """Attribute one measured checkpoint publication to the terminal sink node.
-
-    Publication prepares and commits the terminal's output (e.g. writing and
-    committing Lance fragments) in the driver's publisher. With several
-    reported terminals one commit cannot be split honestly, so it is skipped.
-    """
-    checked = getattr(execution, '_checked', None)
-    if checked is None or not elapsed > 0:
-        return
-    keys = [execution._report_keys[o] for o in execution._graph.terminals
-            if o in execution._report_keys]
-    if len(keys) == 1:
-        checked.duration(keys[0], elapsed)
-
-
-def observe_operator(execution, event, payload):
-    observe_busy(execution, event, payload)
-    metrics = payload.get('operator_metrics')
-    if metrics is not None:
-        from demiflow.execution.contracts.operator_metrics import validated_operator_metrics
-        metrics = validated_operator_metrics(metrics)
-        slots = getattr(execution, '_operator_metrics', None)
-        if slots is None:
-            execution._operator_metrics = slots = {}
-        slots[(payload['occurrence_id'], payload['partition_id'])] = (event.boot_id, metrics)
-    lifecycle = payload.get('actor_lifecycle')
-    if lifecycle is not None:
-        lifecycle = validated_lifecycle(lifecycle)
-        slots = getattr(execution, '_operator_lifecycles', None)
-        if slots is None:
-            execution._operator_lifecycles = slots = {}
-        key = (payload['occurrence_id'], payload['partition_id'])
-        previous = slots.get(key)
-        if previous is not None and previous[0] == event.boot_id and any(
-                lifecycle[k] < previous[1][k] for k in _LIFECYCLE_FIELDS):
-            raise DataflowError('FENCED', 'actor lifecycle moved backwards within one boot')
-        slots[key] = (event.boot_id, lifecycle)
-        checked_key = execution._report_keys.get(payload['occurrence_id'])
-        if checked_key is not None:
-            total = dict.fromkeys(_LIFECYCLE_FIELDS, 0)
-            for (occurrence, _), (_, observed) in slots.items():
-                if occurrence == payload['occurrence_id']:
-                    for name in total:
-                        total[name] += observed[name]
-            execution._checked.worker_actor_lifecycle(checked_key, total)
-    handoff = payload.get('output_handoff')
-    if handoff is not None:
-        fields = {'capacity', 'current', 'peak', 'encoded_bytes', 'peak_encoded_bytes'}
-        if (type(handoff) is not dict or set(handoff) != fields
-                or any(type(v) is not int or v < 0 for v in handoff.values())
-                or not 0 <= handoff['current'] <= handoff['peak'] <= handoff['capacity'] == 1
-                or handoff['encoded_bytes'] > handoff['peak_encoded_bytes']
-                or not handoff['current'] and handoff['encoded_bytes']):
-            raise DataflowError('INVALID_CONTRACT', 'invalid kernel output handoff observation')
-        slots = getattr(execution, '_operator_handoffs', None)
-        if slots is None:
-            execution._operator_handoffs = slots = {}
-        key = (payload['occurrence_id'], payload['partition_id'])
-        previous = slots.get(key)
-        if previous is not None and previous[0] == event.boot_id and any(
-                handoff[k] < previous[1][k] for k in ('peak', 'peak_encoded_bytes')):
-            raise DataflowError('FENCED', 'kernel output handoff peak moved backwards')
-        slots[key] = (event.boot_id, dict(handoff))
-    calls = payload.get('call_concurrency')
-    if calls is not None:
-        execution_calls = getattr(execution, '_operator_calls', None)
-        if execution_calls is None:
-            execution._operator_calls = execution_calls = {}
-        key = (payload['occurrence_id'], payload['partition_id'])
-        previous = execution_calls.get(key)
-        calls = validated_call_concurrency(calls)
-        if previous is not None and previous[0] == event.boot_id and any(
-                calls[k] < previous[1][k] for k in ('peak', 'byte_waits')):
-            raise DataflowError('FENCED', 'call concurrency observation moved backwards')
-        execution_calls[key] = (event.boot_id, calls)
-    value = payload.get('callback_observations')
-    if value is None:
-        return
-    value = validated(value)
-    slots = getattr(execution, '_operator_observations', None)
-    if slots is None:
-        execution._operator_observations = slots = {}
-    key = (payload['occurrence_id'], payload['partition_id'])
-    previous = slots.get(key)
-    if previous is not None and previous[0] == event.boot_id:
-        old = previous[1]
-        if any(value[k] < old[k] for k in ('count', 'total_ns', 'max_ns')) or any(
-                value['miss'].get(k, 0) < v for k, v in old['miss'].items()):
-            raise DataflowError('FENCED', 'callback observations moved backwards within one boot')
-    # A new boot restores the actual committed prefix, not uncommitted work
-    # observed before the prior process died. Never add that prefix twice.
-    slots[key] = (event.boot_id, value)
 
 
 def validated_call_concurrency(value):
@@ -357,27 +179,6 @@ def restore_node_metrics(execution, image):
     execution._node_metrics = restored
 
 
-def restore_operator_observations(execution, image):
-    from demiflow.execution.contracts.dataflow_codec import compute_participant_id
-    from demiflow.execution.contracts import state_codec
-    from demiflow.execution.storage.streams import read_kernel_image
-    participants = {compute_participant_id(s.stage_id, p): p
-                    for s in execution._physical.stages for p in s.partitions}
-    nodes = {n.occurrence_id for n in execution._graph.nodes}
-    slots = {}
-    for contribution in image.contributions:
-        partition = participants[contribution.participant_id]
-        for occurrence, ref in contribution.operator_states.items():
-            if occurrence not in nodes:
-                continue
-            state = state_codec.loads(read_kernel_image(execution._store, ref, execution._bounds,
-                occurrence=occurrence, partition=partition), max_bytes=execution._bounds.max_state_bytes)
-            value = state.get('callback_observations')
-            if value is not None:
-                slots[(occurrence, partition)] = (contribution.boot_id, validated(value))
-    execution._operator_observations = slots
-
-
 class _ObservedTiming:
     def __init__(self, value):
         self.value = dict(value)
@@ -416,7 +217,7 @@ def stream_observations(execution, stats):
             raise DataflowError('CORRUPT_ARTIFACT', 'sealed observation labels differ from graph')
         document(labels, execution._bounds.max_control_bytes)
         execution._observation_labels = labels
-    policies, totals, misses = {}, {}, {}
+    policies = {}
     # Order and names come from the SAME sealed graph, including repeated
     # occurrences. Source/terminal control nodes are not business stages.
     stages = {}
@@ -438,63 +239,12 @@ def stream_observations(execution, stats):
             policies[name] = {k: cfg[k] for k in ('concurrency', 'execution', 'callable_scope')}
             policies[name]['queue_depth'] = cfg.get('queue_depth') or cfg['concurrency']
             policies[name]['catch'] = list(cfg.get('catch', ()))
-    for (occurrence, _), (_, value) in getattr(execution, '_operator_observations', {}).items():
-        name = labels.get(occurrence, occurrence)
-        total = totals.setdefault(name, empty())
-        total['min_ns'] = min(total['min_ns'], value['min_ns']) if total['count'] else value['min_ns']
-        total['max_ns'] = max(total['max_ns'], value['max_ns'])
-        for k in ('count', 'total_ns'):
-            total[k] += value[k]
-        for reason, count in value['miss'].items():
-            key = name + ':' + reason
-            misses[key] = misses.get(key, 0) + count
-    stats.miss = misses
-    stats.timings = {name: _ObservedTiming(value) for name, value in totals.items()}
-    stats.dead_batches = []
-    stats.dead_batches_dropped = 0
-    remaining = min(32768, execution._bounds.max_control_bytes // 2)
-    from demiflow.execution.contracts.record_codec import _decode_payload
-    for (occurrence, _), (_, value) in getattr(execution, '_operator_observations', {}).items():
-        stats.dead_batches_dropped += value.get('dead_batches_dropped', 0)
-        for item in value.get('dead_batches', ()):
-            if len(stats.dead_batches) >= 32:
-                stats.dead_batches_dropped += 1
-                continue
-            diagnostic = {'stage': labels.get(occurrence, occurrence), 'reason': item['reason'],
-                          'row_count': item['row_count'], 'payload': 'not_retained'}
-            payload = item['payload']
-            if payload is not None and len(payload) <= remaining:
-                try:
-                    rows = _decode_payload(bytes.fromhex(payload), max_bytes=len(payload))['rows']
-                except (ValueError, KeyError) as error:
-                    raise DataflowError('INVALID_CONTRACT', 'invalid dead batch payload') from error
-                if type(rows) is not list or len(rows) != item['row_count']:
-                    raise DataflowError('INVALID_CONTRACT', 'dead batch row count differs')
-                diagnostic.update(rows=rows, payload='retained')
-                remaining -= len(payload)
-            stats.dead_batches.append(diagnostic)
     stats.stage_policies = policies
     stats.metrics['stage_policies'] = policies
-    # The compatibility collection names the ACTUAL mechanism. A synchronous
-    # generator handoff is one held output, not a retired asyncio input queue.
-    # Peaks are measured in this attempt and do not claim full process memory
-    # or concurrent invocation/transport buffer coverage.
-    stats.metrics['queues'] = [{'stage': labels.get(occurrence, occurrence),
-        'occurrence_id': occurrence, 'partition_id': partition,
-        'kind': 'synchronous_output_handoff', 'scope': 'attempt', **value}
-        for (occurrence, partition), (_, value)
-        in getattr(execution, '_operator_handoffs', {}).items()]
-    stats.metrics['operators'] = operator_metrics(execution, labels)
-    stats.metrics['call_concurrency'] = call_concurrency(execution, labels)
-    stats.metrics['measured_memory'] = measured_memory(execution, labels)
-    stats.metrics['stage_processing_latency'] = {name: {
-        'count': v['count'], 'total_s': v['total_ns'] / 1e9,
-        'min_s': v['min_ns'] / 1e9, 'max_s': v['max_ns'] / 1e9,
-        'mean_s': v['total_ns'] / 1e9 / v['count'] if v['count'] else 0,
-    } for name, v in totals.items()}
-
-    from demiflow.execution.journal.dataflow_model_observations import stream_model_observations
-    stream_model_observations(execution, stats)
+    # This explicit callback reads control facts only. Samples remain optional
+    # and cannot imply a zero failure count, latency or token/cost total.
+    configured = bool(execution._services.diagnostics)
+    stats.metrics['diagnostics'] = {'availability': 'unavailable' if configured else 'disabled'}
 
 
 def match_observation(self, identity, *, reused=False):

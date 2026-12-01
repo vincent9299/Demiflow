@@ -49,9 +49,6 @@ class DatasetExecutor:
     ):
         raise NotImplementedError
 
-    def operator_llm_usage(self) -> dict[str, int]:
-        return {}
-
     def schema(self, source: SourcePlan, plan: LogicalPlan) -> Any | None:
         """Infer already-declared structure without starting or reading a run."""
         from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileDefaults, CompileInputs

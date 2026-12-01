@@ -40,13 +40,6 @@ class DataAPI:
         """
         self._executor = _select_executor(executor, workers=workers, block_size=block_size)
 
-    def prompt_usage(self) -> dict[str, int]:
-        """Cumulative prompt usage for this context (sync and async combined)."""
-        usage = getattr(self._executor, 'operator_llm_usage', None)
-        if usage is None:
-            raise NotImplementedError('Prompt usage is not exposed by this executor')
-        return usage()
-
     def from_items(
         self,
         items: list[Any],

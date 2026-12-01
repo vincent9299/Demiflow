@@ -2624,7 +2624,7 @@ class ActionRequest:
     provider: Provider
     action: RunAction
     execution: ActionExecutionInputs = ActionExecutionInputs()
-    observe: Callable[[ExecutionMetadata, Mapping[str, int]], None] | None = None
+    observe: Callable[[ExecutionMetadata], None] | None = None
 
     def __post_init__(self):
         _enum(self.kind, "ActionRequest.kind", _ACTION_KINDS)

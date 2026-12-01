@@ -88,9 +88,6 @@ def _validate_adaptive(value):
         raise DataflowError('INVALID_CONTRACT', 'invalid observed adaptive policy') from error
 
 
-
-
-
 def validate_routed_model_summaries(value, *, configuration, max_bytes):
     routes = set(configuration['routes'])
     maximum = configuration.get('concurrency', 1)
@@ -111,86 +108,3 @@ def validate_routed_model_summaries(value, *, configuration, max_bytes):
     validate_summaries([entry['summary'] for entry in value], maximum=maximum * len(routes),
                        max_bytes=max_bytes, kind='prompt')
     return json.loads(document(value, max_bytes))
-
-
-
-
-
-def observe_models(execution, event, payload):
-    value = payload.get('model_observations')
-    if value is None:
-        return
-    from demiflow.execution.contracts.dataflow_codec import _thaw_json
-    value = _thaw_json(value)
-    node = next(node for node in execution._graph.nodes if node.occurrence_id == payload['occurrence_id'])
-    if node.kernel.kind not in {'embedding', 'prompt', 'agent'}:
-        raise DataflowError('FENCED', 'model observations require an assigned model node')
-    routed = node.kernel.kind == 'prompt' and 'routes' in node.kernel.configuration
-    if routed:
-        value = validate_routed_model_summaries(value, configuration=node.kernel.configuration,
-                                 max_bytes=execution._bounds.max_control_bytes)
-    else:
-        value = validate_summaries(value, maximum=node.kernel.configuration.get('concurrency', 1),
-                                   max_bytes=execution._bounds.max_control_bytes, kind=node.kernel.kind)
-    slots = getattr(execution, '_model_observations', None)
-    if slots is None:
-        execution._model_observations = slots = {}
-    key = (payload['occurrence_id'], payload['partition_id'])
-    prior = slots.get(key)
-    if prior is not None and prior[0] == event.boot_id:
-        if routed:
-            old_slots = {(v['instance'], v['route']): v['summary'] for v in prior[1]}
-            new_slots = {(v['instance'], v['route']): v['summary'] for v in value}
-        else:
-            old_slots, new_slots = dict(enumerate(prior[1])), dict(enumerate(value))
-        if not set(old_slots) <= set(new_slots) or any(new_slots[slot][k] < old[k]
-                for slot, old in old_slots.items() for k in _COUNTS):
-            raise DataflowError('FENCED', 'model observation moved backwards within one worker boot')
-    slots[key] = (event.boot_id, value)
-
-
-def stream_model_observations(execution, stats):
-    labels = getattr(execution, '_observation_labels', {})
-    models = {}
-    for (occ, partition), (_, values) in getattr(execution, '_model_observations', {}).items():
-        for index, value in enumerate(values):
-            label = labels.get(occ, occ)
-            if 'route' in value:
-                # Canonical tuple text prevents collisions between route names,
-                # labels and partitions containing punctuation.
-                name = json.dumps([label, partition, value['instance'], value['route']], ensure_ascii=False)
-                models[name] = {**value['summary'], 'route': value['route']}
-            else:
-                models[f'{label}:{partition}:{index}'] = value
-    stats.metrics['models'] = models
-    stats.metrics['models_scope'] = 'Current worker boot observations per instance; not committed effects or billing'
-    stats.metrics.setdefault('native_journal_totals', {})
-    stats.metrics.setdefault('native_journal_totals_skipped', [])
-    stats.metrics['journal_totals_scope'] = 'Entire private journal, including earlier actions; models are current worker boot observations'
-
-
-def finish_journal_audit(execution, stats):
-    # Once after actor drain. Paths/options are driver-side sealed declarations.
-    service = execution._services.journal_service
-    embeddings = getattr(service, '_private_embedding_nodes', {})
-    prompts = getattr(service, '_private_prompt_nodes', {})
-    if not embeddings and not prompts:
-        return
-    from itertools import chain
-    from demiflow.execution.storage.artifacts import resolve_local_artifact
-    from demiflow.operator_llm.call_ref import journal_totals
-    labels = getattr(execution, '_observation_labels', {})
-    seen = set()
-    declarations = chain(((occ, None, cfg) for occ, cfg in embeddings.items()),
-                         ((occ, route, cfg) for (occ, route), cfg in prompts.items()))
-    for occurrence, route, config in declarations:
-        path = str(resolve_local_artifact(config['private_journal']['path']).resolve())
-        if config.get('collect_journal_totals', True):
-            if path not in seen:
-                stats.metrics['native_journal_totals'][path] = journal_totals(path)
-                seen.add(path)
-        else:
-            stats.metrics['native_journal_totals_skipped'].append({
-                'stage': labels.get(occurrence, occurrence), 'path': path,
-                **({'route': route} if route is not None else {}),
-                'reason': 'collect_journal_totals=False'})

@@ -596,20 +596,11 @@ def committed_graph_metrics(graph, physical, image, store, *, bounds, live_rows=
 
 
 def record_execution_metadata(request, execution):
-    """Project only observed workers/counters and confirmed completion facts."""
-    observe = request.observe
-    if observe is None:
+    """Retain the SDK result identity and original completion, without a report ledger."""
+    if request.observe is None:
         return
-    from demiflow.execution.journal.dataflow_usage import prompt_usage_delta
-    from demiflow.data.stats import ExecutionMetadata, StageStats
+    from demiflow.data.stats import ExecutionMetadata
     graph, physical = execution._graph, execution._physical
-    kinds = {node.occurrence_id: node.kernel.kind for node in graph.nodes} if graph is not None else {}
-    observations = [{'name': kinds[occ], 'occurrence_id': occ, 'partition_id': partition,
-                     'rows_input': values['rows_input'], 'rows_output': values['rows_output']}
-                    for (occ, partition), values in execution._node_metrics.items() if occ in kinds]
-    stages = tuple(StageStats(name=item['occurrence_id'] + ':' + item['partition_id'],
-        rows_input=item['rows_input'], rows_output=item['rows_output']) for item in observations)
-    workers = list(getattr(execution, '_observed_workers', {}).values())
     failure = getattr(execution, '_failure', None)
     if failure is not None:
         import asyncio
@@ -622,39 +613,11 @@ def record_execution_metadata(request, execution):
     diagnostics = {'state': execution._state, 'status': status, 'engine': 'dataflow_v3',
         'dag_id': graph.dag_id if graph is not None else None,
         'plan_id': physical.plan_id if physical is not None else None,
-        'stages': observations, 'workers': workers,
-        'workers_used': [(item['worker_process_id'], item['runner_thread_id']) for item in workers],
-        'observed_worker_count': getattr(execution, '_observed_worker_count', len(workers)),
-        'worker_details_truncated': getattr(execution, '_observed_worker_count', len(workers)) > len(workers),
-        'peak_active_workers': getattr(execution, '_peak_active_workers', 0),
         'action_id': request.action.action_id}
-    from demiflow.execution.journal.dataflow_operator_observations import call_concurrency, measured_memory
-    from demiflow.execution.journal.dataflow_operator_observations import operator_metrics
-    operators = operator_metrics(execution, {})
-    if operators:
-        diagnostics['operators'] = operators
-    concurrency = call_concurrency(execution, {})
-    if concurrency:
-        diagnostics['call_concurrency'] = concurrency
-    if graph is not None and physical is not None:
-        measured = measured_memory(execution, {})
-        if measured:
-            diagnostics['measured_memory'] = measured
     if failure is not None:
         diagnostics['failure_type'] = type(failure).__module__ + '.' + type(failure).__qualname__
-    if physical is not None:
-        live_bounds = getattr(execution, '_bounds', physical.bounds)
-        diagnostics['admitted_bounds'] = {'max_row_bytes': live_bounds.max_row_bytes,
-            'max_batch_bytes': live_bounds.max_batch_bytes,
-            'max_resident_bytes': live_bounds.max_resident_bytes,
-            'max_spill_bytes': live_bounds.max_spill_bytes,
-            'max_output_rows': live_bounds.max_output_rows,
-            'timeout_ms': live_bounds.timeout_ms,
-            'max_active_workers': getattr(execution, '_active_worker_limit', physical.policy.max_active_workers)}
-    metadata = ExecutionMetadata(source_name=type(request.source).__name__,
-        stages=stages, rows_output=execution._confirmed_rows, diagnostics=diagnostics,
-        run_ref=request.action.context.ref)
-    observe(metadata, prompt_usage_delta(execution))
+    request.observe(ExecutionMetadata(source_name=type(request.source).__name__, stages=(),
+        rows_output=execution._confirmed_rows, diagnostics=diagnostics, run_ref=request.action.context.ref))
 
 
 def observe_stream_progress(execution, stats):
