@@ -64,6 +64,8 @@ class SeedScores:
 
 def _install_driver_crash(run, location):
     from demiflow.execution.checkpoint import commit
+    from demiflow.execution.contracts.dataflow import thaw_json
+    from demiflow.execution.contracts.dataflow_codec import decode_wire_document
     from demiflow.execution.seal.sealed_plans import load_sealed_plan
     from demiflow.execution.storage.state_artifacts import StateArtifacts
     from demiflow.execution.action_driver.dataflow import DataflowExecution
@@ -85,26 +87,28 @@ def _install_driver_crash(run, location):
         prepared = record['prepared']
         if 'dataflow-cut-v3' not in prepared['state']:
             return
-        cut = StateArtifacts(run).read(prepared['state']['dataflow-cut-v3'])
-        if cut['cut']['final'] or len(cut.get('model_bindings', {})) != 2:
+        carrier = StateArtifacts(run).read(prepared['state']['dataflow-cut-v3'])
+        plan = load_sealed_plan(run.directory, record['action_id'])
+        cut = decode_wire_document(carrier['image'], type_name='RecoveryImage', bounds=plan['physical']['bounds'])
+        if cut.cut.final or len(cut.model_bindings) != 2:
             return
         if not models:
-            graph = load_sealed_plan(run.directory, record['action_id'])['graph']
+            graph = plan['graph']
             models.update({e.consumer:e.step for e in graph.value_edges if e.input_port == 'model'})
         rows = {step: 0 for step in models.values()}
-        for worker in cut['contributions']:
-            for ref in worker['operator_states'].values():
-                if ref['media_type'] != 'application/json':
+        for worker in cut.contributions:
+            for ref in worker.operator_states.values():
+                if ref.media_type != 'application/json':
                     continue
-                obj = run.directory / '.dataflow-store' / ref['store_id'] / 'objects' / ref['key']
+                obj = run.directory / '.dataflow-store' / ref.store_id / 'objects' / ref.key
                 state = json.loads(obj.read_bytes())
-                if isinstance(state, dict) and state.get('schema') == 'demiflow.worker-frontier.v3':
+                if isinstance(state, dict) and state.get('schema') == 'demiflow.worker-frontier.v6':
                     for occurrence, metrics in state['metrics'].items():
                         if occurrence in models:
                             rows[models[occurrence]] += metrics['rows_output']
         if rows == {400:100, 800:30} and not location.exists():
             location.write_text(json.dumps({'cut':commit_id,'steps':rows,'attempt':run.attempt,
-                                            'action_id':record['action_id'], 'bindings':cut['model_bindings']}))
+                                            'action_id':record['action_id'], 'bindings':thaw_json(cut.model_bindings)}))
     commit.fault_point = fault
 
 
@@ -167,8 +171,13 @@ def test_two_checkpoint_predictions_recover_original_partial_model_frontier(tmp_
     assert run.execution_status()['attempt'] == 2 and run.execution_commit(fault['cut'])['status'] == 'acked'
     after = run.latest_execution_commit(fault['action_id'])
     cut_path = after['prepared']['state']['dataflow-cut-v3']['path']
-    final = json.loads((tmp_path / 'run' / cut_path).read_bytes())
-    assert final['cut']['final'] and final['model_bindings'] == fault['bindings']
+    from demiflow.execution.contracts.dataflow import thaw_json
+    from demiflow.execution.contracts.dataflow_codec import decode_wire_document
+    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    carrier = json.loads((tmp_path / 'run' / cut_path).read_bytes())
+    plan = load_sealed_plan(tmp_path / 'run', fault['action_id'])
+    final = decode_wire_document(carrier['image'], type_name='RecoveryImage', bounds=plan['physical']['bounds'])
+    assert final.cut.final and thaw_json(final.model_bindings) == fault['bindings']
     table = lance.dataset(str(tmp_path / 'scores.lance'))
     assert table.version == 1
     rows = table.to_table().to_pylist()
