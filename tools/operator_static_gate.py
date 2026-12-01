@@ -1299,9 +1299,8 @@ def _branch_inputs(node, called):
     return []
 
 
-def _behavior_facts(meta, node, scope, called, modules, package, policy, behavior, budget, exports):
+def _behavior_facts(meta, node, scope, called, modules, package, policy, behavior, budget, exports, *, owner):
     path = meta["path"]
-    owner = _ownership(scope.definition, path, policy)
     role = owner["role"] if owner else None
     common = owner and owner["module_id"] in {"03", "04", "06", "07", "08", "09", "11", "13", "14", "15"}
     if common or role in ("common", "authority", "assembly"):
@@ -1425,6 +1424,9 @@ def _collect_module(meta, tree, modules, budget, rows, exports, uses, behavior, 
     uses.extend((path, 1, ref, module + ":<module>", None) for ref in meta["lazy_uses"])
     prefixes = {node.value for scope in scopes for node in scope.nodes if isinstance(node, ast.Attribute)}
     for scope in scopes:
+        owner = _ownership(scope.definition, path, policy)
+        check_behavior = owner and (owner["module_id"] in {"03", "04", "06", "07", "08", "09", "11", "13", "14", "15"}
+                                    or owner["role"] in {"common", "authority", "assembly"})
         for node in scope.nodes:
             budget.check()
             if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
@@ -1480,7 +1482,8 @@ def _collect_module(meta, tree, modules, budget, rows, exports, uses, behavior, 
                                  "a mechanically verified closed route, not arbitrary source execution", caller=scope.definition)
                 if not called and not route and isinstance(node.func, (ast.Call, ast.Subscript)):
                     policy["dynamic_calls"].append((meta, node, scope, "computed-call"))
-            _behavior_facts(meta, node, scope, called, modules, package, policy, behavior, budget, exports)
+            if check_behavior:
+                _behavior_facts(meta, node, scope, called, modules, package, policy, behavior, budget, exports, owner=owner)
             budget.admit("rows", len(uses) + len(behavior) + sum(map(len, rows.values())))
     return {(path, line) for line in proved | metadata_proved}
 
