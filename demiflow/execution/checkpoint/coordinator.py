@@ -1752,6 +1752,7 @@ class DataflowCheckpointCoordinator:
                 generation = journal.recovery_generation(self._action.action_id)
                 self._adopt_recovery_generation(image, generation['confirmed_commit_id'] if generation else None)
                 self._retire_recovered_candidate_holds(image, carrier)
+                self._cleanup_exited_storage()
                 return self._accept_recovered_image(image, residency, boundary_proof=boundary_proof)
             if carrier.get("schema") != _CUT_STATE_SCHEMA:
                 raise DataflowError("INCOMPATIBLE_HISTORY", "Unsupported cut state schema")
@@ -1824,6 +1825,21 @@ class DataflowCheckpointCoordinator:
                                   contribution.allocation_id, contribution.boot_id,
                                   contribution.work_id, contribution.assignment_epoch])
                 self._release_recovered_hold(ref, owner)
+
+    def _cleanup_exited_storage(self, *, closed_cut_ids=()):
+        """Reconcile real staging before asking 15 for cleanup-only retirement."""
+        if self._physical.checkpoint_storage_bytes is None:
+            return {'retired': (), 'blocked': ()}
+        import time
+        from demiflow.execution.storage.staging import recover_staging
+        recover_staging(self._action, bounds=self._physical.bounds,
+            deadline=time.monotonic() + self._action.context.limits['checkpoint_timeout_s'])
+        context = self._action.context
+        result = context.journal.cleanup_checkpoint_storage(context.fence, self._action.action_id,
+            physical_digest=self._physical.plan_id, closed_cut_ids=closed_cut_ids)
+        if not closed_cut_ids and result['blocked']:
+            raise DataflowError('CAPACITY_PENDING', result['blocked'][0][1])
+        return result
 
     def _release_recovered_hold(self, ref, owner):
         if self._action.context.journal.recoverable_driver_closure(ref, owner=owner):
@@ -1915,6 +1931,7 @@ class DataflowCheckpointCoordinator:
         """Reconcile unprepared candidates after producers stop; report whether all are clear."""
         with self._lock:
             errors = []
+            exited = []
             for cut_id, pending in tuple(self._pending.items()):
                 try:
                     self._close_storage(pending)
@@ -1922,6 +1939,15 @@ class DataflowCheckpointCoordinator:
                         self._release_pending_material(pending)
                         if self._retire_storage(pending):
                             del self._pending[cut_id]
+                        else:
+                            exited.append(cut_id)
+                except Exception as error:
+                    errors.append(error)
+            if exited:
+                try:
+                    result = self._cleanup_exited_storage(closed_cut_ids=tuple(exited))
+                    for cut_id in result['retired']:
+                        self._pending.pop(cut_id, None)
                 except Exception as error:
                     errors.append(error)
             self._closed = True

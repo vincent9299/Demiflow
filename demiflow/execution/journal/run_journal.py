@@ -1968,6 +1968,18 @@ class RunJournal:
             db.execute("DELETE FROM runtime_reservations WHERE name='artifact_staging_bytes' AND reservation_id=? AND amount=0", (cut_key,))
             return True
 
+    def cleanup_checkpoint_storage(self, fence, action_id, *, physical_digest, closed_cut_ids=()):
+        """Retire interrupted capture purposes only after original physical exit.
+
+        This Driver-only cleanup grants no old execution authority and creates
+        no saver receipt. Recovery verifies the original ACK before calling;
+        same-attempt close supplies candidates only after real Driver/Worker
+        shutdown. Unsettled staging, material owners and commits remain held.
+        """
+        from demiflow.execution.journal.checkpoint_retirement import cleanup
+        return cleanup(self, fence, action_id, physical_digest=physical_digest,
+                       closed_cut_ids=closed_cut_ids)
+
     @staticmethod
     def _borrow_checkpoint_storage(db, cut_key, reservation_id, delta):
         remaining = db.execute("SELECT amount FROM runtime_reservations WHERE name='artifact_staging_bytes' AND reservation_id=?", (cut_key,)).fetchone()
