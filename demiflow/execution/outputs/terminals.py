@@ -398,6 +398,8 @@ class TerminalSubscription:
         self._read_rows = self._consumed_rows = 0
         self._publication = None
         self._drained_work = None
+        self._accepted_outputs = []
+        self._prepared_outputs = {}
         self.closed = False
 
     def bind_transport(self, receiver, transport):
@@ -446,8 +448,18 @@ class TerminalSubscription:
         except BaseException:
             reader.close()
             raise
+        current = dict(work_id=work_id, total=total, read=start_row, consumed=start_row, eof=False)
+        from .manifests import WORK_SCHEMA
+        if publication['manifest'].get('schema') == WORK_SCHEMA:
+            from .drained import admit
+            current.update(manifest=publication['manifest'], range_start=start_row)
+            try:
+                admit(self, current)
+            except BaseException:
+                reader.close()
+                raise
         self._replay = reader
-        self._publication = dict(work_id=work_id, total=total, read=start_row, consumed=start_row, eof=False)
+        self._publication = current
 
     def _record_read(self, count):
         current = self._publication
@@ -490,9 +502,42 @@ class TerminalSubscription:
         """Take one fully consumed work marker; leave physical release to its owner."""
         if self.closed or self._drained_work is None:
             return None
-        work, self._drained_work = self._drained_work, None
+        work = self._drained_work
+        if 'manifest' in self._publication:
+            # This is still part of the original unconfirmed W window. Only
+            # 03's handoff after the original ACK can forget its range.
+            from .drained import admit
+            admit(self, (self._publication,))
+            self._accepted_outputs.append(self._publication)
+        self._drained_work = None
         self._publication = None
         return work
+
+    def prepare_drained_output(self, *, domain_id, sink_id, start_cursors, end_cursors, completion, cut_id):
+        from .drained import prepare
+        return prepare(self, domain_id=domain_id, sink_id=sink_id, start_cursors=start_cursors,
+                       end_cursors=end_cursors, completion=completion, cut_id=cut_id)
+
+    def acknowledge_drained_output(self, output):
+        from .drained import acknowledge
+        acknowledge(self, output)
+
+    def acknowledge_publication_range(self, work_id, *, end_row):
+        """Drop local metadata after 03 authenticates an ordinary cut's ACK.
+
+        Normal captured contributions need the same bounded local retirement
+        as the optional drained optimization. Neither path releases bodies/W.
+        """
+        entries = [*self._accepted_outputs]
+        if self._publication is not None:
+            entries.append(self._publication)
+        entry = next((item for item in entries if item['work_id'] == work_id and 'manifest' in item), None)
+        if (entry is None or type(end_row) is not int
+                or not entry['range_start'] <= end_row <= entry['consumed']):
+            raise DataflowError('FENCED', 'Output ACK exceeds its original locally consumed range')
+        entry['range_start'] = end_row
+        self._accepted_outputs[:] = [item for item in self._accepted_outputs
+                                     if item['range_start'] < item['total']]
 
     def receive(self, payload, producer, *, work_id, assignment_epoch):
         if not self.closed and len(self._queue) >= self._bounds.max_pending_events:
@@ -528,7 +573,8 @@ class TerminalSubscription:
             retained += self._live_arrow.bytes
         if self._transport is not None:
             retained += self._transport.retained_bytes
-        return max(retained, getattr(self, '_working_bytes', 0))
+        from .drained import metadata
+        return max(retained + metadata(self), getattr(self, '_working_bytes', 0))
 
     def read_admitted(self, *, max_records, deadline_ms, admit=None, admit_workspace=None, batch_values=False):
         import time
@@ -543,6 +589,8 @@ class TerminalSubscription:
         admitted = payload_bytes = 0
 
         def workspace(size):
+            from .drained import metadata
+            size += metadata(self)
             self._working_bytes = size
             if payload_bytes + size > self._bounds.max_resident_bytes:
                 raise DataflowError('BUDGET_EXCEEDED', 'terminal read workspace exceeds resident budget')

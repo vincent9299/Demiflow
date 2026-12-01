@@ -49,14 +49,22 @@ def combine_prepared_sinks(refs, *, sink_id, store, bounds, expected_work,
         _fail('Output preparation must be an original ArtifactRef')
     if len(expected_work) > bounds.max_pending_events:
         raise DataflowError('BUDGET_EXCEEDED', 'Output work set exceeds its original pending window')
-    if drained_outputs:
-        # Activated with the 03/13 domain-range protocol, never reconstructed
-        # as fake WorkCompletion entries from a self-declared output root.
-        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Drained output requires the authenticated domain-range path')
     _bounded([asdict(ref) for ref in refs], bounds)
     if sum(ref.size_bytes for ref in set(refs)) > bounds.max_control_bytes:
         raise DataflowError('BUDGET_EXCEEDED', 'Current output work manifests exceed their control carrier')
     selected, action_id = {}, None
+    drained, domains = [], set()
+    from .drained import read_output
+    for output in drained_outputs:
+        value = read_output(output, store=store, bounds=bounds, sink_id=sink_id)
+        key = output.cut_id, output.domain_id, output.sink_id
+        if key in domains or len(domains) >= bounds.max_partitions:
+            _fail('Drained output repeats or exceeds its original domain membership')
+        domains.add(key)
+        drained.append(value)
+        action_id = value['action_id'] if action_id is None else action_id
+        if value['action_id'] != action_id:
+            _fail('Drained output changed its original action')
     for ref in refs:
         value = read_sink_json(store, ref, max_bytes=bounds.max_control_bytes, media_type=MANIFEST_MEDIA)
         if type(value) is not dict or value.get('schema') != WORK_SCHEMA:
@@ -133,7 +141,10 @@ def combine_prepared_sinks(refs, *, sink_id, store, bounds, expected_work,
                 deltas[pid] = dict(delta, frontier=frontier)
             else:
                 if old is not None:
-                    _successor(old['frontier'], frontier)
+                    if old['frontier']['work_id'] is not None:
+                        _successor(old['frontier'], frontier)
+                    # A compressed prefix carries no made-up last work.
+                    # 13 already authenticated its source range and successor.
                 elif value['chunk']['split_ordinal'] != 0 or value['chunk']['chunk_ordinal'] != 0:
                     _fail('Output begins after an unconfirmed missing chunk')
                 cumulative = forests.get(pid)
@@ -155,6 +166,27 @@ def combine_prepared_sinks(refs, *, sink_id, store, bounds, expected_work,
                 deltas[pid] = dict(item, frontier=frontier, rows=delta.rows, bytes=delta.bytes)
             if len(parts) > bounds.max_partitions:
                 raise DataflowError('BUDGET_EXCEEDED', 'Output exceeds its original logical partition bound')
+    for value in drained:
+        format_of(value)
+        for item in value['partitions']:
+            pid = item['partition_id']
+            if pid in deltas:
+                _fail('Drained output overlaps this cut\'s ordinary or compressed contribution')
+            old = parts.get(pid)
+            if old is not None and old['block_partition'] != item['block_partition']:
+                _fail('Drained output changed its logical block layout')
+            cumulative = forests[pid] = SegmentForest(store, bounds)
+            if old is not None:
+                cumulative.restore(ArtifactRef(**old['data_ref']), rows=old['rows'], size=old['bytes'])
+            delta = delta_forests[pid] = SegmentForest(store, bounds)
+            append_range(cumulative, item, start=0, end=item['rows'], store=store, bounds=bounds,
+                         schema_ref=value['schema_ref'])
+            append_range(delta, item, start=0, end=item['rows'], store=store, bounds=bounds,
+                         schema_ref=value['schema_ref'])
+            parts[pid] = dict(item, rows=cumulative.rows, bytes=cumulative.bytes)
+            deltas[pid] = dict(item, rows=delta.rows, bytes=delta.bytes)
+            if len(parts) > bounds.max_partitions:
+                raise DataflowError('BUDGET_EXCEEDED', 'Drained output exceeds its logical partition bound')
     if not parts:
         _fail('Empty output still requires its original empty logical root')
     for pid, forest in forests.items():
