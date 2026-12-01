@@ -320,17 +320,6 @@ class _Trace:
         # This is collector metadata, not the business row/batch admission.
         maximum = self.bounds.max_resident_bytes // 4
         estimate = 8 * len(raw)
-        if estimate > maximum and type(raw) is bytes and len(raw) <= maximum:
-            # A record/state carrier may contain a wide opaque JSON string.
-            # Prove its actual parse representation within the same window;
-            # no typed business value is reconstructed by this collector.
-            from ..contracts.record_codec import raw_workspace
-            self.check()
-            try:
-                estimate = raw_workspace(raw, typed=False)
-            except DataflowError as exc:
-                raise _TraceBudget('JSON carrier exceeds collector decode workspace') from exc
-            self.check()
         if estimate > maximum:
             raise _TraceBudget('JSON carrier exceeds collector decode workspace')
         depth_limit = min(64, self.bounds.max_depth)
