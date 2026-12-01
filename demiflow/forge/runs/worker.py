@@ -157,7 +157,7 @@ def _execute(root, run_id, run, attempt=None):
                 entry(**report['binding']['arguments'])
         errors = runs.register_results(root, run_id, attempt=attempt)
         outputs = runs.show(root, run_id, attempt=attempt)['outputs']
-        if errors or any(o['result'] is None for o in outputs):
+        if errors or any(o['result'] is None and o['status'] != 'no_effect' for o in outputs):
             registration_failed[0] = True
             raise RuntimeError('Output registration incomplete: ' + '; '.join(errors))
         runs.verify_seal(target, manifest, environment=dependencies is None)

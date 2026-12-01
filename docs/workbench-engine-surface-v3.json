@@ -189,6 +189,10 @@
         "demiflow.planning.dataflow_policy",
         "stream_residency"
       ],
+      "verify_graph_write_no_effect": [
+        "demiflow.execution.journal.graph_publications",
+        "verify_graph_write_no_effect"
+      ],
       "verify_graph_write_output": [
         "demiflow.execution.journal.graph_publications",
         "verify_graph_write_output"
@@ -985,6 +989,11 @@
         "ref": "original validated carrier reference {sha256:str,path:str,bytes:int}"
       },
       "signature": "read_verified_identity_bridge(directory, action_id, *, expected_dag_id, expected_report_digest, max_bytes, deadline=None) -> VerifiedBridge|None"
+    },
+    "verify_graph_write_no_effect": {
+      "authority": "Same original graph-write verifier; no result reference, new receipt, target creation or journal change.",
+      "result": "True only for an original ACKed finished write with inspected no-effect preparation and no native publication.",
+      "signature": "verify_graph_write_no_effect(directory, output, *, report_digest, attempt=None, deadline=None) -> bool"
     },
     "verify_graph_write_output": {
       "authority": "Read-only original ACK projection; historical attempts retain their original pointer. Progress of other scopes cannot select a different historical result.",

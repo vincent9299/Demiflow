@@ -38,7 +38,7 @@ def _pointer(output, entry):
                 ordinal=entry['declaration']['request']['ordinal'])
 
 
-def verify_graph_write_output(directory, output, *, report_digest, attempt=None,
+def _verified_graph_write(directory, output, *, report_digest, attempt=None,
                               recover=False, require_current_head=False, deadline=None,
                               metadata_reader=None):
     """Verify one original ACK, preserving a historical attempt's fixed pointer."""
@@ -80,9 +80,29 @@ def verify_graph_write_output(directory, output, *, report_digest, attempt=None,
         raise PublicationMismatch('Original graph-write fact changed while reading')
     _check_deadline(deadline)
     if result is None:
-        return None
+        declaration = latest['declaration']
+        if (declaration['request']['scope'] != 'whole'
+                and not declaration['batch']['finish']):
+            return None
+        return dict(kind='no_effect', write_fact=_pointer(output, latest))
     return dict(result, action_id=node, write_fact=_pointer(output, latest),
                 receipt=latest['receipt'], recording=None, result_kind='result')
+
+
+def verify_graph_write_output(directory, output, *, report_digest, attempt=None,
+                              recover=False, require_current_head=False, deadline=None,
+                              metadata_reader=None):
+    result = _verified_graph_write(directory, output, report_digest=report_digest, attempt=attempt,
+        recover=recover, require_current_head=require_current_head, deadline=deadline,
+        metadata_reader=metadata_reader)
+    return None if result is not None and result['kind'] == 'no_effect' else result
+
+
+def verify_graph_write_no_effect(directory, output, *, report_digest, attempt=None, deadline=None):
+    """Original ACKed empty-selection/finish proof, never a published result."""
+    result = _verified_graph_write(directory, output, report_digest=report_digest,
+        attempt=attempt, deadline=deadline)
+    return result is not None and result['kind'] == 'no_effect'
 
 
 def admit_graph_write_target(directory, output, *, report_digest, attempt=None, deadline=None,

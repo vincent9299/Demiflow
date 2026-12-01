@@ -767,6 +767,12 @@ def _describe(run_id, value):
             if verified is not None:
                 result = _graph_result(spec, verified)
                 status = 'committed'
+            else:
+                from demiflow.execution.host.inspection import verify_graph_write_no_effect
+                if verify_graph_write_no_effect(directory(m['root'], run_id), spec,
+                        report_digest=m['report_digest'], attempt=state.get('attempt'),
+                        deadline=operation_budget.current_deadline()):
+                    status = 'no_effect'
         outputs.append(dict(name=name, **spec, status=status,
             receipt=facts.get('receipt'), commit=facts.get('commit'),
             retained_from_attempt=facts['retained_from_attempt'], result=result,

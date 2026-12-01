@@ -446,3 +446,42 @@ def run(*, target, mode):
     from demiflow.execution.host.inspection import PublicationMismatch
     with pytest.raises(PublicationMismatch, match='target grant'):
         runs._verified_output(target, value['manifest'], wrong, attempt=1)
+
+
+@pytest.mark.parametrize('scope', ['batch', 'whole'])
+def test_unselected_write_is_not_a_published_host_output(root, scope):
+    import lance
+    import pyarrow as pa
+    from demiflow.execution.host.inspection import admit_graph_write_target
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.execution.contracts.errors import PublicationMismatch
+    uri = str(root / 'unchanged.lance')
+    lance.write_dataset(pa.table({'id': [8, 9]}), uri)
+    prepared = prepare_native_program(root, """from demiflow import data
+import pyarrow as pa
+from demiflow.lance.model import LanceWriteSpec
+
+def never(row):
+    return False
+
+def run(*, target, scope):
+    spec = LanceWriteSpec(target, mode='append', expected_version=1,
+                         schema=pa.schema([('id', pa.int64())]))
+    return data.range(3).write(spec, mode='append', commit_scope=scope, when=never).run()
+""", {'target': uri, 'scope': scope})
+    result = execute(root, prepared)
+    output, = result['outputs']
+    assert output.get('result') is None
+    assert output['status'] == 'no_effect'
+    assert lance.dataset(uri).version == 1
+    assert lance.dataset(uri).to_table().to_pylist() == [{'id': 8}, {'id': 9}]
+    stopped(root, result['run_id'])
+    directory, value = runs._load(root, result['run_id'])
+    raw = (directory / 'run.sqlite').read_bytes()
+    assert runs._verified_output(directory, value['manifest'], output, attempt=1) is None
+    assert admit_graph_write_target(directory, output, report_digest=value['manifest']['report_digest'], attempt=1)
+    assert (directory / 'run.sqlite').read_bytes() == raw
+    lance.write_dataset(pa.table({'id': [77]}), uri, mode='append')
+    with pytest.raises((DataflowError, PublicationMismatch)):
+        admit_graph_write_target(directory, output, report_digest=value['manifest']['report_digest'], attempt=1)
+    assert (directory / 'run.sqlite').read_bytes() == raw
