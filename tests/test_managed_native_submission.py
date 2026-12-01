@@ -2,6 +2,7 @@
 import pytest
 import pyarrow as pa
 from demiflow import data
+from demiflow.lance.model import LanceWriteSpec
 from demiflow.execution.host.control import NativeExecution, RunContext, local_execution, DEFAULT_LIMITS
 from demiflow.execution.host.inspection import capture_managed_pipeline, native_submission_view
 
@@ -9,38 +10,77 @@ from demiflow.execution.host.inspection import capture_managed_pipeline, native_
 def flow(*, target, stage):
     data.require(target != stage, 'Targets must differ')
     schema = pa.schema([('x', pa.int64())])
-    receipt = data.from_items([{'x': 1}, {'x': 2}]).save_lance(
-        stage, schema=schema, key='x', stage='rows', mode='append', max_rows=2,
-        max_index_bytes=8 * 1024**2).write_lance(target, schema=schema, mode='create', return_receipt=True)
-    data.require(receipt.input_rows == 2, 'Keep all rows')
-    return receipt
+    result = data.from_items([{'x': 1}, {'x': 2}]).write(
+        LanceWriteSpec(stage, schema=schema, mode='create'), mode='create', commit_scope='batch').write(LanceWriteSpec(target, schema=schema, mode='create'), mode='create').run()
+    data.require(result.committed_output_rows == 2, 'Keep all rows')
+    return result
 
 
-def test_native_capture_and_execute_same_contract(tmp_path):
-    args = dict(target=str(tmp_path / 'out.lance'), stage=str(tmp_path / 'stage.lance'))
+def execute_capture(tmp_path, capture, flow, args, *, targets=None):
     events, observed = [], []
-    capture = capture_managed_pipeline(flow, args, limits=DEFAULT_LIMITS)
     view = native_submission_view(capture)
     with RunContext(tmp_path / 'run', limits=DEFAULT_LIMITS), local_execution(worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows']):
-        assert not (tmp_path / 'out.lance').exists()
         context = NativeExecution(contract=capture.submission,
             **{k: view[k] for k in ('nodes', 'edges', 'actions', 'operators')},
             source_root=tmp_path, resource_root=tmp_path, limits=DEFAULT_LIMITS,
-            record=lambda *v: events.append(v), check_stop=lambda: None,
+            record=lambda *v: events.append(v), check_stop=lambda: None, targets=targets,
             observe=lambda v: observed.extend(v), report_digest='a' * 64)
         with context.bind_context():
-            receipt = flow(**args)
-    assert receipt.status == 'committed' and receipt.written_rows == 2
-    assert any(v[1] == 'stage_commit' for v in events)
-    assert any(v[1] == 'receipt' for v in events)
+            result = flow(**args)
+    return result, events, observed
+
+
+def test_native_capture_and_execute_same_contract(tmp_path):
+    import lance
+    args = dict(target=str(tmp_path / 'out.lance'), stage=str(tmp_path / 'stage.lance'))
+    capture = capture_managed_pipeline(flow, args, limits=DEFAULT_LIMITS)
+    assert not (tmp_path / 'out.lance').exists()
+    assert len(capture.submission['outputs']) == 2
+    result, events, observed = execute_capture(tmp_path, capture, flow, args)
+    assert result.completion == 'source_exhausted' and result.committed_output_rows == 2
+    assert set(result.write_receipts) == {output['occurrence_id'] for output in capture.submission['outputs']}
+    assert any(v[1] == 'consumed' for v in events)
     assert any(v['document'].get('dag_id') for v in observed)
+    assert lance.dataset(args['stage']).version == 1
+    assert lance.dataset(args['target']).version == 1
 
 
-def test_capture_rejects_unbounded_append_before_effect(tmp_path):
-    with pytest.raises(ValueError, match='requires create'):
-        capture_managed_pipeline(lambda: data.from_items([{'x': 1}]).write_lance(
-            str(tmp_path / 'append.lance'), schema=pa.schema([('x', pa.int64())])), {}, limits=DEFAULT_LIMITS)
-    assert not (tmp_path / 'append.lance').exists()
+def test_native_capture_no_output_is_still_an_ordinary_consumer(tmp_path):
+    def flow():
+        return data.range(3).run()
+    capture = capture_managed_pipeline(flow, {}, limits=DEFAULT_LIMITS)
+    assert capture.submission['outputs'] == []
+    result, _, _ = execute_capture(tmp_path, capture, flow, {})
+    assert result.completion == 'source_exhausted' and result.committed_output_rows == 3
+
+
+@pytest.mark.parametrize('kind', ['file', 'lance'])
+def test_prepared_host_baseline_cannot_be_replaced_before_business(tmp_path, kind):
+    import lance
+    from demiflow.execution.host.inspection import prepare_write_target
+    uri = str(tmp_path / 'output')
+    if kind == 'file':
+        (tmp_path / 'output').write_text('original')
+        target = data.FileWriteTarget('json', uri)
+    else:
+        lance.write_dataset(pa.table({'x': [9]}), uri)
+        target = LanceWriteSpec(uri, mode='overwrite')
+    calls = []
+    def business(row):
+        calls.append(row)
+        return row
+    def flow():
+        return data.range(2).map(business).write(target, mode='overwrite').run()
+    capture = capture_managed_pipeline(flow, {}, limits=DEFAULT_LIMITS)
+    output, = capture.submission['outputs']
+    targets = {uri: prepare_write_target(output)}
+    if kind == 'file':
+        (tmp_path / 'output').write_text('foreign')
+    else:
+        lance.write_dataset(pa.table({'x': [99]}), uri, mode='overwrite')
+    with pytest.raises(Exception, match='changed since host preparation'):
+        execute_capture(tmp_path, capture, flow, {}, targets=targets)
+    assert calls == []
 
 
 @pytest.mark.parametrize('inherited', [True, False])

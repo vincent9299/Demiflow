@@ -41,27 +41,16 @@ def capture_managed_pipeline(entry, arguments, *, limits, explicit_limits=None, 
 def submission_contract(request, compiled, *, bounds):
     """Derive write grants from actual native declarations before any execution."""
     from demiflow.execution.contracts.dataflow_codec import encode_wire
-    from demiflow.lance.schema import schema_identity
-    from demiflow.lance.model import LanceWriteSpec
-    if request.provider != 'local' or request.kind != 'write_lance':
+    from demiflow.execution.outputs.target_grants import graph_write_target
+    if request.provider != 'local' or request.kind not in {
+            'take', 'take_all', 'iter_rows', 'iter_batches', 'materialize', 'run'}:
         raise DataflowError('UNSUPPORTED_CAPABILITY',
-                            'Managed native submission currently requires a Local write_lance terminal')
-    spec = next((p.value for p in request.programs if p.name == 'write_lance'), None)
-    if not isinstance(spec, LanceWriteSpec) or spec.mode != 'create' or spec.schema is None:
-        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Managed native terminal requires create and an explicit schema')
-    if spec.storage_options:
-        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Managed native output requires a local target')
+                            'Managed native submission requires an ordinary Local consumer')
     graph = compiled.graph
-    terminal = graph.terminals[0]
-    outputs = [dict(node_id=request.action.action_id, occurrence_id=terminal,
-                    uri=spec.uri, mode='create', expected_version=None,
-                    schema_identity=schema_identity(spec.schema), write_spec=spec.to_dict())]
+    outputs = [graph_write_target(node, request.action.action_id)
+               for node in graph.nodes if node.kernel.kind == 'WriteOp']
     if len(outputs) > 32 or len({o['uri'] for o in outputs}) != len(outputs):
         raise DataflowError('INVALID_CONTRACT', 'Managed native outputs must be unique and bounded to 32')
-    for output in outputs:
-        path = Path(output['uri'])
-        if not path.is_absolute() or str(path.resolve()) != output['uri']:
-            raise DataflowError('INVALID_CONTRACT', 'Managed native output must be a canonical local path')
     object_roots, credentials = set(), set()
     for node in graph.nodes:
         if node.kernel.kind not in {'prompt', 'agent', 'embedding'}:
@@ -97,6 +86,17 @@ def submission_contract(request, compiled, *, bounds):
                 credential_names=sorted(credentials))
 
 
+class _NativeCheckedAction(CheckedAction):
+    def value(self, value):
+        # Native result ownership and byte bounds are enforced by the original
+        # consumer. Product telemetry does not copy its entire row collection.
+        rows = len(value) if isinstance(value, list) else None
+        self.owner.record(self.identity, 'consumed', {'rows': rows})
+        self.owner.progress((self.identity, self.identity, 0), calls=1,
+                            **({} if rows is None else {'rows_output': rows}))
+        self.completed = True
+
+
 class NativeExecution(CheckedExecution):
     """Attach native admission to the existing checked observation/receipt sink."""
     def __init__(self, *, contract, **kwargs):
@@ -121,20 +121,17 @@ class NativeExecution(CheckedExecution):
                 raise DataflowError('INVALID_CONTRACT', 'Native prerequisite count exceeds 32')
             yield CheckedAction(None, 'guard-' + str(self.guard_count), None, None)
             return
-        if self.active is not None or self.position != 0 or kind != 'write_table':
+        if self.active is not None or self.position != 0 or kind != self.contract['kind']:
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Flow reached an action outside its sealed native submission')
         action_id = self.contract['action_id']
-        output = self.contract['outputs'][0]
-        _equal(spec.to_dict() if spec else None, output['write_spec'], 'native terminal')
         from demiflow.execution.pipeline.run_context import current_run
         self.active = self.matching_action = action_id
         self.operation_id = identity([current_run().ref.run_id, action_id, 1])
         self.observations.clear()
         for node in self.nodes:
             self._match(node)
-        self.record(action_id, 'intent', dict(kind=kind, spec=spec.to_dict(),
-            request_hash=spec.content_hash, operation_id=self.operation_id))
-        value = CheckedAction(self, action_id, source, plan)
+        self.record(action_id, 'intent', dict(kind=kind, operation_id=self.operation_id))
+        value = _NativeCheckedAction(self, action_id, source, plan)
         try:
             yield value
             if not value.completed:
@@ -151,6 +148,8 @@ class NativeExecution(CheckedExecution):
     def admit_compiled(self, request, compiled, *, bounds):
         actual = submission_contract(request, compiled, bounds=bounds)
         _equal(actual, self.contract, 'full native compiled submission')
+        from demiflow.execution.outputs.target_grants import bind_write_grants
+        bind_write_grants(request.action, actual['outputs'], self.targets)
         terminal = compiled.graph.terminals[0]
         bindings = tuple(dict(occurrence_id=node.occurrence_id,
             report_node_id=request.action.action_id if node.occurrence_id == terminal else node.occurrence_id,

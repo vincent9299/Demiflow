@@ -49,6 +49,11 @@ class GraphWriteBatches:
         self.run, self.action = service.run, service.action
         self.store, self.bounds = service.store, service.bounds
         self.producer_eoi = set()
+        from .lance_sink import bind_lance_target
+        from .target_grants import check_write_grant
+        key = identity([self.action.action_id, node.occurrence_id, 'write-target'])
+        binding = bind_lance_target(self.run, key, self.target)
+        check_write_grant(self.run, self.action.action_id, node.occurrence_id, binding, kind='lance_batch')
 
     def observe_eoi(self, edge, producer):
         if edge == self.edge:

@@ -119,10 +119,13 @@ class GraphWriteService:
         config = thaw_json(node.kernel.configuration)
         if config['target_kind'] == 'file':
             from .file_sink import FileWriteTarget, bind_file_target
-            bind_file_target(self.run, scope, FileWriteTarget.from_arguments(config['target']), mode=config['mode'])
+            binding = bind_file_target(self.run, scope, FileWriteTarget.from_arguments(config['target']), mode=config['mode'])
         elif config['target_kind'] in {'lance_whole', 'lance_schema_merge'}:
             from .lance_sink import spec_from_identity, bind_lance_target
-            bind_lance_target(self.run, scope, spec_from_identity(config['target']))
+            binding = bind_lance_target(self.run, scope, spec_from_identity(config['target']))
+        from .target_grants import check_write_grant
+        check_write_grant(self.run, self.action.action_id, node.occurrence_id, binding,
+                          kind=config['target_kind'])
 
     def request(self, command, record, *, lease, work_id=None, partition_id=None):
         body = dict(record)

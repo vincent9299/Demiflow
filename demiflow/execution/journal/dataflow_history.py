@@ -222,17 +222,17 @@ def native_submission_view(captured):
     for n in graph.nodes:
         key = keys[n.occurrence_id]
         output = targets.get(key)
-        kind = 'write_table' if n.occurrence_id in graph.terminals else 'save_lance' if output else n.kernel.kind
+        kind = contract['kind'] if n.occurrence_id in graph.terminals else n.kernel.kind
         parameters = thaw_record_value(n.kernel.configuration)
         if output:
-            parameters.update(uri=output['uri'], mode=output.get('writer_mode', 'create'))
+            parameters.update(uri=output['uri'], mode=output['mode'])
             if 'stage' in output:
                 parameters.update(stage=output['stage'], max_index_bytes=output['max_index_bytes'])
         gpu = sum(device['count'] for device in n.kernel.profile.requests.get('accelerators', ())
                   if device['type'] == 'gpu')
         capabilities = {'capability_fact': {'resource_declaration': {'gpu': gpu}}} if gpu else {}
         nodes.append(dict(id=key, kind=kind, role='action' if n.occurrence_id in graph.terminals else 'source' if n.kind == 'source' else 'transform',
-            parameters=parameters, normalized_parameters={'schema': {'identity': output['schema_identity']}} if output else {},
+            parameters=parameters, normalized_parameters={'schema': {'identity': output['schema_identity']}} if output and output['schema_identity'] else {},
             analysis={}, contract={}, source=None, operator=None, api=n.kernel.kind, **capabilities))
     edges = [dict(**{'from': keys[e.producer], 'to': keys[e.consumer]}, port=i) for i, e in enumerate(graph.edges)]
     for job in graph.jobs:

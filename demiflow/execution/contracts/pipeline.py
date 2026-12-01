@@ -275,4 +275,4 @@ class PythonEnvironmentResolution:
         )
 
 
-NATIVE_SUBMISSION_FORMAT = 'demiflow.managed_native_submission.v1'
+NATIVE_SUBMISSION_FORMAT = 'demiflow.managed_native_submission.v2'
