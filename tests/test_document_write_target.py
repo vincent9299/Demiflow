@@ -171,3 +171,14 @@ def test_preparation_admits_text_and_verified_document_peak_before_allocating(tm
     assert seen == [True]
     assert first['identity'] == second['identity']
     assert not Path(declared.library.index_path).exists()  # Preparation is not publication.
+
+
+def test_all_invalid_members_do_not_open_an_empty_business_index(tmp_path, monkeypatch):
+    declared = target(tmp_path, batch_rows=2)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('invalid inputs do not open a publication connection')
+    monkeypatch.setattr(DocumentLibrary, '_db', forbidden)
+    failures = [dict(kind='failure', receipt=dict(status='invalid_document', reason=reason, attempts=[]))
+                for reason in ('bad source', 'too large')]
+    assert publish(declared, failures) == [row['receipt'] for row in failures]
+    assert not Path(declared.library.index_path).exists()

@@ -163,6 +163,10 @@ def publish_document_batch(target, prepared, *, check_stop, admit):
     index_workspace = 3 * 4 * _BYTES + 1024 * (_KEYS + _ROWS)
     baseline = retained + results + target.index_cache_mb * 1024**2 + index_workspace
     admit(baseline)
+    if all(item['kind'] == 'failure' for item in prepared):
+        # Invalid input has no library effect. Preserve its actual row receipt
+        # without creating an empty index or a publisher connection.
+        return [item['receipt'] for item in prepared]
     db = target.library._db()
     try:
         db.execute('PRAGMA cache_size=-' + str(target.index_cache_mb * 1024))
