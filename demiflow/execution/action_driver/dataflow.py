@@ -1067,7 +1067,8 @@ class DataflowExecution:
                    if self._request.kind in self._restore_image.confirmed_sinks else None)
             if pub is not None:
                 self._terminal_seen = pub["manifest"]["total_rows"]
-                self._terminal.restore(pub, store=self._store)
+                self._terminal.restore(pub, store=self._store,
+                    work_outputs=self._checkpoint.confirmed_terminal_work(self._restore_image, self._request.kind))
             elif self._restore_image.cut.final:
                 raise DataflowError('CORRUPT_ARTIFACT', 'Final recovery lacks the actual terminal publication')
             if (self._restore_image.cut.final or

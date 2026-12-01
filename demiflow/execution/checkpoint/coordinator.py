@@ -320,6 +320,66 @@ class DataflowCheckpointCoordinator:
     def satisfied_splits(self):
         return tuple(sorted(self._operator_complete))
 
+    def confirmed_chunk_handoffs(self, works, frontiers):
+        with self._lock:
+            self._check_open()
+            from .chunk_inheritance import select
+            return select(self, works, frontiers)
+
+    def confirmed_chunk_completions(self, image):
+        from demiflow.execution.contracts.chunk_checkpoint import IMAGE_SCHEMA
+        from .chunk_inheritance import read, validate_roles
+        with self._lock:
+            self._check_open()
+            if image is not self._last_image or image.schema != IMAGE_SCHEMA:
+                raise DataflowError('FENCED', 'Chunk handoffs require the original coordinator ACK')
+            remaining, result = self._physical.bounds.max_control_bytes, {}
+            for key, ref in image.cut.handoff_completions.items():
+                result[key] = read(self, key, ref, maximum=remaining, retained=(image, result))
+                remaining -= ref.size_bytes
+            validate_roles(image.cut, result)
+            return result
+
+    def confirmed_terminal_work(self, image, sink_id):
+        """Return only this exact ACK's unconsumed current terminal window.
+
+        Compressed history and already consumed retained members do not create
+        fresh terminal work. 12 still proves each actual cumulative range.
+        """
+        from demiflow.execution.contracts.chunk_checkpoint import IMAGE_SCHEMA
+        with self._lock:
+            self._check_open()
+            if image is not self._last_image or sink_id not in image.confirmed_sinks:
+                raise DataflowError('FENCED', 'Terminal window requires the original coordinator ACK')
+            if image.schema != IMAGE_SCHEMA:
+                return ()
+            graph = self._boundary_graph()
+            occurrences = {node.occurrence_id for node in graph.nodes if node.kind == 'terminal'
+                and node.kernel.configuration.get('sink_id', node.kernel.kind) == sink_id}
+            stages = {stage.stage_id for stage in self._physical.stages if occurrences.intersection(stage.occurrences)}
+            retained = {key for frontier in image.chunk_frontiers.values() for key in frontier.retained_deliveries}
+            works = self._publication_work(image.cut, image.contributions)
+            completions = self.confirmed_chunk_completions(image)
+            from .chunk_inheritance import identity_work
+            for frontier in image.chunk_frontiers.values():
+                for key in frontier.completed:
+                    works.setdefault(key, identity_work(completions[key]))
+            works = self._sort_publication_work(works)
+            contributions = {value.work_id: value for value in image.contributions}
+            result = []
+            for key, work in works.items():
+                if work.stage_id not in stages or key in retained:
+                    continue
+                value = contributions.get(key)
+                completion = completions.get(key)
+                sinks = value.sinks if value is not None else completion.sinks
+                if work.chunk is None or set(sinks) != {sink_id}:
+                    raise DataflowError('FENCED', 'Terminal window omits its original empty or nonempty contribution')
+                if completion is not None and key not in image.chunk_frontiers[work.chunk.domain_id].completed:
+                    raise DataflowError('FENCED', 'Terminal completion lacks its original current-window role')
+                result.append((work, sinks[sink_id], completion))
+            return tuple(result)
+
     def confirmed_prefix(self, image, work_id):
         """Project one work only from this coordinator's actual current ACK.
 
@@ -1304,6 +1364,9 @@ class DataflowCheckpointCoordinator:
             if work.work_id in result and result[work.work_id] != work:
                 raise DataflowError('FENCED', 'Output repeats a conflicting original work')
             result[work.work_id] = work
+        return self._sort_publication_work(result)
+
+    def _sort_publication_work(self, result):
         stages = {stage.stage_id: index for index, stage in enumerate(self._physical.stages)}
         partitions = {(stage.stage_id, partition): index for stage in self._physical.stages
                       for index, partition in enumerate(stage.partitions)}

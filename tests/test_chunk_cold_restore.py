@@ -241,3 +241,126 @@ def _compute_restore_guards(ex, image, contribution):
     with pytest.raises(DataflowError, match='original active work|cannot carry resumable operator state'):
         encode_chunk_restore(replace(contribution, completion_ref=contribution.local_boundary_ref), None,
                              work=work, bounds=ex._bounds)
+
+
+@pytest.mark.parametrize('mode', ['thread', 'process'])
+def test_completed_terminal_window_replays_once_then_continues_beyond_W(tmp_path, monkeypatch, mode):
+    candidate_compile(monkeypatch)
+    with prepared(tmp_path, data.range(256).select_columns(['id']),
+            limits={**LIMITS, 'checkpoint_rows': 1000, 'checkpoint_interval_ms': 60000},
+            options={'max_active_workers': 3, 'default_partitions': 1, 'worker_mode': mode}) as ex:
+        reference = ex._action.context.ref
+        ex.start()
+        state, = ex._chunk_domains.values()
+        policy, = ex._physical.chunk_policies.values()
+        deadline = time.monotonic() + 12
+        while len(state['completed']) < policy.max_pending_chunks and time.monotonic() < deadline:
+            ex.pump(deadline_ms=10)
+        assert len(state['completed']) == policy.max_pending_chunks and not state['retained']
+        image = capture(ex)
+        facts = ex._checkpoint.confirmed_terminal_work(image, 'take_all')
+        assert len(facts) == policy.max_pending_chunks
+        from dataclasses import replace
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        with pytest.raises(DataflowError, match='coordinator ACK'):
+            ex._checkpoint.confirmed_terminal_work(replace(image), 'take_all')
+        births = {endpoint._boot_id for endpoint in ex._endpoints.values()}
+    with resumed(reference, data.range(256).select_columns(['id']), mode) as ex:
+        ex.start()
+        assert not births.intersection(endpoint._boot_id for endpoint in ex._endpoints.values())
+        collect_window(ex, 10)
+        state, = ex._chunk_domains.values()
+        assert state['released_position'] > (0, policy.max_pending_chunks)
+
+
+def test_already_consumed_retained_window_is_history_not_a_new_terminal_work(tmp_path, monkeypatch):
+    candidate_compile(monkeypatch)
+    from demiflow.execution.action_driver import chunk_domains
+    retire = chunk_domains._retire_confirmed_memory
+    with monkeypatch.context() as patch:
+        patch.setattr(chunk_domains, '_retire_confirmed_memory', lambda *args: None)
+        with prepared(tmp_path, data.range(256).select_columns(['id']),
+                limits={**LIMITS, 'checkpoint_rows': 1000, 'checkpoint_interval_ms': 60000},
+                options={'max_active_workers': 3, 'default_partitions': 1, 'worker_mode': 'thread'}) as ex:
+            reference = ex._action.context.ref
+            ex.start()
+            collect_window(ex, 4)
+            # Account the last adapter consumption through the original pump
+            # before freezing the consumed frontier.
+            deadline = time.monotonic() + 8
+            while len(next(iter(ex._chunk_domains.values()))['retained']) < 2 and time.monotonic() < deadline:
+                ex.pump(deadline_ms=10)
+                assert ex._terminal.read(max_records=1, deadline_ms=1) == ()
+            image = capture(ex)
+            state, = ex._chunk_domains.values()
+            assert state['released_position'] == (0, 0) and len(state['retained']) == 2
+            assert ex._checkpoint.confirmed_terminal_work(image, 'take_all') == ()
+    with resumed(reference, data.range(256).select_columns(['id']), 'thread') as ex:
+        ex.start()
+        collect_window(ex, 10)
+        state, = ex._chunk_domains.values()
+        assert state['released_position'] > (0, 2)
+
+
+def test_completed_handoff_survives_two_new_ACKs_and_a_second_fresh_birth(tmp_path, monkeypatch):
+    candidate_compile(monkeypatch)
+    with prepared(tmp_path, data.range(256).select_columns(['id']),
+            limits={**LIMITS, 'checkpoint_rows': 1000, 'checkpoint_interval_ms': 60000},
+            options={'max_active_workers': 3, 'default_partitions': 1, 'worker_mode': 'thread'}) as ex:
+        reference = ex._action.context.ref
+        ex.start()
+        state, = ex._chunk_domains.values()
+        deadline = time.monotonic() + 12
+        while len(state['completed']) < 2 and time.monotonic() < deadline:
+            ex.pump(deadline_ms=10)
+        first = capture(ex)
+    # Keep old completed work unconsumed across another actual source capture.
+    # No old compute WorkSpec/assignment is revived to make this cut succeed.
+    with resumed(reference, data.range(256).select_columns(['id']), 'thread') as ex:
+        ex.start()
+        old = set(first.chunk_frontiers[next(iter(first.chunk_frontiers))].completed)
+        for _ in range(2):
+            sequence = ex._restore_image.cut.sequence
+            ex.request_checkpoint()
+            deadline = time.monotonic() + 12
+            while ex._restore_image.cut.sequence == sequence or ex._capture_round is not None:
+                assert time.monotonic() < deadline
+                ex.pump(deadline_ms=10)
+            assert old <= set(ex._restore_image.cut.handoff_completions)
+            assert not old & set(ex._restore_image.cut.work_specs)
+        second = ex._restore_image
+        _inherited_handoff_guards(ex, second)
+    with resumed(reference, data.range(256).select_columns(['id']), 'thread') as ex:
+        ex.start()
+        collect_window(ex, 6)
+        assert next(iter(ex._chunk_domains.values()))['released_position'] >= (0, 2)
+
+
+def _inherited_handoff_guards(ex, image):
+    from dataclasses import replace
+    from demiflow.execution.checkpoint.chunk_inheritance import candidate
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.execution.contracts.dataflow_codec import encode_wire
+    cut = image.cut
+    key, ref = next(iter(cut.handoff_completions.items()))
+    values = ex._checkpoint.confirmed_chunk_completions(image)
+    value = values[key]
+    assert candidate(ex._checkpoint, cut)[key] == value
+    # One valid completion/ref from the same W still cannot replace another.
+    other = next(ref for other, ref in cut.handoff_completions.items() if other != key)
+    with pytest.raises(DataflowError, match='original bounded ACK handoff set'):
+        candidate(ex._checkpoint, replace(cut, handoff_completions=dict(cut.handoff_completions, **{key: other})))
+    domain, frontier = next(iter(cut.chunk_frontiers.items()))
+    with pytest.raises(DataflowError, match='retired'):
+        candidate(ex._checkpoint, replace(cut, chunk_frontiers={domain: replace(frontier, released_position=(0, 2), next_chunk_ordinal=2)}))
+    # Caller-provided inline completion with changed material does not replace
+    # the exact acknowledged ref, even when its coordinates and counts match.
+    other_value = next(item for other, item in values.items() if other != key)
+    changed = replace(value, sinks=dict(other_value.sinks))
+    roles = dict(frontier.completed, **{key: changed})
+    with pytest.raises(DataflowError, match='entire original ACKed completion'):
+        candidate(ex._checkpoint, replace(cut, chunk_frontiers={domain: replace(frontier, completed=roles)}))
+    with pytest.raises(DataflowError, match='stable logical identity|original ACKed'):
+        foreign = replace(value, chunk=replace(value.chunk, domain_id='e'*64))
+        candidate(ex._checkpoint, replace(cut, chunk_frontiers={domain: replace(frontier,
+            completed=dict(frontier.completed, **{key: foreign}))}))

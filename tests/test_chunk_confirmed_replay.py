@@ -114,3 +114,33 @@ def test_partial_work_has_no_completion_marker_even_after_consumption(tmp_path):
             assert value.poll_drained_work() is None
         finally:
             value.close()
+
+
+def test_active_confirmed_prefix_continues_the_same_original_work(tmp_path):
+    from demiflow.execution.contracts.dataflow_codec import _project_payload
+    from demiflow.execution.outputs.manifests import MANIFEST_MEDIA
+    from demiflow.execution.storage.reading import read_sink_json
+    with store_fixture(tmp_path) as (_, store, port):
+        publication, facts = history(store, port._bounds, [[0, 1], [2]])
+        value = sub(store, port._bounds, publication, ((*facts[1][:2], None),))
+        writer = blocks(store, port._bounds)
+        try:
+            assert read(value) == [0, 1]
+            value.mark_consumed(2)
+            assert read(value) == [2]
+            value.mark_consumed(1)
+            assert value.continuation_pending() and value.poll_drained_work() is None
+            add(writer, [2, 3], port._bounds)
+            ref = prepared(writer, facts[1][0], store, port._bounds)
+            manifest = read_sink_json(store, ref, max_bytes=port._bounds.max_control_bytes, media_type=MANIFEST_MEDIA)
+            current = dict(work_id=facts[1][0].work_id, chunk=_project_payload(facts[1][0].chunk, 'WorkChunk'), manifest=manifest)
+            with pytest.raises(DataflowError, match='active work prefix'):
+                value.append_publication(current, work=facts[1][0], action_id='action-1', sink_id='sink', start_row=0)
+            value.append_publication(current, work=facts[1][0], action_id='action-1', sink_id='sink', start_row=1)
+            assert read(value) == [3]
+            value.mark_consumed(1)
+            assert value.poll_drained_work() == facts[1][0].work_id
+            assert value._accepted_outputs[-1]['range_start'] == 1
+        finally:
+            value.close()
+            writer.close()

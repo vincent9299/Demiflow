@@ -113,7 +113,11 @@ def project_candidate(coordinator, pending, *, store):
         _fail('projection lacks exact saved capture membership', 'FENCED')
     from demiflow.execution.exchange.local_capture import read_saved_boundary
     graph = coordinator._boundary_graph()
+    from .chunk_inheritance import candidate
+    inherited = candidate(coordinator, cut)
     material, source_chunks, original_chunks = _Material(store, bounds), {}, {}
+    for value in inherited.values():
+        original_chunks[_position(value.chunk)] = value.chunk
     source_roles = {}
     for work in cut.work_specs.values():
         if work.chunk is not None:
@@ -199,8 +203,14 @@ def project_candidate(coordinator, pending, *, store):
         return replace(work, chunk=source_chunks[_position(work.chunk)], input_refs=refs)
 
     works = {key: project_work(work) for key, work in cut.work_specs.items()}
-    completed, completion_refs = {}, {}
+    completed = dict(inherited)
+    completion_refs = {key: cut.handoff_completions[key] for key in inherited}
+    for key, ref in completion_refs.items():
+        if ref not in pending.owned_refs:
+            pending.owned_refs[ref] = coordinator._store.retain_closure(ref, owner=cut.cut_id)
     for work_id, original in cut.handoff_completions.items():
+        if work_id in inherited:
+            continue
         if work_id not in works or type(original) is not WorkCompletion:
             _fail('handoff requires this cut\'s original captured completion', 'FENCED')
         local = pending.local_boundaries[work_id]
@@ -245,7 +255,8 @@ def project_candidate(coordinator, pending, *, store):
         def evidence(values):
             result = {}
             for key, original in values.items():
-                if cut.handoff_completions.get(key) != original or key not in completion_refs:
+                expected = cut.handoff_completions.get(key)
+                if (key not in completion_refs or original not in (expected, completed.get(key))):
                     _fail('frontier completion lacks same-cut original evidence', 'FENCED')
                 result[key] = completion_refs[key]
             return result
@@ -335,10 +346,14 @@ def verify_ranges(image, *, boundaries, completions, physical, store, bounds):
         represented = {_position(work.chunk) for work in image.cut.work_specs.values() if work.chunk is not None}
         represented.update(_position(work.chunk) for work in frontier.ready_work)
         represented.update(_position(chunk) for chunk in frontier.building_chunks)
+        represented.update(_position(value.chunk) for value in completions.values() if value.chunk is not None)
         if any(_position(chunk) not in represented for chunk in chunks):
             _fail('saved source range has no active, ready, completed or building role')
         if len(chunks) > policy.max_pending_chunks:
             _fail('source ranges exceed the original domain window', 'BUDGET_EXCEEDED')
+    for value in completions.values():
+        if value.chunk is not None and sources.get(_position(value.chunk)) != value.chunk:
+            _fail('completed handoff source range differs from the actual saved lineage')
     stages = {stage.stage_id: stage for stage in physical.stages}
     by_position = {(value.stage_id, *_position(value.chunk)): value
                    for value in completions.values() if value.chunk is not None}
@@ -434,6 +449,24 @@ def verify_confirmed_image(coordinator, image):
             graph=graph, physical=coordinator._physical,
             store=coordinator._store, bounds=bounds, completion=completed.get(value.work_id))
         boundaries[value.work_id], digests[value.work_id] = boundary, digest
+    from .chunk_inheritance import read as read_handoff
+    for key, ref in image.cut.handoff_completions.items():
+        if key in completed:
+            continue
+        if key in image.cut.work_specs:
+            _fail('active work cannot borrow a historical completion')
+        completed[key] = read_handoff(coordinator, key, ref, maximum=remaining,
+                                      retained=(carrier, image, boundaries, completed))
+        remaining -= ref.size_bytes
+    for frontier in image.chunk_frontiers.values():
+        for key, ref in (*frontier.completed.items(), *frontier.retained_deliveries.items()):
+            value = completed.get(key)
+            if (value is None or image.cut.handoff_completions.get(key) != ref
+                    or value.chunk.domain_id != frontier.domain_id
+                    or (value.chunk.split_ordinal, value.chunk.chunk_ordinal) < frontier.released_position):
+                _fail('confirmed frontier lost its exact current-window handoff')
+    from .chunk_inheritance import validate_roles
+    validate_roles(image.cut, completed)
     verify_ranges(image, boundaries=boundaries, completions=completed,
         physical=coordinator._physical, store=coordinator._store, bounds=bounds)
     projection = ChunkProjection(image.cut, image.contributions, completed, boundaries, image.cut, image.contributions)
