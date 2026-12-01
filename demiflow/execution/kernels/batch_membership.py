@@ -50,7 +50,6 @@ class NativeBatchMembership:
         self._cached=(-1,None)
 
     def _request(self,ordinal,members=None):
-        from demiflow.operator_llm.journal import request_key
         services=self.services
         request={'schema':SCHEMA,'partition':self.partition,'ordinal':ordinal,'members':members}
         raw=document(request,services.bounds.max_control_bytes)
@@ -58,7 +57,7 @@ class NativeBatchMembership:
         op=identity([SCHEMA,services.assignment.action_id,self.node,self.partition,ordinal,
                      'read' if members is None else 'bind'])
         reply=services.journal.native_request(NativeJournalCommand(op,'batch_membership',
-            services.assignment.action_id,self.node,request_key(request),ref,None,None,{}))
+            services.assignment.action_id,self.node,hashlib.sha256(raw).hexdigest(),ref,None,None,{}))
         if reply.operation_id!=op or reply.value_ref is not None:
             raise DataflowError('INTERNAL_PROTOCOL','Batch membership returned an unrelated fact')
         from demiflow.execution.contracts.dataflow_codec import _thaw_json

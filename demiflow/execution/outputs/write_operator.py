@@ -1,5 +1,6 @@
 """Scoped graph writes over the original finite input and commit authority."""
 from dataclasses import asdict, replace
+import hashlib
 from threading import Lock
 
 from demiflow.execution.contracts.dataflow import ArtifactRef, NativeJournalCommand, NativeJournalReply, thaw_json
@@ -42,8 +43,6 @@ def submit_write(spec, manifest, *, services, ordinal):
 
 
 def _submit_write(spec, manifest, *, services, ordinal, scope):
-    from demiflow.operator_llm.journal import request_key
-
     assignment = services.assignment
     lease = assignment.lease
     if services.work is None:
@@ -61,7 +60,7 @@ def _submit_write(spec, manifest, *, services, ordinal, scope):
     ref = services.store.put(iter((raw,)), max_bytes=len(raw), media_type='application/json')
     operation = write_scope_id(assignment.action_id, occurrence, work, ordinal)
     reply = services.journal.native_request(NativeJournalCommand(operation, 'write',
-        assignment.action_id, occurrence, request_key(body), ref, None, None, {}))
+        assignment.action_id, occurrence, hashlib.sha256(raw).hexdigest(), ref, None, None, {}))
     value = thaw_json(reply.value)
     if (reply.operation_id != operation or reply.value_ref is not None
             or type(value) is not dict or set(value) != {'status', 'receipt'}

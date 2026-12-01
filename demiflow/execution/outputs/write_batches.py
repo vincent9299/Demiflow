@@ -278,8 +278,6 @@ class GraphWriteBatches:
         from demiflow.execution.checkpoint.commit import CommitCoordinator
         from demiflow.execution.seal.program_identity import describe
 
-        from demiflow.operator_llm.journal import request_key
-
         occurrence = self.node.occurrence_id
         body = declaration['request']
         ordinal = body['ordinal']
@@ -294,7 +292,7 @@ class GraphWriteBatches:
                 or manifest.media_type != 'application/json' or manifest.size_bytes != len(raw)
                 or manifest.digest != hashlib.sha256(raw).hexdigest() or manifest.key != manifest.digest
                 or scope != write_scope_id(self.action.action_id, occurrence, work_id, ordinal)
-                or declaration['request_key'] != request_key(body)
+                or declaration['request_key'] != hashlib.sha256(document(body, self.bounds.max_control_bytes)).hexdigest()
                 or fact is not None and (fact['action_id'] != scope or fact['sequence'] != 1
                     or fact['intent']['position'] != SourcePosition(work_id, ordinal + 1).to_dict())
                 or declaration['sink_id'] != occurrence
