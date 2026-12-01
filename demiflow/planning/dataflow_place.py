@@ -1089,6 +1089,33 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
     publication = graph_workspace_bytes(graph)
     from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
     reservation = PublicationReservation(graph, stages, bounds)
+    preferred_targets = {stage.stage_id: stage.replica_target for stage in stages}
+
+    def restore_independent_targets(selected_stages, selected_exchanges, residency):
+        # Shrinking a failed live-memory cohort is only one placement attempt.
+        # Once finite/durable handoff splits it, its isolated stages may again
+        # afford their original parallel preference. Re-prove the whole plan
+        # before sealing those waves; never use slack from future worker exit.
+        independent = {group[0] for group in residency.simultaneous_groups if len(group) == 1}
+        for index, stage in enumerate(selected_stages):
+            target = preferred_targets[stage.stage_id]
+            while stage.stage_id in independent and target > stage.replica_target:
+                candidate = (*selected_stages[:index], replace(stage, replica_target=target),
+                             *selected_stages[index + 1:])
+                try:
+                    proof = solve_residency(candidate, selected_exchanges, hosts=hosts, bounds=bounds,
+                        max_active_workers=policy.max_active_workers, max_cpu_millis=cpu_ceiling,
+                        publication_workspace_bytes=publication,
+                        publication_reservation=PublicationReservation(graph, candidate, bounds),
+                        source_domains=source_domains)
+                except DataflowError as error:
+                    if error.code != 'RESOURCE_INFEASIBLE':
+                        raise
+                    target //= 2
+                else:
+                    selected_stages, residency = candidate, proof
+                    break
+        return selected_stages, selected_exchanges, residency
     try:
         return stages, exchanges, solve_residency(stages, exchanges, hosts=hosts, bounds=bounds,
                                          max_active_workers=policy.max_active_workers,
@@ -1161,7 +1188,7 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
                     if failure.code != 'RESOURCE_INFEASIBLE':
                         raise
                 else:
-                    return stages, proposal, selected
+                    return restore_independent_targets(stages, proposal, selected)
         if not eligible or not candidates or bounds.max_spill_bytes <= 0:
             raise _error("RESOURCE_INFEASIBLE",
                          "memory group cannot fit and its source/state cannot safely park", **original.context) from original
@@ -1232,10 +1259,11 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
                 if total <= bounds.max_spill_bytes:
                     selected = proposal
             try:
-                return stages, selected, solve_residency(stages, selected, hosts=hosts, bounds=bounds,
+                result = solve_residency(stages, selected, hosts=hosts, bounds=bounds,
                                                 max_active_workers=policy.max_active_workers,
                                                 max_cpu_millis=cpu_ceiling, publication_workspace_bytes=publication,
                                                 publication_reservation=reservation, source_domains=source_domains)
+                return restore_independent_targets(stages, selected, result)
             except DataflowError as exc:
                 if exc.code != "RESOURCE_INFEASIBLE":
                     raise

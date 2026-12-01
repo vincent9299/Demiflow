@@ -910,9 +910,16 @@ class WorkerGraphRunner:
                         or generation <= getattr(self, '_activity_generation', 0)):
                     raise DataflowError('FENCED', 'worker activity generation is stale or invalid')
                 self._activity_generation = generation
-            if (getattr(self, '_inputs_sealed', False) and kind == 'close_output'
-                    and command['edge_id'] in self._emitted_eoi | self._reported_output_stops):
-                return  # The prior ordered tail already closed this exact output.
+            if getattr(self, '_inputs_sealed', False) and kind == 'close_output':
+                edge_id = command['edge_id']
+                if edge_id in self._closed_outputs | self._emitted_eoi | self._reported_output_stops:
+                    return  # The prior ordered tail already closed this exact output.
+                edge = next((edge for edge in self.e._graph.edges if edge.edge_id == edge_id), None)
+                if (edge is not None and {edge.producer, edge.consumer} <= self._finished
+                        and {edge.producer, edge.consumer} <= self.e._node_specs.keys()
+                        and (edge_id, self.partition) in self._finished_inputs):
+                    return  # A fused internal edge's real EOI already ended both nodes.
+                raise DataflowError('FENCED', 'Output close arrived after the authenticated work boundary')
             if kind == 'satisfy':
                 terminals = {occ for occ, node in self.e._node_specs.items() if node.kind == 'terminal'}
                 if not terminals or (getattr(self, '_inputs_sealed', False) and terminals <= self._finished):
