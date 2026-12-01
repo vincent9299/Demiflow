@@ -28,8 +28,8 @@ def test_retired_entry_rejects_before_input_files_or_worker(entry, cached, tmp_p
     monkeypatch.setattr(asyncio, 'to_thread', unexpected)
     import demiflow.lance.checkpoint as legacy_lance
     monkeypatch.setattr(legacy_lance, 'read_checkpoint_record', unexpected)
-    error = RecoveryContractError if entry == 'native_lance' else AttributeError
-    message = 'Explicit checkpoint orchestration is retired' if entry == 'native_lance' else entry
+    error = AttributeError
+    message = 'checkpoint_lance' if entry == 'native_lance' else entry
     with pytest.raises(error, match=message):
         if entry == 'native_lance':
             legacy_lance.checkpoint_lance(rows, str(target), schema=None, fingerprint='v1')

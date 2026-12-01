@@ -154,7 +154,7 @@ class PlanView(Protocol):
     _source: SourcePlan
     _plan: LogicalPlan
 
-    def replace_plan(self, source: SourcePlan, plan: LogicalPlan) -> PlanView: ...
+    def _replace_plan(self, source: SourcePlan, plan: LogicalPlan) -> PlanView: ...
 
 
 # One context slot shared by SDK assembly and Pipeline drivers. No default host

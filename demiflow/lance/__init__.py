@@ -27,11 +27,6 @@ def iter_lance_partition_batches(*args, **kwargs):
     return implementation(*args, **kwargs)
 
 
-def checkpoint_lance(*args, **kwargs):
-    from .checkpoint import checkpoint_lance as implementation
-    return implementation(*args, **kwargs)
-
-
 def find_committed_append(*args, **kwargs):
     from .reconcile import find_committed_append as implementation
     return implementation(*args, **kwargs)
@@ -91,7 +86,7 @@ __all__ = [
     "Catalog", "CatalogConflict",
     "LanceInspection", "LanceQuerySpec", "LanceScanSpec",
     "LanceVectorSearchSpec", "LanceVectorSource", "LanceWriteReceipt", "LanceWriteSpec",
-    "aggregate_digest_v1", "checkpoint_lance", "DatasetRef",
+    "aggregate_digest_v1", "DatasetRef",
     "find_committed_append", "inspect_lance", "iter_lance_batches",
     "iter_lance_partition_batches", "plan_lance_scan_partitions",
     "reconcile_lance_append", "ReleaseConflict", "ReleaseRegistry",

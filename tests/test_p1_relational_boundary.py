@@ -151,7 +151,8 @@ def test_replace_plan_returns_original_dataset_type_with_executor_and_stages():
     host, stage = object(), object()
     original = MaterializedDataset(_input().source, LogicalPlan(), host, (stage,))
     source, plan = _input().source, LogicalPlan((LimitOp(1),))
-    replacement = original.replace_plan(source, plan)
+    assert not hasattr(original, "replace_plan")
+    replacement = original._replace_plan(source, plan)
     assert type(replacement) is Dataset
     assert replacement._source is source and replacement._plan is plan
     assert replacement._executor is host and replacement._stages == (stage,)

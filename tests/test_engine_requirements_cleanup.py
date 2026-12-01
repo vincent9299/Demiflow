@@ -89,7 +89,7 @@ def test_retired_lance_checkpoint_is_refused_before_it_reads_or_advances_a_stage
     run.manifest = {'implementation': 'test'}
     run.previous = run.version = 'manifest-digest'
     run.stages, run.reused, run.new = {}, [], []
-    with pytest.raises(RecoveryContractError):
+    with pytest.raises(AttributeError, match="lance_checkpoint"):
         run.lance_checkpoint(None, 'S')
     assert (run.stages, run.reused, run.new, run.previous) == ({}, [], [], 'manifest-digest')
 

@@ -105,7 +105,7 @@ class Dataset:
         # 惰性路径不带 stages，终结动作收尾为空操作）
         self._stages = tuple(stages)
 
-    def replace_plan(self, source: SourcePlan, plan: LogicalPlan) -> "Dataset":
+    def _replace_plan(self, source: SourcePlan, plan: LogicalPlan) -> "Dataset":
         """Replace a checked plan view without starting execution or copying rows."""
         return Dataset(source, plan, self._executor, self._stages)
 

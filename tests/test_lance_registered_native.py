@@ -207,3 +207,27 @@ def test_different_actual_write_declaration_rejects_before_worker_or_factory(tmp
     with pytest.raises(RecoveryContractError, match='Actual compiled registration differs'):
         registered(tmp_path, refusing_rows)
     assert not (tmp_path / 'rows.lance').exists()
+
+
+def test_confirmed_historical_sidecar_reads_original_version_without_execution(tmp_path, monkeypatch):
+    from demiflow.lance import checkpoint as legacy
+    from demiflow.lance.storage import schema_hash
+    from demiflow.lance import registered_write
+    uri = str(tmp_path / 'rows.lance')
+    table = lance.write_dataset(pa.Table.from_pylist([{'id': 1}, {'id': 2}], schema=SCHEMA), uri)
+    control = control_directory(uri)
+    control.mkdir(parents=True, exist_ok=True)
+    sidecar = control / 'checkpoint.json'
+    record = {'schema_version': 'demiflow_lance_checkpoint_v1', 'fingerprint': 'original-input-v1',
+              'uri': 'file:///historical-location/rows.lance', 'committed_version': table.version,
+              'row_count': 2, 'schema_hash': schema_hash(SCHEMA)}
+    original = json.dumps(record, indent=2).encode()
+    sidecar.write_bytes(original)
+    monkeypatch.setattr(registered_write, 'write_registered_native', refusing_rows)
+    assert legacy.read_checkpoint_record(uri) == record
+    reference, rows, replayed = registered(tmp_path, refusing_rows, register=False)
+    assert reference.lance_version == table.version and rows == 2 and replayed
+    assert sidecar.read_bytes() == original and not (control / 'registered-native.json').exists()
+    assert not hasattr(legacy, 'checkpoint_lance')
+    import demiflow.lance as facade
+    assert not hasattr(facade, 'checkpoint_lance')
