@@ -29,7 +29,8 @@ def migrate(db):
       CREATE TABLE IF NOT EXISTS runtime_artifact_scope_producers (
         scope_id TEXT NOT NULL, stage_id TEXT NOT NULL, worker_origin TEXT, owner TEXT,
         status TEXT NOT NULL, transfer_operation_id TEXT,
-        PRIMARY KEY(scope_id,stage_id));
+        birth_index INTEGER NOT NULL DEFAULT 0, resume_commit_id TEXT, resume_revision INTEGER,
+        PRIMARY KEY(scope_id,stage_id,birth_index));
       CREATE INDEX IF NOT EXISTS artifact_scope_producer_origin ON runtime_artifact_scope_producers(worker_origin,scope_id);
       CREATE TABLE IF NOT EXISTS runtime_artifact_scope_members (
         scope_id TEXT NOT NULL, store_id TEXT NOT NULL, digest TEXT NOT NULL, key TEXT NOT NULL,
@@ -39,6 +40,33 @@ def migrate(db):
       CREATE INDEX IF NOT EXISTS artifact_scope_object ON runtime_artifact_scope_members(store_id,digest,scope_id);
       CREATE INDEX IF NOT EXISTS artifact_scope_member_owner ON runtime_artifact_scope_members(digest,store_id,key,owner,status);
     ''')
+    producer_columns = {row[1] for row in db.execute('PRAGMA table_info(runtime_artifact_scope_producers)')}
+    if 'birth_index' not in producer_columns:
+        # One atomic table migration preserves every original producer field.
+        # Read-only journal connections never execute this schema migration.
+        db.execute('SAVEPOINT chunk_producer_births')
+        try:
+            db.execute('CREATE TABLE artifact_scope_producers_migration ('
+                'scope_id TEXT NOT NULL,stage_id TEXT NOT NULL,worker_origin TEXT,owner TEXT,'
+                'status TEXT NOT NULL,transfer_operation_id TEXT,birth_index INTEGER NOT NULL DEFAULT 0,'
+                'resume_commit_id TEXT,resume_revision INTEGER,PRIMARY KEY(scope_id,stage_id,birth_index))')
+            db.execute('INSERT INTO artifact_scope_producers_migration '
+                '(scope_id,stage_id,worker_origin,owner,status,transfer_operation_id) '
+                'SELECT scope_id,stage_id,worker_origin,owner,status,transfer_operation_id '
+                'FROM runtime_artifact_scope_producers')
+            db.execute('DROP TABLE runtime_artifact_scope_producers')
+            db.execute('ALTER TABLE artifact_scope_producers_migration RENAME TO runtime_artifact_scope_producers')
+            db.execute('CREATE INDEX artifact_scope_producer_origin '
+                'ON runtime_artifact_scope_producers(worker_origin,scope_id)')
+        except BaseException:
+            db.execute('ROLLBACK TO chunk_producer_births')
+            db.execute('RELEASE chunk_producer_births')
+            raise
+        db.execute('RELEASE chunk_producer_births')
+    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS artifact_scope_active_producer "
+        "ON runtime_artifact_scope_producers(scope_id,stage_id) WHERE status!='retired'")
+    db.execute('CREATE UNIQUE INDEX IF NOT EXISTS artifact_scope_producer_birth '
+        'ON runtime_artifact_scope_producers(scope_id,worker_origin) WHERE worker_origin IS NOT NULL')
     member_columns = {row[1] for row in db.execute('PRAGMA table_info(runtime_artifact_scope_members)')}
     for name in ('takeover_operation_id', 'takeover_commit_id'):
         if name not in member_columns:
@@ -71,6 +99,7 @@ class _Admission:
     facts: dict
     proposal: dict
     proof: dict
+    resume: object = None
 
 
 def prepare(journal, *, allocation_scope_id, scope_proposal, binding, physical_proof,
@@ -110,7 +139,9 @@ def prepare(journal, *, allocation_scope_id, scope_proposal, binding, physical_p
     physical = sealed.get('physical')
     if physical is None or physical.schema not in ('demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8') or not physical.chunk_policies:
         raise DataflowError('FENCED', 'Chunk staging requires the original sealed chunk plan')
-    return _Admission(action_id, physical, sealed['facts'], proposal, proof)
+    from .chunk_recovery import prepare_resume
+    resume = prepare_resume(journal, action_id, allocation_scope_id, physical, binding, proposal)
+    return _Admission(action_id, physical, sealed['facts'], proposal, proof, resume)
 
 
 def _physical_proof(db, context, *, store_id, reservation_id, inode):
@@ -220,21 +251,27 @@ def begin(journal, db, context, *, allocation_scope_id, reservation_id, store_id
         # cannot erase the still-unassigned downstream responsibility.
         for member in physical.stages:
             if set(member.occurrences) & set(policy.occurrences):
-                db.execute("INSERT INTO runtime_artifact_scope_producers VALUES (?,?,NULL,NULL,'unassigned',NULL)",
+                db.execute("INSERT INTO runtime_artifact_scope_producers(scope_id,stage_id,status) VALUES (?,?,'unassigned')",
                            (allocation_scope_id, member.stage_id))
         journal._storage_usage(db)  # Original total already includes P; add L exactly once.
     elif original[:5] != (physical.plan_id, capability['capability_digest'], start_raw, policy.max_chunk_spill_bytes, ceiling):
         raise DataflowError('FENCED', 'Immutable chunk scope changed')
-    elif original[5] not in ('building', 'sealed') or not source and original[5] != 'sealed':
+    elif original[5] == 'settled':
         raise DataflowError('FENCED', 'Chunk scope is not open to this original producer')
     owner = identity(['work-completion-owner-v1', run_id, context.action_id, *binding[:4]])
     producer = db.execute('SELECT worker_origin,owner,status FROM runtime_artifact_scope_producers '
-                          'WHERE scope_id=? AND stage_id=?', (allocation_scope_id, stage.stage_id)).fetchone()
+                          'WHERE scope_id=? AND stage_id=? ORDER BY birth_index DESC LIMIT 1',
+                          (allocation_scope_id, stage.stage_id)).fetchone()
     if producer == (None, None, 'unassigned'):
-        db.execute("UPDATE runtime_artifact_scope_producers SET worker_origin=?,owner=?,status='live' WHERE scope_id=? AND stage_id=?",
+        if original is not None and original[5] != 'sealed' and not source:
+            raise DataflowError('FENCED', 'Consumer requires its original sealed source scope')
+        db.execute("UPDATE runtime_artifact_scope_producers SET worker_origin=?,owner=?,status='live' "
+                   "WHERE scope_id=? AND stage_id=? AND status='unassigned'",
                    (origin, owner, allocation_scope_id, stage.stage_id))
     elif producer != (origin, owner, 'live'):
-        raise DataflowError('FENCED', 'Chunk producer birth changed or has already retired')
+        from .chunk_recovery import adopt_resume
+        adopt_resume(journal, db, context, scope_id=allocation_scope_id,
+                     stage_id=stage.stage_id, origin=origin, owner=owner)
     if checkpoint is None:
         consume(db, allocation_scope_id, size)
     return document(context.proof, 65536).decode()
