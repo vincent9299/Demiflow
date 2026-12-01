@@ -7,6 +7,12 @@ from collections.abc import Mapping
 
 
 def pending_image_declaration(declaration, spec):
+    """Return complete trusted invocation bounds without constructing its owner.
+
+    A proved shape does not make mutable state safe while a call is active.
+    That additional property is recorded separately and checked on the live
+    semantic owner at the actual common capture boundary.
+    """
     from demiflow.data.plan import CallableSpec
     from .dataflow_model_factory import PromptFactory, EmbeddingFactory
     if (type(declaration) is not CallableSpec or spec.state == 'nonrecoverable'
