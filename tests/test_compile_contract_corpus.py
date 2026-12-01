@@ -43,11 +43,13 @@ def test_real_terminal_methods_reach_the_compiler_without_running(result):
     assert {kinds[name] for name in ('take', 'take_zero', 'take_formatted', 'take_formatted_zero')} == {'take'}
     assert kinds['take_all'] == kinds['take_all_zero'] == 'take_all'
     assert result['cases']['terminal_take_all_missing_bytes']['error'].startswith('DataflowError:INVALID_CONTRACT')
-    assert {kinds[name] for name in ('write_parquet', 'write_json', 'write_csv')} == {'write_file'}
+    assert {kinds[name] for name in ('write_parquet', 'write_json', 'write_csv',
+                                     'write_lance', 'write_datasink')} == {'run'}
+    for name in ('write_parquet', 'write_json', 'write_csv', 'write_lance', 'write_datasink'):
+        assert sum(node['kernel_kind'] == 'WriteOp' for node in result['captured'][name]['nodes']) == 1
     assert {kinds[name] for name in ('count', 'sum', 'aggregate')} == {'take_all'}
     assert all(any(n['kernel_kind'] == 'AggregateOp' for n in result['captured'][name]['nodes'])
                for name in ('count', 'sum', 'aggregate'))
-    assert kinds['write_lance'] == 'write_lance' and kinds['write_datasink'] == 'write_datasink'
     assert all(item['action_id'] == 'preview' and item['provider'] == 'local' for item in result['captured'].values())
 
 

@@ -118,29 +118,33 @@ def test_empty_take_and_invalid_terminal_never_inspect_original_source():
     lower_action(request, bounds=BOUNDS, inputs=inputs)
     assert len(seen) == 1
     seen.clear()
-    with pytest.raises(DataflowError, match='registered sink declaration'):
+    with pytest.raises(DataflowError, match='ActionRequest.kind must be one of'):
         lower_action(replace(request, kind='write_datasink'), bounds=BOUNDS, inputs=inputs)
     assert seen == []
 
 
 def test_explicit_inputs_are_used_instead_of_the_surroundings():
-    dataset = data.from_items([{'x': 1}]).map_batches(batch).random_shuffle(seed=1).map(identity)
+    dataset = data.from_items([{'x': 1}]).map_batches(batch).random_shuffle(seed=1).map(identity).filter(keep)
     ambient = _request(dataset, executor=corpus.EXECUTORS['local']())
     plain = _request(dataset)
     # Omitted: resolved from the request's action.
     resolved = lower_action(ambient, bounds=BOUNDS)
     assert _configuration(resolved, 'MapBatchesOp')['default_batch_size'] == 512
     assert _configuration(resolved, 'RandomShuffleOp')['num_blocks'] == 3
-    assert _configuration(resolved, 'MapOp')['task_batch_rows'] == 512
+    assert _configuration(resolved, 'FilterOp')['task_batch_rows'] == 512
     # Given: the request's default inputs are not consulted.
     given = lower_action(ambient, bounds=BOUNDS, inputs=CompileInputs(CompileDefaults(batch_rows=7, partitions=2)))
     assert _configuration(given, 'MapBatchesOp')['default_batch_size'] == 7
     assert _configuration(given, 'RandomShuffleOp')['num_blocks'] == 2
-    assert _configuration(given, 'MapOp')['task_batch_rows'] == 7
+    assert _configuration(given, 'FilterOp')['task_batch_rows'] == 7
     empty = lower_action(ambient, bounds=BOUNDS, inputs=CompileInputs())
     assert 'default_batch_size' not in _configuration(empty, 'MapBatchesOp')
     assert _configuration(empty, 'RandomShuffleOp')['num_blocks'] is None
-    assert _configuration(empty, 'MapOp')['task_batch_rows'] == 8192
+    assert _configuration(empty, 'FilterOp')['task_batch_rows'] == 8192
+    for compiled in (resolved, given, empty):
+        ordinary_map = _configuration(compiled, 'MapOp')
+        assert ordinary_map['streaming_map'] is True
+        assert 'task_batch_rows' not in ordinary_map
     assert _bytes(empty) == _bytes(lower_action(plain, bounds=BOUNDS))
     # The same value, resolved or given, compiles to the same bytes.
     assert _bytes(lower_action(plain, bounds=BOUNDS, inputs=compile_inputs(ambient))) == _bytes(resolved)
@@ -206,12 +210,23 @@ def test_action_execution_inputs_reject_invalid_values_and_freeze_limits():
         ActionExecutionInputs(native_resources={'vendor_object': object()})
 
 
-def test_public_sdk_action_passes_driver_local_inputs_and_returns_worker_observations(tmp_path, monkeypatch):
+def test_public_sdk_action_passes_driver_local_inputs_and_runs_in_requested_process(tmp_path, monkeypatch):
     from demiflow.execution.executors import dataflow_api
     from demiflow.execution.pipeline.run_context import RunContext
 
-    requests = []
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
+
+    requests, workers = [], []
     execute = dataflow_api.execute_action
+    handle = DataflowExecution._handle_event
+
+    def observe_worker(execution, event):
+        result = handle(execution, event)
+        if event.kind == 'work_started':
+            workers.append(event.payload['worker_process_id'])
+        return result
+
+    monkeypatch.setattr(DataflowExecution, '_handle_event', observe_worker)
 
     def observe_request(request, **options):
         requests.append(request)
@@ -230,7 +245,7 @@ def test_public_sdk_action_passes_driver_local_inputs_and_returns_worker_observa
     assert request.execution.batch_rows == 3
     assert compile_inputs(request).defaults.partitions == 1
     assert stats['rows_output'] == 2
-    assert stats['workers_used']
-    assert any(pid != os.getpid() for pid, _ in stats['workers_used'])
+    assert workers and all(pid != os.getpid() for pid in workers)
+    assert 'workers_used' not in stats   # optional diagnostics are not the business result
     with pytest.raises(DataflowError):
         encode_wire(request, type_name='ActionRequest', bounds=BOUNDS)

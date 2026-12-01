@@ -58,21 +58,6 @@
       "DataflowError"
     ],
     [
-      "_state_policy",
-      "demiflow.execution.compiler_support.operator_policy",
-      "_resident_slots"
-    ],
-    [
-      "_state_policy",
-      "demiflow.execution.compiler_support.operator_policy",
-      "classify_operator_state"
-    ],
-    [
-      "_state_policy",
-      "demiflow.execution.compiler_support.operator_policy",
-      "function_residency_kind"
-    ],
-    [
       "cache_state_restriction",
       "demiflow.execution.compiler_support.operator_policy",
       "_resident_slots"
@@ -81,6 +66,16 @@
       "cache_state_restriction",
       "demiflow.execution.contracts.recovery_contract",
       "RecoveryContractError"
+    ],
+    [
+      "",
+      "demiflow.execution.compiler_support.operator_policy",
+      "callback_state_owner"
+    ],
+    [
+      "",
+      "demiflow.execution.compiler_support.operator_policy",
+      "callback_state_policy"
     ]
   ]
 }

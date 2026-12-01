@@ -80,11 +80,11 @@ def test_registry_and_runtime_disagree_only_in_these_known_ways():
         'pack_prompt_inputs', 'parse_wikitext',
         'read_documents', 'read_local_object', 'register_documents', 'register_documents_batch',
         'search_vectors', 'map_search_web', 'stream_prepend'}
-    # Kernel kinds that only a model lowering produces; no registry carries them.
-    assert DIFFERENCES['runtime_kinds_not_registered_anywhere'] == {'document', 'fetch'}
-    # Relational kernels are registered as sources, the aggregate kernel as a terminal.
+    # Historical read-only kinds remain in runtime, but no new registry entry emits them.
+    assert DIFFERENCES['runtime_kinds_not_registered_anywhere'] == {'aggregate', 'document', 'fetch'}
+    # Relational kernels are sources; new aggregates are ordinary AggregateOp nodes.
     assert DIFFERENCES['runtime_kinds_registered_as_sources'] == {'exclude_keys', 'groups', 'join', 'reduce', 'union'}
-    assert DIFFERENCES['runtime_kinds_registered_as_terminals'] == {'aggregate'}
+    assert DIFFERENCES['runtime_kinds_registered_as_terminals'] == set()
     # The runtime sets are not a partition: these kinds are batch-shaped and service-bound.
     assert DIFFERENCES['runtime_kinds_in_several_sets'] == {
         'EmbeddingMapOp': ['batch', 'model'], 'RegisterDocumentsBatchOp': ['batch', 'model']}
@@ -118,7 +118,7 @@ def test_sdk_native_entries_only_preflight_their_declaration():
     # discards it; the plan carries a typed operation. Using the result would be
     # a new entry path with its own capability, not a refactor.
     assert ENTRIES['preflight_result_used'] == []
-    assert len(ENTRIES['preflight_result_discarded']) == 19
+    assert len(ENTRIES['preflight_result_discarded']) == 17
     registered = set(TABLES['registry.operators'])
     for method, name in ENTRIES['preflight_result_discarded']:
         assert ENTRIES['aliases'].get(name, name) in registered or name in ENTRIES['names_exempt_from_registry'], (

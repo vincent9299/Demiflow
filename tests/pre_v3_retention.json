@@ -176,7 +176,7 @@
       "status": "undecided",
       "reason": "v3 的 DataflowRayConnector 继承这里的 RayControlConnector；_RayWorkerHost 属于 11-09 那一代。需要在 Ray 环境里测量后细化到符号。",
       "importers": [
-        "demiflow.execution.hosts.endpoints"
+        "demiflow.execution.hosts.ray_endpoints"
       ],
       "measured": {
         "at": "74d2f99",

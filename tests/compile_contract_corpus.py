@@ -286,14 +286,15 @@ def _batch_lance_write(context):
     return context.rows().write(target, mode='create', commit_scope='batch')
 
 
-def _lance_write_case(context, dataset):
-    from demiflow.execution.contracts.dataflow import ActionProgram
+def _lance_write(context, dataset, *, name='written.lance'):
     from demiflow.lance.model import LanceWriteSpec
 
-    uri = context.path('written.lance')
-    spec = LanceWriteSpec(uri, mode='create')
-    return case(dataset, 'write_lance', {'uri': uri, 'mode': 'create'},
-                programs=(ActionProgram(name='write_lance', kind='sink', value=spec),))
+    spec = LanceWriteSpec(context.path(name), mode='create')
+    return dataset.write(spec, mode='create')
+
+
+def _lance_write_case(context, dataset):
+    return case(_lance_write(context, dataset), 'run')
 
 
 
@@ -404,7 +405,7 @@ CASES = {
     'map_prompt_resources': lambda c: case(c.rows().map_prompt(
         'enrich', config=c.pack, inputs={'payload': 'item'}, output='answer',
         backend_options=_resources(memory_bytes=32 * 1024**2, cpu=0.25))),
-    'map_prompt_async': lambda c: case(
+    'map_prompt_run': lambda c: case(
         c.rows().map_prompt('enrich', config=c.pack, inputs={'payload': 'item'}, output='answer')),
     'map_prompt_async_options': lambda c: case(c.rows().map_prompt(
         'enrich', config=c.pack, inputs={'payload': 'item'}, output='answer', concurrency=2, catch=(ValueError,),
@@ -444,7 +445,7 @@ CASES = {
     'map_fetch_bytes': lambda c: case(c.fetch(layout='bytes')),
     'admit_rows': lambda c: case(c.rows().admit_rows(path=c.path('admit'), key='k')),
     'deduplicate': lambda c: case(c.rows().deduplicate('k', path=c.path('dedup'), key='k')),
-    'prepend': lambda c: case(c.rows().prepend(c.rows([{'x': 0}]), max_rows=10)),
+    'prepend': lambda c: case(c.rows([{'x': 0}]).union(c.rows(), ordered=True)),
     'register_documents': lambda c: case(c.rows([{'request': 'r'}]).register_documents(
         request='request', output='o', library=c.library())),
     'register_documents_batch': lambda c: case(c.rows([{'request': 'r'}]).register_documents(
@@ -470,31 +471,30 @@ CASES = {
     'batch_lance_write': lambda c: case(_batch_lance_write(c)),
     'terminal_take_all': lambda c: case(c.rows().map(identity), 'take_all', {'max_rows': 1000, 'max_bytes': 65536}),
     'terminal_take_zero': lambda c: case(c.rows().map(identity), 'take', {'limit': 0}),
-    'terminal_take_formatted': lambda c: case(c.rows().map(identity), 'take', {'limit': 2, 'format': 'default'}),
+    'terminal_take_formatted': lambda c: case(c.rows().map(identity), 'take', {'limit': 2, 'format': 'rows'}),
     'terminal_take_formatted_zero': lambda c: case(c.rows().map(identity), 'take', {'limit': 0, 'format': 'pyarrow'}),
     'terminal_iter_rows': lambda c: case(c.rows().map(identity), 'iter_rows'),
     'terminal_iter_batches': lambda c: case(c.rows().map(identity), 'iter_batches', {
-        'prefetch_batches': 1, 'batch_size': 256, 'batch_format': 'default', 'drop_last': False}),
-    'terminal_count': lambda c: case(c.rows().map(identity), 'count'),
+        'prefetch_batches': 1, 'batch_size': 256, 'batch_format': 'rows', 'drop_last': False}),
+    'terminal_count': lambda c: case(c.rows().map(identity).count(), 'take_all', {'max_rows': 1, 'max_bytes': 65536}),
     'aggregate_node': lambda c: case(c.rows().count(), 'take_all', {'max_rows': 1, 'max_bytes': 65536}),
-    'terminal_aggregate': lambda c: case(c.rows().map(identity), 'aggregate', {'names': ['count()', 'sum(x)']},
-                                         programs=_aggregates()),
+    'terminal_aggregate': lambda c: case(c.rows().map(identity).aggregate(
+        *[p.value for p in _aggregates()]), 'take_all', {'max_rows': 1, 'max_bytes': 65536}),
     'terminal_schema': lambda c: case(c.rows().map(identity), 'schema', {'fetch_if_missing': True}),
     'terminal_columns': lambda c: case(c.rows().map(identity), 'columns', {'fetch_if_missing': True}),
     'terminal_size_bytes': lambda c: case(c.rows().map(identity), 'size_bytes'),
     'terminal_materialize': lambda c: case(c.rows().map(identity), 'materialize'),
     'terminal_take_all_zero': lambda c: case(c.rows().map(identity), 'take_all', {'max_rows': 0, 'max_bytes': 65536}),
     'terminal_take_all_missing_bytes': lambda c: case(c.rows().map(identity), 'take_all', {'max_rows': 2}),
-    'terminal_run_stream': lambda c: case(c.rows().map_async(identity_async, concurrency=1), 'run_stream'),
-    'terminal_write_datasink': lambda c: case(c.rows().map(identity), 'write_datasink', sink=FixedSink()),
+    'terminal_run': lambda c: case(c.rows().map_async(identity_async, concurrency=1), 'run'),
+    'terminal_write_datasink': lambda c: case(c.rows().map(identity).write(FixedSink(), mode='write'), 'run'),
     'terminal_write_datasink_missing': lambda c: case(c.rows().map(identity), 'write_datasink'),
     'terminal_write_lance': lambda c: _lance_write_case(c, c.rows().map(identity)),
     'terminal_write_lance_sorted': lambda c: _lance_write_case(c, c.rows().sort('x')),
     'terminal_write_lance_join': lambda c: _lance_write_case(c, c.rows().join(c.rows(), on='k')),
     'terminal_write_lance_missing_program': lambda c: case(c.rows(), 'write_lance',
         {'uri': c.path('written.lance'), 'mode': 'create'}),
-    'terminal_write_file': lambda c: case(c.rows().map(identity), 'write_file',
-                                          {'format': 'parquet', 'path': c.path('out.parquet'), 'options': {}}),
+    'terminal_write_file': lambda c: case(c.rows().map(identity).write(_data().FileWriteTarget('parquet', c.path('out.parquet')), mode='create'), 'run'),
     'terminal_unknown': lambda c: case(c.rows().map(identity), 'not_a_terminal'),
     # -- routed graphs --------------------------------------------------------
     'graph_broadcast': lambda c: _graph(c, 'broadcast'),
@@ -553,7 +553,7 @@ for _name, _build in {
     'chain_terminal_unbound': lambda c: case(c.rows().map(identity).filter(keep), report_terminal=False),
     'shared_prefix_union': lambda c: (lambda base: case(base.map(identity).union(base.filter(keep))))(c.rows().map(identity)),
     'join': lambda c: case(c.rows().map(identity).join(c.rows(), on='k')),
-    'prepend': lambda c: case(c.rows().prepend(c.rows([{'x': 0}]), max_rows=10)),
+    'prepend': lambda c: case(c.rows([{'x': 0}]).union(c.rows(), ordered=True)),
     'exclude_keys': lambda c: case(c.lance().exclude_keys(c.lance(), on='k')),
     'take_zero': lambda c: case(c.rows().map(identity), 'take', {'limit': 0}),
     'write_lance': lambda c: _lance_write_case(c, c.rows().map(identity)),
@@ -587,9 +587,8 @@ _BUDGET_PLANS = {
     'write_lance_two_joins': lambda c: _lance_write_case(c, c.rows().join(c.rows(), on='k').join(c.rows(), on='k')),
     'write_lance_prompt': lambda c: _lance_write_case(c, c.rows().map_prompt(
         'enrich', config=c.pack, inputs={'payload': 'item'}, output='answer')),
-    'write_file': lambda c: case(c.rows().map(identity), 'write_file',
-                                 {'format': 'parquet', 'path': c.path('out.parquet'), 'options': {}}),
-    'write_datasink': lambda c: case(c.rows().map(identity), 'write_datasink', sink=FixedSink()),
+    'write_file': lambda c: case(c.rows().map(identity).write(_data().FileWriteTarget('parquet', c.path('out.parquet')), mode='create'), 'run'),
+    'write_datasink': lambda c: case(c.rows().map(identity).write(FixedSink(), mode='write'), 'run'),
     'graph': lambda c: _graph(c, 'broadcast'),
     'graph_literal_prefix': lambda c: _graph(c, 'broadcast', base=_data().range(5)),
 }
@@ -609,38 +608,35 @@ CAPTURED = {
     'take': lambda c: c.rows().map(identity).take(2),
     'take_zero': lambda c: c.rows().map(identity).take(0),
     'take_all': lambda c: c.rows().map(identity).take_all(max_rows=1_000_000, max_bytes=1024**3),
-    'take_formatted': lambda c: c.rows().map(identity).take(2, format='default'),
+    'take_formatted': lambda c: c.rows().map(identity).take(2, format='rows'),
     'take_formatted_zero': lambda c: c.rows().map(identity).take(0, format='pyarrow'),
     'count': lambda c: c.rows().map(identity).count().take_all(max_rows=1, max_bytes=65536),
     'sum': lambda c: c.rows().map(identity).sum('x').take_all(max_rows=1, max_bytes=65536),
     'aggregate': lambda c: c.rows().map(identity).aggregate(
         __import__('demiflow.data.aggregate', fromlist=['x']).Count(),
         __import__('demiflow.data.aggregate', fromlist=['x']).Sum('x')).take_all(max_rows=1, max_bytes=65536),
-    'schema': lambda c: c.rows().map(identity).schema(),
-    'columns': lambda c: c.rows().map(identity).columns(),
-    'size_bytes': lambda c: c.rows().map(identity).size_bytes(),
     'materialize': lambda c: c.rows().map(identity).materialize(),
     'iter_rows': lambda c: list(c.rows().map(identity).iter_rows()),
     'iter_batches': lambda c: list(c.rows().map(identity).iter_batches()),
     'take_all_zero': lambda c: c.rows().map(identity).take_all(max_rows=0, max_bytes=65536),
-    'run_stream': lambda c: c.rows().map_async(identity_async, concurrency=1).run_stream(),
-    'write_datasink': lambda c: c.rows().map(identity).write_datasink(FixedSink()),
-    'write_lance': lambda c: c.rows().map(identity).write_lance(c.path('captured.lance'), mode='create'),
-    'write_parquet': lambda c: c.rows().map(identity).write_parquet(c.path('captured.parquet')),
-    'write_json': lambda c: c.rows().map(identity).write_json(c.path('captured.json')),
-    'write_csv': lambda c: c.rows().map(identity).write_csv(c.path('captured.csv')),
+    'run': lambda c: c.rows().map_async(identity_async, concurrency=1).run(),
+    'write_datasink': lambda c: c.rows().map(identity).write(FixedSink(), mode='write').run(),
+    'write_lance': lambda c: _lance_write(c, c.rows().map(identity), name='captured.lance').run(),
+    'write_parquet': lambda c: c.rows().map(identity).write(_data().FileWriteTarget('parquet', c.path('captured.parquet')), mode='create').run(),
+    'write_json': lambda c: c.rows().map(identity).write(_data().FileWriteTarget('json', c.path('captured.json')), mode='create').run(),
+    'write_csv': lambda c: c.rows().map(identity).write(_data().FileWriteTarget('csv', c.path('captured.csv')), mode='create').run(),
     'map_batches': lambda c: c.rows().map_batches(batch).take(2),
     'random_shuffle': lambda c: c.rows().random_shuffle(seed=1).take(2),
     'task_chain': lambda c: c.rows().map(identity).select_columns(['x']).filter(keep).take(2),
     'map_prompt': lambda c: c.rows().map_prompt('enrich', config=c.pack, inputs={'payload': 'item'}, output='answer').take(2),
-    'map_prompt_async': lambda c: c.rows().map_prompt('enrich', config=c.pack, inputs={'payload': 'item'},
-                                                            output='answer').run_stream(),
+    'map_prompt_run': lambda c: c.rows().map_prompt('enrich', config=c.pack, inputs={'payload': 'item'},
+                                                            output='answer').run(),
     'map_embeddings': lambda c: c.rows().map_embeddings(model=c.model, inputs={'text': 'text'}).take(2),
     'join': lambda c: c.rows().join(c.rows(), on='k').take(2),
     'lance_exclude_keys': lambda c: c.lance().exclude_keys(c.lance(), on='k').take(2),
-    'map_fetch': lambda c: c.fetch().run_stream(),
+    'map_fetch': lambda c: c.fetch().run(),
     'map_search_web': lambda c: c.rows([{'queries': [{'query': 'oak'}]}]).map_search_web(
-        requests='queries', output='found', session=c.web(), concurrency=1, query_concurrency=1).run_stream(),
+        requests='queries', output='found', session=c.web(), concurrency=1, query_concurrency=1).run(),
 }
 
 

@@ -45,9 +45,11 @@ def graphs(context):
 
 
 def test_every_compiled_graph_of_the_corpus_fits_the_schema(graphs):
-    # D15 removes 18 successful business-queue/stream-writer case graphs;
-    # ordinary fetch/search and every retained kind remain in the pinned corpus.
-    assert len(graphs) >= 316
+    # The prior 316 graph floor already excluded retired business queues.
+    # D06/D09 remove three metadata-only terminal declarations plus their
+    # three action captures; schema/columns/size are passive SDK queries.
+    # Ordered union preserves the two former prepend graphs.
+    assert len(graphs) >= 310
     assert {'case map_fetch', 'case map_fetch_bytes', 'case map_search_web',
             'captured map_fetch', 'captured map_search_web'} <= set(graphs)
     found = {name: configuration_findings(graph) for name, graph in graphs.items()}
@@ -85,7 +87,7 @@ def test_names_owned_by_other_modules_are_mirrored_exactly():
     assert record_schema.KEY == schema.SCHEMA_KEY
     assert MANAGED_HTTP_DEVICES_FIELD == 'managed_http_devices' in schema.MODEL_KEYS['prompt']
     assert TASK_KINDS == schema.TASK_KINDS
-    assert dataflow_compile._NON_SEMANTIC_FIELDS | {'callable', 'native_options', 'stream_options'} == schema.NOT_COPIED
+    assert dataflow_compile._NON_SEMANTIC_FIELDS | {'callable', 'native_options', 'stream_options', 'cache'} == schema.NOT_COPIED
 
 
 def test_every_key_a_reader_asks_for_is_explained():
@@ -109,7 +111,10 @@ def test_every_key_a_reader_asks_for_is_explained():
                            'unconfirmed_window',                                    # run record
                            'stream_protocol', 'worker_host_ref', 'native_host_admission',  # run format and placement
                            'partition_id', 'sink_id',                                # sink declaration
-                           'ancestor', 'targets'}                                    # inside graph_result
+                           'ancestor', 'targets',                                   # inside graph_result
+                           'cache', 'cache_namespace'}                             # explicit retired-field rejection only
+    for name in ('cache', 'cache_namespace'):
+        assert access['literal'][name] == ['execution/kernels/dataflow.py']
     assert set(schema.READ_WITHOUT_WRITER) <= read and not set(schema.READ_WITHOUT_WRITER) & written
     assert schema.SEAL_KEYS <= read
 
@@ -128,7 +133,8 @@ def test_keys_without_a_writer_are_one_of_two_things(graphs):
     # No compiled plan reaches the kernels the other keys declare.
     nodes = [node for graph in graphs.values() for node in graph.nodes]
     assert not any(set(node.kernel.configuration) & set(schema.READ_WITHOUT_WRITER) for node in nodes)
-    assert {node.kind for node in nodes if node.kernel.kind == 'aggregate'} == {'terminal'}
+    assert not any(node.kernel.kind == 'aggregate' for node in nodes)
+    assert {node.kind for node in nodes if node.kernel.kind == 'AggregateOp'} == {'transform'}
     assert not any(node.kernel.kind in ('fetch', 'document') for node in nodes)
     engine = root / 'demiflow'
     writers = [path.relative_to(engine).as_posix() for path in sorted(engine.rglob('*.py'))
@@ -161,7 +167,7 @@ def _set(name, value):
     ('case map', 'MapOp', _set('not_a_key', 1), 'is not admitted on this node'),
     ('case map', 'MapOp', _set('occurrence_id', 'f' * 64), 'occurrence_id does not name this node'),
     ('case map', 'MapOp', _set('program', 'f' * 64), 'program does not name this node'),
-    ('case map', 'MapOp', _drop('task_origin'), 'needs task_batch_rows, task_group and task_origin together'),
+    ('case filter', 'FilterOp', _drop('task_origin'), 'needs task_batch_rows, task_group and task_origin together'),
     ('case map', 'MapOp', _set('task_batch_rows', 0), 'key task_batch_rows does not have the shape'),
     ('case select_drop_rename', 'SelectColumnsOp', _set('task_origin', True), 'key task_origin is not admitted'),
     ('case limit', 'LimitOp', _set('task_group', 'g'), 'key task_group is not admitted'),
@@ -171,7 +177,7 @@ def _set(name, value):
     ('case map_fetch', 'AsyncMapOp', _set('native_key', 'k'), 'is not admitted on this node'),
     ('case map', 'take', _set('kind', 'count'), 'terminal kind differs from its kernel kind'),
     ('case map', 'take', _set('terminal_memory', {'payload_bytes': 1}), 'key terminal_memory does not have the shape'),
-    ('case terminal_write_lance', 'write_lance', _set('publication_workspace', {'schema': 'v0', 'resident_bytes': 1}),
+    ('case terminal_write_lance', 'WriteOp', _set('publication_workspace', {'schema': 'v0', 'resident_bytes': 1}),
      'key publication_workspace does not have the shape'),
     ('case exclude_keys', 'exclude_keys', _set('lance_key_source', 'f' * 64), 'lance_key_source does not name a source'),
     ('case join', 'join', _set('output_carrier', 'stored_typed_row.v1'), 'output_carrier has no matching consumer'),

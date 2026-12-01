@@ -173,7 +173,7 @@ def tables():
 PREDICATES = (
     ('admitted', KERNELS, 'if kind not in KERNEL_KINDS:',
      lambda t, kind: kind in t['runtime.kernel_kinds']),
-    ('needs_instance', OPERATOR, 'if self._spec.kind in _INSTANCE_KINDS:',
+    ('needs_instance', OPERATOR, "if self._spec.kind in _INSTANCE_KINDS or self._spec.configuration.get('write_selection'):",
      lambda t, kind: kind in t['runtime.instance_kinds']),
     ('row_call', OPERATOR, 'if kind in _RECORD_CALL_KINDS:',   # the kind table's record_call_kinds()
      lambda t, kind: kind in t['runtime.unary_kinds'] or (
@@ -210,6 +210,9 @@ def universe(t):
 
 
 def predicates(t):
+    # These are the kind-only branches with optional configuration disabled.
+    # Write selection, fixed batches, streaming maps and named relation ports
+    # also have configuration-dependent paths, recorded with their use sites.
     return {kind: {name: bool(rule(t, kind)) for name, _, _, rule in PREDICATES} for kind in universe(t)}
 
 
@@ -407,6 +410,9 @@ def inventory():
     return _sorted({
         'tables': t,
         'predicates': predicates(t),
+        'predicate_scope': 'kind-only defaults; conditional use sites recorded separately',
+        'configuration_dependent_use_sites': {name: snippet for name, _, snippet, _ in PREDICATES
+            if any(token in snippet for token in ('configuration.get', '_fixed_write_batch', 'name in'))},
         'differences': differences(t),
         'entries': entries(),
         'class_dispatch': class_dispatch(),
