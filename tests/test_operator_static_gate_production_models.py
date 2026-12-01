@@ -75,6 +75,25 @@ def test_application_enters_only_named_actual_public_facade(repos):
     assert check(repos, fixed, policy_commit=protected)['status'] == 'passed'
 
 
+@pytest.mark.parametrize('bad_pin', [False, True])
+def test_actual_catalog_extends_precise_facade_without_private_grant(repos, bad_pin):
+    candidate, policy, _, _, rules = repos
+    catalog = "PUBLIC_MODULES = ('demiflow.lance',)\n"
+    facade = 'demiflow/lance/__init__.py'
+    app = 'demiflow/workbench/query.py'
+    path = 'demiflow/forge/platform.py'
+    fixed = candidate.commit({facade:'from demiflow.ports import Narrow\n', app:'from demiflow.lance import Narrow\n', path:catalog})
+    selected = copy.deepcopy(rules)
+    selected['owners'][facade] = {'module_id':'12','role':'other'}
+    selected['owners'][app] = selected['owners'][path] = {'module_id':'application','role':'application'}
+    selected['application_catalog'] = {'module_sha256':'0'*64 if bad_pin else hashlib.sha256(catalog.encode()).hexdigest(), 'modules':['demiflow.lance']}
+    selected['application_interfaces'] = [['demiflow.lance:Narrow','demiflow.ports:Narrow']]
+    selected['allowed_edges'] += [['demiflow.lance:<module>','demiflow.ports:Narrow'],[caller(app),'demiflow.ports:Narrow']]
+    protected = policy.commit({gate.POLICY_PATH:json.dumps(selected)})
+    result = check(repos, fixed, policy_commit=protected)
+    assert (result['status']=='passed') != bad_pin, json.dumps(result, indent=2)
+
+
 def test_ordinary_edge_cannot_authorize_application_private_import(repos):
     fixed, protected = application_fixture(repos, direct=True)
     result = check(repos, fixed, policy_commit=protected)
@@ -99,10 +118,75 @@ def test_application_scope_cannot_launder_engine_owner(repos, path):
     assert result['error']['code'] == 'static_policy'
 
 
-@pytest.mark.parametrize('target', ['ray.data:Dataset', 'ray.job_submission:JobSubmissionClient',
+@pytest.mark.parametrize('target', ['ray.data:Dataset',
                                   'ray.dashboard.modules.job:JobHead', 'ray.util.queue:Queue'])
 def test_ray_core_closure_never_changes_forbidden_execution_kinds(target):
     assert gate._external_kind(target) == 'forbidden-ray-execution'
+
+
+def test_pipeline_jobs_has_separate_optional_feature_and_exact08_entry():
+    assert gate._external_kind('ray.job_submission:JobSubmissionClient') == 'ray-jobs'
+    entry = 'demiflow.execution.hosts.ray:RayPipelineBackend._run_impl'
+    assert gate._optional_owner(entry, 'demiflow/execution/hosts/ray.py', {'module_id':'08','role':'common'}, 'ray-jobs')
+    assert not gate._optional_owner(entry, 'demiflow/execution/hosts/ray.py', {'module_id':'09','role':'common'}, 'ray-jobs')
+    assert not gate._optional_owner(entry + '_other', 'demiflow/execution/hosts/ray.py', {'module_id':'08','role':'common'}, 'ray-jobs')
+    closure = {'feature':'ray-core','valid':True,'members':{entry:{}},'sites':{}}
+    assert not gate.production.optional_entry(closure, 'ray-jobs', entry, 'ray.job_submission:JobSubmissionClient')
+    assert not gate.production.dormant(closure, entry, 'ray.job_submission:JobSubmissionClient', 1, 'ray-jobs')
+
+
+def test_closed_none_reset_keeps_definition_but_never_supplies_callable_origin():
+    result, ambiguous, scopes = definitions('''def outer(flag):
+ callback = None
+ if flag:
+  def callback(): return 1
+ try: return callback
+ finally: callback = None
+''')
+    assert not ambiguous
+    assert result['outer.callback']['kind'] == 'function'
+    scope = next(s for s in scopes if s.qualified == 'outer')
+    assert len(scope.bindings['callback']) == 3
+    # The binding still contains both None values; definition indexing does
+    # not turn this conditional value into a capability/closed callee.
+    assert sum(isinstance(v, ast.Constant) and v.value is None for v in scope.bindings['callback']) == 2
+
+
+@pytest.mark.parametrize('binding', ['evil', 'other()'])
+def test_unknown_function_replacement_is_still_ambiguous(binding):
+    assert 'callback' in definitions('def callback(): return 1\ncallback = '+binding+'\n')[1]
+
+
+def test_conditional_function_bodies_remain_distinct_and_binding_is_not_selected():
+    result, ambiguous, scopes = definitions('''def outer(flag):
+ if flag:
+  def callback(): return 1
+ else:
+  def callback(): return 2
+ return callback()
+''')
+    assert not ambiguous
+    assert len([name for name in result if name.startswith('outer.callback.__branch_')]) == 2
+    scope = next(s for s in scopes if s.qualified == 'outer')
+    assert len(scope.bindings['callback']) == 2
+
+
+@pytest.mark.parametrize('future,guard,rebound,runtime,expected', [
+    (True, 'TYPE_CHECKING', '', False, True),
+    (True, 'TYPE_CHECKING', 'TYPE_CHECKING = True\n', False, False),
+    (True, 'TYPE_CHECKING', '', True, False),
+    (False, 'TYPE_CHECKING', '', False, False),
+])
+def test_type_only_import_is_not_runtime_authority(repos, future, guard, rebound, runtime, expected):
+    candidate, policy, _, _, rules = repos
+    source = ('from __future__ import annotations\n' if future else '') + 'from typing import TYPE_CHECKING\n' + rebound
+    source += 'if '+guard+':\n from .authority import RunJournal\n'
+    source += 'def declared(value: RunJournal):\n return '+('RunJournal()' if runtime else 'None')+'\n'
+    fixed = candidate.commit({COMMON: source})
+    result = check(repos, fixed)
+    assert (result['status']=='passed') == expected, result
+    if runtime or not future:
+        assert any(v['rule']=='type_only_runtime_reference' for v in result['violations'])
 
 
 def test_certificate_empty_or_incomplete_member_set_cannot_create_work_facts():

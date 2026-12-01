@@ -42,6 +42,54 @@ WORK_MEMBERS = {
     "demiflow.execution.kernels.dataflow:make_kernel": ("10", "assemble"),
     "demiflow.execution.contracts.dataflow:RuntimeServices": ("16", "bind"),
     "demiflow.execution.operator_bindings.work:bind_work": ("10", "bind"),
+    "demiflow.execution.hosts.managed_http_child:<module>": ("08", "bind"),
+    "demiflow.execution.contracts.worker_process:<module>": ("16", "bind"),
+    "demiflow.execution.operator_bindings.dataflow_managed_http:<module>": ("10", "bind"),
+}
+OPERATOR_MEMBERS = {
+    KERNEL: ("09", "invoke"),
+    "demiflow.execution.kernels.operator:_resolve_instance": ("09", "assemble"),
+    "demiflow.execution.kernels.operator:OperatorInstancePool": ("09", "bind"),
+    "demiflow.execution.kernels.async_instance:AsyncInstance": ("09", "invoke"),
+    "demiflow.execution.kernels.shared:<module>": ("09", "bind"),
+    "demiflow.execution.kernels.concurrent_calls:<module>": ("09", "invoke"),
+    "demiflow.execution.worker.dataflow_graph_runner:WorkerGraphRunner": ("09", "invoke"),
+    WORKER + "DataflowWorkerExecutor": ("09", "invoke"),
+    PLAN + "load_sealed_dataflow": ("06", "restore"),
+    "demiflow.execution.contracts.dataflow:KernelSpec": ("16", "declare"),
+    "demiflow.execution.contracts.dataflow_codec:<module>": ("16", "restore"),
+    "demiflow.execution.storage.record_schema:RecordSchemas": ("14", "invoke"),
+    "demiflow.execution.journal.dataflow_operator_observations:CallbackObservations": ("09", "invoke"),
+    "demiflow.execution.operator_bindings.work:<module>": ("10", "bind"),
+    "demiflow.execution.operator_bindings.dataflow_model_factory:<module>": ("10", "assemble"),
+    "demiflow.execution.kernels.dataflow:<module>": ("10", "invoke"),
+    "demiflow.execution.compiler_support.dataflow_native:describe_operator": ("10", "declare"),
+    "demiflow.execution.operator_bindings.passive_facts:<module>": ("10", "declare"),
+    "demiflow.execution.seal.plan_facts:<module>": ("06", "declare"),
+    "demiflow.execution.seal.program_identity:<module>": ("06", "declare"),
+    "demiflow.planning.dataflow_compile:<module>": ("04", "declare"),
+    "demiflow.planning.dataflow_training:<module>": ("04", "declare"),
+}
+OPERATOR_TARGETS = {
+    "instantiate_operator_adapter": "demiflow.execution.operator_bindings.dataflow_model_factory:instantiate_operator_adapter",
+    **{name: "demiflow.execution.operator_bindings.work:" + name for name in
+       ("resolve_operator_adapter", "bind_work", "bind_tasks")},
+    **{name: "demiflow.execution.kernels.dataflow:" + name for name in ("make_kernel", "invoke_unary", "invoke_batch")},
+    "describe_operator": "demiflow.execution.compiler_support.dataflow_native:describe_operator",
+}
+OPERATOR_ARGUMENTS = {
+    "instantiate_operator_adapter": ("declaration", "spec"), "resolve_operator_adapter": ("spec",),
+    "bind_work": ("instance", "spec"), "bind_tasks": ("target",), "make_kernel": ("spec",),
+    "invoke_unary": ("spec", "record"), "invoke_batch": ("spec", "records"), "describe_operator": ("operation",),
+}
+OPERATOR_CAPS = {
+    "declaration": "sealed_factory_declaration", "spec": "sealed_kernel", "instance": "original_instance",
+    "target": "original_instance", "adapter": "original_operator_adapter", "services": "admitted_work_services",
+    "state_binding": "original_state_callback", "create_task": "prebound_create_task",
+    "record": "admitted_record", "records": "admitted_records", "schemas": "record_schema_port",
+    "observe": "bounded_observation_callback", "state_bytes": "bounded_state_callback",
+    "finite_services": "admitted_finite_source_services", "instance_pool": "original_instance_pool",
+    "operation": "passive_operation", "bounds": "sealed_bounds", "describe_value": "passive_identity_callback",
 }
 LOADER_MEMBERS = {
     PLAN + "verify_dataflow_program": ("06", "restore"),
@@ -94,6 +142,63 @@ DRIVER_FACTS = {
 }
 
 
+# COMMANDS51: exact original unified call forms. They apply only inside the
+# complete authenticated lifecycle certificate below, never to similarly named
+# parameters, annotations, classes, or new callers. Deferred row/batch lambdas
+# have separate exact lexical identities and retain their original call owner.
+OPERATOR_SITES = {'demiflow.execution.kernels.operator:_resolve_instance': 'instantiate_operator_adapter(declaration, spec, '
+                                                          "shared=bool(spec.configuration.get('shared_actor')))",
+ 'demiflow.execution.kernels.operator:OperatorKernel.__init__': 'resolve_operator_adapter(spec)',
+ 'demiflow.execution.kernels.operator:OperatorKernel._create_instance': 'bind_tasks(instance.target, '
+                                                                        'create_task=task_owner.create_service_task)',
+ 'demiflow.execution.kernels.operator:OperatorKernel._create_instance.bind': 'bind_work(target, self._spec, '
+                                                                             'occurrence=self._occurrence, '
+                                                                             'services=self._services, '
+                                                                             'state_binding=lambda: '
+                                                                             'self._operator_state_binding(slot), '
+                                                                             'adapter=self._adapter, '
+                                                                             'rebind=rebind)',
+ 'demiflow.execution.kernels.operator:OperatorKernel.push': 'invoke_unary(self._spec, record, '
+                                                            'instance=self._slot_instance(0) if kind in '
+                                                            '_INSTANCE_KINDS else self._instance, '
+                                                            'services=self._services, schemas=self._schemas, '
+                                                            'observe=self.observations.callback(), '
+                                                            'state_bytes=self._task_state_bytes if '
+                                                            'self._measured_task else None)',
+ 'demiflow.execution.kernels.operator:OperatorKernel.push.<lambda@1206:57>': 'invoke_unary(self._spec, record, '
+                                                                             'instance=self._slot_instance(slot), '
+                                                                             'services=self._services, '
+                                                                             'schemas=self._schemas, '
+                                                                             'observe=self.observations.callback(), '
+                                                                             'state_bytes=self._task_state_bytes '
+                                                                             'if self._measured_task else None)',
+ 'demiflow.execution.kernels.operator:OperatorKernel._invoke_batch': 'invoke_batch(self._spec, batch, '
+                                                                     'instance=None if self._fixed_write_batch '
+                                                                     'and (not '
+                                                                     "self._spec.configuration.get('write_selection')) "
+                                                                     'else self._slot_instance(0), '
+                                                                     'services=self._services, '
+                                                                     'schemas=self._schemas, ordinal=ordinal, '
+                                                                     'observe=self.observations.callback(len(batch)))',
+ 'demiflow.execution.kernels.operator:OperatorKernel._invoke_batch.<lambda@1334:53>': 'invoke_batch(self._spec, '
+                                                                                      'batch, '
+                                                                                      'instance=self._slot_instance(slot), '
+                                                                                      'services=self._services, '
+                                                                                      'schemas=self._schemas, '
+                                                                                      'observe=self.observations.callback(len(batch)))',
+ 'demiflow.execution.worker.dataflow_execution:DataflowWorkerExecutor.start': 'make_kernel(spec, '
+                                                                              'services=services, '
+                                                                              'partition_id=partition, '
+                                                                              'finite_services=finite, '
+                                                                              'instance_pool=self._instance_pool)',
+ 'demiflow.execution.seal.plan_facts:operation_capability': 'describe_operator(operation, '
+                                                            "projection='capability')",
+ 'demiflow.execution.seal.plan_facts:operation_facts': 'describe_operator(operation, '
+                                                       "projection='operation_identity', describe_value=describe)",
+ 'demiflow.execution.seal.program_identity:describe': "describe_operator(value, projection='value_identity', "
+                                                      'describe_value=describe)',
+ 'demiflow.planning.dataflow_compile:compile_kernel_spec': 'describe_operator(operation, bounds=bounds)'}
+
 def digest(node):
     return hashlib.sha256(ast.dump(node, include_attributes=False).encode()).hexdigest()
 
@@ -134,17 +239,17 @@ def parse(value):
     if value is None:
         return []
     _fields(value, ("schema", "certificates"))
-    if value["schema"] != SCHEMA or type(value["certificates"]) is not list or len(value["certificates"]) > 3:
+    if value["schema"] != SCHEMA or type(value["certificates"]) is not list or len(value["certificates"]) > 4:
         raise ValueError("unknown or unbounded production certificate version")
     result, seen = [], set()
     for claim in value["certificates"]:
         _fields(claim, ("kind", "members", "facts", "consumers"))
         kind = claim["kind"]
-        if kind not in {"worker_work_v1", "driver_bind_v1", "sealed_loader_v1"} or kind in seen:
+        if kind not in {"worker_work_v1", "driver_bind_v1", "sealed_loader_v1", "operator_lifecycle_v1"} or kind in seen:
             raise ValueError("unknown or repeated original lifecycle")
         seen.add(kind)
         members = {"worker_work_v1": WORK_MEMBERS, "sealed_loader_v1": LOADER_MEMBERS,
-                   "driver_bind_v1": DRIVER_MEMBERS}[kind]
+                   "driver_bind_v1": DRIVER_MEMBERS, "operator_lifecycle_v1": OPERATOR_MEMBERS}[kind]
         if type(claim["members"]) is not dict or set(claim["members"]) != set(members) or len(members) > _MAX_MEMBERS:
             raise ValueError("complete original chain is required")
         for reference, pin in claim["members"].items():
@@ -175,15 +280,16 @@ def _node(meta, reference):
     if name == "<module>":
         return meta["tree"]
     node = meta["definitions"].get(name, {}).get("node")
-    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
         raise ValueError("original definition is absent or ambiguous: " + reference)
     return node
 
 
 def _contains(node, source):
     expected = ast.parse(source).body[0]
-    return any(ast.dump(part, include_attributes=False) == ast.dump(expected, include_attributes=False)
-               for part in ast.walk(node))
+    shape = ast.dump(expected, include_attributes=False)
+    return any(ast.dump(part, include_attributes=False) == shape
+               for part in ast.walk(node) if type(part) is type(expected))
 
 
 def _method(node, name):
@@ -208,7 +314,8 @@ def _work_semantics(reference, node):
                     "self._work_binding = (work, epoch)", "parent = self._instance_services",
                     "journal = parent.journal.bind_work(work, assignment_epoch=epoch)",
                     "store = self._instance_store.with_journal(journal)",
-                    "self._services = parent.with_work(work, assignment_epoch=epoch, journal=journal, store=store)",
+                    "processes = bind_work_processes(assignment=self.assignment, work=work, assignment_epoch=epoch, constants=parent.constants, journal=journal, check_stop=parent.check_stop)",
+                    "self._services = parent.with_work(work, assignment_epoch=epoch, journal=journal, store=store, processes=processes)",
                     "self.start()"]
         # Enforce the same local work/epoch symbols at the actual bound calls;
         # neither a with_work DTO nor an old epoch is a substitute.
@@ -219,6 +326,18 @@ def _work_semantics(reference, node):
     elif reference == KERNEL:
         node = _method(node, "__init__")
         required = ["self._services = services", "self._spec = spec"]
+    elif reference == "demiflow.execution.hosts.managed_http_child:<module>":
+        required = ["check_stop()", "journal.check_grant()", "occurrences = frozenset(stage.occurrences)",
+                    "binding = self.device_binding()", "self._started, self._process = True, process",
+                    "await close_owned_service(process, shutdown_timeout_s=shutdown_timeout_s)"]
+        guards = {ast.unparse(n.test) for n in ast.walk(node) if isinstance(n, ast.If)}
+        if not {"self._started", "process is not self._process", "occurrence_id not in occurrences"} <= guards:
+            raise ValueError("process port lost original occurrence/single-spawn/exact-exit guards")
+        if not any("assignment_epoch" in guard and "work.stage_id" in guard for guard in guards):
+            raise ValueError("process port lost original admitted work/epoch")
+    elif reference == "demiflow.execution.operator_bindings.dataflow_managed_http:<module>":
+        required = ["control = services.processes.operator(node_id)", "service._worker_process_control = control",
+                    "await self._process_control.close(self._process, shutdown_timeout_s=self.declaration.shutdown_timeout_s)"]
     if any(not _contains(node, source) for source in required):
         raise ValueError("original authenticated source binding differs")
 
@@ -281,6 +400,60 @@ def _driver_semantics(reference, node):
             raise ValueError("operator attempts to recover the captured wide owner")
 
 
+def operator_arguments(caller, node):
+    """Return only arguments of one complete original unified call form."""
+    source = OPERATOR_SITES.get(caller)
+    if source is None:
+        raise ValueError("unknown operator lifecycle caller")
+    expected = ast.parse(source, mode="eval").body
+    function = expected.func.id
+    expected_digest = digest(expected)
+    matches = [(path, part) for path, part in walk_paths(node)
+               if isinstance(part, ast.Call) and digest(part) == expected_digest]
+    if len(matches) != 1:
+        raise ValueError("original complete call/capture/argument relation differs")
+    path, call = matches[0]
+    values = [(name, part, (*path, "args", i))
+              for i, (name, part) in enumerate(zip(OPERATOR_ARGUMENTS[function], call.args))]
+    values += [(kw.arg, kw.value, (*path, "keywords", i, "value")) for i, kw in enumerate(call.keywords)]
+    phase = ("declare" if function == "describe_operator" else "invoke" if function.startswith("invoke_")
+             else "bind" if function.startswith("bind_") else "assemble")
+    return OPERATOR_TARGETS[function], phase, values
+
+
+def _operator_semantics(reference, node):
+    required = []
+    if reference == KERNEL:
+        required = ["self._spec = spec", "self._services = services", "self._adapter = resolve_operator_adapter(spec)",
+                    "instance = bind(_resolve_instance(self._spec, self._services, declaration=declaration))",
+                    "borrowed = None if key is None else self._instance_pool.borrow(key)",
+                    "borrowed.rebind_work(self._services, lambda target: bind(target, rebind=True), deadline=deadline)",
+                    "self._install_instance(slot, instance)", "self._require_started()"]
+    elif reference == WORKER + "DataflowWorkerExecutor":
+        required = ["self._kernel_specs = {occ: node.kernel for occ, node in node_specs.items()}",
+                    "self._instance_services = self._services = self._services.with_source_snapshots(snapshots)",
+                    "self._prepare_factories(assignment, graph, physical)",
+                    "self._finite_services = _KernelServices(self._services, self._check_finite_stop)",
+                    "services, finite = self._services, self._finite_services"]
+        tests = {ast.unparse(n.test) for n in ast.walk(node) if isinstance(n, ast.If)}
+        if not {"physical.plan_id != assignment.plan_id", "physical.plan_revision != assignment.plan_revision",
+                "set(programs) != set(pin['programs']).intersection(owned)"} <= tests:
+            raise ValueError("kernel provenance lost sealed plan/revision/program membership")
+    elif reference == "demiflow.execution.kernels.operator:_resolve_instance":
+        required = ["program = services.programs.get(key)", "declaration = program.value if declaration is None else declaration"]
+    elif reference == "demiflow.execution.kernels.operator:OperatorInstancePool":
+        required = ["self._idle.remove(key)", "return self._owned[key]", "instance.close(deadline=deadline)",
+                    "del self._owned[key]"]
+        if not _contains(node, "if key not in self._idle:\n if key in self._owned:\n  raise _err('FENCED', 'Resident operator slot still owns an earlier work')\n return None"):
+            raise ValueError("borrowed instance lost its original drained ownership gate")
+    elif reference.endswith(":describe_operator"):
+        guards = {ast.unparse(n.test) for n in ast.walk(node) if isinstance(n, ast.If)}
+        if not {"describe_value is not describe", "bounds is None", "projection != 'execution'"} <= guards:
+            raise ValueError("passive declaration lost closed projection/identity callback/bounds gates")
+    if any(not _contains(node, source) for source in required):
+        raise ValueError("original sealed/instance/invocation producer chain differs: " + reference)
+
+
 def observe(certificates, meta, owner, fail):
     """Streaming: retain hashes and finite facts, never another module AST."""
     for cert in certificates:
@@ -297,6 +470,8 @@ def observe(certificates, meta, owner, fail):
                     _work_semantics(reference, node)
                 elif cert["kind"] == "sealed_loader_v1":
                     _loader_semantics(reference, node)
+                elif cert["kind"] == "operator_lifecycle_v1":
+                    _operator_semantics(reference, node)
                 else:
                     _driver_semantics(reference, node)
                 cert["observed"].add(reference)
@@ -325,13 +500,20 @@ def observe(certificates, meta, owner, fail):
                 if cert["kind"] == "driver_bind_v1":
                     permitted = {(DRIVER + "DataflowExecution.prepare", ast.unparse(ast.parse(expr, mode="eval").body), cap, "bind")
                                  for expr, cap in DRIVER_FACTS.values()}
+                target = None
+                if cert["kind"] == "operator_lifecycle_v1":
+                    target, phase, arguments = operator_arguments(caller, node)
+                    permitted = {(caller, ast.unparse(value), OPERATOR_CAPS.get(name, "literal"), phase)
+                                 for name, value, path in arguments if list(path) == fact["path"]}
                 if (caller, ast.unparse(expression), fact["capability"], fact["phase"]) not in permitted:
                     raise ValueError("not an original work-service consumer")
                 actual_owner = owner(caller, meta["path"])
-                required_owner = "03" if cert["kind"] == "driver_bind_v1" else "09"
+                required_owner = ("03" if cert["kind"] == "driver_bind_v1" else
+                                  "04" if caller.startswith("demiflow.planning.") else
+                                  "06" if caller.startswith("demiflow.execution.seal.") else "09")
                 if not actual_owner or actual_owner.get("phase") != fact["phase"] or actual_owner["module_id"] != required_owner:
                     raise ValueError("actual protected consumer phase/owner changed")
-                cert["facts_by_site"][(caller, expression.lineno, expression.col_offset, digest(expression))] = fact["capability"]
+                cert["facts_by_site"][(caller, expression.lineno, expression.col_offset, digest(expression))] = (fact["capability"], target)
                 cert["observed_facts"] += 1
         except (ValueError, TypeError, KeyError, AttributeError, IndexError) as exc:
             cert["failed"] = True
@@ -345,15 +527,25 @@ def finish(certificates, fail):
             cert["failed"] = True
             fail(cert["kind"], "incomplete original source or consumer chain")
         cert["valid"] = not cert["failed"]
+    for cert in certificates:
+        if cert["kind"] == "operator_lifecycle_v1":
+            required = {"worker_work_v1", "sealed_loader_v1"}
+            if required - {c["kind"] for c in certificates if c.get("valid")}:
+                cert["valid"] = False
+                fail(cert["kind"], "operator facts require the original authenticated work and sealed loader chains")
 
 
-def source_fact(certificates, caller, expression):
+def source_fact(certificates, caller, expression, target=None):
     if not isinstance(expression, ast.AST) or not hasattr(expression, "lineno"):
         return None
     key = (caller, expression.lineno, expression.col_offset, digest(expression))
     for cert in certificates:
         if cert.get("valid") and key in cert["facts_by_site"]:
-            name = cert["facts_by_site"][key]
+            name, exact_target = cert["facts_by_site"][key]
+            if exact_target is not None and target != exact_target:
+                continue
+            if name == "original_state_callback":
+                return {"kind": "callback", "result": {"kind": "capability", "name": "original_operator_state_binding"}}
             return {"kind": "literal"} if name == "literal" else {"kind": "capability", "name": name}
     return None
 
@@ -374,6 +566,9 @@ def check_consumer(certificates, caller, target, fail):
     for cert in certificates:
         roots = {"worker_work_v1": {HOST, KERNEL, RUNTIME + "make_runtime_services", WORKER + "DataflowWorkerExecutor"},
                  "driver_bind_v1": {BINDER},
+                 "operator_lifecycle_v1": {"demiflow.execution.kernels.operator:_resolve_instance",
+                    "demiflow.execution.kernels.operator:OperatorInstancePool",
+                    "demiflow.execution.kernels.async_instance:AsyncInstance"},
                  "sealed_loader_v1": {PICKLE + "load_payload", PICKLE + "load_private_payload"}}[cert["kind"]]
         if target in roots and (caller, target) not in cert["seen_consumers"]:
             cert["failed"] = True
@@ -385,9 +580,18 @@ def parse_optional(value):
     """The base wheel may contain a finite dormant RayCore source closure."""
     if value is None:
         return None
+    if type(value) is list:
+        if not 1 <= len(value) <= 2:
+            raise ValueError("finite independent optional closures required")
+        result = [parse_optional(item) for item in value]
+        if any(type(item) is not dict for item in result) or len({item["feature"] for item in result}) != len(result):
+            raise ValueError("optional closures cannot repeat or borrow a feature")
+        return result
     _fields(value, ("feature", "members", "activations"))
-    if value["feature"] != "ray-core" or type(value["members"]) is not dict or not 0 < len(value["members"]) <= 128:
-        raise ValueError("only a bounded explicit RayCore source closure is supported")
+    if value["feature"] not in {"ray-core", "ray-jobs"} or type(value["members"]) is not dict or not 0 < len(value["members"]) <= 128:
+        raise ValueError("only independent bounded RayCore/Jobs source closures are supported")
+    if value["feature"] == "ray-jobs" and set(value["members"]) != {"demiflow.execution.hosts.ray:RayPipelineBackend"}:
+        raise ValueError("Jobs is only the original08 Pipeline submission transport")
     if type(value["activations"]) is not list or len(value["activations"]) > 256:
         raise ValueError("optional source closure requires finite activation sites")
     for pin in value["members"].values():
@@ -403,6 +607,8 @@ def parse_optional(value):
 
 
 def in_closure(closure, reference):
+    if isinstance(closure, list):
+        return any(in_closure(item, reference) for item in closure)
     if not closure:
         return False
     module, _, name = reference.partition(":")
@@ -411,6 +617,10 @@ def in_closure(closure, reference):
 
 
 def observe_optional(closure, meta, owner, fail):
+    if isinstance(closure, list):
+        for item in closure:
+            observe_optional(item, meta, owner, fail)
+        return
     if closure is None:
         return
     try:
@@ -433,9 +643,10 @@ def observe_optional(closure, meta, owner, fail):
                     or digest(node) != activation["ast_sha256"]):
                 raise ValueError("only the original 08 selector may activate RayCore")
             guard = locate(node, activation["guard_path"])
-            positive = isinstance(guard, ast.If) and ast.unparse(guard.test) in {
-                    "policy.provider == 'ray_core'", "host.provider == 'ray_core'", "provider == 'ray_core'", "self._ray_host"}
-            negative_exit = (isinstance(guard, ast.If) and ast.unparse(guard.test) == "not self._ray_host"
+            guards = ({"target.backend == 'ray'"} if closure["feature"] == "ray-jobs" else
+                      {"policy.provider == 'ray_core'", "host.provider == 'ray_core'", "provider == 'ray_core'", "self._ray_host"})
+            positive = isinstance(guard, ast.If) and ast.unparse(guard.test) in guards
+            negative_exit = (closure["feature"] == "ray-core" and isinstance(guard, ast.If) and ast.unparse(guard.test) == "not self._ray_host"
                     and len(activation["guard_path"]) == 2 and activation["guard_path"][0] == "body"
                     and len(guard.body) == 1 and isinstance(guard.body[0], (ast.Raise, ast.Return)) and not guard.orelse)
             if not positive and not negative_exit:
@@ -451,6 +662,10 @@ def observe_optional(closure, meta, owner, fail):
 
 
 def finish_optional(closure, fail):
+    if isinstance(closure, list):
+        for item in closure:
+            finish_optional(item, fail)
+        return
     if closure is None:
         return
     if closure["observed"] != set(closure["members"]) or sum(map(len, closure["sites"].values())) != len(closure["activations"]):
@@ -459,12 +674,25 @@ def finish_optional(closure, fail):
     closure["valid"] = not closure["failed"]
 
 
-def dormant(closure, caller, target, line):
+def optional_entry(closure, feature, caller, target):
+    if isinstance(closure, list):
+        return any(optional_entry(item, feature, caller, target) for item in closure)
+    return bool(closure and closure.get("valid") and closure["feature"] == feature
+                and (in_closure(closure, caller) or (caller, target) in closure["sites"]))
+
+
+def dormant(closure, caller, target, line, feature=None):
+    if isinstance(closure, list):
+        return any(dormant(item, caller, target, line, feature) for item in closure)
+    if feature is not None and closure and closure["feature"] != feature:
+        return False
     return bool(closure and closure.get("valid") and (in_closure(closure, caller) or
                 any(start <= line <= end for start, end in closure["sites"].get((caller, target), ()))))
 
 
 def optional_incoming(closure, caller, target, line):
+    if isinstance(closure, list):
+        return all(optional_incoming(item, caller, target, line) for item in closure)
     if not closure or not closure.get("valid") or not in_closure(closure, target):
         return True
     return dormant(closure, caller, target, line)

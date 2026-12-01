@@ -46,7 +46,7 @@ _MAX_EVIDENCE_ITEMS = 128
 _PHASES = {"declare", "assemble", "bind", "invoke", "finish", "snapshot", "restore", "detach", "target"}
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 _EXTERNAL_REFERENCE = re.compile(r"(?:ray|datafusion)(?:\.[A-Za-z_][A-Za-z_0-9]*)*(?::[A-Za-z_][A-Za-z_0-9.]*)?\Z")
-_OPTIONAL_FEATURES = {"ray-core", "workbench-sql"}
+_OPTIONAL_FEATURES = {"ray-core", "ray-jobs", "workbench-sql"}
 # Separate syntax retention from evidence/edge rows. Source is parsed one module
 # at a time; only exact policy proof targets survive the indexing pass.
 _MAX_SOURCE_NODES = 4 * 1024**2
@@ -272,9 +272,17 @@ def _protected_policy(repository, commit, budget, record):
     fields = ("schema", "owners", "definitions", "allowed_edges", "identity_fields", "identity_symbols",
                      "authority_fields", "operator_calls", "narrow_ports", "ports", "capabilities",
                      "build_profile", "optional_imports")
-    _fields(policy, (*fields, *(key for key in ("application_interfaces", "production", "optional_closure") if key in policy)),
+    _fields(policy, (*fields, *(key for key in ("application_interfaces", "application_catalog", "production", "optional_closure") if key in policy)),
             "Protected static policy has unexpected fields")
     application = _bounded_entries(policy.get("application_interfaces", []), (_REFERENCE, _DEFINITION))
+    catalog = policy.get("application_catalog")
+    if catalog is not None:
+        _fields(catalog, ("module_sha256", "modules"), "Exact published catalog required")
+        if (type(catalog["module_sha256"]) is not str or not _DIGEST.fullmatch(catalog["module_sha256"])
+                or type(catalog["modules"]) is not list or len(catalog["modules"]) > 64
+                or any(type(name) is not str or not _REFERENCE.fullmatch(name) or ":" in name for name in catalog["modules"])
+                or len(set(catalog["modules"])) != len(catalog["modules"])):
+            _policy_error("Invalid finite public catalog")
     try:
         certificates = production.parse(policy.get("production"))
         optional_closure = production.parse_optional(policy.get("optional_closure"))
@@ -302,7 +310,7 @@ def _protected_policy(repository, commit, budget, record):
     edges = _bounded_entries(policy["allowed_edges"], (_DEFINITION, _REFERENCE), maximum=budget.limits.rows)
     return {"owners": owners, "definitions": definitions, "edges": edges, "application": application,
             "certificates": certificates,
-            "optional_closure": optional_closure,
+            "optional_closure": optional_closure, "application_catalog": catalog,
             "ports": ports, "capabilities": capabilities, "calls": [], "approved_calls": set(),
             "approved_imports": set(), "port_callers": {caller for caller, _ in ports},
             "profile": profile, "optional": optional, "dynamic_calls": [], "alias_calls": [],
@@ -638,6 +646,71 @@ def _member_names(expr, scope, budget, *, sequence=False, depth=0):
     return None
 
 
+@dataclass(frozen=True)
+class _TypeOnly:
+    reference: str
+
+
+def _static_types(tree):
+    """Separate nonexecuting type syntax from runtime bindings, fail closed.
+
+    Only an unshadowed original typing.TYPE_CHECKING binding makes its positive
+    arm inactive. Future annotations are syntax, never capability producers.
+    The original runtime body and the guard's else arm remain scanned.
+    """
+    imports = defaultdict(list)
+    stores = set()
+    future = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                imports[alias.asname or alias.name].append((node.module, alias.name, node.level))
+            if node in tree.body and node.module == "__future__":
+                future |= any(a.name == "annotations" for a in node.names)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                imports[alias.asname or alias.name.split(".")[0]].append((alias.name, "", 0))
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            stores.add(node.id)
+        elif isinstance(node, ast.arg):
+            stores.add(node.arg)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            stores.add(node.name)
+    names = {name for name, values in imports.items() if name not in stores
+             and values == [("typing", "TYPE_CHECKING", 0)]}
+    modules = {name for name, values in imports.items() if name not in stores
+               and values == [("typing", "", 0)]}
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id in {"globals", "locals", "exec", "eval"}):
+            names.clear()
+            modules.clear()
+            break
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)) and isinstance(node.value, ast.Name):
+            modules.discard(node.value.id)
+        if isinstance(node, ast.Call):
+            escaped = {part.id for arg in (*node.args, *(kw.value for kw in node.keywords))
+                       for part in ast.walk(arg) if isinstance(part, ast.Name)}
+            modules -= escaped
+    def mark(node):
+        for child in ast.walk(node):
+            child._gate_type_only = True
+    for node in ast.walk(tree):
+        if isinstance(node, ast.If) and (
+                isinstance(node.test, ast.Name) and node.test.id in names or
+                isinstance(node.test, ast.Attribute) and node.test.attr == "TYPE_CHECKING"
+                and isinstance(node.test.value, ast.Name) and node.test.value.id in modules):
+            for child in node.body:
+                mark(child)
+        if future:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.returns:
+                mark(node.returns)
+            elif isinstance(node, ast.arg) and node.annotation:
+                mark(node.annotation)
+            elif isinstance(node, ast.AnnAssign):
+                mark(node.annotation)
+
+
 def _definition_forms(tree, budget):
     """Name real descriptors and typing stubs without last-definition wins.
 
@@ -647,8 +720,20 @@ def _definition_forms(tree, budget):
     if getattr(tree, "_gate_forms", False):
         return
     tree._gate_forms = True
+    _static_types(tree)
     candidates = []
     for holder in ast.walk(tree):
+        if isinstance(holder, ast.If):
+            left = {n.name: n for n in holder.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+            right = {n.name: n for n in holder.orelse if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+            for name in left.keys() & right.keys():
+                # Both bodies remain scanned and both possible bindings remain
+                # in Scope. This names syntax; it does not select a runtime arm.
+                if sum(getattr(n, "name", None) == name for n in holder.body) != 1 or sum(
+                        getattr(n, "name", None) == name for n in holder.orelse) != 1:
+                    continue
+                for node in (left[name], right[name]):
+                    node._gate_name = name + f".__branch_{node.lineno}_{node.col_offset}"
         if isinstance(holder, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
             groups = defaultdict(list)
             for node in holder.body:
@@ -657,6 +742,19 @@ def _definition_forms(tree, budget):
             repeated = {name: nodes for name, nodes in groups.items() if len(nodes) > 1}
             if repeated:
                 candidates.append((holder, repeated))
+            if isinstance(holder, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                conditional = defaultdict(list)
+                pending = [(n, False) for n in holder.body]
+                while pending:
+                    child, guarded = pending.pop()
+                    if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        conditional[child.name].append((child, guarded))
+                    elif not isinstance(child, (ast.ClassDef, ast.Lambda)):
+                        pending.extend((n, guarded or isinstance(child, ast.If)) for n in ast.iter_child_nodes(child))
+                for name, entries in conditional.items():
+                    if len(entries) > 1 and all(guarded for _, guarded in entries):
+                        for node, _ in entries:
+                            node._gate_name = name + f".__branch_{node.lineno}_{node.col_offset}"
     if not candidates:
         return
     overloads = {alias.asname or alias.name for node in tree.body
@@ -698,6 +796,15 @@ def _scopes(tree, package, modules, budget, *, module):
     while remaining:
         node, scope = remaining.pop()
         budget.check()
+        if getattr(node, "_gate_type_only", False):
+            # Preserve a denial marker: a later runtime use must not inherit
+            # the type import's target or disappear as an unknown local name.
+            for child in ast.walk(node):
+                if isinstance(child, ast.ImportFrom):
+                    origin = diag.relative_name(child.module, child.level, package)
+                    for alias in child.names:
+                        scope.bindings[alias.asname or alias.name].append(_TypeOnly(origin + ":" + alias.name))
+            continue
         scope.nodes.append(node)
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -759,12 +866,15 @@ def _index_definitions(tree, module, budget, ambiguous=None):
     while pending:
         node, parent = pending.pop()
         budget.check()
+        if getattr(node, "_gate_type_only", False):
+            continue
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
             name = getattr(node, "_gate_name", getattr(node, "name", f"<lambda@{node.lineno}:{node.col_offset}>"))
             qualified = ".".join(filter(None, (parent, name)))
             if not isinstance(node, ast.ClassDef):
                 function_scopes.add(qualified)
-            if qualified in result:
+            if (qualified in result and not result[qualified].get("reset_none")
+                    and not (parent in function_scopes and result[qualified]["kind"] == "value")):
                 if ambiguous is None:
                     raise diag.DiagnosticError("static_definition", "Ambiguous definition: " + module + ":" + qualified)
                 ambiguous.add(qualified)
@@ -781,11 +891,14 @@ def _index_definitions(tree, module, budget, ambiguous=None):
                     if isinstance(part, ast.Name) and isinstance(part.ctx, ast.Store):
                         qualified = ".".join(filter(None, (parent, part.id)))
                         previous = result.get(qualified)
+                        reset_none = isinstance(node.value, ast.Constant) and node.value.value is None
+                        if previous and previous["kind"] != "value" and (reset_none or parent in function_scopes):
+                            continue  # Definition identity survives clearing a closure cell.
                         if previous and previous["kind"] != "value":
                             if ambiguous is None:
                                 raise diag.DiagnosticError("static_definition", "Shadowed definition: " + module + ":" + qualified)
                             ambiguous.add(qualified)
-                        result[qualified] = {"kind": "value", "line": part.lineno}
+                        result[qualified] = {"kind": "value", "line": part.lineno, "reset_none": reset_none}
         pending.extend((child, parent) for child in ast.iter_child_nodes(node))
         budget.admit("rows", len(result))
     # Function locals are lexical bindings, not resolvable module attributes.
@@ -936,8 +1049,10 @@ def _external_kind(reference):
     name = reference.replace(":", ".")
     if name == "ray" or name.startswith("ray."):
         if any(name == prefix or name.startswith(prefix + ".") for prefix in
-               ("ray.data", "ray.util.queue", "ray.job_submission", "ray.dashboard", "ray.job_config")):
+               ("ray.data", "ray.util.queue", "ray.dashboard", "ray.job_config")):
             return "forbidden-ray-execution"
+        if name == "ray.job_submission" or name.startswith("ray.job_submission."):
+            return "ray-jobs"
         return "ray-core"
     if name == "datafusion" or name.startswith("datafusion."):
         return "workbench-sql"
@@ -950,6 +1065,9 @@ def _optional_owner(caller, path, owner, feature):
     if feature == "ray-core":
         return owner["module_id"] == "08" and (path == "demiflow/resources/ray.py" or
             path.startswith(("demiflow/execution/hosts/", "demiflow/execution/host/")))
+    if feature == "ray-jobs":
+        return (owner["module_id"] == "08" and path == "demiflow/execution/hosts/ray.py"
+                and caller == "demiflow.execution.hosts.ray:RayPipelineBackend._run_impl")
     return (feature == "workbench-sql" and path == "demiflow/workbench/analysis/query.py"
             and caller == "demiflow.workbench.analysis.query:_execute")
 
@@ -971,8 +1089,7 @@ def _validate_optional_proofs(modules, exports, policy, findings, budget):
                 raise _Unproved("optional entry is an alias")
             feature = _external_kind(target)
             closure = policy.get("optional_closure")
-            dormant_entry = bool(feature == "ray-core" and closure and closure.get("valid") and (
-                production.in_closure(closure, caller) or (caller, target) in closure["sites"]))
+            dormant_entry = production.optional_entry(closure, feature, caller, target)
             if (feature != proof["feature"] or feature not in policy["profile"] and not dormant_entry
                     or not _optional_owner(caller, meta["path"], _ownership(caller, meta["path"], policy), feature)):
                 raise _Unproved("optional feature, exact adapter owner or opt-in profile differs")
@@ -992,7 +1109,8 @@ def _check_external(source, line, target, caller, policy, findings, chain):
     origin = _ownership(caller, source, policy)
     if feature == "workbench-sql":
         policy["sql_entries"].add(caller)
-    dormant_entry = feature == "ray-core" and production.dormant(policy.get("optional_closure"), caller, target.text, line)
+    dormant_entry = feature in {"ray-core", "ray-jobs"} and production.dormant(
+        policy.get("optional_closure"), caller, target.text, line, feature)
     if (feature not in policy["profile"] and not dormant_entry or not _optional_owner(caller, source, origin, feature)
             or proof is None or not proof["valid"]):
         findings.add("external_execution_dependency", source, line, target.text,
@@ -1244,6 +1362,18 @@ def _index_module(meta, tree, modules, budget, exports, findings, load_literal):
                     isinstance(decorator, ast.Name) and scope.lookup(decorator.id)[1] == [Ref("dataclasses", "dataclass")]
                     for decorator in node.decorator_list)
     meta["package"] = package
+    meta["type_only_lines"] = {n.lineno for n in ast.walk(tree)
+                               if getattr(n, "_gate_type_only", False) and isinstance(n, (ast.Import, ast.ImportFrom))}
+    if module == "demiflow.forge.platform":
+        values = [n.value for n in tree.body if isinstance(n, ast.Assign)
+                  and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)
+                  and n.targets[0].id == "PUBLIC_MODULES"]
+        try:
+            names = ast.literal_eval(values[0]) if len(values) == 1 else None
+            meta["public_catalog"] = list(names) if type(names) is tuple and all(type(n) is str for n in names) else None
+            meta["public_catalog_lines"] = {n.lineno for n in ast.walk(values[0]) if isinstance(n, ast.Constant)} if len(values) == 1 else set()
+        except (ValueError, TypeError):
+            meta["public_catalog"] = None
     meta["import_lines"] = {node.lineno for scope in scopes for node in scope.nodes
                             if isinstance(node, (ast.Import, ast.ImportFrom))}
     meta["callers"] = {}
@@ -1280,6 +1410,11 @@ def _collect_module(meta, tree, modules, budget, rows, exports, uses, behavior, 
     for scope in scopes:
         for node in scope.nodes:
             budget.check()
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                _, bindings = scope.lookup(node.id)
+                if any(isinstance(value, _TypeOnly) for value in bindings):
+                    findings.add("type_only_runtime_reference", path, node.lineno, node.id,
+                                 "a static type import cannot provide a runtime value", caller=scope.definition)
             if isinstance(node, ast.Import):
                 uses.extend((path, node.lineno, Ref(alias.name), scope.definition, None)
                             for alias in node.names if not _internal(alias.name))
@@ -1365,13 +1500,23 @@ def _validate_policy_definitions(modules, exports, policy, findings, budget):
     for key in ("identity_symbols", "operator_calls", "narrow_ports"):
         policy[key] = {resolved(reference) for reference in sorted(policy[key])}
     policy["valid_application"] = set()
+    public_modules = {"demiflow", "demiflow.data", "demiflow.pipeline", "demiflow.objects",
+                      "demiflow.errors", "demiflow.agent", "demiflow.operator_llm", "demiflow.execution"}
+    catalog = policy.get("application_catalog")
+    if catalog is not None:
+        meta = modules.get("demiflow.forge.platform", {})
+        if meta.get("source_sha256") != catalog["module_sha256"] or meta.get("public_catalog") != catalog["modules"]:
+            findings.add("invalid_application_catalog", POLICY_PATH, 1, "PUBLIC_MODULES",
+                         "exact original published catalog and complete module pin")
+        else:
+            public_modules.update(catalog["modules"])
+            policy["valid_catalog"] = True
     for public, original in policy.get("application", ()):
         mod, _, name = public.partition(":")
         meta = modules.get(mod)
         # Published facades or individually declared public SDK definitions;
         # a private engine module is not made public by writing it in policy.
-        public_module = mod in {"demiflow", "demiflow.data", "demiflow.pipeline", "demiflow.objects",
-                               "demiflow.errors", "demiflow.agent", "demiflow.operator_llm", "demiflow.execution"}
+        public_module = mod in public_modules
         public_name = bool(name) and all(part and not part.startswith("_") for part in name.split("."))
         if (not meta or not public_module or not public_name or resolved(public) != original
                 or not declared(original)):
@@ -1477,6 +1622,7 @@ class _ArgumentProof:
         self.modules, self.exports, self.policy, self.budget = modules, exports, policy, budget
         self.steps = 0
         self.stable = set()
+        self.active_target = None
 
     def admit(self, depth):
         self.steps += 1
@@ -1540,7 +1686,7 @@ class _ArgumentProof:
 
     def match(self, expr, expected, scope, before, depth=0):
         self.admit(depth)
-        fact = production.source_fact(self.policy.get("certificates", ()), scope.definition, expr)
+        fact = production.source_fact(self.policy.get("certificates", ()), scope.definition, expr, self.active_target)
         if fact is not None:
             if fact != expected:
                 raise _Unproved("actual lifecycle source has a different capability")
@@ -1579,7 +1725,7 @@ class _ArgumentProof:
 
     def origin(self, expr, scope, before, depth):
         self.admit(depth)
-        fact = production.source_fact(self.policy.get("certificates", ()), scope.definition, expr)
+        fact = production.source_fact(self.policy.get("certificates", ()), scope.definition, expr, self.active_target)
         if fact is not None:
             return fact
         if isinstance(expr, ast.Name):
@@ -1672,6 +1818,14 @@ class _ArgumentProof:
         self.match(body, result, closure, before, depth + 1)
 
     def call(self, call, scope, target, proof, depth=0):
+        previous = self.active_target
+        self.active_target = target
+        try:
+            return self._call(call, scope, target, proof, depth)
+        finally:
+            self.active_target = previous
+
+    def _call(self, call, scope, target, proof, depth=0):
         self.admit(depth)
         meta, definition = _function(target, self.modules)
         positional, keyword, defaults = _signature(definition)
@@ -1952,8 +2106,8 @@ def _scan(repository, fixed, policy, findings, budget):
             _check_dynamic(modules, exports, policy, uses, findings, budget)
             for category in ("static", "literal_dynamic", "symbols", "unresolved_dynamic"):
                 for row in rows[category]:
-                    # A guard spelled TYPE_CHECKING can be rebound by candidate source.
-                    # Scan these declared dependencies conservatively as well.
+                    if row["line"] in meta["type_only_lines"] and category == "static":
+                        continue
                     if category == "unresolved_dynamic":
                         if (row['path'], row['line']) in proved_lazy:
                             continue
@@ -1961,6 +2115,10 @@ def _scan(repository, fixed, policy, findings, budget):
                                      "literal runtime import with a resolvable identity")
                     else:
                         if category == "symbols":
+                            if (module == "demiflow.forge.platform" and policy.get("valid_catalog")
+                                    and row["line"] in meta.get("public_catalog_lines", ())
+                                    and row["raw"] in meta["public_catalog"]):
+                                continue  # Published metadata does not execute the listed modules.
                             name, separator, symbol = row["raw"].partition(":")
                             # A plain dotted data identifier (for example a wire schema)
                             # is not a code reference. Explicit module:symbol values
