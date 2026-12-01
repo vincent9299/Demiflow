@@ -41,6 +41,10 @@ def test_durable_consumed_ACK_cold_continues_beyond_two_windows(tmp_path, monkey
                 frontier = image.chunk_frontiers[policy.domain_id]
                 if frontier.next_chunk_ordinal >= policy.max_pending_chunks and ex._capture_round is None:
                     break
+            # Reading the final row does not itself exhaust the original
+            # publication cursor; observe its real empty read before the ACK.
+            rows = ex._terminal.read(max_records=1, deadline_ms=1)
+            assert not rows
         assert frontier.next_chunk_ordinal >= policy.max_pending_chunks
         first_commit = image.commit_id
         births = {endpoint._boot_id for endpoint in ex._endpoints.values()}
