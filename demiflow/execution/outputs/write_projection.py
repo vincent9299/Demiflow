@@ -9,6 +9,18 @@ from demiflow.execution.contracts.recovery_contract import document
 from demiflow.execution.contracts.record_selection import MEDIA, BITS_MEDIA, descriptor, selection_roots
 
 
+def write_passthrough_schema(schema, field):
+    """Preserve declared input structure and its optional confirmed reference."""
+    if schema is None or field is None:
+        return schema
+    if field in schema.names:
+        raise DataflowError('INVALID_CONTRACT', 'Write output_ref would overwrite an original input field')
+    import pyarrow as pa
+    return schema.append(pa.field(field, pa.struct([
+        pa.field('uri', pa.string()), pa.field('version', pa.int64()),
+    ])))
+
+
 def choose_record(record, *, spec, instance, services):
     field = spec.configuration.get('output_ref')
     if instance is None and field is None:
@@ -45,7 +57,6 @@ def project_record(record, *, selected, reference, spec, services, schemas):
     field = spec.configuration.get('output_ref')
     if field is None:
         return record
-    from demiflow.execution.compiler_support.dataflow_schema import write_passthrough_schema
     schema = write_passthrough_schema(schemas.read(record.schema_ref), field)
     if schema is None and (not selected or reference is None):
         return record
