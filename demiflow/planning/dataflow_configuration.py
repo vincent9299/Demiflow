@@ -146,6 +146,15 @@ PREDICTION_KEYS = {key.name: key for key in (
     _key('predict_model_format', 'lowering', _text, 'model format accepted by the predictor'),
 )}
 
+def _policy_refs(value):
+    from demiflow.execution.contracts.request_shares import request_policy_ref_set
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    try:
+        return type(value) in (list, tuple) and bool(request_policy_ref_set(value))
+    except DataflowError:
+        return False
+
+
 COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     _key('control_declaration_id', 'shared', _text, 'canonical shared execution declaration bound after graph adaptation'),
     _key('node_concurrency', 'capture', lambda value: value is None or _count(value), 'run-wide node call limit'),
@@ -153,6 +162,7 @@ COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     *PREDICTION_KEYS.values(),
     _key('resource_budget', 'lowering', _mapping, 'sealed cumulative sender admission'),
     _key('request_policy_ref', 'lowering', _text, 'declared request policy of the authenticated sender occurrence'),
+    _key('request_policy_refs', 'lowering', _policy_refs, 'canonical bounded policies of one authenticated sender occurrence'),
     _key('material_output', 'lowering', _true, 'trusted adapter emits the common material sidecar'),
     _key('occurrence_id', 'capture', _text, 'the occurrence this kernel was captured as; equals the node identity'),
     _key('execution_contract', 'lowering', _mapping, 'sealed operator execution capabilities'),
@@ -209,7 +219,7 @@ COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
 STREAM_KEYS = frozenset({'streaming_map', 'concurrency', 'callable_scope', 'execution', 'queue_depth', 'catch',
                          'row_result', 'hard_timeout', 'node_concurrency', 'concurrency_group'})
 CONTROL_KEYS = frozenset({'concurrency', 'node_concurrency', 'concurrency_group', 'control_declaration_id'})
-VARIANT_KEYS = frozenset({'resource_budget', 'request_policy_ref'})
+VARIANT_KEYS = frozenset({'resource_budget', 'request_policy_ref', 'request_policy_refs'})
 GRAPH_MARKS = frozenset({'graph_route', 'graph_reader', 'graph_observe', 'graph_private_tag', 'graph_literal_prefix'})
 SHARED_KEYS = frozenset({'actor_binding_version', 'actor_recovery_rows', 'shared_actor', 'shared_auxiliary_state'})
 
@@ -306,7 +316,7 @@ def _admitted(node) -> frozenset | None:
     common = {'occurrence_id', 'program', 'codec_min_bytes', 'call_input_min_bytes', 'call_output_min_bytes'} | GRAPH_MARKS | SHARED_KEYS
     common |= contract
     if kind in MODEL_KEYS:
-        return MODEL_KEYS[kind] | common | CONTROL_KEYS
+        return MODEL_KEYS[kind] | common | CONTROL_KEYS | {'request_policy_ref', 'request_policy_refs'}
     declared = declared_fields(kind)
     if declared is None:
         return None

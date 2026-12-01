@@ -854,9 +854,9 @@ def load_worker_programs(assignment: WorkerAssignment, *, store: RunArtifactStor
     for node in graph.nodes:
         if node.occurrence_id not in owned:
             continue
-        if 'request_policy_ref' in node.kernel.configuration:
-            from demiflow.execution.contracts.request_shares import sealed_request_policy_ref
-            programs.request_policy_refs[node.occurrence_id] = sealed_request_policy_ref(node)
+        from demiflow.execution.contracts.request_shares import sealed_request_policy_set
+        if refs := sealed_request_policy_set(node):
+            programs.request_policy_refs[node.occurrence_id] = refs
         if node.program_ref is None:
             continue
         programs[node.occurrence_id] = verify_dataflow_program(

@@ -50,7 +50,7 @@ _MAX_SERVICE_WORKERS = 4
 class _WorkerRequestScope:
     binding: RequestSenderBinding
     plan_revision: int
-    policy_refs: Mapping[str, str]
+    policy_refs: Mapping[str, tuple[str, ...]]
     provider_uid: str
 
 
@@ -457,15 +457,18 @@ class DriverJournalService:
 
     def bind_worker_request_scope(self, lease, *, scope_id, plan_revision, policy_refs, work_id, assignment_epoch):
         """Bind sealed policies to the registered logical work before dispatch."""
-        from demiflow.execution.contracts.request_shares import RequestSenderBinding, worker_request_sender_id
+        from demiflow.execution.contracts.request_shares import (
+            RequestSenderBinding, worker_request_sender_id, request_policy_ref_set,
+        )
 
+        policy_refs = {occ: request_policy_ref_set(refs) for occ, refs in policy_refs.items()}
         self._check_grant()
         run = self._action.context
         owner = (lease.allocation_id, lease.boot_id)
         sender = worker_request_sender_id(run_id=run.ref.run_id, quota_epoch=run.attempt,
                                            scope_id=scope_id, allocation_id=owner[0], boot_id=owner[1])
         binding = RequestSenderBinding(run.ref.run_id, run.attempt, run.fence, self._action.action_id,
-                                       sender, owner, tuple(sorted(set(policy_refs.values()))),
+                                       sender, owner, tuple(sorted({ref for refs in policy_refs.values() for ref in refs})),
                                        work_id=work_id, assignment_epoch=assignment_epoch, scope_id=scope_id)
         # Local process observations carry the immutable provider identity.
         # Its already-confirmed K3 registration binds that identity to the
@@ -520,7 +523,7 @@ class DriverJournalService:
             binding = scope.binding
             admit = type(command) is RequestShareRequest
             if admit:
-                if scope.policy_refs.get(occurrence) != command.identity.policy_ref:
+                if command.identity.policy_ref not in scope.policy_refs.get(occurrence, ()):
                     raise DataflowError('FENCED', 'Worker request policy differs from its sealed occurrence')
                 self._check_model_admission()
             elif (event.work_id, event.assignment_epoch) != (binding.work_id, binding.assignment_epoch):

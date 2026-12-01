@@ -804,7 +804,9 @@ class WorkerJournalClient:
         with self._lock:
             if self._request_policy_refs is not None:
                 raise DataflowError('FENCED', 'Worker request policy binding cannot be replaced')
-            self._sealed_request_policy_refs = dict(policies)
+            from demiflow.execution.contracts.request_shares import request_policy_ref_set
+            self._sealed_request_policy_refs = {occ: request_policy_ref_set(refs)
+                                               for occ, refs in policies.items()}
             self._request_share_control = threading.Lock()
 
     def execution_control(self, kind, command, *, occurrence_id=None):
@@ -912,7 +914,7 @@ class WorkerJournalClient:
         with root._lock:
             if self._work_binding is None or self._work_binding != root._active_work:
                 raise DataflowError('FENCED', 'Request share acquisition needs the current Worker work')
-            if self._request_policy_refs is None or self._request_policy_refs.get(occurrence_id) != policy_ref:
+            if self._request_policy_refs is None or policy_ref not in self._request_policy_refs.get(occurrence_id, ()):
                 raise DataflowError('FENCED', 'Worker request policy differs from its sealed occurrence')
             self.check_lease()
 

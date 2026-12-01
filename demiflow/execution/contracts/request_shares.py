@@ -675,16 +675,34 @@ def decode_request_bindings(payload, *, bounds):
     return bindings
 
 
+def request_policy_ref_set(value):
+    """Freeze up to 32 explicit policy names for one authenticated occurrence.
+
+    A single reference retains its original spelling. Multiple references must
+    be unique and sorted; no run-global policy is inferred or automatically added.
+    """
+    refs = _tuple((value,) if type(value) is str else value, _identifier)
+    if not refs or len(refs) > 32 or refs != tuple(sorted(refs)):
+        raise _invalid('Request policy references must be a canonical nonempty set of at most 32')
+    return refs
+
+
+def sealed_request_policy_set(node):
+    """Read the same bounded allowance from one verified kernel declaration."""
+    configuration = node.kernel.configuration
+    single, many = ('request_policy_ref' in configuration, 'request_policy_refs' in configuration)
+    if single and many:
+        raise _invalid('An occurrence cannot declare both single and multiple request policy references')
+    if not single and not many:
+        return ()
+    return request_policy_ref_set(configuration['request_policy_ref' if single else 'request_policy_refs'])
+
+
 def sealed_request_policy_refs(graph, occurrences):
     """Read only explicit references from the caller's authenticated graph."""
     owned = frozenset(occurrences)
-    return {node.occurrence_id: sealed_request_policy_ref(node)
-            for node in graph.nodes if node.occurrence_id in owned
-            and 'request_policy_ref' in node.kernel.configuration}
-
-
-def sealed_request_policy_ref(node):
-    return _identifier(node.kernel.configuration['request_policy_ref'])
+    return {node.occurrence_id: refs for node in graph.nodes if node.occurrence_id in owned
+            if (refs := sealed_request_policy_set(node))}
 
 
 def worker_request_sender_id(*, run_id, quota_epoch, scope_id, allocation_id, boot_id):
