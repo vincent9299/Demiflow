@@ -65,6 +65,10 @@ def _material_blocker(db, root, cut_key):
         return 'Original checkpoint action has an unconfirmed commit or handoff'
     if db.execute('SELECT 1 FROM artifact_owner WHERE owner=? LIMIT 1', (root['cut_id'],)).fetchone():
         return 'Original checkpoint candidate still owns material'
+    if db.execute('SELECT 1 FROM runtime_artifact_closures h WHERE owner=? AND pending_commit_id IS NOT NULL '
+                  "AND NOT EXISTS (SELECT 1 FROM runtime_commits c WHERE c.commit_id=h.pending_commit_id AND c.status='acked') LIMIT 1",
+                  (root['cut_id'],)).fetchone():
+        return 'Original checkpoint material handoff is not confirmed'
     if db.execute("SELECT 1 FROM runtime_artifact_closures WHERE owner=? AND status!='released' LIMIT 1",
                   (root['cut_id'],)).fetchone():
         return 'Original checkpoint candidate still holds a material closure'

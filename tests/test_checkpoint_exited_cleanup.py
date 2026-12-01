@@ -9,6 +9,7 @@ from demiflow.execution.contracts.recovery_contract import RecoveryContractError
 from demiflow.execution.journal.run_journal import RunJournal
 from demiflow.execution.pipeline.local_kernel import local_execution
 from demiflow.execution.pipeline.run_context import RunContext
+from demiflow.execution.seal.sealed_plans import load_execution_plan
 from test_checkpoint_automatic_capture import LIMITS, pipeline
 from test_checkpoint_plan_storage import prepared, root_for
 
@@ -85,7 +86,7 @@ def test_interrupted_real_capture_requires_exact_physical_exit_and_retires_once(
         assert attempt() == {'retired': (), 'blocked': ()}
 
 
-@pytest.mark.parametrize('blocker', ['commit', 'staging', 'closure', 'owner', 'gc'])
+@pytest.mark.parametrize('blocker', ['commit', 'staging', 'closure', 'owner', 'gc', 'handoff'])
 def test_exited_cleanup_preserves_original_unconfirmed_material(tmp_path, blocker):
     with prepared(tmp_path, data.range(3)) as (execution, services):
         run, physical = execution._action.context, execution._physical
@@ -108,6 +109,11 @@ def test_exited_cleanup_preserves_original_unconfirmed_material(tmp_path, blocke
             # Use the actual 14 closure interface below, avoiding forged refs.
             ref = execution._store.put(iter((b'held candidate',)), max_bytes=32, media_type='application/octet-stream')
             execution._store.retain_closure(ref, owner=root['cut_id'])
+            if blocker == 'handoff':
+                execution._store.release_closure(ref, owner=root['cut_id'])
+                with run.journal.execution_guard(run.fence) as db:
+                    db.execute("UPDATE runtime_artifact_closures SET pending_commit_id='missing-commit' WHERE owner=?",
+                               (root['cut_id'],))
             sql, args, delete = None, (), None
         if sql:
             with run.journal.execution_guard(run.fence) as db:
@@ -132,5 +138,58 @@ def test_exited_cleanup_preserves_original_unconfirmed_material(tmp_path, blocke
                         db.execute("DELETE FROM runtime_dataflow_gc WHERE gc_id='unknown'")
             else:
                 execution._store.release_closure(ref, owner=root['cut_id'])
+                if blocker == 'handoff':
+                    with run.journal.execution_guard(run.fence) as db:
+                        db.execute('UPDATE runtime_artifact_closures SET pending_commit_id=NULL WHERE owner=?',
+                                   (root['cut_id'],))
         assert run.journal.cleanup_checkpoint_storage(run.fence, root['action_id'],
             physical_digest=physical.plan_id, closed_cut_ids=(root['cut_id'],))['retired'] == (root['cut_id'],)
+
+
+@pytest.mark.parametrize('closed', [False, True])
+def test_fresh_attempt_retires_actual_interrupted_capture_without_old_save_receipt(tmp_path, monkeypatch, closed):
+    register, cleanup, close = (RunJournal.register_checkpoint_capture,
+        RunJournal.cleanup_checkpoint_storage, RunJournal.close_checkpoint_storage)
+    failed, recovered = {}, []
+
+    def interrupt_second_capture(journal, fence, **kwargs):
+        register(journal, fence, **kwargs)
+        root = journal.source_binding(kwargs['cut_key'])
+        if root['attempt'] == 1 and any(f['status'] == 'acked' for f in journal.execution_commits(root['action_id'])):
+            failed.update(root=root, key=kwargs['cut_key'])
+            raise InterruptedCapture('after real first ACK, before second capture dispatch')
+
+    def hold_original_close(journal, fence, **kwargs):
+        if not closed and failed.get('key') == kwargs['cut_key']:
+            return  # Actual crash window before original close marker.
+        return close(journal, fence, **kwargs)
+
+    def observe_cleanup(journal, fence, action_id, **kwargs):
+        if kwargs.get('closed_cut_ids'):
+            return {'retired': (), 'blocked': (('original-interruption', 'injected crash'),)}
+        before = journal.storage_usage()
+        result = cleanup(journal, fence, action_id, **kwargs)
+        if result['retired']:
+            assert result['retired'] == (failed['root']['cut_id'],)
+            # Unused P transfers to the original plan; no actual bytes vanish.
+            assert journal.storage_usage() == before
+            recovered.append(result)
+        return result
+
+    monkeypatch.setattr(RunJournal, 'register_checkpoint_capture', interrupt_second_capture)
+    monkeypatch.setattr(RunJournal, 'close_checkpoint_storage', hold_original_close)
+    monkeypatch.setattr(RunJournal, 'cleanup_checkpoint_storage', observe_cleanup)
+    with pytest.raises(InterruptedCapture), RunContext.start(tmp_path / 'run', limits=LIMITS) as run, local_execution(
+            workers=1, partitions=1, worker_mode='thread'):
+        reference = run.ref
+        pipeline().take_all(max_rows=16, max_bytes=65536)
+    original = run.journal.source_binding(failed['key'])
+    assert original == failed['root']
+    # A new attempt must not reopen this old purpose for any execution write.
+    with RunContext.resume(reference) as resumed, local_execution(workers=1, partitions=1, worker_mode='thread'):
+        with pytest.raises(DataflowError, match='run owner'):
+            close(resumed.journal, resumed.fence, cut_key=failed['key'],
+                  bounds=load_execution_plan(resumed.directory, 'action-1')['physical'].bounds)
+        assert pipeline().take_all(max_rows=16, max_bytes=65536) == [{'id': i} for i in range(16)]
+        assert resumed.journal.source_binding(failed['key']) is None
+    assert len(recovered) == 1
