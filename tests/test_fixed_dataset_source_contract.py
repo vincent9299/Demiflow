@@ -54,7 +54,7 @@ def test_passive_connector_is_complete_exact_bounded_and_never_opens(monkeypatch
         pass
     supported = [LanceSource(LanceScanSpec('/not-opened', **options)) for options in (
         {}, {'version': 7}, {'batch_size': 3, 'batch_readahead': 2, 'fragment_readahead': 1},
-        {'storage_options': (('allow_http', 'true'),)})]
+        {'storage_options': (('region', 'us-east-1'),)})]
     unsupported = [LanceSource(LanceScanSpec('/not-opened', **options)) for options in (
         {'columns': ('x',)}, {'projection': (('x', 'x+1'),)}, {'filter': 'x > 0'}, {'limit': 1})]
     unsupported += [ItemsSource(({'x': 1},)), ReaderSubclass(LanceScanSpec('/not-opened')),
@@ -126,10 +126,11 @@ def test_invalid_descriptor_refused_before_placement(descriptor):
 @pytest.mark.parametrize('descriptor', [None, {**DESCRIPTOR, 'future': True}])
 def test_sealed_graph_rejects_invalid_source_configuration(descriptor):
     graph = capture_graph(request(LanceSource(LanceScanSpec('/not-opened'))), bounds=BOUNDS).graph
-    node, = graph.nodes
-    kernel = replace(node.kernel, configuration={**node.kernel.configuration, 'fixed_dataset_source': descriptor})
+    node = next(node for node in graph.nodes if node.kind == 'source')
+    kernel = replace(node.kernel, configuration={**thaw_json(node.kernel.configuration), 'fixed_dataset_source': descriptor})
     with pytest.raises(DataflowError, match='fixed dataset source configuration'):
-        validate_graph(replace(graph, nodes=(replace(node, kernel=kernel),)), bounds=BOUNDS)
+        validate_graph(replace(graph, nodes=tuple(replace(item, kernel=kernel) if item is node else item
+                                                 for item in graph.nodes)), bounds=BOUNDS)
 
 
 @pytest.mark.parametrize('variant', ['complete', 'columns', 'projection', 'filter', 'limit', 'operation'])
@@ -209,6 +210,7 @@ def test_real_managed_training_consumes_direct_or_materialized_fixed_input(tmp_p
     values = list(range(12)) if variant == 'complete' else [-1, 0, 1, 2]
     lance.write_dataset(pa.table({'x': values, 'extra': ['kept'] * len(values)}), source)
     _, binding = setup_request(tmp_path, managed=True)
+    binding = replace(binding, provider_options={'cpu_millis': 100, 'memory_bytes': 16 << 20})
     recipe = TrainingRecipe(trainer=train_fixed_source,
         predictor=PredictorSpec(factory=SealedWeightReaderPredictor, inputs={'x': 'x'},
             input_schema={'x': 'int64'}, output_schema={'x': 'int64', 'step': 'int64', 'weight': 'string'},

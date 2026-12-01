@@ -49,7 +49,7 @@ def place(graph):
                           {"cpu": 64, "memory_bytes": 1 << 46}, ())
     nodes = {node.occurrence_id: node for node in graph.nodes}
     snapshots = tuple(SourceSnapshot(n, "lance", {
-        "version": 2, "fixed_dataset_source": nodes[n].kernel.configuration["fixed_dataset_source"],
+        "version": 2, "fixed_dataset_source": dict(nodes[n].kernel.configuration["fixed_dataset_source"]),
     }, True, "seek", None) if "fixed_dataset_source" in nodes[n].kernel.configuration
         else SourceSnapshot(n, "source", {}, True, "seek", None) for n in graph.sources)
     ref = ArtifactRef("a" * 64, 1, "local", "a", "application/json")
@@ -91,20 +91,20 @@ def test_training_ports_and_finite_predict_branches(direct):
             assert next(e for e in physical.exchanges if e.edge_id == edge.edge_id).mode == "finite_sealed"
     for value, name in [(graph, "DataflowGraph"), (physical, "PhysicalDataflow")]:
         raw = encode_wire(value, type_name=name, bounds=physical.bounds)
-        assert json.loads(raw)["schema"].endswith(".v4")
+        assert json.loads(raw)["schema"] == "demiflow.runtime_wire.v6"
         assert decode_wire(raw, type_name=name, bounds=physical.bounds) == value
     with pytest.raises(DataflowError):
         validate_physical_dataflow(graph, replace(physical, value_edges=physical.value_edges[:-1]))
 
 
-def test_plain_graph_keeps_v3_bytes_and_field_set():
+def test_plain_graph_roundtrips_current_wire_with_empty_training_fields():
     graph = capture(Dataset(ItemsSource(({"x": 1},)), LogicalPlan(), object())).graph
     physical = place(graph)
     for value, name in [(graph, "DataflowGraph"), (physical, "PhysicalDataflow")]:
         raw = encode_wire(value, type_name=name, bounds=physical.bounds)
         frame = json.loads(raw)
-        assert frame["schema"].endswith(".v3")
-        assert "jobs" not in frame["payload"] and "value_edges" not in frame["payload"]
+        assert frame["schema"] == "demiflow.runtime_wire.v6"
+        assert not frame["payload"].get("jobs") and not frame["payload"].get("value_edges")
         assert encode_wire(decode_wire(raw, type_name=name, bounds=physical.bounds),
                            type_name=name, bounds=physical.bounds) == raw
 

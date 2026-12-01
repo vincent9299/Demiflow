@@ -18,7 +18,7 @@ def train_fixed_source(request, context):
     weight = context.model_dir / 'weights.json'
     weight.write_text(json.dumps({'uri': source.uri, 'version': source.version,
         'rows': count, 'sum': total, 'pid': os.getpid(), 'columns': dataset.schema.names}))
-    return {1: {'weights': weight}}
+    return {'checkpoints': {1: {'weights': weight}}}
 
 
 def positive(row):
