@@ -134,7 +134,7 @@ def associate_pending(journal, fence, action_id, cut_id, commit_id, bounds):
 
 def _read_image(journal, action_id, commit_id, prepared):
     from demiflow.execution.storage.reading import read_plan_artifact
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
     from demiflow.execution.contracts.dataflow_codec import decode_wire_document, recovery_image_roots
     limits = journal.recovery_identity()['limits']
     states = prepared.get('state', {})
@@ -156,7 +156,7 @@ def _read_image(journal, action_id, commit_id, prepared):
             raise RecoveryContractError('Retired queue state has no current recovery generation')
     if set(carrier) != expected:
         raise RecoveryContractError('Recovery carrier differs from its closed schema')
-    sealed = load_sealed_plan(journal.directory, action_id, _max_carrier_bytes=limits['max_control_bytes'])
+    sealed = load_execution_plan(journal.directory, action_id, _max_carrier_bytes=limits['max_control_bytes'])
     physical = sealed['physical']
     frame = carrier['image']
     image = decode_wire_document(frame, type_name='RecoveryImage', bounds=physical.bounds)

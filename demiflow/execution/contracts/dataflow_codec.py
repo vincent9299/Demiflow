@@ -36,7 +36,7 @@ import re
 
 
 from demiflow.data.datasink import WriteResult
-from demiflow.resources.contracts import ResourceProfile
+from demiflow.resources.contracts import ResourceProfile, ResourceError
 
 from .dataflow import thaw_json as _thaw_json, AggregateState, ArtifactCommand, ArtifactRef, ArtifactReply, Bounds, CapabilityReport, CompletedControl, ControlReply, CreditLease, CutContribution, CutRequest, DataLocation, DataflowGraph, FitJobNode, FitJobStage, ValueEdge, DomainProof, EffectCommand, EffectReply, ExchangeSpec, ExecutionStatus, FiniteScope, GraphEdge, GraphNode, HistoricalBinding, HostDescriptor, InputPort, KernelSpec, NativeJournalCommand, NativeJournalReply, NodeObservation, OperatorDefinition, PhysicalDataflow, ProducerCompletion, ReadyWork, Record, BlockPartition, RecoveryImage, ResidencyPlan, RoutedRecord, RuntimePolicy, ScheduleChoice, SealedExecution, SourceCursor, SourceDefinition, SourcePoll, SourceSnapshot, SourceSplit, StageSpec, TerminalDefinition, TerminalResult, WorkerAssignment, WorkerEvent, WorkerLease, WorkerStep, _artifact_key
 from .dataflow import JOURNAL_EVENT_KINDS, NATIVE_JOURNAL_OPERATIONS, WORKER_PROVIDERS, PartitionWork, RECOVERY_IMAGE_SCHEMA, WorkCompletion, canonical_recovery_roots
@@ -454,13 +454,13 @@ def _check_int(value, label, minimum):
         raise _err(label + " must be an integer >= " + str(minimum))
 
 
-def _validate_field(value, spec, label):
+def _validate_field(value, spec, label, *, wire_schema=None):
     kind = spec[0]
     if kind == 'union':
         if (type(value) is not dict or set(value) != {'type', 'payload'}
                 or type(value['type']) is not str or value['type'] not in spec[1]):
             raise _err(label + ' requires a closed tagged DTO union')
-        _validate_payload(value['payload'], value['type'])
+        _validate_payload(value['payload'], value['type'], wire_schema=wire_schema)
         return
     if kind == 'unions':
         _validate_list(value, label, lambda v, l: _validate_field(v, ('union', spec[1]), l))
@@ -486,7 +486,7 @@ def _validate_field(value, spec, label):
             raise _err(label + ' must be a typed mapping')
         for key, item in value.items():
             _check_ident(key, label + ' key')
-            _validate_payload(item, spec[1])
+            _validate_payload(item, spec[1], wire_schema=wire_schema)
         return
     if kind == "sha256":
         _check_sha(value, label)
@@ -539,16 +539,16 @@ def _validate_field(value, spec, label):
     elif kind in ("ref", "opt_ref"):
         if value is None and kind == "opt_ref":
             return
-        _validate_payload(value, "ArtifactRef")
+        _validate_payload(value, "ArtifactRef", wire_schema=wire_schema)
     elif kind == "refs":
-        _validate_list(value, label, lambda v, l: _validate_payload(v, "ArtifactRef"))
+        _validate_list(value, label, lambda v, l: _validate_payload(v, "ArtifactRef", wire_schema=wire_schema))
     elif kind == "dto":
-        _validate_payload(value, spec[1])
+        _validate_payload(value, spec[1], wire_schema=wire_schema)
     elif kind == "opt_dto":
         if value is not None:
-            _validate_payload(value, spec[1])
+            _validate_payload(value, spec[1], wire_schema=wire_schema)
     elif kind == "dtos":
-        _validate_list(value, label, lambda v, l: _validate_payload(v, spec[1]))
+        _validate_list(value, label, lambda v, l: _validate_payload(v, spec[1], wire_schema=wire_schema))
     elif kind == "strs":
         _validate_list(value, label, lambda v, l: _check_ident(v, l))
     elif kind == "strs_nested":
@@ -560,7 +560,7 @@ def _validate_field(value, spec, label):
     elif kind == "fmap":
         _validate_map(value, label, _check_finite_nonneg)
     elif kind == "refmap":
-        _validate_map(value, label, lambda v, l: _validate_payload(v, "ArtifactRef"))
+        _validate_map(value, label, lambda v, l: _validate_payload(v, "ArtifactRef", wire_schema=wire_schema))
     elif kind == "jmapmap":
         _validate_map(value, label, _validate_jmap)
     elif kind == "runref":
@@ -675,8 +675,22 @@ def _validate_closed_fields(payload, fields, label):
         _validate_field(payload[name], spec, label + '.' + name)
 
 
-def _wire_fields(type_name, payload):
+_HISTORY_PHYSICAL_TYPES = frozenset({
+    'PhysicalDataflow', 'ArtifactRef', 'Bounds', 'StageSpec', 'ExchangeSpec',
+    'ResidencyPlan', 'FiniteScope', 'SourceSnapshot', 'SourceSplit',
+    'RuntimePolicy', 'FitJobStage', 'ValueEdge',
+})
+
+
+def _wire_fields(type_name, payload, *, wire_schema=None):
     original = _WIRE_TYPES[type_name][1]
+    if wire_schema is not None:
+        if wire_schema not in (WIRE_SCHEMA, 'demiflow.runtime_wire.v4') or type_name not in _HISTORY_PHYSICAL_TYPES:
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Unsupported physical history type/version')
+        if type_name == 'PhysicalDataflow' and wire_schema == 'demiflow.runtime_wire.v4':
+            schema, extra = _V4_FIELDS[type_name]
+            return (('schema', ('lit', schema)), *original[1:], *extra)
+        return original
     if type_name == 'HostDescriptor' and ('source_domains' in payload or 'online_reclamation_domains' in payload):
         return (*original, ('source_domains', _STRS), ('online_reclamation_domains', _STRS))
     if type_name == 'DomainProof' and any(key in payload for key in (
@@ -787,13 +801,13 @@ def _frame_schema(type_name, payload):
     return WIRE_SCHEMA
 
 
-def _validate_payload(payload, type_name):
+def _validate_payload(payload, type_name, *, wire_schema=None):
     entry = _WIRE_TYPES.get(type_name)
     if entry is None:
         raise _err("unknown wire type " + str(type_name))
     if type(payload) is not dict:
         raise _err(type_name + " payload must be an object")
-    fields = _wire_fields(type_name, payload)
+    fields = _wire_fields(type_name, payload, wire_schema=wire_schema)
     expected = {name for name, _ in fields}
     if type_name == "Record" and "schema_ref" not in payload:
         # The optional typed-row sidecar does not rewrite legacy row frames.
@@ -811,7 +825,10 @@ def _validate_payload(payload, type_name):
     if set(payload) != expected:
         raise _err(type_name + " payload key set is not closed: " + str(sorted(set(payload) ^ expected)))
     for name, spec in fields:
-        _validate_field(payload[name], spec, type_name + "." + name)
+        _validate_field(payload[name], spec, type_name + "." + name, wire_schema=wire_schema)
+    if wire_schema is not None:
+        _validate_physical_history_rules(payload, type_name)
+        return
     cross = _CROSS_VALIDATORS.get(type_name)
     if cross is not None:
         cross(payload)
@@ -1423,6 +1440,8 @@ def decode_wire_document(frame: dict, *, type_name: str, bounds: Bounds) -> obje
     _check_type_name(type_name)
     _check_bounds(bounds)
     payload = _frame_payload(frame, type_name)
+    if type_name == 'PhysicalDataflow' and frame['schema'] in (WIRE_SCHEMA, 'demiflow.runtime_wire.v4'):
+        raise DataflowError('INCOMPATIBLE_HISTORY', 'Historical physical plans are read-only projections')
     _measure_document(frame, bounds)
     _validate_payload(payload, type_name)
     return _construct_payload(payload, type_name)
@@ -1458,6 +1477,8 @@ def decode_wire(raw: bytes, *, type_name: str, bounds: Bounds) -> object:
     text = raw.decode("utf-8")
     frame = json.loads(text, parse_constant=_reject_constant, object_pairs_hook=_no_duplicate_keys)
     payload = _frame_payload(frame, type_name)
+    if type_name == 'PhysicalDataflow' and frame['schema'] in (WIRE_SCHEMA, 'demiflow.runtime_wire.v4'):
+        raise DataflowError('INCOMPATIBLE_HISTORY', 'Historical physical plans are read-only projections')
     state = _walk_budget(payload, bounds.max_depth)
     if state[1] > bounds.max_control_bytes:
         raise _budget_err("wire frame exceeds control byte budget")
@@ -1472,6 +1493,108 @@ def _canonical_bytes(document):
     return json.dumps(
         document, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
     ).encode("utf-8")
+
+
+def _validate_physical_history_rules(payload, type_name):
+    """Original value rules only; never instantiate an old execution DTO."""
+    if type_name == 'StageSpec':
+        _cross_stagespec(payload)
+        windows = payload.get('kernel_memory_bytes')
+        if windows is not None:
+            if not windows or not windows.keys() <= set(payload['occurrences']):
+                raise _err('Historical kernel windows must name assigned occurrences')
+            for value in windows.values():
+                _check_int(value, 'Historical kernel window', 1)
+        _construct_profile(payload['profile'], 'Historical profile')
+    elif type_name == 'FiniteScope':
+        _cross_finitescope(payload)
+    elif type_name == 'RuntimePolicy':
+        mode = payload.get('worker_mode')
+        if mode is not None and (mode != 'thread' or payload['provider'] != 'local'):
+            raise _err('Historical thread worker mode requires local provider')
+        if payload.get('native_limits') is not None:
+            from .dataflow import _native_limits
+            _native_limits(payload['native_limits'])
+    elif type_name == 'ValueEdge':
+        if not (payload['kind'] == 'fixed_dataset' and payload['step'] is None
+                and payload['output_port'] == 'dataset' or
+                payload['kind'] == 'model_manifest' and payload['step'] is not None
+                and payload['output_port'] == 'manifest'):
+            raise _err('Historical value edge has incompatible selector/port')
+    elif type_name == 'PhysicalDataflow':
+        jobs = payload.get('jobs', ())
+        if (bool(jobs) != bool(payload.get('value_edges', ())) or
+                bool(jobs) != (payload['schema'] == 'demiflow.physical_dataflow.v4')):
+            raise _err('Historical value ports require their original training format')
+
+
+def _physical_history_identity(payload, type_name, wire_schema):
+    """Project typed fields; an ordinary Json map is never mistaken for a ref."""
+    if type_name == 'ArtifactRef':
+        return {key: payload[key] for key in ('digest', 'size_bytes', 'media_type')}
+
+    def field_value(value, spec):
+        kind = spec[0]
+        if value is None:
+            return None
+        if kind in ('ref', 'opt_ref', 'dto', 'opt_dto'):
+            name = 'ArtifactRef' if kind in ('ref', 'opt_ref') else spec[1]
+            return _physical_history_identity(value, name, wire_schema)
+        if kind in ('refs', 'dtos'):
+            name = 'ArtifactRef' if kind == 'refs' else spec[1]
+            return [_physical_history_identity(item, name, wire_schema) for item in value]
+        if kind == 'profile':
+            return _construct_profile(value, 'Historical profile').to_dict()
+        return value
+
+    omitted = {'RuntimePolicy': {'max_active_workers', 'native_limits', 'worker_mode'},
+               'StageSpec': {'kernel_memory_bytes'}}.get(type_name, ())
+    return {name: field_value(payload.get(name), spec)
+            for name, spec in _wire_fields(type_name, payload, wire_schema=wire_schema)
+            if not (name in omitted and payload.get(name) is None)
+            and not (type_name == 'PhysicalDataflow' and not payload.get('jobs')
+                     and name in {'jobs', 'value_edges'})}
+
+
+def decode_physical_history_projection(raw: bytes, *, bounds: Bounds) -> Mapping[str, object]:
+    """Authenticate v3/v4 physical bytes without granting execution authority."""
+    from types import MappingProxyType
+    _check_bounds(bounds)
+    if type(raw) is not bytes:
+        raise _err('Physical history requires bytes')
+    if len(raw) > bounds.max_control_bytes:
+        raise _budget_err('Physical history exceeds control byte budget')
+    _scan_depth(raw, bounds.max_depth)
+    try:
+        frame = json.loads(raw.decode('utf-8'), parse_constant=_reject_constant,
+                           object_pairs_hook=_no_duplicate_keys)
+        if type(frame) is not dict or set(frame) != {'schema', 'type', 'payload'}:
+            raise _err('Physical history frame must have closed schema/type/payload')
+        if frame['schema'] not in (WIRE_SCHEMA, 'demiflow.runtime_wire.v4'):
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Unsupported physical history wire version')
+        if frame['type'] != 'PhysicalDataflow':
+            raise _err('Physical history type differs')
+        _measure_document(frame, bounds)
+        payload = frame['payload']
+        _validate_payload(payload, 'PhysicalDataflow', wire_schema=frame['schema'])
+        projection = _physical_history_identity(payload, 'PhysicalDataflow', frame['schema'])
+        del projection['plan_id']
+        digest = _canonical_sha(['dataflow-physical-v4' if payload.get('jobs') else
+                                 'dataflow-physical-v3', projection])
+        if digest != payload['plan_id']:
+            raise _err('Historical physical digest differs from its original plan_id')
+        return MappingProxyType(dict(
+            schema=payload['schema'], dag_id=payload['dag_id'], plan_id=payload['plan_id'],
+            plan_revision=payload['plan_revision'], bounds=Bounds(**payload['bounds']),
+            constants_ref=ArtifactRef(**payload['constants_ref']),
+            source_refs=tuple(ArtifactRef(**source['manifest_ref']) for source in payload['sources']
+                              if source['manifest_ref'] is not None), physical_digest=digest))
+    except DataflowError as exc:
+        if exc.code in {'BUDGET_EXCEEDED', 'INCOMPATIBLE_HISTORY'}:
+            raise
+        raise DataflowError('CORRUPT_ARTIFACT', str(exc)) from exc
+    except (UnicodeError, ValueError, TypeError, KeyError, ResourceError) as exc:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Invalid physical history document') from exc
 
 
 def _canonical_sha(document):

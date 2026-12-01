@@ -694,6 +694,148 @@ def load_dataflow(directory: Path, action_id: str, *, store, bounds: Bounds, _re
     return graph, physical, sealed
 
 
+def read_sealed_projection(directory: Path, action_id: str, *, store, bounds: Bounds,
+                           _reader=None, _max_carrier_bytes=None, _deadline=None) -> Mapping[str, object]:
+    """Read authenticated historical materials without loading executable code."""
+    from types import MappingProxyType
+    from time import monotonic
+    from math import isfinite
+    from demiflow.execution.journal.run_reader import _ReadonlyJournal
+    from demiflow.execution.contracts.dataflow import _freeze_json
+    from demiflow.execution.contracts.dataflow_codec import (
+        decode_physical_history_projection, _no_duplicate_keys, _reject_constant, _scan_depth)
+
+    identifier(action_id)
+    maximum = bounds.max_control_bytes
+    if _max_carrier_bytes is not None:
+        if type(_max_carrier_bytes) is not int or _max_carrier_bytes <= 0:
+            raise DataflowError('INVALID_CONTRACT', 'Invalid historical carrier budget')
+        maximum = min(maximum, _max_carrier_bytes)
+    read_bounds = replace(bounds, max_control_bytes=maximum)
+    journal = _ReadonlyJournal(directory, deadline=_deadline) if _reader is None else _reader
+
+    def check_read():
+        if _deadline is not None and (type(_deadline) not in (int, float)
+                or not isfinite(_deadline) or monotonic() >= _deadline):
+            raise DataflowError('BUDGET_EXCEEDED', 'Historical read deadline exceeded or invalid')
+        check = getattr(journal, 'check_read', None)
+        if check is not None:
+            check()
+
+    def read(ref, media):
+        check_read()
+        # Keep the original verified reader and check the deadline between its
+        # bounded chunks. Closing on failure also closes its real file lease.
+        chunks = read_sealed_chunks(store, ref, max_bytes=maximum, media_type=media)
+        try:
+            parts = []
+            for chunk in chunks:
+                check_read()
+                parts.append(chunk)
+            check_read()
+            return b''.join(parts)
+        finally:
+            chunks.close()
+
+    def read_json(ref, media):
+        raw = read(ref, media)
+        try:
+            return json.loads(raw, object_pairs_hook=_no_duplicate_keys, parse_constant=_reject_constant)
+        except (ValueError, UnicodeError) as exc:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Invalid sealed history JSON') from exc
+
+    check_read()
+    facts = journal.source_binding(action_id + _SEAL_KEY)
+    _validate_seal_marker(facts)
+    original_identity = journal.recovery_identity()
+    if (not isinstance(original_identity, Mapping) or facts['run_id'] != original_identity.get('run_id')
+            or facts['action_id'] != action_id):
+        raise DataflowError('CORRUPT_ARTIFACT', 'Historical seal run/action identity differs')
+    refs = {}
+    for name in ('logical_ref', 'physical_ref', 'code_pin_ref', 'identity_bridge_ref', 'constants_ref'):
+        refs[name] = artifact_reference_from_fields(facts[name])
+    for name in ('programs', 'source_refs'):
+        if type(facts[name]) is not list or len(facts[name]) > bounds.max_nodes:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Historical reference members exceed their bound')
+        refs[name] = tuple(artifact_reference_from_fields(item) for item in facts[name])
+    sealed = SealedExecution(**refs)
+    for ref in (refs['logical_ref'], refs['physical_ref'], refs['code_pin_ref'],
+                refs['identity_bridge_ref'], refs['constants_ref'], *refs['programs'], *refs['source_refs']):
+        if ref.size_bytes > maximum:
+            raise DataflowError('BUDGET_EXCEEDED', 'Historical carrier exceeds read budget')
+    graph = decode_wire(read(sealed.logical_ref, GRAPH_MEDIA), type_name='DataflowGraph', bounds=read_bounds)
+    raw = read(sealed.physical_ref, PHYSICAL_MEDIA)
+    # Inspect only the closed outer version. Each branch validates all fields.
+    _scan_depth(raw, read_bounds.max_depth)
+    try:
+        frame = json.loads(raw, object_pairs_hook=_no_duplicate_keys, parse_constant=_reject_constant)
+        wire_schema = frame.get('schema') if type(frame) is dict else None
+    except (ValueError, UnicodeError) as exc:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Invalid physical carrier') from exc
+    del frame
+    if wire_schema in ('demiflow.runtime_wire.v3', 'demiflow.runtime_wire.v4'):
+        physical = decode_physical_history_projection(raw, bounds=read_bounds)
+    else:
+        value = decode_wire(raw, type_name='PhysicalDataflow', bounds=read_bounds)
+        physical = MappingProxyType(dict(schema=value.schema, dag_id=value.dag_id, plan_id=value.plan_id,
+            plan_revision=value.plan_revision, bounds=value.bounds, constants_ref=value.constants_ref,
+            source_refs=tuple(s.manifest_ref for s in value.sources if s.manifest_ref is not None),
+            physical_digest=compute_physical_digest(value)))
+    verify_fit_membership(facts, graph)
+    if (compute_graph_digest(graph) != graph.dag_id or graph.dag_id != facts['graph_digest']
+            or graph.dag_id != facts['dag_id'] or graph.action_id != action_id
+            or physical['dag_id'] != graph.dag_id or physical['plan_id'] != facts['plan_id']
+            or physical['physical_digest'] != physical['plan_id']
+            or physical['physical_digest'] != facts['physical_digest']
+            or type(facts['plan_revision']) is not int or physical['plan_revision'] != facts['plan_revision']):
+        raise DataflowError('CORRUPT_ARTIFACT', 'Historical seal differs from its original graph/physical identity')
+    members = tuple(n.program_ref for n in (*graph.nodes, *graph.jobs) if n.program_ref is not None)
+    if (members != sealed.programs or physical['source_refs'] != sealed.source_refs
+            or physical['constants_ref'] != sealed.constants_ref
+            or any(job.program_ref is None for job in graph.jobs)):
+        raise DataflowError('CORRUPT_ARTIFACT', 'Historical seal artifact membership differs')
+    pin = read_json(sealed.code_pin_ref, CODE_PIN_MEDIA)
+    expected = {n.occurrence_id for n in (*graph.nodes, *graph.jobs) if n.program_ref is not None}
+    if (type(pin) is not dict or set(pin) != {'schema', 'action_id', 'platform_revision', 'programs'}
+            or pin['schema'] != CODE_PIN_SCHEMA or pin['action_id'] != action_id
+            or type(pin['programs']) is not dict or set(pin['programs']) != expected):
+        raise DataflowError('CORRUPT_ARTIFACT', 'Historical code-pin membership differs')
+    bridge = read_json(sealed.identity_bridge_ref, BRIDGE_MEDIA)
+    _verify_history_bridge(bridge, graph, physical)
+    for ref in (*sealed.programs, *sealed.source_refs, sealed.constants_ref):
+        check_read()
+        if not store.inspect(ref, deadline=_deadline):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Historical sealed material is absent')
+    if (journal.source_binding(action_id + _SEAL_KEY) != facts
+            or journal.recovery_identity() != original_identity):
+        raise DataflowError('CORRUPT_ARTIFACT', 'Historical identity changed during read')
+    check_read()
+    return MappingProxyType(dict(facts=_freeze_json(facts, 'Historical seal'), graph=graph, physical=physical, sealed=sealed))
+
+
+def _verify_history_bridge(bridge, graph, physical):
+    if (type(bridge) is not dict or bridge.get('action_id') != graph.action_id
+            or bridge.get('dag_id') != graph.dag_id):
+        raise DataflowError('CORRUPT_ARTIFACT', 'Historical bridge identity differs')
+    if bridge.get('schema') == 'demiflow.identity_bridge_unavailable.v3':
+        if (set(bridge) != {'schema', 'action_id', 'dag_id', 'plan_id', 'available', 'reason'}
+                or bridge['plan_id'] != physical['plan_id'] or bridge['available'] is not False
+                or bridge['reason'] != 'checked_report_binding_missing'):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Invalid original unavailable bridge')
+        return
+    if (bridge.get('schema') != 'demiflow.identity_bridge.v1'
+            or set(bridge) != {'schema', 'action_id', 'dag_id', 'report_digest', 'entries'}
+            or type(bridge['entries']) is not list):
+        raise DataflowError('CORRUPT_ARTIFACT', 'Invalid original identity bridge')
+    dag = dict(dag_id=graph.dag_id, nodes=[dict(occurrence_id=node.occurrence_id,
+               logical_node_id=node.semantic_id) for node in (*graph.nodes, *graph.jobs)])
+    try:
+        build_identity_bridge(dag, action_id=graph.action_id, report_digest=bridge['report_digest'],
+                              bindings=bridge['entries'])
+    except (RecoveryContractError, KeyError, TypeError) as exc:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Historical bridge membership differs') from exc
+
+
 def load_sealed_dataflow(sealed: SealedExecution, *, action_id: str, store, bounds: Bounds):
     """Read the driver's sealed refs without opening its journal on a worker.
 
@@ -786,8 +928,8 @@ def validate_graph_replay(action, declaration, credit):
     """Verify original routing and admitted credit before creating any graph workers."""
     if action.context.journal.source_binding(action.action_id + _SEAL_KEY) is None:
         return
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
-    bundle = load_sealed_plan(action.context.directory, action.action_id)
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
+    bundle = load_execution_plan(action.context.directory, action.action_id)
     graph, physical = bundle['graph'], bundle['physical']
     originals = [node.kernel.configuration['arguments'].get('graph') for node in graph.nodes if node.occurrence_id in graph.terminals]
     if [thaw_json(value) for value in originals] != [declaration]:

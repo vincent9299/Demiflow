@@ -105,8 +105,8 @@ def begin(journal, fence, action_id, *, pause_id, expected_revision, confirmed_c
             raise DataflowError('INVALID_CONTRACT', 'Storage participant revision/work pair is invalid')
         if work is not None:
             _digest(work)
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
-    sealed = load_sealed_plan(journal.directory, action_id, _max_carrier_bytes=bounds.max_control_bytes)
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
+    sealed = load_execution_plan(journal.directory, action_id, _max_carrier_bytes=bounds.max_control_bytes)
     store_id = sealed['physical'].policy.store_id
     with journal.execution_guard(fence) as db:
         migrate(db)

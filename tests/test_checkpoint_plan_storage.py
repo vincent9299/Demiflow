@@ -68,7 +68,7 @@ def root_for(execution, suffix):
 
 
 def test_actual_sdk_compilation_seals_positive_p_and_preserves_execution_progress(tmp_path):
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
     from demiflow.planning.dataflow_place import validate_physical_dataflow
     ds = data.range(4).map(pure, concurrency=1, node_concurrency=1)
     with prepared(tmp_path, ds) as (execution, services):
@@ -77,7 +77,7 @@ def test_actual_sdk_compilation_seals_positive_p_and_preserves_execution_progres
         assert p.checkpoint_storage_bytes > 0
         assert p.residency.required_spill_bytes == p.checkpoint_storage_bytes
         assert any(n.kernel.configuration.get('control_declaration_id') for n in execution._graph.nodes)
-        sealed = load_sealed_plan(execution._action.context.directory, execution._action.action_id)
+        sealed = load_execution_plan(execution._action.context.directory, execution._action.action_id)
         assert sealed['physical'] == p
         with pytest.raises(DataflowError, match='writer bounds'):
             validate_physical_dataflow(execution._graph, replace(p,

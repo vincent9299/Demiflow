@@ -63,20 +63,20 @@ def load_v3_binding(run_id, directory, action_id, marker):
             identifier(marker[key])
         except (RecoveryContractError, ValueError) as exc:
             raise _err("INVALID_CONTRACT", key + " invalid: " + str(exc))
-    refs = {key: _ref_from_json(marker[key], key) for key in _SEALED_REF_KEYS}
-    programs = tuple(_ref_from_json(item, "programs[]") for item in _ref_list(marker["programs"]))
-    source_refs = tuple(_ref_from_json(item, "source_refs[]") for item in _ref_list(marker["source_refs"]))
-    sealed = SealedExecution(logical_ref=refs["logical_ref"], physical_ref=refs["physical_ref"],
-                             programs=programs, code_pin_ref=refs["code_pin_ref"],
-                             identity_bridge_ref=refs["identity_bridge_ref"],
-                             source_refs=source_refs, constants_ref=refs["constants_ref"])
     from demiflow.execution.seal.sealed_plans import sealed_read_bounds
     from demiflow.execution.storage.objects import readonly_run_store
-    from demiflow.execution.seal.plan import load_sealed_dataflow
+    from demiflow.execution.seal.plan import read_sealed_projection
+    from demiflow.execution.contracts.dataflow import thaw_json
     bounds = sealed_read_bounds()
-    store = readonly_run_store(directory, store_id=sealed.physical_ref.store_id, bounds=bounds)
-    graph, physical, _ = load_sealed_dataflow(sealed, action_id=action_id, store=store, bounds=bounds)
-    verify_fit_membership(marker, graph)
+    ref = _ref_from_json(marker['physical_ref'], 'physical_ref')
+    store = readonly_run_store(directory, store_id=ref.store_id, bounds=bounds)
+    try:
+        projection = read_sealed_projection(directory, action_id, store=store, bounds=bounds)
+    finally:
+        store.close()
+    if thaw_json(projection['facts']) != marker:
+        raise _err('CORRUPT_ARTIFACT', 'Historical binding differs from its journal marker')
+    graph, physical, sealed = projection['graph'], projection['physical'], projection['sealed']
     if "observation_labels" in marker:
         labels = marker["observation_labels"]
         if (type(labels) is not dict
@@ -89,9 +89,9 @@ def load_v3_binding(run_id, directory, action_id, marker):
             document(labels, bounds.max_control_bytes)
         except RecoveryContractError as exc:
             raise _err("INVALID_CONTRACT", "v3 observation labels exceed their original control budget") from exc
-    if (graph.dag_id != marker["dag_id"] or physical.plan_id != marker["plan_id"]
-            or graph.dag_id != marker["graph_digest"] or physical.plan_id != marker["physical_digest"]
-            or physical.plan_revision != marker["plan_revision"]):
+    if (graph.dag_id != marker["dag_id"] or physical['plan_id'] != marker["plan_id"]
+            or graph.dag_id != marker["graph_digest"] or physical['plan_id'] != marker["physical_digest"]
+            or physical['plan_revision'] != marker["plan_revision"]):
         raise _err("CORRUPT_ARTIFACT", "sealed facts differ from original graph/physical artifacts")
     return HistoricalBinding(schema_version=schema, original_plan_ref=sealed.physical_ref,
                              original_code_pin_ref=sealed.code_pin_ref, compatible=True,

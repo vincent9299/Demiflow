@@ -14,7 +14,7 @@ def inspect_native_write_receipt(journal, action_id):
     """Project a v3 native publication without starting code or changing history."""
     from demiflow.execution.seal.sealed_plans import sealed_read_bounds
     from demiflow.execution.storage.objects import readonly_run_store
-    from demiflow.execution.seal.plan import load_dataflow
+    from demiflow.execution.seal.plan import read_sealed_projection
     binding = journal.recovery_identity()
     action = journal.execution_action(action_id)
     facts = journal.execution_commits(action_id)
@@ -28,12 +28,20 @@ def inspect_native_write_receipt(journal, action_id):
         return None
     bounds = sealed_read_bounds()
     store = readonly_run_store(journal.directory, store_id=seal['physical_ref']['store_id'], bounds=bounds)
-    graph, physical, _ = load_dataflow(journal.directory, action_id, store=store, bounds=bounds, _reader=journal)
-    native_action = observation_action(journal, action_id, action['declaration'], binding)
-    prepared = fact['prepared']['sinks']['write_lance']
-    from demiflow.execution.outputs.sinks import inspect_native_publication
-    return inspect_native_publication(native_action, prepared, store=store, bounds=physical.bounds,
-        make_context=lambda: commit_write_context(native_action, fact['commit_id']))
+    try:
+        projection = read_sealed_projection(journal.directory, action_id, store=store, bounds=bounds, _reader=journal)
+        original_bounds = projection['physical']['bounds']
+        # The original bounds describe the result; they never enlarge this read's allowance.
+        from dataclasses import fields
+        read_bounds = type(bounds)(**{field.name: min(getattr(bounds, field.name), getattr(original_bounds, field.name))
+                                      for field in fields(bounds)})
+        native_action = observation_action(journal, action_id, action['declaration'], binding)
+        prepared = fact['prepared']['sinks']['write_lance']
+        from demiflow.execution.outputs.sinks import inspect_native_publication
+        return inspect_native_publication(native_action, prepared, store=store, bounds=read_bounds,
+            make_context=lambda: commit_write_context(native_action, fact['commit_id']))
+    finally:
+        store.close()
 
 
 def observation_context(journal, binding=None, *, directory=None, attempt=None):

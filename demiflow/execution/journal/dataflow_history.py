@@ -4,6 +4,7 @@ from __future__ import annotations
 from demiflow.execution.contracts.pipeline import NATIVE_SUBMISSION_FORMAT as FORMAT
 
 from pathlib import Path
+from collections.abc import Mapping
 from dataclasses import replace
 from demiflow.execution.contracts.dataflow import DataflowGraph, HistoricalBinding, NodeObservation, PhysicalDataflow, SealedExecution
 from demiflow.execution.contracts.dataflow_errors import DataflowError as _err
@@ -60,7 +61,7 @@ def _engine_run_id(journal):
     return binding.get("run_id") if type(binding) is dict else None
 
 def build_plan_view(graph: DataflowGraph, sealed: SealedExecution, physical: PhysicalDataflow,
-                    *, observations: tuple[NodeObservation, ...]) -> dict:
+                    *, observations: tuple[NodeObservation, ...], physical_document=None) -> dict:
     """Project the real logical/physical plan, resources, exchange reasons and
     recovery limitations into the workbench's sealed-plan view shape.
 
@@ -73,13 +74,19 @@ def build_plan_view(graph: DataflowGraph, sealed: SealedExecution, physical: Phy
         raise _err("INVALID_CONTRACT", "build_plan_view requires a DataflowGraph")
     if not isinstance(sealed, SealedExecution):
         raise _err("INVALID_CONTRACT", "build_plan_view requires a SealedExecution")
-    if not isinstance(physical, PhysicalDataflow):
-        raise _err("INVALID_CONTRACT", "build_plan_view requires a PhysicalDataflow")
+    projected = isinstance(physical, Mapping)
+    if not isinstance(physical, PhysicalDataflow) and not projected:
+        raise _err("INVALID_CONTRACT", "build_plan_view requires authenticated physical facts")
+    if projected and set(physical) != {'schema', 'dag_id', 'plan_id', 'plan_revision', 'bounds',
+                                      'constants_ref', 'source_refs', 'physical_digest'}:
+        raise _err('INVALID_CONTRACT', 'Physical history projection key set differs')
+    plan_id = physical['plan_id'] if projected else physical.plan_id
+    dag_id = physical['dag_id'] if projected else physical.dag_id
+    revision = physical['plan_revision'] if projected else physical.plan_revision
     if type(observations) is not tuple:
         raise _err("INVALID_CONTRACT", "observations must be a tuple of NodeObservation")
-    if graph.dag_id != physical.dag_id:
+    if graph.dag_id != dag_id:
         raise _err("INVALID_CONTRACT", "graph and physical dag_id differ")
-    revision = physical.plan_revision
     if type(revision) is not int or not 0 <= revision <= 2**53 - 1:
         raise _err("INVALID_CONTRACT", "plan_revision must be a non-negative safe integer")
     occurrences = {node.occurrence_id for node in graph.nodes}
@@ -90,7 +97,7 @@ def build_plan_view(graph: DataflowGraph, sealed: SealedExecution, physical: Phy
     for obs in observations:
         if not isinstance(obs, NodeObservation):
             raise _err("INVALID_CONTRACT", "observations must contain NodeObservation values")
-        if obs.plan_id != physical.plan_id:
+        if obs.plan_id != plan_id:
             raise _err("INVALID_CONTRACT", "observation plan_id differs from the sealed plan")
         obs_by_occurrence[obs.occurrence_id] = obs
     nodes = []
@@ -124,42 +131,17 @@ def build_plan_view(graph: DataflowGraph, sealed: SealedExecution, physical: Phy
     if graph.jobs:
         from demiflow.execution.journal.program_materials import project_training_ports
         project_training_ports(graph, dag)
-    stage_by_occurrence = {job.occurrence_id: {"stage_id": job.stage_id, "kind": "fit"} for job in physical.jobs}
-    for stage in physical.stages:
-        for occ in stage.occurrences:
-            stage_by_occurrence[occ] = {
-                "stage_id": stage.stage_id, "partition_count": len(stage.partitions),
-                "profile": _profile_json(stage.profile),
-                "replica_min": stage.replica_min, "replica_target": stage.replica_target,
-                "replica_max": stage.replica_max, "resident_bytes": stage.resident_bytes,
-                "output_bytes": stage.output_bytes, "state_bytes": stage.state_bytes,
-            }
-    exchanges = [{"channel_id": ex.channel_id, "edge_id": ex.edge_id, "mode": ex.mode,
-                  "routing": ex.routing, "keys": list(ex.keys), "reason": ex.reason,
-                  "read_domain": ex.read_domain, "route_epoch": ex.route_epoch,
-                  "credit_rows": ex.credit_rows, "credit_bytes": ex.credit_bytes,
-                  "storage_bytes": ex.storage_bytes,
-                  "producer_count": len(ex.producer_partitions),
-                  "consumer_count": len(ex.consumer_partitions)}
-                 for ex in physical.exchanges]
-    physical_view = {
-        "plan_id": physical.plan_id, "plan_revision": physical.plan_revision,
-        "recovery": physical.recovery, "limitations": list(physical.limitations),
-        "stages": stage_by_occurrence, "exchanges": exchanges,
-        "policy": {"provider": physical.policy.provider, "durability": physical.policy.durability,
-                   "fusion": physical.policy.fusion, "default_partitions": physical.policy.default_partitions,
-                   "max_replicas": physical.policy.max_replicas,
-                   "required_recovery": physical.policy.required_recovery},
-        "residency": {"simultaneous_groups": [list(g) for g in physical.residency.simultaneous_groups],
-                      "control_reserved_bytes": physical.residency.control_reserved_bytes,
-                      "consumer_reserved_slots": physical.residency.consumer_reserved_slots,
-                      "required_spill_bytes": physical.residency.required_spill_bytes},
-        "scopes": [{"scope_id": s.scope_id, "generation": s.generation,
-                    "membership": list(s.membership), "completion_condition": s.completion_condition}
-                   for s in physical.scopes],
-    }
-    if physical.jobs:
-        physical_view["value_edges"] = [vars(edge).copy() for edge in physical.value_edges]
+    if not projected:
+        from demiflow.execution.contracts.dataflow_codec import _project_payload
+        physical_document = _project_payload(physical, 'PhysicalDataflow')
+    if physical_document is None:
+        physical_view = dict(plan_id=plan_id, plan_revision=revision,
+                             availability='read_only_projection')
+    else:
+        if (type(physical_document) is not dict or physical_document.get('plan_id') != plan_id
+                or physical_document.get('dag_id') != dag_id or physical_document.get('plan_revision') != revision):
+            raise _err('INVALID_CONTRACT', 'Display document differs from authenticated physical identity')
+        physical_view = _physical_document_view(physical_document)
     node_observations = []
     for node in (*graph.nodes, *graph.jobs):
         obs = obs_by_occurrence.get(node.occurrence_id)
@@ -172,13 +154,41 @@ def build_plan_view(graph: DataflowGraph, sealed: SealedExecution, physical: Phy
                                       "availability": "observed" if obs.observed else "not_observed",
                                       "metrics": dict(obs.metrics)})
     return {"schema": PLAN_VIEW_SCHEMA, "action_id": graph.action_id, "dag_id": graph.dag_id,
-            "plan_id": physical.plan_id, "plan_revision": physical.plan_revision,
+            "plan_id": plan_id, "plan_revision": revision,
             "binding_level": "sealed", "status": "sealed", "dag": dag, "physical": physical_view,
             "node_map": {}, "identity_bridge": {"available": False, "reason": "identity_bridge_missing",
                                                 "detail": "build_plan_view keeps the bridge ref; joining is done by the caller"},
             "identity_bridge_ref": _ref_json(sealed.identity_bridge_ref),
             "code_pin_ref": _ref_json(sealed.code_pin_ref),
             "node_observations": node_observations}
+
+def _physical_document_view(physical):
+    """Display the already authenticated original fields, never an execution DTO."""
+    stages = {job['occurrence_id']: dict(stage_id=job['stage_id'], kind='fit')
+              for job in physical.get('jobs', ())}
+    for stage in physical['stages']:
+        for occurrence in stage['occurrences']:
+            stages[occurrence] = {name: stage[name] for name in (
+                'stage_id', 'profile', 'replica_min', 'replica_target', 'replica_max',
+                'resident_bytes', 'output_bytes', 'state_bytes')}
+            stages[occurrence]['partition_count'] = len(stage['partitions'])
+    exchanges = []
+    for item in physical['exchanges']:
+        exchanges.append({**{key: item[key] for key in (
+            'channel_id', 'edge_id', 'mode', 'routing', 'keys', 'reason', 'read_domain',
+            'route_epoch', 'credit_rows', 'credit_bytes', 'storage_bytes')},
+            'producer_count': len(item['producer_partitions']),
+            'consumer_count': len(item['consumer_partitions'])})
+    result = {key: physical[key] for key in ('plan_id', 'plan_revision', 'recovery', 'limitations', 'scopes')}
+    result.update(stages=stages, exchanges=exchanges,
+        policy={key: physical['policy'][key] for key in ('provider', 'durability', 'fusion',
+            'default_partitions', 'max_replicas', 'required_recovery')},
+        residency={key: physical['residency'][key] for key in ('simultaneous_groups',
+            'control_reserved_bytes', 'consumer_reserved_slots', 'required_spill_bytes')})
+    if physical.get('jobs'):
+        result['value_edges'] = physical['value_edges']
+    return result
+
 
 def _semantic(graph, occurrence_id):
     for node in graph.nodes:

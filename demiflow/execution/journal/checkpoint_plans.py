@@ -22,9 +22,9 @@ def migrate(db):
 
 
 def _sealed(journal, action_id, physical_digest):
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
     limits = journal.recovery_identity()['limits']
-    sealed = load_sealed_plan(journal.directory, action_id, _max_carrier_bytes=limits['max_control_bytes'])
+    sealed = load_execution_plan(journal.directory, action_id, _max_carrier_bytes=limits['max_control_bytes'])
     physical = sealed.get('physical')
     if (physical is None or physical.schema not in ('demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7')
             or physical.plan_id != physical_digest or physical.checkpoint_storage_bytes is None):
@@ -113,8 +113,8 @@ def cut_plan(journal, value):
     marker = journal.source_binding(value['action_id'] + '-dataflow-sealed')
     if marker is None:
         return None
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
-    sealed = load_sealed_plan(journal.directory, value['action_id'],
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
+    sealed = load_execution_plan(journal.directory, value['action_id'],
         _max_carrier_bytes=journal.recovery_identity()['limits']['max_control_bytes'])
     physical = sealed.get('physical')
     if physical is None or physical.checkpoint_storage_bytes is None:

@@ -62,6 +62,7 @@ GUARDS = (
     'tests/test_ordered_union.py',
     'tests/test_control_response_decode.py',
     'tests/test_failure_workspace_bound.py',
+    'tests/test_physical_history_projection.py',
     'tests/test_write_selection_projection.py',
     'tests/test_forge_release_boundaries.py',
     'tests/test_release_gate.py',

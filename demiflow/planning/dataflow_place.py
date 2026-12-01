@@ -1654,7 +1654,7 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
         residency = replace(residency, required_spill_bytes=required)
     physical = PhysicalDataflow(
         schema=("demiflow.physical_dataflow.v6" if checkpoint_bytes is not None else
-                "demiflow.physical_dataflow.v4" if jobs else "demiflow.physical_dataflow.v3"),
+                "demiflow.physical_dataflow.v5"),
         checkpoint_storage_bytes=checkpoint_bytes,
         jobs=jobs, value_edges=values,
         dag_id=graph.dag_id,

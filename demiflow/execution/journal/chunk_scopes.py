@@ -87,8 +87,8 @@ def prepare(journal, *, allocation_scope_id, scope_proposal, binding, physical_p
     if not isinstance(physical_proof, dict):
         raise DataflowError('FENCED', 'Chunk staging needs its actual held physical owner proof')
     proof = json.loads(document(physical_proof, 65536))
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
-    sealed = load_sealed_plan(journal.directory, action_id,
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
+    sealed = load_execution_plan(journal.directory, action_id,
         _max_carrier_bytes=journal.recovery_identity()['limits']['max_control_bytes'])
     physical = sealed.get('physical')
     if physical is None or physical.schema != 'demiflow.physical_dataflow.v7' or not physical.chunk_policies:

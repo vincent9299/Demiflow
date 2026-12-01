@@ -46,14 +46,45 @@ def sealed_plan_view(directory, action_id, *, journal=None):
     if marker is None:
         return None
     from demiflow.execution.seal.sealed_plans import load_sealed_plan
-    from demiflow.execution.journal.dataflow_history import build_plan_view
-    bundle = load_sealed_plan(directory, action_id)
-    view = build_plan_view(bundle['graph'], bundle['sealed'], bundle['physical'], observations=())
+    bundle = load_sealed_plan(directory, action_id, _reader=journal)
+    view = _history_plan_view(directory, bundle)
     return dict(version=bundle['version'], action_id=action_id,
-                dag_id=bundle['graph'].dag_id, plan_id=bundle['physical'].plan_id,
+                dag_id=bundle['graph'].dag_id, plan_id=bundle['physical']['plan_id'],
                 sealed_at=marker.get('sealed_at') if type(marker) is dict else None,
                 plan_view=view,
                 recovery_restriction=journal.source_binding(action_id + _RECOVERY_RESTRICTION))
+
+
+def _history_plan_view(directory, bundle, *, max_bytes=4 * 1024**2, deadline=None):
+    """Keep historical resource/exchange display from the authenticated carrier.
+
+    06 has checked every original physical field and digest. Re-read that same
+    content-addressed ref for display only, without constructing old execution
+    classes or expanding the eight-key execution-neutral projection.
+    """
+    import json
+    from demiflow.execution.storage.objects import readonly_run_store
+    from demiflow.execution.storage.reading import read_sealed_chunks
+    from demiflow.execution.seal.sealed_plans import sealed_read_bounds
+    from demiflow.execution.seal.plan import PHYSICAL_MEDIA
+    from demiflow.execution.journal.dataflow_history import build_plan_view
+    ref = bundle['sealed'].physical_ref
+    store = readonly_run_store(directory, store_id=ref.store_id, bounds=sealed_read_bounds())
+    try:
+        chunks = read_sealed_chunks(store, ref, media_type=PHYSICAL_MEDIA, max_bytes=max_bytes)
+        try:
+            parts = []
+            for part in chunks:
+                _check_read(deadline)
+                parts.append(part)
+            frame = json.loads(b''.join(parts))
+            _check_read(deadline)
+            return build_plan_view(bundle['graph'], bundle['sealed'], bundle['physical'], observations=(),
+                                    physical_document=frame['payload'])
+        finally:
+            chunks.close()
+    finally:
+        store.close()
 
 
 def sealed_plan_binding(directory, action_id, *, journal=None):
@@ -123,7 +154,6 @@ def read_action_plan(directory, action_id, *, max_bytes, deadline=None):
     restriction = journal.source_binding(action_id + _RECOVERY_RESTRICTION)
     if marker is not None:
         from demiflow.execution.seal.sealed_plans import load_sealed_plan
-        from demiflow.execution.journal.dataflow_history import build_plan_view
         if type(marker) is not dict:
             raise PlanContractError('invalid_contract', 'Invalid v3 seal marker')
         references = [marker.get(key) for key in ('logical_ref', 'physical_ref', 'code_pin_ref', 'identity_bridge_ref', 'constants_ref')]
@@ -140,9 +170,9 @@ def read_action_plan(directory, action_id, *, max_bytes, deadline=None):
                 raise PlanContractError('artifact_too_large', 'V3 carrier exceeds read budget')
         bundle = load_sealed_plan(directory, action_id, _reader=journal,
                                   _max_carrier_bytes=max_bytes, _deadline=deadline)
-        view = build_plan_view(bundle['graph'], bundle['sealed'], bundle['physical'], observations=())
+        view = _history_plan_view(directory, bundle, max_bytes=max_bytes, deadline=deadline)
         result = dict(version=bundle['version'], action_id=action_id, engine_run_id=(identity or {}).get('run_id'),
-                      dag_id=bundle['graph'].dag_id, plan_id=bundle['physical'].plan_id,
+                      dag_id=bundle['graph'].dag_id, plan_id=bundle['physical']['plan_id'],
                       sealed_at=marker.get('sealed_at'), plan_view=view, artifact_manifest_ref=None,
                       identity_bridge_ref=view.get('identity_bridge_ref'), code_pin_ref=view.get('code_pin_ref'),
                       recovery_restriction=restriction)

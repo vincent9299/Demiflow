@@ -648,8 +648,8 @@ class DataflowCheckpointCoordinator:
 
     def _boundary_graph(self):
         """Query the original 06 seal, never a currently edited business graph."""
-        from demiflow.execution.seal.sealed_plans import load_sealed_plan
-        sealed = load_sealed_plan(self._action.context.directory, self._action.action_id)
+        from demiflow.execution.seal.sealed_plans import load_execution_plan
+        sealed = load_execution_plan(self._action.context.directory, self._action.action_id)
         if sealed['physical'] != self._physical:
             raise DataflowError('FENCED', 'Boundary proof differs from the original sealed physical plan')
         return sealed['graph']

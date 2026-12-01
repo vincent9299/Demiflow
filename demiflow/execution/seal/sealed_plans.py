@@ -80,24 +80,46 @@ def sealed_read_bounds():
 
 
 def _load_sealed_v3(directory, action_id, marker, *, _reader=None, _max_carrier_bytes=None, _deadline=None):
-    """v3 branch: read and fully validate the original artifacts via load_dataflow."""
-    from demiflow.execution.seal.plan import load_dataflow
-    from demiflow.execution.contracts.dataflow_codec import decode_history_reference as _ref_from_json
-    ref = _ref_from_json(marker["physical_ref"], "physical_ref")
+    """The native query bundle contains only a read-only physical projection."""
+    from demiflow.execution.seal.plan import read_sealed_projection
+    from demiflow.execution.contracts.dataflow_codec import decode_history_reference
     from demiflow.execution.storage.objects import readonly_run_store
+    ref = decode_history_reference(marker["physical_ref"], "physical_ref")
     bounds = sealed_read_bounds()
     store = readonly_run_store(directory, store_id=ref.store_id, bounds=bounds)
-    graph, physical, sealed = load_dataflow(Path(directory), action_id, store=store, bounds=bounds, _reader=_reader,
-                                             _max_carrier_bytes=_max_carrier_bytes, _deadline=_deadline)
-    return {"version": "v4" if marker["schema"] == "demiflow.dataflow_seal.v4" else "v3", "facts": marker, "graph": graph,
-            "physical": physical, "sealed": sealed}
+    try:
+        result = read_sealed_projection(Path(directory), action_id, store=store, bounds=bounds,
+            _reader=_reader, _max_carrier_bytes=_max_carrier_bytes, _deadline=_deadline)
+        return dict(version="v4" if marker["schema"] == "demiflow.dataflow_seal.v4" else "v3", **result)
+    finally:
+        store.close()
+
+
+def load_execution_plan(directory, action_id, *, _max_carrier_bytes=None):
+    """Load the current sealed execution for checkpoint authorities, never history."""
+    from demiflow.execution.seal.plan import load_dataflow, _validate_seal_marker, _SEAL_KEY
+    from demiflow.execution.contracts.dataflow_codec import decode_history_reference
+    from demiflow.execution.storage.objects import readonly_run_store
+    from demiflow.execution.journal.run_reader import _ReadonlyJournal
+    _check_action_id(action_id)
+    reader = _ReadonlyJournal(directory)
+    facts = reader.source_binding(action_id + _SEAL_KEY)
+    _validate_seal_marker(facts)
+    ref = decode_history_reference(facts['physical_ref'], 'physical_ref')
+    bounds = sealed_read_bounds()
+    store = readonly_run_store(directory, store_id=ref.store_id, bounds=bounds)
+    try:
+        graph, physical, sealed = load_dataflow(Path(directory), action_id, store=store,
+            bounds=bounds, _reader=reader, _max_carrier_bytes=_max_carrier_bytes)
+        return dict(facts=facts, graph=graph, physical=physical, sealed=sealed)
+    finally:
+        store.close()
 
 
 def load_sealed_plan(directory, action_id, *, version=None, _reader=None, _max_carrier_bytes=None, _deadline=None) -> dict:
     """Read the original F1 sealed plan; readable even without execution bindings.
 
-    An explicit v3 branch delegates to ``load_dataflow`` when the action carries a
-    v3 native seal marker; the v1/v2 F1 path below is preserved byte-for-byte (its
+    The native branch returns an authenticated read-only projection; the v1/v2 F1 path below is preserved byte-for-byte (its
     validation and original digests are never recomputed). ``version='v2'``
     selects the original F1 v1/v2 family for a legacy reader; ``'v3'`` selects
     the native v3 carrier. An explicit selection never falls back or rewrites
@@ -106,7 +128,8 @@ def load_sealed_plan(directory, action_id, *, version=None, _reader=None, _max_c
     _check_action_id(action_id)
     if version not in (None, 'v2', 'v3', 'v4'):
         raise PlanContractError('invalid_contract', 'Unknown sealed plan version')
-    journal = RunJournal(directory) if _reader is None else _reader
+    from demiflow.execution.journal.run_reader import _ReadonlyJournal
+    journal = _ReadonlyJournal(directory, deadline=_deadline) if _reader is None else _reader
     if not journal.path.is_file():
         raise PlanContractError("missing_plan", "run journal is absent")
     v3_marker = journal.source_binding(action_id + "-dataflow-sealed")
@@ -157,7 +180,10 @@ def _load_bindings_v3(directory, action_id, sealed_plan):
     from demiflow.execution.storage.objects import readonly_run_store
     store = readonly_run_store(directory, store_id=sealed.physical_ref.store_id, bounds=sealed_read_bounds())
     ref = sealed.identity_bridge_ref
-    doc = _store_read_json(store, ref, max_bytes=MAX_BINDINGS_BYTES)
+    try:
+        doc = _store_read_json(store, ref, max_bytes=MAX_BINDINGS_BYTES)
+    finally:
+        store.close()
     _require(doc.get("action_id") == action_id,
              "identity_mismatch", "v3 bindings action_id differs from the sealed plan")
     _require(doc.get("dag_id") == graph.dag_id,
@@ -166,7 +192,7 @@ def _load_bindings_v3(directory, action_id, sealed_plan):
     # physical placement is bound by the enclosing sealed manifest and digest.
     # Unavailable v3 bridge documents additionally carry their physical id.
     if doc.get("schema") != "demiflow.identity_bridge.v1":
-        _require(doc.get("plan_id") == physical.plan_id,
+        _require(doc.get("plan_id") == physical["plan_id"],
                  "identity_mismatch", "v3 bindings plan_id differs from the sealed plan")
     _require("worker_groups" not in doc and "driver" not in doc,
              "unsupported_layout", "v3 bindings must not carry v2 driver/worker placement")
