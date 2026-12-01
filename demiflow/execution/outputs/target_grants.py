@@ -82,6 +82,8 @@ def check_write_grant(run, action_id, occurrence, binding, *, kind):
     grants = run.journal.source_binding(action_id + '-write-target-grants')
     if grants is None:
         return  # Direct SDK execution has no additional host admission layer.
+    if binding is None:
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Managed output has no target admission adapter')
     grant = grants.get(occurrence)
     baseline = binding['baseline'] if kind == 'file' else binding['base_version']
     if grant is None or baseline != grant['baseline']:

@@ -117,6 +117,7 @@ class GraphWriteService:
         work = whole_work_id(self.execution._physical.plan_id, stage.stage_id, stage.partitions[0])
         scope = write_scope_id(self.action.action_id, node.occurrence_id, work, 0)
         config = thaw_json(node.kernel.configuration)
+        binding = None  # Custom targets have no built-in native target baseline.
         if config['target_kind'] == 'file':
             from .file_sink import FileWriteTarget, bind_file_target
             binding = bind_file_target(self.run, scope, FileWriteTarget.from_arguments(config['target']), mode=config['mode'])
