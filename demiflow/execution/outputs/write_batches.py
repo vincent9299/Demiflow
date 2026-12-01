@@ -253,6 +253,9 @@ class GraphWriteBatches:
             with payload_scope(self.run, None, owner_limits=limits):
                 fact = self.run.journal.latest_execution_commit(operation)
                 if fact is not None and fact['status'] != 'pending':
+                    from .object_sink import object_rows_for_write_scope
+                    sink = object_rows_for_write_scope(self.action, scope, sink,
+                        prepared=fact['prepared']['sinks'][sink_id], status=fact['status'])
                     fact, = coordinator.recover({sink_id: sink})
                 else:
                     target = batch['data_ref']
@@ -260,27 +263,35 @@ class GraphWriteBatches:
                         dict(partition_id=body['partition'], data_ref=target,
                              rows=batch['rows'], bytes=target['size_bytes'])], total_rows=batch['rows'],
                         total_bytes=0 if target is None else target['size_bytes'], columns=None)
+                    def input_blocks(read_bounds):
+                        original = publication_blocks(manifest, store=self.store, bounds=read_bounds,
+                            batch_rows=self.run.limits['batch_rows'],
+                            publication_workspace=read_bounds.max_resident_bytes, publication_metadata=True)
+                        from .write_projection import selected_blocks
+                        members = None if batch.get('selected') is None else frozenset(batch['selected'])
+                        choices = None if members is None else (index in members for index in range(batch['rows']))
+                        return selected_blocks(original, choices=choices,
+                            columns=self.target.schema.names if self.material is None and self.target.schema is not None
+                                    else None, bounds=read_bounds)
                     if self.material is not None:
                         from .material_batches import selected_material_rows
                         blocks = selected_material_rows(batch, sink=sink, partition=body['partition'])
                     else:
-                        blocks = publication_blocks(manifest, store=self.store, bounds=bounds,
-                            batch_rows=self.run.limits['batch_rows'], publication_workspace=bounds.max_resident_bytes,
-                            publication_metadata=True)
-                        from .write_projection import selected_blocks
-                        members = None if batch.get('selected') is None else frozenset(batch['selected'])
-                        choices = None if members is None else (index in members for index in range(batch['rows']))
-                        blocks = selected_blocks(blocks, choices=choices,
-                            columns=self.target.schema.names if self.target.schema is not None else None, bounds=bounds)
+                        blocks = input_blocks(bounds)
                         if self.target.mode == 'overwrite' and sink.spec.mode == 'append' and sink.native is not None:
                             from .write_schema import complete_overwrite
+                            write_schema = sink.spec.schema
                             def completed(source):
                                 try:
                                     for block in source:
-                                        yield complete_overwrite(block, sink.spec.schema, self.run.limits)
+                                        yield complete_overwrite(block, write_schema, self.run.limits)
                                 finally:
                                     source.close()
                             blocks = completed(blocks)
+                    from .object_sink import object_rows_for_write_scope
+                    sink = object_rows_for_write_scope(self.action, scope, sink,
+                        blocks_factory=input_blocks, bounds=bounds,
+                        status=fact['status'] if fact is not None else None)
                     try:
                         fact = coordinator.commit(1, outputs={sink_id: (sink, blocks)},
                                                  position=SourcePosition(body['work_id'], body['ordinal'] + 1))
@@ -355,6 +366,9 @@ class GraphWriteBatches:
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'Completed write lacks a prepared scope')
             return scope, None, version, has_native
         action, sink = self._adapter(declaration, scope)
+        from .object_sink import object_rows_for_write_scope
+        sink = object_rows_for_write_scope(self.action, action, sink,
+            prepared=fact['prepared']['sinks'][occurrence], status=fact['status'])
         try:
             coordinator = CommitCoordinator(action)
             if recover and fact['status'] != 'acked':

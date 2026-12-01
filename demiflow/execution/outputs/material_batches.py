@@ -139,9 +139,26 @@ class MaterialBatchSink(Datasink):
         if declaration is None or declaration['target'] != self.declaration['target']:
             raise DataflowError('CORRUPT_ARTIFACT', 'Material reference changed its original target')
         action = RunAction(self.scope.context, action_id, declaration)
+        prepared = original['prepared']['sinks'][self.sink_id]
+        from .object_sink import is_object_write_preparation, object_rows_for_write_scope
+        if is_object_write_preparation(prepared):
+            parent = self.scope.context.journal.execution_action(self.parent_action_id)
+            if parent is None:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Material objects lost their original parent')
+            parent = RunAction(self.scope.context, self.parent_action_id, parent['declaration'])
+            rows = MaterialBatchSink(action, declaration, store=self.store, bounds=self.bounds,
+                                     parent_action_id=self.parent_action_id)
+            composite = object_rows_for_write_scope(parent, action, rows,
+                prepared=prepared, status=original['status'])
+            try:
+                composite.inspect_recorded(prepared, commit_write_context(action, native['commit_id']),
+                                           original['receipts'][self.sink_id])
+            finally:
+                rows.close()
+            return
         sink = material_sink(self.target, action, self.store, self.bounds,
                              sink_id=self.sink_id, rows=native['data']['rows'])
-        sink.inspect_recorded(original['prepared']['sinks'][self.sink_id]['native'],
+        sink.inspect_recorded(prepared['native'],
                               commit_write_context(action, native['commit_id']), native)
 
     def inspect(self, prepared, context):

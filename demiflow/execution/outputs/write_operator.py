@@ -391,11 +391,15 @@ class GraphWriteService:
         target, sink_id, _, bounds, disk_bytes = self._whole_target(node)
         scope = RunAction(self.run, scope_id, declaration)
         prepared = fact['prepared']['sinks'].get(sink_id)
-        empty = type(prepared) is dict and prepared.get('schema') == 'demiflow.empty-write-selection.v1'
+        from .object_sink import is_object_write_preparation, object_rows_for_write_scope
+        row_prepared = prepared['rows'] if is_object_write_preparation(prepared) else prepared
+        empty = type(row_prepared) is dict and row_prepared.get('schema') == 'demiflow.empty-write-selection.v1'
         if empty and (not config.get('write_selection') or config['mode'] in {'create', 'overwrite'}):
             raise DataflowError('CORRUPT_ARTIFACT', 'Whole write cannot substitute an empty selection receipt')
         sink = (NoEffectSink(scope, sink_id) if empty else
                 resolve_native_target(scope, target, write_options=options, schema_merge_disk_bytes=disk_bytes))
+        sink = object_rows_for_write_scope(self.action, scope, sink,
+                                          prepared=prepared, status=fact['status'])
         try:
             with run_scope(self.run):
                 CommitCoordinator(scope).inspect_completed(fact, {sink_id: sink})
@@ -476,19 +480,30 @@ class GraphWriteService:
             existing = self.run.journal.latest_execution_commit(scope_id)
             try:
                 if existing is not None and existing['status'] != 'pending':
+                    from .object_sink import object_rows_for_write_scope
+                    sink = object_rows_for_write_scope(self.action, scope, sink,
+                        prepared=existing['prepared']['sinks'][sink_id], status=existing['status'])
                     fact, = coordinator.recover({sink_id: sink})
                 else:
                     manifest = self._manifest(ref, spec, body['partition'], bounds=bounds)
                     if selection is not None and selection['rows'] != manifest['total_rows']:
                         raise DataflowError('CORRUPT_ARTIFACT', 'Write selection changed the original input size')
                     from demiflow.execution.outputs.sinks import publication_blocks
-                    blocks = publication_blocks(manifest, store=self.store, bounds=bounds,
-                        batch_rows=self.run.limits['batch_rows'],
-                        publication_workspace=bounds.max_resident_bytes, publication_metadata=True, finite=True)
                     from .write_projection import selected_blocks, selection_bits
-                    blocks = selected_blocks(blocks,
-                        choices=selection_bits(selection, store=self.store, bounds=bounds) if selection is not None else None,
-                        columns=getattr(getattr(target, 'schema', None), 'names', None), bounds=bounds)
+                    def input_blocks(read_bounds):
+                        original = publication_blocks(manifest, store=self.store, bounds=read_bounds,
+                            batch_rows=self.run.limits['batch_rows'],
+                            publication_workspace=read_bounds.max_resident_bytes,
+                            publication_metadata=True, finite=True)
+                        return selected_blocks(original,
+                            choices=selection_bits(selection, store=self.store, bounds=read_bounds)
+                                    if selection is not None else None,
+                            columns=getattr(getattr(target, 'schema', None), 'names', None), bounds=read_bounds)
+                    from .object_sink import object_rows_for_write_scope
+                    sink = object_rows_for_write_scope(self.action, scope, sink,
+                        blocks_factory=input_blocks, bounds=bounds,
+                        status=existing['status'] if existing is not None else None)
+                    blocks = input_blocks(bounds)
                     try:
                         fact = coordinator.commit(1, outputs={sink_id: (sink, blocks)},
                             position=SourcePosition(body['work_id'], manifest['total_rows']))

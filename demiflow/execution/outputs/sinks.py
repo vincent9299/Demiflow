@@ -108,6 +108,10 @@ class _CallbackSink(Datasink):
 
 def publication_has_no_lookup(sink, prepared):
     """Trusted adapter fact used by 13, never a user-provided capability flag."""
+    from .object_sink import ObjectRowsSink, is_object_write_preparation
+    if type(sink) is ObjectRowsSink and is_object_write_preparation(prepared):
+        body = sink.write_preparation(prepared)
+        return publication_has_no_lookup(sink.rows, body['rows'])
     from demiflow.collect.document_publication import DocumentPublicationSink
     from .material_batches import MaterialBatchSink
     return (type(sink) in (_CallbackSink, DocumentPublicationSink)
@@ -117,6 +121,9 @@ def publication_has_no_lookup(sink, prepared):
 
 def inspect_recorded_publication(sink, prepared, context, receipt):
     """Keep independently verifiable local material beside a recorded callback receipt."""
+    from .object_sink import ObjectRowsSink, is_object_write_preparation
+    if type(sink) is ObjectRowsSink and is_object_write_preparation(prepared):
+        return sink.inspect_recorded(prepared, context, receipt)
     from demiflow.execution.contracts.recovery_contract import validate_receipt
     from demiflow.collect.document_publication import DocumentPublicationSink
     from .material_batches import MaterialBatchSink
