@@ -105,7 +105,7 @@ def _install_driver_crash(run, location):
                 producers = {edge.edge_id: edge.producer for edge in plan['graph'].edges}
                 for channel in finished.channels.values():
                     ref = channel['state_ref']
-                    obj = run.directory / '.dataflow-store' / ref.store_id / 'objects' / ref.key
+                    obj = run.directory / '.dataflow-store' / ref['store_id'] / 'objects' / ref['key']
                     frontier = json.loads(obj.read_bytes())
                     edge = frontier['channel_state']['edge_id']
                     producer = producers[edge]
