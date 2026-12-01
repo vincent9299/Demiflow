@@ -109,6 +109,20 @@ class GraphWriteService:
             if len(predecessors) != 1:
                 raise DataflowError('INVALID_CONTRACT', 'Whole write input has no sealed producer')
             self._targets[node.occurrence_id] = (node, stage, edges[0], predecessors[0])
+            self._bind_whole_target(node, stage)
+
+    def _bind_whole_target(self, node, stage):
+        # The deterministic scope is still committed only after real whole EOI.
+        # This original source binding fixes its target before paid upstream work.
+        work = whole_work_id(self.execution._physical.plan_id, stage.stage_id, stage.partitions[0])
+        scope = write_scope_id(self.action.action_id, node.occurrence_id, work, 0)
+        config = thaw_json(node.kernel.configuration)
+        if config['target_kind'] == 'file':
+            from .file_sink import FileWriteTarget, bind_file_target
+            bind_file_target(self.run, scope, FileWriteTarget.from_arguments(config['target']), mode=config['mode'])
+        elif config['target_kind'] in {'lance_whole', 'lance_schema_merge'}:
+            from .lance_sink import spec_from_identity, bind_lance_target
+            bind_lance_target(self.run, scope, spec_from_identity(config['target']))
 
     def request(self, command, record, *, lease, work_id=None, partition_id=None):
         body = dict(record)
@@ -186,6 +200,9 @@ class GraphWriteService:
             target = spec_from_identity(config['target'])
             bounds = replace(bounds, max_resident_bytes=bounds.max_resident_bytes - SCHEMA_MERGE_RSS)
             disk_bytes = bounds.max_spill_bytes
+            sink_id = 'lance'
+        elif config['target_kind'] == 'lance_whole':
+            target = spec_from_identity(config['target'])
             sink_id = 'lance'
         else:
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Graph write has no bound target adapter')

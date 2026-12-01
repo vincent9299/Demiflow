@@ -240,13 +240,16 @@ def graph_write_configuration(operation):
                 raise DataflowError('UNSUPPORTED_CAPABILITY',
                     'Batch Lance write requires a local explicit schema and a fixed existing version or create')
             declaration, kind = describe(target), 'lance_batch'
-        else:
+        elif (target.mode == 'merge' and target.schema is not None
+              and target.expected_version is not None and target.when_not_matched in {'error', 'ignore'}):
             from demiflow.lance.schema_merge import validate_schema_merge_declaration
             try:
                 validate_schema_merge_declaration(target)
             except InvalidLanceRequest as exc:
                 raise DataflowError('UNSUPPORTED_CAPABILITY', str(exc)) from exc
             declaration, kind = describe(target), 'lance_schema_merge'
+        else:
+            declaration, kind = describe(target), 'lance_whole'
     else:
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Graph write requires a supported passive target declaration')
     document(declaration)

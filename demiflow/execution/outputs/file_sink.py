@@ -62,29 +62,42 @@ class _BudgetFile:
         self.closed = True
 
 
+def bind_file_target(run, scope_id, target, *, mode):
+    """Fix the original target baseline before business execution or staging."""
+    if mode not in ('create', 'overwrite'):
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'File target supports create or overwrite')
+    path = Path(target.path).absolute()
+    if any(p.is_symlink() for p in (path, *path.parents)):
+        raise RecoveryContractError('File output destination contains a symlink or traversal')
+    key = scope_id + '-file-target'
+    declaration = {'target': str(path), 'format': target.format,
+                   'mode': mode, 'options': dict(target.options), 'commit_scope': 'whole'}
+    binding = run.journal.source_binding(key)
+    if binding is None:
+        binding = {**declaration, 'baseline': _info(path)}
+        if mode == 'create' and binding['baseline'] is not None:
+            raise DataflowError('SOURCE_CHANGED', 'Create file target already exists')
+        run.journal.bind_source(run.fence, key, binding)
+    if any(binding.get(k) != v for k, v in declaration.items()):
+        raise RecoveryContractError('File output target binding changed')
+    return binding
+
+
 class FileSink(Datasink):
-    def __init__(self, action, arguments):
+    def __init__(self, action, arguments, *, mode='overwrite'):
         target = arguments if type(arguments) is FileWriteTarget else FileWriteTarget.from_arguments(arguments)
         self.action, self.run = action, action.context
-        self.format = target.format
+        self.mode, self.format = mode, target.format
         self.target = Path(target.path).absolute()
-        if any(p.is_symlink() for p in (self.target, *self.target.parents)):
-            raise RecoveryContractError('File output destination contains a symlink or traversal')
         self.options = dict(target.options)
-        key = self.action.action_id + '-file-target'
-        binding = self.run.journal.source_binding(key)
-        declaration = {'target': str(self.target), 'format': self.format}
-        if binding is None:
-            binding = {**declaration, 'baseline': _info(self.target)}
-            self.run.journal.bind_source(self.run.fence, key, binding)
-        if any(binding[k] != v for k, v in declaration.items()):
-            raise RecoveryContractError('File output target binding changed')
+        binding = bind_file_target(self.run, action.action_id, target, mode=mode)
         self.baseline = binding['baseline']
         self.root = self.run.object_namespace(self.target.parent) / 'files' / action.action_id
         self.root.mkdir(parents=True, exist_ok=True)
 
     def recovery_identity(self):
-        return {'kind': 'file', 'format': self.format, 'path': str(self.target), 'options': self.options}
+        return {'kind': 'file', 'format': self.format, 'path': str(self.target),
+                'options': self.options, 'mode': self.mode, 'commit_scope': 'whole'}
 
     @contextmanager
     def _lock(self):

@@ -18,6 +18,36 @@ from demiflow.execution.storage.state_artifacts import atomic_bytes
 from demiflow.execution.contracts.errors import ExecutionBudgetExceeded
 
 
+def bind_lance_target(run, scope_id, spec):
+    """Bind one original publication scope to the observed version or absence."""
+    key = scope_id + '-lance-target'
+    declaration = dict(request_hash=spec.content_hash, uri=spec.uri, mode=spec.mode)
+    binding = run.journal.source_binding(key)
+    if binding is None:
+        try:
+            current = inspect_lance(spec.uri, None, spec.storage_options)
+            base = current.resolved_version
+        except LanceResourceNotFound:
+            base = None
+        if spec.mode == 'create' and base is not None:
+            raise LanceWriteConflict('Create target already exists')
+        if spec.expected_version is not None and base != spec.expected_version:
+            raise LanceWriteConflict('Lance CAS baseline changed before source execution')
+        if base is not None and spec.mode == 'append' and spec.schema is not None:
+            from demiflow.lance.storage import require_compatible_schema
+            from demiflow.errors import InvalidLanceRequest
+            try:
+                require_compatible_schema(spec.schema, current.schema)
+            except InvalidLanceRequest as exc:
+                raise DataflowError('UNSUPPORTED_CAPABILITY',
+                    'Append cannot change the fixed target schema in one native transaction') from exc
+        binding = dict(declaration, base_version=base)
+        run.journal.bind_source(run.fence, key, binding)
+    if any(binding.get(key) != value for key, value in declaration.items()):
+        raise RecoveryContractError('Lance output target binding changed')
+    return binding
+
+
 class LanceSink(Datasink):
     def __init__(self, action, spec, *, exact_merge_source=False, schema_merge_disk_bytes=None):
         self.action, self.run, self.spec = action, action.context, spec
@@ -25,6 +55,7 @@ class LanceSink(Datasink):
         self.exact_merge_source = exact_merge_source
         self.schema_merge_disk_bytes = schema_merge_disk_bytes
         self.root = self.run.directory / "materializations" / action.action_id / "lance"
+        self.target_binding = bind_lance_target(self.run, action.action_id, spec)
 
     def write(self, blocks, context):
         raise RecoveryContractError("Lance sink requires the native commit protocol")
@@ -36,11 +67,15 @@ class LanceSink(Datasink):
             base = current.resolved_version
         except LanceResourceNotFound:
             base = None
+        if base != self.target_binding['base_version']:
+            raise LanceWriteConflict('Lance target changed after its original admission')
         if self.spec.mode == "create" and base is not None:
             raise LanceWriteConflict("Create target already exists")
         if self.spec.expected_version is not None and base != self.spec.expected_version:
             raise LanceWriteConflict("Lance CAS baseline changed")
-        if self.schema_merge_disk_bytes is not None:
+        schema_additions = (self.schema_merge_disk_bytes is not None
+                            and bool(set(self.spec.schema.names) - set(current.schema.names)))
+        if schema_additions:
             from demiflow.lance.schema_merge import added_columns
             added_columns(self.spec, current.schema)
         append_schema = current.schema if self.spec.mode == 'append' and base is not None else None
@@ -137,7 +172,7 @@ class LanceSink(Datasink):
                 digest.update(raw)
         result = dict(path=str(path.relative_to(self.run.directory)), bytes=path.stat().st_size,
                       sha256=digest.hexdigest(), rows=rows, schema_hash=schema_hash(schema), base_version=base)
-        if self.schema_merge_disk_bytes is not None:
+        if schema_additions:
             from demiflow.lance.schema_merge import persist_schema_merge
             result['schema_merge'] = persist_schema_merge(self.run, self.spec,
                 source=path, source_rows=rows, root=self.root, disk_limit=self.schema_merge_disk_bytes,

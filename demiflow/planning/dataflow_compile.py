@@ -1071,8 +1071,8 @@ def capture_graph(request: ActionRequest, *, bounds: Bounds, inputs=None, on_com
     capture = _Capture(request, bounds, inputs)
     producer = capture.capture_chain(request.source, request.plan, ())
     barriers = tuple(node for node in capture.nodes if 'completion_barrier' in node.kernel.configuration)
-    if len(barriers) > 1 or barriers and not any(type(op) is ops.WriteOp for op in request.plan.operations):
-        raise _error('UNSUPPORTED_CAPABILITY', 'Graph write requires one target on the consumed Dataset path')
+    if barriers and not any(type(op) is ops.WriteOp for op in request.plan.operations):
+        raise _error('UNSUPPORTED_CAPABILITY', 'Graph write requires a target on the consumed Dataset path')
     captured_terminal = producer if _explain else capture.capture_terminal(producer)
     from .dataflow_configuration import report_configuration_stage
     def report_stage(stage):

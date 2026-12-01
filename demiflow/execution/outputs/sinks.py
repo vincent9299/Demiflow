@@ -51,8 +51,7 @@ def describe_target(target, *, mode: str, commit_scope: str) -> Mapping:
             raise DataflowError('INVALID_CONTRACT', 'Write mode differs from its sealed Lance declaration')
         lookup, prepared, output_ref = ('limited' if mode == 'merge' else 'supported'), True, True
     elif type(target) in (FileWriteTarget, FileSink):
-        # The existing action replaces a bound file, creating it if absent.
-        modes, lookup, prepared = ('overwrite',), 'supported', True
+        modes, lookup, prepared = ('create', 'overwrite'), 'supported', True
     else:
         _require_durable(target)
         # Such a sink may prove a particular receipt under the formal
@@ -111,7 +110,7 @@ def resolve_native_target(action, target_identity, *, write_options, exact_merge
         return LanceSink(action, target_identity, exact_merge_source=exact_merge_source,
                          schema_merge_disk_bytes=schema_merge_disk_bytes)
     if type(target_identity) is FileWriteTarget:
-        return FileSink(action, target_identity)
+        return FileSink(action, target_identity, mode=write_options['mode'])
     return target_identity
 
 
