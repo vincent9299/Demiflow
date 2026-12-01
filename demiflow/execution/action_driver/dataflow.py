@@ -25,6 +25,7 @@ from ..contracts.dataflow import (
 )
 from ..contracts.dataflow_errors import DataflowError
 from ..contracts.dataflow_kinds import EXECUTION_SHARE_EVENTS
+from ..contracts.operator_execution import business_wait_mode
 from ..scheduler.placement import DataflowScheduler
 from demiflow.execution.action_driver.services import make_driver_services
 from demiflow.execution.outputs.terminals import open_terminal, TerminalSubscription
@@ -2146,15 +2147,17 @@ class DataflowExecution:
             if occurrence is not None:
                 assigned = {n for stage in endpoint._assignment.stages for n in stage.occurrences}
                 node = next((n for n in self._graph.nodes if n.occurrence_id == occurrence), None)
-                finite_fold = (node is not None and node.kernel.kind == 'reduce'
+                mode = business_wait_mode(node.kernel) if node is not None else None
+                finite_finish = (mode == 'finite_finish'
                     and node.kernel.inputs
                     and all(p.requirement == 'finite_complete' for p in node.kernel.inputs))
-                native_drain = (node is not None and node.kernel.kind in {'prompt', 'embedding'}
+                work_retirement = (mode == 'work_retirement'
+                    and node.kernel.inputs
+                    and all(p.requirement == 'incremental' for p in node.kernel.inputs)
                     and self._durable_residency is not None)
-                # Native requests only need this exemption when the sealed
-                # residency must retire their live owner. No arbitrary UDF or
-                # ordinary pending model can extend a coordination deadline.
-                if occurrence not in assigned or not (finite_fold or native_drain):
+                # The adapter proves its business boundary. Live work identity
+                # and the driver's actual retirement requirement authorize it.
+                if occurrence not in assigned or not (finite_finish or work_retirement):
                     raise DataflowError('FENCED', 'checkpoint wait lacks a sealed business drain boundary')
             sequences = self._checkpoint_wait_sequence
             if generation != expected or sequence <= sequences.get(event.allocation_id, 0):

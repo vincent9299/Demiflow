@@ -71,6 +71,12 @@ def test_original_fixed_identity_and_kernel_bytes(name, cold):
         encoded = json.loads(actual['ok']['canonical'])
         assert encoded['payload']['configuration'].pop('request_budgets') == expected
         actual = _record(lambda: encoded)
+    encoded = json.loads(actual['ok']['canonical'])
+    mode = encoded['payload']['configuration']['execution_contract'].pop('business_wait', None)
+    expected_wait = ('work_retirement' if name in {'map_prompt:0', 'map_prompt_async_options:0',
+        'map_embeddings:0', 'map_embeddings_options:0', 'agentmap_async:0'} else None)
+    assert mode == expected_wait
+    actual = _record(lambda: encoded)
     pending = {'map_prompt:0': (1, 1), 'map_prompt_async_options:0': (2, 1),
                'map_embeddings:0': (1, 16), 'map_embeddings_options:0': (2, 4)}
     if name in pending:

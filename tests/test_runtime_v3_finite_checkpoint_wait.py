@@ -38,7 +38,8 @@ def _driver(monkeypatch, *, peers=1):
             _assignment=NS(stages=(NS(occurrences=('fold',)),), source_splits=()))
     driver._scheduler = NS(leases=leases, scope_id='scope')
     driver._graph = NS(nodes=(NS(occurrence_id='fold', kernel=NS(kind='reduce',
-        inputs=(NS(requirement='finite_complete'),))),))
+        inputs=(NS(requirement='finite_complete'),),
+        configuration={'execution_contract': {'business_wait': 'finite_finish'}})),))
     driver._physical = NS(plan_revision=0)
     driver._action = NS(context=NS(attempt=1, fence='fence', ref=NS(run_id='run'),
         limits={'checkpoint_timeout_s': 60}))
@@ -119,14 +120,14 @@ def test_finite_business_never_extends_original_run_deadline(monkeypatch):
         driver._check_stop()
 
 
-@pytest.mark.parametrize('damage', ['boot', 'partition', 'occurrence', 'kind', 'port', 'generation'])
+@pytest.mark.parametrize('damage', ['boot', 'partition', 'occurrence', 'capability', 'port', 'generation'])
 def test_wait_evidence_is_bound_to_real_sealed_worker(monkeypatch, damage):
     driver, _ = _driver(monkeypatch)
     kwargs = {}
     if damage == 'boot': kwargs['boot'] = 'different-boot'
     if damage == 'partition': kwargs['partition'] = 'different-partition'
     if damage == 'occurrence': kwargs['occurrence'] = 'undeclared'
-    if damage == 'kind': driver._graph.nodes[0].kernel.kind = 'MapOp'
+    if damage == 'capability': driver._graph.nodes[0].kernel.configuration = {}
     if damage == 'port': driver._graph.nodes[0].kernel.inputs[0].requirement = 'incremental'
     if damage == 'generation': kwargs['generation'] = 2
     with pytest.raises(DataflowError) as error:
@@ -164,6 +165,7 @@ def _runner():
     runner = object.__new__(WorkerGraphRunner)
     runner._condition = threading.Condition()
     runner._checkpoint_finishes = set()
+    runner._checkpoint_business_calls = set()
     runner._checkpoint_wait_requested = False
     runner._checkpoint_wait_signature = None
     runner._checkpoint_wait_sequence = 0
@@ -186,7 +188,9 @@ def test_actual_finite_iterator_reports_pause_before_or_during_finish(pause_firs
         entered.set()
         assert release.wait(3)
         yield 'result'
-    kernel = NS(_spec=NS(kind='reduce'), finish_replayable=False, finish=finish)
+    kernel = NS(_spec=NS(kind='reduce', inputs=(NS(requirement='finite_complete'),),
+        configuration={'execution_contract': {'business_wait': 'finite_finish'}}),
+        finish_replayable=False, finish=finish)
     iterator = runner._finite_finish_iterator('fold', kernel, 'left')
     if pause_first: runner.receive({'kind': 'pause', 'activity_generation': 1})
     received, errors = [], []
@@ -209,7 +213,7 @@ def test_actual_finite_iterator_reports_pause_before_or_during_finish(pause_firs
         worker.join(3)
     assert not worker.is_alive() and not errors and received == ['result']
     assert runner.notices[-1][1]['occurrence_id'] is None
-    assert [payload['sequence'] for _, payload in runner.notices] == [1, 2, 3]
+    assert [payload['sequence'] for _, payload in runner.notices] == [1, 2, 3, 4, 5]
 
 
 def test_busy_event_uses_original_bounded_wire_and_activation_queue(monkeypatch):
@@ -236,7 +240,9 @@ def test_failed_fold_keeps_original_error_when_wait_cleanup_send_fails():
     def finish(port, **kwargs):
         raise failure
         yield
-    kernel = NS(_spec=NS(kind='reduce'), finish_replayable=False, finish=finish)
+    kernel = NS(_spec=NS(kind='reduce', inputs=(NS(requirement='finite_complete'),),
+        configuration={'execution_contract': {'business_wait': 'finite_finish'}}),
+        finish_replayable=False, finish=finish)
     runner.receive({'kind': 'pause', 'activity_generation': 1})
     send = runner._send
     def notify(kind, payload):

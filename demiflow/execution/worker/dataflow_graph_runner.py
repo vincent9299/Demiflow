@@ -19,6 +19,7 @@ from dataclasses import asdict
 
 from demiflow.execution.contracts.dataflow import FIXED_SCAN_BATCHES, ArtifactRef, CutContribution, WorkerStep
 from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.operator_execution import business_wait_mode
 from demiflow.execution.contracts.record_codec import _encode_record_document, _decode_record_document
 from demiflow.execution.exchange.dataflow_channels import reserve_credit, _route_record_document, snapshot_channels
 from demiflow.execution.exchange.dataflow_transport import read_peer, read_peer_many, MAX_PEER_BATCH, peer_batch_limit
@@ -94,7 +95,7 @@ class WorkerGraphRunner:
         self._checkpoint_wait_signature = None
         self._checkpoint_wait_sequence = 0
         self._park_wait_authorized = False
-        self._checkpoint_model_calls = set()
+        self._checkpoint_business_calls = set()
         self._closed_inputs = set()
         self._closed_outputs = set()
         self._drained_inputs = set()
@@ -746,13 +747,13 @@ class WorkerGraphRunner:
             return None
         occurrence = min(getattr(self, '_checkpoint_finishes', ()), default=None)
         if occurrence is None and getattr(self, '_park_wait_authorized', False):
-            # Parking retires this worker, so even journal-backed native calls
-            # must finish before its live owner can be released. This is
-            # business request time, not a stalled cut. Ordinary non-parking
-            # model calls still snapshot pending requests without this claim.
-            live = set(getattr(self, '_checkpoint_model_calls', ()))
+            # Retirement must wait for real admitted calls even when their
+            # pending input is snapshot-safe. Unstarted restore inputs provide
+            # no physical business-time evidence.
+            live = set(getattr(self, '_checkpoint_business_calls', ()))
             live.update(key[0] for key, kernel in self.e._kernels.items()
-                if kernel.pending_calls and kernel._spec.kind in {'prompt', 'embedding'})
+                if key[1] == self.partition and kernel.physical_calls_pending
+                and business_wait_mode(kernel._spec) == 'work_retirement')
             occurrence = min(live, default=None)
         signature = (getattr(self, '_activity_generation', 0), occurrence)
         previous = getattr(self, '_checkpoint_wait_signature', None)
@@ -765,19 +766,21 @@ class WorkerGraphRunner:
         return {'activity_generation': signature[0], 'sequence': self._checkpoint_wait_sequence,
                 'partition_id': self.partition, 'occurrence_id': occurrence}
 
-    def _model_results(self, occurrence, kernel, results):
-        """Expose serial native request time to the independent control thread.
+    def _business_results(self, occurrence, kernel, results, *, finite_finish=False):
+        """Observe actual next() calls under the original sealed wait capability.
 
-        Track only next(), never downstream output/ACK waiting. Concurrent
-        calls use the original pending-call evidence after next() returns.
+        Yielded output/ACK backpressure never owns business time. Concurrent
+        invocations separately retain their real physical-call evidence.
         """
-        if kernel._spec.kind not in {'prompt', 'embedding'}:
+        mode = 'finite_finish' if finite_finish else 'work_retirement'
+        if business_wait_mode(kernel._spec) != mode:
             yield from results
             return
+        active = self._checkpoint_finishes if finite_finish else self._checkpoint_business_calls
         iterator = iter(results)
         while True:
             with self._condition:
-                self._checkpoint_model_calls.add(occurrence)
+                active.add(occurrence)
                 notice = self._checkpoint_wait_notification()
             failure = None
             try:
@@ -791,7 +794,7 @@ class WorkerGraphRunner:
                 raise
             finally:
                 with self._condition:
-                    self._checkpoint_model_calls.discard(occurrence)
+                    active.discard(occurrence)
                     notice = self._checkpoint_wait_notification()
                 if notice is not None:
                     try:
@@ -799,42 +802,18 @@ class WorkerGraphRunner:
                     except BaseException as exc:
                         if failure is None:
                             raise
-                        failure.add_note('Native model wait cleanup failed: ' + str(exc))
+                        failure.add_note('Business wait cleanup failed: ' + str(exc))
             yield result
 
     def _finite_finish_iterator(self, occurrence, kernel, port):
         iterator = iter(kernel.finish(port, wait_for_calls=False))
-        if kernel._spec.kind != 'reduce' or kernel.finish_replayable:
+        if (business_wait_mode(kernel._spec) != 'finite_finish' or kernel.finish_replayable
+                or not kernel._spec.inputs
+                or any(p.requirement != 'finite_complete' for p in kernel._spec.inputs)):
             return iterator
-
-        def observed():
-            # The caller has observed all original input EOIs before entering
-            # this sealed finite reducer. Keep the evidence across yielded
-            # output: its live fold iterator still cannot be snapshotted.
-            with self._condition:
-                self._checkpoint_finishes.add(occurrence)
-                notice = self._checkpoint_wait_notification()
-            failure = None
-            try:
-                if notice is not None:
-                    self._send('checkpoint_wait', notice)
-                yield from iterator
-            except BaseException as exc:
-                failure = exc
-                raise
-            finally:
-                with self._condition:
-                    self._checkpoint_finishes.discard(occurrence)
-                    notice = self._checkpoint_wait_notification()
-                if notice is not None:
-                    try:
-                        self._send('checkpoint_wait', notice)
-                    except BaseException as notification_failure:
-                        if failure is None:
-                            raise
-                        failure.add_note('Finite checkpoint wait cleanup also failed: ' + str(notification_failure))
-
-        return observed()
+        # The caller has observed the original finite input EOIs. Only actual
+        # fold execution excludes time, never the consumer of a yielded result.
+        return self._business_results(occurrence, kernel, iterator, finite_finish=True)
 
     def _acknowledge_delivery(self, command):
         delivery = command['delivery_id']
@@ -2562,7 +2541,7 @@ class WorkerGraphRunner:
                 self._close_inputs(occ)
             return
         kernel = self.e._kernels[(occ, self.partition)]
-        for out in self._model_results(occ, kernel, kernel.push(port, record)):
+        for out in self._business_results(occ, kernel, kernel.push(port, record)):
             self._output(occ, out)
         if kernel._spec.kind == 'LimitOp' and kernel._emitted >= kernel._spec.configuration['limit']:
             self._finish_node(occ)
@@ -2789,7 +2768,7 @@ class WorkerGraphRunner:
                         previous = self._enter_node(occurrence)
                         try:
                             with growth_scope(reservation):
-                                for out in self._model_results(occurrence, kernel,
+                                for out in self._business_results(occurrence, kernel,
                                         kernel.finish(edge.input_port, wait_for_calls=False)):
                                     self._output(occurrence, out)
                         finally:

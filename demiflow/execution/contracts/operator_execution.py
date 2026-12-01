@@ -9,6 +9,7 @@ EXECUTION_EFFECTS = frozenset({'pure', 'replayable_external', 'committing', 'unk
 HISTORICAL_KERNEL_EFFECTS = EXECUTION_EFFECTS | {'journaled'}
 _FIELDS = frozenset({'row_local', 'batch_membership', 'state_ownership', 'instance_scope',
     'input_distribution', 'field_lineage', 'output_cardinality', 'snapshot_mode', 'replay_equivalence'})
+_OPTIONAL_FIELDS = frozenset({'pending_image', 'business_wait'})
 _KEYS = ('execution_contract', 'ordered_output', 'binding_adapter')
 _INPUT_FIELDS = frozenset({'kind', 'keys', 'key_encoding_version', 'partition_function'})
 _DISTRIBUTIONS = ('unknown', 'single', 'hash', 'range', 'round_robin')
@@ -33,10 +34,19 @@ def validate_execution_contract(spec):
         raise _invalid('incomplete capability tuple or historical effect')
     contract = config['execution_contract']
     adapter = config['binding_adapter']
-    if (not isinstance(contract, Mapping) or set(contract) not in (_FIELDS, _FIELDS | {'pending_image'})
+    if (not isinstance(contract, Mapping) or not _FIELDS <= set(contract) <= _FIELDS | _OPTIONAL_FIELDS
             or type(config['ordered_output']) is not bool
             or not isinstance(adapter, Mapping) or set(adapter) != {'adapter_id', 'version'}):
         raise _invalid('capability fields, ordered output or binding adapter')
+    if 'business_wait' in contract:
+        mode = contract['business_wait']
+        if type(mode) is not str or mode not in ('finite_finish', 'work_retirement'):
+            raise _invalid('business wait mode')
+        requirement = 'finite_complete' if mode == 'finite_finish' else 'incremental'
+        if (not spec.inputs or any(port.requirement != requirement for port in spec.inputs)
+                or mode == 'work_retirement' and spec.effect not in
+                    {'replayable_external', 'committing', 'unknown_replay_forbidden'}):
+            raise _invalid('business wait lacks its finite input or external invocation boundary')
     pending = contract.get('pending_image')
     if pending is not None:
         if (not isinstance(pending, Mapping)
@@ -113,3 +123,13 @@ def require_execution_contract(graph, *, historical=True):
         if node.kind in {'transform', 'relational'} and 'execution_contract' not in node.kernel.configuration:
             code = 'INCOMPATIBLE_HISTORY' if historical else 'INVALID_CONTRACT'
             raise DataflowError(code, 'Original graph lacks sealed operator execution capabilities')
+
+
+def business_wait_mode(spec):
+    """Read a sealed adapter fact; absence grants no business-time exemption.
+
+    The KernelSpec validator checks its closed values and neutral consistency.
+    This query neither discovers an implementation nor authorizes live waiting.
+    """
+    contract = spec.configuration.get('execution_contract', {})
+    return contract.get('business_wait') if isinstance(contract, Mapping) else None

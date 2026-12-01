@@ -12,6 +12,8 @@ from test_codex_exec import PACK, fake_cli
 def test_only_authorized_native_residency_drain_extends_business_wait(monkeypatch, kind):
     driver, clock = _driver(monkeypatch)
     driver._graph.nodes[0].kernel.kind = kind
+    driver._graph.nodes[0].kernel.inputs = (NS(requirement='incremental'),)
+    driver._graph.nodes[0].kernel.configuration['execution_contract']['business_wait'] = 'work_retirement'
     driver._durable_residency = None
     with pytest.raises(DataflowError, match='sealed business drain'):
         _wait(driver)
@@ -25,9 +27,10 @@ def test_only_authorized_native_residency_drain_extends_business_wait(monkeypatc
         driver._check_checkpoint_deadline()
 
 
-def test_model_wait_requires_driver_parking_and_native_model_kind():
+def test_business_wait_requires_driver_parking_sealed_capability_and_actual_call():
     runner = _runner()
-    kernel = NS(pending_calls=True, _spec=NS(kind='prompt'))
+    kernel = NS(pending_calls=True, physical_calls_pending=True,
+        _spec=NS(kind='prompt', configuration={}))
     runner.e = NS(_kernels={('model', 'p0'): kernel})
     runner._checkpoint_wait_requested = True
     runner._activity_generation = 1
@@ -36,10 +39,11 @@ def test_model_wait_requires_driver_parking_and_native_model_kind():
     runner._park_wait_authorized = True
     kernel._spec.kind = 'MapOp'
     assert runner._checkpoint_wait_notification() is None
-    kernel._spec.kind = 'embedding'
+    kernel._spec.configuration = {'execution_contract': {'business_wait': 'work_retirement'}}
     assert runner._checkpoint_wait_notification()['occurrence_id'] == 'model'
     assert runner._checkpoint_wait_notification() is None
-    kernel.pending_calls = False
+    kernel.physical_calls_pending = False  # Restored logical pending alone is not live work.
+    assert kernel.pending_calls
     assert runner._checkpoint_wait_notification()['occurrence_id'] is None
 
 
