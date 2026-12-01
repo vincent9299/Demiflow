@@ -60,10 +60,13 @@ def test_insufficient_worker_budget_uses_one_independent_source_and_original_suf
     members = [stage for stage in stages if stage is not source]
     assert suffix.occurrences == tuple(occ for stage in members for occ in stage.occurrences)
     assert suffix.profile.requests['cpu_millis'] == sum(stage.profile.requests['cpu_millis'] for stage in members)
-    edges = sum(edge.producer in suffix.occurrences and edge.consumer in suffix.occurrences
-                for edge in graph.edges)
+    # The first map has the unified asynchronous lifecycle, even for a sync
+    # callable. Its output can remain live while the next kernel runs. Only
+    # the four following synchronous handoffs share their original row window.
+    assert [node.kernel.kind for node in graph.nodes if node.occurrence_id in suffix.occurrences] == [
+        'MapOp', 'FlatMapOp', 'FilterOp', 'MapBatchesOp', 'LimitOp', 'take_all']
     assert suffix.resident_bytes == suffix.profile.requests['memory_bytes'] == sum(
-        max(stage.resident_bytes, stage.profile.requests['memory_bytes']) for stage in members) - edges * bounds.max_row_bytes
+        max(stage.resident_bytes, stage.profile.requests['memory_bytes']) for stage in members) - 4 * bounds.max_row_bytes
     assert suffix.state_bytes == sum(stage.state_bytes for stage in members)
     assert suffix.kernel_refs == tuple(dict.fromkeys(ref for stage in members for ref in stage.kernel_refs))
     # Co-location changes no logical node/edge or original task/batch declaration.
@@ -91,10 +94,12 @@ def test_optional_fusion_preserves_individual_host_placement_and_explicit_grants
     assert fused(graph, stages, policy, replace(bounds, max_resident_bytes=2**20)) == stages
 
 
-def test_ray_policy_keeps_independently_placeable_stages():
+def test_ray_policy_uses_same_fusion_and_preserves_individual_host_capacity():
     graph, stages, policy, bounds = compiled()
+    local = fused(graph, stages, policy, bounds)
     policy = replace(policy, provider='ray_core')
-    assert fused(graph, stages, policy, bounds) == stages
+    ray_host = replace(HOSTS[0], provider='ray_core')
+    assert fused(graph, stages, policy, bounds, hosts=(ray_host,)) == local
     hosts = tuple(replace(HOSTS[0], host_id=f'ray-{i}', provider='ray_core',
         logical_resources={'cpu_millis': 2000, 'memory_bytes': 2**30}) for i in range(4))
     assert fused(graph, stages, policy, bounds, hosts=hosts) == stages
@@ -112,12 +117,14 @@ def test_new_default_rule_does_not_absorb_shared_sources_or_gpu_stages():
     source = next(stage for stage in result if graph.sources[0] in stage.occurrences)
     assert source.occurrences == graph.sources  # The shared source still has one independent owner.
     suffix = next(stage for stage in result if graph.terminals[0] in stage.occurrences)
-    assert len(result) == 2
+    # The shared source and the two asynchronous branch owners stay separate;
+    # the union and downstream suffix still fit the original four-worker cap.
+    assert len(result) == policy.max_active_workers == 4
     assert len(set(occ for stage in result for occ in stage.occurrences)) == len(graph.nodes)
     assert sum(len(stage.occurrences) for stage in result) == len(graph.nodes)
-    members = [stage for stage in stages if stage is not source]
-    assert suffix.profile.requests['cpu_millis'] == max(stage.profile.requests['cpu_millis'] for stage in members)
-    assert suffix.profile.requests['memory_bytes'] < sum(
+    members = [stage for stage in stages if set(stage.occurrences) <= set(suffix.occurrences)]
+    assert suffix.profile.requests['cpu_millis'] == sum(stage.profile.requests['cpu_millis'] for stage in members)
+    assert suffix.profile.requests['memory_bytes'] == sum(
         max(stage.resident_bytes, stage.profile.requests['memory_bytes']) for stage in members)
     assert fused(graph, stages, replace(policy, fusion=False), bounds) == stages
     gpu = pipeline().map(lambda row: row, backend_options={'ray': {'worker_resources': {'gpu': 1}}})
@@ -155,7 +162,7 @@ def test_default_public_pipeline_avoids_per_stage_parking_with_real_workers(tmp_
     (tmp_path / 'performance.txt').write_text(f'{time.monotonic() - started:.3f}s; allocations={len(allocations)}\n')
 
 
-def test_default_fused_actor_retains_original_task_reconstruction(tmp_path):
+def test_default_fused_actor_preserves_stage_state_and_closes_original_instance(tmp_path):
     from test_runtime_v3_task_scope import Number
     from test_dataset_native import sealed_plan
     from _worker_event_fixtures import events
@@ -165,11 +172,14 @@ def test_default_fused_actor_retains_original_task_reconstruction(tmp_path):
         dataset = (data.range(7).map(lambda row: {'i': row['id']})
             .map(Number, fn_constructor_args=[path]).map(lambda row: row)
             .map(lambda row: row).limit(7))
-        assert [row['within_task'] for row in dataset.take_all(max_rows=1_000_000, max_bytes=1024**3)] == [1, 2, 3, 1, 2, 3, 1]
+        assert [row['within_task'] for row in dataset.take_all(max_rows=1_000_000, max_bytes=1024**3)] == list(range(1, 8))
         graph, physical, _ = sealed_plan(dataset)
         assert physical.policy.max_active_workers == 4 and len(physical.stages) == 2
         assert next(stage for stage in physical.stages if graph.sources[0] in stage.occurrences).occurrences == graph.sources
+        maps = [node.kernel for node in graph.nodes if node.kernel.kind == 'MapOp']
+        assert maps and all(kernel.configuration['callable_scope'] == 'stage'
+                            and 'task_batch_rows' not in kernel.configuration for kernel in maps)
     observed = events(path)
-    assert sum(item['event'] == 'construct' for item in observed) == 3
-    assert sum(item['event'] == 'close' for item in observed) == 3
+    assert sum(item['event'] == 'construct' for item in observed) == 1
+    assert sum(item['event'] == 'close' for item in observed) == 1
     assert [item['row'] for item in observed if item['event'] == 'call'] == list(range(7))
