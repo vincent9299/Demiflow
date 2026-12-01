@@ -171,3 +171,19 @@ def test_chunk_completion_stays_in_original_frontier_without_whole_history_index
         replace(value, completed_work={original.work_id: ref})
     with pytest.raises(DataflowError, match='missing or unrelated'):
         replace(value, evidence_refs=())
+
+
+def test_only_current_completed_chunk_can_keep_its_original_v3_boundary():
+    from demiflow.execution.contracts.local_boundary import LOCAL_BOUNDARY_MEDIA_V3
+    value = image().contributions[0]
+    boundary = replace(value.local_boundary_ref, media_type=LOCAL_BOUNDARY_MEDIA_V3)
+    completion = ArtifactRef('8' * 64, 4, 'run', '8' * 64, WORK_COMPLETION_MEDIA)
+    current = replace(value, completion_ref=completion, local_boundary_ref=boundary)
+    assert decode_wire(encode_wire(current, type_name='CutContribution', bounds=make_bounds()),
+                       type_name='CutContribution', bounds=make_bounds()) == current
+    for changes in ({'chunk': None}, {'schema': 'demiflow.dataflow_cut_contribution.v5'},
+                    {'schema': 'demiflow.dataflow_cut_contribution.v4'},
+                    {'local_boundary_ref': value.local_boundary_ref},
+                    {'operator_states': {'fake-live-state': completion}}):
+        with pytest.raises(DataflowError):
+            replace(current, **changes)

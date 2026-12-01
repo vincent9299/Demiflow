@@ -1,0 +1,403 @@
+"""One cut's reliable chunk projection, owned by the original coordinator.
+
+Original captured works and contributions stay unchanged. Only already saved
+owner material can replace live locators in the same RecoveryImage. This module
+neither runs work, reads peers, issues consumption nor returns a domain slot.
+"""
+from dataclasses import dataclass, replace
+from hashlib import sha256
+from types import MappingProxyType
+
+from demiflow.execution.contracts.dataflow import ArtifactRef, TransferBlock, WorkCompletion, WORK_COMPLETION_MEDIA, thaw_json
+from demiflow.execution.contracts.dataflow_codec import decode_wire_document, encode_wire, wire_digest
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.chunk_boundary import source_range_identity, work_identity
+from demiflow.execution.contracts.chunk_checkpoint import CUT_SCHEMA, CONTRIBUTION_SCHEMA
+from demiflow.execution.storage.segments import block_chunks, block_totals
+
+
+def _fail(message, code='CORRUPT_ARTIFACT'):
+    raise DataflowError(code, 'Chunk recovery projection: ' + message)
+
+
+def _position(chunk):
+    return chunk.domain_id, chunk.split_ordinal, chunk.chunk_ordinal
+
+
+def _same_range(first, second):
+    return source_range_identity(first, role='retained') == source_range_identity(second, role='retained')
+
+
+class _Material:
+    """Bounded proof of actual reliable frames; never resolves a live locator."""
+    def __init__(self, store, bounds):
+        self.store, self.bounds, self.checked, self.origins = store, bounds, {}, {}
+
+    def actual(self, ref):
+        if type(ref) is not ArtifactRef:
+            _fail('saved root is not reliable material')
+        if ref in self.checked:
+            return self.checked[ref]
+        if len(self.checked) >= self.bounds.max_pending_events:
+            _fail('material membership exceeds the original window', 'BUDGET_EXCEEDED')
+        rows, size = block_totals(self.store, ref, self.bounds)
+        rows = 0 if rows is None and size == 0 else rows
+        if type(rows) is not int or rows > self.bounds.max_pending_events or size > self.bounds.max_spill_bytes:
+            _fail('saved forest exceeds its original complete work bound')
+        digest, actual = sha256(), 0
+        for part in block_chunks(self.store, ref, self.bounds):
+            actual += len(part)
+            if actual > size:
+                _fail('saved frames exceed their original forest')
+            digest.update(part)
+        if actual != size:
+            _fail('saved forest omits declared frames')
+        result = rows, size, digest.hexdigest()
+        self.checked[ref] = result
+        return result
+
+    def adopt(self, original, saved, *, rows=None, encoded_bytes=None):
+        """Bind a saved root to the exact original owner-observed descriptor."""
+        actual = self.actual(saved)
+        if rows is not None and actual[0] != rows or encoded_bytes is not None and actual[1] != encoded_bytes:
+            _fail('saved material differs from its owner-observed range')
+        if type(original) is ArtifactRef:
+            if original != saved and self.actual(original) != actual:
+                _fail('reliable input changed its original frames')
+        elif type(original) is TransferBlock:
+            if original.row_count != actual[0]:
+                _fail('saved material changed the original transfer row count')
+        else:
+            _fail('original material has no closed identity')
+        key = wire_digest(original, type(original).__name__, self.bounds)
+        prior = self.origins.get(key)
+        if prior is not None and self.actual(prior) != actual:
+            _fail('producer and receiver saved different frames for one original body')
+        self.origins.setdefault(key, saved)
+        return saved
+
+    def resolve(self, original):
+        if type(original) is ArtifactRef:
+            self.actual(original)
+            return original
+        key = wire_digest(original, type(original).__name__, self.bounds)
+        if key not in self.origins:
+            _fail('live body lacks a saved original owner')
+        return self.origins[key]
+
+
+@dataclass(frozen=True)
+class ChunkProjection:
+    request: object
+    contributions: tuple
+    completions: object
+    boundaries: object
+    original_request: object
+    original_contributions: tuple
+
+
+def project_candidate(coordinator, pending, *, store):
+    """Project only the original coordinator's complete authenticated capture.
+
+    It cannot be used as a recovery shortcut: all local entries must already
+    have passed contribute_saved's captured/saved/original-owner comparison.
+    """
+    cut, physical = pending.request, coordinator._physical
+    bounds = physical.bounds
+    if (coordinator._pending.get(cut.cut_id) is not pending or pending.aborted
+            or cut.schema != CUT_SCHEMA or pending.inherited or pending.storage_key is None):
+        _fail('projection requires the live original registered cut', 'FENCED')
+    contributions = tuple(pending.contributions[key] for key in cut.participants)
+    by_work = {value.work_id: value for value in contributions}
+    if set(by_work) != set(cut.work_specs) or set(pending.local_boundaries) != set(by_work):
+        _fail('projection lacks exact saved capture membership', 'FENCED')
+    from demiflow.execution.exchange.local_capture import read_saved_boundary
+    graph = coordinator._boundary_graph()
+    material, source_chunks, original_chunks = _Material(store, bounds), {}, {}
+    for work in cut.work_specs.values():
+        if work.chunk is not None:
+            key = _position(work.chunk)
+            if key in original_chunks and original_chunks[key] != work.chunk:
+                _fail('one original source position changed its material or range')
+            original_chunks[key] = work.chunk
+    for frontier in cut.chunk_frontiers.values():
+        for chunk in (*frontier.building_chunks, *(work.chunk for work in frontier.ready_work)):
+            key = _position(chunk)
+            if key in original_chunks and original_chunks[key] != chunk:
+                _fail('frontier changed an original source position')
+            original_chunks[key] = chunk
+    for work_id, value in by_work.items():
+        work, local = cut.work_specs[work_id], pending.local_boundaries[work_id]
+        captured = pending.captured_events.get(work_id)
+        if (value.schema != CONTRIBUTION_SCHEMA or value.local_boundary_ref is None
+                or captured is None or pending.boundary_digests.get(work_id) != captured.payload['boundary_digest']
+                or local['schema'] != 'demiflow.local_boundary.v3'
+                or thaw_json(local['chunk_state']['work_identity']) != work_identity(work)):
+            _fail('saved capture differs from its original fixed boundary', 'FENCED')
+        verified, digest = read_saved_boundary(value, work=work, graph=graph, physical=physical,
+            store=store, bounds=bounds, completion=cut.handoff_completions.get(work_id))
+        if verified != local or digest != pending.boundary_digests[work_id]:
+            _fail('original saved bytes or capture digest changed', 'FENCED')
+        state = local['chunk_state']
+        if state['output'] is not None:
+            saved_output = state['output']
+            if material.actual(ArtifactRef(**saved_output['root_ref']))[:2] != (saved_output['rows'], saved_output['encoded_bytes']):
+                _fail('partial output differs from its actual saved frames')
+        if work.chunk is None:
+            for field in ('building_chunks', 'ready_chunks', 'retained_chunks'):
+                for document in state[field]:
+                    chunk = decode_wire_document(thaw_json(document), type_name='WorkChunk', bounds=bounds)
+                    key = _position(chunk)
+                    if key in source_chunks and source_chunks[key] != chunk:
+                        _fail('source owners disagree on one saved source range')
+                    if chunk.start_cursor.split_id not in work.source_split_ids:
+                        _fail('source saved material outside its original split', 'FENCED')
+                    policy = physical.chunk_policies[chunk.domain_id]
+                    if chunk.row_count > policy.max_rows or chunk.encoded_bytes > policy.max_input_bytes:
+                        _fail('reliable source representation exceeds its sealed bound', 'BUDGET_EXCEEDED')
+                    actual = material.actual(chunk.input_ref)
+                    if actual[:2] != (chunk.row_count, chunk.encoded_bytes):
+                        _fail('saved source counts differ from its actual frames')
+                    original = original_chunks.get(key)
+                    if original is not None:
+                        if not _same_range(original, chunk):
+                            _fail('source saver changed the original cursor range')
+                        material.adopt(original.input_ref, chunk.input_ref, rows=chunk.row_count,
+                                       encoded_bytes=chunk.encoded_bytes)
+                    source_chunks[key] = chunk
+        elif state['completed_digest'] is None:
+            cursor = state['input_cursor']
+            if tuple(state['input_origins']) != tuple(wire_digest(ref, type(ref).__name__, bounds) for ref in work.input_refs):
+                _fail('active input origins differ from its original captured work', 'FENCED')
+            for original, saved in zip(work.input_refs, cursor['input_refs']):
+                material.adopt(original, ArtifactRef(**saved))
+        else:
+            completion = cut.handoff_completions.get(work_id)
+            if type(completion) is not WorkCompletion or state['completed_digest'] != wire_digest(completion, 'WorkCompletion', bounds):
+                _fail('completed saver lacks its original authenticated completion', 'FENCED')
+            output = next(iter(completion.channels.values()), None)
+            saved = state['output']
+            if (output is None) != (saved is None):
+                _fail('completed output membership changed')
+            if output is not None:
+                if output['rows'] != saved['rows']:
+                    _fail('completed output changed its original row count')
+                material.adopt(output['root_ref'], ArtifactRef(**saved['root_ref']),
+                               rows=saved['rows'], encoded_bytes=saved['encoded_bytes'])
+    if not set(original_chunks) <= set(source_chunks):
+        _fail('source lineage lacks its original reliable owner capture')
+
+    def project_work(work):
+        if work.chunk is None:
+            return work
+        local = pending.local_boundaries.get(work.work_id)
+        cursor = local['chunk_state']['input_cursor'] if local is not None else None
+        refs = (tuple(ArtifactRef(**ref) for ref in cursor['input_refs']) if cursor is not None
+                else tuple(material.resolve(ref) for ref in work.input_refs))
+        return replace(work, chunk=source_chunks[_position(work.chunk)], input_refs=refs)
+
+    works = {key: project_work(work) for key, work in cut.work_specs.items()}
+    completed, completion_refs = {}, {}
+    for work_id, original in cut.handoff_completions.items():
+        if work_id not in works or type(original) is not WorkCompletion:
+            _fail('handoff requires this cut\'s original captured completion', 'FENCED')
+        local = pending.local_boundaries[work_id]
+        if local['chunk_state']['completed_digest'] != wire_digest(original, 'WorkCompletion', bounds):
+            _fail('handoff differs from its completed-material capture', 'FENCED')
+        channels = {}
+        for channel, value in original.channels.items():
+            ref = ArtifactRef(**local['chunk_state']['output']['root_ref'])
+            rows, size, _ = material.actual(ref)
+            if rows != value['rows']:
+                _fail('reliable handoff changed output row count')
+            channels[channel] = dict(value, root_ref=ref, encoded_bytes=size)
+        value = replace(original, chunk=works[work_id].chunk, channels=channels)
+        raw = encode_wire(value, type_name='WorkCompletion', bounds=bounds)
+        ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=WORK_COMPLETION_MEDIA)
+        if ref not in pending.owned_refs:
+            pending.owned_refs[ref] = coordinator._store.retain_closure(ref, owner=cut.cut_id)
+        completed[work_id], completion_refs[work_id] = value, ref
+    frontiers = {}
+    for domain, frontier in cut.chunk_frontiers.items():
+        def evidence(values):
+            result = {}
+            for key, original in values.items():
+                if cut.handoff_completions.get(key) != original or key not in completion_refs:
+                    _fail('frontier completion lacks same-cut original evidence', 'FENCED')
+                result[key] = completion_refs[key]
+            return result
+        frontiers[domain] = replace(frontier,
+            building_chunks=tuple(source_chunks[_position(chunk)] for chunk in frontier.building_chunks),
+            ready_work=tuple(project_work(work) for work in frontier.ready_work),
+            completed=evidence(frontier.completed), retained_deliveries=evidence(frontier.retained_deliveries))
+    projected_cut = replace(cut, work_specs=works, chunk_frontiers=frontiers,
+                            handoff_completions=completion_refs)
+    projected = tuple(replace(value, chunk=works[value.work_id].chunk,
+        completion_ref=completion_refs.get(value.work_id)) for value in contributions)
+    return ChunkProjection(projected_cut, projected, MappingProxyType(completed),
+        MappingProxyType(dict(pending.local_boundaries)), cut, contributions)
+
+
+def make_image(projection, *, commit_id, source_vector, confirmed, model_bindings, bounds):
+    """The one finalized image carries both original provenance and reliable roots."""
+    from demiflow.execution.contracts.chunk_checkpoint import IMAGE_SCHEMA, material_dependencies
+    from demiflow.execution.contracts.dataflow import RecoveryImage, recovery_material_lower_bound
+    from demiflow.execution.contracts.local_boundary import local_boundary_roots
+    cut, values = projection.request, projection.contributions
+    roots, completions = material_dependencies(cut, cut.chunk_frontiers, ())
+    roots.update(completions.values())
+    roots.update(recovery_material_lower_bound(cut, values, source_vector, confirmed))
+    for value in projection.boundaries.values():
+        roots.update(local_boundary_roots(value, bounds=bounds))
+    whole = {value.work_id: value.completion_ref for value in values
+             if value.chunk is None and value.completion_ref is not None}
+    return RecoveryImage(commit_id, cut, values, confirmed, source_vector, model_bindings,
+        schema=IMAGE_SCHEMA, completed_work=whole, chunk_frontiers=cut.chunk_frontiers,
+        resume_work_ids=tuple(sorted(value.work_id for value in values if value.completion_ref is None)),
+        material_roots=tuple(roots), evidence_refs=(), drained_outputs=())
+
+
+def verify_ranges(image, *, boundaries, completions, physical, store, bounds):
+    """Recheck source coverage and each actual adjacent handoff in this image."""
+    material = _Material(store, bounds)
+    sources = {}
+    for work_id, boundary in boundaries.items():
+        work = image.cut.work_specs[work_id]
+        if work.chunk is not None:
+            continue
+        for name in ('building_chunks', 'ready_chunks', 'retained_chunks'):
+            for document in boundary['chunk_state'][name]:
+                chunk = decode_wire_document(thaw_json(document), type_name='WorkChunk', bounds=bounds)
+                key = _position(chunk)
+                if key in sources and sources[key] != chunk:
+                    _fail('source range has conflicting reliable material')
+                if material.actual(chunk.input_ref)[:2] != (chunk.row_count, chunk.encoded_bytes):
+                    _fail('source range changed its actual saved body')
+                sources[key] = chunk
+    vector = {cursor.split_id: cursor for cursor in image.source_vector}
+    for domain, frontier in image.chunk_frontiers.items():
+        policy = physical.chunk_policies[domain]
+        if {cursor.split_id: cursor for cursor in frontier.source_cursors} != {
+                key: vector[key] for key in policy.source_split_ids if key in vector}:
+            _fail('frontier source cursors differ from the actual saved read boundary')
+        chunks = sorted((value for key, value in sources.items() if key[0] == domain),
+                        key=lambda item: (item.split_ordinal, item.chunk_ordinal))
+        previous = None
+        for chunk in chunks:
+            if previous is None:
+                if (chunk.split_ordinal, chunk.chunk_ordinal) != frontier.released_position:
+                    _fail('source material omits the original unreleased head')
+            elif (chunk.split_ordinal == previous.split_ordinal and
+                    (chunk.chunk_ordinal != previous.chunk_ordinal + 1 or chunk.start_cursor != previous.end_cursor)):
+                _fail('source material crosses a missing or reordered range')
+            elif chunk.split_ordinal != previous.split_ordinal and (not previous.last_in_split
+                    or chunk.split_ordinal != previous.split_ordinal + 1 or chunk.chunk_ordinal != 0):
+                _fail('source material crosses an unproved split boundary')
+            previous = chunk
+        if previous is not None and vector.get(previous.end_cursor.split_id) != previous.end_cursor:
+            _fail('source read cursor crosses material not protected by this cut')
+        represented = {_position(work.chunk) for work in image.cut.work_specs.values() if work.chunk is not None}
+        represented.update(_position(work.chunk) for work in frontier.ready_work)
+        represented.update(_position(chunk) for chunk in frontier.building_chunks)
+        if any(_position(chunk) not in represented for chunk in chunks):
+            _fail('saved source range has no active, ready, completed or building role')
+        if len(chunks) > policy.max_pending_chunks:
+            _fail('source ranges exceed the original domain window', 'BUDGET_EXCEEDED')
+    stages = {stage.stage_id: stage for stage in physical.stages}
+    by_position = {(value.stage_id, *_position(value.chunk)): value
+                   for value in completions.values() if value.chunk is not None}
+    for work in image.cut.work_specs.values():
+        if work.chunk is None:
+            continue
+        if sources.get(_position(work.chunk)) != work.chunk:
+            _fail('work source lineage differs from its original saved range')
+        edges = [edge for edge in physical.exchanges if work.partition_id in edge.consumer_partitions
+                 and edge.chunk_domain_id == work.chunk.domain_id]
+        if len(edges) != 1 or len(work.input_refs) != 1:
+            _fail('work lost its independent sealed input')
+        edge = edges[0]
+        producer_stages = [stage for stage in stages.values() if set(stage.partitions) & set(edge.producer_partitions)]
+        if len(producer_stages) != 1:
+            _fail('input has no unique sealed producer stage')
+        predecessor = producer_stages[0]
+        if any(split.source_id in predecessor.occurrences for split in physical.splits):
+            expected = work.chunk.input_ref
+        else:
+            completed = by_position.get((predecessor.stage_id, *_position(work.chunk)))
+            output = completed.channels.get(edge.channel_id) if completed is not None else None
+            if output is None:
+                _fail('input lacks its original adjacent completed output')
+            expected = output['root_ref']
+        local = boundaries[work.work_id]['chunk_state']
+        cursor = local['input_cursor']
+        if cursor is not None and cursor['member_index'] < len(work.input_refs) and (
+                cursor['frame_position'] > material.actual(work.input_refs[cursor['member_index']])[0]):
+            _fail('input read position crosses its actual saved frame extent')
+        if material.actual(expected) != material.actual(work.input_refs[0]):
+            _fail('adjacent output and input contain different original frames')
+    return material
+
+
+def boundary_proof_for(projection, *, physical, action_id, digests):
+    """Existing ACK-prefix carrier; chunk material has no incremental live credit."""
+    from demiflow.execution.exchange.boundary_proof import BoundaryProof
+    return BoundaryProof(projection.request.cut_id, physical.plan_id, MappingProxyType(dict(digests)),
+        action_id, projection.request.sequence,
+        MappingProxyType({key: boundary['prefix'] for key, boundary in projection.boundaries.items()}),
+        MappingProxyType({key: boundary['chunk_state']['completed_digest']
+                          for key, boundary in projection.boundaries.items()
+                          if boundary['chunk_state']['completed_digest'] is not None}), MappingProxyType({}))
+
+
+def verify_confirmed_image(coordinator, image):
+    """Authenticate the exact original ACK before entering projection-aware reads."""
+    from demiflow.execution.contracts.chunk_checkpoint import IMAGE_SCHEMA
+    from demiflow.execution.contracts.dataflow_codec import decode_wire_document, decode_wire
+    from demiflow.execution.exchange.local_capture import read_confirmed_chunk_boundary
+    journal, bounds = coordinator._commit.journal, coordinator._physical.bounds
+    fact = journal.execution_commit(image.commit_id)
+    if (image.schema != IMAGE_SCHEMA or fact is None or fact['status'] != 'acked'
+            or fact['action_id'] != coordinator._action.action_id or fact['sequence'] != image.cut.sequence):
+        _fail('recovery projection requires its original journal ACK', 'FENCED')
+    carrier = coordinator._read_carrier(fact)
+    if (type(carrier) is not dict or set(carrier) != {
+            'schema', 'run_id', 'action_id', 'attempt', 'fence', 'plan_id', 'image', 'residency'}
+            or carrier['schema'] != 'demiflow.dataflow_cut.v6'
+            or fact['commit_id'] != image.commit_id):
+        _fail('recovery projection has no original closed ACK carrier', 'FENCED')
+    original = decode_wire_document(carrier['image'], type_name='RecoveryImage', bounds=bounds)
+    if (original != image or carrier['run_id'] != coordinator._action.context.ref.run_id
+            or carrier['action_id'] != coordinator._action.action_id
+            or carrier['plan_id'] != coordinator._physical.plan_id):
+        _fail('recovery projection differs from the entire original ACK carrier', 'FENCED')
+    completed, boundaries, digests = {}, {}, {}
+    graph = coordinator._boundary_graph()
+    remaining = bounds.max_control_bytes
+    for value in image.contributions:
+        if value.completion_ref is not None:
+            ref = value.completion_ref
+            if ref.size_bytes > remaining or image.cut.handoff_completions.get(value.work_id) != ref:
+                _fail('completion evidence differs from the same bounded cut')
+            completion = decode_wire(b''.join(coordinator._store.read(ref, max_bytes=remaining)),
+                                     type_name='WorkCompletion', bounds=bounds)
+            remaining -= ref.size_bytes
+            work = image.cut.work_specs[value.work_id]
+            if ((completion.run_id, completion.action_id, completion.plan_id, completion.plan_revision,
+                 completion.work_id, completion.stage_id, completion.partition_id, completion.chunk,
+                 completion.allocation_id, completion.boot_id, completion.assignment_epoch,
+                 completion.sources, completion.sinks) !=
+                (carrier['run_id'], carrier['action_id'], carrier['plan_id'], image.cut.plan_revision,
+                 value.work_id, work.stage_id, work.partition_id, work.chunk, value.allocation_id,
+                 value.boot_id, value.assignment_epoch, value.sources, value.sinks)
+                    or completion.attempt > carrier['attempt'] or completion.operator_states or completion.effects):
+                _fail('completion changed its original ACKed work or physical birth', 'FENCED')
+            completed[value.work_id] = completion
+        boundary, digest = read_confirmed_chunk_boundary(value, image=image,
+            graph=graph, physical=coordinator._physical,
+            store=coordinator._store, bounds=bounds, completion=completed.get(value.work_id))
+        boundaries[value.work_id], digests[value.work_id] = boundary, digest
+    verify_ranges(image, boundaries=boundaries, completions=completed,
+        physical=coordinator._physical, store=coordinator._store, bounds=bounds)
+    projection = ChunkProjection(image.cut, image.contributions, completed, boundaries, image.cut, image.contributions)
+    return boundary_proof_for(projection, physical=coordinator._physical,
+                              action_id=coordinator._action.action_id, digests=digests)

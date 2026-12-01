@@ -8,7 +8,7 @@ from demiflow.execution.storage.streams import read_kernel_image
 from demiflow.execution.storage.reading import read_sealed_chunks
 
 
-def read_saved_boundary(contribution, *, work, graph, physical, store, bounds, completion=None):
+def _read_boundary_material(contribution, *, work, graph, physical, store, bounds):
     """Read the exact saved input/output/state triple, without live Worker state.
 
     The digest uses each original kernel member's bytes, never its aggregate
@@ -36,12 +36,6 @@ def read_saved_boundary(contribution, *, work, graph, physical, store, bounds, c
         raise DataflowError('FENCED', 'Saved work has no original sealed stage')
     completed = (boundary['schema'] == LOCAL_BOUNDARY_SCHEMA_V3
                  and boundary['chunk_state']['completed_digest'] is not None)
-    if completed:
-        from demiflow.execution.contracts.chunk_boundary import completed_identity
-        if boundary['chunk_state']['completed_digest'] != completed_identity(work, completion, bounds=bounds):
-            raise DataflowError('FENCED', 'Completed material changed its registered completion digest')
-    elif completion is not None:
-        raise DataflowError('FENCED', 'Completed material cannot masquerade as active progress')
     expected = (set() if completed else {node.occurrence_id for node in graph.nodes
         if node.occurrence_id in stage.occurrences and node.kind not in ('source', 'terminal')})
     if set(boundary['state_ids']) != expected or not expected <= set(contribution.operator_states):
@@ -63,17 +57,79 @@ def read_saved_boundary(contribution, *, work, graph, physical, store, bounds, c
             saved_sources[split] = thaw_json(value['cursor'])
     if saved_sources != sources:
         raise DataflowError('CORRUPT_ARTIFACT', 'Saved source cursors differ from the fixed local boundary')
-    progress = None
-    if boundary['schema'] == LOCAL_BOUNDARY_SCHEMA_V3:
-        from demiflow.execution.contracts.chunk_boundary import saved_progress, work_identity
-        from demiflow.execution.contracts.dataflow_codec import wire_digest
-        state = thaw_json(boundary['chunk_state'])
-        if state['work_identity'] != work_identity(work) or state['input_origins'] != [
-                wire_digest(ref, type(ref).__name__, bounds) for ref in (() if completed else work.input_refs)]:
-            raise DataflowError('FENCED', 'Chunk boundary changed its original work or input membership')
-        progress = saved_progress(state, bounds=bounds)
-    digest = local_boundary_digest(cut_id=contribution.cut_id, work_id=work.work_id,
+    return boundary, state_digests
+
+
+def _digest(contribution, boundary, state_digests, *, physical, bounds):
+    from demiflow.execution.contracts.chunk_boundary import saved_progress
+    progress = (saved_progress(boundary['chunk_state'], bounds=bounds)
+                if boundary['schema'] == 'demiflow.local_boundary.v3' else None)
+    return local_boundary_digest(cut_id=contribution.cut_id, work_id=contribution.work_id,
         plan_revision=physical.plan_revision, inputs=boundary['inputs'], outputs=boundary['outputs'],
         pending_inputs=boundary['pending_inputs'], state_digests=state_digests, bounds=bounds,
         prefix=boundary.get('prefix'), chunk_progress=progress)
-    return boundary, digest
+
+
+def read_saved_boundary(contribution, *, work, graph, physical, store, bounds, completion=None):
+    """Strict candidate validation against the actual original live identity."""
+    boundary, state_digests = _read_boundary_material(contribution, work=work, graph=graph,
+        physical=physical, store=store, bounds=bounds)
+    if boundary['schema'] == 'demiflow.local_boundary.v3':
+        from demiflow.execution.contracts.chunk_boundary import completed_identity, work_identity
+        from demiflow.execution.contracts.dataflow_codec import wire_digest
+        state = thaw_json(boundary['chunk_state'])
+        completed = state['completed_digest'] is not None
+        if completed:
+            if state['completed_digest'] != completed_identity(work, completion, bounds=bounds):
+                raise DataflowError('FENCED', 'Completed material changed its registered completion digest')
+        elif completion is not None:
+            raise DataflowError('FENCED', 'Completed material cannot masquerade as active progress')
+        if state['work_identity'] != work_identity(work) or state['input_origins'] != [
+                wire_digest(ref, type(ref).__name__, bounds) for ref in (() if completed else work.input_refs)]:
+            raise DataflowError('FENCED', 'Chunk boundary changed its original work or input membership')
+    elif completion is not None:
+        raise DataflowError('FENCED', 'Completed material requires its explicit original chunk boundary')
+    return boundary, _digest(contribution, boundary, state_digests, physical=physical, bounds=bounds)
+
+
+def read_confirmed_chunk_boundary(contribution, *, image, graph, physical, store, bounds, completion=None):
+    """Read material from 13's independently authenticated exact ACK image.
+
+    This entry grants no recovery authority. The original coordinator first
+    reads its journal ACK and compares the entire original prepared image.
+    Candidate/contribute_saved never calls this material-projection reader.
+    """
+    from dataclasses import asdict
+    from demiflow.execution.contracts.chunk_checkpoint import IMAGE_SCHEMA
+    from demiflow.execution.contracts.chunk_boundary import work_identity, completed_identity
+    from demiflow.execution.contracts.dataflow import ArtifactRef, RecoveryImage
+    work = image.cut.work_specs.get(contribution.work_id) if type(image) is RecoveryImage else None
+    if (type(image) is not RecoveryImage or image.schema != IMAGE_SCHEMA or work is None
+            or contribution not in image.contributions or contribution.cut_id != image.cut.cut_id
+            or contribution.local_boundary_ref not in image.material_roots
+            or contribution.chunk != work.chunk):
+        raise DataflowError('FENCED', 'Confirmed chunk boundary differs from the original image membership')
+    boundary, state_digests = _read_boundary_material(contribution, work=work, graph=graph,
+        physical=physical, store=store, bounds=bounds)
+    if boundary['schema'] != 'demiflow.local_boundary.v3':
+        raise DataflowError('FENCED', 'Confirmed chunk needs its original v3 boundary')
+    state = thaw_json(boundary['chunk_state'])
+    if state['work_identity'] != work_identity(work):
+        raise DataflowError('FENCED', 'Confirmed material changed original work or source range')
+    if state['completed_digest'] is not None:
+        if contribution.completion_ref is None or contribution.work_id in image.resume_work_ids:
+            raise DataflowError('FENCED', 'Completed material cannot resume computation')
+        completed_identity(work, completion, bounds=bounds)  # Original closed logical coordinates.
+        output = next(iter(completion.channels.values()), None)
+        saved = state['output']
+        if (len(completion.channels) > 1 or (output is None) != (saved is None)
+                or output is not None and (type(output['root_ref']) is not ArtifactRef
+                    or (asdict(output['root_ref']), output['rows'], output['encoded_bytes']) !=
+                       (saved['root_ref'], saved['rows'], saved['encoded_bytes']))):
+            raise DataflowError('FENCED', 'Confirmed completion changed its saved output material or range')
+    else:
+        if completion is not None or contribution.completion_ref is not None:
+            raise DataflowError('FENCED', 'Active boundary cannot acquire a completed projection')
+        if work.chunk is not None and state['input_cursor']['input_refs'] != [asdict(ref) for ref in work.input_refs]:
+            raise DataflowError('FENCED', 'Confirmed work changed its original saved input material')
+    return boundary, _digest(contribution, boundary, state_digests, physical=physical, bounds=bounds)

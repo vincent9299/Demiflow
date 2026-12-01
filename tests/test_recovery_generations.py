@@ -126,12 +126,12 @@ def test_ack_is_required_and_missing_material_keeps_previous_generation(tmp_path
     advance = RunJournal.advance_recovery_generation
     failures = []
 
-    def require_ack(coordinator, fact, sinks, acknowledge):
+    def require_ack(coordinator, fact, sinks, acknowledge, *, initial_dispatch=False):
         if fact['status'] != 'acked':
             with pytest.raises(RecoveryContractError, match='ACKed'):
                 advance(coordinator.journal, coordinator.run.fence, coordinator.action.action_id, None, fact['commit_id'])
             failures.append('unacked')
-        return finish(coordinator, fact, sinks, acknowledge)
+        return finish(coordinator, fact, sinks, acknowledge, initial_dispatch=initial_dispatch)
 
     def missing(journal, fence, action_id, previous, commit_id):
         from demiflow.execution.journal.recovery_generations import _read_image

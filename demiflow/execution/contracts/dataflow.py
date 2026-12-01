@@ -1847,9 +1847,12 @@ class CutContribution:
             from .local_boundary import LOCAL_BOUNDARY_MEDIA, LOCAL_BOUNDARY_MEDIA_V2, LOCAL_BOUNDARY_MEDIA_V3
             allowed_media = ((LOCAL_BOUNDARY_MEDIA, LOCAL_BOUNDARY_MEDIA_V2, LOCAL_BOUNDARY_MEDIA_V3)
                              if chunk_version else (LOCAL_BOUNDARY_MEDIA, LOCAL_BOUNDARY_MEDIA_V2))
+            completed_chunk = (chunk_version and self.chunk is not None
+                and isinstance(self.local_boundary_ref, ArtifactRef)
+                and self.local_boundary_ref.media_type == LOCAL_BOUNDARY_MEDIA_V3)
             if (not isinstance(self.local_boundary_ref, ArtifactRef)
                     or self.local_boundary_ref.media_type not in allowed_media
-                    or self.completion_ref is not None):
+                    or self.completion_ref is not None and not completed_chunk):
                 raise _err('Local contribution requires its own boundary material and no completion substitute')
         elif self.local_boundary_ref is not None:
             raise _err('Legacy contribution cannot acquire a local boundary by inference')
