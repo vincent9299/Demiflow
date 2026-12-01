@@ -199,6 +199,7 @@ COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     _key('graph_result', 'graph', _mapping, 'ancestor, router and target occurrences, on the terminal'),
     _key('actor_binding_version', 'shared', _count, 'this node runs an actor instance whose ownership is declared'),
     _key('actor_recovery_rows', 'shared', _true, 'the actor declares recovery rows'),
+    _key('shared_auxiliary_state', 'shared', _true, 'independent adapter state is retained alongside the semantic owner'),
     _key('shared_actor', 'shared', _shared_actor, 'owner, members and state owner of one shared actor instance'),
 )}
 
@@ -209,7 +210,7 @@ STREAM_KEYS = frozenset({'streaming_map', 'concurrency', 'callable_scope', 'exec
 CONTROL_KEYS = frozenset({'concurrency', 'node_concurrency', 'concurrency_group', 'control_declaration_id'})
 VARIANT_KEYS = frozenset({'resource_budget', 'request_policy_ref'})
 GRAPH_MARKS = frozenset({'graph_route', 'graph_reader', 'graph_observe', 'graph_private_tag', 'graph_literal_prefix'})
-SHARED_KEYS = frozenset({'actor_binding_version', 'actor_recovery_rows', 'shared_actor'})
+SHARED_KEYS = frozenset({'actor_binding_version', 'actor_recovery_rows', 'shared_actor', 'shared_auxiliary_state'})
 
 _KEYED = frozenset({'kind', 'op', 'on', 'right_on', 'how', 'suffix', 'chunk_bytes', 'max_rows', 'output'})
 SOURCE_KEYS: Mapping[str, frozenset] = {

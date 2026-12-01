@@ -131,6 +131,54 @@ class CacheFactory:
         return actor
 
 
+
+def operator_owner_facts(declaration):
+    """Actual passive semantic owner and independently retained adapter state."""
+    from demiflow.data.plan import actor_owner
+    if type(declaration) is not CallableSpec:
+        return None, False
+    auxiliary = declaration.target is CacheFactory
+    if auxiliary:
+        if len(declaration.constructor_args) != 5:
+            raise DataflowError('INVALID_CONTRACT', 'Invalid cache factory declaration')
+        declaration = declaration.constructor_args[0]
+    return actor_owner(declaration.target), auxiliary
+
+
+def instantiate_operator_adapter(declaration, spec, *, shared=False):
+    """Resolve the trusted raw-result adapter; None retains ordinary binding."""
+    if declaration.target is not CacheFactory:
+        return None
+    args = declaration.constructor_args
+    if len(args) != 5 or declaration.call_args or declaration.call_kwargs:
+        raise DataflowError('INVALID_CONTRACT', 'Cache factory differs from its sealed map declaration')
+    options = args[3]
+    expected = {key: spec.configuration.get(key) if spec.kind == 'BoundMapOp' else None
+                for key in ('inputs', 'output', 'outputs')}
+    if any(options.get(key) != value for key, value in expected.items()):
+        raise DataflowError('INVALID_CONTRACT', 'Cache binding differs from its sealed map declaration')
+    if not shared:
+        return declaration.instantiate()
+    from demiflow.data.result_cache import CachedMap, CachedSyncMap
+    inner, directory, version, options, synchronous = args
+    reject_cached_external(inner)
+    owner, _ = operator_owner_facts(inner)
+    if owner is None:
+        raise DataflowError('INVALID_CONTRACT', 'Shared cache requires the actual declared actor')
+    # The original shared program bundle already preserves this object and all
+    # predicate aliases. Never deepcopy or clone any of those owners here.
+    return (CachedSyncMap if synchronous else CachedMap)(inner.target, directory, version,
+        call_args=inner.call_args, call_kwargs=inner.call_kwargs,
+        runtime_contract=inner.runtime_contract, **options)
+
+
+def shared_operator_state(binding, programs):
+    """Attach auxiliary state to the original shared lifecycle when declared."""
+    if not any(operator_owner_facts(programs[occ].value)[1] for occ in binding['members']):
+        return None
+    from demiflow.execution.operator_bindings.shared_cache_state import SharedCacheState
+    return SharedCacheState(binding, programs)
+
 def native_model_declaration(operation):
     """Return a factory only after validating the original native declaration.
 

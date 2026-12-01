@@ -1,6 +1,6 @@
 """Worker-local shared actor ownership authenticated by the original graph."""
 from demiflow.execution.contracts.dataflow import shared_binding
-from demiflow.data.plan import actor_owner
+from demiflow.execution.operator_bindings.dataflow_model_factory import operator_owner_facts, shared_operator_state
 
 
 from collections.abc import Mapping
@@ -9,8 +9,9 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 class SharedActor:
     """One real lifecycle/event loop, distinct per-occurrence call adapters."""
-    def __init__(self, binding, owner):
+    def __init__(self, binding, owner, state_adapter=None):
         self.binding, self.owner = binding, owner
+        self.state_adapter = state_adapter
         self.base = None
         self.active = set()
         self.restored = set()
@@ -56,8 +57,13 @@ def shared_actors(specs, programs, assignment, *, graph=None, work=None):
         if (not set(binding['members']) <= set(specs) or current_partition not in allowed
                 or work is not None and work.stage_id != assignment.lease.stage_id):
             raise DataflowError('INVALID_CONTRACT', 'Shared actor group is split between worker owners')
-        owner = actor_owner(programs[occ].value.target)
-        group = groups.setdefault(binding['owner'], SharedActor(binding, owner))
+        owner, auxiliary = operator_owner_facts(programs[occ].value)
+        if spec.configuration.get('shared_auxiliary_state', False) != auxiliary:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Shared auxiliary state differs from its trusted adapter')
+        group = groups.get(binding['owner'])
+        if group is None:
+            group = SharedActor(binding, owner, shared_operator_state(binding, programs))
+            groups[binding['owner']] = group
         if group.binding != binding or owner is None or group.owner is not owner:
             raise DataflowError('CORRUPT_ARTIFACT', 'Shared program lost its actual actor identity')
     for group in groups.values():

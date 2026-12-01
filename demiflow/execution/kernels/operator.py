@@ -134,17 +134,11 @@ def _resolve_instance(spec: KernelSpec, services: RuntimeServices, *, declaratio
     from demiflow.data.plan import CallableSpec
     declaration = program.value if declaration is None else declaration
     if isinstance(declaration, CallableSpec):
-        from demiflow.execution.operator_bindings.dataflow_model_factory import CacheFactory
-        if declaration.target is CacheFactory:
-            args = declaration.constructor_args
-            if len(args) != 5 or declaration.call_args or declaration.call_kwargs:
-                raise _err('INVALID_CONTRACT', 'Cache factory differs from its sealed map declaration')
-            options = args[3]
-            expected = {key: spec.configuration.get(key) if spec.kind == 'BoundMapOp' else None
-                        for key in ('inputs', 'output', 'outputs')}
-            if any(options.get(key) != value for key, value in expected.items()):
-                raise _err('INVALID_CONTRACT', 'Cache binding differs from its sealed map declaration')
-        if spec.kind == "BoundMapOp" and declaration.target is not CacheFactory:
+        from demiflow.execution.operator_bindings.dataflow_model_factory import instantiate_operator_adapter
+        native = instantiate_operator_adapter(declaration, spec, shared=bool(spec.configuration.get('shared_actor')))
+        if native is not None:
+            return native
+        if spec.kind == "BoundMapOp":
             from demiflow.data.plan import BoundMapOp, MapStreamOptions
             op = BoundMapOp(callable=declaration, inputs=dict(spec.configuration["inputs"]),
                             output=spec.configuration.get("output"),
@@ -754,7 +748,7 @@ class OperatorKernel:
                 self._program = program
                 from demiflow.data.plan import CallableSpec
                 factory = (program is not None and isinstance(program.value, CallableSpec)
-                           and program.value.is_class)
+                           and program.value.is_class and self._shared_actor is None)
                 # Existing instances own lifecycle even for empty input. Class
                 # declarations acquire resources only for an invoked/restored slot.
                 if self._task_rows:
@@ -928,6 +922,10 @@ class OperatorKernel:
                        and (self._spec.kind not in {'MapOp', 'BoundMapOp'}
                             or self._spec.configuration.get('row_result') == 'mapping'))
         if self._shared_actor is not None:
+            state_adapter = self._shared_actor.state_adapter
+            if state_adapter is not None:
+                owner = state_adapter.bind(self._occurrence, owner, services=self._services,
+                    state_binding=self._operator_state_binding(slot))
             if owner is not self._shared_actor.owner:
                 raise _err('CORRUPT_ARTIFACT', 'Shared actor call resolved to a different owner')
             instance = self._shared_actor.acquire(self._occurrence, instance, self._services,
@@ -1756,6 +1754,8 @@ class OperatorKernel:
     def _snapshot_state(self, instance=None) -> Any:
         if self._shared_actor is not None and self._occurrence != self._shared_actor.binding['state_owner']:
             return {'mode': 'shared_owner', 'owner': self._shared_actor.binding['state_owner']}
+        if self._shared_actor is not None and self._shared_actor.state_adapter is not None:
+            return self._shared_actor.base.resolve(self._shared_actor.state_adapter.snapshot())
         instance = instance if instance is not None else self._instance
         if instance is None or self._spec.state == "none":
             return None
@@ -1977,6 +1977,9 @@ class OperatorKernel:
         if self._shared_actor is not None and not self._shared_actor.restoring(self._occurrence, state):
             return
         if state is None:
+            return
+        if self._shared_actor is not None and self._shared_actor.state_adapter is not None:
+            self._shared_actor.base.resolve(self._shared_actor.state_adapter.restore(state))
             return
         mode = state["mode"]
         instance = instance if instance is not None else self._instance

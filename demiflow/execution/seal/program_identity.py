@@ -13,7 +13,7 @@ from contextvars import ContextVar
 from demiflow.execution.contracts.recovery_contract import code_record
 from demiflow.execution.contracts.recovery_contract import identity, document, RecoveryContractError, MAX_DOCUMENT_BYTES
 
-from demiflow.data.plan import actor_owner
+from demiflow.execution.operator_bindings.dataflow_model_factory import operator_owner_facts
 from demiflow.execution.contracts.dataflow import shared_binding
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
@@ -76,7 +76,7 @@ def _recipe_actor_relation(request, *, bounds):
             raise DataflowError('BUDGET_EXCEEDED', 'Actor relation exceeds original node budget')
         occurrence = _hash(['dataflow-occurrence-v3', request.action.action_id, next_index])
         next_index += 1
-        owner = actor_owner(spec.target) if isinstance(spec, CallableSpec) else None
+        owner, _auxiliary = operator_owner_facts(spec)
         if owner is not None:
             # Keep declaration owners alive while using object identity as the
             # alias key; structural adapters may create temporary wrappers.

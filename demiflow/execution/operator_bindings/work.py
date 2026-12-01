@@ -117,7 +117,9 @@ def bind_work(instance, spec: KernelSpec, *, occurrence: str, services: RuntimeS
         restriction = instance.validate_runtime_state(state.parallelism)
         if restriction is not None:
             state.mark_restriction(restriction)
-        instance.bind_checkpoint_cache(record_identity(['cache-state-owner-v1', *state.identity_parts]),
+        cache_identity = (['cache-state-owner-v2', *state.identity_parts, occurrence]
+                          if spec.configuration.get('shared_actor') else ['cache-state-owner-v1', *state.identity_parts])
+        instance.bind_checkpoint_cache(record_identity(cache_identity),
             snapshot_function=state.snapshot_function, restore_function=state.restore_function,
             snapshot_instance=state.snapshot_instance, restore_instance=state.restore_instance,
             program_digest=services.programs[spec.configuration.get('program') or spec.implementation_ref.key].digest)
