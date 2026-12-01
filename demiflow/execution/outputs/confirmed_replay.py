@@ -8,7 +8,7 @@ from dataclasses import asdict
 from demiflow.execution.contracts.dataflow import ArtifactRef, PartitionWork, WorkCompletion
 from demiflow.execution.contracts.dataflow_codec import _project_payload
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-from demiflow.execution.contracts.record_codec import metadata_bytes, raw_workspace
+from demiflow.execution.contracts.record_codec import metadata_bytes, json_copy_workspace, _admit, decode_metadata
 from .manifests import MANIFEST_MEDIA, validate_publication, validate_work_manifest
 from .ranges import verify_range
 
@@ -19,6 +19,16 @@ def prepare(subscription, publication, facts, *, store):
     if not facts:
         return []
     bounds = subscription._bounds
+    from demiflow.execution.contracts.control_memory import owned_control_memory
+    from .drained import metadata
+    # These caller-owned facts remain alive throughout both range readers.
+    caller = owned_control_memory((publication, facts), maximum=bounds.max_resident_bytes)
+    entries, seen, previous = [], set(), None
+    def held():
+        # Include the finite loop/reader shells and the seen-set table. The
+        # immutable work identities themselves remain charged in caller.
+        return caller + metadata(subscription, entries) + seen.__sizeof__() + 4096
+    _admit(held() + json_copy_workspace(publication), bounds.max_resident_bytes)
     manifest = publication['manifest']
     validate_publication(publication, action_id=manifest['action_id'], sink_id=manifest['sink_id'], bounds=bounds)
     # The presently sealed independent forward domain has one logical terminal
@@ -26,7 +36,6 @@ def prepare(subscription, publication, facts, *, store):
     if len(manifest['partitions']) != 1:
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Confirmed work replay needs a contiguous terminal partition')
     part, = manifest['partitions']
-    entries, seen, previous = [], set(), None
     for fact in facts:
         if type(fact) is not tuple or len(fact) != 3:
             raise DataflowError('FENCED', 'Confirmed terminal fact must retain its original work, root and completion')
@@ -46,15 +55,13 @@ def prepare(subscription, publication, facts, *, store):
                                       chunk=_project_payload(work.chunk, 'WorkChunk')))
             if not entries[-1]['complete']:
                 raise DataflowError('FENCED', 'An unfinished terminal work cannot precede another output work')
-        retained = metadata_bytes(entries)
-        if ref.size_bytes > bounds.max_control_bytes or retained + 2 * ref.size_bytes > bounds.max_resident_bytes:
+        if ref.size_bytes > bounds.max_control_bytes:
             raise DataflowError('BUDGET_EXCEEDED', 'Confirmed work manifests exceed their original read window')
-        raw = b''.join(store.read(ref, max_bytes=bounds.max_control_bytes))
-        if retained + raw_workspace(raw, typed=False) > bounds.max_resident_bytes:
-            raise DataflowError('BUDGET_EXCEEDED', 'Confirmed work decode exceeds its original read window')
-        import json
-        value = json.loads(raw)
+        from demiflow.execution.storage.streams import read_document
+        raw = read_document(ref, store, bounds, retained=held(), _maximum=bounds.max_control_bytes)
+        value = decode_metadata(raw, bounds, retained=held())
         del raw
+        _admit(held() + metadata_bytes(value) + json_copy_workspace(value), bounds.max_resident_bytes)
         validate_work_manifest(value, action_id=manifest['action_id'], sink_id=manifest['sink_id'],
                                expected_work=work, bounds=bounds)
         if len(value['partitions']) != 1 or value['partitions'][0]['partition_id'] != part['partition_id']:
@@ -73,7 +80,7 @@ def prepare(subscription, publication, facts, *, store):
     for entry in entries:
         entry['replay_start'] = start
         verify_range(part, entry['manifest']['partitions'][0], start=start, store=store, bounds=bounds,
-                     schema_ref=manifest['schema_ref'])
+                     schema_ref=manifest['schema_ref'], retained=held())
         start += entry['total']
         entry['replay_end'] = start
     return entries
