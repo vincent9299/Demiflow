@@ -354,6 +354,15 @@ def allocate_workspace_slack(graph, floor_graph, stages, residency, *, hosts, bo
             if terminal and 'publication_workspace' not in kernel.configuration:
                 conventional = bounds.max_row_bytes + bounds.max_batch_bytes + terminal.get('metadata_bytes', 0)
                 priority[occ] = max(0, min(target, conventional) - minimum)
+            output_reserve = kernel.configuration.get('call_output_min_bytes')
+            if output_reserve is not None:
+                # Each overlapping row call retains its sealed output reserve.
+                # Give those slots and the terminal's ordinary working window
+                # the same optional priority before growing codec buffers.
+                # This is not a new floor: tight plans still admit fewer calls
+                # by actual input bytes under the unchanged runtime window.
+                calls = kernel.configuration.get('concurrency', 1)
+                priority[occ] = min(max(0, target - minimum), max(0, calls - 1) * output_reserve)
             if kernel.kind in MEASURED_KINDS and owns_member_windows(stage):
                 continue  # The region/native placement already granted its own working set.
             if target > minimum:
@@ -373,9 +382,9 @@ def allocate_workspace_slack(graph, floor_graph, stages, residency, *, hosts, bo
         # grow optional windows from room safe under any existing placement.
         capacity = min(bounds.max_resident_bytes - reservation.reserved(ids), smallest_host)
         remaining = max(0, capacity - footprint)
-        # Fill the terminal's normal codec/index workspace before using slack
-        # for extra buffering in other stages. This matters when a producer
-        # cannot park and its terminal has to use measured occupancy.
+        # Share room between the terminal's normal codec/index workspace and
+        # declared concurrent output slots before extra codec buffering. Both
+        # remain measured, optional windows inside the same admitted group.
         primary = sum(sum(priority.get(occ, 0) for occ in s.occurrences) * replicas(s) for s in group)
         primary_share = min(Fraction(1), Fraction(remaining, primary)) if primary else 0
         for s in group:

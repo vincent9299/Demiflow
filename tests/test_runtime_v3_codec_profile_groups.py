@@ -29,7 +29,7 @@ def physical(graph, policy, bounds):
                                      hosts=(_host(),), constants_ref=_constants())
 
 
-@pytest.mark.parametrize('memory,row,batch,groups', [(192,8,32,2),(256,16,32,1),(80,8,20,2)])
+@pytest.mark.parametrize('memory,row,batch,groups', [(192,8,32,1),(256,16,32,1),(80,8,20,1)])
 def test_original_payload_bounds_and_measured_terminal_stay_within_each_admitted_phase(memory,row,batch,groups):
     policy,bounds=resolve_runtime_policy({}, {'memory_bytes':memory*1024,
         'max_row_bytes':row*1024,'max_batch_bytes':batch*1024}, provider='local')
@@ -39,6 +39,7 @@ def test_original_payload_bounds_and_measured_terminal_stay_within_each_admitted
     assert selected.bounds == bounds
     control=min(bounds.max_control_bytes,bounds.max_resident_bytes//8)
     assert len(selected.residency.simultaneous_groups) == groups
+    assert all(edge.mode == 'memory_incremental' for edge in selected.exchanges)
     by_id = {stage.stage_id: stage for stage in selected.stages}
     for group in selected.residency.simultaneous_groups:
         assert sum(by_id[key].profile.requests['memory_bytes'] for key in group) <= memory*1024-control

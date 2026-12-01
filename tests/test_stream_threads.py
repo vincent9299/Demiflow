@@ -119,3 +119,24 @@ def test_common_thread_graph_keeps_original_live_events_under_explicit_row_bound
     with RunContext.start(tmp_path / 'run', limits={
             'max_row_bytes': 8192, 'max_batch_bytes': 65536}):
         test_threads_overlap_and_preserve_context_without_blocking_async_stage()
+
+
+def test_large_concurrency_remains_a_ceiling_inside_original_default_byte_budget(tmp_path, monkeypatch):
+    from demiflow.execution.kernels.concurrent_calls import ConcurrentCalls
+    from demiflow.execution.pipeline.run_context import RunContext
+    observed = []
+    launch = ConcurrentCalls._launch
+    def launched(calls, *args, **kwargs):
+        result = launch(calls, *args, **kwargs)
+        if calls.count == 64:
+            observed.append((calls.bytes_in_flight, calls.byte_limit, calls.output_reserve))
+        return result
+    monkeypatch.setattr(ConcurrentCalls, '_launch', launched)
+    with RunContext.start(tmp_path / 'run') as run:
+        limits = dict(run.limits)
+        rows = (DataAPI().from_items([{'i': i} for i in range(12)])
+            .map(lambda row: row, execution='thread', concurrency=64)
+            .take_all(max_rows=12, max_bytes=65536))
+        assert dict(run.limits) == limits
+    assert sorted(row['i'] for row in rows) == list(range(12))
+    assert observed and all(0 < held <= limit < 64 * reserve for held, limit, reserve in observed)
