@@ -74,6 +74,36 @@ elif mode == 'before-start-reply':
             os._exit(93)
         original(self, frame, deadline)
     remote_host._FramedPipes.send = fail
+elif mode in ('exit-during-observation', 'inaccessible-namespace'):
+    import signal
+    from demiflow.execution.hosts import transport_identity
+    from demiflow.resources.process_observation import process_birth_alive
+    original_absent = RemoteResources._absent
+    original_domain = transport_identity.transport_sharing_domain
+    observing_retirement = False
+    injected = False
+    def absent(self, *args, **kwargs):
+        global observing_retirement
+        observing_retirement = True
+        try:
+            return original_absent(self, *args, **kwargs)
+        finally:
+            observing_retirement = False
+    def domain(*, pid=None):
+        global injected
+        if observing_retirement and not injected:
+            injected = True
+            if mode == 'inaccessible-namespace':
+                raise PermissionError('namespace temporarily inaccessible')
+            birth = process_unit.process_identity(pid)
+            os.kill(pid, signal.SIGKILL)
+            until = __import__('time').monotonic() + 2
+            while process_birth_alive(birth) and __import__('time').monotonic() < until:
+                __import__('time').sleep(.001)
+            assert not process_birth_alive(birth)
+        return original_domain(pid=pid)
+    RemoteResources._absent = absent
+    transport_identity.transport_sharing_domain = domain
 factory = lambda roots, run, observed: RemoteResources(roots, run, observed, argv={argv!r})
 if mode == 'bootstrap-registration':
     import json
@@ -194,6 +224,29 @@ def test_bound_run_and_original_local_resources_are_real_and_idempotent(environm
         assert ledger(environment).record(allocation)["state"] == "RELEASED"
         assert retire(session, allocation, provider_uid=started["provider_uid"])["evidence_ref"] == own["evidence_ref"]
         assert len(marker_lines(marker)) == 1
+
+
+@pytest.mark.parametrize('fault', ['exit-during-observation', 'inaccessible-namespace'])
+def test_transport_observation_race_keeps_original_retirement_authority(environment, fault):
+    host, run, _, _, marker, mode, children, _ = environment
+    mode['failure'] = fault
+    request, ref = invocation(environment)
+    allocation = request['allocation_id']
+    with open_host_session(host, run, deadline=deadline()) as session:
+        normal = session.describe_and_normalize(SCOPE, request, deadline=deadline())
+        started = ensure(session, request, ref, normal['spec_hash'])
+        birth, = marker_lines(marker)
+        result = retire(session, allocation, provider_uid=started['provider_uid'])
+        assert children[-1].poll() is None
+        if fault == 'inaccessible-namespace':
+            assert result['cleanup'] == 'UNCONFIRMED'
+            assert ledger(environment).record(allocation)['state'] == 'BOUND'
+            assert birth_start(birth['pid']) == birth['start']
+            result = retire(session, allocation, provider_uid=started['provider_uid'])
+        assert result['cleanup'] == 'CONFIRMED' and result['evidence_ref']
+        assert ledger(environment).record(allocation)['state'] == 'RELEASED'
+        from demiflow.resources.process_observation import process_birth_alive
+        assert not process_birth_alive(birth)
 
 
 def test_bad_deployment_fence_argv_and_grant_refuse_before_reservation(environment):
