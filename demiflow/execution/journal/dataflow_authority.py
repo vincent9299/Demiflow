@@ -510,8 +510,10 @@ class DriverJournalService:
             return db.execute("SELECT cleanup, scope_id, document FROM resource_allocations WHERE allocation_id=?",
                               (allocation_id,)).fetchone()
 
-    def _worker_binding(self, allocation_id):
-        with self._journal._connection() as db:
+    def _worker_binding(self, allocation_id, *, db=None):
+        from contextlib import nullcontext
+        # db is only borrowed from this journal's _execution_read below.
+        with self._journal._connection() if db is None else nullcontext(db) as db:
             row = db.execute('SELECT revision,document FROM runtime_worker_bindings WHERE allocation_id=?',
                              (allocation_id,)).fetchone()
         return {**json.loads(row[1]), 'revision': row[0]} if row is not None else None
@@ -1025,8 +1027,21 @@ class DriverJournalService:
         if (lease is None or lease.boot_id != event.boot_id
                 or (not cleanup and lease.expires_at_ms <= _now_ms())):
             raise DataflowError('FENCED', 'Command has no live worker authority')
+        if event.kind == 'artifact' and payload.get('checkpoint_id') is not None:
+            # All preliminary facts belong to one original journal snapshot.
+            # Neither successful admission nor this read lock grants a write;
+            # the actual staging mutation independently rechecks its purpose.
+            with self._journal._execution_read(self._fence, precheck=self._check_grant) as db:
+                binding = self._worker_binding(event.allocation_id, db=db)
+                return self._authorize_worker_rpc_binding(event, payload, lease, binding,
+                    cleanup=cleanup, execution_cleanup=execution_cleanup, db=db)
         self._check_grant()
         binding = self._worker_binding(event.allocation_id)
+        return self._authorize_worker_rpc_binding(event, payload, lease, binding,
+            cleanup=cleanup, execution_cleanup=execution_cleanup, db=None)
+
+    def _authorize_worker_rpc_binding(self, event, payload, lease, binding, *, cleanup, execution_cleanup, db):
+        artifact_kind = payload.get('kind') if event.kind == 'artifact' else None
         if (binding is None or binding['boot_id'] != event.boot_id or binding['fence'] != event.fence
                 or binding['action_id'] != self._action.action_id):
             raise DataflowError('FENCED', 'Worker has no current original authorization')
@@ -1047,14 +1062,13 @@ class DriverJournalService:
         capture = event.kind == 'artifact' and payload.get('checkpoint_id') is not None
         if capture:
             command = _artifact_command(payload, work_wire=True)
-            with self._journal.execution_guard(self._fence) as db:
-                self._journal.checkpoint_capture_in_transaction(db, self._fence,
-                    action_id=self._action.action_id, checkpoint_id=command.checkpoint_id,
-                    checkpoint_capture_id=command.checkpoint_capture_id,
-                    binding=(event.allocation_id, event.boot_id, event.work_id,
-                             event.assignment_epoch, binding['revision']),
-                    allocation_scope_id=command.allocation_scope_id, bounds=self._bounds,
-                    cleanup=command.kind not in {'begin_staging', 'grow_staging'})
+            self._journal.checkpoint_capture_in_transaction(db, self._fence,
+                action_id=self._action.action_id, checkpoint_id=command.checkpoint_id,
+                checkpoint_capture_id=command.checkpoint_capture_id,
+                binding=(event.allocation_id, event.boot_id, event.work_id,
+                         event.assignment_epoch, binding['revision']),
+                allocation_scope_id=command.allocation_scope_id, bounds=self._bounds,
+                cleanup=command.kind not in {'begin_staging', 'grow_staging'})
         if not binding['business_enabled'] or source != current:
             if capture:
                 pass  # Only this original capture's five staging operations.
@@ -1443,8 +1457,11 @@ class DriverJournalService:
                 document(result, self._bounds.max_control_bytes)
         return result
 
-    def _check_grant(self):
-        with self._journal._connection() as db:
+    def _check_grant(self, *, db=None):
+        from contextlib import nullcontext
+        # Default callers still open their own read; capture admission borrows
+        # only the same journal's already-open coherent read transaction.
+        with self._journal._connection() if db is None else nullcontext(db) as db:
             if not db.execute('SELECT 1 FROM runtime_identity').fetchone():
                 raise DataflowError("FENCED", "no current owner")
             row = db.execute('SELECT attempt,fence FROM runtime_owner').fetchone()

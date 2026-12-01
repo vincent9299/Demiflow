@@ -859,7 +859,21 @@ class RunJournal:
             self._check_execution_owner(db, fence)
             yield db
 
-    def _check_execution_owner(self, db, fence):
+    @contextmanager
+    def _execution_read(self, fence, *, precheck=None):
+        """Read original owner and metadata coherently, without granting mutation.
+
+        Callers must still use execution_guard for physical publication or
+        accounting changes; this snapshot does not retain a writer/GC lease.
+        """
+        with self._connection() as db:
+            db.execute('BEGIN')
+            if precheck is not None:
+                precheck(db=db)  # Original in-process grant check; no external operation.
+            self._check_execution_owner(db, fence, readonly=True)
+            yield db
+
+    def _check_execution_owner(self, db, fence, *, readonly=False):
         from demiflow.execution.contracts.recovery_contract import RecoveryContractError
         row = db.execute('SELECT attempt,fence FROM runtime_owner').fetchone()
         state = json.loads(db.execute('SELECT document FROM execution_state').fetchone()[0])
@@ -870,7 +884,8 @@ class RunJournal:
         maximum = configuration['limits']['max_control_bytes'] // page_size
         if maximum < db.execute('PRAGMA page_count').fetchone()[0]:
             raise RecoveryContractError('Execution control store exceeds disk budget')
-        db.execute('PRAGMA max_page_count=' + str(maximum))
+        if not readonly:
+            db.execute('PRAGMA max_page_count=' + str(maximum))
 
     @contextmanager
     def _resource_cleanup_guard(self, fence):
@@ -2225,7 +2240,7 @@ class RunJournal:
     def dataflow_staging_owner(self, fence, reservation_id):
         from demiflow.execution.contracts.recovery_contract import identifier
         identifier(reservation_id)
-        with self.execution_guard(fence) as db:
+        with self._execution_read(fence) as db:
             row = db.execute('SELECT s.store_id,s.device,s.inode,s.publication,d.reservation_id IS NOT NULL FROM runtime_dataflow_staging s LEFT JOIN runtime_dataflow_settlements d ON d.reservation_id=s.reservation_id WHERE s.reservation_id=?', (reservation_id,)).fetchone()
         return (row[0], row[1], row[2], json.loads(row[3]) if row[3] else None, bool(row[4])) if row else None
 
