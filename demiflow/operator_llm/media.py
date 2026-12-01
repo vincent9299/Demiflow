@@ -11,7 +11,6 @@ import re
 from collections.abc import Mapping
 from contextlib import contextmanager
 
-from PIL import Image
 
 from .model import ImageValue, PlaceholderKind, TextPart
 
@@ -33,6 +32,8 @@ WIRE_FORMATS = {'JPEG': ('image/jpeg', 'jpg'), 'PNG': ('image/png', 'png'),
 
 @contextmanager
 def open_picture(raw):
+    from PIL import Image
+
     try:
         with Image.open(io.BytesIO(raw)) as picture:
             yield picture
@@ -138,6 +139,8 @@ def bounded_values(prompt, values, options):
                 if image_bytes > limits['max_request_bytes']:
                     raise ValueError('Image input exceeds request budget')
                 with open_picture(raw) as picture:
+                    from PIL import Image
+
                     pixels += picture.width * picture.height
                     if picture.width * picture.height > limits['max_pixels']:
                         raise ValueError('Image exceeds max_pixels')

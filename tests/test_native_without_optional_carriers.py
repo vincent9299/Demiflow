@@ -13,16 +13,17 @@ import importlib.abc
 import sys
 class NoOptionalCarrier(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.split('.')[0] in {'ray', 'datafusion'}:
+        if fullname.split('.')[0] in {'ray', 'datafusion', 'PIL', 'httpx', 'requests'}:
             raise AssertionError('Ordinary execution touched optional carrier: ' + fullname)
 sys.meta_path.insert(0, NoOptionalCarrier())
 from demiflow import data
 from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow.execution.hosts import endpoints, configuration
 with _local_execution(workers=1, worker_mode='thread'):
+    assert data.range(3).select_columns(['id']).take_all(max_rows=3, max_bytes=4096) == [{'id': 0}, {'id': 1}, {'id': 2}]
     rows = data.from_items([{'id': 1}, {'id': 2}]).map(lambda row: {'id': row['id'] + 1}).take_all(max_rows=4, max_bytes=65536)
 assert sorted(row['id'] for row in rows) == [2, 3]
-assert not any(n.split('.')[0] in {'ray', 'datafusion'} for n in sys.modules)
+assert not any(n.split('.')[0] in {'ray', 'datafusion', 'PIL', 'httpx', 'requests'} for n in sys.modules)
 assert 'demiflow.execution.hosts.ray_endpoints' not in sys.modules
 '''
     env = {**os.environ, 'PYTHONPATH': os.pathsep.join((str(root), str(tmp_path))),
