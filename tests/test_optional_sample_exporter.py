@@ -120,3 +120,56 @@ def test_engine_sample_cannot_claim_full_coverage_or_minute_resolution(tmp_path)
         _document(json.dumps(sample), minute=True)
     with pytest.raises(ValueError):
         _document(json.dumps(dict(sample, coverage='complete')))
+
+
+def test_background_cache_is_charged_and_does_not_inherit_resource_sampler_cache(tmp_path, monkeypatch):
+    observed = []
+    original = Telemetry.write
+
+    def inspect(store, sample):
+        observed.append(tuple(store.db.execute('PRAGMA ' + option).fetchone()[0]
+                              for option in ('cache_size', 'mmap_size', 'temp_store')))
+        return original(store, sample)
+
+    monkeypatch.setattr(Telemetry, 'write', inspect)
+    store = exporter(tmp_path)
+    try:
+        assert store._exporter.FIXED_BYTES >= store._exporter.SQLITE_BYTES + 16384
+        assert submit(store, SAMPLE.pack(0, 1, 10, 1, 0, 1))
+        wait_for(lambda: bool(observed))
+        assert observed == [(-8, 0, 1)]
+    finally:
+        store.close()
+    wait_for(lambda: store.samples_released)
+
+
+def test_owner_can_be_registered_before_thread_start_and_close_never_waits_for_lock(tmp_path):
+    store = Telemetry(tmp_path, 1, sample_buffer_bytes=65536, action_id='action-1',
+        occurrences=('node-a',), probabilities=(('callback_timing', 1.),), start_samples=False)
+    assert not store._exporter.thread.is_alive()
+    assert not store.samples_released and not (tmp_path / 'telemetry.sqlite').exists()
+    store._exporter._lock.acquire()
+    try:
+        began = time.monotonic()
+        store.close()
+        assert time.monotonic() - began < .1
+        assert not store.samples_released
+    finally:
+        store._exporter._lock.release()
+    assert store.samples_released and store._exporter._used == 0
+    with pytest.raises(ValueError, match='after close'):
+        store.start_samples()
+
+
+def test_failed_thread_start_releases_only_the_never_started_owner(tmp_path, monkeypatch):
+    store = Telemetry(tmp_path, 1, sample_buffer_bytes=65536, action_id='action-1',
+        occurrences=('node-a',), probabilities=(('callback_timing', 1.),), start_samples=False)
+
+    def unavailable():
+        raise RuntimeError('thread startup unavailable')
+
+    monkeypatch.setattr(store._exporter.thread, 'start', unavailable)
+    with pytest.raises(RuntimeError, match='startup unavailable'):
+        store.start_samples()
+    assert store.samples_released and store._exporter._used == 0
+    assert not (tmp_path / 'telemetry.sqlite').exists()

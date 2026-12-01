@@ -13,7 +13,12 @@ from .diagnostic_buffer import CATEGORIES, SAMPLE, valid_samples
 
 
 class SampleExporter:
-    FIXED_BYTES = 16384  # Thread/queue shells plus one bounded JSON encoding workspace.
+    SQLITE_CACHE_BYTES = 8192
+    # This is an owned working allowance, not a process/native-library RSS cap.
+    # The 8 KiB configured page cache, no prepared-statement cache or mmap, plus
+    # connection/pager working shells share the original admitted capacity.
+    SQLITE_BYTES = SQLITE_CACHE_BYTES + 24576
+    FIXED_BYTES = 16384 + SQLITE_BYTES  # Shells and one bounded JSON encoding workspace.
     GROUP_BYTES = 2048
     BUCKET_BYTES = 384  # Dict growth and the temporary sorted quantile view coexist.
 
@@ -42,10 +47,49 @@ class SampleExporter:
         self._queue, self._groups = deque(), {}
         self._lock, self._wake, self.exited = Lock(), Event(), Event()
         self._closing, self.unavailable = False, False
+        self._starting = False
         self.thread = Thread(target=owner._drain_samples, name='demiflow-optional-diagnostics', daemon=True)
 
     def start(self):
-        self.thread.start()
+        with self._lock:
+            if self._closing or self._starting or self.thread.ident is not None:
+                raise ValueError('Optional exporter cannot start twice or after close')
+            self._starting = True
+        try:
+            self.thread.start()
+        except BaseException:
+            # A failed constructor cannot orphan a registered byte hold. A
+            # thread that actually started still owns cleanup in its finally.
+            if self.thread.ident is None and not self.thread.is_alive():
+                self._closing = True
+                self._clear()
+                self.exited.set()
+            raise
+        finally:
+            with self._lock:
+                self._starting = False
+
+    def _clear(self):
+        with self._lock:
+            self._clear_locked()
+
+    def _clear_locked(self):
+        self._queue.clear()
+        self._groups.clear()
+        self.occurrences, self.categories = (), {}
+        self.action_id = None
+        self._used = 0
+
+    def release_unstarted(self):
+        """Reap a never-started closed owner without waiting for its lock."""
+        if not self._closing or not self._lock.acquire(blocking=False):
+            return
+        try:
+            if not self._starting and self.thread.ident is None and not self.thread.is_alive():
+                self._clear_locked()
+                self.exited.set()
+        finally:
+            self._lock.release()
 
     def submit(self, *, action_id, allocation_id, boot_id, work_id, assignment_epoch, samples):
         if (self._closing or self.exited.is_set() or action_id != self.action_id
@@ -150,14 +194,10 @@ class SampleExporter:
                 except Exception:
                     self.unavailable = True
                 self.owner.db = None
-            with self._lock:
-                self._queue.clear()
-                self._groups.clear()
-                self.occurrences, self.categories = (), {}
-                self.action_id = None
-                self._used = 0
+            self._clear()
             self.exited.set()
 
     def close(self):
         self._closing = True
         self._wake.set()
+        self.release_unstarted()

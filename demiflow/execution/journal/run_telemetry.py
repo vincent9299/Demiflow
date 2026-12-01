@@ -191,34 +191,53 @@ def _sample(row):
     return value
 
 
-def connect(path, *, write=False, timeout=0.1):
+def connect(path, *, write=False, timeout=0.1, sample_cache_bytes=None):
     if path.exists() and (path.is_symlink() or path.stat().st_size > MAX_BYTES):
         raise ValueError("Telemetry unavailable or over budget")
+    options = {}
+    if sample_cache_bytes is not None:
+        if type(sample_cache_bytes) is not int or not 8192 <= sample_cache_bytes <= 65536:
+            raise ValueError('Optional sample cache must use its finite admitted allowance')
+        options['cached_statements'] = 0
     db = sqlite3.connect(
         path if write else path.resolve().as_uri() + "?mode=ro",
         uri=not write,
         timeout=timeout,
+        **options,
     )
-    db.execute("PRAGMA cache_size=-2048")
-    if write:
-        db.execute("PRAGMA journal_mode=DELETE")
-        db.execute("PRAGMA synchronous=NORMAL")
-        db.execute("PRAGMA max_page_count=4096")
-        db.executescript(
-            """
+    try:
+        if sample_cache_bytes is None:
+            db.execute("PRAGMA cache_size=-2048")
+        else:
+            # Engine samples have their own already-accounted small cache. Do
+            # not inherit the resource sampler's 2 MiB or statement/mmap cache.
+            db.execute('PRAGMA cache_size=-%d' % (sample_cache_bytes // 1024))
+            db.execute('PRAGMA mmap_size=0')
+            db.execute('PRAGMA temp_store=FILE')
+        if write:
+            db.execute("PRAGMA journal_mode=DELETE")
+            db.execute("PRAGMA synchronous=NORMAL")
+            db.execute("PRAGMA max_page_count=4096")
+            db.executescript(
+                """
         CREATE TABLE IF NOT EXISTS samples(sequence INTEGER PRIMARY KEY,attempt INTEGER,epoch TEXT,time REAL,document TEXT);
         CREATE TABLE IF NOT EXISTS minutes(attempt INTEGER,bucket INTEGER,document TEXT,PRIMARY KEY(attempt,bucket));
         CREATE INDEX IF NOT EXISTS minute_time ON minutes(bucket,attempt);
         """
-        )
-    return db
+            )
+        return db
+    except BaseException:
+        db.close()
+        raise
 
 
 class Telemetry:
     def __init__(self, target, attempt, *, sample_buffer_bytes=0, action_id=None,
-                 occurrences=(), probabilities=()):
+                 occurrences=(), probabilities=(), start_samples=True):
         if type(sample_buffer_bytes) is not int or not 0 <= sample_buffer_bytes <= MAX_BYTES:
             raise ValueError('Invalid optional telemetry buffer size')
+        if type(start_samples) is not bool or not start_samples and not sample_buffer_bytes:
+            raise ValueError('Deferred start belongs only to an optional sample exporter')
         self.path = Path(target) / "telemetry.sqlite"
         self.attempt = attempt
         self.epoch = uuid.uuid4().hex
@@ -228,15 +247,23 @@ class Telemetry:
             from .sample_exporter import SampleExporter
             self._exporter = SampleExporter(self, capacity_bytes=sample_buffer_bytes,
                 action_id=action_id, occurrences=occurrences, probabilities=probabilities)
-            self._exporter.start()
+            if start_samples:
+                self.start_samples()
         else:
             self._open_database()
 
     def _open_database(self, *, timeout=0.1):
-        self.db = connect(self.path, write=True, timeout=timeout)
+        self.db = connect(self.path, write=True, timeout=timeout,
+            sample_cache_bytes=self._exporter.SQLITE_CACHE_BYTES if self._exporter is not None else None)
         self.sequence = self.db.execute(
             "SELECT coalesce(max(sequence),0) FROM samples"
         ).fetchone()[0]
+
+    def start_samples(self):
+        """Start only after 03 registered this owner and its existing byte hold."""
+        if self._exporter is None:
+            raise ValueError('Telemetry has no optional sample exporter')
+        self._exporter.start()
 
     def submit_samples(self, *, action_id, allocation_id, boot_id, work_id, assignment_epoch, samples):
         """Nonblocking optional input, after the driver authenticated control."""
@@ -251,6 +278,8 @@ class Telemetry:
     @property
     def samples_released(self):
         """True only after the exporter released its actual buffers and SQLite."""
+        if self._exporter is not None:
+            self._exporter.release_unstarted()
         return (self._exporter is None or
                 self._exporter.exited.is_set() and not self._exporter.thread.is_alive())
 
