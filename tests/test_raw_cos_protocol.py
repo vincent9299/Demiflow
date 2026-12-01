@@ -128,9 +128,10 @@ def test_tls_failed_connection_close_does_not_close_another_live_request(tmp_pat
         with RunContext.start(tmp_path/'run') as run,data.local_execution(workers=1,partitions=1,worker_mode='thread'):
             rows=data.from_items([{'request':{'uri':uri}} for uri in (url+'/body','cos://fixture-bucket/item')]).map_fetch(
                 policy=policy(endpoint,cert,monkeypatch),concurrency=2).take_all(max_rows=2,max_bytes=65536)
-            assert rows[0]['result']['status']=='ok'
-            assert ObjectRef(**rows[0]['result']['raw_ref']).read(max_bytes=2)==b'ok'
-            assert rows[1]['result']['reason']=='tls_peer_rejected'
+            by_uri={row['request']['uri']:row['result'] for row in rows}
+            assert by_uri[url+'/body']['status']=='ok'
+            assert ObjectRef(**by_uri[url+'/body']['raw_ref']).read(max_bytes=2)==b'ok'
+            assert by_uri['cos://fixture-bucket/item']['reason']=='tls_peer_rejected'
             with run.journal._connection() as db:
                 assert db.execute('SELECT sum(requests),sum(used),sum(finalized) FROM runtime_raw_attempts').fetchone()==(2,2,2)
         assert calls==['/body'] and not seen and closed.is_set()
