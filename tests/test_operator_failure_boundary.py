@@ -25,6 +25,25 @@ def uncertain_failure(row):
     raise UncertainPromptCall('original request outcome unknown')
 
 
+def grouped_unknown_failure(row):
+    raise ExceptionGroup('cleanup', [ValueError('business'), ExceptionGroup('inner', [
+        UncertainPromptCall('original request outcome unknown')])])
+
+
+def grouped_business_failure(row):
+    raise ExceptionGroup('business', [ValueError('bad row'), TypeError('bad field')])
+
+
+def grouped_budget_failure(row):
+    from demiflow.execution.contracts.errors import ExecutionBudgetExceeded
+    raise ExceptionGroup('cleanup', [ValueError('business'), ExecutionBudgetExceeded('requests')])
+
+
+def grouped_stop_failure(row):
+    from demiflow.execution.contracts.control_errors import ServiceStopped
+    raise ExceptionGroup('cleanup', [ValueError('business'), ServiceStopped('action stopped')])
+
+
 class BrokenLifecycle:
     def __init__(self, phase):
         self.phase = phase
@@ -75,6 +94,17 @@ def test_unknown_subclass_keeps_fatal_code_without_inheriting_a_trusted_tag():
     assert type(restore_failure(payload)) is DataflowError
 
 
+def test_business_annotation_cannot_downgrade_inherited_unknown_effect():
+    class Custom(UncertainPromptCall):
+        __operator_failure_spec__ = ('business.Custom', 'business')
+    original = Custom('unknown')
+    from demiflow.execution.kernels.dataflow import _business_miss
+    assert _business_miss(original, {'catch': ['builtins.Exception']}) is None
+    payload = failure_payload(original, builtin_base=True)
+    assert payload['code'] == 'UNKNOWN_EFFECT' and 'operator_error' not in payload
+    assert dataflow_failures.failure_code(restore_failure(payload)) == 'UNKNOWN_EFFECT'
+
+
 def test_malformed_local_annotation_cannot_break_failure_reporting():
     class Custom(ValueError):
         __operator_failure_spec__ = ('bad tag', 'unreviewed')
@@ -91,6 +121,47 @@ def test_nested_groups_preserve_domain_leaf_order_and_bounded_notes():
     assert type(actual.exceptions[0]) is ValueError
     assert tuple(type(e) for e in actual.exceptions[1].exceptions) == (UncertainPromptCall, PromptResponseContractError)
     assert [str(e) for e in actual.exceptions[1].exceptions] == ['second', 'third']
+    assert dataflow_failures.failure_code(actual) == 'UNKNOWN_EFFECT'
+
+
+@pytest.mark.parametrize('shape', ['wide', 'deep', 'nodes'])
+def test_omitted_group_members_remain_unknown_after_transport_and_public_restore(shape):
+    original = UncertainPromptCall('omitted unknown')
+    if shape == 'wide':
+        original = ExceptionGroup('wide', [PromptResponseContractError('visible')] * 16 + [original])
+    elif shape == 'deep':
+        for _ in range(6):
+            original = ExceptionGroup('deep', [original])
+    else:
+        first = ExceptionGroup('first', [ValueError('visible')] * 16)
+        second = ExceptionGroup('second', [ValueError('visible')] * 16 + [original])
+        original = ExceptionGroup('nodes', [first, second])
+    from demiflow.execution.kernels.dataflow import _business_miss
+    for _ in range(3):
+        assert dataflow_failures.failure_code(original) == 'UNKNOWN_EFFECT'
+        assert _business_miss(original, {'catch': ['builtins.Exception']}) is None
+        payload = failure_payload(original, builtin_base=True)
+        assert failure_memory_bound(original) >= 3 * metadata_structure_bound(payload)
+        original = restore_operator_failure(restore_failure(json.loads(json.dumps(payload))))
+    assert dataflow_failures.failure_code(original) == 'UNKNOWN_EFFECT'
+
+
+@pytest.mark.parametrize('mode', ['thread', 'process'])
+@pytest.mark.parametrize('callback', [grouped_unknown_failure, grouped_budget_failure, grouped_stop_failure])
+def test_real_grouped_control_failure_cannot_become_a_caught_row(tmp_path, mode, callback):
+    with pytest.raises(ExceptionGroup) as caught:
+        with RunContext.start(tmp_path / 'run'), data.local_execution(workers=1, worker_mode=mode):
+            data.range(1).map(callback, catch=(Exception,)).take_all(max_rows=1, max_bytes=65536)
+    if callback is grouped_unknown_failure:
+        assert dataflow_failures.failure_code(caught.value) == 'UNKNOWN_EFFECT'
+        assert type(caught.value.exceptions[1].exceptions[0]) is UncertainPromptCall
+
+
+@pytest.mark.parametrize('mode', ['thread', 'process'])
+def test_real_grouped_business_failure_still_supports_explicit_catch(tmp_path, mode):
+    with RunContext.start(tmp_path / 'run'), data.local_execution(workers=1, worker_mode=mode):
+        assert data.range(1).map(grouped_business_failure, catch=(Exception,)).take_all(
+            max_rows=1, max_bytes=65536) == []
 
 
 def test_common_failure_codec_imports_no_domain_implementations():

@@ -52,6 +52,12 @@ def restore_operator_failure(error):
                 if any(a is not b for a, b in zip(children, restored)):
                     message = BaseExceptionGroup.message.__get__(value)
                     result = BaseExceptionGroup(message[:2048], restored)
+                    # The common transport may have omitted unknown members.
+                    # Rebuilding approved public leaves cannot discard its
+                    # fatal summary of those original omitted members.
+                    fields = BaseException.__dict__['__dict__'].__get__(value)
+                    if type(fields.get('code')) is str and fields['code'] == 'UNKNOWN_EFFECT':
+                        result.code = 'UNKNOWN_EFFECT'
         if result is not value:
             fields = BaseException.__dict__['__dict__'].__get__(value)
             notes = fields.get('__notes__', ())

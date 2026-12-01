@@ -222,10 +222,10 @@ def _invoke_scoped(instance, value, records, spec):
 
 
 def _business_miss(exc, cfg):
-    from demiflow.data.runtime_contract import RuntimeContractError
+    from demiflow.execution.contracts.control_errors import RuntimeContractError
     from demiflow.execution.contracts.recovery_contract import RecoveryContractError
     from demiflow.execution.contracts.control_errors import ServiceStopped
-    from demiflow.operator_llm.journal import UncertainPromptCall
+    from demiflow.execution.contracts.dataflow_failures import failure_code
     # Only the callback deadline class certifies that cancellation drained;
     # ordinary control/budget/unknown-effect failures can never become a miss.
     from demiflow.execution.kernels import async_instance
@@ -234,8 +234,27 @@ def _business_miss(exc, cfg):
             and cfg.get('hard_timeout') is not None):
         names = {cls.__module__ + '.' + cls.__qualname__ for cls in TimeoutError.__mro__}
         return 'TimeoutError' if set(cfg.get('catch', ())) & names else 'hard_timeout'
-    if isinstance(exc, (RuntimeContractError, DataflowError,
-                        RecoveryContractError, ServiceStopped, UncertainPromptCall)):
+    if failure_code(exc) == 'UNKNOWN_EFFECT':
+        return None
+    remaining = 32
+
+    def business_only(error, depth):
+        nonlocal remaining
+        if remaining <= 0:
+            return False
+        remaining -= 1
+        if (not isinstance(error, Exception)
+                or isinstance(error, (RuntimeContractError, DataflowError,
+                                      RecoveryContractError, ServiceStopped))):
+            return False
+        if isinstance(error, BaseExceptionGroup):
+            children = BaseExceptionGroup.exceptions.__get__(error)
+            if depth >= 4 or len(children) > 16:
+                return False
+            return all(business_only(child, depth + 1) for child in children)
+        return True
+
+    if not business_only(exc, 0):
         return None
     admitted = set(cfg.get('catch', ()))
     names = {cls.__module__ + '.' + cls.__qualname__ for cls in type(exc).__mro__}

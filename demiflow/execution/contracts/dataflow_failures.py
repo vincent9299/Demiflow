@@ -242,11 +242,35 @@ def failure_memory_bound(exc):
 
 
 def failure_code(exc):
-    """Original data-only classification without user formatting/attributes."""
-    if isinstance(exc, UnresolvedCommit) or is_unknown_operator_failure(exc):
-        return 'UNKNOWN_EFFECT'
-    code = _exception_data(exc, 'code', 'INTERNAL_PROTOCOL')
-    return code if type(code) is str and code in DATAFLOW_ERROR_CODES else 'INTERNAL_PROTOCOL'
+    """Keep unknown effects fatal even inside bounded cleanup groups.
+
+    A group outside the existing transport budget cannot prove all its omitted
+    members safe. Its summary therefore remains unknown; truncating diagnostics
+    must never authorize a retry or turn the group into a definite rejection.
+    """
+    remaining = 32
+
+    def classify(error, depth):
+        nonlocal remaining
+        if remaining <= 0:
+            return 'UNKNOWN_EFFECT'
+        remaining -= 1
+        if isinstance(error, UnresolvedCommit) or is_unknown_operator_failure(error):
+            return 'UNKNOWN_EFFECT'
+        code = _exception_data(error, 'code', 'INTERNAL_PROTOCOL')
+        code = code if type(code) is str and code in DATAFLOW_ERROR_CODES else 'INTERNAL_PROTOCOL'
+        if code == 'UNKNOWN_EFFECT':
+            return code
+        if isinstance(error, BaseExceptionGroup):
+            children = BaseExceptionGroup.exceptions.__get__(error)
+            if depth >= 4 or len(children) > 16:
+                return 'UNKNOWN_EFFECT'
+            for child in children:
+                if classify(child, depth + 1) == 'UNKNOWN_EFFECT':
+                    return 'UNKNOWN_EFFECT'
+        return code
+
+    return classify(exc, 0)
 
 
 def failure_payload(exc, *, builtin_base=False, _depth=0, _budget=None):
@@ -271,7 +295,8 @@ def failure_payload(exc, *, builtin_base=False, _depth=0, _budget=None):
             'error_type': name if name in _KNOWN or name in {_RECOVERY_TYPE, _UNRESOLVED_TYPE, _BUDGET_TYPE} else None,
             'message': message[:2048], 'traceback': _frame_traceback(exc, maximum=8000 if not _depth else 2048)}
     spec = operator_failure_spec(exc)
-    if spec is not None:
+    if (spec is not None and not isinstance(exc, BaseExceptionGroup)
+            and not (code == 'UNKNOWN_EFFECT' and spec.kind != 'unknown_effect')):
         payload.update(error_type=spec.tag, operator_error={'kind': spec.kind},
                        code='UNKNOWN_EFFECT' if spec.kind == 'unknown_effect' else 'INTERNAL_PROTOCOL')
     if type(exc) in _OS_ERRORS:
@@ -306,7 +331,8 @@ def failure_payload(exc, *, builtin_base=False, _depth=0, _budget=None):
     if isinstance(exc, BaseExceptionGroup) and _depth < 4 and _budget[0] > 0:
         payload['error_type'] = 'builtins.BaseExceptionGroup'
         children = []
-        for child in exc.exceptions[:16]:
+        members = BaseExceptionGroup.exceptions.__get__(exc)
+        for child in members[:16]:
             if not _budget[0]:
                 break
             children.append(failure_payload(child, builtin_base=builtin_base, _depth=_depth + 1, _budget=_budget))
@@ -316,7 +342,7 @@ def failure_payload(exc, *, builtin_base=False, _depth=0, _budget=None):
                 contains_http(child) for child in value.get('children', ()))
         if any(contains_http(child) for child in children):
             payload.update(message='Worker exception group with HTTP status failure', traceback='')
-        if len(children) != len(exc.exceptions):
+        if len(children) != len(members):
             payload['message'] += ' [additional cleanup errors truncated by control budget]'
     return payload
 
@@ -355,6 +381,11 @@ def restore_failure(payload, *, _depth=0, _budget=None):
         if _depth >= 4 or type(children) not in (list, tuple) or not 1 <= len(children) <= 16:
             raise DataflowError('INVALID_CONTRACT', 'invalid failure group depth/membership')
         error = BaseExceptionGroup(message, [restore_failure(child, _depth=_depth + 1, _budget=_budget) for child in children])
+        # UNKNOWN can summarize an omitted member. Preserve that neutral fact
+        # across another transport hop even when the bounded children alone
+        # would look like ordinary business exceptions.
+        if code == 'UNKNOWN_EFFECT' or failure_code(error) == 'UNKNOWN_EFFECT':
+            error.code = 'UNKNOWN_EFFECT'
     elif payload.get('error_type') == _RECOVERY_TYPE:
         error = DataflowRecoveryError(code if code in DATAFLOW_ERROR_CODES else 'UNKNOWN_EFFECT', message)
     elif payload.get('error_type') == _UNRESOLVED_TYPE:

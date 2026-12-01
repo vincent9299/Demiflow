@@ -62,8 +62,8 @@ def operator_failure_spec(error):
 def is_unknown_operator_failure(error):
     """Unknown-effect subclasses remain fatal without gaining a public type tag."""
     spec = operator_failure_spec(error)
-    if spec is not None:
-        return spec.kind == 'unknown_effect'
+    if spec is not None and spec.kind == 'unknown_effect':
+        return True
     for base in type.__getattribute__(type(error), '__mro__'):
         declaration = type.__getattribute__(base, '__dict__').get('__operator_failure_spec__')
         if (type(declaration) is tuple and len(declaration) == 2
