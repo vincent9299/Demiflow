@@ -68,7 +68,7 @@ def test_overwrite_preparation_failure_preserves_original_table_version_and_byte
     old=lance.write_dataset(pa.Table.from_pylist([{'id':'old','value':7}],schema=SCHEMA),str(target),mode='create')
     before={str(path.relative_to(target)):path.read_bytes() for path in target.rglob('*') if path.is_file()}
     spec=LanceWriteSpec(str(target),schema=SCHEMA,mode='overwrite',expected_version=1)
-    with pytest.raises(DataflowError,match='int64|convert|integer'):
+    with pytest.raises(DataflowError,match='Overwrite changes existing field type: value'):
         with RunContext.start(tmp_path/'run'),data.local_execution(batch_rows=1):
             data.from_items([{'id':'bad','value':'not an integer'}]).write(spec,mode='overwrite',commit_scope='batch').run()
     assert lance.dataset(str(target)).version==old.version
