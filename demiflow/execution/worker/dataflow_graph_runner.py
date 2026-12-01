@@ -1579,8 +1579,14 @@ class WorkerGraphRunner:
 
     def _flush_metrics(self):
         for occ in sorted(self._dirty_metrics):
-            self._send('progress', self._metrics_payload(occ))
-        self._dirty_metrics.clear()
+            event = self.e._event('progress', payload=self._metrics_payload(occ),
+                                 work_binding=self._work_binding or (None, None))
+            diagnostics = getattr(self.services, 'diagnostics', None)
+            if diagnostics is not None:
+                from .diagnostics import attach_samples
+                event = attach_samples(event, diagnostics=diagnostics, bounds=self.bounds)
+            self.e._mailbox.send(event)
+            self._dirty_metrics.discard(occ)
         self._metrics_at = time.monotonic()
 
     def _output(self, occurrence, record):

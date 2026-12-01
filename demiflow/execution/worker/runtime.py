@@ -519,6 +519,7 @@ def make_runtime_services(assignment: WorkerAssignment, *, transport: "ControlTr
     if store_id != shared_store.store_id:
         raise DataflowError("INVALID_CONTRACT", "assignment artifacts belong to another store domain")
     store = RunArtifactStore(root=shared_store.root, store_id=store_id, journal=journal, bounds=bounds)
+    diagnostics = None
     try:
         programs = load_worker_programs(assignment, store=store, bounds=bounds, cache=cache)
         journal.bind_request_policy_refs(getattr(programs, 'request_policy_refs', {}))
@@ -535,11 +536,27 @@ def make_runtime_services(assignment: WorkerAssignment, *, transport: "ControlTr
             guard.check()
             transport.check_stop()
             journal.check_lease()
+        diagnostics = None
+        if assignment.diagnostics:
+            from .diagnostics import make_worker_diagnostics
+            try:
+                diagnostics = make_worker_diagnostics(assignment, getattr(programs, 'diagnostic_plan', None))
+            except Exception:
+                pass  # Only optional allocation; original grant/program checks ran above.
+            if hasattr(programs, 'diagnostic_plan'):
+                del programs.diagnostic_plan
+        if diagnostics is not None:
+            from dataclasses import replace
+            from demiflow.execution.contracts.dataflow import stage_resident_bytes
+            bounds = replace(bounds, max_resident_bytes=min(bounds.max_resident_bytes,
+                stage_resident_bytes(assignment)) - diagnostics.capacity_bytes)
         return RuntimeServices(store=store, journal=journal, bounds=bounds, assignment=assignment,
                                clock_ms=lambda: int(time.time() * 1000), check_stop=check_stop,
                                constants=constants, programs=programs,
-                               peer_bind_host=peer_bind_host)
+                               peer_bind_host=peer_bind_host, diagnostics=diagnostics)
     except BaseException as failure:
+        if diagnostics is not None:
+            diagnostics.buffer.close()
         try:
             store.close()
         except BaseException as cleanup:

@@ -844,6 +844,13 @@ def load_worker_programs(assignment: WorkerAssignment, *, store: RunArtifactStor
     programs.native_limits = physical.policy.native_limits
     shared_cache = {}
     owned = {occurrence for stage in assignment.stages for occurrence in stage.occurrences}
+    if assignment.diagnostics:
+        windows = {occ: (stage.kernel_memory_bytes or {}).get(occ)
+                   for stage in assignment.stages for occ in stage.occurrences}
+        programs.diagnostic_plan = (tuple(node.occurrence_id for node in graph.nodes),
+            tuple((node.occurrence_id, node.kernel, windows[node.occurrence_id]
+                   if windows[node.occurrence_id] is not None else node.kernel.profile.requests['memory_bytes'])
+                  for node in graph.nodes if node.occurrence_id in owned))
     for node in graph.nodes:
         if node.occurrence_id not in owned:
             continue

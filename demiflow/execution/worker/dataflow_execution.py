@@ -432,6 +432,9 @@ class DataflowWorkerExecutor:
                 memory = windows.get(node.occurrence_id)
                 if memory is not None:
                     node = replace(node, kernel=node.kernel.with_memory_bytes(memory, sealed_bounds=physical.bounds))
+                from .diagnostics import diagnostic_kernel_window
+                node = replace(node, kernel=diagnostic_kernel_window(node.kernel, node.occurrence_id,
+                    getattr(self._instance_services, 'diagnostics', None)))
                 binding = constants.get(node.occurrence_id, {})
                 if 'column_binding' in binding:
                     spec = node.kernel
@@ -742,6 +745,9 @@ class DataflowWorkerExecutor:
             self._pending_work_command = None
             self._state = 'starting'
         parent = self._instance_services
+        diagnostics = getattr(parent, 'diagnostics', None)
+        if diagnostics is not None:
+            diagnostics.buffer.bind_epoch(epoch)
         self._work_source_splits = self._source_splits_for_work(work)
         journal = parent.journal.bind_work(work, assignment_epoch=epoch)
         store = self._instance_store.with_journal(journal)
@@ -1698,6 +1704,9 @@ class DataflowWorkerExecutor:
                 self._state = 'cleanup_failed'
             raise
         else:
+            diagnostics = getattr(self._instance_services, 'diagnostics', None)
+            if diagnostics is not None:
+                diagnostics.buffer.close()
             with self._control_lock:
                 self._closed = True
                 self._state = 'closed'

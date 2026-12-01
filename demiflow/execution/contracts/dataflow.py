@@ -2075,6 +2075,9 @@ class RuntimeServices:
     assignment_epoch: int | None = None
     sealed_bounds: Bounds | None = None
     execution_slots: ExecutionSlots | None = None
+    # Optional process-local diagnostic binding, owned by this physical Worker.
+    # This is never a wire value, recovery field or resource authority.
+    diagnostics: object | None = None
 
     def __post_init__(self):
         if not isinstance(self.bounds, Bounds):
