@@ -64,6 +64,93 @@ def violations(result, rule):
     return [item for item in result["violations"] if item["rule"] == rule]
 
 
+def lazy_facade(table):
+    return '''from importlib import import_module as _import_module
+__all__ = ['Narrow']
+_EXPORTS = ''' + table + '''
+def __getattr__(name):
+    if name not in _EXPORTS:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attribute = _EXPORTS[name]
+    value = getattr(_import_module(module_name, __name__), attribute)
+    globals()[name] = value
+    return value
+'''
+
+
+def with_facade(repos, source):
+    candidate, policy, _, _, rules = repos
+    path = 'demiflow/facade/__init__.py'
+    changed = candidate.commit({path: source, COMMON: 'from demiflow.facade import Narrow\n'})
+    selected = {**rules, 'owners': {**rules['owners'], path: 'assembly'},
+                'allowed_edges': [*rules['allowed_edges'], [path, 'demiflow.ports:Narrow']]}
+    protected = policy.commit({gate.POLICY_PATH: json.dumps(selected)})
+    return check(repos, changed, policy_commit=protected)
+
+
+@pytest.mark.parametrize('table', [
+    "{'Narrow': ('..ports', 'Narrow')}",
+    "{name: ('..ports', name) for name in __all__}",
+    "{**{name: ('..ports', name) for name in ('Narrow',)}}",
+])
+def test_closed_lazy_export_resolves_actual_definition_without_running_candidate(repos, table):
+    result = with_facade(repos, lazy_facade(table))
+    assert result['status'] == 'passed', result
+
+
+def test_lazy_facade_cannot_hide_domain_through_a_permitted_public_name(repos):
+    result = with_facade(repos, lazy_facade("{'Narrow': ('..feature', 'Nimbus')}"))
+    assert any(item['file'] == COMMON and item['actual'] == 'demiflow.feature:Nimbus'
+               for item in violations(result, 'common_domain_dependency')), result
+
+
+def test_existing_attribute_wins_over_a_claimed_lazy_contract(repos):
+    source = lazy_facade("{'Narrow': ('..ports', 'Narrow')}")
+    result = with_facade(repos, source + 'from ..feature import Nimbus as Narrow\n')
+    assert any(item['file'] == COMMON and item['actual'] == 'demiflow.feature:Nimbus'
+               for item in violations(result, 'common_domain_dependency')), result
+
+
+@pytest.mark.parametrize('change', [
+    lambda source: source.replace('return value', 'return object()'),
+    lambda source: source + "_EXPORTS['Narrow'] = ('..feature', 'Nimbus')\n",
+    lambda source: source + "_EXPORTS.update({'Narrow': ('..feature', 'Nimbus')})\n",
+    lambda source: source + '_import_module = custom_loader\n',
+    lambda source: source + 'getattr = custom_attribute\n',
+    lambda source: source + "def mutate():\n    globals()['_EXPORTS'] = {}\n",
+    lambda source: source.replace("('..ports', 'Narrow')", "(input(), 'Narrow')"),
+])
+def test_lazy_table_is_not_proof_when_getter_or_namespace_can_change_it(repos, change):
+    result = with_facade(repos, change(lazy_facade("{'Narrow': ('..ports', 'Narrow')}")))
+    assert result['status'] == 'failed', result
+    assert violations(result, 'unresolved_export') or violations(result, 'unresolved_dynamic'), result
+
+
+def test_literal_direct_facade_resolves_original_contract_and_rejects_missing_target(repos):
+    source = '''from importlib import import_module as _import_module
+__all__ = ['Narrow']
+def __getattr__(name):
+    if name not in __all__:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(_import_module('.pipeline', __name__), name)
+    globals()[name] = value
+    return value
+_EXPORTS = {name: ('.pipeline', name) for name in __all__}
+'''
+    candidate, policy, _, _, rules = repos
+    path, target = 'demiflow/facade/__init__.py', 'demiflow/facade/pipeline.py'
+    changed = candidate.commit({path: source, target: 'class Narrow: pass\n',
+                               COMMON: 'from demiflow.facade import Narrow\n'})
+    selected = {**rules, 'owners': {**rules['owners'], path: 'assembly', target: 'contract'},
+                'allowed_edges': [[COMMON, 'demiflow.facade.pipeline:Narrow'],
+                    [path, 'demiflow.facade.pipeline:Narrow'], *rules['allowed_edges']]}
+    protected = policy.commit({gate.POLICY_PATH: json.dumps(selected)})
+    assert check(repos, changed, policy_commit=protected)['status'] == 'passed'
+    missing = candidate.commit({target: 'class Renamed: pass\n'})
+    result = check(repos, missing, policy_commit=protected)
+    assert violations(result, 'unresolved_export'), result
+
+
 def test_protected_edges_admit_the_exact_candidate_tree_and_ignore_both_worktrees(repos):
     candidate, policy, base, protected, _ = repos
     fixed = candidate.commit({COMMON: "from .ports import Narrow\nraise RuntimeError('never execute')\n"})

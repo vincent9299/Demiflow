@@ -138,6 +138,186 @@ def _from_ref(origin, symbol, modules):
     return Ref(module) if module in modules else Ref(origin, symbol)
 
 
+def _closed_export_value(node, bindings, budget, depth=0, evaluated=None):
+    """Interpret only bounded literal export tables, never candidate Python."""
+    budget.check()
+    evaluated = [0] if evaluated is None else evaluated
+    evaluated[0] += 1
+    budget.admit('rows', evaluated[0])
+    if depth >= _MAX_TRACE:
+        raise ValueError('Export table exceeds the closed expression depth')
+    evaluate = lambda item, env=bindings: _closed_export_value(item, env, budget, depth + 1, evaluated)
+    if isinstance(node, ast.Constant) and (type(node.value) is str or node.value is None):
+        return node.value
+    if isinstance(node, ast.Name) and node.id in bindings:
+        return bindings[node.id]
+    if isinstance(node, (ast.Tuple, ast.List)):
+        budget.admit('rows', len(node.elts))
+        return tuple(evaluate(item) for item in node.elts)
+    if isinstance(node, ast.Dict):
+        result = {}
+        for key, value in zip(node.keys, node.values):
+            additions = evaluate(value) if key is None else {evaluate(key): evaluate(value)}
+            if type(additions) is not dict or result.keys() & additions.keys():
+                raise ValueError('Export table is not an unambiguous literal mapping')
+            result.update(additions)
+            budget.admit('rows', len(result))
+        return result
+    if isinstance(node, ast.DictComp) and len(node.generators) == 1:
+        clause, = node.generators
+        if not isinstance(clause.target, ast.Name) or clause.ifs or clause.is_async:
+            raise ValueError('Export comprehension is not closed')
+        values = evaluate(clause.iter)
+        if type(values) is not tuple:
+            raise ValueError('Export comprehension requires a literal sequence')
+        result = {}
+        for item in values:
+            env = {**bindings, clause.target.id: item}
+            key, value = evaluate(node.key, env), evaluate(node.value, env)
+            if key in result:
+                raise ValueError('Duplicate export')
+            result[key] = value
+            budget.admit('rows', len(result))
+        return result
+    raise ValueError('Export table contains an unproved expression')
+
+
+def _proven_lazy_exports(meta, tree, budget):
+    """Follow closed facade implementations, not a table that merely claims exports.
+
+    Both the actual getter and its immutable declaration must match. Unknown
+    loaders, table mutations and shadowed importer/builtins retain the ordinary
+    unresolved-import failure. No policy exemption or filename grants trust.
+    """
+    if not meta['is_package']:
+        return {}, set()
+    getters = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == '__getattr__']
+    if len(getters) != 1:
+        return {}, set()
+    getter, = getters
+    prefix = '''def __getattr__(name):
+    if name not in _EXPORTS:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attribute = _EXPORTS[name]
+'''
+    tails = [
+        '''    value = getattr(_import_module(module_name, __name__), attribute)
+    globals()[name] = value
+    return value
+''',
+        '''    module = _import_module(module_name, __name__)
+    value = module if attribute is None else getattr(module, attribute)
+    globals()[name] = value
+    return value
+''',
+    ]
+    forms = [ast.parse(prefix + tail).body[0] for tail in tails]
+    direct = ast.parse('''def __getattr__(name):
+    if name not in __all__:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(_import_module('.pipeline', __name__), name)
+    globals()[name] = value
+    return value
+''').body[0]
+    shape = ast.dump(getter, include_attributes=False)
+    is_direct = shape == ast.dump(direct, include_attributes=False)
+    if not is_direct and all(shape != ast.dump(form, include_attributes=False) for form in forms):
+        return {}, set()
+    assignments = {}
+    importer = []
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.asname == '_import_module':
+                    importer.append((node.module, node.level, alias.name))
+        elif isinstance(node, ast.Assign):
+            if len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
+                return {}, set()
+            name = node.targets[0].id
+            if name in assignments or any(isinstance(part, ast.Call) for part in ast.walk(node.value)):
+                return {}, set()
+            assignments[name] = node
+        elif isinstance(node, ast.Expr):
+            # __all__.append does not change a getter guarded by _EXPORTS.
+            value = node.value
+            append = (not is_direct and isinstance(value, ast.Call) and not value.keywords
+                and isinstance(value.func, ast.Attribute) and value.func.attr == 'append'
+                and isinstance(value.func.value, ast.Name) and value.func.value.id == '__all__'
+                and len(value.args) == 1 and isinstance(value.args[0], ast.Constant)
+                and type(value.args[0].value) is str)
+            if not append and not (isinstance(value, ast.Constant) and type(value.value) is str):
+                return {}, set()
+        elif not isinstance(node, (ast.FunctionDef, ast.Import, ast.Pass)):
+            return {}, set()
+    if importer != [('importlib', 0, 'import_module')]:
+        return {}, set()
+    table = assignments.get('__all__' if is_direct else '_EXPORTS')
+    if table is None:
+        return {}, set()
+    protected = {'_import_module', '__name__', 'getattr', 'globals', 'AttributeError', '__getattr__'}
+    getter_nodes = set(ast.walk(getter))
+    table_nodes = set(ast.walk(table))
+    directories = [value for value in tree.body if isinstance(value, ast.FunctionDef) and value.name == '__dir__']
+    directory_form = ast.parse('''def __dir__():
+    return sorted(set(globals()) | set(__all__))
+''').body[0]
+    directory_nodes = set()
+    if len(directories) == 1 and ast.dump(directories[0], include_attributes=False) == ast.dump(directory_form, include_attributes=False):
+        directory_nodes = set(ast.walk(directories[0]))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in protected and isinstance(node.ctx, (ast.Store, ast.Del)):
+            return {}, set()
+        if (isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in protected and node is not getter):
+            return {}, set()
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                bound = alias.asname or alias.name.split('.')[0]
+                if bound in protected and not (isinstance(node, ast.ImportFrom)
+                        and node.module == 'importlib' and node.level == 0
+                        and alias.name == 'import_module' and alias.asname == '_import_module'):
+                    return {}, set()
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id == 'globals' and node not in getter_nodes and node not in directory_nodes):
+            return {}, set()
+        # No alias or mutation of the dispatch table may escape this getter.
+        if (isinstance(node, ast.Name) and node.id == ('__all__' if is_direct else '_EXPORTS')
+                and node not in getter_nodes and node not in table_nodes):
+            if not is_direct or node not in directory_nodes:
+                # A passive _EXPORTS comprehension in the original direct
+                # facade is metadata only; it must itself evaluate closed.
+                other = assignments.get('_EXPORTS') if is_direct else None
+                if other is None or node not in set(ast.walk(other)):
+                    return {}, set()
+    try:
+        bindings = {}
+        if '__all__' in assignments:
+            bindings['__all__'] = _closed_export_value(assignments['__all__'].value, {}, budget)
+        values = _closed_export_value(table.value, bindings, budget)
+        if is_direct:
+            if type(values) is not tuple:
+                raise ValueError('Direct facade requires closed names')
+            values = {name: ('.pipeline', name) for name in values}
+            if '_EXPORTS' in assignments:
+                _closed_export_value(assignments['_EXPORTS'].value, bindings, budget)
+        if type(values) is not dict:
+            raise ValueError('Facade requires closed mapping')
+        exports = {}
+        for name, pair in values.items():
+            if (type(name) is not str or not _IDENTIFIER.fullmatch(name)
+                    or type(pair) is not tuple or len(pair) != 2 or type(pair[0]) is not str
+                    or pair[1] is not None and (type(pair[1]) is not str or not _IDENTIFIER.fullmatch(pair[1]))):
+                raise ValueError('Invalid facade target')
+            target, attribute = pair
+            if target.startswith('.'):
+                target = diag.relative_name(target.lstrip('.'), len(target) - len(target.lstrip('.')), meta['module'])
+            if not _internal(target):
+                raise ValueError('Facade target is outside the closed internal module set')
+            exports[name] = [Ref(target, attribute or '')]
+    except (ValueError, TypeError):
+        return {}, set()
+    return exports, {node.lineno for node in getter_nodes if isinstance(node, ast.Call)}
+
+
 @dataclass
 class Scope:
     parent: Scope | None = None
@@ -452,6 +632,12 @@ def _collect_module(meta, tree, modules, budget, rows, exports, uses, behavior, 
     exports[module] = {name: sorted({origin for value in bindings for origin in
                                     _expression(value, root, modules, package, budget)})
                        for name, bindings in root.bindings.items()}
+    lazy, proved = _proven_lazy_exports(meta, tree, budget)
+    # Normal module attributes win over __getattr__; a table cannot relabel an
+    # eagerly bound implementation as a harmless lazy contract.
+    for name, targets in lazy.items():
+        exports[module].setdefault(name, targets)
+    uses.extend((path, 1, ref) for targets in lazy.values() for ref in targets)
     prefixes = {node.value for scope in scopes for node in scope.nodes if isinstance(node, ast.Attribute)}
     for scope in scopes:
         for node in scope.nodes:
@@ -465,14 +651,14 @@ def _collect_module(meta, tree, modules, budget, rows, exports, uses, behavior, 
             called = ()
             if isinstance(node, ast.Call):
                 called = _expression(node.func, scope, modules, package, budget)
-                if any(ref.text in _DYNAMIC for ref in called):
+                if node.lineno not in proved and any(ref.text in _DYNAMIC for ref in called):
                     name = _literal_import(node, package)
                     if name is None:
                         findings.add("unresolved_dynamic", path, node.lineno, "computed importer",
                                      "literal runtime import with a resolvable identity")
                     elif _internal(name):
                         uses.append((path, node.lineno, Ref(name)))
-                if Ref("builtins", "getattr") in called and node.args:
+                if node.lineno not in proved and Ref("builtins", "getattr") in called and node.args:
                     receiver = _expression(node.args[0], scope, modules, package, budget)
                     if any(_internal(ref.module) for ref in receiver):
                         actual = _expression(node, scope, modules, package, budget)
@@ -483,12 +669,13 @@ def _collect_module(meta, tree, modules, budget, rows, exports, uses, behavior, 
                             uses.extend((path, node.lineno, ref) for ref in actual if _internal(ref.module))
             _behavior_facts(meta, node, scope, called, modules, package, policy, behavior, budget)
             budget.admit("rows", len(uses) + len(behavior) + sum(map(len, rows.values())))
+    return {(path, line) for line in proved}
 
 
 def _scan(repository, fixed, policy, findings, budget):
     modules, counts = diag.modules_at(repository, fixed, budget, include_vendor=True)
     rows = {kind: [] for kind in ("static", "literal_dynamic", "symbols", "unresolved_dynamic")}
-    exports, uses, behavior = {}, [], []
+    exports, uses, behavior, proved_lazy = {}, [], [], set()
     with diag.GitReader(repository, ["cat-file", "--batch"], budget) as reader:
         for meta in modules.values():
             if meta["path"] not in policy["owners"]:
@@ -499,12 +686,14 @@ def _scan(repository, fixed, policy, findings, budget):
                 raise diag.DiagnosticError("git_protocol", "Source object does not match fixed tree")
             tree = diag.source_ast(meta, raw)
             diag.scan_source(meta, raw, modules, rows, budget, tree=tree, include_vendor=True)
-            _collect_module(meta, tree, modules, budget, rows, exports, uses, behavior, policy, findings)
+            proved_lazy.update(_collect_module(meta, tree, modules, budget, rows, exports, uses, behavior, policy, findings))
     for category in ("static", "literal_dynamic", "symbols", "unresolved_dynamic"):
         for row in rows[category]:
             # A guard spelled TYPE_CHECKING can be rebound by candidate source.
             # Scan these declared dependencies conservatively as well.
             if category == "unresolved_dynamic":
+                if (row['path'], row['line']) in proved_lazy:
+                    continue
                 findings.add("unresolved_dynamic", row["path"], row["line"], row["reason"],
                              "literal runtime import with a resolvable identity")
             else:
