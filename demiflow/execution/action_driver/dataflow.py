@@ -515,7 +515,7 @@ class DataflowExecution:
         from demiflow.execution.worker.checkpoint_budget import checkpoint_work_windows
         physical = self._physical
         windows = (checkpoint_work_windows(self._graph, physical.stages, exchanges=physical.exchanges,
-            splits=physical.splits, policy=physical.policy, bounds=self._bounds)
+            splits=physical.splits, policy=physical.policy, bounds=physical.bounds)
             if physical.checkpoint_storage_bytes is not None else None)
         from ..worker.checkpoint_budget import checkpoint_capture_cohort
         cohort = checkpoint_capture_cohort(self._graph, physical, self._phase_capture_cohort)
@@ -2501,7 +2501,7 @@ class DataflowExecution:
         from demiflow.execution.worker.checkpoint_budget import checkpoint_work_windows
         windows = checkpoint_work_windows(self._graph, self._physical.stages,
             exchanges=self._physical.exchanges, splits=self._physical.splits,
-            policy=self._physical.policy, bounds=self._bounds)
+            policy=self._physical.policy, bounds=self._physical.bounds)
         if not windows:
             return False
         confirmed = getattr(self._restore_image, 'completed_work', {})
