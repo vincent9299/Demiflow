@@ -38,7 +38,7 @@ def test_timed_first_batch_reaches_downstream_before_slow_source_eoi(tmp_path,ki
     with (_http_fixture(tmp_path) if kind=='embedding' else nullcontext(([],None))) as (requests,url):
         with RunContext.start(tmp_path/'run',limits={'timeout_s':60}),_provider(os.environ.get('DF_BATCH_PROVIDER','local')):
             ds=data.from_iter(source)
-            if kind=='batch':ds=ds.batch_map(lambda rows:rows,max_batch=8,flush_interval=.04)
+            if kind=='batch':ds=ds.map_batches(lambda rows:rows,batch_format='rows',batch_size=8,flush_interval=.04)
             elif kind=='save':ds=ds.save_lance(tmp_path/'out.lance',schema=pa.schema([('id',pa.string()),('value',pa.int64())]),
                 key='id',stage='saved',max_batch=8,flush_interval=.04,output_ref='ref')
             else:
@@ -83,6 +83,17 @@ DataflowExecution.start=started
 class Observe:
     def __call__(self,row):return row
 run_holder=[]
+if kind=='timer' and mode=='resume':
+    from demiflow.execution.kernels.operator import OperatorKernel
+    original_apply=OperatorKernel._apply_image
+    def restored(kernel,image):
+        original_apply(kernel,image)
+        if kernel._spec.kind=='MapBatchesOp' and image.get('batch'):
+            (root/'restored-timer.json').write_text(json.dumps({
+                'saved_ms':image['batch_remaining_ms'],
+                'remaining_ms':kernel._batch_deadline-kernel._services.clock_ms(),
+                'ordinal':kernel._batch_ordinal,'rows':len(kernel._batch)}))
+    OperatorKernel._apply_image=restored
 if mode=='crash':
     if kind in {'save','timer'}:
         from demiflow.execution.checkpoint import commit
@@ -99,7 +110,7 @@ if mode=='crash':
                     if b'"batch_remaining_ms"' not in raw:continue
                     try:image=state_codec.loads(raw,max_bytes=run.limits['max_state_bytes'])
                     except Exception:continue
-                    if image.get('kind')=='BatchMapOp' and image.get('batch'):
+                    if image.get('kind')=='MapBatchesOp' and image.get('batch'):
                         images.append({'remaining':image['batch_remaining_ms'],'rows':len(image['batch']),'ordinal':image['batch_ordinal']})
                 (root/'boundary.json').write_text(json.dumps({'images':images,'commit_id':cid,'fence':run.fence}))
                 os._exit(77)
@@ -124,13 +135,14 @@ directory=root/'run'
 prior=RunJournal(directory).recovery_identity() if directory.exists() else None
 context=RunContext.resume(RunRef(str(directory),prior['run_id'])) if prior else RunContext.start(directory,
     limits={'timeout_s':60,'max_row_bytes':262144,'max_batch_bytes':524288,'max_requests':2,'checkpoint_rows':1 if kind=='timer' else 64})
-with context as run,data.local_execution(workers=8):
+with context as run,data.local_execution(workers=8,**({'worker_mode':os.environ['DF_BATCH_TIMER_WORKER']}
+        if 'DF_BATCH_TIMER_WORKER' in os.environ else {})):
     run_holder.append(run)
     ds=data.from_items([{'id':'a','value':1,'text':'one'},{'id':'b','value':2,'text':'two'}]).map_async(Slow,concurrency=1)
     if kind=='save':
         ds=ds.save_lance(root/'table.lance',schema=pa.schema([('id',pa.string()),('value',pa.int64())]),
             key='id',stage='saved',max_batch=8,flush_interval=.04,output_ref='ref')
-    elif kind=='timer':ds=ds.batch_map(lambda rows:rows,max_batch=2,flush_interval=30)
+    elif kind=='timer':ds=ds.map_batches(lambda rows:rows,batch_format='rows',batch_size=2,flush_interval=30)
     else:
         from demiflow.embeddings import EmbeddingModel
         ds=ds.map_embeddings(model=EmbeddingModel('fixture','v1',3,sys.argv[4]),inputs={'text':'text'},
@@ -192,16 +204,29 @@ def test_recovery_rejects_changed_native_batch_payload_before_another_effect(tmp
             assert table.version==1 and table.to_table().to_pylist()==[{'id':'a','value':1}]
 
 
-def test_real_cut_stores_relative_batch_timer_and_restores_pending_rows(tmp_path):
+@pytest.mark.parametrize('worker_mode',['thread','process'])
+def test_real_cut_stores_relative_batch_timer_and_restores_pending_rows(tmp_path,worker_mode):
     worktree=Path(__file__).resolve().parents[1]
     def child(mode):
-        env=dict(os.environ,PYTHONPATH=str(worktree)+':'+str(worktree/'tests'),PYTHONDONTWRITEBYTECODE='1')
+        env=dict(os.environ,PYTHONPATH=str(worktree)+':'+str(worktree/'tests'),PYTHONDONTWRITEBYTECODE='1',
+                 DF_BATCH_TIMER_WORKER=worker_mode)
         return subprocess.run([sys.executable,'-B','-c',TIMED_CHILD,str(tmp_path),mode,'timer',''],
             cwd=worktree,env=env,capture_output=True,text=True,timeout=90)
     first=child('crash');assert first.returncode==77,first.stderr
     before=json.loads((tmp_path/'boundary.json').read_text())
     assert before['images'] and all(0<=image['remaining']<=30000 and image['rows']==1 for image in before['images'])
+    # Downtime is not charged against the saved active-work waiting interval.
+    time.sleep(.15)
     second=child('resume');assert second.returncode==0,second.stderr
+    if worker_mode=='thread':
+        # The read-only seam observes the same original restore in the new
+        # driver process. Spawned worker isolation is independently exercised
+        # by the process case, where a driver monkeypatch intentionally cannot
+        # instrument the worker's module globals.
+        restored=json.loads((tmp_path/'restored-timer.json').read_text())
+        assert restored['rows']==1 and restored['ordinal']==0
+        assert 0 <= restored['saved_ms']-restored['remaining_ms'] < 100
     result=json.loads((tmp_path/'result.json').read_text())
+    assert result['memberships']==[] and result['budgets'].get('native_batch_count',0)==0
     assert result['attempt']==2 and result['fence']!=before['fence']
     assert [row['id'] for row in result['rows']]==['a','b']

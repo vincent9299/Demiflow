@@ -34,6 +34,8 @@ def batch_values(result: Any) -> list[Any]:
 def rows_to_batch(
     rows: list[dict[str, Any]], batch_format: str, bounds, *, schema=None
 ) -> tuple[Any, int]:
+    if batch_format == 'rows':
+        return rows, 0
     from demiflow.execution.contracts.record_codec import admit_batch_conversion
     admit_batch_conversion(rows, batch_format, schema=schema, bounds=bounds)
     if batch_format in ("default", "numpy"):

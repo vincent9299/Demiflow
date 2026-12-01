@@ -998,7 +998,7 @@ class FlowChecker:
         runtime_values = self._runtime_values(values)
         consumers = {'require': {'condition'}, 'read_table': {'version'}, 'from_items': {'items'},
                      'read_checkpoint': {'checkpoint'}, 'run_stream': {'checkpoint'},
-                     'map': {'fn_kwargs'}, 'filter': {'fn_kwargs'}, 'flat_map': {'fn_kwargs'}, 'batch_map': {'fn_kwargs'}}
+                     'map': {'fn_kwargs'}, 'filter': {'fn_kwargs'}, 'flat_map': {'fn_kwargs'}, 'batch_map': {'fn_kwargs'}, 'map_batches': {'fn_kwargs'}}
         if runtime_values and self._runtime_values({k: v for k, v in values.items() if k not in consumers.get(kind, set())}):
             self.fail('FL-07', 'This native parameter has no runtime value consumer contract', node, module)
         if set(sem["effects"]) - {"read_table", "write_table", "materialize", "network", "ledger", "checkpoint", "objects"}:
@@ -1288,7 +1288,7 @@ class FlowChecker:
                         node,
                         module,
                     )
-                if description["async"] and kind != 'map' and sem["execution"] != "stream":
+                if description["async"] and kind not in ('map', 'map_batches') and sem["execution"] != "stream":
                     self.fail(
                         "OP-02",
                         "Synchronous node cannot accept an async callable",
@@ -1330,8 +1330,11 @@ class FlowChecker:
                     actual.update({k: self._value_type(v) for k, v in fixed.items()})
                 else:
                     row = {**scalar("record"), "fields": schema}
-                    if kind == "batch_map":
-                        row = {**scalar("list"), "item": row}
+                    if kind == 'batch_map' or kind == 'map_batches' and values.get('batch_format') == 'rows':
+                        row = {**scalar('list'), 'item': row}
+                    elif kind == 'map_batches':
+                        self.fail('FL-06', 'Typed source inspection requires row batches; array/table callback types are unknown',
+                                  node, module, incomplete=True)
                     try:
                         actual = bind_parameters(
                             description["parameters"],
@@ -1560,7 +1563,7 @@ class FlowChecker:
                         if key not in sem["datasets"] and key not in callable_ports}
             if managed_selection is not None:
                 from ..data.training import validate_model_call_options
-                validate_model_call_options(self._json_value(ordinary), scalar=kind == 'map')
+                validate_model_call_options(self._json_value(ordinary), scalar=kind == 'map', described_catch=True)
             normalized = handlers["normalize"](self._json_value(ordinary))
             if managed_selection is not None:
                 normalized['model_selection'] = self._json_value(managed_selection)

@@ -190,7 +190,17 @@ class MapBatchesOp(LogicalOp):
     concurrency_group: str | None = field(default=None, kw_only=True)
     _execution_token: str | None = field(default=None, repr=False, compare=False, kw_only=True)
 
+    batch_semantics: str = field(default='batch_dependent', kw_only=True)
+    flush_interval: float | None = field(default=None, kw_only=True)
+    queue_depth: int | None = field(default=None, kw_only=True)
+    catch: tuple[type[Exception], ...] = field(default=(), kw_only=True)
+    label: str | None = field(default=None, kw_only=True)
+    hard_timeout: float | None = field(default=None, kw_only=True)
+    request_policy: str | None = field(default=None, kw_only=True)
+
     def __post_init__(self):
+        from .batch_options import batch_options
+        batch_options(vars(self))
         _initialize_execution_control(self)
 
 
@@ -452,7 +462,17 @@ class PredictOp(LogicalOp):
     concurrency_group: str | None = field(default=None, kw_only=True)
     _execution_token: str | None = field(default=None, repr=False, compare=False, kw_only=True)
 
+    batch_semantics: str = field(default='batch_dependent', kw_only=True)
+    flush_interval: float | None = field(default=None, kw_only=True)
+    queue_depth: int | None = field(default=None, kw_only=True)
+    catch: tuple[type[Exception], ...] = field(default=(), kw_only=True)
+    label: str | None = field(default=None, kw_only=True)
+    hard_timeout: float | None = field(default=None, kw_only=True)
+    request_policy: str | None = field(default=None, kw_only=True)
+
     def __post_init__(self):
+        from .batch_options import batch_options
+        batch_options(vars(self))
         _initialize_execution_control(self)
 
 

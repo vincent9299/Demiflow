@@ -400,7 +400,10 @@ def operation_identity(operation):
                                "inputs": describe(operation.inputs), "parameters": describe(operation.parameters),
                                "native_options": describe(operation.native_options),
                                "concurrency": operation.concurrency, "node_concurrency": operation.node_concurrency,
-                               "concurrency_group": operation.concurrency_group}}
+                               "concurrency_group": operation.concurrency_group,
+                               "batch_semantics": operation.batch_semantics, "flush_interval": operation.flush_interval,
+                               "queue_depth": operation.queue_depth, "catch": describe(operation.catch),
+                               "hard_timeout": operation.hard_timeout, "request_policy": operation.request_policy}}
     from demiflow.execution.seal.plan_facts import operation_facts
     specialized = type(operation) in {ops.EmbeddingMapOp, ops.VectorSearchOp,
         ops.StreamGroupBatchesOp, ops.DeduplicateOp, ops.StreamPrependOp}

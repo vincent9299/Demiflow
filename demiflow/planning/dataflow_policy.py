@@ -463,17 +463,25 @@ def stream_residency(facts, limits):
         args = fact['arguments']
         concurrency = args.get('concurrency') or 1
         depth = args.get('queue_depth') or concurrency
-        batch_rows = args.get('max_batch') or 1
+        batched = fact['kind'] in {'batch_map', 'map_batches', 'predict'}
+        if fact['kind'] in {'map_batches', 'predict'}:
+            # Managed execution seals this same batch_rows default. An absent
+            # explicit size must not become a one-row estimate for a full batch.
+            batch_rows = args.get('batch_size')
+            if batch_rows is None:
+                batch_rows = limits['batch_rows']
+        else:
+            batch_rows = args.get('max_batch') or 1
         if any(type(value) is not int or value < 1 for value in (concurrency, depth, batch_rows)):
             raise ValueError('Stream concurrency, queue depth and batch rows must be positive integers')
         if concurrency > 64 or depth > 256 or batch_rows > limits['batch_rows']:
             raise ValueError('Stream worker/queue/batch admission limit exceeded')
         # A batch may be small enough by row count yet exceed its byte budget;
         # workers check that budget before appending each incoming row.
-        inputs = min(batch_rows * row_bytes, batch_bytes) if fact['kind'] == 'batch_map' else row_bytes
+        inputs = min(batch_rows * row_bytes, batch_bytes) if batched else row_bytes
         # Retain the original expansion while a post-filter list/serialized
         # child is awaiting downstream capacity.
-        output = 2 * batch_bytes if fact['kind'] in {'async_map', 'batch_map', 'flat_map'} else row_bytes
+        output = 2 * batch_bytes if batched or fact['kind'] in {'async_map', 'flat_map'} else row_bytes
         reserved = (depth * (row_bytes + 1024) + concurrency * (inputs + output + 4096)
                     + fact.get('reserved_bytes', 0))
         stages.append({'kind': fact['kind'], 'reserved_bytes': reserved})

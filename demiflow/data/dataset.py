@@ -355,7 +355,8 @@ class Dataset:
                 'concurrency_group': concurrency_group}, scalar=True)
             return managed_transform(self, fn, scalar=True, inputs=inputs, parameters=fn_kwargs,
                 native_options=backend_options, concurrency=1 if concurrency is None else concurrency,
-                node_concurrency=node_concurrency, concurrency_group=concurrency_group)
+                node_concurrency=node_concurrency, concurrency_group=concurrency_group,
+                queue_depth=queue_depth, catch=() if catch is None else catch, label=label, hard_timeout=hard_timeout)
         from .result_cache import normalize_cache_configuration
         cache = normalize_cache_configuration(cache)
         spec = CallableSpec.create(
@@ -946,6 +947,9 @@ class Dataset:
     def map_batches(
         self, fn: Callable[..., Any] | ModelSelection, *, batch_size: Optional[int] = None,
         batch_format: Optional[str] = "default", zero_copy_batch: bool = False,
+        batch_semantics: str = 'batch_dependent', flush_interval: float | None = None,
+        queue_depth: int | None = None, catch: tuple = (), label: str | None = None,
+        hard_timeout: float | None = None, request_policy: str | None = None,
         fn_args: Optional[Sequence[Any]] = None,
         fn_kwargs: Optional[Mapping[str, Any]] = None,
         fn_constructor_args: Optional[Sequence[Any]] = None,
@@ -962,9 +966,27 @@ class Dataset:
         schema; ``fn_kwargs`` overrides model parameters. Arbitrary models may
         emit N-to-M rows, including zero; explicit one_to_one capability is
         checked against actual output count and original row correspondence.
+        ``batch_format='rows'`` supplies a row list; default/numpy supply column
+        arrays, with pandas and pyarrow also supported. Sync and awaitable calls
+        share the same instance and cancellation lifecycle. Empty input does not
+        invoke the callback; empty/None results emit no rows. Output columns must
+        have equal lengths, independently of input length. Explicit ``catch``
+        drops only matching business errors; control failures and cancellation propagate.
+        ``batch_dependent`` fixes original members and order before invocation;
+        the whole batch must fit. ``row_independent`` also permits bounded
+        regrouping. ``flush_interval`` starts with the first pending row and its
+        remaining wait is part of the original checkpoint. queue_depth and
+        concurrency bound pending calls; request_policy names a run policy and
+        requires a connector with controlled actual sends.
         Each actual batch call counts once against ``concurrency`` per replica,
         optional ``node_concurrency`` and the run's named ``concurrency_group``.
         """
+        from .batch_options import batch_options
+        policy = batch_options(dict(batch_size=batch_size, batch_format=batch_format,
+            zero_copy_batch=zero_copy_batch, batch_semantics=batch_semantics,
+            flush_interval=flush_interval, queue_depth=queue_depth, catch=catch, label=label,
+            hard_timeout=hard_timeout, request_policy=request_policy, concurrency=concurrency,
+            node_concurrency=node_concurrency, concurrency_group=concurrency_group))
         from .training import managed_transform, validate_model_call_options
         if isinstance(fn, ModelSelection):
             validate_model_call_options({'fn_args': fn_args, 'fn_constructor_args': fn_constructor_args,
@@ -973,9 +995,9 @@ class Dataset:
                 'concurrency_group': concurrency_group}, scalar=False)
             return managed_transform(self, fn, scalar=False, parameters=fn_kwargs,
                 batch_size=batch_size, batch_format=_batch_format(batch_format), native_options=backend_options,
-                concurrency=concurrency, node_concurrency=node_concurrency, concurrency_group=concurrency_group)
-        if batch_size is not None and (type(batch_size) is not int or batch_size <= 0):
-            raise ValueError("map_batches batch_size must be a positive integer or None")
+                concurrency=concurrency, node_concurrency=node_concurrency, concurrency_group=concurrency_group,
+                batch_semantics=batch_semantics, flush_interval=flush_interval, queue_depth=queue_depth,
+                catch=catch, label=label, hard_timeout=hard_timeout, request_policy=request_policy)
         operation = MapBatchesOp(
             CallableSpec.create(
                 fn, fn_args=fn_args, fn_kwargs=fn_kwargs,
@@ -983,12 +1005,20 @@ class Dataset:
                 fn_constructor_kwargs=fn_constructor_kwargs,
             ),
             None if batch_size is None else int(batch_size),
-            _batch_format(batch_format), bool(zero_copy_batch), parse_native_options(backend_options, family="batch_transform"),
+            policy['batch_format'], zero_copy_batch, parse_native_options(backend_options, family="batch_transform"),
             concurrency=concurrency, node_concurrency=node_concurrency, concurrency_group=concurrency_group,
+            batch_semantics=batch_semantics, flush_interval=flush_interval, queue_depth=queue_depth,
+            catch=catch, label=label, hard_timeout=hard_timeout, request_policy=request_policy,
         )
-        return Dataset(
-            self._source, self._plan.append(operation), self._executor,
-        )
+        if hard_timeout is not None:
+            from .plan import is_async_callable
+            if not is_async_callable(operation.callable.target):
+                raise ValueError('map_batches hard_timeout requires an asynchronous callable')
+        import inspect
+        owner = fn.__self__ if inspect.ismethod(fn) else fn
+        is_actor = not inspect.isclass(owner) and not inspect.isroutine(owner)
+        return Dataset(self._source, self._plan.append(operation), self._executor,
+                       self._stages + (owner,) if is_actor else self._stages)
 
     def map_prompt(
         self,

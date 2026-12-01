@@ -82,3 +82,19 @@ def test_invalid_source_batch_size_rejected(bad):
 def test_invalid_retained_rows_rejected(bad):
     with pytest.raises(ValueError):
         stream_limits(_facts(), _limits(), retained_rows=bad)
+
+def test_unified_batch_and_model_reservation_use_the_complete_declared_batch():
+    from demiflow.planning.dataflow_policy import stream_residency
+    limits = _limits(row=1024, batch=8192)
+    original = stream_residency(_facts('batch_map', concurrency=2, depth=3, max_batch=7), limits)
+    for kind in ('map_batches', 'predict'):
+        actual = stream_residency([{'kind': kind, 'arguments': {
+            'concurrency': 2, 'queue_depth': 3, 'batch_size': 7}}], limits)
+        assert actual['reserved_bytes'] == original['reserved_bytes']
+        assert actual['stages'][0]['reserved_bytes'] == original['stages'][0]['reserved_bytes']
+        default = stream_residency([{'kind': kind, 'arguments': {'batch_size': None}}], limits)
+        expected = stream_residency(_facts('batch_map', max_batch=limits['batch_rows']), limits)
+        assert default['reserved_bytes'] == expected['reserved_bytes']
+        for invalid in (True, 0, -1, limits['batch_rows'] + 1):
+            with pytest.raises(ValueError):
+                stream_residency([{'kind': kind, 'arguments': {'batch_size': invalid}}], limits)

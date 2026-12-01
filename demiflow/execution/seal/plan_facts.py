@@ -103,7 +103,7 @@ def operation_capability(operation):
     if type(operation) is ops.PredictOp:
         native = operation.native_options or operation.fit.recipe.predictor.native_options
     stream = operation.stream_options if type(operation) in {ops.MapOp, ops.BoundMapOp} else None
-    fact = {"kind": kind, "driver": "stream" if kind in {"async_map", "batch_map"} or stream is not None else "pull",
+    fact = {"kind": kind, "driver": "stream" if kind in {"async_map", "batch_map", "map_batches"} or stream is not None else "pull",
             "native_options": native is not None, "stream_options": stream is not None,
             "bound": type(operation) is ops.BoundMapOp}
     if native is not None:
@@ -193,11 +193,20 @@ def operation_facts(operation):
     elif kind == "predict":
         arguments.update(steps=list(operation.steps), inputs=_thaw_json(operation.inputs),
                          parameters=_thaw_json(operation.parameters), model_format=operation.fit.recipe.model_format,
+                         batch_size=operation.fit.recipe.predictor.batch_size,
                          concurrency=operation.concurrency, node_concurrency=operation.node_concurrency,
-                         concurrency_group=operation.concurrency_group)
+                         concurrency_group=operation.concurrency_group,
+                         batch_semantics=operation.batch_semantics, flush_interval=operation.flush_interval,
+                         queue_depth=operation.queue_depth or operation.concurrency, catch=_catch_facts(operation.catch),
+                         label=operation.label, hard_timeout=operation.hard_timeout, request_policy=operation.request_policy)
     elif kind == "map_batches":
         arguments.update(batch_size=operation.batch_size, batch_format=operation.batch_format,
-                         zero_copy_batch=operation.zero_copy_batch)
+                         zero_copy_batch=operation.zero_copy_batch,
+                         batch_semantics=operation.batch_semantics, flush_interval=operation.flush_interval,
+                         queue_depth=operation.queue_depth or operation.concurrency, catch=_catch_facts(operation.catch),
+                         label=operation.label, hard_timeout=operation.hard_timeout, request_policy=operation.request_policy,
+                         concurrency=operation.concurrency, node_concurrency=operation.node_concurrency,
+                         concurrency_group=operation.concurrency_group)
     elif kind == "add_column":
         arguments.update(column=operation.column, batch_format=operation.batch_format)
     elif kind == "sample":

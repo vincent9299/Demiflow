@@ -526,6 +526,19 @@ def _mapped_arrow_output(result, *, binding, schemas, services, budget, retained
             close()
 
 
+def _invoke_batch_value(instance, batch, configuration, *, rows=None, observe_dead=None, max_diagnostic_bytes=16384):
+    """Apply business-miss policy once at the original callback boundary."""
+    try:
+        return invoke_callback(instance, batch)
+    except Exception as exc:
+        miss = _business_miss(exc, configuration)
+        if miss is None:
+            raise
+        if rows is not None and observe_dead is not None:
+            observe_dead(rows, miss, max_bytes=max_diagnostic_bytes)
+        return _MISSING
+
+
 def invoke_batch(
     spec: KernelSpec,
     records: tuple[Record, ...],
@@ -587,7 +600,10 @@ def invoke_batch(
         if all(is_arrow_record(record) for record in records):
             table = _callback_table(records, services, zero_copy=cfg.get('zero_copy_batch', False))
             if table is not None:
-                yield from _mapped_arrow_output(invoke_callback(instance, table), binding=binding, schemas=schemas,
+                result = _invoke_batch_value(instance, table, cfg)
+                if result is None or result is _MISSING:
+                    return
+                yield from _mapped_arrow_output(result, binding=binding, schemas=schemas,
                     services=services, budget=budget, retained_bytes=table.get_total_buffer_size())
                 return
     retained = None
@@ -633,8 +649,11 @@ def invoke_batch(
                 input_bytes=input_bytes,
                 converted_bytes=extra,
             )
-        result = invoke_callback(instance, batch)
-        out_rows = _batch_to_rows(result, batch_format, on_schema=output_schema)
+        result = _invoke_batch_value(instance, batch, cfg, rows=rows, observe_dead=observe_dead,
+            max_diagnostic_bytes=min(16384, services.bounds.max_control_bytes // 16))
+        if result is _MISSING:
+            return
+        out_rows = iter(()) if result is None else _batch_to_rows(result, batch_format, on_schema=output_schema)
     elif kind in ("BatchMapOp", "AddColumnOp", "embedding", "EmbeddingMapOp", "RegisterDocumentsBatchOp"):
         if input_bytes > services.bounds.max_batch_bytes:
             raise _err("BUDGET_EXCEEDED", "batch exceeds max_batch_bytes", bytes=input_bytes)

@@ -338,6 +338,9 @@ def compile_kernel_spec(
     from demiflow.execution.compiler_support.dataflow_native import declaration_lowering, describe_operator
 
     facts = describe_operator(operation, bounds=bounds)
+    if type(operation) is ops.MapBatchesOp and operation.request_policy is not None:
+        raise _error('UNSUPPORTED_CAPABILITY',
+                     'Ordinary batch callback has no controlled actual-send adapter for request_policy')
     # A recognised model declaration is lowered by the function registered for it,
     # and a kind that registers its own lowering is lowered by that function. Both
     # are resolved from their registered symbols; neither module is named here.

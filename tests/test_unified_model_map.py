@@ -20,6 +20,8 @@ class Predictor:
 
     def __call__(self, batch):
         rows = batch.to_pylist()
+        if self.mode == 'reject':
+            raise ValueError('model business failure')
         if self.mode == 'empty':
             rows = []
         elif self.mode == 'expand':
@@ -189,3 +191,20 @@ def test_only_map_consumes_model_selection_and_select_only_declared_steps():
     assert not hasattr(fitted.select(steps=[1]), 'predict')
     with pytest.raises(ValueError, match='save_steps'):
         fitted.select(steps=[2])
+
+
+def test_managed_batch_policy_reaches_original_kernel_and_explicit_catch(tmp_path):
+    _, binding = setup_request(tmp_path)
+    with RunContext.start(tmp_path / 'run', training=TrainingDeployment('project', binding, Provider())) as run:
+        train, holdout = dataset_pair(tmp_path)
+        model = train.fit(recipe=recipe(batch_size=2, mode='reject')).select(steps=[1])
+        result = holdout.map_batches(model, flush_interval=.02, queue_depth=2, catch=(ValueError,),
+            batch_semantics='row_independent', label='model-batch').take_all(max_rows=6, max_bytes=65536)
+    assert result == []
+    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    graph = load_sealed_plan(run.directory, 'action-1')['graph']
+    node, = [node for node in graph.nodes if 'predict_step' in node.kernel.configuration]
+    config = node.kernel.configuration
+    assert config['batch_semantics'] == 'row_independent'
+    assert config['flush_interval'] == .02 and config['queue_depth'] == 2
+    assert list(config['catch']) == ['builtins.ValueError']

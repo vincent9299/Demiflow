@@ -81,7 +81,10 @@ def capture_predict(capture, operation, holdout, path):
     batch = MapBatchesOp(spec, predictor.batch_size, predictor.batch_format, False,
                          operation.native_options or parse_native_options(_plain(predictor.native_options), family="batch_transform"),
                          concurrency=operation.concurrency, node_concurrency=operation.node_concurrency,
-                         concurrency_group=operation.concurrency_group, _execution_token=operation._execution_token)
+                         concurrency_group=operation.concurrency_group, _execution_token=operation._execution_token,
+                         batch_semantics=operation.batch_semantics, flush_interval=operation.flush_interval,
+                         queue_depth=operation.queue_depth, catch=operation.catch, label=operation.label,
+                         hard_timeout=operation.hard_timeout, request_policy=operation.request_policy)
     kernel = compile_kernel_spec(batch, program_ref=None, bounds=capture.bounds)
     if len(operation.steps) > capture.bounds.max_partitions:
         raise DataflowError("BUDGET_EXCEEDED", "selected model count exceeds partition bound")

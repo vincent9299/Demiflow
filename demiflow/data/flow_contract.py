@@ -26,6 +26,7 @@ KINDS = {
     "materialize",
     "flat_map",
     "batch_map",
+    "map_batches",
     "run_stream",
     "run",
     "count",
@@ -139,7 +140,7 @@ def validate_semantics(value, parameters, *, historical=False):
             raise ValueError(
                 "Native flow dataset port arity conflicts with its semantics"
             )
-        if bool(ports) != (kind in {"map", "filter", "flat_map", "batch_map", "reduce"}):
+        if bool(ports) != (kind in {"map", "filter", "flat_map", "batch_map", "map_batches", "reduce"}):
             raise ValueError("Native callable port conflicts with its semantics")
         modes = (
             {"lazy", "stream"}
@@ -201,6 +202,11 @@ def normalize_stream_parameters(arguments, *, batch=False, effective=True):
 def normalize_arguments(kind, execution, arguments):
     """Pure native normalization; managed resource admission is separate."""
     result = dict(arguments)
+    if kind == 'map_batches':
+        from .batch_options import batch_options
+        result = batch_options(result, described_catch=True)
+        result['queue_depth'] = result.get('queue_depth') or result.get('concurrency', 1)
+        return result
     if kind == 'range' and (type(result['n']) is not int or result['n'] < 0):
         raise ValueError('range requires a non-negative integer row count')
     if kind in {'sort', 'repartition', 'shuffle', 'block_order', 'sample'}:
@@ -305,6 +311,21 @@ def analyze_fields(kind, execution, arguments, *, inputs, callables, resources):
         return {'fields': {'count': field(scalar('int'))}, 'driver': 'pull', 'kind': 'aggregate',
                 'stream_arguments': {'names': ['count'], 'row_count': True},
                 'cardinality': 'one', 'exact_rows': 1, 'order': 'preserved'}
+    if kind == 'map_batches':
+        returns = callables[0]['returns']
+        if returns.get('kind') in ('list', 'tuple', 'iterator') or returns.get('kind') == 'union':
+            outputs = row_fields(returns, expansion=True, nullable=True, iterator=True)
+        elif returns.get('kind') == 'record':
+            outputs = {}
+            for name, column in returns['fields'].items():
+                if column['type']['kind'] not in ('list', 'tuple'):
+                    raise ValueError('A declared column batch must contain array/list columns')
+                outputs[name] = {**column, 'type': column['type']['item']}
+        else:
+            raise ValueError('map_batches requires a declared row sequence or column batch schema')
+        return {'fields': outputs, 'driver': 'stream', 'input_driver': 'either',
+                'cardinality': 'zero_or_more', 'order': 'unspecified',
+                'callable_form': 'awaitable' if callables[0].get('async') else 'sync'}
     if kind == 'take_all':
         def json_type(value):
             kind = value['kind']

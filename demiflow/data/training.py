@@ -308,15 +308,16 @@ def model_transform_arguments(spec, steps, *, scalar, inputs=None, parameters=No
     return prediction_arguments(spec, inputs, parameters)
 
 
-def validate_model_call_options(arguments, *, scalar):
+def validate_model_call_options(arguments, *, scalar, described_catch=False):
     """Check model binding and execution options before source normalization."""
-    from .plan import _validate_execution_limits
+    from .batch_options import batch_options
     concurrency = 1 if arguments.get('concurrency') is None else arguments['concurrency']
-    _validate_execution_limits(concurrency, arguments.get('node_concurrency'), arguments.get('concurrency_group'))
+    values = {**arguments, 'concurrency': concurrency, 'catch': arguments.get('catch') or ()}
+    batch_options(values, described_catch=described_catch)
     forbidden = ('output', 'outputs', 'fn_args', 'fn_constructor_args', 'fn_constructor_kwargs',
-                 'cache', 'queue_depth', 'execution', 'catch', 'label', 'callable_scope', 'hard_timeout') if scalar else (
+                 'cache', 'execution', 'callable_scope') if scalar else (
                  'fn_args', 'fn_constructor_args', 'fn_constructor_kwargs')
-    defaults = {'queue_depth': concurrency, 'execution': 'inline', 'callable_scope': 'stage'}
+    defaults = {'execution': 'inline', 'callable_scope': 'stage'}
     if any(arguments.get(name) is not None and arguments[name] != defaults.get(name)
            for name in forbidden) or not scalar and arguments.get('zero_copy_batch'):
         raise ValueError('ModelSelection retains its recipe binding and result schema')
@@ -326,21 +327,27 @@ def analyze_managed_transform(arguments, *, scalar, inputs):
     """Describe the original training value dependency without running the model."""
     selection = arguments['model_selection']
     spec = selection['recipe']['predictor']
-    validate_model_call_options(arguments, scalar=scalar)
+    validate_model_call_options(arguments, scalar=scalar, described_catch=True)
     bound, parameters = model_transform_arguments(spec, selection['steps'], scalar=scalar,
         inputs=arguments.get('inputs'), parameters=arguments.get('fn_kwargs'),
         batch_size=arguments.get('batch_size'), batch_format=arguments.get('batch_format', 'default'))
     result = analyze_prediction({'self': selection, 'inputs': bound, 'parameters': parameters},
                                inputs=inputs, callables=[], resources={})
     result.update(kind='predict', cardinality='one' if scalar else 'zero_or_more', input_driver='either')
-    result['stream_arguments'].update(concurrency=arguments.get('concurrency') or 1,
-        node_concurrency=arguments.get('node_concurrency'), concurrency_group=arguments.get('concurrency_group'))
+    result['stream_arguments'].update(batch_size=spec['batch_size'], concurrency=arguments.get('concurrency') or 1,
+        node_concurrency=arguments.get('node_concurrency'), concurrency_group=arguments.get('concurrency_group'),
+        batch_semantics=arguments.get('batch_semantics', 'batch_dependent'),
+        flush_interval=arguments.get('flush_interval'), queue_depth=arguments.get('queue_depth') or arguments.get('concurrency') or 1,
+        catch=arguments.get('catch') or [], label=arguments.get('label'), hard_timeout=arguments.get('hard_timeout'),
+        request_policy=arguments.get('request_policy'))
     return result
 
 
 def managed_transform(dataset, selection, *, scalar, inputs=None, parameters=None,
                       batch_size=None, batch_format="default", native_options=None,
-                      concurrency=1, node_concurrency=None, concurrency_group=None):
+                      concurrency=1, node_concurrency=None, concurrency_group=None,
+                      batch_semantics='batch_dependent', flush_interval=None, queue_depth=None,
+                      catch=(), label=None, hard_timeout=None, request_policy=None):
     """Bind a model declaration to the original training value edge, without I/O."""
     from .dataset import Dataset
     from .plan import _validate_execution_limits
@@ -350,12 +357,17 @@ def managed_transform(dataset, selection, *, scalar, inputs=None, parameters=Non
     _validate_execution_limits(concurrency, node_concurrency, concurrency_group)
     bound, effective = model_transform_arguments(vars(spec), selection.steps, scalar=scalar,
         inputs=inputs, parameters=parameters, batch_size=batch_size, batch_format=batch_format)
+    if hard_timeout is not None:
+        from .plan import is_async_callable
+        if not is_async_callable(spec.factory):
+            raise ValueError('ModelSelection hard_timeout requires an asynchronous predictor')
     options = spec.native_options if native_options is None else native_options
     options = parse_native_options(training_json(options), family='batch_transform')
     validate_stream_native_options(options)
     operation = PredictOp(selection.declaration, selection.steps, _freeze(bound), _freeze(effective),
         native_options=options, concurrency=concurrency, node_concurrency=node_concurrency,
-        concurrency_group=concurrency_group)
+        concurrency_group=concurrency_group, batch_semantics=batch_semantics, flush_interval=flush_interval,
+        queue_depth=queue_depth, catch=catch, label=label, hard_timeout=hard_timeout, request_policy=request_policy)
     return Dataset(dataset._source, dataset._plan.append(operation), dataset._executor, dataset._stages)
 
 

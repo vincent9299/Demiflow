@@ -199,7 +199,7 @@ class CheckedExecution:
         expected = node['analysis'].get('stream_arguments', node['normalized_parameters'])
         for name, value in facts['arguments'].items():
             if name == 'catch':
-                value = [{'symbol': cls.__module__ + '.' + cls.__qualname__} for cls in value]
+                value = [{'symbol': name} for name in value]
             desired = expected.get(name)
             if name == 'inputs' and isinstance(desired, list):
                 desired = {key: key for key in desired}
