@@ -304,25 +304,23 @@ def test_default_metadata_budget_traces_more_than_32_live_roots(tmp_path):
         assert consumed(run)==sum(ref.size_bytes for ref in refs)
 
 
-def test_native_journal_thread_keeps_lease_until_original_run_close(tmp_path):
-    from test_runtime_v3_native_rpc_replay import interrupted_run, service, event
-    from demiflow.execution.storage.gc import defer_run_gc
-    with interrupted_run(tmp_path/'run') as run, service(run) as (authority,store,lease):
-        reply=authority.dispatch(event(run,store))
-        assert reply.status=='ok' and reply.payload['value'] is True
-        native=run._native_prompt_journal
-        assert native._batch_thread is not None and native._batch_thread.is_alive()
-        orphan=put(store,b'after-model-unreferenced')
+def test_original_store_owner_keeps_lease_without_default_request_writer(tmp_path):
+    from test_native_request_budget import _command, _declarations
+    from test_release_work_authority import _bound_worker
+    with _bound_worker(tmp_path/'run', configure=_declarations) as (root, authority, _, _, client, store):
+        assert client.native_request(_command(authority)).value is True
+        orphan = put(root, b'after-model-unreferenced')
+        assert collect_published_orphans(authority._action, bounds=authority._bounds)['blocked']
+        assert authority._journal.budget_consumed('requests') == 1
+        with authority._journal._connection() as db:
+            assert db.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone() is None
         store.close()
-        assert collect_published_orphans(authority._action,bounds=authority._bounds)['blocked']
-        defer_run_gc(run,authority._bounds)
-        assert run._published_gc_pending is authority._bounds
-    assert native._batch_thread is None
-    assert native._dataflow_object_lease is None
-    assert run._published_gc_result['blocked'] is None
-    assert run._published_gc_result['removed']>0 and not store.inspect(orphan)
-    with run.journal._connection() as db:
-        assert db.execute('SELECT count(*) FROM calls').fetchone()[0]==1
+        authority.close(deadline_ms=1000)
+        root.close()
+        assert authority.physically_stopped()
+        result = collect_published_orphans(authority._action, bounds=authority._bounds)
+        assert result['blocked'] is None and result['removed'] >= 1
+        assert not root.inspect(orphan)
 
 
 def test_json_container_amplification_is_rejected_before_decode(tmp_path):

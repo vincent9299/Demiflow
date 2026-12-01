@@ -136,7 +136,7 @@ def test_named_batch_has_one_actual_post_per_vector_and_original_row_budget(mode
         assert len(rows)==6 and all(row['answer']['noul']==.8 for row in rows)
         with run.journal._connection() as db:
             assert db.execute("SELECT consumed FROM runtime_budgets WHERE name='requests'").fetchone()[0]==6
-            assert db.execute('SELECT count(*) FROM calls WHERE response_json IS NOT NULL').fetchone()[0]==6
+            assert db.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone() is None
         assert not run.request_shares._senders
     posts=[call for call in state['calls'] if call[0]=='POST']
     assert 1 <= len(posts)<6 and sum(len(call[3]['requests']) for call in posts)==6

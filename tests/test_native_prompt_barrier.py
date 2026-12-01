@@ -71,18 +71,19 @@ def test_private_reissue_requires_original_unsent_evidence_and_explicit_repair(t
     assert observed['requests_budget'] == (2 if confirmed_unsent else 1)
 
 
-def test_control_capacity_rejection_precedes_provider_dispatch(tmp_path, fixture_http, monkeypatch):
-    from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+def test_default_response_uses_worker_budget_without_control_archive(tmp_path, fixture_http, monkeypatch):
     monkeypatch.setenv('SYNTHETIC_JSON_KEY', 'fixture-only')
     config = parse_prompt_pack(json.dumps(json_definition(fixture_http['base'])))
-    with pytest.raises(RecoveryContractError, match='before dispatch'):
-        with RunContext.start(tmp_path/'run', limits={'max_control_bytes': 1024**2}):
-            data.from_items([{'instruction': 'bounded'}]).map_prompt(
-                'answer', config=config, inputs=['instruction'], output='answer', max_requests=1,
-                options={'trust_env': False, 'max_response_bytes': 960*1024,
-                         'max_request_bytes': 8192, 'max_event_bytes': 8192}
-            ).materialize()
-    assert fixture_http['requests'] == []
+    with RunContext.start(tmp_path/'run', limits={'max_control_bytes': 1024**2}) as run:
+        result = data.from_items([{'instruction': 'bounded'}]).map_prompt(
+            'answer', config=config, inputs=['instruction'], output='answer', max_requests=1,
+            options={'trust_env': False, 'max_response_bytes': 960*1024,
+                     'max_request_bytes': 8192, 'max_event_bytes': 8192}).materialize()
+        assert len(result.take_all(max_rows=1, max_bytes=65536)) == 1
+        assert run.journal.budget_consumed('requests') == 1
+        with run.journal._connection() as db:
+            assert db.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone() is None
+    assert len(fixture_http['requests']) == 1
 
 
 def test_received_image_finishes_durability_during_cooperative_cancel(tmp_path, fixture_http, monkeypatch):

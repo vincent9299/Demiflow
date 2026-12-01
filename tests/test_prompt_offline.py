@@ -45,15 +45,20 @@ def evaluate(ctx, tmp_path, images=()):
 def test_pending_and_resume_use_native_schema_without_provider_call(tmp_path, monkeypatch):
     monkeypatch.delenv('OFFLINE_FIXTURE_KEY', raising=False)
     ctx = DataAPI()
-    first = evaluate(ctx, tmp_path)
+    from demiflow.execution.pipeline.run_context import RunContext
+    with RunContext.start(tmp_path/'run-first') as first_run:
+        first = evaluate(ctx, tmp_path)
+        assert first_run.journal.budget_consumed('requests') == 0
     assert first['error']['type'] == 'PromptResponsePending'
     request = next((tmp_path / 'requests').glob('*.json'))
     response = tmp_path / 'responses' / request.name
     submit_response(request, response, {'result': 7}, model='fixture-author', metadata={'author': 'fixture'})
-    actual = evaluate(ctx, tmp_path)
+    with RunContext.start(tmp_path/'run-second') as second_run:
+        actual = evaluate(ctx, tmp_path)
+        assert second_run.journal.budget_consumed('requests') == 0
     assert actual['answer'] == 7
     assert actual['call']['offline_metadata'] == {'author': 'fixture'}
-    assert ctx.prompt_usage()['provider_requests_started'] == 0
+    assert not actual['call'].get('provider_called', False)
     assert len(list((tmp_path / 'requests').glob('*.json'))) == 1
 
 

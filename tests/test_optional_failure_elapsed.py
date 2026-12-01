@@ -40,21 +40,19 @@ def test_original_failure_store_omits_unmeasured_elapsed_and_keeps_unknown(tmp_p
 
 @pytest.mark.parametrize('elapsed', [None, .5, True, -1., float('inf')])
 def test_original_driver_failure_handler_preserves_absence_and_rejects_invalid_time(elapsed):
-    from demiflow.execution.journal.dataflow_authority import _native_failed
+    from demiflow.execution.operator_bindings.driver_model_records import _record_result
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     value = dict(type='TimeoutError', detail='actual failure', call={'request_sent': False})
     if elapsed is not None:
         value['elapsed_s'] = elapsed
-    service = SimpleNamespace(_store=SimpleNamespace(read=lambda *a, **kw: [json.dumps(value).encode()]),
-                              _bounds=SimpleNamespace(max_control_bytes=65536))
     recorded = []
     journal = SimpleNamespace(failed=lambda request, error, duration: recorded.append((error, duration)))
-    command = SimpleNamespace(value_ref=object(), operation_id='a' * 64)
+    command = SimpleNamespace(operation='failed', value_ref=object(), operation_id='a' * 64)
     if elapsed is True or elapsed is not None and (elapsed < 0 or elapsed == float('inf')):
         with pytest.raises(DataflowError, match='elapsed'):
-            _native_failed(service, journal, command, {'request': 'original'})
+            _record_result(journal, command, {'request': 'original'}, value)
         assert not recorded
     else:
-        _native_failed(service, journal, command, {'request': 'original'})
+        _record_result(journal, command, {'request': 'original'}, value)
         assert len(recorded) == 1 and recorded[0][1] == elapsed
         assert recorded[0][0].call == {'request_sent': False}

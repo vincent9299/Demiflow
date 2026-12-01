@@ -57,11 +57,19 @@ class DriverOperatorPorts:
 
 @dataclass(frozen=True, slots=True)
 class DriverOperatorBindings:
-    """The one trusted adapter endpoint retained by the original driver owner."""
+    """The one trusted adapter endpoint retained by the original driver owner.
+
+    ``retained_bytes`` bounds the adapter's live values and finite lazy indexes
+    after cold construction, excluding its original owner's neutral indexes.
+    The original cold hold survives ``close`` until ``physically_stopped``.
+    """
     handle: Callable
     close: Callable
     physically_stopped: Callable
+    retained_bytes: int
 
     def __post_init__(self):
-        if any(not callable(getattr(self, item.name)) for item in fields(self)):
+        if any(not callable(getattr(self, name)) for name in ('handle', 'close', 'physically_stopped')):
             raise ValueError('Operator binding methods must be callable')
+        if type(self.retained_bytes) is not int or not 0 < self.retained_bytes < 2**63:
+            raise ValueError('Operator binding requires a finite retained shape bound')

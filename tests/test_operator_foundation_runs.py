@@ -177,7 +177,7 @@ def test_managed_model_cancel_stops_dispatch_and_preserves_request(root, server,
     text = (root/'flows/model.py').read_text().removeprefix('from demiflow import data\n')
     text = text.replace('data.read_lance(source, version=1)',
         "data.read_lance(source['uri'], version=source['version'], columns=['case_id']).limit(2).rename_columns({'case_id': 'item'}).materialize()")
-    text = text.replace('write_lance(target,', "write_lance(target['uri'],")
+    text = text.replace('LanceWriteSpec(target,', "LanceWriteSpec(target['uri'],")
     prepared = custom(root, text)
     runs.start(root, prepared['run_id'], expected=prepared['digest'])
     try:
@@ -193,10 +193,10 @@ def test_managed_model_cancel_stops_dispatch_and_preserves_request(root, server,
     assert result['status'] == 'cancelled', result
     assert elapsed < 12 and len(server['requests']) == 1
     assert all(output['result'] is None for output in result['outputs'])
-    # Model calls are recorded in the run's own journal.
+    # Necessary charge survives cancellation without optional body records.
     ledger = runs.directory(root, prepared['run_id'])/'run.sqlite'
     with sqlite3.connect(ledger.resolve().as_uri() + '?mode=ro', uri=True) as db:
-        calls = db.execute('SELECT request_json, response_json, error_json FROM calls').fetchall()
-    assert len(calls) == 1 and calls[0][0] is not None and calls[0][1] is None
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone() is None
+        assert db.execute("SELECT consumed FROM runtime_budgets WHERE name='requests'").fetchone()==(1,)
     (tmp_path/'cancellation.json').write_text(json.dumps({'seconds': elapsed, 'requests': 1,
-        'status': result['status'], 'response_recorded': False, 'error_recorded': calls[0][2] is not None}))
+        'status': result['status'], 'original_budget_consumed': 1}))

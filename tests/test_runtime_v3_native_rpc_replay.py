@@ -73,12 +73,6 @@ def event(run, store, seed='a'):
                        controller_epoch=0, payload=payload, payload_ref=None)
 
 
-def charged(run):
-    with run.journal._connection() as db:
-        return (db.execute("SELECT consumed FROM runtime_budgets WHERE name='requests'").fetchone()[0],
-                db.execute('SELECT count(*) FROM calls').fetchone()[0])
-
-
 def altered(original, **changes):
     from demiflow.execution.contracts.dataflow_codec import _thaw_json
     payload = _thaw_json(original.payload)
@@ -98,9 +92,14 @@ def test_native_reserve_retry_is_same_receipt_and_single_charge(tmp_path, monkey
             requests.append(event)
             return original(event, deadline_ms=deadline_ms)
         monkeypatch.setattr(transport, 'request', observe)
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            first, retry = list(pool.map(client.native_request, (command, command)))
+        first = client.native_request(command)
         request = requests[0]
+        # Retry the same real wire command at its driver owner. Concurrent
+        # callers cannot reuse one pending slot in a WorkerJournalClient.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            replies = list(pool.map(authority.dispatch, (request, request)))
+        assert replies[0] == replies[1] and replies[0].payload['value'] is True
+        retry = client.native_request(command)
         assert first == retry and first.value is True
         assert authority._journal.budget_consumed('requests') == 1
         changed = _command(authority, key=identity('different-body'))

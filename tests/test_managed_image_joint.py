@@ -396,19 +396,26 @@ def test_native_run_request_ceiling_fails_before_second_http_and_cannot_reset(tm
             config=parse_prompt_pack(json.dumps(pack)),inputs={'instruction':'instruction'},output='image',call_output='call',error_output='error',max_requests=2,
             concurrency=1,queue_depth=1,options={'object_store':str(tmp_path/'assets'),'image_encoding':'preserve','io_workers':1,'prepare_workers':1,'response_workers':1,
             'limits':{'max_images':2,'max_image_bytes':4096,'max_text_bytes':1024,'max_pixels':64,'max_total_pixels':128,'max_request_bytes':8192,'max_response_bytes':8192}})
-    with pytest.raises(RecoveryContractError,match='budget.*exhausted'):
+    from demiflow.lance.model import LanceWriteSpec
+    from demiflow.execution.contracts.errors import ExecutionBudgetExceeded
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    target = str(tmp_path/'out.lance')
+    with pytest.raises(ExecutionBudgetExceeded, match='image-requests-'):
         with RunContext.start(tmp_path/'run',limits={'max_requests':1,'memory_bytes':160*1024**2,'max_row_bytes':65536,'max_batch_bytes':262144}) as run:
             reference=run.ref
-            dataset().write_lance(str(tmp_path/'out.lance'),mode='create')
-    assert len(joint_http['requests'])==1 and not (tmp_path/'out.lance').exists()
+            dataset().write(LanceWriteSpec(target,mode='create'),mode='create').run()
+    assert len(joint_http['requests'])==1 and not Path(target).exists()
     with sqlite3.connect(tmp_path/'run/run.sqlite') as db:
         assert db.execute("SELECT consumed,ceiling FROM runtime_budgets WHERE name='requests'").fetchone()==(1,1)
-        assert db.execute('SELECT count(*) FROM calls WHERE response_json IS NOT NULL').fetchone()[0] == 1
-    # The first response is now durable even before the output cut. Resume may
-    # reuse it, but cannot replenish the exhausted budget for the second row.
-    with pytest.raises(RecoveryContractError,match='budget.*exhausted'):
-        with RunContext.resume(reference):dataset().write_lance(str(tmp_path/'out.lance'),mode='create')
-    assert len(joint_http['requests'])==1 and not (tmp_path/'out.lance').exists()
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone() is None
+    # A paid answer outside a confirmed cut is not a replay guarantee. This
+    # failed action has no cut; recovery must neither invent one nor reset cost.
+    with pytest.raises(DataflowError, match='No committed cut with journal proof'):
+        with RunContext.resume(reference):
+            dataset().write(LanceWriteSpec(target,mode='create'),mode='create').run()
+    assert len(joint_http['requests'])==1 and not Path(target).exists()
+    with sqlite3.connect(tmp_path/'run/run.sqlite') as db:
+        assert db.execute("SELECT consumed,ceiling FROM runtime_budgets WHERE name='requests'").fetchone()==(1,1)
 
 
 def test_native_image_delivery_remains_explicitly_nonresumable(tmp_path,joint_http):

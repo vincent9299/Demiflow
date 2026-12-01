@@ -59,6 +59,8 @@ def configure(path, observed, *, read_only=False):
             request_workspace=service.request_declaration_workspace,
             bind_operator_bindings=partial(bind_operator_bindings, service))
         observed['hold'] = service._request_budget_hold
+        from demiflow.execution.operator_bindings.driver_model_records import model_binding_workspace_bound
+        observed['cold_peak'] = model_binding_workspace_bound((node,))
     return bind
 
 
@@ -81,6 +83,9 @@ def test_authenticated_private_records_keep_original_budget_and_confirmed_refs(t
     path = tmp_path / 'private.sqlite'
     with _bound_worker(tmp_path / 'run', configure=configure(path, observed)) as (root, service, _, _, client, _):
         assert observed['hold'] is not None and not observed['hold'].released
+        assert 0 < observed['hold'].size < observed['cold_peak']
+        from demiflow.execution.journal.driver_operator_ports import binding_retained_bytes
+        assert observed['hold'].size == binding_retained_bytes(service)
         first = command(root, service, 'reserve')
         assert client.native_request(first).value is True
         assert client.native_request(first).value is True

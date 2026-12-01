@@ -37,7 +37,7 @@ def test_codex_native_callback_uses_driver_request_journal(tmp_path, app_server,
         assert len(row['call']['environment']['observations']) == 1
         assert run.journal.budget_consumed('requests') == 1
         with run.journal._connection() as db:
-            assert db.execute('SELECT count(*) FROM calls WHERE response_json IS NOT NULL').fetchone()[0] == 1
+            assert db.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone() is None
     assert len([e for e in events(app_server) if e.get('received', {}).get('method') == 'turn/start']) == 1
     assert_stopped(app_server)
 
@@ -46,7 +46,7 @@ def test_codex_native_callback_uses_driver_request_journal(tmp_path, app_server,
 def test_codex_native_response_resume_before_first_cut(tmp_path, app_server, resource, monkeypatch, unknown):
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     from demiflow.execution.journal.run_journal import RunJournal
-    from demiflow.operator_llm.journal import UncertainPromptCall
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
     if unknown:
         monkeypatch.setenv('DF_TEST_CODEX_MODE', 'sleep')
     timeout = 2 if unknown else 20
@@ -63,15 +63,9 @@ def test_codex_native_response_resume_before_first_cut(tmp_path, app_server, res
     assert journal.budget_consumed('requests') == 1
     turns_before = len([e for e in events(app_server) if e.get('received', {}).get('method') == 'turn/start'])
     assert turns_before == 1
-    if unknown:
-        with pytest.raises(UncertainPromptCall):
-            with RunContext.resume(reference), _local_execution():
-                stream(app_server, resource, tmp_path, journal=False, limit=1, timeout=timeout).take_all(max_rows=1_000_000, max_bytes=1024**3)
-    else:
+    with pytest.raises(DataflowError, match='No committed cut with journal proof'):
         with RunContext.resume(reference), _local_execution():
-            rows = stream(app_server, resource, tmp_path, journal=False, limit=1, timeout=timeout).take_all(max_rows=1_000_000, max_bytes=1024**3)
-        assert len(rows) == 1 and rows[0]['answer'] == 'done'
-        assert journal.execution_commits('action-1')[-1]['status'] == 'acked'
+            stream(app_server, resource, tmp_path, journal=False, limit=1, timeout=timeout).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len([e for e in events(app_server) if e.get('received', {}).get('method') == 'turn/start']) == turns_before
     assert journal.budget_consumed('requests') == 1
     assert_stopped(app_server)

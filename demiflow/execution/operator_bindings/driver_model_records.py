@@ -19,6 +19,18 @@ def _declaration_id(node, route=None):
     return identity(['private-history-declaration', node, route])
 
 
+def _private_configuration(config, *, embedding=False):
+    # Only the private request adapter's semantic fields survive construction.
+    # Code pins, model factories and execution policy stay with sealed program
+    # owners; retaining another full config here would duplicate their bytes.
+    result = {'private_journal': config['private_journal'], 'max_requests': config['max_requests']}
+    if embedding:
+        result['max_batch'] = config.get('max_batch')
+    else:
+        result['options'] = {'http_error_retry': config.get('options', {}).get('http_error_retry')}
+    return result
+
+
 class DriverModelRecords:
     """Fixed semantic adapter; receives no run, journal service, db or store."""
     def __init__(self, nodes, *, action_id, action_kind, replaying, managed, bounds, limits, ports,
@@ -31,12 +43,12 @@ class DriverModelRecords:
         self.prompt_nodes, self.embedding_nodes, self.native_routes = {}, {}, set()
         self.journals, self.lock, self.closed = {}, threading.Lock(), False
         for node in nodes:
-            if node.kernel.kind not in {'prompt', 'embedding'}:
+            if node.kernel.kind not in {'prompt', 'embedding', 'agent'}:
                 continue
             config = thaw_record_value(node.kernel.configuration)
             if node.kernel.kind == 'embedding' and config.get('private_journal') is not None:
-                self.embedding_nodes[node.occurrence_id] = config
-            if node.kernel.kind != 'prompt':
+                self.embedding_nodes[node.occurrence_id] = _private_configuration(config, embedding=True)
+            if node.kernel.kind not in {'prompt', 'agent'}:
                 continue
             for route, child in (config['routes'].items() if 'routes' in config else ((None, config),)):
                 if set(child.get('options', {})) & {'offline_dir', 'offline_store'}:
@@ -44,11 +56,11 @@ class DriverModelRecords:
             if 'routes' in config:
                 for route, child in config['routes'].items():
                     if child.get('private_journal') is not None:
-                        self.prompt_nodes[(node.occurrence_id, route)] = {**child, 'group_max_requests': config['max_requests']}
+                        self.prompt_nodes[(node.occurrence_id, route)] = {**_private_configuration(child), 'group_max_requests': config['max_requests']}
                     elif not set(child.get('options', {})) & {'offline_dir', 'offline_store'}:
                         self.native_routes.add(node.occurrence_id)
             elif config.get('private_journal') is not None:
-                self.prompt_nodes[(node.occurrence_id, None)] = config
+                self.prompt_nodes[(node.occurrence_id, None)] = _private_configuration(config)
         delivery = {'take', 'take_all', 'iter_rows', 'iter_batches', 'run'}
         if self.embedding_nodes and action_kind not in delivery:
             raise RecoveryContractError('Native embedding recovery cannot coexist with a private SQLite journal; '
@@ -211,7 +223,21 @@ class DriverModelRecords:
         return self._stopped
 
     def bindings(self):
-        return DriverOperatorBindings(self.handle, self.close, self.physically_stopped)
+        # Construction has returned: config thaw, declaration lists and fact
+        # documents are gone. Keep only this owner's closed retained shape.
+        from demiflow.execution.contracts.control_memory import owned_control_memory
+        from dataclasses import fields
+        offline = tuple((key, options, tuple(getattr(model, field.name) for field in fields(model)))
+                        for key, (options, model) in self.offline_declarations.items())
+        retained = owned_control_memory((self.action_id, self.limits, self.prompt_nodes,
+            self.embedding_nodes, self.native_routes, offline), maximum=2**63 - 1)
+        # Fixed owner/lock/capability shells plus every lazily opened semantic
+        # journal wrapper. Actual history storage belongs to the original port.
+        retained += 4096 + 2048 * (len(self.prompt_nodes) + len(self.embedding_nodes))
+        if self.image_handler is not None:
+            # Includes its full finite proof cache, not current occupancy.
+            retained += self.image_handler.workspace_bound
+        return DriverOperatorBindings(self.handle, self.close, self.physically_stopped, retained)
 
 def is_private_prompt_request(owner, command, request):
     nodes = owner.prompt_nodes
@@ -365,6 +391,24 @@ def offline_declaration(configuration):
     return options, PromptModel(**model)
 
 
+def offline_driver_configuration(declaration):
+    """Project the original offline factory's complete strict JSON declaration."""
+    from .dataflow_model_factory import PromptFactory
+    if declaration is None or declaration.target is not PromptFactory:
+        return None
+    operation, _settings = declaration.constructor_args
+    options = operation.options or {}
+    if not set(options) & {'offline_dir', 'offline_store'}:
+        return None
+    from demiflow.execution.contracts.dataflow_codec import _json_config
+    model = operation.config.prompt_definitions[operation.prompt_name].model
+    names = ('name', 'transport', 'base_url_env', 'api_key_env', 'base_url', 'api_version', 'provider', 'deployment')
+    configuration = {'options': _json_config(options), 'max_requests': operation.max_requests,
+                     'model': {name: _json_config(getattr(model, name)) for name in names}}
+    offline_declaration(configuration)  # same closed model/options shape as the driver reader
+    return configuration
+
+
 def model_binding_workspace_bound(nodes):
     """Bound the cold JSON copies plus the fixed original adapter indexes.
 
@@ -375,10 +419,11 @@ def model_binding_workspace_bound(nodes):
     throughput and all options. This is a shape bound, never average occupancy.
     """
     from demiflow.execution.contracts.control_memory import owned_control_memory
-    total = 4096  # closed ports/binding callbacks, lock and empty fixed maps
+    total, found = 4096, False  # fixed adapter shells, only if a model exists
     for node in nodes:
-        if node.kernel.kind not in {'prompt', 'embedding'}:
+        if node.kernel.kind not in {'prompt', 'embedding', 'agent'}:
             continue
+        found = True
         config = node.kernel.configuration
         source = owned_control_memory(config, maximum=2**63 - 1)
         count = len(config.get('routes', {})) or 1
@@ -386,4 +431,4 @@ def model_binding_workspace_bound(nodes):
         # identities, dict entries, immutable DTO, fact record and indexes.
         entry = 3 * (128 + 256 + 4 * 78 + 272) + 6 * (128 + 256 + 4 * 64) + 2048
         total += 3 * source + 3 * count * entry
-    return total
+    return total if found else 0

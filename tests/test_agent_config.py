@@ -13,7 +13,7 @@ from test_map_prompt_async import PACK, server
 from test_agentmap_async import collect, resource, api_call
 from test_codex_agent import app_server, events
 from test_prompt_http_stream import sse_server, event, chunk
-from _agent_runtime_fixtures import collect_before_commit, resume_collect
+from _agent_runtime_fixtures import collect_before_commit, collect_after_ack, resume_collect
 
 
 def entries(tmp_path, *, codex=None, operators=()):
@@ -86,7 +86,7 @@ def test_yaml_stream_survives_tool_turns_repairs_and_replay(tmp_path, sse_server
 
     sse_server['respond'] = respond
     ds = node(path, resources={'D1': resource})
-    first_rows, reference = collect_before_commit(ds, tmp_path / 'run', monkeypatch)
+    first_rows, reference = (collect_after_ack if complete else collect_before_commit)(ds, tmp_path / 'run', monkeypatch)
     first = first_rows[0]
     assert len(sse_server['requests']) == 3
     assert all(body['stream'] is True and body['stream_options']['include_usage'] is True
@@ -104,17 +104,17 @@ def test_yaml_stream_survives_tool_turns_repairs_and_replay(tmp_path, sse_server
     if complete:
         replay = resume_collect(ds, reference)[0]
         assert replay['answer'] == 'verified'
-        assert all(turn['reused'] for turn in replay['call']['environment']['turns'])
+        assert replay == first
     else:
-        from demiflow.operator_llm.journal import UncertainPromptCall
-        with pytest.raises(UncertainPromptCall):
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        with pytest.raises(DataflowError, match='No committed cut with journal proof'):
             resume_collect(ds, reference)
     assert len(sse_server['requests']) == 3  # no new request or non-stream fallback
     from demiflow.execution.journal.run_journal import RunJournal
     journal = RunJournal(reference.directory)
     assert journal.budget_consumed('requests') == 3
     with journal._connection() as db:
-        assert db.execute('SELECT count(*) FROM calls WHERE response_json IS NULL').fetchone()[0] == (0 if complete else 1)
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone() is None
 
 
 def test_family_mismatch_and_split_configuration_fail_before_execution(tmp_path):

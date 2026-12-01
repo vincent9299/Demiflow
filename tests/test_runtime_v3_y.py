@@ -158,8 +158,6 @@ class FakeResultHandle:
     def execution_metadata(self):
         return self._metadata
 
-    def operator_llm_usage(self) -> dict:
-        return dict(self._usage)
 
 
 def _default_result(kind: str) -> Any:
@@ -617,19 +615,9 @@ def test_y023(executor, source, plan):
 
 
 def test_y024(executor, source, plan):
-    from demiflow.operator_llm.model import OperatorLLMUsage
-    empty = OperatorLLMUsage().to_dict()
-    # Every stable usage dimension is present and zero before actual execution.
-    assert executor.operator_llm_usage() == empty
-    ENGINE.next_result = FakeResultHandle("materialize")
-    Dataset(source, plan, executor).materialize()._source.handle
-    assert executor.operator_llm_usage() == empty
-
-    observed = OperatorLLMUsage(4, 4, 4, 4, 0, 20, 16).to_dict()
-    executor._dataflow_prompt_usage = observed.copy()
-    assert executor.operator_llm_usage() == observed
-    assert executor.operator_llm_usage() == observed
-    assert executor._dataflow_prompt_usage == observed
+    assert not hasattr(executor, 'operator_llm_usage')
+    assert not hasattr(executor, '_dataflow_prompt_usage')
+    assert ENGINE.requests == [] and ENGINE.run_calls == []
 
 
 

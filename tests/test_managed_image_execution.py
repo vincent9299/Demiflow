@@ -53,6 +53,7 @@ def setup(root,server,api='images_json',*,direct=False,vision=False,edit=False):
         score['template']='Score {{ pixels | image }}'
         pack['prompts']['score']=score
     if edit:
+        (root/'operators/__init__.py').write_text('')
         edited=definition(server['base'],api)['prompts']['generate']
         edited['model']['timeout_s']=10
         pack['prompts']['edit']=edited
@@ -103,10 +104,25 @@ def bundle(row: Input) -> Output:
     target=str(root/'out.lance')
     source = root/'flows/image.py'
     source.write_text(source.read_text().replace("config='flows/image.json'", 'config=' + repr(str(root/'flows/image.json'))))
-    flow = load(source)
-    capture = capture_managed_pipeline(flow.run, {'target': target}, limits={**DEFAULT_LIMITS,
-        'memory_bytes':160*1024**2, 'max_row_bytes':65536, 'max_batch_bytes':262144})
-    report = {**native_submission_view(capture), 'contract': capture.submission}
+    # Each temporary project owns its own operators package. Other fixture
+    # projects must not supply a cached package with an unrelated __path__.
+    old_modules = {name: module for name, module in tuple(sys.modules.items())
+                   if name == 'operators' or name.startswith('operators.')}
+    for name in old_modules:
+        del sys.modules[name]
+    importlib.invalidate_caches()
+    sys.path.insert(0, str(root))
+    try:
+        flow = load(source)
+        capture = capture_managed_pipeline(flow.run, {'target': target}, limits={**DEFAULT_LIMITS,
+            'memory_bytes':160*1024**2, 'max_row_bytes':65536, 'max_batch_bytes':262144})
+        report = {**native_submission_view(capture), 'contract': capture.submission}
+    finally:
+        sys.path.remove(str(root))
+        for name in tuple(sys.modules):
+            if name == 'operators' or name.startswith('operators.'):
+                del sys.modules[name]
+        sys.modules.update(old_modules)
     return report,target
 
 

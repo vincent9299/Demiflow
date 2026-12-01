@@ -316,7 +316,7 @@ print('```')
         assert rows2 == rows1
         assert counter.read_text() == '1'
         with run.journal._connection() as db:
-            assert db.execute('SELECT count(*) FROM calls WHERE response_json IS NOT NULL').fetchone()[0] == 1
+            assert db.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone() is None
             assert db.execute("SELECT consumed FROM runtime_budgets WHERE name='requests'").fetchone()[0] == 1
 
 

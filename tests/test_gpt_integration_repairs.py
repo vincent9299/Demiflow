@@ -89,7 +89,9 @@ def test_embedding_batch_workers_share_native_journal(embedding_server, tmp_path
             concurrency=2, max_requests=8)
         result = ds.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert sorted(row['text'] for row in result) == list(map(str, range(7)))
-        assert run._native_prompt_journal.path == run.journal.path
+        assert run.journal.budget_consumed('requests') == len(embedding_server['bodies'])
+        with run.journal._connection() as db:
+            assert db.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone() is None
 
 
 class Counter:
@@ -107,8 +109,10 @@ def test_plain_instance_auto_state_and_prepend_public_composition(tmp_path):
         assert ds.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3) == [dict(id=i, count=i+1) for i in range(3)]
 
 
-def test_embedding_known_http_failure_is_replayed_without_request(embedding_server, tmp_path):
+def test_embedding_http_failure_keeps_original_charge_without_default_replay(embedding_server, tmp_path):
     from httpx import HTTPStatusError
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.execution.journal.run_journal import RunJournal
     embedding_server['status'] = 500
     def build():
         return data.from_items([{'text': 'x'}]).map_embeddings(
@@ -117,13 +121,16 @@ def test_embedding_known_http_failure_is_replayed_without_request(embedding_serv
         with RunContext.start(tmp_path / 'run') as run:
             ref = run.ref
             build()
-    count = len(embedding_server['bodies'])
-    assert count == 1
+    journal = RunJournal(ref.directory)
+    assert len(embedding_server['bodies']) == journal.budget_consumed('requests') == 1
+    assert journal.execution_commits('action-1') == []
     embedding_server['status'] = 200
-    with pytest.raises(HTTPStatusError):
+    # The default path does not archive failed response bodies. Without an
+    # original cut there is no input/state proof on which to resume this run.
+    with pytest.raises(DataflowError, match='No committed cut with journal proof'):
         with RunContext.resume(ref):
             build()
-    assert len(embedding_server['bodies']) == count
+    assert len(embedding_server['bodies']) == journal.budget_consumed('requests') == 1
 
 
 def test_auto_json_state_restores_with_committed_prepend_frontier(tmp_path, monkeypatch):
@@ -164,24 +171,23 @@ from demiflow.execution.contracts.recovery_contract import RunRef
 import demiflow.execution.checkpoint.commit as commit
 root, endpoint, window = sys.argv[1:]
 if window != 'resume':
+    from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
+    original_commit = DataflowCheckpointCoordinator.commit
+    final_publication = False
+    def committing(coordinator, cut_id, **kwargs):
+        global final_publication
+        final_publication = coordinator._pending[cut_id].request.final
+        try:
+            return original_commit(coordinator, cut_id, **kwargs)
+        finally:
+            final_publication = False
     def fault(name, commit_id):
         fact = RunJournal(root).execution_commit(commit_id)
-        if name == window and fact['intent']['sinks'] == ['materialize'] and fact['sequence'] == 2:
-            # Model calls keep flowing while a cut commits, so lose the process only once
-            # all 8 requests are answered: recovery must then reuse every response.
-            import sqlite3, time
-            deadline = time.monotonic() + 30
-            while time.monotonic() < deadline:
-                try:
-                    with sqlite3.connect(Path(root, 'run.sqlite')) as db:
-                        total, unanswered = db.execute(
-                            'SELECT count(*), coalesce(sum(response_json IS NULL), 0) FROM calls').fetchone()
-                except sqlite3.OperationalError:
-                    total, unanswered = 0, 0
-                if total == 8 and unanswered == 0:
-                    os._exit(73)
-                time.sleep(0.01)
-            os._exit(74)
+        if name == window and final_publication and fact['intent']['sinks'] == ['materialize']:
+            # The original final prepared material contains every result. A
+            # response existing before an arbitrary cut is not this guarantee.
+            os._exit(73)
+    DataflowCheckpointCoordinator.commit = committing
     commit.fault_point = fault
 prior = RunJournal(root).recovery_identity() if Path(root, 'run.sqlite').exists() else None
 scope = RunContext.resume(RunRef(root, prior['run_id'])) if prior else RunContext.start(root,

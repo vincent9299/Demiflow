@@ -570,14 +570,9 @@ def test_l023(ex, engine):
 # L024 operator_llm_usage — read hosted facts, no recompute.
 # --------------------------------------------------------------------------- #
 def test_l024(ex, engine):
-    from demiflow.operator_llm.model import OperatorLLMUsage
-    observed = OperatorLLMUsage(1, 2, 2, 1, 1, 13, 17).to_dict()
-    ex._dataflow_prompt_usage = observed.copy()
-    assert ex.operator_llm_usage() == observed
-    assert ex.operator_llm_usage() == observed  # reading metrics is not accounting again
-    assert ex._dataflow_prompt_usage == observed
-    assert engine.execute_calls == [], 'usage must not recompute or impose a budget'
-    assert engine.requests == []
+    assert not hasattr(ex, 'operator_llm_usage')
+    assert not hasattr(ex, '_dataflow_prompt_usage')
+    assert engine.execute_calls == [] and engine.requests == []
     _assert_retired_absent()
 
 

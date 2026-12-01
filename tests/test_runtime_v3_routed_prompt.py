@@ -73,9 +73,9 @@ def _pipeline(rows, *, total=8, routes=None, concurrency=2, error_output='error'
 
 def _calls(run):
     with run.journal._connection() as db:
-        calls = db.execute('SELECT request_json,response_json,error_json FROM calls ORDER BY request_key').fetchall()
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone() is None
         budgets = dict(db.execute('SELECT name,consumed FROM runtime_budgets WHERE name LIKE "requests%"').fetchall())
-    return calls, budgets
+    return budgets
 
 
 def test_routed_native_overlap_and_provider_isolation(tmp_path, routed_server):
@@ -90,13 +90,10 @@ def test_routed_native_overlap_and_provider_isolation(tmp_path, routed_server):
         assert sum(row.get('answer') == 'fast' for row in saved) == 3
         assert next(row['error'] for row in saved if row['route'] == 'broken')['route_unavailable'] is True
         assert all('reasoning_effort' not in call for call in routed_server.calls)
-        calls, budgets = _calls(run)
-        assert len(calls) == 5 and budgets['requests'] == 5
+        budgets = _calls(run)
+        assert budgets['requests'] == 5
         assert sorted(budgets.values()) == [1, 1, 3, 5, 5]  # child, whole node, run
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
-        usage = pipeline._executor.operator_llm_usage()
-        assert usage['provider_requests_started'] == usage['provider_requests_reserved'] == 5
-        assert usage['provider_requests_completed'] == 4 and usage['provider_requests_failed'] == 1
     assert not any(routed_server.active.values())
 
 
@@ -114,9 +111,8 @@ def test_routed_native_atomic_budget_layers(tmp_path, routed_server, scope, tota
         assert len(routed_server.calls) == expected
         assert sum('answer' in row for row in saved) == expected
         assert sum(bool(row.get('error')) for row in saved) == 3 - expected
-        calls, budgets = _calls(run)
-        assert len(calls) == expected == budgets['requests']
-        assert all(row[1] is not None for row in calls)
+        budgets = _calls(run)
+        assert expected == budgets['requests']
         assert sum(budgets.values()) == expected * 3  # no failed reservation was charged
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
 
@@ -152,27 +148,23 @@ def test_routed_native_original_ack_resume(tmp_path, routed_server, monkeypatch,
         assert run.attempt > old_attempt
         assert sorted((row['item'], row['route'], row['answer']) for row in saved) == [
             (str(i), 'a' if i % 2 == 0 else 'b', 'a' if i % 2 == 0 else 'b') for i in range(8)]
-        calls, budgets = _calls(run)
-        assert len(calls) == len(routed_server.calls) == 8
+        budgets = _calls(run)
+        assert len(routed_server.calls) == 8
         assert budgets['requests'] == 8 and sorted(budgets.values()) == [4, 4, 8, 8]
-        assert all(row[1] is not None for row in calls)
         assert run.journal.execution_commits('action-1')[:len(committed)] == committed
     assert routed_server.calls[:len(before)] == before
 
 
-def test_routed_native_unknown_request_stays_unknown(tmp_path, routed_server):
-    from demiflow.execution.contracts.dataflow_errors import DataflowError
-    from demiflow.operator_llm.journal import UncertainPromptCall
+def test_routed_confirmed_transport_failure_preserves_original_budget(tmp_path, routed_server, monkeypatch):
+    from _agent_runtime_fixtures import collect_after_ack, resume_collect
     rows = [{'item': 'a', 'route': 'a'}, {'item': '__drop_response__', 'route': 'b'}]
-    with pytest.raises(DataflowError), RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 1}) as run, _local_execution():
-        ref = run.ref
-        _pipeline(rows, total=2, concurrency=1, error_output=None).take_all(max_rows=1_000_000, max_bytes=1024**3)
-    assert len(routed_server.calls) == 2
-    calls, budgets = _calls(run)
-    assert sum(row[1] is None for row in calls) == 1 and budgets['requests'] == 2
-    with pytest.raises(UncertainPromptCall), RunContext.resume(ref), _local_execution():
-        _pipeline(rows, total=2, concurrency=1, error_output=None).take_all(max_rows=1_000_000, max_bytes=1024**3)
-    assert len(routed_server.calls) == 2
+    pipeline = _pipeline(rows, total=2, concurrency=1)
+    first, ref = collect_after_ack(pipeline, tmp_path/'run', monkeypatch)
+    assert first[0]['answer'] == 'a'
+    assert first[1]['error']['type'] == 'RemoteProtocolError'
+    assert resume_collect(pipeline, ref) == first
+    from demiflow.execution.journal.run_journal import RunJournal
+    assert RunJournal(ref.directory).budget_consumed('requests') == len(routed_server.calls) == 2
 
 
 def test_unknown_route_never_selects_another_model(tmp_path, routed_server):
@@ -229,7 +221,7 @@ def test_routed_declaration_refuses_live_or_changed_children(change):
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     pipeline = _pipeline([{'item': 1, 'route': 'a'}])
     operation = pipeline._plan.operations[-1]
-    actor = operation.callable.target.__self__
+    actor = operation.callable.target
     if change == 'capacity':
         actor.limits['a'] = 2
     elif change == 'gates':
@@ -257,6 +249,6 @@ def test_routed_global_stop_is_not_provider_route_failure(tmp_path,routed_server
             _pipeline([{'item':0,'route':'a'},{'item':1,'route':'a'}],total=2,
                 routes={'a':{'concurrency':1,'max_requests':2}},concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(routed_server.calls)==len(routed_server.finished)==1
-    calls,budgets=_calls(run)
-    assert len(calls)==1 and calls[0][1] is not None and budgets['requests']==1
+    budgets=_calls(run)
+    assert budgets['requests']==1
     assert not any(fact['status']=='acked' for fact in run.journal.execution_commits('action-1'))

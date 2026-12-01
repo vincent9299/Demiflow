@@ -21,6 +21,7 @@ import time
 
 from PIL import Image
 from demiflow import data
+from demiflow.lance.model import LanceWriteSpec
 from demiflow.collect import FetchPolicy, LocalSource
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.operator_llm import parse_prompt_pack
@@ -108,7 +109,6 @@ def observed_fsync(fd):
 os.fsync = observed_fsync
 import demiflow.execution.checkpoint.commit as protocol
 from demiflow.execution.contracts.recovery_contract import RunRef
-WRITER_METRICS = []
 ATTEMPTS = []
 INITIAL_USAGE = resource.getrusage(resource.RUSAGE_SELF)
 RECOVER = MODE.endswith('-recover')
@@ -161,7 +161,7 @@ try:
                             'max_pixels': 64, 'max_total_pixels': 64, 'max_request_bytes': 8192,
                             'max_response_bytes': 8192}}).map_fetch(request='image', output='__local_fetch', policy=FetchPolicy(local=LocalSource(str(ROOT/'assets'), path_layout='sha256_prefix2')), layout='bytes', concurrency=1, max_bytes=4096).map(fetched_body, fn_kwargs={'output': 'pixels'}).map(score)
                 if MODE.startswith('direct'):
-                    graph.write_lance(str(ROOT/'result.lance'), mode='create')
+                    graph.write(LanceWriteSpec(str(ROOT/'result.lance')), mode='create').run()
                     result = data.read_lance(str(ROOT/'result.lance'), version=1)
                 else:
                     result = graph.materialize()
@@ -175,12 +175,11 @@ try:
                     count += 1
                 assert count == ROOTS * CHILDREN and all(seen)
                 with run.journal._connection() as db:
-                    metrics = dict(calls=db.execute('SELECT count(*) FROM calls').fetchone()[0],
-                        payload_bytes=db.execute('SELECT sum(length(request_json)+length(response_json)) FROM calls').fetchone()[0],
+                    assert db.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone() is None
+                    metrics = dict(requests=run.journal.budget_consumed('requests'),
                         commits=db.execute('SELECT count(*) FROM runtime_commits').fetchone()[0],
                         registrations=db.execute('SELECT count(*) FROM runtime_artifacts').fetchone()[0],
-                        registered_bytes=db.execute('SELECT bytes FROM runtime_storage').fetchone()[0],
-                        response_reserved=int(db.execute("SELECT value FROM journal_state WHERE name='native_response_reserved'").fetchone()[0]))
+                        registered_bytes=db.execute('SELECT bytes FROM runtime_storage').fetchone()[0])
                 proofs = getattr(run, '_artifact_proofs', None)
                 proof_metrics = dict(hashed_bytes=proofs.hashed_bytes, cache_hits=proofs.hits) if proofs else {}
         except RuntimeError as error:
@@ -189,11 +188,8 @@ try:
         finally:
             ATTEMPTS.append(dict(attempt=attempt+1, seconds=time.monotonic()-attempt_started,
                                  new_http_requests=sum(COUNTS.values())-before_requests))
-            journal = getattr(scope, '_native_prompt_journal', None)
-            if journal is not None:
-                WRITER_METRICS.append(journal._metrics.snapshot())
     assert COUNTS == {'text': ROOTS*CHILDREN, 'image': ROOTS*CHILDREN}
-    assert metrics['response_reserved'] == 0
+    assert metrics['requests'] == sum(COUNTS.values())
     if RECOVER:
         assert FAULTED and RunJournal(ROOT/'run').execution_status()['attempt'] == 2
 
@@ -208,7 +204,7 @@ files = sum(1 for path in ROOT.rglob('*') if path.is_file())
 print(json.dumps(dict(mode=MODE, roots=ROOTS, children=CHILDREN, outputs=count,
     seconds=time.monotonic()-STARTED, attempts=ATTEMPTS,
     cpu_user_s=resource.getrusage(resource.RUSAGE_SELF).ru_utime-INITIAL_USAGE.ru_utime,
-    cpu_system_s=resource.getrusage(resource.RUSAGE_SELF).ru_stime-INITIAL_USAGE.ru_stime, requests=dict(COUNTS), model_writer_attempts=WRITER_METRICS, recovered=RECOVER,
+    cpu_system_s=resource.getrusage(resource.RUSAGE_SELF).ru_stime-INITIAL_USAGE.ru_stime, requests=dict(COUNTS), recovered=RECOVER,
     control_transactions=dict(transactions), fsyncs=dict(fsyncs), sqlite_fsync='SQLite FULL; counted separately by group commit transactions',
     metadata=metrics, proofs=proof_metrics, files=files,
     database_bytes=(ROOT/'run/run.sqlite').stat().st_size,

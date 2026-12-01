@@ -251,7 +251,7 @@ def test_bounded_materialization_reuses_two_actual_owners_across_eight_logical_p
         assert all(edge.mode == 'finite_sealed' for edge in physical.exchanges)
         with run.journal._connection() as db:
             assert db.execute("SELECT consumed FROM runtime_budgets WHERE name='requests'").fetchone() == (_ROWS,)
-            assert db.execute('SELECT count(*) FROM calls WHERE response_json IS NOT NULL').fetchone() == (_ROWS,)
+            assert db.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone() is None
         if named:
             assert not run.request_shares._senders
     assert len(native_server) == _ROWS

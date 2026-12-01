@@ -22,10 +22,7 @@ def test_original_retry_transaction_counts_attempts_and_preserves_last_confirmed
         with run.journal._connection() as db:
             budgets=dict(db.execute('SELECT name,consumed FROM runtime_budgets WHERE name LIKE "requests%"'))
             assert set(budgets.values())=={expected}
-            [raw],=db.execute('SELECT response_json FROM calls').fetchall()
-            assert json.loads(raw)['status_code']==(429 if ceiling==1 else 200)
-            assert db.execute("SELECT value FROM journal_state WHERE name='native_response_reserved'").fetchone()[0]=='0'
-            assert db.execute("SELECT count(*) FROM recovery_events WHERE actor='native-http-retry'").fetchone()[0]==expected-1
+            assert db.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone() is None
         if ceiling==1:
             assert rows[0]['error'] is not None
         else:

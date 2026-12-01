@@ -423,10 +423,12 @@ def describe_operator(operation, *, bounds=None, projection='execution', describ
     from demiflow.execution.operator_bindings.dataflow_model_factory import prompt_residency_declared
 
     from demiflow.execution.operator_bindings.request_budgets import declaration_budgets
+    from demiflow.execution.operator_bindings.driver_model_records import offline_driver_configuration
     from demiflow.execution.operator_bindings.dataflow_model_media import declaration_driver_workspace
     return dict(declaration=declaration, model=model, variant=variant, state=state, ownership=ownership,
                 prompt_residency=prompt_residency_declared(declaration),
                 request_budgets=declaration_budgets(declaration),
+                driver_model_configuration=offline_driver_configuration(declaration),
                 driver_workspace_bytes=declaration_driver_workspace(declaration, bounds))
 
 
@@ -530,6 +532,8 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
         fields['driver_workspace_bytes'] = facts['driver_workspace_bytes']
     if facts.get('request_budgets') is not None:
         fields['request_budgets'] = facts['request_budgets']
+    if facts.get('driver_model_configuration') is not None:
+        fields.update(facts['driver_model_configuration'])
     instance_bytes = operator_instance_resident_bytes(operation)
     if instance_bytes:
         fields['instance_resident_bytes'] = instance_bytes

@@ -358,6 +358,17 @@ class DriverJournalService:
             self._request_budget_workspace = hold
         try:
             yield None
+        except BaseException:
+            # An adopted binding still owns its actual values on failure. The
+            # ordinary service close releases them only after physical exit.
+            raise
+        else:
+            from .driver_operator_ports import binding_retained_bytes
+            with self._lock:
+                if self._request_budget_hold is hold:
+                    # The binding call and its validation frames have returned;
+                    # only original owner values survive this cold workspace.
+                    hold.shrink_to(binding_retained_bytes(self))
         finally:
             with self._lock:
                 if self._request_budget_workspace is hold:

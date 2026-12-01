@@ -13,7 +13,7 @@ from demiflow.environment import OperatorEnvironment
 from demiflow.operator_llm.parser import parse_prompt_pack
 from demiflow.operator_llm.tokens import CharacterBudget
 from test_map_prompt_async import PACK, server
-from _agent_runtime_fixtures import collect_before_commit, resume_collect, call_attempts, collect_actor_component
+from _agent_runtime_fixtures import collect_after_ack, resume_collect, call_attempts, collect_actor_component
 
 
 @pytest.fixture
@@ -174,14 +174,14 @@ def test_two_turn_native_read_and_replay(server, resource, tmp_path, monkeypatch
     server['respond'] = respond
     stream = agent([{'item': 'question', 'resources': {'D1': resource}}], max_requests=2)
     assert len(stream._plan.operations) == 1 and isinstance(stream._plan.operations[0], AgentMapOp)
-    first, reference = collect_before_commit(stream, tmp_path / 'run', monkeypatch)
+    first, reference = collect_after_ack(stream, tmp_path / 'run', monkeypatch)
     for replay, rows in ((False, first), (True, resume_collect(stream, reference))):
         row = rows[0]
         assert 'error' not in row, row.get('error')
         assert row['answer'] == 'based on full context'
-        assert row['call']['reused'] is replay
+        assert row['call']['reused'] is False
         attempts = call_attempts(row)
-        assert len(attempts) == 2 and all(item['reused'] is replay for item in attempts)
+        assert len(attempts) == 2 and all(item['reused'] is False for item in attempts)
         # Saved provider usage remains true on replay; no new charge is inferred.
         assert [item['usage']['prompt_tokens'] for item in attempts] == [10, 10]
         trace = row['call']['environment']
@@ -369,16 +369,16 @@ def test_invalid_response_repair_uses_turn_budget_and_replays(server, tmp_path, 
     stream = agent([{'item': 'question', 'resources': {}}],
         pack=PACK.replace('schema_retries: 0', 'schema_retries: 1'),
         environment=OperatorEnvironment(resources='resources', max_turns=2), max_requests=2)
-    first, reference = collect_before_commit(stream, tmp_path / 'run', monkeypatch)
+    first, reference = collect_after_ack(stream, tmp_path / 'run', monkeypatch)
     for replay, rows in ((False, first), (True, resume_collect(stream, reference))):
         row = rows[0]
         assert row['answer'] == 'repaired', row
         trace = row['call']['environment']
         assert len(trace['turns']) == 2 and len(trace['observations']) == 1
         assert trace['observations'][0]['result']['code'] == code
-        assert row['call']['reused'] is replay
+        assert row['call']['reused'] is False
         attempts = call_attempts(row)
-        assert len(attempts) == 2 and all(item['reused'] is replay for item in attempts)
+        assert len(attempts) == 2 and all(item['reused'] is False for item in attempts)
         assert [item['usage']['prompt_tokens'] for item in attempts] == [10, 10]
     assert len(server['requests']) == 2
     from demiflow.execution.journal.run_journal import RunJournal

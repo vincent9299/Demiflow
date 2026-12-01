@@ -144,6 +144,27 @@ def bind_operator_bindings(service, bindings):
         service._request_budget_workspace = None
 
 
+def binding_retained_bytes(service):
+    """Bound only original neutral declaration/index storage owned by 15.
+
+    The domain supplies its own closed byte bound. This owner never inspects a
+    bound method, closure or domain implementation to infer memory ownership.
+    """
+    from dataclasses import fields
+    from demiflow.execution.contracts.control_memory import owned_control_memory
+    declarations = getattr(service, '_operator_history_declarations', {})
+    history_values = tuple((key, tuple(getattr(item, field.name) for field in fields(item)))
+                           for key, item in declarations.items())
+    own = (service._request_budget_scope, service._request_budget_declarations,
+           history_values, getattr(service, '_operator_fact_slots', frozenset()),
+           getattr(service, '_operator_fact_namespaces', frozenset()))
+    # Per-history map slots, wrapper, lock and path reservation indexes remain
+    # bounded by the original sealed declarations, even before first lookup.
+    size = 2048 + 2048 * len(declarations) + owned_control_memory(own, maximum=2**63 - 1)
+    binding = getattr(service, '_operator_bindings', None)
+    return size + (binding.retained_bytes if binding is not None else 0)
+
+
 def close_operator_bindings(service, *, deadline):
     """Keep the original owner alive until service work and real writers exit."""
     import time

@@ -82,7 +82,7 @@ def test_invalid_retry_policy(value):
 def test_retry_requires_explicit_durable_budget_before_any_http(retry_server,tmp_path):
     cfg=options(tmp_path/'calls.sqlite');cfg['sqlite_journal'].pop('max_requests')
     with pytest.raises(ValueError,match='finite nonnegative'):
-        prompt(DataAPI().from_items([{'item':'a'}]),options=cfg).run_stream()
+        prompt(DataAPI().from_items([{'item':'a'}]),options=cfg).run()
     assert not retry_server['requests']
 
 
@@ -139,7 +139,10 @@ def test_declared_retries_succeed_keep_every_attempt_and_replay_without_requests
     def run(api):
         return prompt(api.from_items([{'item':'a'},{'item':'b'}]),options=options(path),
                       concurrency=1,call_output='call',max_requests=4).take_all(max_rows=1_000_000, max_bytes=1024**3)
-    rows=run(ctx)
+    from demiflow.execution.pipeline.run_context import RunContext
+    with RunContext.start(tmp_path/'first-run') as original:
+        rows=run(ctx)
+        assert original.journal.budget_consumed('requests')==4
     assert [r['answer'] for r in rows]==['ok','ok']
     attempts=rows[0]['call']['attempts']
     assert [a['http_status'] for a in attempts]==[401,401,200]
@@ -149,10 +152,9 @@ def test_declared_retries_succeed_keep_every_attempt_and_replay_without_requests
     assert all(r['num_retries']==0 and r['fallbacks']==[] for r in retry_server['requests'])
     totals=journal_totals(path)
     assert (totals['requests'],totals['responses'],totals['http_errors'],totals['http_successes'])==(4,4,2,2)
-    usage=ctx.prompt_usage()
-    assert usage['provider_requests_started']==4 and usage['provider_requests_failed']==2
-    assert usage['provider_requests_completed']==2
-    again=run(DataAPI())
+    with RunContext.start(tmp_path/'second-run') as replay:
+        again=run(DataAPI())
+        assert replay.journal.budget_consumed('requests')==0
     assert len(retry_server['requests'])==4 and all(r['call']['reused'] for r in again)
 
 
@@ -162,5 +164,5 @@ def test_incomplete_stream_and_unlisted_http_status_are_never_retried(retry_serv
     assert rows[0]['error']['category']=='incomplete_response' and len(retry_server['requests'])==1
     retry_server['statuses']=[403]
     with pytest.raises(PromptResponseContractError,match='HTTP 403'):
-        prompt(DataAPI().from_items([{'item':'b'}]),options=options(tmp_path/'403.sqlite')).run_stream()
+        prompt(DataAPI().from_items([{'item':'b'}]),options=options(tmp_path/'403.sqlite')).run()
     assert len(retry_server['requests'])==2

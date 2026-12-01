@@ -8,8 +8,8 @@ from demiflow import data
 from demiflow.execution.pipeline.run_context import RunContext
 
 
-def collect_before_commit(dataset, directory, monkeypatch):
-    """Run actual workers, observe their actual rows, interrupt before native commit."""
+def _collect_at_cut(dataset, directory, monkeypatch, *, confirmed):
+    """Observe actual worker rows and interrupt at the selected original cut boundary."""
     from demiflow.execution.outputs.terminals import TerminalSubscription
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     from demiflow.execution.contracts.dataflow import thaw_record_value
@@ -30,8 +30,13 @@ def collect_before_commit(dataset, directory, monkeypatch):
             rows.append(thaw_record_value(record.inline))
         return records
 
-    def interrupted(*args, **kwargs):
-        raise BeforeCommit('test interruption before native commit')
+    commit = DataflowCheckpointCoordinator.commit
+    def interrupted(coordinator, image, *args, **kwargs):
+        if confirmed:
+            result = commit(coordinator, image, *args, **kwargs)
+            if not result.cut.final:
+                return result
+        raise BeforeCommit('test interruption at the selected original cut boundary')
 
     with pytest.raises(BeforeCommit):
         with RunContext.start(directory) as run, _local_execution():
@@ -41,8 +46,22 @@ def collect_before_commit(dataset, directory, monkeypatch):
                 fault.setattr(DataflowCheckpointCoordinator, 'commit', interrupted)
                 dataset.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert rows, 'the real worker must have produced a row before the injected interruption'
-    assert run.journal.execution_commits('action-1') == []
+    commits = run.journal.execution_commits('action-1')
+    if confirmed:
+        assert commits and commits[-1]['status'] == 'acked'
+    else:
+        assert commits == []
     return rows, reference
+
+
+def collect_before_commit(dataset, directory, monkeypatch):
+    """Observe live rows but leave no confirmed output, for refusal cases."""
+    return _collect_at_cut(dataset, directory, monkeypatch, confirmed=False)
+
+
+def collect_after_ack(dataset, directory, monkeypatch):
+    """Interrupt only after the real final ACK preserves output and call fields."""
+    return _collect_at_cut(dataset, directory, monkeypatch, confirmed=True)
 
 
 def resume_collect(dataset, reference):
