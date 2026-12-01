@@ -1277,15 +1277,18 @@ class Dataset:
         from ..embeddings.flow_contract import freeze_declaration
         actor._request_policy = execution['request_policy']
         freeze_declaration(actor)
+        # Callback slots can prepare bounded future batches while the single
+        # original actor's request gate still caps actual HTTP concurrency.
+        workers = concurrency + prefetch_batches
         declared = self.batch_map(actor.__call__, max_batch=batch_size,
-            concurrency=concurrency, queue_depth=queue_depth,
+            concurrency=workers, queue_depth=queue_depth,
             flush_interval=flush_interval, label=actor.label, node_concurrency=node_concurrency, concurrency_group=concurrency_group)
         operation = declared._plan.operations[-1]
         typed = EmbeddingMapOp(**vars(operation), model_contract=actor.model.contract(),
                                inputs=actor.inputs, output=output)
         validate_native_operation("embeddings",
             configuration={"model_contract": typed.model_contract, "inputs": dict(typed.inputs),
-                           "output": output, "max_batch": batch_size, "concurrency": concurrency,
+                           "output": output, "max_batch": batch_size, "concurrency": workers,
                            "queue_depth": queue_depth, "label": actor.label},
             bindings=dict(typed.inputs))
         return Dataset(self._source, self._plan.append(typed), self._executor,
