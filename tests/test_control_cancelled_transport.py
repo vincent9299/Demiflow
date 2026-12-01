@@ -14,10 +14,12 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.exchange.dataflow_transport import PeerBuffers, read_peer
 from demiflow.execution.hosts.transport_control import retire_readers
 from demiflow.execution.hosts.transport_identity import observed_transport_facts
+from demiflow.resources.capacity import LocalCapacityPool
 from demiflow.resources.contracts import ResourceError
+from demiflow.resources.process_observation import visibility
 from demiflow.resources.process_unit import process_identity
 from test_d11_transports import bounds, record
-from test_transport_capacity import make_pool, release_evidence
+from test_transport_capacity import release_evidence
 from test_transport_host_retention import endpoint
 
 
@@ -58,7 +60,11 @@ def _reader(connection, bounds, producer):
 
 
 def test_cancelled_producer_closes_local_fd_but_original_pair_holds_remote_capacity(tmp_path, bounds):
-    pool, physical = make_pool(tmp_path)
+    pool = LocalCapacityPool(tmp_path, capacity={'cpu_millis': 10000, 'memory_bytes': 1 << 20})
+    physical = {**process_identity(os.getpid()), 'unit': 'producer-test-unit'}
+    pool.reserve('producer', 'a' * 64, {'cpu_millis': 1, 'memory_bytes': 1024}, 1000,
+                 origin={'owner': process_identity(os.getpid()), **visibility()})
+    pool.bind_identity('producer', physical)
     host = endpoint(pool)
     host._assignment = SimpleNamespace(attempt=1)
     producer = PeerBuffers(bounds=bounds, endpoint=host._transport_endpoint, shared_min_bytes=1)
@@ -70,6 +76,9 @@ def test_cancelled_producer_closes_local_fd_but_original_pair_holds_remote_capac
     try:
         assert parent.poll(5)
         receiver = parent.recv()
+        pool.reserve('reader', 'b' * 64, {'cpu_millis': 1, 'memory_bytes': 1024}, 1000,
+                     origin={'owner': process_identity(os.getpid()), **visibility()})
+        pool.bind_identity('reader', {**process_identity(process.pid), 'unit': 'reader-test-unit'})
         producer.bind_peer(receiver, shared_allowed=True)
         pool.bind_transport_reader('producer', receiver, deadline=time.monotonic() + 2)
         remote = SimpleNamespace(_transport_endpoint=receiver)
