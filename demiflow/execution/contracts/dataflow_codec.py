@@ -40,7 +40,7 @@ from demiflow.resources.contracts import ResourceProfile, ResourceError
 
 from .dataflow import thaw_json as _thaw_json, AggregateState, ArtifactCommand, ArtifactRef, ArtifactReply, Bounds, CapabilityReport, CompletedControl, ControlReply, CreditLease, CutContribution, CutRequest, DataLocation, DataflowGraph, FitJobNode, FitJobStage, ValueEdge, DomainProof, EffectCommand, EffectReply, ExchangeSpec, ExecutionStatus, FiniteScope, GraphEdge, GraphNode, HistoricalBinding, HostDescriptor, InputPort, KernelSpec, NativeJournalCommand, NativeJournalReply, NodeObservation, OperatorDefinition, PhysicalDataflow, ProducerCompletion, ReadyWork, Record, BlockPartition, RecoveryImage, ResidencyPlan, RoutedRecord, RuntimePolicy, ScheduleChoice, SealedExecution, SourceCursor, SourceDefinition, SourcePoll, SourceSnapshot, SourceSplit, StageSpec, TerminalDefinition, TerminalResult, WorkerAssignment, WorkerEvent, WorkerLease, WorkerStep, _artifact_key
 from .dataflow import JOURNAL_EVENT_KINDS, NATIVE_JOURNAL_OPERATIONS, WORKER_PROVIDERS, PartitionWork, RECOVERY_IMAGE_SCHEMA, WorkCompletion, canonical_recovery_roots
-from .dataflow import RunResult, _validate_result_write_receipts, WorkChunk, ChunkFrontier, ChunkPolicy
+from .dataflow import RunResult, _validate_result_write_receipts, WorkChunk, ChunkFrontier, ChunkPolicy, DrainedDomainOutput
 from .recovery_contract import RunRef
 from .dataflow_errors import DATAFLOW_ERROR_CODES, DataflowError
 from .dataflow_kinds import REQUEST_SHARE_EVENTS, EXECUTION_SHARE_EVENTS
@@ -156,6 +156,14 @@ from .distribution import SCHEMA as DISTRIBUTION_SCHEMA, KINDS as DISTRIBUTION_K
 
 
 _WIRE_TYPES = {
+    'DrainedDomainOutput': (DrainedDomainOutput, (
+        ('schema', ('lit', 'demiflow.drained_domain_output.v1')),
+        ('cut_id', _I), ('domain_id', _S), ('sink_id', _I),
+        ('start_cursors', ('dtomap', 'SourceCursor')),
+        ('end_cursors', ('dtomap', 'SourceCursor')), ('data_ref', _R),
+        ('row_count', _i()), ('encoded_bytes', _i()),
+        ('completion', _e({'prefix', 'source_exhausted', 'terminal_satisfied'})),
+    )),
     'Distribution': (Distribution, (
         ('schema', ('lit', DISTRIBUTION_SCHEMA)), ('kind', _e(DISTRIBUTION_KINDS)),
         ('partitions', _STRS), ('keys', ('texts', 256)), ('key_encoding_version', _ot()),
@@ -793,7 +801,7 @@ def _frame_schema(type_name, payload):
             or type_name == 'DomainProof' and any(key in payload for key in (
                 'online_reclamation', 'reclamation_protocol', 'root_identity', 'capability_digest'))):
         return 'demiflow.runtime_wire.v6'
-    if type_name in ('WorkChunk', 'ChunkFrontier', 'ChunkPolicy'):
+    if type_name in ('WorkChunk', 'ChunkFrontier', 'ChunkPolicy', 'DrainedDomainOutput'):
         return 'demiflow.runtime_wire.v6'
     if type_name in ('PartitionWork', 'WorkCompletion') and payload.get('chunk') is not None:
         return 'demiflow.runtime_wire.v6'
@@ -862,7 +870,7 @@ def _validate_payload(payload, type_name, *, wire_schema=None):
     cross = _CROSS_VALIDATORS.get(type_name)
     if cross is not None:
         cross(payload)
-    if (type_name in ('WorkChunk', 'ChunkFrontier', 'ChunkPolicy', 'WorkCompletion', 'PhysicalDataflow', 'HostDescriptor', 'ExchangeSpec')
+    if (type_name in ('WorkChunk', 'ChunkFrontier', 'ChunkPolicy', 'WorkCompletion', 'PhysicalDataflow', 'HostDescriptor', 'ExchangeSpec', 'DrainedDomainOutput')
             or type_name == 'PartitionWork' and payload.get('chunk') is not None):
         _construct_payload(payload, type_name)
 

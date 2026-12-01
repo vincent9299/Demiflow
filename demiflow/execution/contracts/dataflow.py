@@ -1192,6 +1192,53 @@ def _chunk_material(value, label):
 
 
 @dataclass(frozen=True)
+class DrainedDomainOutput:
+    """A cut's accepted output and original source range; never commit authority."""
+    schema: Literal['demiflow.drained_domain_output.v1']
+    cut_id: str
+    domain_id: str
+    sink_id: str
+    start_cursors: Mapping[str, SourceCursor]
+    end_cursors: Mapping[str, SourceCursor]
+    data_ref: ArtifactRef
+    row_count: int
+    encoded_bytes: int
+    completion: Literal['prefix', 'source_exhausted', 'terminal_satisfied']
+
+    def __post_init__(self):
+        if self.schema != 'demiflow.drained_domain_output.v1':
+            raise _err('Unsupported DrainedDomainOutput schema')
+        _ident(self.cut_id, 'DrainedDomainOutput.cut_id')
+        _sha256(self.domain_id, 'DrainedDomainOutput.domain_id')
+        _ident(self.sink_id, 'DrainedDomainOutput.sink_id')
+        _ref(self.data_ref, 'DrainedDomainOutput.data_ref')
+        for name in ('row_count', 'encoded_bytes'):
+            _chunk_int(getattr(self, name), 'DrainedDomainOutput.' + name)
+        _enum(self.completion, 'DrainedDomainOutput.completion',
+              {'prefix', 'source_exhausted', 'terminal_satisfied'})
+        for name in ('start_cursors', 'end_cursors'):
+            values = getattr(self, name)
+            if not isinstance(values, Mapping) or not values:
+                raise _err('DrainedDomainOutput requires an ordered source cursor mapping')
+            detached = {}
+            for source, cursor in values.items():
+                _sha256(source, 'DrainedDomainOutput source')
+                _is_cursor(cursor, 'DrainedDomainOutput cursor')
+                _chunk_int(cursor.next_sequence, 'DrainedDomainOutput cursor next_sequence')
+                detached[source] = cursor
+            object.__setattr__(self, name, MappingProxyType(detached))
+        if tuple(self.start_cursors) != tuple(self.end_cursors):
+            raise _err('DrainedDomainOutput requires the same ordered source members')
+        for source, start in self.start_cursors.items():
+            end = self.end_cursors[source]
+            if (start.split_id != end.split_id or start.next_sequence > end.next_sequence
+                    or start.end_of_input and start != end):
+                raise _err('DrainedDomainOutput requires an original forward cursor range')
+        # Filtering/expansion and an authorized early stop can all make output
+        # cardinality differ from source progress. 03/13 verify the real range.
+
+
+@dataclass(frozen=True)
 class WorkChunk:
     """One persisted source range, independent of any stage's output count.
 

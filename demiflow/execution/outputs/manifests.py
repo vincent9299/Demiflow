@@ -1,0 +1,190 @@
+"""Closed output metadata owned by 12; identities do not grant commit authority.
+
+New work, cumulative output and delta output have distinct v4 shapes. The
+historical v3 reader remains separate. Bodies stay in the original segment
+trees; these contracts contain only bounded references and range coordinates.
+"""
+from dataclasses import asdict
+
+from demiflow.execution.contracts.dataflow import ArtifactRef, BlockPartition, PartitionWork, _ident, _sha256
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+
+WORK_SCHEMA = 'demiflow.dataflow_sink_manifest.v4'
+COMBINED_SCHEMA = 'demiflow.dataflow_sink_combined.v4'
+PUBLICATION_SCHEMA = 'demiflow.dataflow_sink_publication.v4'
+MANIFEST_MEDIA = 'application/x-demiflow-sink-manifest-v4'
+PUBLICATION_MEDIA = 'application/x-demiflow-sink-publication-v4'
+
+_WORK_FIELDS = {'schema', 'action_id', 'sink_id', 'work_id', 'stage_id', 'partition_id',
+                'chunk', 'rows', 'bytes', 'columns', 'schema_ref', 'non_mapping_values', 'partitions'}
+_COMBINED_FIELDS = {'schema', 'kind', 'action_id', 'sink_id', 'partitions', 'total_rows',
+                    'total_bytes', 'columns', 'schema_ref', 'non_mapping_values', 'delta_ref', 'final'}
+_PART_FIELDS = {'partition_id', 'rows', 'bytes', 'data_ref', 'block_partition'}
+
+
+def _fail(message):
+    raise DataflowError('INVALID_CONTRACT', message)
+
+
+def _fields(value, expected):
+    if type(value) is not dict or set(value) != expected:
+        _fail('Output manifest fields are not closed')
+
+
+def _count(value):
+    if type(value) is not int or not 0 <= value < 2**63:
+        _fail('Output count must be a nonnegative int63')
+
+
+def _ref(value):
+    if type(value) is not dict or set(value) != {'store_id', 'key', 'digest', 'size_bytes', 'media_type'}:
+        _fail('Output root requires an exact ArtifactRef')
+    return ArtifactRef(**value)
+
+
+def _bounded(value, bounds):
+    from demiflow.execution.contracts.record_codec import _json_shape
+    from demiflow.execution.contracts.recovery_contract import document
+    _json_shape(value, bounds.max_control_bytes)
+    document(value, bounds.max_control_bytes)
+
+
+def chunk_coordinates(chunk):
+    if chunk is None:
+        return None
+    return {key: getattr(chunk, key) for key in ('domain_id', 'split_ordinal', 'chunk_ordinal')}
+
+
+def _chunk(value):
+    if value is None:
+        return
+    _fields(value, {'domain_id', 'split_ordinal', 'chunk_ordinal'})
+    _sha256(value['domain_id'], 'output domain')
+    _count(value['split_ordinal'])
+    _count(value['chunk_ordinal'])
+
+
+def _format(value):
+    columns = value['columns']
+    if columns is not None and (type(columns) is not list or any(type(name) is not str for name in columns)
+                                or len(set(columns)) != len(columns)):
+        _fail('Output columns must be distinct strings')
+    if type(value['non_mapping_values']) is not bool:
+        _fail('Output row format must be an explicit boolean')
+    if value['schema_ref'] is not None:
+        from demiflow.execution.contracts.record_schema import SCHEMA_MEDIA_TYPE
+        if _ref(value['schema_ref']).media_type != SCHEMA_MEDIA_TYPE:
+            _fail('Output schema requires its actual schema reference')
+    if value['non_mapping_values'] and (columns is not None or value['schema_ref'] is not None):
+        _fail('Non-mapping output cannot claim an Arrow row schema')
+
+
+def _parts(value, *, bounds, combined):
+    parts = value['partitions']
+    if type(parts) is not list or not 1 <= len(parts) <= bounds.max_partitions:
+        _fail('Output partitions exceed their original logical partition bound')
+    seen = set()
+    for part in parts:
+        _fields(part, _PART_FIELDS | ({'frontier'} if combined else set()))
+        _ident(part['partition_id'], 'output logical partition')
+        if part['partition_id'] in seen:
+            _fail('Output logical partition is duplicated')
+        seen.add(part['partition_id'])
+        _count(part['rows'])
+        _count(part['bytes'])
+        _ref(part['data_ref'])
+        if part['block_partition'] is not None:
+            _fields(part['block_partition'], {'occurrence_id', 'index', 'count'})
+            tag = BlockPartition(**part['block_partition'])
+            if tag.count > bounds.max_partitions:
+                _fail('Output block layout exceeds its sealed partition bound')
+        if combined:
+            frontier = part['frontier']
+            _fields(frontier, {'work_id', 'stage_id', 'chunk'})
+            _sha256(frontier['work_id'], 'output work')
+            _ident(frontier['stage_id'], 'output stage')
+            _chunk(frontier['chunk'])
+    names = ('total_rows', 'total_bytes') if combined else ('rows', 'bytes')
+    for name, part_name in zip(names, ('rows', 'bytes')):
+        _count(value[name])
+        if sum(part[part_name] for part in parts) != value[name]:
+            _fail('Output partition totals differ from their manifest')
+    if value[names[0]] > bounds.max_output_rows:
+        raise DataflowError('BUDGET_EXCEEDED', 'Output manifest exceeds the original output row bound')
+
+
+def validate_work_manifest(value, *, action_id, sink_id, expected_work, bounds):
+    """Verify the exact authenticated work passed by 03/13, without reading a body."""
+    _fields(value, _WORK_FIELDS)
+    _ident(action_id, 'output action')
+    _ident(sink_id, 'output sink')
+    if type(expected_work) is not PartitionWork:
+        _fail('Output validation requires the original typed work')
+    # 03/13 authenticated this work against the sealed action and revision.
+    # This layer compares that identity verbatim and does not mint a work ID.
+    expected = dict(schema=WORK_SCHEMA, action_id=action_id, sink_id=sink_id,
+        work_id=expected_work.work_id, stage_id=expected_work.stage_id,
+        partition_id=expected_work.partition_id, chunk=chunk_coordinates(expected_work.chunk))
+    if any(value[key] != item for key, item in expected.items()):
+        raise DataflowError('FENCED', 'Output manifest differs from its authenticated original work')
+    _chunk(value['chunk'])
+    _format(value)
+    _parts(value, bounds=bounds, combined=False)
+    _bounded(value, bounds)
+    return value
+
+
+def build_work_manifest(*, action_id, sink_id, work, partitions, columns, schema_ref,
+                        non_mapping_values, bounds):
+    """Freeze the original worker's terminal descriptors into the sole v4 shape."""
+    if type(work) is not PartitionWork or type(partitions) is not list or not 1 <= len(partitions) <= bounds.max_partitions:
+        _fail('Output construction requires typed work and bounded partitions')
+    parts = []
+    for part in partitions:
+        if (type(part) is not dict or not (_PART_FIELDS - {'block_partition'}) <= set(part)
+                or set(part) - _PART_FIELDS):
+            _fail('Terminal writer returned an invalid partition')
+        _count(part['rows'])
+        _count(part['bytes'])
+        parts.append({**part, 'block_partition': part.get('block_partition')})
+    if schema_ref is not None and type(schema_ref) is not ArtifactRef:
+        _fail('Terminal schema must be its original ArtifactRef')
+    value = dict(schema=WORK_SCHEMA, action_id=action_id, sink_id=sink_id,
+        work_id=work.work_id, stage_id=work.stage_id, partition_id=work.partition_id,
+        chunk=chunk_coordinates(work.chunk), rows=sum(part['rows'] for part in parts),
+        bytes=sum(part['bytes'] for part in parts), columns=columns,
+        schema_ref=asdict(schema_ref) if schema_ref is not None else None,
+        non_mapping_values=non_mapping_values, partitions=parts)
+    return validate_work_manifest(value, action_id=action_id, sink_id=sink_id, expected_work=work, bounds=bounds)
+
+
+def validate_combined_manifest(value, *, action_id, sink_id, bounds, kind=None):
+    _fields(value, _COMBINED_FIELDS)
+    if (value['schema'] != COMBINED_SCHEMA or value['kind'] not in {'cumulative', 'delta'}
+            or kind is not None and value['kind'] != kind
+            or value['action_id'] != action_id or value['sink_id'] != sink_id):
+        raise DataflowError('FENCED', 'Combined output differs from its original action, sink or scope')
+    _ident(action_id, 'output action')
+    _ident(sink_id, 'output sink')
+    if type(value['final']) is not bool:
+        _fail('Combined output final must be a boolean')
+    if value['kind'] == 'delta':
+        if value['delta_ref'] is not None or value['final']:
+            _fail('Delta output cannot link another delta or claim final publication')
+    elif value['delta_ref'] is None or _ref(value['delta_ref']).media_type != MANIFEST_MEDIA:
+        _fail('Cumulative output requires its actual delta manifest')
+    _format(value)
+    _parts(value, bounds=bounds, combined=True)
+    _bounded(value, bounds)
+    return value
+
+
+def validate_publication(value, *, action_id, sink_id, bounds):
+    _fields(value, {'schema', 'sink_id', 'commit_id', 'manifest'})
+    if value['schema'] != PUBLICATION_SCHEMA or value['sink_id'] != sink_id:
+        raise DataflowError('FENCED', 'Output wrapper differs from its original sink')
+    _ident(value['commit_id'], 'output commit')
+    validate_combined_manifest(value['manifest'], action_id=action_id, sink_id=sink_id,
+                               bounds=bounds, kind='cumulative')
+    _bounded(value, bounds)
+    return value
