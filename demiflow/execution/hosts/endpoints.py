@@ -162,6 +162,11 @@ class _EndpointBase:
     def _transport_rpc(self, command, *, deadline):
         raise NotImplementedError('the actual host control transport must acknowledge installation')
 
+    def _transport_exit_observation(self, *, deadline):
+        # Threads and actor shells need their own actual close receipt. An
+        # allocation's desired state or lost connection never proves an exit.
+        return None
+
     def _transport_birth(self, *, deadline):
         from demiflow.execution.hosts.transport_identity import observed_transport_facts
         pool = getattr(self._provider, 'pool', None)
@@ -756,6 +761,16 @@ class LocalHostEndpoint(_EndpointBase):
         self._sock = None
         self._argv = (sys.executable, "-B", "-m", 'demiflow.execution.hosts.worker_bootstrap')
 
+    def _transport_exit_observation(self, *, deadline):
+        if time.monotonic() >= deadline:
+            raise DataflowError('DEADLINE_EXCEEDED', 'Transport exit observation deadline expired')
+        # The original unit checks both the exact process birth and inherited
+        # unit lock. This observes no future producer access; capacity release
+        # still needs every reader's drain and the provider's own exit proof.
+        found = self._provider.unit.inspect(self._scope_id, self._allocation_id,
+            process=self._provider._spawned.get(self._allocation_id))
+        return {**found, 'physical_identity': found['identity'], 'worker_boot_id': self._boot_id}
+
     def _open_process_control(self):
         from demiflow.execution.hosts.worker_bootstrap import ControlFrameReader
 
@@ -934,6 +949,10 @@ class LocalHostEndpoint(_EndpointBase):
 
 class NativeHostEndpoint(LocalHostEndpoint):
     """Use the same process Worker through an authenticated host session."""
+
+    def _transport_exit_observation(self, *, deadline):
+        prepared, session = self._provider._allocation(self._allocation_id)
+        return session.inspect(prepared.scope_id, self._allocation_id, deadline=deadline)
 
     def _retain_transport_reader(self, reader, *, reader_scope_id, deadline):
         prepared, session = self._provider._allocation(self._allocation_id)

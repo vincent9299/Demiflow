@@ -23,6 +23,17 @@ def _command(endpoint, kind, *, deadline, **fields):
     operation = identity(['host-transport-v1', original.identity, kind, fields])
     if kind == 'retire_transport_peer' and getattr(endpoint, '_transport_close_receipt', None) is not None:
         return True, identity([operation, endpoint._transport_close_receipt])
+    if kind == 'retire_transport_peer':
+        found = endpoint._transport_exit_observation(deadline=deadline)
+        if found is not None and found.get('phase') == 'TERMINATED' and found.get('observation') == 'FRESH':
+            from demiflow.resources.process_observation import transport_process_identity
+            birth, _ = transport_process_identity(original.process_key)
+            physical = found.get('physical_identity')
+            if (type(physical) is not dict or found.get('worker_boot_id') != original.boot_id
+                    or any(physical.get(key) != value for key, value in birth.items())
+                    or not found.get('evidence_ref')):
+                raise DataflowError('FENCED', 'Transport exit differs from its original physical birth')
+            return True, identity([operation, 'original-unit-exited', physical, found['evidence_ref']])
     command = {'kind': kind, 'operation_id': operation, **fields}
     if kind != 'retire_transport_peer':
         command['deadline_ms'] = _remaining(deadline)

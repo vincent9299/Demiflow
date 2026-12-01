@@ -117,3 +117,50 @@ def test_observation_binds_exact_process_birth_and_does_not_accept_pid_reuse():
         validate_observed_transport_facts(facts, physical={**physical, 'start': '0'})
     with pytest.raises(DataflowError, match='original birth'):
         observed_transport_facts({**physical, 'start': '0'})
+
+
+def test_killed_producer_still_requires_real_reader_drain(tmp_path):
+    from demiflow.execution.hosts.endpoints import LocalHostEndpoint
+    from demiflow.resources.capacity import LocalCapacityPool
+    from demiflow.resources.process_unit import ManagedProcessUnit
+    from demiflow.resources.process_observation import visibility
+    unit = ManagedProcessUnit(tmp_path / 'units')
+    spawned = unit.spawn('scope', 'producer', 'a' * 64,
+        (sys.executable, '-B', '-c', 'import time; time.sleep(30)'))
+    process, physical = spawned['process'], spawned['identity']
+    pool = LocalCapacityPool(tmp_path / 'capacity', capacity={'cpu_millis': 10000, 'memory_bytes': 1 << 20})
+    try:
+        pool.reserve('producer', 'a' * 64, {'cpu_millis': 1, 'memory_bytes': 1024}, 1000,
+                     origin={'owner': process_identity(os.getpid()), **visibility()})
+        pool.bind_identity('producer', physical)
+        producer = endpoint(pool, pid=process.pid)
+        producer._boot_id = 'producer-boot'
+        producer._provider = SimpleNamespace(pool=pool, unit=unit, _spawned={'producer': process})
+        producer._transport_exit_observation = LocalHostEndpoint._transport_exit_observation.__get__(producer)
+        reader = TransportEndpoint(None, 'controller', 'controller-boot', 'local',
+                                   **observed_transport_facts(process_identity(os.getpid())))
+        control = Controller()
+        control.closed = False
+        pool.bind_transport_reader('producer', reader, deadline=time.monotonic() + 2)
+        producer._transport_readers[reader.identity] = dict(reader=reader, reader_endpoint=None,
+            reader_peer=control, physical=physical, shared_allowed=True, closed=False)
+        producer._transport_command = lambda *args, **kwargs: False
+        assert not retire_readers(producer, deadline_ms=1000)
+        process.kill()
+        process.wait(timeout=3)
+        producer._transport_command = lambda *args, **kwargs: pytest.fail('Dead shell cannot supply an ACK')
+        assert not retire_readers(producer, deadline_ms=1000)
+        with pytest.raises(ResourceError, match='possible live reader'):
+            pool.release('producer', release_evidence(physical))
+        original = producer._transport_endpoint
+        producer._transport_endpoint = replace(original, boot_id='other-boot')
+        with pytest.raises(DataflowError, match='physical birth'):
+            retire_readers(producer, deadline_ms=1000)
+        producer._transport_endpoint = original
+        control.closed = True
+        assert retire_readers(producer, deadline_ms=1000)
+        proof = unit.stop('scope', 'producer', terminate_deadline_ms=100, process=process)
+        pool.release('producer', proof)
+        assert pool.snapshot()['charged']['memory_bytes'] == 0
+    finally:
+        unit.stop('scope', 'producer', terminate_deadline_ms=1000, process=process)
