@@ -62,7 +62,8 @@ def test_real_compiler_seal_roundtrip(tmp_path):
         assert physical.plan_id == compute_physical_digest(physical)
         assert len(graph.nodes) == 3
         assert len(sealed.programs) == 2  # source + map; terminal is a platform implementation
-        assert ex._acquisition is None
+        assert not ex._started and not ex._scope_open
+        assert ex._active_worker_allocations == set() and not ex._endpoints
 
 
 def test_two_sources_bound_to_their_graph_occurrences(tmp_path):
@@ -569,8 +570,12 @@ def test_explicit_worker_grant_includes_exact_private_load_buffer(tmp_path):
     from demiflow.execution.contracts.dataflow_errors import DataflowError
 
     def task(grant):
-        return data.from_items([{'k': 1}]).map(CountingTask, backend_options={
-            'ray': {'worker_resources': {'memory_bytes': grant}}})
+        from demiflow.data.plan import CallableSpec, LogicalPlan, MapOp
+        from demiflow.data.native_options import parse_native_options
+        dataset = data.from_items([{'k': 1}])
+        operation = MapOp(CallableSpec.create(CountingTask), parse_native_options(
+            {'ray': {'worker_resources': {'memory_bytes': grant}}}, family='row_transform'))
+        return dataset._replace_plan(dataset._source, LogicalPlan((operation,)))
 
     def measured(ex):
         node = next(n for n in ex._graph.nodes if n.kind == 'transform')

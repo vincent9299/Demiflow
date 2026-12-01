@@ -558,18 +558,18 @@ def test_d008(env):
     assert isinstance(adapter, Datasink)
     for method in ("prepare", "commit", "inspect", "abort"):
         assert getattr(type(adapter), method) is not getattr(Datasink, method)
-    # a real durable custom sink is preserved as-is
+    # The current graph WriteOp owns write selection; no retired action kind.
+    from demiflow import data
+    from demiflow.planning.dataflow_compile import compile_kernel_spec
     durable = _DurableSink()
-    from demiflow.execution.contracts.dataflow import ActionRequest
-    from demiflow.data.plan import LogicalPlan
-    from demiflow.data.sources import ItemsSource
-    request = ActionRequest('write_datasink', ItemsSource(()), LogicalPlan(), {},
-                            durable, (), 'local', env.action)
-    spec = make_kernel(kind='write_datasink')
-    assert sinks.make_native_terminal_sink(spec, request=request, services=services).native is durable
-    # The same native entry rejects a legacy write-only sink before prepare.
-    _code_error(lambda: sinks.make_native_terminal_sink(spec,
-        request=replace(request, sink=_LegacyWriteSink()), services=services), 'INVALID_CONTRACT')
+    operation = data.from_items([]).write(durable, mode='write')._plan.operations[-1]
+    spec = compile_kernel_spec(operation, program_ref=None, bounds=physical.bounds)
+    assert spec.kind == 'WriteOp' and spec.effect == 'committing'
+    options = {'mode': 'write', 'commit_scope': 'whole'}
+    assert sinks.resolve_native_target(env.action, durable, write_options=options) is durable
+    assert sinks.describe_target(durable, **options)['durable_prepare']
+    _code_error(lambda: sinks.resolve_native_target(env.action, _LegacyWriteSink(),
+        write_options=options), 'INVALID_CONTRACT')
     # legacy write callback cannot impersonate a recoverable sink
     _code_error(lambda: sinks.make_sink_adapter(make_kernel(configuration={"sink": _LegacyWriteSink()}),
                                                 services=services), "INVALID_CONTRACT")
@@ -646,13 +646,29 @@ def _double(row):
     return {"x": row["x"] * 2}
 
 
-def _stage_graph(action, graph, store):
-    declarations = tuple(ProgramDeclaration(occurrence_id=n.occurrence_id,
-                                            callable_spec=CallableSpec.create(_double),
-                                            source_spec=None, action_program=None, code_identity={})
-                         for n in graph.nodes)
-    compiled = CompiledDataflow(graph=graph, declarations=declarations)
-    return seal.stage_dataflow_programs(compiled, action=action, store=store, bounds=make_bounds())
+def _fixture_rows():
+    yield {'x': 1}
+
+
+def compile_programs(action, *, specs=None, bounds=None, batch_rows=None):
+    from demiflow import data
+    from demiflow.data.plan import MapOp, LogicalPlan
+    from demiflow.execution.contracts.dataflow import ActionRequest, ActionExecutionInputs
+    from demiflow.planning.dataflow_compile import lower_action
+    bounds = make_bounds() if bounds is None else bounds
+    specs = (CallableSpec.create(_double),) if specs is None else tuple(specs)
+    # Current typed task operators go through the real compiler's owner facts;
+    # this unit intentionally tests private task programs, not streaming map.
+    source = data.from_iter(_fixture_rows)._source
+    request = ActionRequest('take', source, LogicalPlan(tuple(MapOp(spec) for spec in specs)),
+        {'limit': 1}, None, (), 'local', action, ActionExecutionInputs(batch_rows=batch_rows))
+    return lower_action(request, bounds=bounds)
+
+
+def _stage_graph(action, compiled, store, *, bounds=None):
+    assert isinstance(compiled, CompiledDataflow)
+    return seal.stage_dataflow_programs(compiled, action=action, store=store,
+                                       bounds=make_bounds() if bounds is None else bounds)
 
 
 def _program_manifest(store, ref, bounds):
@@ -661,9 +677,10 @@ def _program_manifest(store, ref, bounds):
 
 # --- D012 -------------------------------------------------------------------
 def test_d012(env):
-    graph = make_graph()
+    compiled = compile_programs(env.action)
+    graph = compiled.graph
     physical = make_physical(ACTION, graph, env.store)
-    staged = _stage_graph(env.action, graph, env.store)
+    staged = _stage_graph(env.action, compiled, env.store)
     sealed = seal.seal_dataflow(env.action, staged, physical, store=env.store)
     assert isinstance(sealed, seal.SealedExecution)
     binding = env.run.journal.source_binding(ACTION + "-dataflow-sealed")
@@ -676,9 +693,10 @@ def test_d012(env):
     # a failed seal (missing program artifact) never writes the plan fact
     env.run.journal.bind_execution_action(env.run.fence, "action-fail", {"kind": "dataflow"})
     action2 = RunAction(env.run, "action-fail", {"kind": "dataflow"})
-    graph2 = make_graph("action-fail")
+    compiled2 = compile_programs(action2)
+    graph2 = compiled2.graph
     physical2 = make_physical("action-fail", graph2, env.store)
-    staged2 = _stage_graph(action2, graph2, env.store)
+    staged2 = _stage_graph(action2, compiled2, env.store)
     missing_ref = ArtifactRef(digest="0" * 64, size_bytes=1, store_id="test", key="0" * 64,
                               media_type=seal.PROGRAM_MEDIA)
     bad_graph = replace(staged2, nodes=(replace(staged2.nodes[0], program_ref=missing_ref),)
@@ -690,9 +708,10 @@ def test_d012(env):
 
 # --- D013 -------------------------------------------------------------------
 def test_d013(env):
-    graph = make_graph()
+    compiled = compile_programs(env.action)
+    graph = compiled.graph
     physical = make_physical(ACTION, graph, env.store)
-    staged = _stage_graph(env.action, graph, env.store)
+    staged = _stage_graph(env.action, compiled, env.store)
     sealed = seal.seal_dataflow(env.action, staged, physical, store=env.store)
     bounds = make_bounds()
     loaded_graph, loaded_physical, loaded_sealed = seal.load_dataflow(
@@ -708,11 +727,12 @@ def test_d013(env):
     _code_error(lambda: seal.load_dataflow(env.run_dir, ACTION, store=env.store, bounds=bounds),
                 "CORRUPT_ARTIFACT")
     # partial files (a program artifact removed) refused — fresh action, clean seal
-    graph3 = make_graph("action-partial")
-    physical3 = make_physical("action-partial", graph3, env.store)
-    staged3 = _stage_graph(env.action, graph3, env.store)
-    env.run.journal.bind_execution_action(env.run.fence, "action-partial", {"kind": "dataflow"})
-    action3 = RunAction(env.run, "action-partial", {"kind": "dataflow"})
+    env.run.journal.bind_execution_action(env.run.fence, 'action-partial', {'kind': 'dataflow'})
+    action3 = RunAction(env.run, 'action-partial', {'kind': 'dataflow'})
+    compiled3 = compile_programs(action3)
+    graph3 = compiled3.graph
+    physical3 = make_physical('action-partial', graph3, env.store)
+    staged3 = _stage_graph(action3, compiled3, env.store)
     sealed3 = seal.seal_dataflow(action3, staged3, physical3, store=env.store)
     env.store._path(sealed3.programs[0].key).unlink()
     _code_error(lambda: seal.load_dataflow(env.run_dir, "action-partial", store=env.store, bounds=bounds),
@@ -749,11 +769,16 @@ def test_d014(env):
 
 # --- D015 -------------------------------------------------------------------
 def test_d015(env):
-    graph = make_graph()
+    compiled = compile_programs(env.action)
+    graph = compiled.graph
     bounds = make_bounds()
-    staged = _stage_graph(env.action, graph, env.store)
+    staged = _stage_graph(env.action, compiled, env.store)
+    declared = {item.occurrence_id for item in compiled.declarations}
     for node in staged.nodes:
-        assert node.program_ref is not None and env.store.inspect(node.program_ref)
+        if node.occurrence_id in declared:
+            assert node.program_ref is not None and env.store.inspect(node.program_ref)
+        else:
+            assert node.kind == 'terminal' and node.program_ref is None
     # semantic identity is unchanged by staging (store path never enters identity)
     assert [n.semantic_id for n in staged.nodes] == [n.semantic_id for n in graph.nodes]
     assert staged.dag_id == graph.dag_id
@@ -773,29 +798,27 @@ def test_d015(env):
 @pytest.mark.parametrize("shared", [False, True])
 def test_program_size_is_independent_of_checkpoint_state(env, shared):
     bounds = replace(make_bounds(), max_state_bytes=9661)
-    graph = make_graph(kinds=("transform", "transform"))
-    members = [node.occurrence_id for node in graph.nodes]
-    if shared:
-        binding = {"owner": members[0], "members": members, "state_owner": members[-1]}
-        graph = replace(graph, nodes=tuple(replace(node, kernel=replace(node.kernel,
-            configuration={"shared_actor": binding})) for node in graph.nodes))
-
-    lookup = b"x" * (128 * 1024)
+    lookup = b'x' * (128 * 1024)
     def transform(row):
-        return {"value": lookup[row["index"]]}
-
-    spec = CallableSpec.create(transform)
-    compiled = CompiledDataflow(graph=graph, declarations=tuple(
-        ProgramDeclaration(occurrence_id=member, callable_spec=spec, source_spec=None,
-                           action_program=None, code_identity={}) for member in members))
-    staged = seal.stage_dataflow_programs(compiled, action=env.action, store=env.store, bounds=bounds)
+        return {'value': lookup[row['index']]}
+    class Lookup:
+        def __init__(self):
+            self.lookup = lookup
+        def __call__(self, row):
+            return {'value': self.lookup[row['index']]}
+    spec = CallableSpec.create(Lookup()) if shared else CallableSpec.create(transform)
+    compiled = compile_programs(env.action, specs=(spec, spec), bounds=bounds)
+    staged = _stage_graph(env.action, compiled, env.store, bounds=bounds)
+    nodes = [node for node in staged.nodes if node.kind == 'transform']
+    assert len(nodes) == 2
+    assert all(('shared_actor' in node.kernel.configuration) is shared for node in nodes)
     cache = {}
-    for node in staged.nodes:
+    for node in nodes:
         manifest = _program_manifest(env.store, node.program_ref, bounds)
-        assert manifest["payload_ref"]["size_bytes"] > bounds.max_state_bytes
-        program = seal.verify_dataflow_program(node.program_ref, expected_pin=manifest["code_identity"],
+        assert manifest['payload_ref']['size_bytes'] > bounds.max_state_bytes
+        program = seal.verify_dataflow_program(node.program_ref, expected_pin=manifest['code_identity'],
                                                store=env.store, bounds=bounds, shared_cache=cache)
-        assert program.value.instantiate()({"index": 100_000}) == {"value": ord("x")}
+        assert program.value.instantiate()({'index': 100_000}) == {'value': ord('x')}
     assert len(cache) == int(shared)
 
 
@@ -805,12 +828,6 @@ def test_private_task_loads_large_program_with_small_checkpoint(env, opaque):
     from demiflow.execution.kernels.operator import OperatorKernel
 
     bounds = replace(make_bounds(), max_state_bytes=9661)
-    graph = make_graph(kinds=("transform",))
-    original = graph.nodes[0]
-    key = original.occurrence_id
-    policy = spec("MapOp", {"program": key, "task_batch_rows": 2},
-                  state="adapter", inputs=[InputPort("input", "incremental")])
-    graph = replace(graph, nodes=(replace(original, kernel=policy),))
     lookup = "x" * (128 * 1024)
     count = [0]
 
@@ -828,10 +845,10 @@ def test_private_task_loads_large_program_with_small_checkpoint(env, opaque):
             return {"count": self.count, "size": self.size}
 
     declaration = CallableSpec.create(Lookup, fn_constructor_args=[lookup]) if opaque else CallableSpec.create(lookup_row)
-    compiled = CompiledDataflow(graph=graph, declarations=(ProgramDeclaration(
-        occurrence_id=key, callable_spec=declaration, source_spec=None,
-        action_program=None, code_identity={}),))
-    node, = seal.stage_dataflow_programs(compiled, action=env.action, store=env.store, bounds=bounds).nodes
+    compiled = compile_programs(env.action, specs=(declaration,), bounds=bounds, batch_rows=2)
+    staged = _stage_graph(env.action, compiled, env.store, bounds=bounds)
+    node, = (node for node in staged.nodes if node.kind == 'transform')
+    key = node.occurrence_id
     manifest = _program_manifest(env.store, node.program_ref, bounds)
     payload = artifact_reference_from_fields(manifest["payload_ref"])
     assert payload.size_bytes > bounds.max_state_bytes
@@ -846,7 +863,7 @@ def test_private_task_loads_large_program_with_small_checkpoint(env, opaque):
         if opaque:
             assert kernel._instance is None
         for i in range(3):
-            observed.extend(rows_of(kernel.push("input", rec({"i": i}, sequence=i))))
+            observed.extend(rows_of(kernel.push(node.kernel.inputs[0].name, rec({"i": i}, sequence=i))))
             assert len(kernel.snapshot()) <= bounds.max_state_bytes
     finally:
         kernel.close()
@@ -866,36 +883,40 @@ def test_private_task_loads_large_program_with_small_checkpoint(env, opaque):
         assert corrupted.value.__cause__ is not None
 
 
-def test_private_payload_reuses_sealed_buffer_at_tighter_live_windows(tmp_path):
+def test_private_payload_reuses_sealed_buffer_at_tighter_live_windows(tmp_path, monkeypatch):
     from demiflow.execution.storage.objects import RunArtifactStore
-    from types import SimpleNamespace
-    import hashlib
-
-    # Verify the reader that both local and Ray workers use. Shrinking the
-    # window after sealing must only change each individual readinto extent.
+    from test_runtime_v3_artifact_accounting import store_fixture
+    # Original store, object lease and read_into entry, with no fake file port.
     data = b'x' * ((1 << 20) + 7)
-    for size in (64 << 10, (1 << 20) + 7):
-        raw = data[:size]
-        digest = hashlib.sha256(raw).hexdigest()
-        (tmp_path / digest).write_bytes(raw)
-        ref = ArtifactRef(digest, size, "test", digest, seal.PAYLOAD_MEDIA)
-        for window in (2 << 20, 64 << 10, 32 << 10):
-            bounds = replace(make_bounds(), max_row_bytes=window)
-            store = SimpleNamespace(_bounds=bounds, _object_path=lambda ref: tmp_path / ref.digest)
-            destination = bytearray(size)
-            total = 0
-            for chunk in RunArtifactStore._read(store, ref, max_bytes=size, destination=destination):
-                assert chunk.obj is destination and len(chunk) <= window
-                total += len(chunk)
-            assert total == size and destination == raw
+    with store_fixture(tmp_path) as (_, store, port):
+        for size in (64 << 10, len(data)):
+            raw = data[:size]
+            ref = store.put(iter((raw,)), max_bytes=size, media_type=seal.PAYLOAD_MEDIA)
+            for window in (2 << 20, 64 << 10, 32 << 10):
+                bounds = replace(port._bounds, max_row_bytes=window)
+                view = RunArtifactStore(root=store.root, store_id=store.store_id, journal=None,
+                                        bounds=bounds, readonly=True)
+                destination, extents = bytearray(size), []
+                original = view._read
+                def observed(ref, **kwargs):
+                    for chunk in original(ref, **kwargs):
+                        assert chunk.obj is destination and len(chunk) <= window
+                        extents.append(len(chunk))
+                        yield chunk
+                monkeypatch.setattr(view, '_read', observed)
+                try:
+                    view.read_into(ref, destination)
+                    assert sum(extents) == size and destination == raw
+                finally:
+                    view.close()
 
 
 # --- D016 -------------------------------------------------------------------
 def test_d016(env):
-    graph = make_graph(kinds=("transform",))
+    compiled = compile_programs(env.action)
     bounds = make_bounds()
-    staged = _stage_graph(env.action, graph, env.store)
-    ref = staged.nodes[0].program_ref
+    staged = _stage_graph(env.action, compiled, env.store)
+    ref = next(node.program_ref for node in staged.nodes if node.kind == 'transform')
     manifest = _program_manifest(env.store, ref, bounds)
     pin = manifest["code_identity"]
     loaded = seal.verify_dataflow_program(ref, expected_pin=pin, store=env.store, bounds=bounds)

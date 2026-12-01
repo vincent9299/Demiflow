@@ -3,14 +3,15 @@
 The journal is real; the content-addressed store is the D lane's bounded unit
 fixture. Real workbench/browser coverage lives in execution_binding_browser.
 """
-from test_runtime_v3_d import ACTION, env, make_graph, make_physical, _stage_graph
+from test_runtime_v3_d import ACTION, env, compile_programs, make_physical, _stage_graph
 from demiflow.execution.seal import plan as seal
 
 
 def test_first_seal_time_is_epoch_ms_and_reseal_preserves_every_identity(env, monkeypatch):
-    graph = make_graph()
+    compiled = compile_programs(env.action)
+    graph = compiled.graph
     physical = make_physical(ACTION, graph, env.store)
-    staged = _stage_graph(env.action, graph, env.store)
+    staged = _stage_graph(env.action, compiled, env.store)
     instant_ns = 1_794_527_206_071_123_456
     monkeypatch.setattr(seal, 'time_ns', lambda: instant_ns, raising=False)
     first = seal.seal_dataflow(env.action, staged, physical, store=env.store)
@@ -28,9 +29,10 @@ def test_first_seal_time_is_epoch_ms_and_reseal_preserves_every_identity(env, mo
 
 
 def test_legacy_seal_without_time_is_not_backfilled_or_reidentified(env, monkeypatch):
-    graph = make_graph()
+    compiled = compile_programs(env.action)
+    graph = compiled.graph
     physical = make_physical(ACTION, graph, env.store)
-    staged = _stage_graph(env.action, graph, env.store)
+    staged = _stage_graph(env.action, compiled, env.store)
     bind = env.run.journal.bind_source
 
     def legacy_bind(fence, key, value):
