@@ -72,3 +72,22 @@ def test_probe_deadline_is_a_finite_original_bound(tmp_path):
             with pytest.raises(DataflowError, match='finite positive'):
                 local_reclamation_proof(execution._action, execution.services.hosts[0],
                     store=store, bounds=execution._bounds, deadline_ms=bad)
+
+
+def test_actual_optional_probe_timeout_preserves_real_whole_execution(tmp_path, monkeypatch):
+    from demiflow.execution.hosts import reclamation
+    from demiflow.execution.pipeline.run_context import RunContext
+    from demiflow.execution.pipeline.execution_config import ExecutionConfig
+    original, timed_out = reclamation.local_reclamation_proof, []
+    def short_original_deadline(*args, **kwargs):
+        try:
+            return original(*args, **dict(kwargs, deadline_ms=1))
+        except DataflowError as error:
+            assert error.code == 'DEADLINE_EXCEEDED'
+            timed_out.append(True)
+            raise
+    monkeypatch.setattr(reclamation, 'local_reclamation_proof', short_original_deadline)
+    with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(worker_mode='thread')) as run:
+        assert data.range(3).take_all(max_rows=3, max_bytes=65536) == [{'id': 0}, {'id': 1}, {'id': 2}]
+        assert run.journal.source_binding(identity(['artifact-reclamation-binding-v1', 'local'])) is None
+    assert timed_out == [True]

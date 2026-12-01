@@ -156,7 +156,11 @@ def driver_hosts(action: "RunAction", policy: RuntimePolicy, store: RunArtifactS
             except ExecutionBudgetExceeded:
                 binding = None  # Optional capability never borrows more than the original allowance.
             except DataflowError as error:
-                if error.code not in ('UNSUPPORTED_CAPABILITY', 'BUDGET_EXCEEDED'):
+                if error.code == 'DEADLINE_EXCEEDED':
+                    # An optional capability's shorter control deadline is not
+                    # the run's execution deadline. Preserve actual run stop.
+                    run.check_stop()
+                elif error.code not in ('UNSUPPORTED_CAPABILITY', 'BUDGET_EXCEEDED'):
                     raise
                 binding = None
             if binding is not None:
