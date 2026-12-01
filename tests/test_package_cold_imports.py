@@ -66,6 +66,12 @@ from demiflow import data
 contract=json.loads(pathlib.Path(sys.argv[2]).read_text())
 assert data.__all__==contract['all']
 assert set(contract['all']) <= set(dir(data))
+for name in ('require','add_lance_columns','ensure_lance_vector_index',
+             'local_execution','read_document_receipts'):
+    assert name not in data.__all__ and name not in dir(data),name
+    try:getattr(data,name)
+    except AttributeError:pass
+    else:raise AssertionError('retired facade returned: '+name)
 for name,(module,attribute) in contract['objects'].items():
     actual=getattr(importlib.import_module(module),attribute)
     assert getattr(data,name) is actual,(name,module)

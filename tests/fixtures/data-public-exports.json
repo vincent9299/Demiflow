@@ -1,10 +1,6 @@
 {
   "all": [
-    "require",
     "schema",
-    "add_lance_columns",
-    "ensure_lance_vector_index",
-    "local_execution",
     "from_items",
     "from_iter",
     "read_records",
@@ -21,7 +17,6 @@
     "read_sql",
     "read_datasource",
     "read_lance",
-    "read_document_receipts",
     "FitRef",
     "ModelSelection",
     "TrainingRecipe",
@@ -44,25 +39,9 @@
     "Sum"
   ],
   "objects": {
-    "require": [
-      "demiflow.data.guards",
-      "require"
-    ],
     "schema": [
       "demiflow.lance.schema",
       "schema"
-    ],
-    "add_lance_columns": [
-      "demiflow.lance",
-      "add_lance_columns"
-    ],
-    "ensure_lance_vector_index": [
-      "demiflow.lance",
-      "ensure_lance_vector_index"
-    ],
-    "local_execution": [
-      "demiflow.execution.pipeline.local_kernel",
-      "local_execution"
     ],
     "from_items": [
       "demiflow.data.read_api",
@@ -127,10 +106,6 @@
     "read_lance": [
       "demiflow.data.read_api",
       "read_lance"
-    ],
-    "read_document_receipts": [
-      "demiflow.data.read_api",
-      "read_document_receipts"
     ],
     "Dataset": [
       "demiflow.data.dataset",
