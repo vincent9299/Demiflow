@@ -9,6 +9,8 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError, Dataflow
 from demiflow.execution.contracts.recovery_contract import UnresolvedCommit
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError
 from demiflow.execution.contracts.errors import ExecutionBudgetExceeded
+from .operator_errors import OperatorFailureSpec, OperatorFailure, operator_failure_spec, is_unknown_operator_failure
+from .control_errors import RuntimeContractError, ServiceStopped, ModelServiceError, ModelServiceConfigurationError
 
 _BUILTINS = {name: getattr(builtins, name) for name in (
     'ValueError', 'TypeError', 'KeyError', 'IndexError', 'LookupError', 'TimeoutError',
@@ -34,37 +36,17 @@ _BUDGET_TYPE = 'demiflow.execution.run_journal.ExecutionBudgetExceeded'
 _KNOWN[_BUDGET_TYPE] = ExecutionBudgetExceeded
 _KNOWN['demiflow.execution.recovery_contract.RecoveryContractError'] = RecoveryContractError
 _KNOWN['demiflow.execution.recovery_contract.UnresolvedCommit'] = UnresolvedCommit
-from demiflow.data.runtime_contract import RuntimeContractError
-_KNOWN[RuntimeContractError.__module__ + "." + RuntimeContractError.__qualname__] = RuntimeContractError
-from demiflow.operator_llm.errors import (
-    PromptBudgetExceededError, PromptReplayMissError, PromptProviderUnavailableError,
-    PromptProviderCapabilityError, PromptResponseParseError, PromptResponseContractError, PromptStreamError)
-# A prompt node reports provider and response failures with these types; the
-# caller of the action sees the same type the node raised.
-_KNOWN.update({cls.__module__ + '.' + cls.__qualname__: cls for cls in (
-    PromptBudgetExceededError, PromptReplayMissError, PromptProviderUnavailableError,
-    PromptProviderCapabilityError, PromptResponseParseError, PromptResponseContractError, PromptStreamError)})
+# Stable public wire names for the original common control classes. Their
+# implementations contain no operator algorithms or service runtime imports.
+_KNOWN['demiflow.data.runtime_contract.RuntimeContractError'] = RuntimeContractError
+_KNOWN['demiflow.services.request_limits.ServiceStopped'] = ServiceStopped
+_KNOWN['demiflow.services.contracts.ModelServiceError'] = ModelServiceError
+_KNOWN['demiflow.services.contracts.ModelServiceConfigurationError'] = ModelServiceConfigurationError
 from demiflow.execution.contracts.errors import _CapacityPending
 # Preserve the original non-admission signal so the existing async client
 # releases its journal slot and retries; never block the driver response lane.
 # The wire vocabulary is stable when the implementation changes module.
 _KNOWN['demiflow.operator_llm.stream_recovery._CapacityPending'] = _CapacityPending
-from demiflow.operator_llm.journal import UncertainPromptCall
-from demiflow.embeddings.payload import EmbeddingProtocolError
-_KNOWN.update({cls.__module__ + '.' + cls.__qualname__: cls
-               for cls in (UncertainPromptCall, EmbeddingProtocolError)})
-from demiflow.services.request_limits import ServiceStopped
-_KNOWN[ServiceStopped.__module__ + '.' + ServiceStopped.__qualname__] = ServiceStopped
-from demiflow.errors import InvalidLanceRequest
-# A Lance node rejects an invalid request (for example a malformed query vector)
-# with this type, and an exceeded result budget with MemoryError; the caller of
-# the action sees the type the node raised.
-_KNOWN[InvalidLanceRequest.__module__ + '.' + InvalidLanceRequest.__qualname__] = InvalidLanceRequest
-from demiflow.services.contracts import ModelServiceError, ModelServiceConfigurationError
-# A managed service that cannot start (readiness timeout, occupied port, invalid
-# configuration) reports these; the caller of the action sees the type raised.
-_KNOWN.update({cls.__module__ + '.' + cls.__qualname__: cls
-               for cls in (ModelServiceError, ModelServiceConfigurationError)})
 _HTTP_TYPE = 'httpx.HTTPStatusError'
 
 
@@ -261,7 +243,7 @@ def failure_memory_bound(exc):
 
 def failure_code(exc):
     """Original data-only classification without user formatting/attributes."""
-    if isinstance(exc, (UncertainPromptCall, UnresolvedCommit)):
+    if isinstance(exc, UnresolvedCommit) or is_unknown_operator_failure(exc):
         return 'UNKNOWN_EFFECT'
     code = _exception_data(exc, 'code', 'INTERNAL_PROTOCOL')
     return code if type(code) is str and code in DATAFLOW_ERROR_CODES else 'INTERNAL_PROTOCOL'
@@ -288,6 +270,10 @@ def failure_payload(exc, *, builtin_base=False, _depth=0, _budget=None):
     payload = {'code': code,
             'error_type': name if name in _KNOWN or name in {_RECOVERY_TYPE, _UNRESOLVED_TYPE, _BUDGET_TYPE} else None,
             'message': message[:2048], 'traceback': _frame_traceback(exc, maximum=8000 if not _depth else 2048)}
+    spec = operator_failure_spec(exc)
+    if spec is not None:
+        payload.update(error_type=spec.tag, operator_error={'kind': spec.kind},
+                       code='UNKNOWN_EFFECT' if spec.kind == 'unknown_effect' else 'INTERNAL_PROTOCOL')
     if type(exc) in _OS_ERRORS:
         fields = _os_error_payload(exc)
         if fields is not None:
@@ -299,8 +285,6 @@ def failure_payload(exc, *, builtin_base=False, _depth=0, _budget=None):
         # body excerpts. HTTP diagnostics carry only the whitelisted public fact.
         payload.update(error_type=_HTTP_TYPE, http=fields, traceback='',
                        message=f"HTTP {fields['status']} for {fields['method']} {fields['url']}")
-    if isinstance(exc, UncertainPromptCall):
-        payload['code'] = 'UNKNOWN_EFFECT'
     if isinstance(exc, UnresolvedCommit):
         payload.update(code='UNKNOWN_EFFECT', error_type=_UNRESOLVED_TYPE)
     if type(exc) is ExecutionBudgetExceeded:
@@ -352,9 +336,21 @@ def restore_failure(payload, *, _depth=0, _budget=None):
     if _budget[0] < 0 or not isinstance(payload, Mapping):
         raise DataflowError('INVALID_CONTRACT', 'failure payload exceeds node budget')
     code = payload.get('code', 'INTERNAL_PROTOCOL')
-    message = str(payload.get('message') or 'worker failed')[:2048]
+    message = payload.get('message') or 'worker failed'
+    if type(message) is not str:
+        raise DataflowError('INVALID_CONTRACT', 'Failure message must be bounded text')
+    message = message[:2048]
     cls = _KNOWN.get(payload.get('error_type'))
-    if payload.get('error_type') == 'builtins.BaseExceptionGroup':
+    if 'operator_error' in payload:
+        declaration = payload['operator_error']
+        if not isinstance(declaration, Mapping) or set(declaration) != {'kind'}:
+            raise DataflowError('INVALID_CONTRACT', 'Invalid operator error projection')
+        spec = OperatorFailureSpec(payload.get('error_type'), declaration['kind'])
+        required = 'UNKNOWN_EFFECT' if spec.kind == 'unknown_effect' else 'INTERNAL_PROTOCOL'
+        if code != required:
+            raise DataflowError('INVALID_CONTRACT', 'Operator error must retain ' + required)
+        error = OperatorFailure(spec, message)
+    elif payload.get('error_type') == 'builtins.BaseExceptionGroup':
         children = payload.get('children')
         if _depth >= 4 or type(children) not in (list, tuple) or not 1 <= len(children) <= 16:
             raise DataflowError('INVALID_CONTRACT', 'invalid failure group depth/membership')
@@ -377,10 +373,6 @@ def restore_failure(payload, *, _depth=0, _budget=None):
         message = f"HTTP {fields['status']} for {fields['method']} {fields['url']}"
         error = httpx.HTTPStatusError(message, request=request,
                                     response=httpx.Response(fields['status'], request=request))
-    elif cls is UncertainPromptCall:
-        if code != 'UNKNOWN_EFFECT':
-            raise DataflowError('INVALID_CONTRACT', 'Uncertain request must retain UNKNOWN_EFFECT')
-        error = cls(message)
     elif cls is UnresolvedCommit:
         # Compatibility with an older host's fixed legacy exception tag.
         error = DataflowUnresolvedCommit(message)
@@ -395,5 +387,7 @@ def restore_failure(payload, *, _depth=0, _budget=None):
     else:
         error = DataflowError(code if code in DATAFLOW_ERROR_CODES else 'INTERNAL_PROTOCOL', message)
     if payload.get('traceback') and payload.get('error_type') != _HTTP_TYPE:
-        error.add_note(str(payload['traceback'])[-8000:])
+        if type(payload['traceback']) is not str:
+            raise DataflowError('INVALID_CONTRACT', 'Failure traceback must be bounded text')
+        error.add_note(payload['traceback'][-8000:])
     return error

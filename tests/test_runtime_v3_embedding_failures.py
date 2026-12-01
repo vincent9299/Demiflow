@@ -6,6 +6,7 @@ import pytest
 
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.dataflow_failures import failure_payload, restore_failure
+from demiflow.execution.operator_bindings.failures import restore_operator_failure
 from demiflow.embeddings.payload import EmbeddingProtocolError
 from demiflow.operator_llm.journal import UncertainPromptCall
 
@@ -49,7 +50,7 @@ def test_malformed_http_payload_never_rebuilds_a_request(change):
 def test_uncertain_and_protocol_types_preserve_semantics_without_dynamic_import():
     for original in (UncertainPromptCall('pending intent'), EmbeddingProtocolError('wrong vector dimension')):
         payload = failure_payload(original)
-        restored = restore_failure(payload)
+        restored = restore_operator_failure(restore_failure(payload))
         assert type(restored) is type(original) and str(restored) == str(original)
         if isinstance(original, UncertainPromptCall):
             assert payload['code'] == 'UNKNOWN_EFFECT'

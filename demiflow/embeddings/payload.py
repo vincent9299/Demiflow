@@ -19,6 +19,7 @@ class EmbeddingInputError(ValueError):
 
 class EmbeddingProtocolError(ValueError):
     """Provider vectors violate the declared contract; abort the whole action."""
+    __operator_failure_spec__ = ('demiflow.embeddings.payload.EmbeddingProtocolError', 'business')
 
 
 class _LimitedBuffer(io.BytesIO):

@@ -87,6 +87,7 @@ GUARDS = (
     'tests/test_map_fetch_local_source.py',
     'tests/test_control_response_decode.py',
     'tests/test_failure_workspace_bound.py',
+    'tests/test_operator_failure_boundary.py',
     'tests/test_physical_history_projection.py',
     'tests/test_chunk_scope_custody.py',
     'tests/test_chunk_source_reader.py',

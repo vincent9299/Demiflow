@@ -7,12 +7,7 @@ from typing import Protocol, runtime_checkable
 from contextlib import asynccontextmanager
 
 
-class ModelServiceError(RuntimeError):
-    """A deployment failure, which must stop its operator rather than each row."""
-
-
-class ModelServiceConfigurationError(ModelServiceError, ValueError):
-    """Retain ValueError compatibility while stopping the failed deployment."""
+from demiflow.execution.contracts.control_errors import ModelServiceError, ModelServiceConfigurationError
 
 
 def served_model_names(value):

@@ -136,6 +136,12 @@ class RemotePromptJournal(PromptJournalPort):
         self._waiters.add(waiter)
         try:
             reply = self._port.native_request(command)
+        except BaseException as error:
+            from .failures import restore_operator_failure
+            restored = restore_operator_failure(error)
+            if restored is error:
+                raise
+            raise restored from None
         finally:
             self._waiters.discard(waiter)
         if reply.operation_id != command.operation_id:

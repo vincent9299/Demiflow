@@ -41,6 +41,7 @@ class PhysicalPlanningError(DemiflowError):
 
 class InvalidLanceRequest(DemiflowError, ValueError):
     """A Demiflow-owned Lance source or write contract is invalid."""
+    __operator_failure_spec__ = ('demiflow.errors.InvalidLanceRequest', 'business')
 
 
 class LanceUnavailable(DemiflowError):

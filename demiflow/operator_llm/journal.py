@@ -9,7 +9,9 @@ import uuid
 from pathlib import Path
 from .errors import PromptBudgetExceededError, PromptError
 
-class UncertainPromptCall(PromptError):pass
+class UncertainPromptCall(PromptError):
+    """A reserved external request has no proven terminal response."""
+    __operator_failure_spec__ = ('demiflow.operator_llm.journal.UncertainPromptCall', 'unknown_effect')
 
 
 def canonical(value):return json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(',',':'))

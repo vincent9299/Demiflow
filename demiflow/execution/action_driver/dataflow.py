@@ -1794,7 +1794,7 @@ class DataflowExecution:
             return
         if event.kind == "failure":
             from demiflow.execution.contracts.dataflow_failures import restore_failure
-            from demiflow.services.request_limits import COOPERATIVE_FAILURE_STOP_REASON
+            from demiflow.execution.contracts.control_errors import COOPERATIVE_FAILURE_STOP_REASON
             self._failure = restore_failure(payload)
             self._state = "failed"
             # An already-started publisher can still pump controls on unwind.
@@ -3013,7 +3013,7 @@ class DataflowExecution:
             # wind-down: exchanges they already sent drain under their deadlines,
             # within the cancel grace. An early close by the caller, a deadline or
             # a driver-side error never set this state and still abort at once.
-            from demiflow.services.request_limits import COOPERATIVE_FAILURE_STOP_REASON, cooperative_stop_error
+            from demiflow.execution.contracts.control_errors import COOPERATIVE_FAILURE_STOP_REASON, cooperative_stop_error
             if cooperative_stop_error(reason) is None:
                 reason = COOPERATIVE_FAILURE_STOP_REASON
         self._cancelled = True
