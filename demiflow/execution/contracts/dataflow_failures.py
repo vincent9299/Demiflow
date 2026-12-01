@@ -137,6 +137,70 @@ def _engine_code(value):
     return type(value) is str and value in DATAFLOW_ERROR_CODES and value != 'INTERNAL_PROTOCOL'
 
 
+def _exception_data(exc, name, default=None):
+    """Read existing data fields without invoking a user's attribute hooks."""
+    fields = BaseException.__dict__['__dict__'].__get__(exc)
+    if name in fields:
+        return fields[name]
+    for base in type.__getattribute__(type(exc), '__mro__'):
+        namespace = type.__getattribute__(base, '__dict__')
+        if name not in namespace:
+            continue
+        value = namespace[name]
+        if type(value) in (str, int, bool, type(None)):
+            return default if value is None else value
+    return default
+
+
+def _exception_name(exc):
+    cls = type(exc)
+    module = type.__getattribute__(cls, '__module__')
+    qualified = type.__getattribute__(cls, '__qualname__')
+    return (module[:128] if type(module) is str else '<unknown>') + '.' + qualified[:256]
+
+
+def _bounded_message(exc):
+    """Project supported existing strings/builtin fields, never arbitrary str.
+
+    Exception args may contain user objects or enormous containers. They are
+    not a serializer contract: unknown formatting gets a fixed summary and its
+    original type still appears in the bounded frame metadata.
+    """
+    name = type.__getattribute__(type(exc), '__name__')[:256]
+    own = _exception_data(exc, '_message') if isinstance(exc, DataflowError) else None
+    if type(own) is str:
+        return own[:2048] or name
+    if isinstance(exc, OSError):
+        number = OSError.errno.__get__(exc)
+        text = OSError.strerror.__get__(exc)
+        if type(number) is int and -(1 << 31) <= number < 1 << 31 and type(text) in (str, type(None)):
+            first, second = OSError.filename.__get__(exc), OSError.filename2.__get__(exc)
+            first = first[:4096] if type(first) in (str, bytes) else None
+            second = second[:4096] if type(second) in (str, bytes) else None
+            # Calling the builtin on a bounded native clone invokes no unknown
+            # formatter and preserves familiar errno/path wording.
+            known = OSError(number, text[:2048] if text is not None else None, first, None, second)
+            return OSError.__str__(known)[:2048]
+    if type(exc) is UnicodeDecodeError:
+        encoding, raw, start, end, reason = (
+            getattr(UnicodeDecodeError, key).__get__(exc)
+            for key in ('encoding', 'object', 'start', 'end', 'reason'))
+        if (type(encoding) is str and type(raw) is bytes and type(reason) is str
+                and type(start) is int and type(end) is int and 0 <= start < end <= len(raw)):
+            where = ('byte 0x%02x in position %d' % (raw[start], start) if end == start + 1
+                     else 'bytes in position %d-%d' % (start, end - 1))
+            return ("'%s' codec can't decode %s: %s" % (encoding[:128], where, reason[:2048]))[:2048]
+    args = BaseException.args.__get__(exc)
+    if len(args) == 1 and type(args[0]) is str:
+        message = args[0][:2048]
+        return (repr(message)[:2048] if isinstance(exc, KeyError) else message) or name
+    if isinstance(exc, BaseExceptionGroup):
+        message = BaseExceptionGroup.message.__get__(exc)
+        if type(message) is str:
+            return message[:2048] or name
+    return name + ' (message formatting unavailable)'
+
+
 def _frame_traceback(exc, *, maximum):
     """Format a finite suffix of frame identities, without source or locals.
 
@@ -154,7 +218,7 @@ def _frame_traceback(exc, *, maximum):
     remaining = maximum
     # Keep the original type readable even if its remote class is represented
     # by the existing nearest builtin base contract.
-    name = type(exc).__module__[:128] + '.' + type(exc).__qualname__[:256]
+    name = _exception_name(exc)
     tail = name[-remaining:]
     remaining -= len(tail)
     for item in reversed(frames):
@@ -181,7 +245,7 @@ def failure_memory_bound(exc):
     def visit(error, depth):
         nonlocal remaining
         remaining -= 1
-        extra = 18432 if type(error) in _OS_ERRORS else 4120
+        extra = 18432 if isinstance(error, OSError) else 4120
         trace = 8000 if not depth else 2048
         size = 3 * (4096 + 4 * (trace + 2048 + 512 + extra))
         if isinstance(error, BaseExceptionGroup) and depth < 4 and remaining:
@@ -210,9 +274,12 @@ def failure_payload(exc, *, builtin_base=False, _depth=0, _budget=None):
     _budget = [32] if _budget is None else _budget
     _budget[0] -= 1
     name = next((name for name, cls in _KNOWN.items() if type(exc) is cls),
-                type(exc).__module__ + '.' + type(exc).__qualname__)
-    message = (exc._message if isinstance(exc, DataflowError) else str(exc)) or type(exc).__name__
-    payload = {'code': getattr(exc, 'code', 'INTERNAL_PROTOCOL'),
+                _exception_name(exc))
+    message = _bounded_message(exc)
+    code = _exception_data(exc, 'code', 'INTERNAL_PROTOCOL')
+    if type(code) is not str or code not in DATAFLOW_ERROR_CODES:
+        code = 'INTERNAL_PROTOCOL'
+    payload = {'code': code,
             'error_type': name if name in _KNOWN or name in {_RECOVERY_TYPE, _UNRESOLVED_TYPE, _BUDGET_TYPE} else None,
             'message': message[:2048], 'traceback': _frame_traceback(exc, maximum=8000 if not _depth else 2048)}
     if type(exc) in _OS_ERRORS:

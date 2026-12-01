@@ -60,3 +60,35 @@ def test_original_group_depth_nodes_and_child_trace_limits_still_hold():
     assert failure_memory_bound(error) >= 3 * metadata_structure_bound(payload)
     restored = restore_failure(json.loads(json.dumps(payload)))
     assert isinstance(restored, BaseExceptionGroup)
+
+
+def test_message_projection_never_calls_unknown_formatters_or_expands_large_args():
+    class Opaque:
+        def __str__(self):
+            raise AssertionError('opaque args must not be expanded')
+        __repr__ = __str__
+
+    class Custom(ValueError):
+        def __str__(self):
+            raise AssertionError('unknown user formatter must not run')
+
+    payload = failure_payload(Custom('original bounded text'), builtin_base=True)
+    assert payload['message'] == 'original bounded text'
+    assert 'Custom' in payload['traceback']
+    assert type(restore_failure(payload)) is ValueError
+    payload = failure_payload(Custom(Opaque()), builtin_base=True)
+    assert payload['message'] == 'Custom (message formatting unavailable)'
+    payload = failure_payload(ValueError('x' * 10_000_000))
+    assert payload['message'] == 'x' * 2048
+    payload = failure_payload(ValueError([Opaque()] * 100000))
+    assert payload['message'] == 'ValueError (message formatting unavailable)'
+    class Base(ValueError):
+        code = 'RESOURCE_INFEASIBLE'
+    class Child(Base):
+        pass
+    assert failure_payload(Child('original'))['code'] == 'RESOURCE_INFEASIBLE'
+    class UnknownCode(ValueError):
+        @property
+        def code(self):
+            raise AssertionError('unknown descriptor must not run')
+    assert failure_payload(UnknownCode('original'))['code'] == 'INTERNAL_PROTOCOL'
