@@ -118,7 +118,7 @@ def test_sdk_native_entries_only_preflight_their_declaration():
     # discards it; the plan carries a typed operation. Using the result would be
     # a new entry path with its own capability, not a refactor.
     assert ENTRIES['preflight_result_used'] == []
-    assert len(ENTRIES['preflight_result_discarded']) == 16
+    assert len(ENTRIES['preflight_result_discarded']) == 15
     registered = set(TABLES['registry.operators'])
     for method, name in ENTRIES['preflight_result_discarded']:
         assert ENTRIES['aliases'].get(name, name) in registered or name in ENTRIES['names_exempt_from_registry'], (

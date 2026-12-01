@@ -23,6 +23,14 @@ def make_graph(action_id):
     return replace(graph, dag_id=compute_graph_digest(graph))
 
 
+def make_physical(action_id, graph, store, **kwargs):
+    """New structural execution fixture, not a rewritten published old seal."""
+    from test_runtime_v3_d import make_physical as fixture
+    from demiflow.execution.contracts.dataflow_codec import compute_physical_digest
+    value = replace(fixture(action_id, graph, store, **kwargs), schema='demiflow.physical_dataflow.v5')
+    return replace(value, plan_id=compute_physical_digest(value))
+
+
 def _sealed_coordinator(env, physical):
     from demiflow.execution.seal.plan import seal_dataflow
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
@@ -153,7 +161,6 @@ def test_completion_contribution_binds_original_evidence_to_one_cut():
 
 def test_coordinator_fences_live_contributions_by_frozen_work_and_original_owner():
     from test_runtime_v3_h import driver_env
-    from test_runtime_v3_d import make_physical
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
 
     with driver_env('work-cut-ownership') as env:
@@ -190,7 +197,6 @@ def test_coordinator_fences_live_contributions_by_frozen_work_and_original_owner
 
 def test_completed_work_enters_cut_by_verified_immutable_material_and_never_overwrites_snapshot():
     from test_runtime_v3_h import driver_env
-    from test_runtime_v3_d import make_physical
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     from demiflow.execution.contracts.dataflow import WORK_COMPLETION_MEDIA
 
@@ -264,7 +270,7 @@ def test_whole_checkpoint_inherits_only_acked_completion_and_reads_only_current_
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     from demiflow.execution.checkpoint.residency import finite_metadata
     from demiflow.execution.contracts.dataflow_codec import compute_physical_digest, recovery_image_roots
-    from test_runtime_v3_d import SINK_ID, make_adapter, make_physical, prepare_partition
+    from test_runtime_v3_d import SINK_ID, make_adapter, prepare_partition
     from test_runtime_v3_h import driver_env
 
     with driver_env('whole-recovery-projection') as env:
@@ -347,7 +353,7 @@ def test_whole_final_requires_authenticated_work_completion_and_prepared_fault_r
     from demiflow.execution.action_driver.dataflow import DataflowExecution
     from demiflow.execution.checkpoint import commit as native
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
-    from test_runtime_v3_d import SINK_ID, make_adapter, make_physical, prepare_partition
+    from test_runtime_v3_d import SINK_ID, make_adapter, prepare_partition
     from test_runtime_v3_h import driver_env
 
     with driver_env('whole-final-resumable') as env:
@@ -393,6 +399,9 @@ def test_whole_final_requires_authenticated_work_completion_and_prepared_fault_r
             driver._channels = driver._acquisition = driver._publication_future = None
             driver._endpoints, driver._current_worker_observations = {}, {}
             driver._active_worker_allocations = set()
+            driver._control_observations_delivered = False
+            driver._control_physically_closed = False
+            driver._control_residency = None
             held = dict(ref=ref, owner='driver-completion-owner', released=True, committed=False,
                         hold_released=False)
             driver._pending_completions = {work.work_id: held}
@@ -480,7 +489,7 @@ def test_live_resume_releases_prepared_candidate_holds_only_after_original_exit(
 def test_current_whole_cut_omits_only_work_completed_by_previous_ack(phase_kind):
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     from demiflow.execution.checkpoint.residency import DURABLE_SCHEMA, durable_metadata, finite_metadata
-    from test_runtime_v3_d import SINK_ID, make_adapter, make_physical
+    from test_runtime_v3_d import SINK_ID, make_adapter
     from test_runtime_v3_h import driver_env
 
     with driver_env('whole-current-membership') as env:
@@ -547,7 +556,7 @@ def test_zero_active_final_recut_uses_original_work_after_attempt_changes(tmp_pa
     from demiflow.execution.pipeline.run_context import RunAction, RunContext
     from demiflow.execution.storage.objects import RunArtifactStore
     from demiflow.execution.storage.staging import DriverArtifactPort
-    from test_runtime_v3_d import SINK_ID, make_adapter, make_physical, prepare_partition
+    from test_runtime_v3_d import SINK_ID, make_adapter, prepare_partition
 
     declaration = {'kind': 'test'}
 

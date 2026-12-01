@@ -92,6 +92,15 @@ class Context:
                 sys.path.append(str(tests / 'native_search_fixtures'))
                 break
 
+    def lookup_store(self):
+        from demiflow.kv import SQLiteKV
+        # A declaration-only connector: compiling must not open/create this DB.
+        return SQLiteKV(self.path('lookup.sqlite'), 'corpus')
+
+    def vector_source(self):
+        from demiflow.lance import LanceVectorSource
+        return LanceVectorSource(self.lance_uri, vector_column='vec', columns=['x'], version=1)
+
     def rows(self, rows=None):
         from demiflow import data
         return data.from_items(ROWS if rows is None else rows)
@@ -433,10 +442,10 @@ CASES = {
     'map_cached_sync': lambda c: case(c.rows().map(identity, cache={'cache_dir': c.path('cache'), 'version': 'v1'})),
     'map_cached_stateful': lambda c: case(c.rows().map(Counter(), cache={'cache_dir': c.path('cache'), 'version': 'v1'})),
     'map_cached_async': lambda c: case(c.rows().map(identity_async, cache={'cache_dir': c.path('cache'), 'version': 'v1'})),
-    'lookup': lambda c: case(c.rows().lookup({'a': 1}, key='k')),
-    'lookup_lance': lambda c: case(c.rows().lookup_lance({'uri': c.lance_uri, 'version': 1}, on='k')),
-    'search_vectors': lambda c: case(c.rows([{'vec': [1.0, 2.0]}]).search_vectors(
-        query='vec', output='hits', uri=c.lance_uri, vector_column='vec', columns=['x'])),
+    'map_lookup_kv': lambda c: case(c.rows().map_lookup(c.lookup_store(), on='k')),
+    'map_lookup_lance': lambda c: case(c.rows().map_lookup({'uri': c.lance_uri, 'version': 1}, on='k')),
+    'map_search_vectors': lambda c: case(c.rows([{'vec': [1.0, 2.0]}]).map_search_vectors(
+        c.vector_source(), query='vec', output='hits')),
     'map_search_web': lambda c: case(c.rows([{'queries': [{'query': 'oak'}]}]).map_search_web(
         requests='queries', output='found', session=c.web(), query_concurrency=1, concurrency=1, queue_depth=1)),
     'map_search_web_foreign_session': lambda c: case(c.rows([{'request': 'r'}]).map_search_web(

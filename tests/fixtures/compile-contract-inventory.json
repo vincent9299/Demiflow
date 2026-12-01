@@ -31,7 +31,8 @@
    "PromptActor",
    "ReadLocalObject",
    "SearchWeb",
-   "SearchWebOp"
+   "SearchWebOp",
+   "VectorSearchOp"
   ],
   "planning.compiler": [
    "AggregateOp",
@@ -219,9 +220,13 @@
     "planning/dataflow_place.py",
     "planning/dataflow_thread_fusion.py"
    ],
+   "column": [
+    "planning/dataflow_distribution.py"
+   ],
    "columns": [
     "execution/contracts/relational_region.py",
     "operators/relational.py",
+    "planning/dataflow_distribution.py",
     "planning/dataflow_relational_regions.py"
    ],
    "commit_scope": [
@@ -276,6 +281,7 @@
     "execution/kernels/operator.py",
     "execution/seal/plan.py",
     "planning/dataflow_compile.py",
+    "planning/dataflow_distribution.py",
     "planning/dataflow_place.py"
    ],
    "fixed_worker_min_bytes": [
@@ -344,6 +350,9 @@
    "inputs": [
     "execution/kernels/operator.py"
    ],
+   "instance_resident_bytes": [
+    "execution/worker/dataflow_execution.py"
+   ],
    "integer_aggregate_blocks": [
     "execution/kernels/aggregate.py",
     "execution/worker/dataflow_graph_runner.py"
@@ -404,6 +413,7 @@
    ],
    "names": [
     "operators/relational.py",
+    "planning/dataflow_distribution.py",
     "planning/dataflow_relational_regions.py"
    ],
    "native_host_admission": [
@@ -452,6 +462,7 @@
    ],
    "ordered_output": [
     "execution/kernels/operator.py",
+    "planning/dataflow_distribution.py",
     "planning/dataflow_place.py"
    ],
    "output": [
@@ -895,14 +906,6 @@
     "encode_image"
    ],
    [
-    "lookup",
-    "lookup"
-   ],
-   [
-    "lookup_lance",
-    "lookup"
-   ],
-   [
     "map_agent",
     "agent"
    ],
@@ -911,8 +914,16 @@
     "embeddings"
    ],
    [
+    "map_lookup",
+    "lookup"
+   ],
+   [
     "map_prompt",
     "prompt"
+   ],
+   [
+    "map_search_vectors",
+    "search_vectors"
    ],
    [
     "map_search_web",
@@ -933,10 +944,6 @@
    [
     "register_documents",
     "register_documents"
-   ],
-   [
-    "search_vectors",
-    "search_vectors"
    ]
   ],
   "preflight_result_used": []
