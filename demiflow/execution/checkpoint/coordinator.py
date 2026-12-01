@@ -300,11 +300,17 @@ class DataflowCheckpointCoordinator:
                 or type(pressure) is not bool
                 or type(policy) is not RuntimePolicy or policy != self._physical.policy):
             raise DataflowError('INVALID_CONTRACT', 'Checkpoint trigger requires original policy and bounded progress')
-        with self._lock:
+        # Publication can hold this lock while waiting for Driver-pumped
+        # control replies. A periodic query must never stop that same pump.
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
             if self._pending or pending_work_count == 0:
                 return False
             return (pressure or progress_rows >= policy.checkpoint_rows
                     or elapsed_ms >= policy.checkpoint_interval_ms)
+        finally:
+            self._lock.release()
 
     # -- internal helpers -------------------------------------------------
     def _check_open(self) -> None:

@@ -57,6 +57,30 @@ def test_trigger_cannot_replace_the_sealed_policy():
             policy=replace(value._physical.policy, checkpoint_rows=1))
 
 
+def test_driver_policy_query_cannot_wait_for_publisher_needing_driver_progress():
+    value = coordinator()
+    publishing, pumped, finished = threading.Event(), threading.Event(), threading.Event()
+
+    def publish():
+        with value._lock:
+            publishing.set()
+            if pumped.wait(2):
+                finished.set()
+
+    thread = threading.Thread(target=publish)
+    thread.start()
+    try:
+        assert publishing.wait(2)
+        assert value.should_checkpoint(progress_rows=8, pending_work_count=1,
+            elapsed_ms=1000, policy=value._physical.policy) is False
+        pumped.set()
+        thread.join(2)
+        assert finished.is_set() and not thread.is_alive()
+    finally:
+        pumped.set()
+        thread.join(2)
+
+
 def test_driver_counts_released_unconfirmed_work_once_and_excludes_acked_history():
     value = object.__new__(DataflowExecution)
     value._phase_work_assignments = {'live': (), 'released': (), 'acked': ()}
