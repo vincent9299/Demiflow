@@ -1650,11 +1650,35 @@ def has_unowned_staging_reservation(journal):
         return False
 
 
-def gc_object_page(journal, *, after):
-    """Read the next original bounded object-ledger page in key order."""
+def gc_object_page(journal, *, after, mode='run_exclusive', action_id=None):
+    """Read at most 64 candidates; only the original claim transaction authorizes GC."""
+    from demiflow.execution.journal.chunk_gc import OBJECT_FIELDS
+    from demiflow.execution.contracts.recovery_contract import identifier
+    if mode not in ('run_exclusive', 'chunk_object'):
+        raise ValueError('Unsupported GC object page mode')
+    if mode == 'chunk_object' and action_id is None:
+        raise ValueError('Chunk candidates require their original action')
+    if action_id is not None:
+        identifier(action_id)
     with journal._connection() as db:
-        return db.execute('SELECT store_id,digest,bytes,charge_id FROM runtime_dataflow_objects '
-            'WHERE (store_id,digest)>(?,?) ORDER BY store_id,digest LIMIT 64', after).fetchall()
+        if mode == 'run_exclusive':
+            rows = db.execute("SELECT store_id,digest,bytes,charge_id,'run_exclusive',NULL,NULL "
+                'FROM runtime_dataflow_objects WHERE (store_id,digest)>(?,?) '
+                'ORDER BY store_id,digest LIMIT 64', after).fetchall()
+        else:
+            rows = db.execute("SELECT o.store_id,o.digest,o.bytes,o.charge_id,'chunk_object',s.scope_id,s.revision "
+                'FROM runtime_dataflow_objects o JOIN runtime_artifact_scope_members m '
+                'ON m.store_id=o.store_id AND m.digest=o.digest AND m.charge_id=o.charge_id '
+                'JOIN runtime_artifact_scopes s ON s.scope_id=m.scope_id '
+                "WHERE s.action_id=? AND s.status='closed' AND s.unused_bytes=0 "
+                'AND (o.store_id,o.digest)>(?,?) '
+                "AND NOT EXISTS (SELECT 1 FROM runtime_artifact_scope_producers p WHERE p.scope_id=s.scope_id AND p.status!='retired') "
+                'AND NOT EXISTS (SELECT 1 FROM artifact_owner a WHERE a.store_id=o.store_id AND a.digest=o.digest) '
+                'AND NOT EXISTS (SELECT 1 FROM runtime_dataflow_staging t LEFT JOIN runtime_dataflow_settlements d '
+                'USING(reservation_id) WHERE t.allocation_scope_id=s.scope_id AND d.reservation_id IS NULL) '
+                "AND NOT EXISTS (SELECT 1 FROM runtime_dataflow_gc g WHERE g.store_id=o.store_id AND g.digest=o.digest AND g.status!='done') "
+                'GROUP BY o.store_id,o.digest ORDER BY o.store_id,o.digest LIMIT 64', (action_id, *after)).fetchall()
+    return [dict(zip(OBJECT_FIELDS, row)) for row in rows]
 
 
 def gc_recovery_roots(journal, *, max_document_bytes):

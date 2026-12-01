@@ -1245,6 +1245,7 @@ class PartitionWork:
                           _ref if self.chunk is None else _chunk_material))
 
 
+WORK_CHUNK_MEDIA = "application/x-demiflow-work-chunk-v1"
 WORK_COMPLETION_MEDIA = "application/x-demiflow-work-completion-v1"
 
 

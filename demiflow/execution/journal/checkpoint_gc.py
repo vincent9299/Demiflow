@@ -333,10 +333,12 @@ def require_ready(db, fence, action_id, pause_id, bounds, *, staging=True):
 def retired_object_page(journal, fence, action_id, pause_id, *, bounds, after):
     with journal.execution_guard(fence) as db:
         purpose = require_ready(db, fence, action_id, pause_id, bounds)
-        return db.execute('SELECT store_id,digest,bytes,charge_id FROM runtime_dataflow_objects '
+        rows = db.execute('SELECT store_id,digest,bytes,charge_id FROM runtime_dataflow_objects '
             'WHERE checkpoint_retired_action=? AND checkpoint_retired_revision<=? '
             'AND (store_id,digest)>(?,?) ORDER BY store_id,digest LIMIT 64',
             (action_id, purpose['expected_revision'], *after)).fetchall()
+    return [dict(store_id=s, digest=d, bytes=b, charge_id=c, mode='run_exclusive',
+                 allocation_scope_id=None, root_revision=None) for s, d, b, c in rows]
 
 
 def require_retired_object(db, purpose, *, store_id, digest, charge_id):

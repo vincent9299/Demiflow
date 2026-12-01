@@ -13,7 +13,7 @@ import stat
 from sys import getsizeof
 import time
 
-from ..contracts.dataflow import ArtifactRef, WORK_COMPLETION_MEDIA
+from ..contracts.dataflow import ArtifactRef, WORK_COMPLETION_MEDIA, WORK_CHUNK_MEDIA
 from ..contracts.dataflow_errors import DataflowError
 from ..contracts.record_codec import STATE_MEDIA_TYPE
 from demiflow.execution.contracts.errors import UnprovenGC
@@ -576,6 +576,18 @@ class _Trace:
         self.check(len(raw))
         return raw
 
+    def work_chunk(self, chunk):
+        # Runtime peers are not reliable closure members, even when their body
+        # happens to be present on this process at the moment of traversal.
+        if type(chunk.input_ref) is not ArtifactRef:
+            raise UnprovenGC('Persisted WorkChunk cannot contain a live peer')
+        self.add(chunk.input_ref)
+        for cursor in (chunk.start_cursor, chunk.end_cursor):
+            if cursor.lease_ref is not None:
+                self.add(cursor.lease_ref)
+            for ref in cursor.pending_refs:
+                self.add(ref)
+
     def work_completion(self, raw):
         from ..contracts.dataflow_codec import decode_wire
         self._admit_decode(raw)
@@ -585,8 +597,15 @@ class _Trace:
                 self.add(cursor.lease_ref)
             for ref in cursor.pending_refs:
                 self.add(ref)
+        if work.chunk is not None:
+            self.work_chunk(work.chunk)
         for frontier in work.channels.values():
-            self.add(frontier['state_ref'])
+            if frontier.get('kind') == 'chunk_output':
+                if type(frontier['root_ref']) is not ArtifactRef:
+                    raise UnprovenGC('Persisted chunk completion cannot contain a live peer')
+                self.add(frontier['root_ref'])
+            else:
+                self.add(frontier['state_ref'])
         for ref in (*work.operator_states.values(), *work.buffers, *work.effects, *work.sinks.values()):
             self.add(ref)
 
@@ -622,7 +641,12 @@ class _Trace:
             from demiflow.execution.contracts.state_codec import PACK_MEDIA
             from demiflow.execution.contracts.local_boundary import LOCAL_BOUNDARY_MEDIA, LOCAL_BOUNDARY_MEDIA_V2, local_boundary_roots
             from demiflow.execution.storage.streams import iter_kernel_images
-            if media == WORK_COMPLETION_MEDIA:
+            if media == WORK_CHUNK_MEDIA:
+                from ..contracts.dataflow_codec import decode_wire
+                raw = self.read_control_material(store, ref)
+                self._admit_decode(raw)
+                self.work_chunk(decode_wire(raw, type_name='WorkChunk', bounds=self.bounds))
+            elif media == WORK_COMPLETION_MEDIA:
                 self.work_completion(self.read_control_material(store, ref))
             elif media == 'application/vnd.demiflow.record-selection.v1':
                 from demiflow.execution.contracts.record_selection import selection_roots
@@ -915,7 +939,9 @@ def _collect(journal, fence, *, bounds, max_objects=64, deadline=None, checkpoin
                     retired_object_page(journal, fence, checkpoint[0], checkpoint[1], bounds=bounds, after=after))
                 if not rows:
                     break
-                for store_id,digest,size,charge_id in rows:
+                for candidate in rows:
+                    store_id, digest, size, charge_id = (candidate[name] for name in (
+                        "store_id", "digest", "bytes", "charge_id"))
                     _check_time(deadline)
                     after = (store_id,digest)
                     if after in protected or charge_id is None:

@@ -479,11 +479,12 @@ class RunResourceState:
                              (scope_id, allocation_id)).fetchone()
         return None if row is None else {'spec_hash': row[0], 'observation': json.loads(row[1])}
 
-    def confirmed_work_exit(self, *, run_id, fence, allocation_id, boot_id, registered_boot):
+    def confirmed_work_exit(self, *, run_id, fence, allocation_id, boot_id, registered_boot, _db=None):
         """Read the closed original scope and real exit receipt for this work allocation."""
         scope_doc = self._document_column('s.document', bounded=True)
         observation_doc = self._document_column('a.document', bounded=True)
-        with self.journal._connection() as db:
+        from contextlib import nullcontext
+        with (self.journal._connection() if _db is None else nullcontext(_db)) as db:
             if not self._tables_exist(db):
                 return False
             row = db.execute(

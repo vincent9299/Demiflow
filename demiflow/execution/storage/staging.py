@@ -386,10 +386,6 @@ def apply_artifact_command(action: "RunAction", command: ArtifactCommand, *, bou
                            binding=None, checkpoint_cut_key=None) -> ArtifactReply:
     """Apply driver and worker artifact operations to the original run journal."""
     from demiflow.execution.storage.objects import ARTIFACT_STAGING_BUDGET
-    if (command.transfer_operation_id is not None
-            or command.allocation_scope_id is not None and command.checkpoint_id is None
-            and command.kind not in {'begin_staging', 'prepare_staging', 'grow_staging', 'settle_staging', 'release_staging'}):
-        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Chunk closure/retirement requires its complete custody transaction')
     identifier(command.operation_id)
     identifier(command.owner)
     journal = action.context.journal
@@ -406,9 +402,36 @@ def apply_artifact_command(action: "RunAction", command: ArtifactCommand, *, bou
         from demiflow.execution.storage.gc import material_closure_members
 
         members = material_closure_members(action.context, bounds, (command.ref,))
+        chunk_root = None
+        if command.allocation_scope_id is not None:
+            from demiflow.execution.contracts.dataflow import WORK_CHUNK_MEDIA, WORK_COMPLETION_MEDIA, ArtifactRef
+            from demiflow.execution.contracts.dataflow_codec import decode_wire
+            from demiflow.execution.storage.objects import RunArtifactStore
+            from demiflow.execution.storage.segments import block_totals, SEGMENTS_MEDIA
+            from contextlib import closing
+            name = {WORK_CHUNK_MEDIA: 'WorkChunk', WORK_COMPLETION_MEDIA: 'WorkCompletion'}.get(command.ref.media_type)
+            if name is None or command.ref.size_bytes > min(bounds.max_control_bytes, bounds.max_resident_bytes // 32):
+                raise DataflowError('INVALID_CONTRACT', 'Scope root is not a bounded typed chunk descriptor')
+            with closing(RunArtifactStore(root=action.context.directory / '.dataflow-store', store_id=command.ref.store_id,
+                                         journal=None, bounds=bounds, readonly=True)) as view:
+                chunk_root = decode_wire(b''.join(view.read(command.ref, max_bytes=bounds.max_control_bytes)),
+                                         type_name=name, bounds=bounds)
+                chunk = chunk_root if name == 'WorkChunk' else chunk_root.chunk
+                if chunk is None or type(chunk.input_ref) is not ArtifactRef:
+                    raise DataflowError('INVALID_CONTRACT', 'Durable chunk requires its original indexed input')
+                actual = block_totals(view, chunk.input_ref, bounds)
+                if chunk.row_count == 0 and chunk.input_ref.size_bytes == 0:
+                    actual = (0, 0)  # Real empty EOF has the original zero-byte records leaf.
+                if actual != (chunk.row_count, chunk.encoded_bytes):
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Chunk input statistics differ from actual indexed material')
         journal.retain_artifact_closure(fence, command.ref, owner=command.owner, operation_id=command.operation_id,
-                                        members=members, binding=binding)
+            members=members, binding=binding, allocation_scope_id=command.allocation_scope_id,
+            chunk_root=chunk_root, bounds=bounds)
         return ArtifactReply(command.operation_id, True, 0)
+    if command.kind == 'retire_scope':
+        journal.retire_artifact_scope(fence, command.allocation_scope_id, owner=command.owner,
+                                     transfer_operation_id=command.transfer_operation_id, binding=binding)
+        return ArtifactReply(command.operation_id, None, 0)
     if command.kind == 'release_closure':
         journal.release_artifact_closure(fence, command.ref, owner=command.owner, operation_id=command.operation_id,
                                          binding=binding)
@@ -528,7 +551,7 @@ class DriverArtifactPort:
     def __init__(self, action: "RunAction", *, bounds: "Bounds"):
         self._action = action
         self._bounds = bounds
-        if action.context.journal.pending_dataflow_gc():
+        if action.context.journal.pending_dataflow_gc(mode='run_exclusive'):
             from demiflow.execution.storage.gc import recover_published_gc
             result = recover_published_gc(action.context.journal, action.context.fence)
             if result['blocked']:

@@ -528,7 +528,7 @@ class RunJournal:
                 raise ValueError('Managed attempts require action reservations')
             if self._managed(db) and (
                     db.execute('SELECT 1 FROM runtime_owner LIMIT 1').fetchone() is not None
-                    or db.execute("SELECT 1 FROM runtime_dataflow_gc WHERE status!='done' LIMIT 1").fetchone() is not None):
+                    or db.execute("SELECT 1 FROM runtime_dataflow_gc WHERE status!='done' AND mode='run_exclusive' LIMIT 1").fetchone() is not None):
                 raise ExecutionConflict('Native execution ownership or published GC is not settled')
             value = {'attempt': expected_attempt + 1, 'status': 'prepared', 'revision': expected_revision + 1,
                      'updated_at': time.time(), 'usage': old.get('usage', {}),
@@ -810,7 +810,7 @@ class RunJournal:
     def _reconcile_published_gc(self, fence):
         self._check_maintenance_deadline()
         from demiflow.execution.storage.lease import exclusive_here
-        if not exclusive_here(self.directory / '.dataflow-store') and self.pending_dataflow_gc():
+        if not exclusive_here(self.directory / '.dataflow-store') and self.pending_dataflow_gc(mode='run_exclusive'):
             from demiflow.execution.storage.gc import recover_published_gc
             result = recover_published_gc(self, fence, deadline=self._maintenance_deadline)
             if result.get('blocked'):
@@ -855,7 +855,7 @@ class RunJournal:
         self._reconcile_published_gc(fence)
         with self._transaction() as db:
             if (not exclusive_here(self.directory / '.dataflow-store') and
-                    db.execute("SELECT 1 FROM runtime_dataflow_gc WHERE status!='done' LIMIT 1").fetchone()):
+                    db.execute("SELECT 1 FROM runtime_dataflow_gc WHERE status!='done' AND mode='run_exclusive' LIMIT 1").fetchone()):
                 raise ExecutionConflict('Published artifact reconciliation must finish before publication')
             self._check_execution_owner(db, fence)
             yield db
@@ -1094,7 +1094,8 @@ class RunJournal:
             self._check_artifact_pin_origin(origin, row[1])
             return True
 
-    def retain_artifact_closure(self, fence, ref, *, owner, operation_id, members, binding=None):
+    def retain_artifact_closure(self, fence, ref, *, owner, operation_id, members, binding=None,
+                                allocation_scope_id=None, chunk_root=None, bounds=None):
         """Register a verified typed closure on the original owner and GC ledger."""
         from dataclasses import asdict
         from demiflow.execution.contracts.dataflow_errors import DataflowError
@@ -1107,20 +1108,25 @@ class RunJournal:
         if len(entries) > _MAX_ARTIFACT_OWNERS or (store_id, digest, key, ref.size_bytes) not in entries:
             raise DataflowError('INVALID_CONTRACT', 'Artifact closure lacks its root or exceeds the owner bound')
         member_digest = identity(entries)
+        from demiflow.execution.journal.chunk_custody import prepare as prepare_chunk, complete as complete_chunk
+        chunk_context = prepare_chunk(self, allocation_scope_id, chunk_root, bounds=bounds)
 
         with self.execution_guard(fence) as db:
             origin = self._artifact_worker_origin(db, binding)
+            complete_chunk(self, db, scope_id=allocation_scope_id, context=chunk_context, origin=origin,
+                           owner=owner, ref=ref, operation_id=operation_id, seal=False)
             if origin is not None and not db.execute(
                     'SELECT 1 FROM runtime_dataflow_staging s JOIN runtime_dataflow_settlements d USING(reservation_id) '
                     'WHERE s.worker_origin=? AND d.store_id=? AND d.digest=? AND s.publication=?',
                     (origin, store_id, digest, root)).fetchone():
                 raise DataflowError('FENCED', 'Worker can retain only an original closure it produced')
-            previous = db.execute('SELECT operation_id,root_document,worker_origin,members_digest,member_count,status '
+            previous = db.execute('SELECT operation_id,root_document,worker_origin,members_digest,member_count,status,allocation_scope_id '
                 'FROM runtime_artifact_closures WHERE store_id=? AND digest=? AND key=? AND owner=?',
                 (store_id, digest, key, owner)).fetchone()
             expected = (operation_id, root, origin, member_digest, len(entries))
             if previous is not None:
-                if previous[:5] != expected or previous[5] not in {'registering', 'complete'}:
+                if (previous[:5] != expected or previous[5] not in {'registering', 'complete'}
+                        or previous[6] != allocation_scope_id):
                     raise DataflowError('FENCED', 'Artifact closure differs from its original owner or operation')
                 if previous[5] == 'complete':
                     return
@@ -1132,8 +1138,8 @@ class RunJournal:
                 active_members = db.execute('SELECT count(*) FROM runtime_artifact_closure_members').fetchone()[0]
                 if active_members + len(entries) > _MAX_ARTIFACT_OWNERS:
                     raise DataflowError('BUDGET_EXCEEDED', 'Run artifact closure membership exceeds the owner bound')
-                db.execute('INSERT INTO runtime_artifact_closures(operation_id,store_id,digest,key,owner,root_document,worker_origin,members_digest,member_count,status,release_operation_id) VALUES (?,?,?,?,?,?,?,?,?,\'registering\',NULL)',
-                           (operation_id, store_id, digest, key, owner, root, origin, member_digest, len(entries)))
+                db.execute('INSERT INTO runtime_artifact_closures(operation_id,store_id,digest,key,owner,root_document,worker_origin,members_digest,member_count,status,release_operation_id,allocation_scope_id) VALUES (?,?,?,?,?,?,?,?,?,\'registering\',NULL,?)',
+                           (operation_id, store_id, digest, key, owner, root, origin, member_digest, len(entries), allocation_scope_id))
 
         for offset in range(0, len(entries), 64):
             with self.execution_guard(fence) as db:
@@ -1165,6 +1171,34 @@ class RunJournal:
                     "UPDATE runtime_artifact_closures SET status='complete' WHERE operation_id=? "
                     "AND status IN ('registering','complete')", (operation_id,)).rowcount:
                 raise DataflowError('UNKNOWN_EFFECT', 'Artifact closure has not completed its original membership')
+            complete_chunk(self, db, scope_id=allocation_scope_id, context=chunk_context, origin=origin,
+                           owner=owner, ref=ref, operation_id=operation_id)
+
+    def retire_artifact_scope(self, fence, allocation_scope_id, *, owner, transfer_operation_id, binding=None):
+        """Retire only the original producer after complete takeover or actual cleanup."""
+        from demiflow.execution.journal.chunk_custody import retire
+        return retire(self, fence, allocation_scope_id, owner=owner,
+                      transfer_operation_id=transfer_operation_id, binding=binding)
+
+    def settled_artifact_scopes(self, fence, action_id, *, after='', limit=64):
+        """Read durable settlement facts; logical release still belongs to 03/13."""
+        from demiflow.execution.contracts.recovery_contract import identifier
+        identifier(action_id)
+        if after:
+            identifier(after)
+        if type(limit) is not int or not 1 <= limit <= 64:
+            raise ValueError('Scope settlement page exceeds budget')
+        with self.execution_guard(fence) as db:
+            rows = db.execute("SELECT s.scope_id FROM runtime_artifact_scopes s WHERE s.action_id=? "
+                "AND s.scope_id>? AND s.status='settled' AND s.unused_bytes=0 "
+                "AND NOT EXISTS (SELECT 1 FROM runtime_artifact_scope_producers p WHERE p.scope_id=s.scope_id AND p.status!='retired') "
+                'AND NOT EXISTS (SELECT 1 FROM runtime_dataflow_staging t LEFT JOIN runtime_dataflow_settlements d '
+                'USING(reservation_id) WHERE t.allocation_scope_id=s.scope_id AND d.reservation_id IS NULL) '
+                "AND NOT EXISTS (SELECT 1 FROM runtime_artifact_closures c WHERE c.allocation_scope_id=s.scope_id AND c.status='registering') "
+                "AND NOT EXISTS (SELECT 1 FROM runtime_dataflow_gc g WHERE g.allocation_scope_id=s.scope_id AND g.status!='done') "
+                'ORDER BY s.scope_id LIMIT ?', (action_id, after, limit + 1)).fetchall()
+        values = tuple(row[0] for row in rows[:limit])
+        return values, values[-1] if len(rows) > limit else None
 
     def prior_worker_boot(self, *, allocation_id, fence):
         """Read the birth in the original logical authority when the host omits it."""
@@ -1321,72 +1355,141 @@ class RunJournal:
                 return None
             return self._dataflow_gc_protocol_row(db)
 
-    def pending_dataflow_gc(self):
+    def pending_dataflow_gc(self, *, mode=None, action_id=None):
+        from demiflow.execution.journal.chunk_gc import where
+        suffix, parameters = where(mode=mode, action_id=action_id)
         with self._connection() as db:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_dataflow_gc'").fetchone():
                 return False
-            return db.execute("SELECT 1 FROM runtime_dataflow_gc WHERE status!='done' LIMIT 1").fetchone() is not None
+            if 'mode' not in {r[1] for r in db.execute('PRAGMA table_info(runtime_dataflow_gc)')}:
+                if action_id is not None:
+                    return False
+                suffix, parameters = where(mode=mode, mode_column="'run_exclusive'")
+            return db.execute("SELECT 1 FROM runtime_dataflow_gc g WHERE g.status!='done'" + suffix + ' LIMIT 1',
+                              parameters).fetchone() is not None
 
-    def dataflow_gc_intents(self, *, limit=64):
+    def dataflow_gc_intents(self, *, limit=64, mode=None, action_id=None):
+        from demiflow.execution.journal.chunk_gc import GC_FIELDS, intent, where
         if type(limit) is not int or not 1 <= limit <= 64:
             raise ValueError('GC intent page exceeds budget')
+        suffix, parameters = where(mode=mode, action_id=action_id)
         with self._connection() as db:
-            rows = db.execute("SELECT gc_id,store_id,digest,bytes,charge_id,device,inode,status FROM runtime_dataflow_gc WHERE status!='done' ORDER BY gc_id LIMIT ?", (limit,)).fetchall()
-        names = ('gc_id','store_id','digest','bytes','charge_id','device','inode','status')
-        return [dict(zip(names, row)) for row in rows]
+            modern = 'mode' in {r[1] for r in db.execute('PRAGMA table_info(runtime_dataflow_gc)')}
+            if not modern:
+                if action_id is not None:
+                    return []
+                suffix, parameters = where(mode=mode, mode_column="'run_exclusive'")
+            fields = ','.join('g.' + name for name in GC_FIELDS) if modern else (
+                ','.join('g.' + name for name in GC_FIELDS[:8]) + ",'run_exclusive',NULL,NULL,NULL")
+            rows = db.execute('SELECT ' + fields +
+                " FROM runtime_dataflow_gc g WHERE g.status!='done'" + suffix + ' ORDER BY g.gc_id LIMIT ?',
+                (*parameters, limit)).fetchall()
+        return [intent(row) for row in rows]
 
-    def prepare_dataflow_gc(self, fence, *, store_id, digest, size, charge_id, inode, checkpoint=None):
+    def prepare_dataflow_gc(self, fence, *, store_id, digest, size, charge_id, inode, checkpoint=None,
+                            mode='run_exclusive', allocation_scope_id=None, root_revision=None, physical_proof=None):
         from demiflow.execution.contracts.recovery_contract import identity, RecoveryContractError
         from demiflow.execution.storage.lease import exclusive_here
-        if not exclusive_here(self.directory / '.dataflow-store'):
-            raise RecoveryContractError('GC requires the original exclusive physical lease')
+        from demiflow.execution.journal.chunk_gc import GC_FIELDS, intent, require_unowned, require_candidate, physical
+        if mode not in ('run_exclusive', 'chunk_object'):
+            raise RecoveryContractError('Unknown original GC mode')
+        if mode == 'run_exclusive':
+            if (allocation_scope_id is not None or root_revision is not None or physical_proof is not None
+                    or not exclusive_here(self.directory / '.dataflow-store')):
+                raise RecoveryContractError('GC requires the original exclusive physical lease')
+        elif checkpoint is not None:
+            raise RecoveryContractError('Chunk GC cannot replace the original checkpoint pause')
+        if (type(inode) is not tuple or len(inode) != 2
+                or any(type(value) is not int or not 0 <= value < 2**63 for value in inode)):
+            raise RecoveryContractError('GC requires its original physical object identity')
         gc_id = identity(['dataflow-published-gc-v1', store_id, digest, charge_id])
         with self.execution_guard(fence) as db:
+            old = db.execute('SELECT ' + ','.join(GC_FIELDS) + ' FROM runtime_dataflow_gc WHERE gc_id=?',
+                             (gc_id,)).fetchone()
+            if old is not None:
+                previous = intent(old)
+                if (previous['store_id'], previous['digest'], previous['bytes'], previous['charge_id'],
+                        previous['mode'], previous['allocation_scope_id'], previous['root_revision'], previous['device'], previous['inode']) != (
+                        store_id, digest, size, charge_id, mode, allocation_scope_id, root_revision, *inode):
+                    raise RecoveryContractError('GC changed its original allocation or responsibility')
+                if previous['physical_proof'] != physical_proof:
+                    raise RecoveryContractError('GC changed its original physical proof')
+                return gc_id
             if checkpoint is not None:
                 from demiflow.execution.journal.checkpoint_gc import require_ready, require_retired_object
                 action_id, pause_id, bounds = checkpoint
                 purpose = require_ready(db, fence, action_id, pause_id, bounds)
                 require_retired_object(db, purpose, store_id=store_id, digest=digest, charge_id=charge_id)
-            obj = db.execute('SELECT bytes,charge_id FROM runtime_dataflow_objects WHERE store_id=? AND digest=?', (store_id,digest)).fetchone()
+            obj = db.execute('SELECT bytes,charge_id FROM runtime_dataflow_objects WHERE store_id=? AND digest=?',
+                             (store_id, digest)).fetchone()
             if obj != (size, charge_id):
                 raise RecoveryContractError('GC does not own this object allocation')
-            if db.execute('SELECT 1 FROM artifact_owner WHERE store_id=? AND digest=? LIMIT 1', (store_id,digest)).fetchone():
-                raise RecoveryContractError('GC object still has an owner')
+            require_unowned(db, store_id, digest)
+            proof = None
+            if mode == 'chunk_object':
+                require_candidate(db, scope_id=allocation_scope_id, revision=root_revision,
+                                  store_id=store_id, digest=digest, charge_id=charge_id)
+                proof = physical(self, db, dict(gc_id=gc_id, store_id=store_id, digest=digest, bytes=size, inode=inode[1]),
+                                 physical_proof, phase='prepare')
             if db.execute('SELECT count(*) FROM runtime_dataflow_gc').fetchone()[0] >= 100000:
                 raise RecoveryContractError('GC journal count exceeds budget')
-            db.execute('INSERT OR IGNORE INTO runtime_dataflow_gc VALUES (?,?,?,?,?,?,?,?)',
-                (gc_id,store_id,digest,size,charge_id,*inode,'prepared'))
+            db.execute('INSERT INTO runtime_dataflow_gc (' + ','.join(GC_FIELDS) + ') VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+                (gc_id, store_id, digest, size, charge_id, *inode, 'prepared', mode,
+                 allocation_scope_id, root_revision, proof))
         return gc_id
 
-    def confirm_dataflow_gc_quarantine(self, fence, gc_id):
+    def confirm_dataflow_gc_quarantine(self, fence, gc_id, *, physical_proof=None):
+        from demiflow.execution.journal.chunk_gc import GC_FIELDS, intent, physical
+        from demiflow.execution.contracts.recovery_contract import RecoveryContractError
         with self.execution_guard(fence) as db:
+            row = db.execute('SELECT ' + ','.join(GC_FIELDS) + ' FROM runtime_dataflow_gc WHERE gc_id=?', (gc_id,)).fetchone()
+            if row is None:
+                raise RecoveryContractError('GC lacks its original prepared intent')
+            item = intent(row)
+            if item['status'] == 'done':
+                return
+            if item['mode'] == 'chunk_object':
+                physical(self, db, item, physical_proof, phase='quarantine')
+            elif physical_proof is not None:
+                raise RecoveryContractError('Physical object proof cannot change the original GC mode')
             db.execute("UPDATE runtime_dataflow_gc SET status='quarantined' WHERE gc_id=? AND status='prepared'", (gc_id,))
 
-    def finish_dataflow_gc(self, fence, gc_id):
-        """Debit exactly the original allocation once; old RPC receipts stay immutable."""
+    def finish_dataflow_gc(self, fence, gc_id, *, physical_proof=None):
+        """Refund the original allocation once, after its actual physical removal."""
         from demiflow.execution.contracts.recovery_contract import RecoveryContractError
         from demiflow.execution.storage.lease import exclusive_here
-        if not exclusive_here(self.directory / '.dataflow-store'):
-            raise RecoveryContractError('GC refund requires exclusive physical reconciliation')
+        from demiflow.execution.journal.chunk_gc import GC_FIELDS, intent, physical, require_unowned
         with self.execution_guard(fence) as db:
-            row = db.execute('SELECT store_id,digest,bytes,charge_id,status FROM runtime_dataflow_gc WHERE gc_id=?', (gc_id,)).fetchone()
-            if row is None or row[4] not in ('quarantined','done'):
+            row = db.execute('SELECT ' + ','.join(GC_FIELDS) + ' FROM runtime_dataflow_gc WHERE gc_id=?', (gc_id,)).fetchone()
+            if row is None or row[7] not in ('quarantined', 'done'):
                 raise RecoveryContractError('GC lacks verified physical quarantine')
-            if row[4] == 'done':
+            item = intent(row)
+            if item['status'] == 'done':
                 return 0
+            if item['mode'] == 'chunk_object':
+                physical(self, db, item, physical_proof, phase='finish')
+            elif physical_proof is not None or not exclusive_here(self.directory / '.dataflow-store'):
+                raise RecoveryContractError('GC refund requires exclusive physical reconciliation')
             from demiflow.execution.storage.gc import gc_paths
-            target, quarantine = gc_paths(self, dict(gc_id=gc_id, store_id=row[0], digest=row[1]))
+            target, quarantine = gc_paths(self, item)
             if target.exists() or quarantine.exists():
                 raise RecoveryContractError('GC physical removal is not confirmed')
-            store_id,digest,size,charge_id,_ = row
-            obj = db.execute('SELECT bytes,charge_id FROM runtime_dataflow_objects WHERE store_id=? AND digest=?', (store_id,digest)).fetchone()
-            charge = db.execute("SELECT amount FROM runtime_reservations WHERE name='artifact_staging_bytes' AND reservation_id=?", (charge_id,)).fetchone()
-            if obj != (size,charge_id) or charge != (size,):
+            store_id, digest, size, charge_id = (item[name] for name in ('store_id', 'digest', 'bytes', 'charge_id'))
+            require_unowned(db, store_id, digest)
+            obj = db.execute('SELECT bytes,charge_id FROM runtime_dataflow_objects WHERE store_id=? AND digest=?',
+                             (store_id, digest)).fetchone()
+            charge = db.execute("SELECT amount FROM runtime_reservations WHERE name='artifact_staging_bytes' AND reservation_id=?",
+                                (charge_id,)).fetchone()
+            if obj != (size, charge_id) or charge != (size,):
                 raise RecoveryContractError('GC allocation charge changed')
             db.execute("UPDATE runtime_reservations SET amount=0 WHERE name='artifact_staging_bytes' AND reservation_id=?", (charge_id,))
             db.execute("UPDATE runtime_budgets SET consumed=consumed-? WHERE name='artifact_staging_bytes'", (size,))
-            db.execute('DELETE FROM runtime_dataflow_objects WHERE store_id=? AND digest=?', (store_id,digest))
+            db.execute('DELETE FROM runtime_dataflow_objects WHERE store_id=? AND digest=?', (store_id, digest))
             db.execute("UPDATE runtime_dataflow_gc SET status='done' WHERE gc_id=?", (gc_id,))
+            # The original physical allocation is unique even when several scopes
+            # used deduplicated content. Closed scopes never regain spendable L.
+            db.execute("UPDATE runtime_artifact_scope_members SET status='removed' WHERE store_id=? AND digest=?",
+                       (store_id, digest))
             return size
 
     def bind_execution_action(self, fence, action_id, declaration):
