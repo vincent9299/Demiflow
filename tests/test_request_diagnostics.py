@@ -60,7 +60,7 @@ def test_real_prompt_http_attempt_uses_original_worker_ring(tmp_path, fixture_ht
     monkeypatch.setenv('SYNTHETIC_JSON_KEY', 'fixture-only')
     config = parse_prompt_pack(json.dumps(json_definition(fixture_http['base'])))
     with RunContext.start(tmp_path / 'run', execution=_config()):
-        rows = data.from_items([{'instruction': str(i)} for i in range(3)]).map_prompt_async(
+        rows = data.from_items([{'instruction': str(i)} for i in range(3)]).map_prompt(
             'answer', config=config, inputs=['instruction'], output='answer', max_requests=3,
             concurrency=1, options={'trust_env': False}).take_all(max_rows=3, max_bytes=65536)
     assert len(rows) == len(fixture_http['requests']) == len(samples) == 3

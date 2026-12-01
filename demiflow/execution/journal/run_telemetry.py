@@ -381,7 +381,7 @@ def series(target, *, attempt=None, points=600, resolution="raw"):
         with closing(connect(path)) as db:
             if resolution == "raw":
                 where = " WHERE attempt=?" if attempt is not None else ""
-                args = (attempt, points) if attempt is not None else (points,)
+                args = (attempt, points + 1) if attempt is not None else (points + 1,)
                 rows = db.execute(
                     "SELECT sequence,attempt,epoch,time,substr(document,1,2049) FROM samples"
                     + where
@@ -390,7 +390,7 @@ def series(target, *, attempt=None, points=600, resolution="raw"):
                 )
             else:
                 where = " WHERE attempt=?" if attempt is not None else ""
-                args = (attempt, points) if attempt is not None else (points,)
+                args = (attempt, points + 1) if attempt is not None else (points + 1,)
                 rows = db.execute(
                     "SELECT attempt,bucket,substr(document,1,1025) FROM minutes"
                     + where
@@ -399,7 +399,11 @@ def series(target, *, attempt=None, points=600, resolution="raw"):
                 )
             result = []
             size = 0
+            truncated = False
             for row in rows:
+                if len(result) == points:
+                    truncated = True
+                    break
                 if resolution == "raw":
                     value = _sample(row)
                 else:
@@ -408,6 +412,7 @@ def series(target, *, attempt=None, points=600, resolution="raw"):
                         raise ValueError("Optional aggregate identity differs")
                 size += len(row[-1].encode())
                 if size > 240 * 1024:
+                    truncated = True
                     break
                 if (
                     resolution == "minute"
@@ -421,7 +426,7 @@ def series(target, *, attempt=None, points=600, resolution="raw"):
                 availability="available",
                 resolution=resolution,
                 retention="last_execution_window",
-                truncated=size > 240 * 1024,
+                truncated=truncated,
             )
     except (
         OSError,

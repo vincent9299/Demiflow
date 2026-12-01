@@ -584,7 +584,7 @@ class RunReader:
     def _modern_events(self):
         return 'attempt' in {row[1] for row in self.db.execute('PRAGMA table_info(action_events)')}
 
-    def _events(self, *, attempt=None, action_id=None, kinds=None, through=False):
+    def _events(self, *, attempt=None, action_id=None, action_ids=None, kinds=None, through=False):
         clauses, args = [], []
         modern = self._modern_events()
         if modern and attempt is not None:
@@ -592,6 +592,9 @@ class RunReader:
             args.append(attempt)
         if action_id is not None:
             clauses.append('action_id=?'); args.append(action_id)
+        if action_ids is not None:
+            clauses.append('action_id IN (' + ','.join('?' for _ in action_ids) + ')')
+            args.extend(action_ids)
         if kinds:
             clauses.append('kind IN (' + ','.join('?' for _ in kinds) + ')'); args.extend(kinds)
         where = ' WHERE ' + ' AND '.join(clauses) if clauses else ''
@@ -709,9 +712,7 @@ class RunReader:
         manifest = self.document('manifest', _MANIFEST_BYTES)
         state, current = self.state(attempt)
         selected = state.get('attempt', 1)
-        events = [] if detail == 'identity' else self._events(attempt=selected)
-        if action_ids is not None:
-            events = [e for e in events if e['action_id'] in action_ids]
+        events = [] if detail == 'identity' else self._events(attempt=selected, action_ids=action_ids)
         actions = {}
         for event in events:
             actions.setdefault(event['action_id'], {})[event['kind']] = event['value']
@@ -726,11 +727,15 @@ class RunReader:
                         raise RunReadError('Completion exceeds budget', code='resource_limit')
                     completion = _bounded_object(row[0], _object=False)
             if self.has_table('node_observations'):
-                count, size = self.db.execute('SELECT count(*),coalesce(sum(length(CAST(document AS BLOB))),0) FROM node_observations' + scope, args).fetchone()
+                node_scope, node_args = scope, args
+                if action_ids is not None:
+                    node_scope += (' AND ' if scope else ' WHERE ') + 'action_id IN (' + ','.join('?' for _ in action_ids) + ')'
+                    node_args += tuple(action_ids)
+                count, size = self.db.execute('SELECT count(*),coalesce(sum(length(CAST(document AS BLOB))),0) FROM node_observations' + node_scope, node_args).fetchone()
                 if count > OBSERVATION_COUNT or size > 8 * 1024**2:
                     raise RunReadError('Node observation store exceeds budget', code='resource_limit')
                 observations = [dict(action_id=a, node_id=n, occurrence=o, **_bounded_object(raw.encode()))
-                                for a, n, o, raw in self.db.execute('SELECT action_id,node_id,occurrence,document FROM node_observations' + scope + ' ORDER BY action_id,node_id,occurrence', args)]
+                                for a, n, o, raw in self.db.execute('SELECT action_id,node_id,occurrence,document FROM node_observations' + node_scope + ' ORDER BY action_id,node_id,occurrence', node_args)]
         outputs = {}
         if detail != 'identity':
             for spec in (manifest or {}).get('outputs', {}).values():
@@ -741,6 +746,73 @@ class RunReader:
                     events=[{k:v for k,v in e.items() if k != 'attempt'} for e in events],
                     actions=actions, current_attempt=current, revision=(self.document('execution_state', _STATE_BYTES) or {}).get('revision', 0),
                     output_projections=outputs)
+
+    def native_report_facts(self, *, selected_attempt, current_attempt, detail, action_ids):
+        """Bounded original native facts in this transaction, never reconstructed history.
+
+        Native action and budget tables hold the latest run-wide state, not one
+        row per attempt. Historical reports must not relabel them as old facts.
+        At most 64 actions / 4 MiB and 256 budget entries are exposed; callers
+        can select particular action IDs when a report is truncated.
+        """
+        facts = dict(identity=None, availability='unavailable', scope='run_cumulative',
+                     actions=None, budgets=None, truncated=False, next_action_after=None)
+        if not self.has_table('runtime_identity'):
+            return facts
+        row = self.db.execute('SELECT ' + _TEXT_BYTES + ' FROM runtime_identity LIMIT 1',
+                              (MAX_DOCUMENT_BYTES + 1,)).fetchone()
+        if not row:
+            return facts
+        if type(row[0]) is not bytes or len(row[0]) > MAX_DOCUMENT_BYTES:
+            raise RunReadError('Native identity exceeds report budget', code='resource_limit')
+        original = _bounded_object(row[0])
+        facts['identity'] = {key: original.get(key) for key in ('run_id', 'format', 'stream_protocol', 'entry_identity')}
+        if detail == 'identity':
+            facts['availability'] = 'identity_only'
+            return facts
+        if selected_attempt != current_attempt:
+            facts['reason'] = 'historical_native_snapshot_not_recorded'
+            return facts
+        actions, size = {}, 0
+        if self.has_table('runtime_actions'):
+            fields = ('declaration', 'snapshot', 'result') if detail == 'full' else ('result',)
+            columns = ','.join('CASE WHEN typeof(' + name + ")='text' THEN substr(CAST(" + name +
+                               ' AS BLOB),1,1048577) WHEN ' + name + " IS NULL THEN NULL ELSE X'00' END" for name in fields)
+            where, args = '', ()
+            if action_ids is not None:
+                where = ' WHERE action_id IN (' + ','.join('?' for _ in action_ids) + ')'
+                args = tuple(action_ids)
+            rows = self.db.execute('SELECT action_id,' + columns + ' FROM runtime_actions' + where +
+                                   ' ORDER BY action_id LIMIT 65', args)
+            for aid, *raws in rows:
+                if type(aid) is not str or not 1 <= len(aid) <= 64:
+                    raise RunReadError('Invalid native action identity')
+                if any(raw is not None and len(raw) > MAX_DOCUMENT_BYTES for raw in raws):
+                    raise RunReadError('Native action exceeds report budget', code='resource_limit')
+                row_size = sum(len(raw) for raw in raws if raw is not None)
+                if len(actions) == 64 or size + row_size > 4 * 1024**2:
+                    facts['truncated'] = True
+                    facts['next_action_after'] = next(reversed(actions), None)
+                    break
+                actions[aid] = {key: _bounded_object(raw, _object=key == 'declaration')
+                                for key, raw in zip(fields, raws)}
+                size += row_size
+        budgets = None
+        if self.has_table('runtime_budgets'):
+            budgets = {}
+            for name, consumed, ceiling in self.db.execute(
+                    'SELECT substr(name,1,65),consumed,ceiling FROM runtime_budgets ORDER BY name LIMIT 257'):
+                if (type(name) is not str or not 1 <= len(name) <= 64
+                        or any(type(v) is not int or not 0 <= v < 2**63 for v in (consumed, ceiling))
+                        or consumed > ceiling):
+                    raise RunReadError('Invalid original native budget')
+                if len(budgets) == 256:
+                    facts['truncated'] = True
+                    break
+                budgets[name] = dict(consumed=consumed, ceiling=ceiling)
+        facts.update(availability='partial' if facts['truncated'] else 'available',
+                     actions=actions, budgets=budgets)
+        return facts
 
     def preparation_evidence(self):
         """Conservative evidence only; directory ownership remains the host's."""

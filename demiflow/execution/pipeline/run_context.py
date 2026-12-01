@@ -10,6 +10,7 @@ from contextlib import contextmanager, ExitStack
 from contextvars import ContextVar, copy_context
 from dataclasses import replace
 from pathlib import Path
+from typing import Any, Literal, Mapping, Sequence
 import fcntl
 import os
 import tempfile
@@ -306,6 +307,57 @@ class RunContext:
     @limits.setter
     def limits(self, value):
         self._limits = value
+
+    def report(self, *, attempt: int | None = None,
+               action_ids: Sequence[str] | None = None,
+               detail: Literal['identity', 'summary', 'full'] = 'summary') -> Mapping[str, Any]:
+        """Read the original run facts without executing or recovering work.
+
+        ``attempt`` selects recorded history; ``action_ids`` filters actions
+        before reading their documents. ``detail`` selects identity, summary,
+        or full historical documents plus optional sampled diagnostics.
+        Native budgets are cumulative run facts, never estimated token/cost
+        totals. Missing facts remain unavailable. All reliable fields share
+        one read-only snapshot; diagnostics have a separate bounded time range.
+        """
+        import sqlite3
+        from demiflow.execution.journal.run_reader import RunReadError, read_run
+        from demiflow.execution.journal.run_telemetry import series
+
+        if (action_ids is not None and (not isinstance(action_ids, Sequence)
+                or isinstance(action_ids, (str, bytes)) or len(action_ids) > 10000)):
+            raise RunReadError('Invalid report action selection', code='invalid_request')
+        selected_ids = None if action_ids is None else tuple(action_ids)
+        try:
+            with read_run(self.directory, deadline=time.monotonic() + 1.) as reader:
+                value = reader.execution_view(detail=detail, action_ids=selected_ids, attempt=attempt)
+                selected = value['state'].get('attempt', 1)
+                facts = reader.native_report_facts(selected_attempt=selected,
+                    current_attempt=value['current_attempt'], detail=detail, action_ids=selected_ids)
+                ref = getattr(self, 'ref', None)
+                if ref is not None and (facts['identity'] or {}).get('run_id') not in (None, ref.run_id):
+                    raise RunReadError('Report run identity differs from its RunRef')
+                value['native_facts'] = facts
+        except (sqlite3.Error, ValueError, TypeError, KeyError, UnicodeError) as exc:
+            if isinstance(exc, RunReadError):
+                raise
+            raise RunReadError('Original run facts could not be read') from exc
+
+        config = self.execution or self.requested_execution
+        disabled = not config or not config.diagnostics
+        diagnostics = dict(availability='disabled' if disabled else 'unavailable',
+                           points=None, time_range=None, truncated=False)
+        if detail == 'full' and (not disabled or selected != value['current_attempt']):
+            sampled = series((config and config.diagnostics_root) or self.directory,
+                             attempt=selected, resolution='raw', points=600)
+            if sampled['availability'] == 'available':
+                points = [point for point in sampled['points'] if point.get('kind') == 'engine_sample'
+                          and (selected_ids is None or point['action_id'] in selected_ids)]
+                diagnostics.update(availability='partial' if points else 'unavailable', points=points,
+                    time_range=([points[0]['time'], points[-1]['time']] if points else None),
+                    truncated=sampled.get('truncated', False), retention=sampled.get('retention'))
+        value['diagnostics'] = diagnostics
+        return value
 
     @staticmethod
     def validate_recovery_identity(configuration):
