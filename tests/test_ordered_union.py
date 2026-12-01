@@ -325,6 +325,15 @@ def test_repeated_cold_restore_does_not_grow_unread_future_port(tmp_path, monkey
         initialize(runner, executor)
         runners.append(runner)
     monkeypatch.setattr(WorkerGraphRunner, '__init__', remember)
+    close_failures = []
+    close = DataflowExecution.close
+    def closed(execution):
+        try:
+            return close(execution)
+        except BaseException as error:
+            close_failures.append((type(error).__name__, str(error)))
+            raise
+    monkeypatch.setattr(DataflowExecution, 'close', closed)
     seen = []
     def interrupt(execution, image):
         assert not image.cut.final
@@ -365,6 +374,10 @@ def test_repeated_cold_restore_does_not_grow_unread_future_port(tmp_path, monkey
                 with monkeypatch.context() as patch:
                     patch.setattr(DataflowExecution, '_finish_publication', interrupt)
                     _ordered_ranges().take_all(max_rows=37, max_bytes=65536)
+        # An expected interruption must not hide a saturated cleanup response
+        # in exception notes and rely on a racing background lease release.
+        assert not close_failures
+        assert context._lease is None and not context._draining
     assert len(seen) == 5
     try:
         with RunContext.resume(ref) as run, data.local_execution(workers=4, partitions=1, worker_mode='thread'):

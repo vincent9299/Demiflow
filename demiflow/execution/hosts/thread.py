@@ -250,6 +250,10 @@ class ThreadHostEndpoint(_EndpointBase):
                 future.result(timeout=min(.01, remaining))
             except TimeoutError:
                 pass
+        if progress is not None:
+            # The final pull may contain the returns that fund this response.
+            # A completed Future skips the next wait-loop progress callback.
+            progress(self, deadline)
         result = future.result()
         if self._frame_admission is not None:
             self._frame_admission.admit_owned_reply(result)

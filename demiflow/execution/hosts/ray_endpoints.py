@@ -349,6 +349,8 @@ class RayHostEndpoint(_EndpointBase):
                 raise DataflowError("DEADLINE_EXCEEDED", "Ray worker control command timed out")
             for event in self._pull_ready(limit=self._services.bounds.max_pending_events - len(self._events)):
                 self._early_event(event)
+        if progress is not None:
+            progress(self, deadline)
         self._accept_final_observations(result)
         if "error" in result:
             from demiflow.execution.contracts.dataflow_failures import restore_failure

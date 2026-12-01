@@ -3039,6 +3039,17 @@ class DataflowExecution:
         endpoint's socket, whose K3 response belongs to the waiting call.
         """
         self._settle_polled_controls()
+        # K3 owns the current connection's next response, but its previously
+        # received return events still belong to the ordinary control pump.
+        # Leaving them here can fill completion room with the very ACKs needed
+        # to finish that same K3 call. Transfer their existing holds, without
+        # reading the connection or admitting any new business work.
+        room = self._bounds.max_pending_events - len(self._polled_events)
+        for event in current.take_received_events(max_events=max(0, room)):
+            if event.allocation_id != current._allocation_id or event.boot_id != current._boot_id:
+                raise DataflowError('FENCED', 'Cleanup event came from a different original connection')
+            self._polled_events.append(event)
+        self._settle_polled_controls()
         for endpoint in self._endpoints.values():
             if endpoint is current or time.monotonic() >= deadline:
                 continue
