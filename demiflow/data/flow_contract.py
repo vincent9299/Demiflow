@@ -27,6 +27,7 @@ KINDS = {
     "flat_map",
     "batch_map",
     "run_stream",
+    "run",
     "count",
     "reduce",
     "take_all",
@@ -145,7 +146,7 @@ def validate_semantics(value, parameters, *, historical=False):
             if kind == "map"
             else (
                 {"action"}
-                if kind in {"write_table", "run_stream", "take_all", 'require_columns'}
+                if kind in {"write_table", "run_stream", "run", "take_all", 'require_columns'}
                 else {"bridge"} if kind in {"materialize", "from_items"} else {"stream"} if kind == "batch_map" else {"lazy"}
             )
         )
@@ -217,10 +218,15 @@ def normalize_arguments(kind, execution, arguments):
         validate_take_all(result['max_rows'], result['max_bytes'])
         if result['max_rows'] > 128 or result['max_bytes'] > 256 * 1024:
             raise ValueError('Forge value collection is limited to 128 rows and 256 KiB')
-    if kind == 'run_stream':
+    if kind in {'run', 'run_stream'}:
         for key in ('on_progress', 'on_drain', 'cancellation', 'queue_factory', 'stop_file'):
             if result.get(key) is not None:
                 raise ValueError(key + ' requires a declared native resource/callback contract')
+    if kind == 'run':
+        # Same scalar validation as the SDK request; no action or owner is made.
+        from .execution_contract import Run
+        Run(None, None, None, None, result.get('log_every', 0), None,
+            result.get('stall_timeout'), None)
     if kind == "read_table":
         result["columns"] = list(result.get("columns") or ())
         result["projection"] = dict(result.get("projection") or {})
@@ -342,7 +348,7 @@ def analyze_fields(kind, execution, arguments, *, inputs, callables, resources):
     elif kind == "union":
         for other in inputs[1:]:
             schema = transfer_fields(kind, schema, arguments, other=other)
-    elif kind != "run_stream":
+    elif kind not in {"run", "run_stream"}:
         schema = transfer_fields(kind, schema, arguments, returns=returns,
                                  other=inputs[1] if len(inputs) > 1 else None)
     if kind == 'write_table' and arguments.get('schema') is not None:
