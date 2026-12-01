@@ -10,12 +10,13 @@ def _decode(value):
             kind=value['native_declaration'];data=value['value']
             from ..secrets import Secret
             from ..objects import LocalObjectStore
-            from .raw_contract import HttpSource,CosSource,FetchPolicy
+            from .raw_contract import HttpSource,CosSource,FetchPolicy,LocalSource
             if kind=='secret':return Secret(data['secret_env'])
             if kind=='local_store':return LocalObjectStore(**{k:v for k,v in data.items() if k!='layout'})
             if kind=='http_source':return HttpSource(**_decode(data))
             if kind=='cos_source':return CosSource(**_decode(data))
             if kind=='fetch_policy':return FetchPolicy(**_decode(data))
+            if kind=='local_source':return LocalSource(**_decode(data))
             raise ValueError('Unknown native fetch declaration')
         if set(value)=={'secret_env'}:
             from ..secrets import Secret
@@ -27,9 +28,9 @@ def _decode(value):
 def normalize_declaration(kind,arguments):
     from ..secrets import Secret,public
     from ..objects import LocalObjectStore
-    from .raw_contract import HttpSource,CosSource,FetchPolicy
+    from .raw_contract import HttpSource,CosSource,FetchPolicy,LocalSource
     target={'secret':Secret,'local_store':LocalObjectStore,'http_source':HttpSource,
-            'cos_source':CosSource,'fetch_policy':FetchPolicy}[kind]
+            'cos_source':CosSource,'fetch_policy':FetchPolicy,'local_source':LocalSource}[kind]
     obj=target(**_decode(arguments))
     value=(obj.recovery_identity() if kind=='local_store' else public(obj) if kind=='secret' else obj.declaration())
     return {'native_declaration':kind,'value':value}

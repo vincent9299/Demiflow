@@ -21,7 +21,7 @@ from .dataset import Dataset, MaterializedDataset
 
 
 
-@_flow_api('from_items', execution='bridge', role='bridge')
+@_flow_api('from_items', execution='bridge', role='source', version=2)
 def from_items(items: list[Any]) -> MaterializedDataset:
     """Create a materialized Dataset from a bounded Driver list.
 

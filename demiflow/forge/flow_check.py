@@ -227,6 +227,8 @@ class FlowChecker:
 
     def _resolve(self, value):
         value = self.tree.resolve(value)
+        if isinstance(value, Symbol) and value.name in self.catalog.get('modules', ()):
+            return value  # A public module is a namespace, never a native call.
         if isinstance(value, Symbol) and value.name in self.symbols:
             return API(self.symbols[value.name])
         return value
@@ -319,6 +321,13 @@ class FlowChecker:
                 return True, self._expr(node.value, env, module) if node.value else None
             if isinstance(node, ast.Expr):
                 self._expr(node.value, env, module)
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                # This uses the same passive resolver as module imports; the
+                # later helper joins the sealed source closure without import.
+                namespace = dict(self.tree.load(module))
+                namespace.update(env)
+                self.tree._imports(module, node, namespace, False)
+                env.update(namespace)
             elif isinstance(node, (ast.Assign, ast.AnnAssign)):
                 value = self._expr(node.value, env, module)
                 targets = (
@@ -494,7 +503,7 @@ class FlowChecker:
             return self.tree.literal(node, module)
         if isinstance(node, ast.Name):
             if node.id in env:
-                return env[node.id]
+                return self._resolve(env[node.id])
             namespace = self.tree.load(module)
             if node.id in namespace:
                 return self._resolve(namespace[node.id])
@@ -1498,6 +1507,26 @@ class FlowChecker:
                         module,
                     )
                 self.writes.add(uri)
+            if kind == 'write':
+                target = values['target']
+                if not isinstance(target, DeclaredValue) or target.type != scalar('lance_write_spec'):
+                    self.fail('FL-09', 'Graph write requires a passive native target', node, module)
+                declaration = target.value['value']
+                uri = declaration['uri']
+                expected = declaration['expected_version']
+                if uri not in self.targets:
+                    self.fail('FL-09', 'Output must be a declared workspace-owned target', node, module)
+                if isinstance(self.targets, dict) and self.targets[uri] != {
+                        'mode': values['mode'], 'expected_version': expected}:
+                    self.fail('FL-09', 'Graph write differs from its declared mode/baseline', node, module)
+                if declaration['storage_options']:
+                    self.fail('FL-09', 'Managed output requires a local target', node, module)
+                overlap = any(t['uri'] == uri for t in self.tables.values())
+                if uri in self.writes or overlap and not (values['mode'] == 'overwrite' and type(expected) is int):
+                    self.fail('FL-09', 'Graph write requires one declared target occurrence and baseline', node, module)
+                if values['mode'] != 'create' and expected is None:
+                    self.fail('FL-09', 'Existing-output writes require a fixed expected_version', node, module)
+                self.writes.add(uri)
             if kind == "materialize":
                 stream = False
         try:
@@ -1650,7 +1679,7 @@ class FlowChecker:
         for index, ds in enumerate(inputs):
             self.edges.append({"from": ds.node, "to": identifier, "port": index})
             self.consumed.add(ds.node)
-        if sem["role"] in {"action", "bridge", "query"}:
+        if kind in {'take', 'take_all', 'iter_rows', 'iter_batches', 'materialize', 'run'}:
             self.actions.append(identifier)
         if result == 'value':
             if kind == "fit":

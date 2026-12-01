@@ -32,6 +32,7 @@ KINDS = {
     "count",
     "reduce",
     "take_all",
+    "take", "iter_rows", "iter_batches", "write",
     "from_items",
     "require_columns",
     "sort", "repartition", "shuffle", "block_order", "sample",
@@ -142,14 +143,14 @@ def validate_semantics(value, parameters, *, historical=False):
             raise ValueError(
                 "Native flow dataset port arity conflicts with its semantics"
             )
-        if bool(ports) != (kind in {"map", "filter", "flat_map", "batch_map", "map_batches", "reduce"}):
+        if bool(ports) != (kind in {"map", "filter", "flat_map", "batch_map", "map_batches", "reduce", "write"}):
             raise ValueError("Native callable port conflicts with its semantics")
         modes = (
             {"lazy", "stream"}
             if kind == "map"
             else (
                 {"action"}
-                if kind in {"write_table", "run_stream", "run", "take_all", 'require_columns'}
+                if kind in {"write_table", "run_stream", "run", "take_all", "take", "iter_rows", "iter_batches", 'require_columns'}
                 else {"bridge"} if kind in {"materialize", "from_items"} else {"stream"} if kind == "batch_map" else {"lazy"}
             )
         )
@@ -188,6 +189,19 @@ def normalize_stream_parameters(arguments, *, batch=False, effective=True):
 def normalize_arguments(kind, execution, arguments):
     """Pure native normalization; managed resource admission is separate."""
     result = dict(arguments)
+    if kind == 'write':
+        from ..lance.flow_contract import normalize_dataset_write
+        return normalize_dataset_write(result)
+    if kind == 'take':
+        from .execution_contract import validate_take
+        validate_take(result['n'], result['format'])
+    if kind == 'iter_batches':
+        from .execution_contract import normalize_batch_format
+        size = result['batch_size']
+        result['batch_size'] = None if size is None else int(size)
+        if result['batch_size'] is not None and result['batch_size'] <= 0:
+            raise ValueError('Dataset.iter_batches batch_size must be positive or None')
+        result['normalized_format'] = normalize_batch_format(result['batch_format'])
     if kind == 'map_batches':
         from .batch_options import batch_options
         result = batch_options(result, described_catch=True)
@@ -288,6 +302,13 @@ def analyze_fields(kind, execution, arguments, *, inputs, callables, resources):
     if kind not in KINDS:
         raise ValueError("No native analyzer for this contract")
     schema = inputs[0] if inputs else {}
+    if kind in {'write', 'iter_rows', 'iter_batches'}:
+        return {'fields': schema, 'kind': 'WriteOp' if kind == 'write' else kind,
+                'driver': 'pull', 'input_driver': 'either',
+                'cardinality': 'one', 'order': 'preserved'}
+    if kind == 'take' and arguments['format'] not in {'rows', 'default'}:
+        return {'fields': {}, 'value_type': scalar('native_batch'), 'driver': 'pull',
+                'input_driver': 'either', 'cardinality': 'bounded', 'order': 'preserved'}
     if kind in {'sort', 'repartition', 'shuffle', 'block_order', 'sample'}:
         from .flow_ordering import analyze_ordering
         return analyze_ordering(kind, arguments, inputs=inputs)
@@ -316,7 +337,7 @@ def analyze_fields(kind, execution, arguments, *, inputs, callables, resources):
         return {'fields': outputs, 'driver': 'stream', 'input_driver': 'either',
                 'cardinality': 'zero_or_more', 'order': 'unspecified',
                 'callable_form': 'awaitable' if callables[0].get('async') else 'sync'}
-    if kind == 'take_all':
+    if kind in {'take_all', 'take'}:
         def json_type(value):
             kind = value['kind']
             if kind in {'str', 'int', 'float', 'bool', 'none', 'never'}:

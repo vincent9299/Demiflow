@@ -1359,6 +1359,7 @@ class Dataset:
             LogicalPlan(), self._executor,
         )
 
+    @_flow_api("take", datasets=("self",), role="query", execution="action")
     def take(self, n: int = 20, *, format: str = "rows") -> Any:
         """Return at most n rows as Python values or one formatted batch."""
         return self._executor.execute(_actions.Take(self._source, self._plan, n, format))
@@ -1462,10 +1463,12 @@ class Dataset:
             Std, on, ddof=ddof, ignore_nulls=ignore_nulls,
         )
 
+    @_flow_api("iter_rows", datasets=("self",), execution="action")
     def iter_rows(self) -> Iterable[object]:
         """Execute and consume rows incrementally without building a driver list."""
         return self._executor.execute(_actions.IterRows(self._source, self._plan))
 
+    @_flow_api("iter_batches", datasets=("self",), execution="action")
     def iter_batches(
         self,
         *,
@@ -1492,6 +1495,8 @@ class Dataset:
         return self._executor.schema(self._source, self._plan)
 
 
+    @_flow_api("write", datasets=("self",), effects=("write_table",),
+               callable_ports=({'name': 'when', 'role': 'predicate', 'optional': True},))
     def write(self, target, *, mode: str, commit_scope: str = "whole",
               request_policy: str | None = None, when=None, output_ref: str | None = None) -> Dataset:
         """Declare a write barrier and continue with its original Dataset rows.

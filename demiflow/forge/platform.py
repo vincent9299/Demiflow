@@ -20,7 +20,7 @@ from .schema import ForgeError
 
 
 PUBLIC_MODULES = (
-    "demiflow", "demiflow.data", "demiflow.execution", "demiflow.operator_llm", "demiflow.agent",
+    "demiflow", "demiflow.data", "demiflow.lance", "demiflow.execution", "demiflow.operator_llm", "demiflow.agent",
     "demiflow.inference", "demiflow.services", "demiflow.objects", "demiflow.embeddings",
     "demiflow.collect.raw_contract", "demiflow.secrets", "demiflow.queue",
 )
@@ -167,6 +167,12 @@ def _signature(value, kind, maximum):
                 if (type(declared) is dataclasses.Field and p.default is dataclasses._HAS_DEFAULT_FACTORY
                         and any(declared.default_factory is factory for factory in (dict, list, tuple))):
                     declared_default = {} if declared.default_factory is dict else [] if declared.default_factory is list else ()
+                elif (type(declared) is dataclasses.Field and p.default is dataclasses._HAS_DEFAULT_FACTORY
+                        and 'demiflow_flow_default' in declared.metadata):
+                    # A native pure declaration may provide an accepted literal
+                    # equivalent. Catalogue inspection never runs its factory.
+                    declared_default = declared.metadata['demiflow_flow_default']
+                    bounded_json(declared_default, maximum)
             item["default"] = _literal(declared_default)
             item["default_value"] = default_value(declared_default)
             label += " = " + item["default"]
