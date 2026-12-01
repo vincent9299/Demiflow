@@ -351,7 +351,7 @@ def invoke_unary(
     elif kind in ("MapOp", "BoundMapOp", "AsyncMapOp", "DeduplicateOp", "AgentMapOp",
                   "prompt", "agent", "fetch", "document", "VectorSearchOp", "SearchWebOp",
                   "RegisterDocumentsOp", "ReadDocumentsOp"):
-        one_row = kind in ('MapOp', 'BoundMapOp') and cfg.get('row_result') == 'mapping'
+        one_row = cfg.get('row_result') == 'mapping'
         try:
             result = _observed_call(_invoke_scoped, instance, row, (record,), spec, observe=observe)
         except Exception as exc:
@@ -370,7 +370,7 @@ def invoke_unary(
         if one_row:
             from demiflow.operators.arrow_batches import map_row
 
-            yield output_record(record.record_id, position, map_row(result), sequence, services)
+            yield output_record(record.record_id, position, map_row(result), sequence, services, material_refs=materials)
             return
         if result is None:
             return

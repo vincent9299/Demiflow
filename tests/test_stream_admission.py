@@ -26,7 +26,7 @@ def test_reservation_survives_downstream_failure(tmp_path):
         raise RuntimeError('sink failed')
     with pytest.raises(RuntimeError, match='sink failed'):
         (data.from_items([row]).admit_rows(path=path, key='id', quotas=[{'on': [], 'limit': 1}])
-            .map(fail).run_stream())
+            .map(fail).run())
     out = (data.from_items([dict(id='new'), row]).admit_rows(path=path, key='id', quotas=[{'on': [], 'limit': 1}])
         .take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert [r['admission']['status'] for r in out] == ['limited', 'admitted']
@@ -44,16 +44,16 @@ def test_policy_and_identity_mismatch_are_not_rebudgeted(tmp_path):
     with pytest.raises(ValueError, match='different keys'):
         collect([dict(id='a', group='x', url='2')], path)
     with pytest.raises(ValueError, match='policy changed'):
-        data.from_items([]).admit_rows(path=path, key='id').run_stream()
+        data.from_items([]).admit_rows(path=path, key='id').run()
 
 
 def test_admission_bounds_and_skipped_rows(tmp_path):
     with pytest.raises(ValueError, match='max_entries'):
         (data.from_items([{'id': 'a'}, {'id': 'b'}]).admit_rows(
-            path=tmp_path/'a', key='id', max_entries=1).run_stream())
+            path=tmp_path/'a', key='id', max_entries=1).run())
     with pytest.raises(ValueError, match='max_key_bytes'):
         (data.from_items([{'id': '宽'*8}]).admit_rows(
-            path=tmp_path/'b', key='id', max_key_bytes=8).run_stream())
+            path=tmp_path/'b', key='id', max_key_bytes=8).run())
     out = (data.from_items([{'skip': True}, {'id': 'a'}]).admit_rows(path=tmp_path/'c', key='id',
             when=lambda r: not r.get('skip')).take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert [r['admission']['status'] for r in out] == ['skipped', 'admitted']

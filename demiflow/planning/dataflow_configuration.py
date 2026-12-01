@@ -329,7 +329,7 @@ def _admitted(node) -> frozenset | None:
         keys |= VARIANT_KEYS
     if _has_field(kind, '_execution_token'):
         keys |= CONTROL_KEYS
-    if kind == 'AsyncMapOp' and node.kernel.configuration.get('material_output') is True:
+    if kind == 'MapOp' and node.kernel.configuration.get('material_output') is True:
         keys |= {'resource_budget', 'material_output', 'request_policy_ref'}
     if kind == 'MapBatchesOp':
         keys |= {'default_batch_size', *PREDICTION_KEYS}

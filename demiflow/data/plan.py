@@ -292,7 +292,7 @@ class AsyncMapOp(LogicalOp):
 
 
 @dataclass(frozen=True)
-class DeduplicateOp(AsyncMapOp):
+class DeduplicateOp(MapOp):
     """Online keyed uniqueness, retaining durable first-arrival ownership."""
     on: Tuple[str, ...] = ()
     key: str = ''
@@ -644,7 +644,7 @@ class VectorSearchOp(MapOp):
 
 
 @dataclass(frozen=True)
-class SearchWebOp(AsyncMapOp):
+class SearchWebOp(MapOp):
     """Native web search node; request/result fields are recorded in the plan."""
     requests: str = ''
     output: str = ''
@@ -652,7 +652,7 @@ class SearchWebOp(AsyncMapOp):
 
 
 @dataclass(frozen=True)
-class RegisterDocumentsOp(AsyncMapOp):
+class RegisterDocumentsOp(MapOp):
     request: str = ''
     output: str = ''
 
@@ -664,7 +664,7 @@ class RegisterDocumentsBatchOp(BatchMapOp):
 
 
 @dataclass(frozen=True)
-class ReadDocumentsOp(AsyncMapOp):
+class ReadDocumentsOp(MapOp):
     request: str = ''
     output: str = ''
 

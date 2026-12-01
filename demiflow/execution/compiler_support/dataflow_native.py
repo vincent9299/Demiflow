@@ -85,13 +85,16 @@ def _ordinary_fetch_declaration(operation):
     callable_spec = getattr(operation, 'callable', None)
     if fetch is not None and getattr(callable_spec, 'target', None) is fetch.FetchFactory:
         from demiflow.execution.contracts.dataflow_errors import DataflowError
-        from demiflow.data.plan import AsyncMapOp
+        from demiflow.data.plan import MapOp
 
         args = callable_spec.constructor_args
-        if (type(operation) is not AsyncMapOp or len(args) != 1
+        controls = getattr(operation, 'stream_options', None)
+        if (type(operation) is not MapOp or controls is None or len(args) != 1
                 or type(args[0]) is not fetch.FetchDeclaration
                 or callable_spec.constructor_kwargs or callable_spec.call_args or callable_spec.call_kwargs
-                or operation.execution != 'inline' or operation.concurrency != args[0].concurrency):
+                or controls.execution != 'inline' or controls.concurrency != args[0].concurrency
+                or controls.callable_scope != 'stage' or controls.row_result != 'mapping'
+                or controls.catch or operation.cache is not None):
             raise DataflowError('INVALID_CONTRACT', 'Download requires its passive ordinary declaration')
         return args[0]
     return None

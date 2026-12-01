@@ -79,7 +79,9 @@ def operation_capability(operation):
         return {"kind": kind, "driver": "stream", "native_options": False,
                 "stream_options": False, "bound": False, "native": True}
     kinds = {
-        ops.MapOp: "map", ops.BoundMapOp: "map", ops.VectorSearchOp: "map", ops.AgentMapOp: "map", ops.FilterOp: "filter",
+        ops.MapOp: "map", ops.BoundMapOp: "map", ops.VectorSearchOp: "map", ops.AgentMapOp: "map",
+        ops.SearchWebOp: "map", ops.DeduplicateOp: "map", ops.RegisterDocumentsOp: "map",
+        ops.ReadDocumentsOp: "map", ops.FilterOp: "filter",
         ops.FlatMapOp: "flat_map", ops.MapBatchesOp: "map_batches", ops.EmbeddingMapOp: "map_batches", ops.PredictOp: "predict",
         ops.AsyncMapOp: "async_map", ops.BatchMapOp: "batch_map",
         ops.LimitOp: "limit", ops.SelectColumnsOp: "project", ops.DropColumnsOp: "drop",
@@ -102,7 +104,8 @@ def operation_capability(operation):
     native = getattr(operation, "native_options", None) if type(operation) in kinds else None
     if type(operation) is ops.PredictOp:
         native = operation.native_options or operation.fit.recipe.predictor.native_options
-    stream = operation.stream_options if type(operation) in {ops.MapOp, ops.BoundMapOp, ops.VectorSearchOp, ops.AgentMapOp} else None
+    stream = operation.stream_options if type(operation) in {ops.MapOp, ops.BoundMapOp, ops.VectorSearchOp, ops.AgentMapOp,
+        ops.SearchWebOp, ops.DeduplicateOp, ops.RegisterDocumentsOp, ops.ReadDocumentsOp} else None
     fact = {"kind": kind, "driver": "stream" if kind in {"async_map", "batch_map", "map_batches"} or stream is not None else "pull",
             "native_options": native is not None, "stream_options": stream is not None,
             "bound": type(operation) is ops.BoundMapOp}

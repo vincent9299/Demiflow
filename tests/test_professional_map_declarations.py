@@ -56,3 +56,24 @@ def test_checked_embedding_keeps_batch_members_and_validates_real_results(server
     assert [row['text'] for row in rows] == ['a', 'b', 'c']
     assert all(len(row['embedding']) == 3 for row in rows)
     assert [body['input'] for body in server['bodies']] == [['a', 'b'], ['c']]
+
+
+def test_domain_rows_share_mapping_contract_without_starting_resources(tmp_path):
+    from demiflow.data.plan import MapOp, SearchWebOp, DeduplicateOp
+    from demiflow.execution.seal.plan_facts import operation_facts
+    from test_raw_fetch import policy
+    from test_search_ordinary_kernel import session
+    engines = [{'name': 'alpha', 'module': 'tests.native_search_fixtures.adapter',
+                'revision': 'fixture-v1', 'base_url': 'http://unused.invalid', 'enable_http': True}]
+    source = data.from_items([{'id': 'a', 'request': {'uri': 'http://unused.invalid/a'}, 'queries': []}])
+    plans = [source.map_fetch(policy=policy(), concurrency=1),
+             source.map_search_web(requests='queries', output='found', session=session(tmp_path, engines), concurrency=1),
+             source.deduplicate('id', path=tmp_path / 'admission.sqlite', key='id', keep_duplicates=True)]
+    assert [type(plan._plan.operations[-1]) for plan in plans] == [MapOp, SearchWebOp, DeduplicateOp]
+    for plan in plans:
+        operation = plan._plan.operations[-1]
+        assert isinstance(operation, MapOp) and operation.stream_options.row_result == 'mapping'
+        fact = operation_facts(operation)
+        assert fact['kind'] == 'map' and fact['arguments']['row_result'] == 'mapping'
+    assert not (tmp_path / 'admission.sqlite').exists()
+    assert not (tmp_path / 'search.sqlite').exists()

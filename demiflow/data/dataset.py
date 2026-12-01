@@ -631,10 +631,10 @@ class Dataset:
 
     # map_stage 已于 2026-09-07 移除：actor 形态输入由 map_async 多态承接
     # （策略随对象、显式 kwargs 覆盖、记入计划算子表供 aclose）。注入
-    # 形态二元：map（惰性 fn）与 map_async（流式 fn|actor）。
+    # Domain declarations share the ordinary row contract and owner lifecycle.
 
     def _native_web_node(self, actor, node_type, fields, concurrency, queue_depth, label, node_concurrency=None, concurrency_group=None):
-        declared = self.map_async(actor, concurrency=concurrency, queue_depth=queue_depth, label=label, node_concurrency=node_concurrency, concurrency_group=concurrency_group)
+        declared = self.map(actor, concurrency=concurrency, queue_depth=queue_depth, label=label, node_concurrency=node_concurrency, concurrency_group=concurrency_group)
         operation = declared._plan.operations[-1]
         return Dataset(self._source, self._plan.append(node_type(**vars(operation), **fields)),
                        self._executor, declared._stages)
@@ -687,7 +687,7 @@ class Dataset:
             configuration={"reference": reference, "output": output, "root": str(root),
                            "layout": layout, "max_bytes": max_bytes, "label": label},
             bindings={"reference": reference})
-        return self.map_async(actor, concurrency=concurrency, queue_depth=queue_depth, label=label, execution='thread')
+        return self.map(actor, concurrency=concurrency, queue_depth=queue_depth, label=label, execution='thread')
 
     @_flow_api('decode_document', datasets=('self',), execution='stream',
                normalize=_collect_contract.normalize_document, analyze=_collect_contract.analyze_document)
@@ -705,7 +705,7 @@ class Dataset:
             configuration={"column": column, "output": output, "max_bytes": max_bytes,
                            "max_blocks": max_blocks, "label": label},
             bindings={"column": column})
-        return self.map_async(actor, concurrency=concurrency, queue_depth=queue_depth, label=label, execution='thread')
+        return self.map(actor, concurrency=concurrency, queue_depth=queue_depth, label=label, execution='thread')
 
     @_flow_api('encode_image', datasets=('self',), execution='stream',
                normalize=_collect_contract.normalize_image, analyze=_collect_contract.analyze_image)
@@ -726,7 +726,7 @@ class Dataset:
             configuration={"column": column, "output": output, "max_side": max_side,
                            "quality": quality, "max_bytes": max_bytes, "label": label},
             bindings={"column": column})
-        return self.map_async(actor, concurrency=concurrency, queue_depth=queue_depth, label=label, execution='thread')
+        return self.map(actor, concurrency=concurrency, queue_depth=queue_depth, label=label, execution='thread')
 
     @_flow_api('parse_wikitext', datasets=('self',), execution='stream',
                normalize=_collect_contract.normalize_wiki, analyze=_collect_contract.analyze_wiki)
@@ -742,7 +742,7 @@ class Dataset:
             configuration={"column": column, "output": output, "max_chars": max_chars,
                            "max_nodes": max_nodes, "max_depth": max_depth, "label": label},
             bindings={"column": column})
-        return self.map_async(actor, concurrency=concurrency, queue_depth=queue_depth, label=label, execution='thread')
+        return self.map(actor, concurrency=concurrency, queue_depth=queue_depth, label=label, execution='thread')
 
     @_flow_api('map_fetch', datasets=('self',), execution='stream', effects=('network',))
     def map_fetch(self, *, request='request', output='result', policy=None,
@@ -755,9 +755,9 @@ class Dataset:
                                    max_bytes=max_bytes, concurrency=concurrency, queue_depth=queue_depth,
                                    label=label, node_concurrency=node_concurrency, concurrency_group=concurrency_group,
                                    request_policy=request_policy)
-        operation = AsyncMapOp(CallableSpec.create(FetchFactory, fn_constructor_args=(plan,)),
-                               concurrency, depth, (), label, node_concurrency=node_concurrency, concurrency_group=concurrency_group)
-        return Dataset(self._source, self._plan.append(operation), self._executor, self._stages)
+        return self.map(FetchFactory, fn_constructor_args=(plan,), concurrency=concurrency,
+                        queue_depth=depth, label=label, node_concurrency=node_concurrency,
+                        concurrency_group=concurrency_group)
 
 
     def register_documents(self, *, request, output, library, max_bytes=2*1024*1024,
@@ -870,7 +870,7 @@ class Dataset:
             configuration={"path": str(path), "key": key, "output": output,
                            "unique_on": list(unique_on), "max_entries": max_entries},
             bindings={"key": key})
-        return self.map_async(actor, concurrency=1, queue_depth=queue_depth, label='admit_'+output)
+        return self.map(actor.__call__, concurrency=1, queue_depth=queue_depth, label='admit_'+output)
 
     def deduplicate(self, on, *, path, key, output='deduplication', when=None,
                     keep_duplicates=False, max_entries=100000, max_key_bytes=16384,
@@ -897,8 +897,9 @@ class Dataset:
             output=output, when=when, max_entries=max_entries, max_key_bytes=max_key_bytes,
             max_disk_bytes=max_disk_bytes, queue_depth=queue_depth)
         operation = declared._plan.operations[-1]
-        typed = DeduplicateOp(**{**vars(operation), 'label': 'deduplicate_'+output},
-                              on=fields, key=key, output=output)
+        from dataclasses import replace
+        typed = DeduplicateOp(**{**vars(operation), 'stream_options': replace(
+            operation.stream_options, label='deduplicate_'+output)}, on=fields, key=key, output=output)
         from demiflow.execution.seal.plan_facts import _deduplicate_arguments
         from demiflow.execution.contracts.recovery_contract import identity
         actor = operation.callable.target.__self__
@@ -1216,7 +1217,7 @@ class Dataset:
             max_request_bytes=max_request_bytes, max_expansion_bytes=max_expansion_bytes,
             max_input_items=max_input_items, max_measure_bytes=max_measure_bytes,
             concurrency=concurrency, queue_depth=queue_depth, label=label)
-        return self.map_async(actor, concurrency=concurrency, queue_depth=queue_depth, label=label, execution='thread')
+        return self.map(actor, concurrency=concurrency, queue_depth=queue_depth, label=label, execution='thread')
 
     @_flow_api('prompt', datasets=('self',), execution='stream', effects=('network',),
                callable_ports=({'name': 'when', 'role': 'predicate', 'optional': True},),

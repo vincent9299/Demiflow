@@ -123,7 +123,7 @@ def test_map_fetch_has_no_destination_and_rejects_undeclared_request_policy(tmp_
         with pytest.raises(TypeError, match='store'):
             dataset.map_fetch(store='first-result')
         policy = FetchPolicy(http=HttpSource(allow_private=True))
-        with pytest.raises(DataflowError, match='no authenticated sender configuration'):
+        with pytest.raises(DataflowError, match='Unknown run request policy: undeclared'):
             with RunContext.start(tmp_path / 'run'), data.local_execution(worker_mode='thread', partitions=1):
                 dataset.map_fetch(policy=policy, request_policy='undeclared').take_all(max_rows=1, max_bytes=65536)
         assert calls == {}
@@ -176,6 +176,6 @@ def test_unsealed_ordinary_callback_cannot_attach_a_typed_material(tmp_path):
         return MaterialOutput(row)
 
     with interrupted_run(tmp_path / 'run'), data.local_execution(worker_mode='thread', partitions=1):
-        rows = data.from_items([{'i': 1}]).map_async(forged)
+        rows = data.from_items([{'i': 1}]).map(forged)
         with pytest.raises(DataflowError, match='Ordinary callback cannot attach runtime materials'):
             rows.take_all(max_rows=4, max_bytes=4*1024**2)

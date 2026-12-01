@@ -20,10 +20,10 @@ def test_deduplicate_releases_before_source_finishes_and_keeps_composite_identit
     rows = [{'id': 'a', 'concept': 'x', 'sha': 'same'},
             {'id': 'b', 'concept': 'x', 'sha': 'same'},
             {'id': 'c', 'concept': 'y', 'sha': 'same'}]
-    ds = (data.from_items(rows).map_async(source, concurrency=1, queue_depth=1)
+    ds = (data.from_items(rows).map(source, concurrency=1, queue_depth=1)
         .deduplicate(['concept', 'sha'], path=tmp_path/'keys', key='id'))
     assert any(isinstance(op, DeduplicateOp) for op in ds._plan.operations)
-    ds.map(consume).run_stream()
+    ds.map(consume).run()
     assert [e['value'] for e in events(seen)] == ['a', 'c']
     replay = (data.from_items(rows[::-1]).deduplicate(['concept', 'sha'], path=tmp_path/'keys', key='id')
         .take_all(max_rows=1_000_000, max_bytes=1024**3))
@@ -34,7 +34,7 @@ def test_deduplicate_preserves_quota_free_journal_and_duplicate_receipts(tmp_pat
     path = tmp_path/'keys'
     rows = [{'id': 'a', 'sha': '1'}, {'id': 'b', 'sha': '1'}, {'skip': True}]
     options = dict(path=path, key='id', output='result', when=lambda r: not r.get('skip'))
-    data.from_items(rows).admit_rows(unique_on=['sha'], **options).run_stream()
+    data.from_items(rows).admit_rows(unique_on=['sha'], **options).run()
     seen = (data.from_items(rows[::-1]).deduplicate('sha', keep_duplicates=True, **options)
         .take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert [r['result']['status'] for r in seen] == ['skipped', 'duplicate', 'admitted']
@@ -47,12 +47,12 @@ def test_deduplicate_failure_replay_and_capacity_are_explicit(tmp_path):
     rows = [{'id': 'a', 'sha': '1'}, {'id': 'b', 'sha': '1'}]
     with pytest.raises(RuntimeError, match='downstream failed'):
         (data.from_items(rows).deduplicate('sha', path=path, key='id', max_entries=1)
-            .map(fail).run_stream())
+            .map(fail).run())
     seen = (data.from_items(rows[::-1]).deduplicate('sha', path=path, key='id', max_entries=1)
         .take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert [r['id'] for r in seen] == ['a']
     with pytest.raises(ValueError, match='max_entries'):
-        data.from_items([{'id': 'c', 'sha': '2'}]).deduplicate('sha', path=path, key='id', max_entries=1).run_stream()
+        data.from_items([{'id': 'c', 'sha': '2'}]).deduplicate('sha', path=path, key='id', max_entries=1).run()
 
 
 @pytest.mark.parametrize('fields', [None, [], [''], ['x']*33, ['x'*257]])
