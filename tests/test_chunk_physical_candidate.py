@@ -164,7 +164,7 @@ def test_public_graph_candidate_reuses_real_owner_bounds_and_sealed_loader(tmp_p
                   options={'default_partitions': 1}) as execution:
         original, graph = execution._physical, execution._graph
         chosen = _compile_chunk_candidate(graph, original, **source_facts(execution))
-        assert chosen.schema == 'demiflow.physical_dataflow.v7'
+        assert chosen.schema == 'demiflow.physical_dataflow.v8'
         chunk, = chosen.chunk_policies.values()
         assert chunk.handoff_mode == 'memory_incremental' and chunk.max_chunk_spill_bytes == 0
         assert chunk.max_pending_chunks == 2 and 0 < chunk.max_rows <= 64

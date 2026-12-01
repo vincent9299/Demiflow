@@ -81,3 +81,34 @@ def test_actual_hash_router_uses_the_same_mapping_equality_as_relational_kernels
         assert routed.reader_id == consumers[expected]
     assert group_key({'k': {'a': 1, 'b': 2}}, ('k',)) == group_key({'k': {'b': 2, 'a': 1}}, ('k',))
     assert len({group_key({'k': x}, ('k',)) for x in (-0.0, 0.0, 1, True, (1,), [1])}) == 6
+
+
+def test_forward_route_uses_authenticated_producer_ordinal():
+    from demiflow.execution.exchange.dataflow_channels import _route_targets
+    edge = make('ExchangeSpec', routing='forward', producer_partitions=('p9', 'p1'),
+                consumer_partitions=('c1', 'c9'))
+    assert _route_targets(None, spec=edge, ordinal=900, window=1, producer_partition='p9') == ('c1',)
+    assert _route_targets(None, spec=edge, ordinal=0, window=1, producer_partition='p1') == ('c9',)
+    with pytest.raises(DataflowError, match='original producer'):
+        _route_targets(None, spec=edge, ordinal=0, window=1)
+    with pytest.raises(DataflowError, match='sealed channel'):
+        _route_targets(None, spec=edge, ordinal=0, window=1, producer_partition='foreign')
+
+
+def test_real_plan_seals_derived_layout_and_rejects_forged_claims(tmp_path):
+    from test_checkpoint_work_window import prepared, identity_row
+    from demiflow.planning.dataflow_place import validate_physical_dataflow
+    from demiflow.execution.contracts.dataflow_codec import compute_physical_digest
+    with prepared(tmp_path, data.range(8).map(identity_row), limits={'max_row_bytes': 128}) as execution:
+        physical = execution._physical
+        assert physical.schema == 'demiflow.physical_dataflow.v8'
+        validate_physical_dataflow(execution._graph, physical)
+        for stage in physical.stages:
+            assert set(stage.output_distributions) == set(stage.occurrences)
+            assert stage.instance_resident_bytes + stage.work_buffer_bytes == stage.resident_bytes
+        edge = physical.exchanges[0]
+        forged = replace(edge, distribution=replace(edge.distribution, order='global'))
+        changed = replace(physical, exchanges=(forged, *physical.exchanges[1:]))
+        changed = replace(changed, plan_id=compute_physical_digest(changed))
+        with pytest.raises(DataflowError, match='Exchange distribution'):
+            validate_physical_dataflow(execution._graph, changed)

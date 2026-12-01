@@ -32,7 +32,7 @@ def infer_output_distribution(node, input_distributions, *, output_partitions):
     if len(output_partitions) == 1:
         return _plain(output_partitions, order=order)
     kind = spec.kind
-    keep = kind in {'FilterOp', 'RandomSampleOp', 'LimitOp', 'WriteOp'} or node.kind == 'terminal'
+    keep = kind in {'FilterOp', 'RandomSampleOp', 'LimitOp', 'WriteOp', 'repartition', 'repartition_hash'} or node.kind == 'terminal'
     keys = incoming.keys
     facts = spec.configuration.get('execution_contract', {})
     lineage = facts.get('field_lineage')
@@ -80,7 +80,7 @@ def routed_distribution(producer, spec, requirement):
     return _plain(partitions)
 
 
-def infer_layouts(graph, stages, exchanges):
+def infer_layouts(graph, stages, exchanges, *, optimize=False):
     """Recompute every occurrence and channel after the final route selection."""
     from .dataflow_place import _topo_order
     owners = {occ: stage for stage in stages for occ in stage.occurrences}
@@ -100,8 +100,67 @@ def infer_layouts(graph, stages, exchanges):
         for edge in incoming[occ]:
             if edge.edge_id not in channels or edge.producer not in outputs or edge.input_port in inputs:
                 raise DataflowError('INVALID_CONTRACT', 'Distribution graph lacks one original routed input')
-            layout = routed_distribution(outputs[edge.producer], channels[edge.edge_id],
-                                         requirements.get(edge.input_port, {}))
+            original = channels[edge.edge_id]
+            producer = outputs[edge.producer]
+            requirement = requirements.get(edge.input_port, {})
+            if requirement.get('kind') == 'range':
+                raise DataflowError('UNSUPPORTED_CAPABILITY', 'Range partition execution is not implemented')
+            if (optimize and original.routing == 'hash' and producer.kind == 'hash'
+                    and producer.partitions == original.producer_partitions
+                    and len(producer.partitions) == len(original.consumer_partitions)
+                    and producer.keys == original.keys
+                    and producer.key_encoding_version == requirement.get('key_encoding_version')
+                    and producer.partition_function == requirement.get('partition_function')):
+                original = replace(original, routing='forward', keys=(), distribution=None)
+                channels[edge.edge_id] = original
+            layout = routed_distribution(producer, original, requirement)
             inputs[edge.input_port] = routed[edge.edge_id] = layout
         outputs[occ] = infer_output_distribution(node, inputs, output_partitions=owners[occ].partitions)
-    return outputs, routed
+    return outputs, routed, tuple(channels[edge.edge_id] for edge in exchanges)
+
+
+def instance_residency(graph, stage):
+    """Count proven fixed instance owners once; unknown heap has no extra grant."""
+    from demiflow.execution.contracts.dataflow import shared_binding
+    nodes = {node.occurrence_id: node for node in graph.nodes}
+    owners = {}
+    for occurrence in stage.occurrences:
+        config = nodes[occurrence].kernel.configuration
+        amount = config.get('instance_resident_bytes', 0)
+        if type(amount) is not int or amount < 0:
+            raise DataflowError('INVALID_CONTRACT', 'Instance residency must be nonnegative bytes')
+        shared = shared_binding(config, occurrence)
+        owner = shared['owner'] if shared is not None else occurrence
+        if owner in owners and owners[owner] != amount:
+            raise DataflowError('INVALID_CONTRACT', 'Shared instance residency facts disagree')
+        owners[owner] = amount
+    return sum(owners.values())
+
+
+def bind_layouts(graph, stages, exchanges, *, optimize=False):
+    """Bind the sole derived distribution and split the already granted memory."""
+    outputs, routed, selected = infer_layouts(graph, stages, exchanges, optimize=optimize)
+    bound = []
+    for stage in stages:
+        resident = max(stage.resident_bytes, stage.profile.requests['memory_bytes'])
+        fixed = instance_residency(graph, stage)
+        if fixed >= resident:
+            raise DataflowError('RESOURCE_INFEASIBLE', 'Fixed instance residency leaves no work buffer')
+        bound.append(replace(stage, resident_bytes=resident,
+            instance_resident_bytes=fixed, work_buffer_bytes=resident - fixed,
+            output_distributions={occ: outputs[occ] for occ in stage.occurrences}))
+    return tuple(bound), tuple(replace(edge, distribution=routed[edge.edge_id]) for edge in selected)
+
+
+def validate_layouts(graph, physical):
+    """Check the sealed claims against original operations and actual routes."""
+    outputs, routed, _ = infer_layouts(graph, physical.stages, physical.exchanges)
+    for stage in physical.stages:
+        expected = {occ: outputs[occ] for occ in stage.occurrences}
+        if (stage.output_distributions != expected
+                or stage.instance_resident_bytes != instance_residency(graph, stage)
+                or stage.resident_bytes < stage.profile.requests['memory_bytes']):
+            raise DataflowError('INVALID_CONTRACT', 'Stage layout or fixed memory differs from original facts')
+    for edge in physical.exchanges:
+        if edge.distribution != routed[edge.edge_id]:
+            raise DataflowError('INVALID_CONTRACT', 'Exchange distribution differs from its actual route')

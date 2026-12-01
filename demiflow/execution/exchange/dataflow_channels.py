@@ -241,7 +241,7 @@ def resolve_record(encoded, *, store, bounds, frame_call=None):
 
 # -- X004 ---------------------------------------------------------------------
 
-def route_record(record, *, spec, state):
+def route_record(record, *, spec, state, producer_partition=None):
     """Select reader(s) for one record with a recoverable routing ordinal.
 
     The ordinal is drawn once per call for every routing kind so a resumed run
@@ -263,7 +263,7 @@ def route_record(record, *, spec, state):
     # business payload into a legacy control envelope just to discard it: v3
     # sends bounded data bytes and small authenticated control locators. The
     # explicit frozen K4 bridge still validates its own inline/ref callers.
-    return _routed_records(record, spec=spec, ordinal=ordinal, window=window)
+    return _routed_records(record, spec=spec, ordinal=ordinal, window=window, producer_partition=producer_partition)
 
 
 def _route_record_document(record, *, spec, state, bounds, resident_bytes=None, retained=0,
@@ -297,7 +297,7 @@ def _route_record_document(record, *, spec, state, bounds, resident_bytes=None, 
     # Codec admission can wait for original peer ACKs. A refused/retried
     # workspace must not consume a routing ordinal or change delivery identity.
     ordinal = state.values().get(spec.channel_id, 0)
-    targets = _route_targets(record, spec=spec, ordinal=ordinal, window=window)
+    targets = _route_targets(record, spec=spec, ordinal=ordinal, window=window, producer_partition=producer_partition)
     if state.next_ordinal(spec.channel_id) != ordinal:
         _fail('FENCED', 'routing counter changed outside its original serial owner')
     return _routed_records(record, spec=spec, ordinal=ordinal, window=window, targets=targets), raw
@@ -324,8 +324,9 @@ def _route_context(record, *, spec, state, advance=True, validate=True):
     return ordinal, window
 
 
-def _routed_records(record, *, spec, ordinal, window, targets=None):
-    targets = _route_targets(record, spec=spec, ordinal=ordinal, window=window) if targets is None else targets
+def _routed_records(record, *, spec, ordinal, window, targets=None, producer_partition=None):
+    targets = _route_targets(record, spec=spec, ordinal=ordinal, window=window,
+                             producer_partition=producer_partition) if targets is None else targets
     return tuple(RoutedRecord(reader_id=target,
                               delivery_id=identity(["dataflow-delivery-v3", record.record_id,
                                                     spec.edge_id, target, ordinal]),
@@ -333,7 +334,7 @@ def _routed_records(record, *, spec, ordinal, window, targets=None):
                  for target in targets)
 
 
-def _route_targets(record, *, spec, ordinal, window):
+def _route_targets(record, *, spec, ordinal, window, producer_partition=None):
     """Select original reader IDs after the caller authenticates the record.
 
     Live routing owns validation, the ordinal and delivery identities above.
@@ -343,9 +344,13 @@ def _route_targets(record, *, spec, ordinal, window):
     """
     consumers = spec.consumer_partitions
     if spec.routing == "forward":
-        if len(consumers) != 1:
-            _fail("INVALID_CONTRACT", "forward routing needs exactly one reader")
-        targets = consumers
+        if producer_partition is None:
+            if len(consumers) != 1:
+                _fail("INVALID_CONTRACT", "Forward ordinal routing needs its original producer partition")
+            targets = consumers
+        else:
+            from .streams import exchange_stream_targets
+            targets = exchange_stream_targets(spec, producer_partition)
     elif spec.routing == "hash":
         if not spec.keys:
             _fail("INVALID_CONTRACT", "hash routing needs declared keys")
@@ -921,7 +926,7 @@ def _verify_completion_deliveries(deliveries, state, spec, *, store, bounds, par
                 # block envelope: target rows may have holes in route sequence.
                 # Key-based/forward routes can still verify membership exactly.
                 if spec.routing != 'rebalance':
-                    targets = _route_targets(record, spec=spec, ordinal=payload['first_route_sequence'], window=spec.credit_bytes)
+                    targets = _route_targets(record, spec=spec, ordinal=payload['first_route_sequence'], window=spec.credit_bytes, producer_partition=partition)
                     if payload['target_partition'] not in targets:
                         _fail('CORRUPT_ARTIFACT', 'completion block contains a foreign routed record')
             if (observed_bytes != ref.size_bytes or digest.hexdigest() != ref.digest
@@ -939,7 +944,7 @@ def _verify_completion_deliveries(deliveries, state, spec, *, store, bounds, par
         options = dict(record_id=payload["record_id"], sequence=payload["sequence"], bounds=bounds)
         record = (decode_document(raw, **options) if frame_call is None else
                   frame_call(decode_document, raw, **options))
-        targets = _route_targets(record, spec=spec, ordinal=payload["route_sequence"], window=spec.credit_bytes)
+        targets = _route_targets(record, spec=spec, ordinal=payload["route_sequence"], window=spec.credit_bytes, producer_partition=partition)
         if payload["target_partition"] not in targets or record.encoded_bytes != credits[delivery_id]:
             _fail("CORRUPT_ARTIFACT", "completion delivery differs from its route or charged size")
 

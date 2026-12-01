@@ -486,7 +486,9 @@ def specialize_graph_exchanges(graph, stages, exchanges, *, bounds):
                 raise DataflowError('INVALID_CONTRACT', 'router edge has no declared branch')
             updates.update(producer_partitions=(reader,), consumer_partitions=owners[edge.consumer].partitions,
                            routing='forward', keys=())
-        result.append(replace(exchange, **updates))
+        # Routing/partition overrides invalidate the old derived layout.
+        # The original planner immediately re-derives all downstream facts.
+        result.append(replace(exchange, distribution=None, **updates))
     return constrain_graph_storage(graph, tuple(result))
 
 

@@ -376,7 +376,14 @@ def plan_exchanges(
     *,
     policy: RuntimePolicy,
     bounds: Bounds,
-) -> tuple[ExchangeSpec, ...]:
+    exchange_overrides: tuple[ExchangeSpec, ...] | None = None,
+) -> tuple[tuple[StageSpec, ...], tuple[ExchangeSpec, ...]]:
+    from .dataflow_distribution import bind_layouts
+    if exchange_overrides is not None:
+        if (len(exchange_overrides) != len(graph.edges)
+                or {edge.edge_id for edge in exchange_overrides} != {edge.edge_id for edge in graph.edges}):
+            raise _error('INVALID_CONTRACT', 'Exchange override must cover every original edge once')
+        return bind_layouts(graph, stages, _share_exchange_storage(exchange_overrides, bounds))
     nodes = _node_map(graph)
     owner = _stage_of_occurrence(stages)
     credit_rows = max(1, min(256, bounds.max_pending_events))
@@ -428,7 +435,7 @@ def plan_exchanges(
                 depth = config.get('queue_depth') or config.get('concurrency', 1)
                 edge_credit_rows = min(edge_credit_rows, depth)
         routing, keys = _routing(consumer_node, edge.input_port)
-        if routing == "forward" and producer_stage.partitions != consumer_stage.partitions:
+        if routing == "forward" and len(producer_stage.partitions) != len(consumer_stage.partitions):
             routing = "rebalance"
         scope_id = "scope-" + edge.edge_id if mode == "finite_sealed" else None
         # A finite input keeps its complete bounded spool, independently of
@@ -453,7 +460,7 @@ def plan_exchanges(
             read_domain=policy.store_id,
             reason=f"{mode}/{routing}:requirement={port.requirement},ordering={port.ordering}",
         ))
-    return _share_exchange_storage(tuple(exchanges), bounds)
+    return bind_layouts(graph, stages, _share_exchange_storage(tuple(exchanges), bounds), optimize=True)
 
 
 def _share_exchange_storage(exchanges, bounds):
@@ -737,12 +744,15 @@ def _check_bounds(bounds: Bounds) -> None:
 
 
 def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow) -> None:
-    if physical.schema not in ("demiflow.physical_dataflow.v7", "demiflow.physical_dataflow.v6", "demiflow.physical_dataflow.v5",
+    if physical.schema not in ("demiflow.physical_dataflow.v8", "demiflow.physical_dataflow.v7", "demiflow.physical_dataflow.v6", "demiflow.physical_dataflow.v5",
                               "demiflow.physical_dataflow.v4" if graph.jobs else "demiflow.physical_dataflow.v3"):
         raise _error("INVALID_CONTRACT", "unexpected physical schema")
     if physical.dag_id != graph.dag_id:
         raise _error("INVALID_CONTRACT", "physical dag_id does not match the graph")
     _check_bounds(physical.bounds)
+    if physical.schema == 'demiflow.physical_dataflow.v8':
+        from .dataflow_distribution import validate_layouts
+        validate_layouts(graph, physical)
     nodes = _node_map(graph)
     if physical.chunk_policies:
         from .dataflow_chunks import validate_chunk_candidate
@@ -1380,8 +1390,7 @@ def _bind_execution_progress(graph, physical, *, node_groups):
         raise _error('INVALID_CONTRACT', 'execution progress requires an acyclic original graph')
     document({'nodes': progress, 'groups': group_progress}, physical.bounds.max_control_bytes)
     residency = replace(physical.residency, execution_progress=progress, execution_group_progress=group_progress)
-    result = replace(physical, schema=('demiflow.physical_dataflow.v6' if physical.checkpoint_storage_bytes is not None
-                                      else 'demiflow.physical_dataflow.v5'), residency=residency, plan_id='0' * 64)
+    result = replace(physical, residency=residency, plan_id='0' * 64)
     result = replace(result, plan_id=compute_physical_digest(result))
     validate_physical_dataflow(graph, result)
     return result
@@ -1540,14 +1549,15 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
         stages = place_key_exclusion(graph, snapshots, splits, stages, policy=policy, bounds=bounds, hosts=hosts)
         stages = place_typed_join(graph, snapshots, splits, stages, policy=policy, bounds=bounds, hosts=hosts)
     jobs, values = physical_values(graph, stages)
-    exchanges = plan_exchanges(graph, stages, policy=policy, bounds=bounds)
+    stages, exchanges = plan_exchanges(graph, stages, policy=policy, bounds=bounds)
     ordered_material = _ordered_union_material_edges(graph, snapshots, all_ordered=_ordered_finite)
     exchanges = tuple(replace(edge, mode='finite_sealed', scope_id='scope-' + edge.edge_id,
         storage_bytes=bounds.max_spill_bytes,
         reason='ordered_port_requires_finite_material;' + edge.reason)
         if edge.edge_id in ordered_material and edge.mode != 'finite_sealed' else edge for edge in exchanges)
-    exchanges = specialize_graph_exchanges(graph, stages, exchanges, bounds=bounds)
-    exchanges = _share_exchange_storage(exchanges, bounds)
+    adapted = specialize_graph_exchanges(graph, stages, exchanges, bounds=bounds)
+    if adapted != exchanges:
+        stages, exchanges = plan_exchanges(graph, stages, policy=policy, bounds=bounds, exchange_overrides=adapted)
     graph_requested_exchanges = exchanges
     try:
         exchanges, residency = _select_budgeted_residency(
@@ -1618,6 +1628,7 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
     if checkpoint_memory and all(value is not None for value in checkpoint_memory):
         checkpoint_stages = tuple(replace(stage,
             resident_bytes=max(stage.resident_bytes, stage.profile.requests['memory_bytes']) + memory.additional_bytes,
+            work_buffer_bytes=stage.work_buffer_bytes + memory.additional_bytes,
             profile=replace(stage.profile, requests={**stage.profile.requests,
                 'memory_bytes': max(stage.resident_bytes, stage.profile.requests['memory_bytes']) + memory.additional_bytes}))
             for stage, memory in zip(stages, checkpoint_memory))
@@ -1681,8 +1692,7 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
             raise _error('RESOURCE_INFEASIBLE', 'Original spill plus next checkpoint P and ordinary completion minimum exceed the storage budget')
         residency = replace(residency, required_spill_bytes=required)
     physical = PhysicalDataflow(
-        schema=("demiflow.physical_dataflow.v6" if checkpoint_bytes is not None else
-                "demiflow.physical_dataflow.v5"),
+        schema="demiflow.physical_dataflow.v8",
         checkpoint_storage_bytes=checkpoint_bytes,
         jobs=jobs, value_edges=values,
         dag_id=graph.dag_id,

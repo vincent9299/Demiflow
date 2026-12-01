@@ -76,7 +76,9 @@ def _stage_grants(graph, stages, chunk, works, overhead):
         # second grant and is never subtracted from a live allocation.
         required = business + chunk.max_pending_chunks * retained[stage.stage_id] + works[stage.stage_id].memory.additional_bytes
         resident = max(stage.resident_bytes, stage.profile.requests['memory_bytes'], required)
-        result.append(replace(stage, resident_bytes=resident,
+        split = ({} if stage.work_buffer_bytes is None else
+                 {'work_buffer_bytes': resident - stage.instance_resident_bytes})
+        result.append(replace(stage, resident_bytes=resident, **split,
             profile=replace(stage.profile, requests={**stage.profile.requests, 'memory_bytes': resident})))
     return tuple(result)
 
@@ -175,7 +177,11 @@ def _compile_chunk_candidate(graph, whole, *, hosts, source_domains):
     if value is None:
         return whole
     chunk, progress, stages, exchanges, residency = value
-    candidate = replace(whole, schema='demiflow.physical_dataflow.v7',
+    if whole.schema == 'demiflow.physical_dataflow.v8':
+        from .dataflow_distribution import bind_layouts
+        stages, exchanges = bind_layouts(graph, stages, exchanges)
+    candidate = replace(whole, schema=('demiflow.physical_dataflow.v8'
+                        if whole.schema == 'demiflow.physical_dataflow.v8' else 'demiflow.physical_dataflow.v7'),
         stages=stages, exchanges=exchanges, residency=residency, scopes=(),
         chunk_policies={chunk.domain_id: chunk}, checkpoint_storage_bytes=progress)
     candidate = replace(candidate, plan_id=compute_physical_digest(candidate))

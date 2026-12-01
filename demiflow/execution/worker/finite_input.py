@@ -347,7 +347,7 @@ def _fail(message):
     raise DataflowError('CORRUPT_ARTIFACT', message)
 
 
-def _records(services, ref, spec, *, target, total_rows, total_bytes, project=None, frame_call=None):
+def _records(services, ref, spec, *, target, producer_partition, total_rows, total_bytes, project=None, frame_call=None):
     """Yield selected rows only; still validate every producer frame and route."""
     declared, size = block_totals(services.store, ref, services.bounds, frame_call=frame_call)
     if size > spec.storage_bytes or size > services.bounds.max_spill_bytes:
@@ -416,9 +416,8 @@ def _records(services, ref, spec, *, target, total_rows, total_bytes, project=No
                                               **options):
                     services.check_stop()
             if spec.routing == 'forward':
-                if len(consumers) != 1:
-                    _fail('finite forward route has multiple readers')
-                expected = consumers[0]
+                from demiflow.execution.exchange.streams import exchange_stream_targets
+                expected, = exchange_stream_targets(spec, producer_partition)
             elif spec.routing == 'rebalance':
                 expected = consumers[count % len(consumers)]
             elif spec.routing == 'broadcast':
@@ -473,7 +472,7 @@ def validate_finite_members(services, seal_ref, spec, *, target, frame_call=None
         total_rows = member['last_sequence'] + 1
         _, total_bytes = block_totals(services.store, ref, services.bounds, frame_call=scoped_call)
         rows = size = 0
-        for record in _records(services, ref, spec, target=target,
+        for record in _records(services, ref, spec, target=target, producer_partition=member['partition_id'],
                                total_rows=total_rows, total_bytes=total_bytes, frame_call=scoped_call):
             rows += 1
             size += record.encoded_bytes
@@ -557,7 +556,7 @@ def _borrowed_records(services, entry, *, project=None, frame_call=None):
             or member['last_sequence'] + 1 != entry['total_rows']):
         _fail('borrowed input no longer matches its original producer seal')
     count = size = 0
-    for record in _records(services, entry['manifest_ref'], spec, target=entry['target'],
+    for record in _records(services, entry['manifest_ref'], spec, target=entry['target'], producer_partition=entry['producer'],
                            total_rows=entry['total_rows'], total_bytes=entry['total_bytes'],
                            project=project, frame_call=scoped_call):
         count += 1

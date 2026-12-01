@@ -73,7 +73,7 @@ def test_actual_sdk_compilation_seals_positive_p_and_preserves_execution_progres
     ds = data.range(4).map(pure, concurrency=1, node_concurrency=1)
     with prepared(tmp_path, ds) as (execution, services):
         p = execution._physical
-        assert p.schema == 'demiflow.physical_dataflow.v6'
+        assert p.schema == 'demiflow.physical_dataflow.v8'
         assert p.checkpoint_storage_bytes > 0
         assert p.residency.required_spill_bytes == p.checkpoint_storage_bytes
         assert any(n.kernel.configuration.get('control_declaration_id') for n in execution._graph.nodes)
@@ -207,5 +207,6 @@ def test_unknown_target_and_cross_work_memory_have_no_passive_p(tmp_path):
                          if n is terminal else n for n in graph.nodes))
         assert publication_storage_bound(unknown, p.stages, bounds=p.bounds) is None
         assert checkpoint_storage_bound(unknown, p.stages, bounds=p.bounds, exchanges=p.exchanges) is None
-        external = replace(p.exchanges[0], consumer_partitions=('another-work',))
+        external = replace(p.exchanges[0], consumer_partitions=('another-work',),
+                           distribution=replace(p.exchanges[0].distribution, partitions=('another-work',)))
         assert checkpoint_storage_bound(graph, p.stages, bounds=p.bounds, exchanges=(external,)) is None

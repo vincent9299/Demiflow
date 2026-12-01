@@ -409,7 +409,9 @@ def allocate_workspace_slack(graph, floor_graph, stages, residency, *, hosts, bo
         if growth:
             # Store the exact grant consumed by the existing worker codec guard.
             total = max(stage.resident_bytes, stage.profile.requests['memory_bytes']) + growth
-            stage = replace(stage, resident_bytes=total, profile=replace(stage.profile,
+            split = ({} if stage.work_buffer_bytes is None else
+                     {'work_buffer_bytes': total - stage.instance_resident_bytes})
+            stage = replace(stage, resident_bytes=total, **split, profile=replace(stage.profile,
                 requests={**stage.profile.requests, 'memory_bytes': total}))
         if overrides:
             stage = replace(stage, kernel_memory_bytes=overrides)

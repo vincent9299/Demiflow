@@ -26,7 +26,7 @@ def _sealed(journal, action_id, physical_digest):
     limits = journal.recovery_identity()['limits']
     sealed = load_execution_plan(journal.directory, action_id, _max_carrier_bytes=limits['max_control_bytes'])
     physical = sealed.get('physical')
-    if (physical is None or physical.schema not in ('demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7')
+    if (physical is None or physical.schema not in ('demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8')
             or physical.plan_id != physical_digest or physical.checkpoint_storage_bytes is None):
         raise DataflowError('INVALID_CONTRACT', 'Checkpoint plan requires its original sealed positive P')
     key = identity(['checkpoint-plan-reservation-v1', journal.recovery_identity()['run_id'], action_id, physical_digest])

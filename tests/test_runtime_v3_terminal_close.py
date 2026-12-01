@@ -132,7 +132,7 @@ def test_native_input_prefetch_respects_concurrency_without_changing_durable_win
     policy, bounds = resolve_runtime_policy({'max_active_workers': 4, 'durability': durability}, {}, provider='local')
     graph = lower_action(request, bounds=bounds).graph
     stages = partition_stages(graph, policy=policy, bounds=bounds)
-    exchanges = plan_exchanges(graph, stages, policy=policy, bounds=bounds)
+    stages, exchanges = plan_exchanges(graph, stages, policy=policy, bounds=bounds)
     prompt, = [node for node in graph.nodes if node.kernel.kind == 'prompt']
     incoming = {edge.edge_id for edge in graph.edges if edge.consumer == prompt.occurrence_id}
     windows = [edge.credit_rows for edge in exchanges if edge.edge_id in incoming]

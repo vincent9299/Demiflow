@@ -495,18 +495,18 @@ def test_p004():
     mapping = _node("m", "map", _kernel("map", "cpu"))
     graph = _graph([src, mapping], [_edge("s", "m")], ("m",), ("s",))
     stages = place.partition_stages(graph, policy=_policy(), bounds=_bounds())
-    exchanges = place.plan_exchanges(graph, stages, policy=_policy(), bounds=_bounds())
+    stages, exchanges = place.plan_exchanges(graph, stages, policy=_policy(), bounds=_bounds())
     assert len(exchanges) == 1
     assert exchanges[0].mode == "memory_incremental"  # incremental map gets no finite seal
     assert exchanges[0].read_domain == "local"
 
     sort = _node("sort", "sort", _kernel("sort", "cpu", inputs=(InputPort("in", "finite_complete", "global", None),)))
     g2 = _graph([src, sort], [_edge("s", "sort")], ("sort",), ("s",))
-    ex2 = place.plan_exchanges(g2, place.partition_stages(g2, policy=_policy(), bounds=_bounds()), policy=_policy(), bounds=_bounds())
+    stages2, ex2 = place.plan_exchanges(g2, place.partition_stages(g2, policy=_policy(), bounds=_bounds()), policy=_policy(), bounds=_bounds())
     assert ex2[0].mode == "finite_sealed"  # global sort cannot fake completion with memory incremental
     assert ex2[0].scope_id is not None
 
-    ex3 = place.plan_exchanges(graph, stages, policy=_policy(durability="durable"), bounds=_bounds())
+    stages, ex3 = place.plan_exchanges(graph, stages, policy=_policy(durability="durable"), bounds=_bounds())
     assert ex3[0].mode == "durable_incremental"
 
 
@@ -525,7 +525,7 @@ def test_p005():
         StageSpec(s.stage_id, s.occurrences, s.partitions, s.profile, 1, 1, 1, 9 * MiB, s.output_bytes, s.state_bytes, s.kernel_refs)
         for s in stages
     )
-    memory_ex = place.plan_exchanges(graph, stages, policy=_policy(), bounds=bounds)
+    stages, memory_ex = place.plan_exchanges(graph, stages, policy=_policy(), bounds=bounds)
     with pytest.raises(DataflowError) as exc:
         place.solve_residency(stages, memory_ex, hosts=(_host(),), bounds=bounds)
     assert exc.value.code == "RESOURCE_INFEASIBLE"
