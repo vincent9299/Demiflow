@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
-from typing import Any, Iterable, Mapping, Optional
+from dataclasses import dataclass
+from typing import Any, Iterable, Mapping
 import json
+
+from demiflow.execution.contracts.write_result import WriteResult
 
 
 @dataclass(frozen=True)
@@ -16,15 +18,6 @@ class WriteContext:
     commit_id: str | None = None
     attempt: int | None = None
     fence: str | None = None
-
-
-@dataclass(frozen=True)
-class WriteResult:
-    written_rows: Optional[int]
-    failed_rows: Optional[int] = 0
-    blocks_written: Optional[int] = 0
-    target: str = ""
-    metadata: Mapping[str, Any] = field(default_factory=dict)
 
 
 def validate_write_result(result: WriteResult) -> WriteResult:

@@ -297,7 +297,7 @@ def _physical(partitions=("p0",), constants_key=None, plan_id=None):
         output_bytes=1024, state_bytes=0, kernel_refs=(),
     )
     return d.PhysicalDataflow(
-        schema="demiflow.physical_dataflow.v3", dag_id=sha("dag"), plan_id=plan_id or sha("plan"),
+        schema="demiflow.physical_dataflow.v5", dag_id=sha("dag"), plan_id=plan_id or sha("plan"),
         plan_revision=0, stages=(stage,), exchanges=(),
         residency=d.ResidencyPlan(simultaneous_groups=(), control_reserved_bytes=1024,
                                   consumer_reserved_slots=1, required_spill_bytes=0),
@@ -516,7 +516,7 @@ def test_c021():
 
 def test_c022():
     obj = _check_dto("PhysicalDataflow")
-    assert obj.schema == "demiflow.physical_dataflow.v3"
+    assert obj.schema == "demiflow.physical_dataflow.v5"
 
 
 def test_c023():

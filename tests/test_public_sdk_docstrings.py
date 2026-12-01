@@ -15,7 +15,6 @@ from demiflow.forge.runtime.context.sdk import api_markdown, build_reference, se
 LEGACY_MISSING_DOCSTRINGS = frozenset({
     'demiflow.data:BlockMetadata',
     'demiflow.data:ReadTask',
-    'demiflow.data:WriteResult',
     'demiflow.execution:BundlePackages',
     'demiflow.execution:PipelineBackend.run',
     'demiflow.execution:PipelineBundleRef',

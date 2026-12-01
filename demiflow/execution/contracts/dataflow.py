@@ -33,8 +33,7 @@ from typing import (
     runtime_checkable,
 )
 
-from demiflow.data.datasink import Datasink, WriteResult
-from demiflow.data.plan import LogicalOp
+from .write_result import WriteResult
 from demiflow.resources.contracts import ResourceProfile
 
 from .dataflow_errors import DATAFLOW_ERROR_CODES, DataflowError
@@ -47,6 +46,7 @@ from .execution_shares import (
 TERMINAL_WORKSPACE = 'demiflow.terminal_workspace.v1'
 
 if TYPE_CHECKING:
+    from demiflow.data.datasink import Datasink
     from demiflow.data.datasource import Datasource, ReadTask
     from demiflow.data.plan import CallableSpec, LogicalPlan
     from demiflow.data.sources import SourcePlan
