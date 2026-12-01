@@ -29,3 +29,23 @@ def test_small_private_embedding_history_finishes_and_retires_control_holds(tmp_
         assert not any(thread.name == 'dataflow-private-journal-close' and thread.is_alive()
                        for thread in threading.enumerate())
     assert capacities[0] == capacities[1] and len(server['bodies']) == 1
+
+
+@pytest.mark.parametrize('column', ['response_json', 'error_json'])
+def test_original_large_history_rejection_retires_actual_driver_consumers(tmp_path, server, monkeypatch, column):
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
+    from test_runtime_v3_private_embedding_journal import test_large_historical_cache_is_rejected_before_http_and_not_rewritten
+    executions = []
+    original = DataflowExecution.prepare
+    def capture(execution):
+        executions.append(execution)  # Keep real owners alive; GC is not cleanup.
+        return original(execution)
+    monkeypatch.setattr(DataflowExecution, 'prepare', capture)
+    test_large_historical_cache_is_rejected_before_http_and_not_rewritten(tmp_path, server, column)
+    assert len(executions) == 2
+    for execution in executions:
+        assert execution._control_physically_closed
+        assert execution._control_residency is None
+        service = execution._services.journal_service
+        assert service.physically_stopped()
+        assert not any(service._control_budget.usage().values())

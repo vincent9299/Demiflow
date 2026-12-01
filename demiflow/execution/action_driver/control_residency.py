@@ -21,6 +21,12 @@ _RETAINED_FIELDS = (
 )
 
 
+def _reply_workspace(kind):
+    from demiflow.execution.contracts.dataflow import JOURNAL_EVENT_KINDS
+    from demiflow.execution.contracts.dataflow_kinds import EXECUTION_SHARE_EVENTS
+    return SMALL_REPLY_BYTES if kind in JOURNAL_EVENT_KINDS | EXECUTION_SHARE_EVENTS else 0
+
+
 class DriverControlResidency:
     def __init__(self, execution, budget):
         self.execution, self.budget = execution, budget
@@ -55,7 +61,7 @@ class DriverControlResidency:
         key = id(event)
         if key in self._events:
             return True
-        size = 5 * owned_control_memory(event, maximum=self.budget.capacity_bytes) + SMALL_REPLY_BYTES
+        size = 5 * owned_control_memory(event, maximum=self.budget.capacity_bytes) + _reply_workspace(event.kind)
         lane = 'completion' if control_completion(event.kind, event.payload) else 'ingress'
         hold = self.acquire(size, lane=lane)
         if hold is None:
@@ -73,6 +79,11 @@ class DriverControlResidency:
         else:
             self._events[id(event)] = hold
             self._received_values[id(hold)] = event
+            # The actual decoded event now proves whether it is an RPC. A
+            # one-way progress/failure/ACK has no journal reply to construct;
+            # retain every admitted parse/DTO/handler copy, not an unused reply.
+            if not _reply_workspace(event.kind):
+                hold.shrink_to(hold.size - SMALL_REPLY_BYTES)
         self._route_event(self._events[id(event)], event.kind, event.payload)
         return event
 

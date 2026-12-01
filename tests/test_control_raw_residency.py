@@ -212,3 +212,35 @@ def test_one_mib_failure_uses_original_reply_room_and_keeps_live_formatter_throu
         while not env.service.physically_stopped() and time.monotonic()<until:time.sleep(.01)
         assert env.service.physically_stopped() and held.released and workspace.released
         assert not any(budget.usage().values())
+
+
+def test_one_way_failure_keeps_all_decode_copies_without_reserving_an_rpc_reply(tmp_path):
+    from dataclasses import replace
+    from demiflow.execution.contracts.dataflow_failures import failure_payload
+    from demiflow.execution.contracts.dataflow_codec import encode_wire,event_from_dict
+    from demiflow.execution.contracts.control_memory import SMALL_REPLY_BYTES,control_frame_memory
+    from demiflow.execution.contracts.recovery_contract import document
+    from test_runtime_v3_journal_wakeup import service_env,event
+    with service_env(tmp_path) as env:
+        budget=bind_run_control(env.run,capacity_bytes=1<<20,raw_window_bytes=65536)
+        execution=SimpleNamespace(_action=env.action,_polled_events=deque(),**{field:{} for field in _RETAINED_FIELDS})
+        owner=DriverControlResidency(execution,budget)
+        receiver,sender=socket.socketpair()
+        reader=ControlFrameReader(receiver,timeout_s=2)
+        original=replace(event(env,1),kind='failure',payload=failure_payload(ValueError('original history too wide')))
+        wire={'type':'worker_event','event':json.loads(encode_wire(original,type_name='WorkerEvent',bounds=env.bounds))['payload']}
+        try:
+            send_message(sender,wire)
+            frame,=reader.read_ready(max_messages=1,admission=owner.frame_admission(receiver))
+            hold=owner._frames[id(frame)]
+            peak=hold.size
+            received=owner.event_from_frame(frame,event_from_dict(frame['event'],bounds=env.bounds))
+            assert received==original and hold.size==peak-SMALL_REPLY_BYTES
+            assert hold.size==3*control_frame_memory(document(wire))
+            assert not hold.released
+            owner.finish_event(received)
+            assert hold.released
+        finally:
+            reader._buffer.clear()
+            receiver.close();sender.close();owner.close()
+        assert not any(budget.usage().values())
