@@ -7,6 +7,7 @@ persistent key is the content digest, never an absolute path.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import secrets
@@ -70,6 +71,38 @@ def _sync_directory(path):
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+
+
+def _publish_copy(staging, target, *, size, digest):
+    """Publish a staged object through a copy beside its target.
+
+    Landlock before ABI 2 (Linux before 5.19) refuses every link or rename into
+    another directory with EXDEV, as does a staging directory on another mount.
+    A link within one directory is not reparenting: the copy is synced under a
+    hidden name in the objects directory, checked against the staged digest and
+    linked to its content name, so a crash leaves at most that hidden copy and
+    never a partial object.
+    """
+    copy = target.with_name('.pending-' + secrets.token_hex(16))
+    check, copied = hashlib.sha256(), 0
+    try:
+        with open(os.open(staging, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC), 'rb') as source, \
+                open(_create_staging(copy), 'wb') as sink:
+            while chunk := source.read(_MAX_CHUNK_BYTES):
+                check.update(chunk)
+                copied += len(chunk)
+                sink.write(chunk)
+            sink.flush()
+            os.fsync(sink.fileno())
+        if copied != size or check.hexdigest() != digest:
+            raise DataflowError("INVALID_CONTRACT", "staged artifact changed before publication")
+        try:
+            os.link(copy, target)
+        except FileExistsError:
+            if target.stat().st_size != size or _file_digest(target, max_bytes=size) != digest:
+                raise DataflowError("INVALID_CONTRACT", "content digest collision on publish")
+    finally:
+        copy.unlink(missing_ok=True)
 
 
 class RunArtifactStore:
@@ -360,6 +393,11 @@ class RunArtifactStore:
                 except FileExistsError:
                     if target.stat().st_size != size or _file_digest(target, max_bytes=size) != hex_digest:
                         raise DataflowError("INVALID_CONTRACT", "content digest collision on publish")
+                except OSError as exc:
+                    if exc.errno != errno.EXDEV:
+                        raise
+                    with self.file_slots(1):
+                        _publish_copy(staging, target, size=size, digest=hex_digest)
             published = True
             _sync_directory(self._objects)
             # A deduplicated temporary still occupies a separate inode until
