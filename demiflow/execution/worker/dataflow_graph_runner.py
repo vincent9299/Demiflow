@@ -1410,13 +1410,31 @@ class WorkerGraphRunner:
                           and not (self._paused and self._idle_sent))
         if poll_ready:
             for (occurrence, _), kernel in self.e._kernels.items():
+                from demiflow.execution.operator_bindings.checkpoint import checkpoint_batch_rows
+                from demiflow.execution.worker.checkpoint_window import growth_scope
+                reservation, allow_batch = None, True
+                ordinal = kernel._batch_ordinal
+                if (self._checkpoint_window is not None and kernel._batch
+                        and checkpoint_batch_rows(kernel.spec) is not None):
+                    # Timer/replay flushes enter between input callbacks. They
+                    # need the same complete output reservation as a final
+                    # partial batch; draining an old call still uses its own.
+                    reservation = self._reserve_checkpoint_entry(
+                        (occurrence, kernel.spec.inputs[0].name), finishing=True)
+                    allow_batch = reservation is not None
                 previous = self._enter_node(occurrence)
                 try:
-                    for record in kernel.poll():
-                        self._output(occurrence, record)
-                        processed += 1
+                    with growth_scope(reservation):
+                        for record in kernel.poll(allow_batch=allow_batch):
+                            self._output(occurrence, record)
+                            processed += 1
                 finally:
                     self._leave_node(previous)
+                    if reservation is not None:
+                        if kernel._batch_ordinal == ordinal:
+                            self._checkpoint_window.undo_empty(reservation)
+                        else:
+                            reservation.release()
         # Material admission is independent of business admission. At most one
         # original queued block is adopted per step, with no callback/frontier
         # advancement. This lets a fixed gap save complete while UDF admission

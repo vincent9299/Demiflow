@@ -103,6 +103,7 @@ def test_restored_call_without_original_output_occupancy_leaves_timer_and_contro
     calls.restore([image], slots=[], compute=lambda slot, value: invoked.append(value) or iter(()), defer=True)
     kernel = OperatorKernel.__new__(OperatorKernel)
     kernel._calls, kernel._instances = calls, []
+    kernel._recovery_buffering = False
     # Deliberately expired: polling must neither remove this complete next
     # batch nor enter a slot wait before the original recovery admission.
     kernel._batch, kernel._batch_deadline = [make_record({'value': 'next'})], 0
@@ -132,7 +133,7 @@ def test_passive_pending_shape_cannot_grant_mutable_owner_snapshot_authority(tmp
     def model(**options):
         return _kernel(context.rows().map_prompt('enrich', config=context.pack,
             inputs={'payload': 'item'}, output='answer', **options))
-    plain, mutable = model(), model(when=FirstThree())
+    plain, mutable = model(), model(when=FirstThree(tmp_path/'predicate-events'))
     plain_fact = plain.configuration['execution_contract']['pending_image']
     mutable_fact = mutable.configuration['execution_contract']['pending_image']
     assert plain_fact['snapshot_pending'] is True
@@ -171,7 +172,7 @@ def test_sealed_mutable_state_cannot_claim_pending_snapshot(tmp_path):
     from demiflow.execution.contracts.dataflow import thaw_json
     context = Context(tmp_path)
     spec = _kernel(context.rows().map_prompt('enrich', config=context.pack,
-        inputs={'payload': 'item'}, output='answer', when=FirstThree()))
+        inputs={'payload': 'item'}, output='answer', when=FirstThree(tmp_path/'predicate-events')))
     configuration = thaw_json(spec.configuration)
     configuration['execution_contract']['pending_image']['snapshot_pending'] = True
     with pytest.raises(DataflowError, match='Invalid sealed operator execution contract'):

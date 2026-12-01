@@ -1068,7 +1068,7 @@ class OperatorKernel:
                 instance.check_lifecycle()
         return not self.pending_calls or self.can_snapshot_pending
 
-    def poll(self):
+    def poll(self, *, allow_batch=True):
         for instance in self._instances:
             if instance is not None:
                 instance.check_lifecycle()
@@ -1081,8 +1081,11 @@ class OperatorKernel:
                 # the control which admits it. Live full queues likewise drain
                 # through ordinary polling before another timed batch starts.
                 return
-        if self._batch_membership is not None and self._batch:
-            yield from self._drain_replay_batches()
+        ordinal = self._batch_ordinal
+        if allow_batch and self._batch_membership is not None and self._batch:
+            yield from self._drain_replay_batches(max_batches=1)
+        if not allow_batch or self._batch_ordinal != ordinal:
+            return
         if self._batch and self._batch_deadline is not None and self._services.clock_ms() >= self._batch_deadline:
             expected = self._batch_membership.expected(self._batch_ordinal) if self._batch_membership else None
             if expected is None:
@@ -1302,8 +1305,9 @@ class OperatorKernel:
             self._batch_deadline = None
             yield from self._invoke_batch(batch)
 
-    def _drain_replay_batches(self):
+    def _drain_replay_batches(self, *, max_batches=None):
         from demiflow.execution.kernels.batch_membership import select_replay_batch
+        emitted_batches = 0
         while self._batch:
             scan = (id(self._batch), self._batch_ordinal, len(self._batch))
             if getattr(self, '_batch_scan', None) == scan:
@@ -1332,6 +1336,9 @@ class OperatorKernel:
             # Leave every not-yet-emitted row in the original snapshot field,
             # including across a yield/checkpoint between completed batches.
             yield from self._invoke_batch(batch)
+            emitted_batches += 1
+            if max_batches is not None and emitted_batches >= max_batches:
+                return
 
     def _invoke_batch(self, batch):
         ordinal = self._batch_ordinal
