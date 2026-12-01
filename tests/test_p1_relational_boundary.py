@@ -112,8 +112,10 @@ def test_union_flattens_only_empty_plan_and_does_not_add_eager_budget_validation
     assert result.inputs[2].plan is transformed.plan
 
 
-def test_sdk_assembly_keeps_host_and_original_union_executor_defaults():
-    left_host, right_host = object(), object()
+def test_sdk_assembly_keeps_each_host_and_same_union_declaration_scope():
+    from types import SimpleNamespace
+    scope = ('unbound','declaration')
+    left_host, right_host = SimpleNamespace(declaration_scope=scope), SimpleNamespace(declaration_scope=scope)
     left_input, right_input = _input(left_host), _input(right_host)
     left = Dataset(left_input.source, left_input.plan, left_host)
     right = Dataset(right_input.source, right_input.plan, right_host)
@@ -126,7 +128,7 @@ def test_sdk_assembly_keeps_host_and_original_union_executor_defaults():
     flattened = union.union(left)
     assert flattened._executor is left_host
     assert tuple(item.source for item in flattened._source.inputs) == (left._source, right._source, left._source)
-    assert all(item.executor is None for item in flattened._source.inputs)
+    assert tuple(item.executor for item in flattened._source.inputs) == (left_host,right_host,left_host)
 
 
 def test_exclude_keys_preserves_lance_source_and_projects_only_right_keys():
