@@ -6,7 +6,7 @@ from runtime_v3_api_scenarios import api_matrix
 from runtime_v3_api_catalog import api_symbols
 
 
-@pytest.mark.parametrize('group',['sources','readers','transforms','relations','terminals','retired','writers','native','models','documents','acquisition'])
+@pytest.mark.parametrize('group',['sources','readers','transforms','relations','terminals','retired','writers','native','models','documents','acquisition','management'])
 def test_actual_api_behavior_group(tmp_path,group):
     fx=SimpleNamespace(root=tmp_path, evidence_dir=tmp_path/'evidence',provider=os.environ.get('DF_API_TEST_PROVIDER','local'))
     report=api_matrix(fx,group)
