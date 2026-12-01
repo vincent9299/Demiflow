@@ -20,6 +20,9 @@ def test_original_producer_migration_preserves_receipts_and_rollback(interrupt):
     ''')
     previous = db.execute('SELECT * FROM runtime_artifact_scope_producers ORDER BY stage_id').fetchall()
     class Interrupted:
+        @property
+        def in_transaction(self):
+            return db.in_transaction
         def execute(self, sql, *args):
             if sql.startswith('DROP TABLE runtime_artifact_scope_producers'):
                 raise RuntimeError('transaction interrupted after copy')

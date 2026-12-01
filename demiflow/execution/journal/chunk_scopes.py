@@ -44,6 +44,14 @@ def migrate(db):
     if 'birth_index' not in producer_columns:
         # One atomic table migration preserves every original producer field.
         # Read-only journal connections never execute this schema migration.
+        limited = False
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_identity'").fetchone():
+            row = db.execute('SELECT document FROM runtime_identity').fetchone()
+            if row is not None:
+                maximum = json.loads(row[0])['limits']['max_control_bytes'] // db.execute('PRAGMA page_size').fetchone()[0]
+                if db.execute('PRAGMA max_page_count=' + str(maximum)).fetchone()[0] > maximum:
+                    raise ExecutionBudgetExceeded('max_control_bytes', 'Original journal cannot fit its bounded producer migration')
+                limited = True
         db.execute('SAVEPOINT chunk_producer_births')
         try:
             db.execute('CREATE TABLE artifact_scope_producers_migration ('
@@ -58,9 +66,14 @@ def migrate(db):
             db.execute('ALTER TABLE artifact_scope_producers_migration RENAME TO runtime_artifact_scope_producers')
             db.execute('CREATE INDEX artifact_scope_producer_origin '
                 'ON runtime_artifact_scope_producers(worker_origin,scope_id)')
-        except BaseException:
-            db.execute('ROLLBACK TO chunk_producer_births')
-            db.execute('RELEASE chunk_producer_births')
+        except BaseException as exc:
+            # SQLITE_FULL may already have rolled back the whole transaction.
+            if db.in_transaction:
+                db.execute('ROLLBACK TO chunk_producer_births')
+                db.execute('RELEASE chunk_producer_births')
+            import sqlite3
+            if limited and getattr(exc, 'sqlite_errorcode', None) == sqlite3.SQLITE_FULL:
+                raise ExecutionBudgetExceeded('max_control_bytes', 'Original journal cannot fit its bounded producer migration') from exc
             raise
         db.execute('RELEASE chunk_producer_births')
     db.execute("CREATE UNIQUE INDEX IF NOT EXISTS artifact_scope_active_producer "

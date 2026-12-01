@@ -106,3 +106,76 @@ def test_public_unproved_source_refuses_unproved_parking(tmp_path):
         with prepared(tmp_path, data.from_iter(lambda: iter([{'id': 1}])).select_columns(['id']),
                 limits=LIMITS, options={'max_active_workers': 1, 'default_partitions': 1}):
             pytest.fail('Unknown source was admitted as a parked chunk')
+
+
+@pytest.mark.parametrize('branch', ['active', 'ready'])
+def test_original_ACK_work_reenters_only_after_real_exit_without_refunding_bytes(tmp_path, monkeypatch, branch):
+    from dataclasses import replace
+    from demiflow.execution.worker.chunk_input import ChunkInput
+    from demiflow.execution.journal import chunk_recovery, chunk_custody
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    original_step, paused = ChunkInput.step, []
+    def stop_after_one(reader, *, max_records, deadline_ms):
+        if reader.drain.runner.e._output_specs and reader.position and reader.work.chunk.chunk_ordinal == 0:
+            if not paused:
+                paused.append(reader.work.work_id)
+            return 0
+        return original_step(reader, max_records=1, deadline_ms=deadline_ms)
+    with monkeypatch.context() as patch:
+        if branch == 'active':
+            patch.setattr(ChunkInput, 'step', stop_after_one)
+        with prepared(tmp_path, dataset(),
+                limits={**LIMITS, 'checkpoint_rows': 1000, 'checkpoint_interval_ms': 60000,
+                        'max_control_bytes': 8 * 1024**2},
+                options={'max_active_workers': 1, 'default_partitions': 1, 'worker_mode': 'thread'}) as ex:
+            reference = ex._action.context.ref
+            policy, = ex._physical.chunk_policies.values()
+            ex.start()
+            if branch == 'active':
+                deadline = time.monotonic() + 12
+                while not paused and time.monotonic() < deadline:
+                    ex.pump(deadline_ms=10)
+                assert paused
+                previous = ex._restore_image.commit_id
+                ex.request_checkpoint()
+                while (ex._restore_image.commit_id == previous or ex._capture_round is not None) and time.monotonic() < deadline:
+                    ex.pump(deadline_ms=10)
+                image = ex._restore_image
+                assert image.commit_id != previous
+                work = image.cut.work_specs[paused[0]]
+                contribution, = (v for v in image.contributions if v.work_id == work.work_id)
+                assert contribution.completion_ref is None and contribution.local_boundary_ref
+            else:
+                _read(ex, [], 3)
+                image = ex._restore_image  # Explicit previous ACK, before this ready work started.
+                frontier, = image.chunk_frontiers.values()
+                work = frontier.ready_work[0]
+                assert work.work_id not in image.cut.work_specs
+            original_input = work.chunk.input_ref
+    adopted, adopt = [], chunk_recovery.adopt_resume
+    def checked(journal, db, context, **kwargs):
+        before = db.execute('SELECT * FROM runtime_dataflow_objects ORDER BY store_id,digest').fetchall()
+        history = db.execute('SELECT scope_id,stage_id,worker_origin,owner,status,transfer_operation_id,birth_index '
+            'FROM runtime_artifact_scope_producers ORDER BY scope_id,stage_id,birth_index').fetchall()
+        wrong = dict(context.resume, generation={**context.resume['generation'],
+                     'revision': context.resume['generation']['revision'] - 1})
+        with pytest.raises(DataflowError, match='current active ACK'):
+            adopt(journal, db, replace(context, resume=wrong), **kwargs)
+        with monkeypatch.context() as patch:
+            patch.setattr(chunk_custody, '_cleanup', lambda *args: False)
+            with pytest.raises(DataflowError, match='physically exited'):
+                adopt(journal, db, context, **kwargs)
+        assert db.execute('SELECT * FROM runtime_dataflow_objects ORDER BY store_id,digest').fetchall() == before
+        adopt(journal, db, context, **kwargs)
+        assert db.execute('SELECT * FROM runtime_dataflow_objects ORDER BY store_id,digest').fetchall() == before
+        after = db.execute('SELECT scope_id,stage_id,worker_origin,owner,status,transfer_operation_id,birth_index '
+            'FROM runtime_artifact_scope_producers ORDER BY scope_id,stage_id,birth_index').fetchall()
+        assert all(value in after for value in history) and len(after) == len(history) + 1
+        adopted.append(context.resume['work_id'])
+    monkeypatch.setattr(chunk_recovery, 'adopt_resume', checked)
+    with resumed(reference, dataset(), 'thread', workers=1) as ex:
+        ex.start()
+        _read(ex, [], 3 * policy.max_rows * policy.max_pending_chunks)
+        assert work.work_id in adopted
+        assert ex._restore_image.cut.sequence <= 16
+        assert not ex._store.inspect(original_input)  # Distinct audit input was actually GC'd.

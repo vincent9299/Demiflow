@@ -1,7 +1,7 @@
 """Source scope admission and actual byte transfers use the original journal.
 
-The candidate is explicitly selected before sealing only in this component
-fixture. No worker activation gate is opened and this is not chunk SDK proof.
+The public compiler selects the proved parked plan. This component fixture
+does not activate workers; actual SDK recovery has separate execution tests.
 """
 from contextlib import contextmanager
 from dataclasses import replace
@@ -15,19 +15,12 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.errors import ExecutionBudgetExceeded
 from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.execution.storage.staging import StagingLease, staging_paths, apply_artifact_command
-from demiflow.planning.dataflow_chunks import _compile_chunk_candidate
 from test_checkpoint_work_window import prepared
 from test_chunk_physical_candidate import LIMITS
 
 
 @contextmanager
 def original_source(tmp_path, monkeypatch):
-    from demiflow.execution.action_driver import dataflow
-    original = dataflow.compile_physical_dataflow
-    def choose(*args, **kwargs):
-        whole = original(*args, **kwargs)
-        return _compile_chunk_candidate(args[0], whole, hosts=kwargs['hosts'], source_domains=kwargs['source_domains'])
-    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', choose)
     with prepared(tmp_path, data.range(8).select_columns(['id']), limits=LIMITS,
                   options={'max_active_workers': 1, 'default_partitions': 1}) as execution:
         p = execution._physical
