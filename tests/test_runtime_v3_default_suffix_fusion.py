@@ -162,10 +162,16 @@ def test_default_public_pipeline_avoids_per_stage_parking_with_real_workers(tmp_
     (tmp_path / 'performance.txt').write_text(f'{time.monotonic() - started:.3f}s; allocations={len(allocations)}\n')
 
 
-def test_default_fused_actor_preserves_stage_state_and_closes_original_instance(tmp_path):
+def test_default_fused_actor_preserves_stage_state_and_closes_original_instance(tmp_path, monkeypatch):
     from test_runtime_v3_task_scope import Number
-    from test_dataset_native import sealed_plan
     from _worker_event_fixtures import events
+    plans = []
+    prepare = DataflowExecution.prepare
+    def preparing(execution):
+        result = prepare(execution)
+        plans.append((execution._graph, execution._physical))
+        return result
+    monkeypatch.setattr(DataflowExecution, 'prepare', preparing)
     path = str(tmp_path / 'actor-calls')
     limits = {'max_row_bytes': 65536, 'max_batch_bytes': 65536}
     with RunContext.start(tmp_path / 'run', limits=limits), _local_execution(batch_rows=3):
@@ -173,7 +179,9 @@ def test_default_fused_actor_preserves_stage_state_and_closes_original_instance(
             .map(Number, fn_constructor_args=[path]).map(lambda row: row)
             .map(lambda row: row).limit(7))
         assert [row['within_task'] for row in dataset.take_all(max_rows=1_000_000, max_bytes=1024**3)] == list(range(1, 8))
-        graph, physical, _ = sealed_plan(dataset)
+        assert len(plans) == 1
+        graph, physical = plans[0]
+        assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
         assert physical.policy.max_active_workers == 4 and len(physical.stages) == 2
         assert next(stage for stage in physical.stages if graph.sources[0] in stage.occurrences).occurrences == graph.sources
         maps = [node.kernel for node in graph.nodes if node.kernel.kind == 'MapOp']
