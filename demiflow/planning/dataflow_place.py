@@ -485,7 +485,7 @@ def _partition_owner(stages: tuple[StageSpec, ...]) -> dict[str, StageSpec]:
     return owner
 
 
-def _prove_host_groups(ordered_components, *, hosts, source_domains):
+def _prove_host_groups(ordered_components, *, hosts, source_domains, transport_groups=None):
     # A cluster sum cannot prove that one real instance fits on any real host,
     # nor that all fused source capabilities coexist on that host. This is a
     # conservative deterministic packing witness, not a placement authority.
@@ -508,13 +508,24 @@ def _prove_host_groups(ordered_components, *, hosts, source_domains):
                     max(stage.resident_bytes, stage.profile.requests['memory_bytes']), gpu_count(stage.profile))
             count = min(len(stage.partitions), stage.replica_target) if len(group) == 1 else len(stage.partitions)
             demands.extend((eligible, need, stage.stage_id, index, required_domains) for index in range(count))
-        for eligible, need, stage_id, _, required_domains in sorted(demands, key=lambda item: (
-                len(item[0]), -item[1][2], -item[1][1], -item[1][0], item[2], item[3])):
-            chosen = next((host_id for host_id in eligible
+        bundles = {}
+        for demand in demands:
+            eligible, need, stage_id, index, _ = demand
+            affinity = (transport_groups or {}).get(stage_id, frozenset((stage_id,)))
+            # Unrestricted replicas retain their original independent placement.
+            key = ('group', tuple(sorted(affinity))) if len(affinity) > 1 else ('work', stage_id, index)
+            bundles.setdefault(key, []).append(demand)
+        for _, members in sorted(bundles.items(), key=lambda pair: (
+                len(set.intersection(*(set(item[0]) for item in pair[1]))),
+                -sum(item[1][1] for item in pair[1]), pair[0])):
+            eligible = set.intersection(*(set(item[0]) for item in members))
+            need = tuple(sum(item[1][index] for item in members) for index in range(3))
+            chosen = next((host_id for host_id in sorted(eligible)
                            if all(used <= capacity for used, capacity in zip(need, available_hosts[host_id]))), None)
             if chosen is None:
-                raise _error('RESOURCE_INFEASIBLE', 'No host fits the original source/isolation and resource demand',
-                             stage_id=stage_id, required_source_domains=sorted(required_domains))
+                raise _error('RESOURCE_INFEASIBLE', 'No host fits the original source/isolation, transport and resource demand',
+                             stage_id=members[0][2], required_source_domains=sorted(
+                                 set.union(*(item[4] for item in members))))
             available_hosts[chosen] = [capacity - used for used, capacity in zip(need, available_hosts[chosen])]
 
 
@@ -675,7 +686,9 @@ def solve_residency(
     if missing:
         raise _error("RESOURCE_INFEASIBLE", "provider lacks required isolation", isolation=sorted(missing)[0])
 
-    _prove_host_groups(ordered_components, hosts=hosts, source_domains=source_domains)
+    from demiflow.execution.contracts.transport_requirements import transport_stage_groups
+    _prove_host_groups(ordered_components, hosts=hosts, source_domains=source_domains,
+                       transport_groups=transport_stage_groups(stages, exchanges))
 
     return ResidencyPlan(
         simultaneous_groups=tuple(simultaneous),
@@ -1270,10 +1283,11 @@ def compile_physical_dataflow(
         # Source access is a current deployment proof. Recheck the actual
         # final groups after every optional fusion/parking choice; no fallback
         # may silently place a source on a host lacking its original access.
+        from demiflow.execution.contracts.transport_requirements import transport_stage_groups
         stage_by_id = {stage.stage_id: stage for stage in physical.stages}
         _prove_host_groups(tuple(tuple(stage_by_id[key] for key in group)
                                 for group in physical.residency.simultaneous_groups),
-                           hosts=hosts, source_domains=source_domains)
+                           hosts=hosts, source_domains=source_domains, transport_groups=transport_stage_groups(physical.stages, physical.exchanges))
     return _bind_execution_progress(graph, physical, node_groups={} if node_groups is None else node_groups)
 
 

@@ -159,7 +159,7 @@ def peer_batch_limit(locator):
 
 def select_transport(*, mode, producer, consumer, format, size_bytes, offers,
                      direct_ready, independent_progress, shared_allowed,
-                     shared_budget_fits, tcp_budget_fits, shm_min_bytes):
+                     shared_budget_fits, tcp_budget_fits, shm_min_bytes, requirement='any'):
     """Choose only from observed endpoints and already admitted preparation."""
     if mode in ('durable_incremental', 'finite_sealed'):
         return 'artifact'
@@ -167,7 +167,11 @@ def select_transport(*, mode, producer, consumer, format, size_bytes, offers,
         return 'pending'
     if type(producer) is not TransportEndpoint or type(consumer) is not TransportEndpoint:
         _fail('INVALID_CONTRACT', 'transport selection requires observed endpoints')
+    from demiflow.execution.contracts.transport_requirements import validate_transport_pair
+    validate_transport_pair(requirement, producer, consumer, shared_allowed=shared_allowed)
     available = set(offers) & set(producer.carriers) & set(consumer.carriers)
+    if requirement != 'any':
+        available.discard('tcp')
     if format not in producer.formats or format not in consumer.formats:
         return 'pending'
     same_process = producer.host_id == consumer.host_id and producer.process_key == consumer.process_key
@@ -178,7 +182,8 @@ def select_transport(*, mode, producer, consumer, format, size_bytes, offers,
             return 'local_channel'
     same_domain = (producer.host_id == consumer.host_id and producer.sharing_domain is not None
                    and producer.sharing_domain == consumer.sharing_domain)
-    if (same_domain and shared_allowed and shared_budget_fits and size_bytes >= shm_min_bytes
+    if (same_domain and shared_allowed and shared_budget_fits
+            and (size_bytes >= shm_min_bytes or 'tcp' not in available)
             and 'shm' in available and format != 'records'):
         return 'shm'
     if tcp_budget_fits and 'tcp' in available and format != 'records':

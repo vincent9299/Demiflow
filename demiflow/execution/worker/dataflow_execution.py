@@ -1561,6 +1561,8 @@ class DataflowWorkerExecutor:
                         or is_producer and work.partition_id not in spec.producer_partitions
                         or is_receiver and work.partition_id != route['target_partition']):
                     raise _dataflow_error('FENCED', 'Transport route exceeds its sealed physical edge')
+                from demiflow.execution.contracts.transport_requirements import validate_transport_pair
+                validate_transport_pair(spec.transport_requirement, producer, receiver, shared_allowed=shared_allowed)
                 if is_producer:
                     key = (route['producer_work_id'], route['producer_assignment_epoch'],
                            route['edge_id'], route['target_partition'], route['route_epoch'])

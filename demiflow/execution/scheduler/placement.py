@@ -65,6 +65,8 @@ class DataflowScheduler:
         self.scope_id = scope_id or ("df-" + physical.plan_id)
         identifier(self.scope_id)
         self._stages = {stage.stage_id: stage for stage in physical.stages}
+        from ..contracts.transport_requirements import transport_stage_groups
+        self._transport_groups = transport_stage_groups(physical.stages, physical.exchanges)
         self._placements = dict(placements or {})
         if set(self._placements) - self._stages.keys():
             raise DataflowError('INVALID_CONTRACT', 'Worker placement names an unsealed stage')
@@ -172,6 +174,15 @@ class DataflowScheduler:
         host = next((host for host in self._hosts if host.host_id == host_id), None)
         return host is not None and required <= set(host.source_domains)
 
+    def _transport_host_allowed(self, stage_id, host_id):
+        group = self._transport_groups.get(stage_id, frozenset((stage_id,)))
+        if len(group) == 1:
+            return True
+        hosts = {lease.host_id for lease in self.leases.values() if lease.stage_id in group}
+        if self._pending_apply is not None and self._pending_apply[0].stage_id in group:
+            hosts.add(self._pending_apply[1].host_id)
+        return not hosts or hosts == {host_id}
+
     def place_hosts(self, pending):
         """Plan bounded per-host admission; the ResourceManager still allocates.
 
@@ -192,7 +203,8 @@ class DataflowScheduler:
             if lease is None:
                 remaining.append((stage.stage_id, stage.profile, work.operation_id, work.resident_bytes))
             else:
-                if not self._source_host_allowed(stage.stage_id, lease.host_id):
+                if (not self._source_host_allowed(stage.stage_id, lease.host_id)
+                        or not self._transport_host_allowed(stage.stage_id, lease.host_id)):
                     raise DataflowError('FENCED', 'Original placement lost its source access proof')
                 assigned[work.operation_id] = lease.host_id
                 selected.add(lease.allocation_id)
@@ -242,21 +254,32 @@ class DataflowScheduler:
             for key in ('cpu_millis', 'memory_bytes'):
                 remaining[host][key] = remaining[host].get(key, 0) - profile.requests[key]
             remaining[host]['gpu'] = remaining[host].get('gpu', 0) - gpu_count(profile)
-        assigned = {}
-        for stage_id, profile, operation_id, amount in sorted(pending, key=lambda pair:
-                (pair[1].requests['memory_bytes'], pair[1].requests['cpu_millis']), reverse=True):
-            need = {key: profile.requests[key] for key in ('cpu_millis', 'memory_bytes')}
-            need['gpu'] = gpu_count(profile)
+        assigned, groups = {}, {}
+        for demand in pending:
+            affinity = self._transport_groups.get(demand[0], frozenset((demand[0],)))
+            key = ('group', tuple(sorted(affinity))) if len(affinity) > 1 else ('work', demand[2])
+            groups.setdefault(key, []).append(demand)
+        for group, demands in sorted(groups.items(), key=lambda pair: (
+                -sum(item[1].requests['memory_bytes'] for item in pair[1]),
+                -sum(item[1].requests['cpu_millis'] for item in pair[1]), pair[0])):
+            need = {key: sum(item[1].requests[key] for item in demands)
+                    for key in ('cpu_millis', 'memory_bytes')}
+            need['gpu'] = sum(gpu_count(item[1]) for item in demands)
+            affinity = group[1] if group[0] == 'group' else ()
+            pinned = {host for stage, host, _ in live if stage in affinity}
             feasible = [host for host, capacity in remaining.items()
-                        if all(need[key] <= capacity.get(key, 0) for key in need)
-                        and self._source_host_allowed(stage_id, host)
-                        and (not need['gpu'] or not hasattr(self._resources.provider, 'device_host_feasible')
-                             or self._resources.provider.device_host_feasible(host, profile))]
+                        if (not pinned or pinned == {host})
+                        and all(need[key] <= capacity.get(key, 0) for key in need)
+                        and all(self._source_host_allowed(stage, host)
+                            and (not gpu_count(profile) or not hasattr(self._resources.provider, 'device_host_feasible')
+                                 or self._resources.provider.device_host_feasible(host, profile))
+                            for stage, profile, _, _ in demands)]
             if not feasible:
                 raise DataflowError('RESOURCE_INFEASIBLE',
-                    'No verified host has capacity for this worker placement')
+                    'No verified host satisfies worker capacity and sealed transport placement')
             host = max(feasible, key=lambda key: remaining[key]['cpu_millis'])
-            assigned[operation_id] = host
+            for _, _, operation_id, _ in demands:
+                assigned[operation_id] = host
             for key, amount in need.items():
                 remaining[host][key] = remaining[host].get(key, 0) - amount
         return assigned
@@ -326,11 +349,14 @@ class DataflowScheduler:
                 raise DataflowError('FENCED', 'Work already owns a different physical placement')
             if lease.expires_at_ms <= _now_ms() or original in self._retirements:
                 raise DataflowError('FENCED', 'Work already owns an expired or retiring physical lease')
-            if not self._source_host_allowed(work.stage_id, lease.host_id):
+            if (not self._source_host_allowed(work.stage_id, lease.host_id)
+                    or not self._transport_host_allowed(work.stage_id, lease.host_id)):
                 raise DataflowError('FENCED', 'Work original placement lost its source access proof')
             return lease
         for lease in sorted(self.leases.values(), key=lambda item: (item.host_id, item.allocation_id)):
             allocation = lease.allocation_id
+            if not self._transport_host_allowed(work.stage_id, lease.host_id):
+                continue
             if (allocation in excluded or allocation in self._work_assignments or allocation in self._retirements
                     or lease.stage_id != work.stage_id or work.partition_id not in lease.partition_ids
                     or host_id is not None and lease.host_id != host_id or lease.expires_at_ms <= _now_ms()
@@ -504,6 +530,11 @@ class DataflowScheduler:
         stage = self._stages.get(work.stage_id)
         if stage is None or work.partition_id not in stage.partitions:
             raise DataflowError("INVALID_CONTRACT", "unknown stage/partition")
+        if host_id is not None and not self._transport_host_allowed(work.stage_id, host_id):
+            raise DataflowError('RESOURCE_INFEASIBLE', 'Worker placement violates its sealed transport group')
+        if host_id is None and len(self._transport_groups.get(work.stage_id, ())) > 1:
+            host_id = self._place_demands([(stage.stage_id, stage.profile, work.operation_id,
+                                           work.resident_bytes)], include_live=True)[work.operation_id]
         self._reserve_execution_progress((work.stage_id,))
         run_id, attempt, fence = self._owner_binding()
         placement = self._allocation_by_operation.get(work.operation_id)
@@ -601,6 +632,8 @@ class DataflowScheduler:
                 or work.partition_id not in lease.partition_ids
                 or restore_ref is not None and type(restore_ref) is not ArtifactRef):
             raise DataflowError('FENCED', 'Work is outside its physically admitted lease')
+        if not self._transport_host_allowed(work.stage_id, lease.host_id):
+            raise DataflowError('RESOURCE_INFEASIBLE', 'Reused Worker violates its sealed transport group')
         original_grant = json.loads(self.grants[lease.allocation_id])
         if (original_grant['run_id'], original_grant['attempt'], original_grant['fence']) != (run_id, attempt, fence):
             raise DataflowError('FENCED', 'Work grant belongs to a different execution owner')

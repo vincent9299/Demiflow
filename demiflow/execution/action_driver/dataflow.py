@@ -540,6 +540,8 @@ class DataflowExecution:
                     destination = receiver.transport_endpoint(deadline_ms=remaining())
                     shared = producer.bind_transport_reader(destination,
                         reader_endpoint=receiver, deadline_ms=remaining())
+                    from ..contracts.transport_requirements import validate_transport_pair
+                    validate_transport_pair(spec.transport_requirement, source, destination, shared_allowed=shared)
                     producer_work, producer_epoch = producer._work_binding
                     receiver_work, receiver_epoch = receiver._work_binding
                     route = {'edge_id': spec.edge_id, 'route_epoch': spec.route_epoch,

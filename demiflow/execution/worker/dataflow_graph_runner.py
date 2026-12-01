@@ -1906,6 +1906,10 @@ class WorkerGraphRunner:
             endpoint, shared_allowed = self.e._terminal_transport
             route = (None, endpoint, shared_allowed)
         receiver = route[1] if route is not None else None
+        requirement = spec.transport_requirement if spec is not None else 'any'
+        if requirement != 'any':
+            from demiflow.execution.contracts.transport_requirements import validate_transport_pair
+            validate_transport_pair(requirement, producer, receiver, shared_allowed=route is not None and route[2])
         same_process = receiver is not None and (producer.host_id, producer.process_key) == (
             receiver.host_id, receiver.process_key)
         if same_process and route[2] and 'records' in receiver.formats:
@@ -1915,6 +1919,8 @@ class WorkerGraphRunner:
                 if carrier in producer.carriers and carrier in receiver.carriers)
         block = describe_buffer_block((record,), bounds=self.bounds)
         if block is None or receiver is not None and 'buffer_views' not in receiver.formats:
+            if requirement != 'any':
+                raise DataflowError('RESOURCE_INFEASIBLE', 'Output representation cannot use its required shared carrier')
             return self._encode_transfer_frame(record, validated_raw), 'record_frames', ('tcp',)
         body_bytes = sum(len(view) for view in block.buffers)
         from demiflow.execution.contracts.buffer_layout import layout_bytes
@@ -1923,7 +1929,7 @@ class WorkerGraphRunner:
         if receiver is None:
             return block, 'buffer_views', ('tcp',)
         shared_fits = False
-        if route[2] and body_bytes >= self.e.assignment.exchange_shared_min_bytes:
+        if route[2] and (body_bytes >= self.e.assignment.exchange_shared_min_bytes or requirement != 'any'):
             try:
                 self._frame_call(admit_workspace,
                     block.resident_bytes + body_bytes + metadata + 4096, self.bounds)
@@ -1935,10 +1941,10 @@ class WorkerGraphRunner:
             consumer=receiver, format='buffer_views', size_bytes=body_bytes,
             offers=producer.carriers, direct_ready=False, independent_progress=True,
             shared_allowed=route[2], shared_budget_fits=shared_fits, tcp_budget_fits=True,
-            shm_min_bytes=self.e.assignment.exchange_shared_min_bytes)
+            shm_min_bytes=self.e.assignment.exchange_shared_min_bytes, requirement=requirement)
         if carrier == 'pending':
             raise DataflowError('CAPACITY_PENDING', 'No admitted transport representation', retryable=True)
-        return block, 'buffer_views', ('shm', 'tcp') if carrier == 'shm' else (carrier,)
+        return block, 'buffer_views', ('shm', 'tcp') if carrier == 'shm' and requirement == 'any' else (carrier,)
 
     def _receive_data(self, command):
         # Reading and decoding a delivery is the consuming node's own work.
