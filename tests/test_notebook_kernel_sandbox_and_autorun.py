@@ -393,6 +393,7 @@ def test_registry_keeps_legacy_readonly_readable_but_only_switches_to_unrestrict
 
 def test_worker_business_preview_rejects_missing_explicit_project_python(tmp_path):
     from demiflow.forge.project import initialize_project
+    from demiflow.forge.runtime.env.packages import declaration
     from demiflow.forge.schema import ForgeError
     from demiflow.workbench.projects import registry
     from demiflow.workbench.worker import operation
@@ -401,7 +402,7 @@ def test_worker_business_preview_rejects_missing_explicit_project_python(tmp_pat
     reg_path = tmp_path / 'console.json'
     created = registry.create(reg_path, proj, name='NoPyDemo')
     wid = created['workspace_id']
-    assert not (proj / 'pyproject.toml').exists()
+    assert declaration(proj) is None  # forge init's pyproject.toml holds pytest settings only, no dependencies
 
     # 1. Without authority/python -> refuses instead of silently falling back to sys.executable
     with pytest.raises(ForgeError) as exc_info:
