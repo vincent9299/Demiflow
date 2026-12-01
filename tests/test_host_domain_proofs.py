@@ -1,6 +1,7 @@
 """Original provider declarations and actual passive host I/O, not fake proofs."""
 from dataclasses import replace
 import json
+import multiprocessing as mp
 import os
 import time
 
@@ -196,6 +197,14 @@ def test_probe_budget_and_symlink_declaration_fail_before_access(tmp_path):
                 store_reclamation_binding(store, provider='local')
 
 
+def _create_foreign_root(path, raw, ref):
+    with store_fixture(path) as (_, foreign, _):
+        try:
+            assert foreign.put(iter((raw,)), max_bytes=len(raw), media_type=ref.media_type) == ref
+        finally:
+            foreign.close()
+
+
 def test_native_copied_challenge_does_not_prove_the_original_root(deployed, tmp_path, monkeypatch):
     from demiflow.execution.hosts import remote_session
     from demiflow.execution.hosts.remote_session import open_host_session
@@ -203,13 +212,49 @@ def test_native_copied_challenge_does_not_prove_the_original_root(deployed, tmp_
     host_ref, store, children, start = deployed
     raw = b'copied same digest under another nonce'
     ref = store.put(iter((raw,)), max_bytes=len(raw), media_type='application/octet-stream')
-    with store_fixture(tmp_path / 'other') as (_, foreign, _):
-        assert foreign.put(iter((raw,)), max_bytes=len(raw), media_type=ref.media_type) == ref
-        monkeypatch.setattr(remote_session, '_start_transport', lambda host: start(host, target=foreign.root))
-        with open_host_session(host_ref, RUN, deadline=deadline()) as session:
-            host = HostDescriptor(host_ref.host_id, 'native_remote', host_ref.runtime_revision,
-                ('local',), {'cpu_millis':1000, 'memory_bytes':1<<20}, ())
-            provider = NativeWorkerProvider({host.host_id:session}, {}, hosts=(host,), deployment_ref='test', control_timeout_ms=10000)
-            with pytest.raises(DataflowError, match='another original artifact root'):
-                verify_host_domain(host, store=store, challenge=ref, bounds=store._bounds, provider=provider, deadline=deadline())
+    foreign_path = tmp_path / 'other'
+    child = mp.get_context('spawn').Process(target=_create_foreign_root, args=(foreign_path, raw, ref))
+    child.start()
+    child.join(10)
+    assert child.exitcode == 0
+    monkeypatch.setattr(remote_session, '_start_transport', lambda host: start(
+        host, target=foreign_path / 'run' / '.dataflow-store'))
+    with open_host_session(host_ref, RUN, deadline=deadline()) as session:
+        host = HostDescriptor(host_ref.host_id, 'native_remote', host_ref.runtime_revision,
+            ('local',), {'cpu_millis':1000, 'memory_bytes':1<<20}, ())
+        provider = NativeWorkerProvider({host.host_id:session}, {}, hosts=(host,), deployment_ref='test', control_timeout_ms=10000)
+        with pytest.raises(DataflowError, match='another original artifact root'):
+            verify_host_domain(host, store=store, challenge=ref, bounds=store._bounds, provider=provider, deadline=deadline())
+    assert children[0].poll() is not None
+
+
+def test_native_probe_keeps_its_original_controller_budget_and_retires_rejection(deployed, tmp_path):
+    from types import SimpleNamespace
+    from demiflow.execution.hosts.remote_session import open_host_session
+    from demiflow.execution.hosts.native_provider import NativeWorkerProvider
+    from demiflow.execution.sources.snapshots import snapshot_source
+    paths = []
+    for index in range(50):
+        path = tmp_path / ('source-' + str(index) + '.csv')
+        path.write_text('id\n1\n')
+        paths.append(str(path))
+    host_ref, store, children, _ = deployed
+    snapshot = snapshot_source(data.read_csv(paths)._source, action=SimpleNamespace(action_id='source'),
+                               store=store, bounds=store._bounds)
+    with open_host_session(host_ref, RUN, deadline=deadline()) as session:
+        native = HostDescriptor(host_ref.host_id, 'native_remote', host_ref.runtime_revision,
+            ('local',), {'cpu_millis':1000, 'memory_bytes':1<<20}, ())
+        local = replace(native, host_id='local', provider='local')
+        provider = NativeWorkerProvider({native.host_id:session}, {}, hosts=(native,),
+                                        deployment_ref='test', control_timeout_ms=10000)
+        original = store.open_file_slots
+        hosts, domains = source_access_domains((local, native), (snapshot,), store=store, bounds=store._bounds,
+                                              deadline_ms=10000, provider=provider)
+        assert domains[snapshot.source_id] in hosts[0].source_domains
+        assert not hosts[1].source_domains
+        assert store.open_file_slots == original
+        assert not any(not item.closed for item in getattr(store, '_pending_host_probes', ()))
+        ref = store.put(iter((b'after rejection',)), max_bytes=15, media_type='application/octet-stream')
+        assert verify_host_domain(native, store=store, challenge=ref, bounds=store._bounds,
+                                  provider=provider, deadline=deadline()).host_id == native.host_id
     assert children[0].poll() is not None

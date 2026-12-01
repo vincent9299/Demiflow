@@ -19,12 +19,19 @@ def remaining(deadline):
     return value
 
 
-def execute_probe(request, *, root, store_id, host_id, deadline):
+def execute_probe(request, *, root, store_id, host_id, deadline, limits=None):
     """Run one data-only platform operation and return only after its FDs close."""
     from ..contracts.dataflow_codec import decode_wire_document
     if type(request) is not dict or set(request) != {'kind', 'bounds', 'payload'}:
         raise DataflowError('INVALID_CONTRACT', 'Host probe has an unknown request shape')
     bounds = Bounds(**request['bounds'])
+    if limits is not None:
+        # The authenticated controller already owns a finite platform window.
+        # A driver's larger business bounds cannot enlarge that allocation.
+        bounds = replace(bounds,
+            max_resident_bytes=min(bounds.max_resident_bytes, limits.max_resident_bytes),
+            max_control_bytes=min(bounds.max_control_bytes, limits.max_control_bytes),
+            max_open_files=min(bounds.max_open_files, limits.max_open_files))
     from ..contracts.control_memory import json_memory
     retained = json_memory(request, maximum=bounds.max_resident_bytes)
     # Original request and immutable SourceSnapshot reconstruction can coexist
@@ -182,6 +189,8 @@ def invoke_probe(host, request, *, store, bounds, deadline, provider=None, retai
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Unknown host probe provider')
     if type(reply) is not dict or reply.get('host_id') != host.host_id:
         raise DataflowError('FENCED', 'Host probe returned another host identity')
+    if reply.get('complete') is False and reply.get('code') in {'INVALID_CONTRACT', 'FENCED'}:
+        raise DataflowError(reply['code'], 'Original host rejected its bound probe request')
     if reply.get('complete') is True:
         with store.file_slots(1):
             original = protocol_identity(store.root)

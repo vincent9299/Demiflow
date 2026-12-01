@@ -197,7 +197,7 @@ def _serve_requests(pipes, nonce, run, observed, resources, artifact_root, store
                 if resources is not None:
                     resources.check_binding()
                 result = execute_probe(body['probe'], root=artifact_root, store_id=store_id,
-                                       host_id=observed.host_id, deadline=outer)
+                                       host_id=observed.host_id, deadline=outer, limits=_PROBE_BOUNDS)
                 reply = dict(run=run, host_id=observed.host_id, host_boot=observed.boot_id, result=result)
             elif operation == "read_artifact":
                 _fields(body, ("run", "artifact", "remaining_ms"))

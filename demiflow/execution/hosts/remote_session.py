@@ -498,6 +498,11 @@ class HostSession:
         run = asdict(self._run)
         operation_id = identity(['remote-host-domain-probe-v1', run, request])
         reply = self._exchange('probe_domain', operation_id, {'run': run, 'probe': request}, deadline)
+        if reply['kind'] == 'error':
+            # _exchange authenticated the original session/operation. The
+            # controller sent this only after unwinding the probe's readers;
+            # a completed rejection is distinct from a lost response.
+            return dict(host_id=self.observation.host_id, complete=False, code=reply['body']['code'])
         return self._bound_result(reply, run)
 
     def _bound_result(self, reply, run):
