@@ -700,6 +700,13 @@ def _wire_fields(type_name, payload, *, wire_schema=None):
             schema, extra = _V4_FIELDS[type_name]
             return (('schema', ('lit', schema)), *original[1:], *extra)
         return original
+    if type_name == 'StageSpec' and payload.get('output_distributions') is not None:
+        return (*original, ('instance_resident_bytes', _i()), ('work_buffer_bytes', _i()),
+                ('output_distributions', ('dtomap', 'Distribution')))
+    if type_name == 'ExchangeSpec' and payload.get('distribution') is not None:
+        return (*original, ('distribution', _dto('Distribution')),
+                ('transport_requirement', _e({'any', 'same_process', 'same_host_shared'})),
+                *((('chunk_domain_id', _S),) if payload.get('chunk_domain_id') is not None else ()))
     if type_name == 'HostDescriptor' and ('source_domains' in payload or 'online_reclamation_domains' in payload):
         return (*original, ('source_domains', _STRS), ('online_reclamation_domains', _STRS))
     if type_name == 'DomainProof' and any(key in payload for key in (
@@ -726,11 +733,11 @@ def _wire_fields(type_name, payload, *, wire_schema=None):
                              (('track_input_progress', _B),) if payload['schema'] == 'demiflow.dataflow_assignment.v8' else ())
     if type_name == 'ResidencyPlan' and (payload.get('execution_progress') or payload.get('execution_group_progress')):
         return (*original, ('execution_progress', _JMM), ('execution_group_progress', _JMM))
-    if type_name == 'PhysicalDataflow' and payload.get('schema') in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7'):
+    if type_name == 'PhysicalDataflow' and payload.get('schema') in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8'):
         fields = (('schema', ('lit', payload['schema'])), *original[1:],
                   ('jobs', _dtos('FitJobStage')), ('value_edges', _dtos('ValueEdge')),
-                  ('chunk_policies', ('dtomap', 'ChunkPolicy') if payload['schema'] == 'demiflow.physical_dataflow.v7' else _JM))
-        return fields + ((('checkpoint_storage_bytes', _i(1)),) if payload['schema'] in ('demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7') else ())
+                  ('chunk_policies', ('dtomap', 'ChunkPolicy') if payload['schema'] in ('demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8') else _JM))
+        return fields + ((('checkpoint_storage_bytes', _oi(1)),) if payload['schema'] == 'demiflow.physical_dataflow.v8' else ()) + ((('checkpoint_storage_bytes', _i(1)),) if payload['schema'] in ('demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7') else ())
     if type_name == 'ReadyWork' and 'work' in payload:
         if payload['work'] is None:
             return (("work", ("lit", None)), *original)
@@ -766,9 +773,12 @@ def _wire_fields(type_name, payload, *, wire_schema=None):
 
 
 def _frame_schema(type_name, payload):
-    if type_name == 'Distribution':
+    if (type_name == 'Distribution'
+            or type_name == 'StageSpec' and 'output_distributions' in payload
+            or type_name == 'ExchangeSpec' and 'distribution' in payload
+            or type_name == 'WorkerAssignment' and any('output_distributions' in stage for stage in payload['stages'])):
         return 'demiflow.runtime_wire.v6'
-    if (type_name == 'PhysicalDataflow' and payload.get('schema') == 'demiflow.physical_dataflow.v7'
+    if (type_name == 'PhysicalDataflow' and payload.get('schema') in ('demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8')
             or type_name == 'HostDescriptor' and ('source_domains' in payload or 'online_reclamation_domains' in payload)
             or type_name == 'ExchangeSpec' and 'chunk_domain_id' in payload
             or type_name == 'DomainProof' and any(key in payload for key in (
@@ -1003,6 +1013,11 @@ def _cross_schedulechoice(p):
 def _cross_stagespec(p):
     if not p["replica_min"] <= p["replica_target"] <= p["replica_max"]:
         raise _err("StageSpec replicas must satisfy min<=target<=max")
+    if 'output_distributions' in p:
+        if (p['resident_bytes'] != p['instance_resident_bytes'] + p['work_buffer_bytes']
+                or set(p['output_distributions']) != set(p['occurrences'])
+                or any(value['partitions'] != p['partitions'] for value in p['output_distributions'].values())):
+            raise _err('StageSpec resource split or output distributions differ from its original ownership')
 
 
 def _cross_distribution(payload):
@@ -1657,9 +1672,9 @@ def _identity_project(value):
             and not (isinstance(value, (WorkerAssignment, RecoveryImage)) and field.name == "model_bindings"
                      and value.model_bindings is None)
             and not (isinstance(value, (PhysicalDataflow, DataflowGraph)) and field.name in {"jobs", "value_edges"}
-                     and not value.jobs and value.schema not in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7'))
+                     and not value.jobs and value.schema not in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8'))
             and not (isinstance(value, PhysicalDataflow) and field.name == 'chunk_policies'
-                     and value.schema not in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7'))
+                     and value.schema not in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8'))
             and not (isinstance(value, PhysicalDataflow) and field.name == 'checkpoint_storage_bytes'
                      and value.checkpoint_storage_bytes is None)
             and not (isinstance(value, ResidencyPlan) and field.name in {'execution_progress', 'execution_group_progress'}
@@ -1668,6 +1683,10 @@ def _identity_project(value):
                      and value.block_partition is None)
             and not (isinstance(value, ExchangeSpec) and field.name == 'chunk_domain_id'
                      and value.chunk_domain_id is None)
+            and not (isinstance(value, StageSpec) and value.output_distributions is None
+                     and field.name in {'instance_resident_bytes', 'work_buffer_bytes', 'output_distributions'})
+            and not (isinstance(value, ExchangeSpec) and value.distribution is None
+                     and field.name in {'distribution', 'transport_requirement'})
             and not (isinstance(value, HostDescriptor) and field.name in {'source_domains', 'online_reclamation_domains'}
                      and not value.source_domains and not value.online_reclamation_domains)
             and not (isinstance(value, DomainProof) and not value.online_reclamation and field.name in {

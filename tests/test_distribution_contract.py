@@ -8,6 +8,7 @@ from demiflow.execution.contracts.dataflow import Distribution
 from demiflow.execution.contracts import dataflow_codec as codec
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from test_runtime_v3_c import aref, bounds
+from test_runtime_v3_c import make
 
 
 def layout(**values):
@@ -66,3 +67,35 @@ def test_closed_wire_range_declaration_does_not_invent_execution_capability():
     raw['payload']['host_id'] = 'host-1'
     with pytest.raises(DataflowError, match='closed'):
         codec.decode_wire_document(raw, type_name='Distribution', bounds=bounds())
+
+
+def test_current_stage_and_exchange_proofs_are_closed_and_leave_legacy_bytes_alone():
+    stage = make('StageSpec', occurrences=('node',), partitions=('p0',), resident_bytes=11)
+    legacy = codec.encode_wire(stage, type_name='StageSpec', bounds=bounds())
+    single = layout(kind='single', partitions=('p0',), keys=(), key_encoding_version=None,
+                    partition_function=None, order='none')
+    current = replace(stage, instance_resident_bytes=3, work_buffer_bytes=8,
+                      output_distributions={'node': single})
+    assert codec.decode_wire(codec.encode_wire(current, type_name='StageSpec', bounds=bounds()),
+                             type_name='StageSpec', bounds=bounds()) == current
+    for changes in ({'work_buffer_bytes': 9}, {'output_distributions': {}},
+                    {'output_distributions': {'node': layout()}}):
+        with pytest.raises(DataflowError):
+            replace(current, **changes)
+    assert codec.encode_wire(stage, type_name='StageSpec', bounds=bounds()) == legacy
+    exchange = make('ExchangeSpec', routing='forward', consumer_partitions=('p0',), distribution=single)
+    assert codec.decode_wire(codec.encode_wire(exchange, type_name='ExchangeSpec', bounds=bounds()),
+                             type_name='ExchangeSpec', bounds=bounds()) == exchange
+    with pytest.raises(DataflowError):
+        replace(exchange, consumer_partitions=('p1',))
+
+
+@pytest.mark.parametrize('checkpoint', [None, 1024])
+def test_physical_v8_requires_complete_current_layouts_and_explicit_checkpoint_proof(checkpoint):
+    physical = make('PhysicalDataflow', schema='demiflow.physical_dataflow.v8',
+                    checkpoint_storage_bytes=checkpoint, bounds=bounds())
+    raw = codec.encode_wire(physical, type_name='PhysicalDataflow', bounds=bounds())
+    assert json.loads(raw)['schema'] == 'demiflow.runtime_wire.v6'
+    assert codec.decode_wire(raw, type_name='PhysicalDataflow', bounds=bounds()) == physical
+    with pytest.raises(DataflowError, match='explicit stage'):
+        replace(physical, stages=(make('StageSpec'),))

@@ -619,7 +619,7 @@ def _value_ports(owner, job_type, schema_name):
             raise _err(name + " has incorrect member type")
         object.__setattr__(owner, name, tuple(value))
     expected_schema = schema_name + (".v4" if owner.jobs else ".v3")
-    current_physical = schema_name == 'demiflow.physical_dataflow' and owner.schema in (schema_name + '.v5', schema_name + '.v6', schema_name + '.v7')
+    current_physical = schema_name == 'demiflow.physical_dataflow' and owner.schema in (schema_name + '.v5', schema_name + '.v6', schema_name + '.v7', schema_name + '.v8')
     if (owner.schema != expected_schema and not current_physical) or bool(owner.jobs) != bool(owner.value_edges):
         raise _err("value ports require a training graph and its original format")
 
@@ -871,6 +871,9 @@ class StageSpec:
     kernel_refs: tuple[ArtifactRef, ...]
 
     kernel_memory_bytes: Mapping[str, int] | None = None
+    instance_resident_bytes: int | None = None
+    work_buffer_bytes: int | None = None
+    output_distributions: Mapping[str, Distribution] | None = None
 
     def __post_init__(self):
         _ident(self.stage_id, "StageSpec.stage_id")
@@ -893,6 +896,18 @@ class StageSpec:
             for value in windows.values():
                 _int(value, "kernel memory window", minimum=1)
             object.__setattr__(self, "kernel_memory_bytes", windows)
+        if any(value is not None for value in (self.instance_resident_bytes, self.work_buffer_bytes,
+                                               self.output_distributions)):
+            _int(self.instance_resident_bytes, 'StageSpec.instance_resident_bytes')
+            _int(self.work_buffer_bytes, 'StageSpec.work_buffer_bytes')
+            if self.resident_bytes != self.instance_resident_bytes + self.work_buffer_bytes:
+                raise _err('StageSpec resident budget differs from instance plus work windows')
+            if (not isinstance(self.output_distributions, _RuntimeMapping)
+                    or set(self.output_distributions) != set(self.occurrences)
+                    or any(type(value) is not Distribution or value.partitions != self.partitions
+                           for value in self.output_distributions.values())):
+                raise _err('StageSpec output layouts must cover its original occurrences and bucket order')
+            object.__setattr__(self, 'output_distributions', MappingProxyType(dict(self.output_distributions)))
 
 
 @dataclass(frozen=True)
@@ -912,6 +927,8 @@ class ExchangeSpec:
     read_domain: str
     reason: str
     chunk_domain_id: str | None = None
+    distribution: Distribution | None = None
+    transport_requirement: Literal['any', 'same_process', 'same_host_shared'] = 'any'
 
     def __post_init__(self):
         _ident(self.channel_id, "ExchangeSpec.channel_id")
@@ -928,6 +945,14 @@ class ExchangeSpec:
         _int(self.storage_bytes, "ExchangeSpec.storage_bytes")
         _ident(self.read_domain, "ExchangeSpec.read_domain")
         _text(self.reason, "ExchangeSpec.reason", max_len=1024)
+        _enum(self.transport_requirement, 'ExchangeSpec.transport_requirement', {'any', 'same_process', 'same_host_shared'})
+        if self.distribution is not None:
+            if type(self.distribution) is not Distribution or self.distribution.partitions != self.consumer_partitions:
+                raise _err('ExchangeSpec distribution differs from its ordered consumer buckets')
+            if self.routing == 'hash' and (self.distribution.kind != 'hash' or self.distribution.keys != self.keys):
+                raise _err('Hash exchange requires the corresponding distribution key proof')
+        elif self.transport_requirement != 'any':
+            raise _err('A constrained transport requires an explicit current exchange declaration')
         if self.chunk_domain_id is not None:
             _sha256(self.chunk_domain_id, 'ExchangeSpec.chunk_domain_id')
             if self.mode == 'finite_sealed' or self.scope_id is not None or self.storage_bytes:
@@ -1024,7 +1049,7 @@ class FiniteScope:
 
 @dataclass(frozen=True)
 class PhysicalDataflow:
-    schema: Literal["demiflow.physical_dataflow.v3", "demiflow.physical_dataflow.v4", "demiflow.physical_dataflow.v5", "demiflow.physical_dataflow.v6", "demiflow.physical_dataflow.v7"]
+    schema: Literal["demiflow.physical_dataflow.v3", "demiflow.physical_dataflow.v4", "demiflow.physical_dataflow.v5", "demiflow.physical_dataflow.v6", "demiflow.physical_dataflow.v7", "demiflow.physical_dataflow.v8"]
     dag_id: str
     plan_id: str
     plan_revision: int
@@ -1049,7 +1074,7 @@ class PhysicalDataflow:
         _value_ports(self, FitJobStage, "demiflow.physical_dataflow")
         if not isinstance(self.chunk_policies, _RuntimeMapping):
             raise _err('PhysicalDataflow.chunk_policies must be a mapping')
-        if self.chunk_policies and self.schema != 'demiflow.physical_dataflow.v7':
+        if self.chunk_policies and self.schema not in ('demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8'):
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Chunk policies require the D14 execution chain')
         for key, policy in self.chunk_policies.items():
             if not isinstance(policy, ChunkPolicy) or key != policy.domain_id:
@@ -1063,7 +1088,7 @@ class PhysicalDataflow:
         if not isinstance(self.residency, ResidencyPlan):
             raise _err("PhysicalDataflow.residency must be a ResidencyPlan")
         if ((self.residency.execution_progress or self.residency.execution_group_progress)
-                and self.schema not in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7')):
+                and self.schema not in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8')):
             raise _err('Execution progress requires the current physical schema')
         object.__setattr__(self, "scopes", _tuple(self.scopes, "PhysicalDataflow.scopes", lambda v, l: _is_scope(v, l)))
         object.__setattr__(self, "sources", _tuple(self.sources, "PhysicalDataflow.sources", lambda v, l: _is_snapshot(v, l)))
@@ -1072,11 +1097,18 @@ class PhysicalDataflow:
             raise _err("PhysicalDataflow.policy must be a RuntimePolicy")
         if not isinstance(self.bounds, Bounds):
             raise _err("PhysicalDataflow.bounds must be a Bounds")
-        if self.schema in ('demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7'):
+        if self.schema in ('demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7') or (
+                self.schema == 'demiflow.physical_dataflow.v8' and self.checkpoint_storage_bytes is not None):
             _int(self.checkpoint_storage_bytes, 'PhysicalDataflow.checkpoint_storage_bytes',
                  minimum=1, maximum=self.bounds.max_spill_bytes)
         elif self.checkpoint_storage_bytes is not None:
             raise _err('Checkpoint storage proof requires its explicit physical schema')
+        if self.schema == 'demiflow.physical_dataflow.v8' and (
+                any(stage.output_distributions is None for stage in self.stages)
+                or any(exchange.distribution is None for exchange in self.exchanges)):
+            raise _err('Current physical plans require explicit stage resource and distribution proofs')
+        if self.chunk_policies and self.checkpoint_storage_bytes is None:
+            raise _err('Chunk policies require the original positive checkpoint storage proof')
         occurrences = {occ for stage in self.stages for occ in stage.occurrences}
         split_ids = {split.split_id for split in self.splits}
         assigned = set()
