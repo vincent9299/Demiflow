@@ -65,7 +65,8 @@ class ControlBudget:
     def acquire(self, key, size, *, lane='control'):
         """Admit a known peak or return None for ordinary byte backpressure.
 
-        Repeating the same original identity returns its existing hold. A single
+        Repeating the same original identity returns its existing hold, except
+        a serial operation whose body must first relinquish its workspace. A single
         indivisible object larger than its lane is a budget error, not an
         endlessly retried admission. This rule is independent of diagnostics.
         """
@@ -83,7 +84,7 @@ class ControlBudget:
             if previous is not None:
                 if (previous.lane, previous.size) != (lane, size):
                     raise DataflowError('FENCED', 'Original control hold changed its byte demand')
-                return previous
+                return None if lane == 'operation' else previous
             if (lane in {'failure', 'operation'} and self._used[lane]
                     or self._used[lane] + size > self.capacities[lane]):
                 return None
@@ -104,7 +105,7 @@ class ControlBudget:
             if size > self.capacities[lane]:
                 raise DataflowError('BUDGET_EXCEEDED', 'Control transfer exceeds original resident room')
             retained = self._used[lane] - (hold.size if lane == hold.lane else 0)
-            if retained + size > self.capacities[lane]:
+            if lane in {'failure', 'operation'} and retained or retained + size > self.capacities[lane]:
                 return False
             self._used[hold.lane] -= hold.size
             hold.lane, hold.size = lane, size

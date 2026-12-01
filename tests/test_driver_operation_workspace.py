@@ -1,5 +1,4 @@
 """Serial driver work coexists with publication and actual control consumers."""
-from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
 
@@ -45,6 +44,7 @@ def test_operation_is_deducted_before_control_lanes_and_rebind_waits_for_owner(t
         assert {key: value for key, value in budget.capacities.items() if key != 'operation'} == lanes
         hold = budget.acquire(('original', 1), 64 << 20, lane='operation')
         assert budget.acquire(('original', 2), 1, lane='operation') is None
+        assert budget.acquire(('original', 1), 64 << 20, lane='operation') is None
         with pytest.raises(DataflowError, match='actually retired'):
             bind_run_control(env.run, capacity_bytes=2 << 20, raw_window_bytes=0)
         with pytest.raises(DataflowError, match='independent reply'):
@@ -58,8 +58,8 @@ def test_operation_is_deducted_before_control_lanes_and_rebind_waits_for_owner(t
 def test_real_service_serializes_operations_without_blocking_completion(tmp_path, monkeypatch):
     with service_env(tmp_path) as env:
         service = env.service
-        budget = ControlBudget(capacity_bytes=4 << 20, completion_bytes=1 << 20,
-                               operation_bytes=1 << 20)
+        budget = bind_run_control(env.run, capacity_bytes=4 << 20, raw_window_bytes=0,
+                                  operation_bytes=1 << 20)
         service.bind_control_budget(budget)
         entered, second_attempt, second_entered, finish = Event(), Event(), Event(), Event()
         first, second = event(env, 1), event(env, 2)
@@ -103,8 +103,8 @@ def test_real_service_serializes_operations_without_blocking_completion(tmp_path
 def test_close_keeps_operation_bytes_until_actual_body_returns(tmp_path, monkeypatch):
     with service_env(tmp_path) as env:
         service = env.service
-        budget = ControlBudget(capacity_bytes=4 << 20, completion_bytes=1 << 20,
-                               operation_bytes=1 << 20)
+        budget = bind_run_control(env.run, capacity_bytes=4 << 20, raw_window_bytes=0,
+                                  operation_bytes=1 << 20)
         service.bind_control_budget(budget)
         entered, finish = Event(), Event()
         def reserve(*args, **kwargs):
