@@ -130,7 +130,13 @@ def receipt_shape_bound(maximum):
     """
     if type(maximum) is not int or not 0 < maximum < 2**31:
         raise DataflowError('INVALID_CONTRACT', 'Receipt bound requires a finite byte limit')
-    return dict(payload_bytes=maximum + 4096, resident_bytes=4 * maximum + 8192)
+    payload, native = maximum + 4096, 4 * maximum + 8192
+    # The closed receipt has fewer than 32 typed nodes. These are the original
+    # _typed_shape per-node/container/entry ceilings, plus the finite Record
+    # source-position/outer metadata (scope hash and one uint64 ordinal).
+    tree = 32 * (256 + 64 + 16 + 80 + 64) + 2 * payload
+    codec = max(2 * native, native + tree + 2 * (payload + 512) + 16384)
+    return dict(payload_bytes=payload, resident_bytes=native, codec_workspace=codec)
 
 
 def publish_document_batch(target, prepared, *, check_stop, admit):

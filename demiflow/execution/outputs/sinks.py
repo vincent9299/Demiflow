@@ -110,13 +110,17 @@ class _CallbackSink(Datasink):
 
 def publication_has_no_lookup(sink, prepared):
     """Trusted adapter fact used by 13, never a user-provided capability flag."""
-    return (type(sink) is _CallbackSink or type(sink) is NativeTerminalSink
+    from demiflow.collect.document_publication import DocumentPublicationSink
+    return (type(sink) in (_CallbackSink, DocumentPublicationSink) or type(sink) is NativeTerminalSink
             and prepared.get('native') is not None and type(sink.native) is _CallbackSink)
 
 
 def inspect_recorded_publication(sink, prepared, context, receipt):
     """Keep independently verifiable local material beside a recorded callback receipt."""
     from demiflow.execution.contracts.recovery_contract import validate_receipt
+    from demiflow.collect.document_publication import DocumentPublicationSink
+    if type(sink) is DocumentPublicationSink:
+        return sink.inspect_recorded(prepared, context, receipt)
     if type(sink) is NativeTerminalSink:
         artifact = _DataflowArtifactSink.inspect(sink, prepared, context)
         if artifact is None or any(artifact[key] != receipt[key] for key in ('commit_id', 'sink_id', 'status')):
