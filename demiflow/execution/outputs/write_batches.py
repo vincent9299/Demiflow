@@ -53,6 +53,7 @@ class GraphWriteBatches:
         from .lance_sink import bind_lance_target
         from .target_grants import check_write_grant
         key = identity([self.action.action_id, node.occurrence_id, 'write-target'])
+        service.require_original_target_binding(node.occurrence_id, key + '-lance-target')
         binding = bind_lance_target(self.run, key, self.target)
         self.binding = binding
         check_write_grant(self.run, self.action.action_id, node.occurrence_id, binding, kind='lance_batch')

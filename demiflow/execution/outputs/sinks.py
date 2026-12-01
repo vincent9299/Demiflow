@@ -95,6 +95,14 @@ class _CallbackSink(Datasink):
     def inspect(self, prepared, context):
         raise UnresolvedCommit('Write callback cannot query an uncertain external publication')
 
+    def inspect_recorded(self, prepared, context, receipt):
+        expected = dict(schema='demiflow.callback-write.v1', run_id=context.run_id,
+            action_id=context.action_id, commit_id=context.commit_id, sink_id=self.sink_id,
+            target=self.target.recovery_identity(), scope=self.action.declaration)
+        if prepared != expected:
+            raise RecoveryContractError('Recorded callback differs from its original prepared declaration')
+        return receipt
+
     def abort(self, prepared, context):
         # No private staging was created. An unknown external effect is never undone.
         return None
@@ -116,6 +124,8 @@ def inspect_recorded_publication(sink, prepared, context, receipt):
         if artifact['data'] != {key: value for key, value in receipt['data'].items() if key != 'native_receipt'}:
             raise RecoveryContractError('Recorded callback result material differs')
         validate_receipt(receipt['data']['native_receipt'], context, sink.native.sink_id)
+    elif type(sink) is _CallbackSink:
+        return sink.inspect_recorded(prepared, context, receipt)
     return receipt
 
 

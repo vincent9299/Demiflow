@@ -194,3 +194,31 @@ def test_callback_invalid_result_remains_unknown_and_failure_hook_runs_once(tmp_
             RunContext.resume(reference), data.local_execution(workers=2, worker_mode='thread'):
         data.range(1).write(target, mode='write').run()
     assert Path(str(path) + '.events').read_text().splitlines() == ['start', 'write', 'failed']
+
+
+
+def test_confirmed_callback_rejects_changed_prepared_scope_without_business_hooks(tmp_path, monkeypatch):
+    path = tmp_path / 'rows.jsonl'
+    with pytest.raises(RuntimeError, match='later'):
+        with RunContext.start(tmp_path / 'run') as run, data.local_execution(workers=2, worker_mode='thread'):
+            reference = run.ref
+            execute(path)
+            raise RuntimeError('later')
+    from test_stream_checkpoint_contract import native_scopes
+    key, declaration = native_scopes(run.journal)[0]
+    fact = run.journal.execution_commits(key)[0]
+    sink_id, = fact['prepared']['sinks']
+    fact['prepared']['sinks'][sink_id]['target']['path'] = str(tmp_path / 'foreign')
+    with run.journal._transaction() as db:
+        db.execute('UPDATE runtime_commits SET prepared=? WHERE commit_id=?',
+                   (json.dumps(fact['prepared']), fact['commit_id']))
+    before = Path(str(path) + '.events').read_bytes()
+    def forbidden(*args, **kwargs):
+        pytest.fail('Completed callback invoked a business hook')
+    from demiflow.execution.outputs.sinks import _CallbackSink
+    monkeypatch.setattr(_CallbackSink, 'commit', forbidden)
+    with pytest.raises(DataflowError, match='whole write receipt differs'), RunContext.resume(reference), \
+            data.local_execution(workers=2, worker_mode='thread'):
+        execute(path)
+    assert Path(str(path) + '.events').read_bytes() == before
+    assert not (tmp_path / 'foreign').exists()

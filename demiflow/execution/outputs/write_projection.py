@@ -176,7 +176,8 @@ class NoEffectSink:
                     commit_id=context.commit_id, sink_id=self.sink_id)
 
     def inspect(self, prepared, context):
-        expected = self.prepare(None, context)
+        expected = dict(schema='demiflow.empty-write-selection.v1', declaration=self.scope.declaration,
+                        commit_id=context.commit_id, sink_id=self.sink_id)
         if prepared != expected:
             raise DataflowError('CORRUPT_ARTIFACT', 'No-effect selection differs from the original scope')
         return dict(commit_id=context.commit_id, sink_id=self.sink_id, status='committed',

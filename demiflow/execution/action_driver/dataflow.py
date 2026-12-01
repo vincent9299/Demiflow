@@ -2730,6 +2730,8 @@ class DataflowExecution:
                 self._fit.retain_table(receipt['data']['uri'], receipt=receipt)
         from demiflow.execution.outputs.terminals import published_result
         from demiflow.execution.journal.dataflow_stage_facts import confirmed_write_receipts
+        if self._graph_write is not None:
+            self._graph_write.verify_completed(image)
         write_receipts = confirmed_write_receipts(self._action.context.journal,
             self._action.action_id, {node.occurrence_id: node.kernel.configuration['commit_scope']
                 for node in self._graph.nodes if node.kernel.kind == 'WriteOp'}, bounds=self._bounds)

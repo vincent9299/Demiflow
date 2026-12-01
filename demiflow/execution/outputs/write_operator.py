@@ -111,6 +111,20 @@ class GraphWriteService:
             self._targets[node.occurrence_id] = (node, stage, edges[0], predecessors[0])
             self._bind_whole_target(node, stage)
 
+    def require_original_target_binding(self, occurrence, key):
+        """An admitted write scope cannot reconstruct a missing target baseline."""
+        if self.run.journal.source_binding(key) is not None:
+            return
+        from demiflow.execution.journal.dataflow_stage_facts import stream_scopes
+        entries = stream_scopes(self.run.journal, self.run.fence, self.action.action_id,
+            occurrence, max_commits=self.run.limits['max_commits'],
+            max_control_bytes=self.bounds.max_control_bytes, schema=WRITE_SCHEMA, readonly=True)
+        try:
+            if next(entries, None) is not None:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Original write scope lost its target baseline')
+        finally:
+            entries.close()
+
     def _bind_whole_target(self, node, stage):
         # The deterministic scope is still committed only after real whole EOI.
         # This original source binding fixes its target before paid upstream work.
@@ -120,9 +134,11 @@ class GraphWriteService:
         binding = None  # Custom targets have no built-in native target baseline.
         if config['target_kind'] == 'file':
             from .file_sink import FileWriteTarget, bind_file_target
+            self.require_original_target_binding(node.occurrence_id, scope + '-file-target')
             binding = bind_file_target(self.run, scope, FileWriteTarget.from_arguments(config['target']), mode=config['mode'])
         elif config['target_kind'] in {'lance_whole', 'lance_schema_merge'}:
             from .lance_sink import spec_from_identity, bind_lance_target
+            self.require_original_target_binding(node.occurrence_id, scope + '-lance-target')
             binding = bind_lance_target(self.run, scope, spec_from_identity(config['target']))
         from .target_grants import check_write_grant
         check_write_grant(self.run, self.action.action_id, node.occurrence_id, binding,
@@ -259,12 +275,98 @@ class GraphWriteService:
             original = batch.verify_recovery(image) or original
         return original
 
-    def _commit(self, command, body, node, spec, ref, *, selection=None):
-        from demiflow.data.datasink import FileWriteTarget
+    def verify_completed(self, image):
+        """Inspect the original ACKed prefix without publishing or repairing it."""
+        from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
+        from demiflow.execution.journal.dataflow_stage_facts import stream_scopes
+
+        for occurrence, (node, stage, spec, _) in self._targets.items():
+            partition, = stage.partitions
+            work = compute_whole_work_id(self.action.action_id,
+                self.execution._physical.plan_revision, stage.stage_id, partition)
+            completed = work in image.completed_work
+            kind = node.kernel.configuration['commit_scope']
+            previous = None
+            next_ordinal, finished, pending = 0, False, False
+            entries = stream_scopes(self.run.journal, self.run.fence, self.action.action_id,
+                occurrence, max_commits=self.run.limits['max_commits'],
+                max_control_bytes=self.bounds.max_control_bytes, schema=WRITE_SCHEMA, readonly=True)
+            try:
+                for scope_id, declaration in entries:
+                    body = declaration['request']
+                    fact = self.run.journal.latest_execution_commit(scope_id)
+                    if (body['scope'] != kind or type(body['ordinal']) is not int
+                            or body['ordinal'] != next_ordinal or finished or pending):
+                        raise DataflowError('CORRUPT_ARTIFACT', 'Write scopes lack one original ordered prefix')
+                    next_ordinal += 1
+                    if fact is None or fact['status'] != 'acked':
+                        if completed:
+                            raise DataflowError('CORRUPT_ARTIFACT', 'Completed writer has an unconfirmed original scope')
+                        pending = True
+                        continue
+                    if kind == 'batch':
+                        previous = self._batches[occurrence]._verify_finished_scope(scope_id,
+                            declaration, fact, work_id=work, partition=partition, previous=previous)
+                        finished = declaration['batch']['finish']
+                    else:
+                        self._inspect_whole(scope_id, declaration, fact, node, stage)
+                        finished = True
+                if completed and not finished:
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Completed writer lacks its original confirmed finish')
+            except DataflowError:
+                raise
+            except (KeyError, TypeError, ValueError) as exc:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Confirmed write scope has invalid original evidence') from exc
+            finally:
+                entries.close()
+
+    def _inspect_whole(self, scope_id, declaration, fact, node, stage):
         from demiflow.execution.checkpoint.commit import CommitCoordinator
-        from demiflow.execution.pipeline.run_context import RunAction, payload_scope
-        from demiflow.execution.outputs.lance_sink import spec_from_identity
+        from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+        from demiflow.execution.pipeline.run_context import RunAction
         from demiflow.execution.outputs.sinks import resolve_native_target
+        from .write_projection import NoEffectSink
+
+        body = declaration['request']
+        config = thaw_json(node.kernel.configuration)
+        partition, = stage.partitions
+        work = whole_work_id(self.execution._physical.plan_id, stage.stage_id, partition)
+        options = {key: config[key] for key in ('mode', 'commit_scope', 'request_policy')}
+        expected = dict(schema=_SCHEMA, node_id=node.occurrence_id, request=body,
+                        target=config['target'], options=options)
+        from demiflow.execution.contracts.record_selection import MEDIA as SELECTION_MEDIA
+        from demiflow.execution.contracts.record_codec import SEAL_MEDIA_TYPE
+        manifest = ArtifactRef(**body['manifest'])
+        manifest_media = SELECTION_MEDIA if config.get('write_selection') else SEAL_MEDIA_TYPE
+        position = fact['intent']['position']
+        if (declaration != expected or set(body) != _FIELDS or body['schema'] != _SCHEMA
+                or body['scope'] != 'whole' or body['ordinal'] != 0 or type(body['ordinal']) is not int
+                or body['eoi'] is not True or body['partition'] != partition or body['work_id'] != work
+                or body['invocation'] != _invocation(node.occurrence_id, work, 0)
+                or scope_id != write_scope_id(self.action.action_id, node.occurrence_id, work, 0)
+                or manifest.media_type != manifest_media or manifest.size_bytes > self.bounds.max_control_bytes
+                or fact['action_id'] != scope_id or fact['sequence'] != 1
+                or position != SourcePosition(work, position.get('next_ordinal')).to_dict()):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Completed whole write differs from its sealed declaration')
+        target, sink_id, _, bounds, disk_bytes = self._whole_target(node)
+        scope = RunAction(self.run, scope_id, declaration)
+        prepared = fact['prepared']['sinks'].get(sink_id)
+        empty = type(prepared) is dict and prepared.get('schema') == 'demiflow.empty-write-selection.v1'
+        if empty and (not config.get('write_selection') or config['mode'] in {'create', 'overwrite'}):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Whole write cannot substitute an empty selection receipt')
+        sink = (NoEffectSink(scope, sink_id) if empty else
+                resolve_native_target(scope, target, write_options=options, schema_merge_disk_bytes=disk_bytes))
+        try:
+            CommitCoordinator(scope).inspect_completed(fact, {sink_id: sink})
+        except UnresolvedCommit as exc:
+            raise DataflowError('UNKNOWN_EFFECT', 'Cannot establish original confirmed whole write') from exc
+        except (OSError, ValueError, RecoveryContractError) as exc:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Confirmed whole write receipt differs') from exc
+
+    def _whole_target(self, node):
+        """Resolve only the sealed target; inspection never prepares a publication."""
+        from demiflow.data.datasink import FileWriteTarget
+        from demiflow.execution.outputs.lance_sink import spec_from_identity
 
         config = thaw_json(node.kernel.configuration)
         disk_bytes = None
@@ -306,6 +408,15 @@ class GraphWriteService:
         else:
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Graph write has no bound target adapter')
         options = {key: config[key] for key in ('mode', 'commit_scope', 'request_policy')}
+        return target, sink_id, options, bounds, disk_bytes
+
+    def _commit(self, command, body, node, spec, ref, *, selection=None):
+        from demiflow.execution.checkpoint.commit import CommitCoordinator
+        from demiflow.execution.pipeline.run_context import RunAction, payload_scope
+        from demiflow.execution.outputs.sinks import resolve_native_target
+
+        config = thaw_json(node.kernel.configuration)
+        target, sink_id, options, bounds, disk_bytes = self._whole_target(node)
         scope_id = command.operation_id
         declaration = dict(schema=_SCHEMA, node_id=node.occurrence_id,
                            request=body, target=config['target'], options=options)

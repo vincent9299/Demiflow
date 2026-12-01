@@ -106,16 +106,17 @@ def iter_native_stage_commits(journal, directory, *, parents, report_digest):
 
 
 def stream_scopes(journal, fence, action_id, node, *, max_commits, max_control_bytes,
-                  schema=_NATIVE, write_scope=None):
+                  schema=_NATIVE, write_scope=None, readonly=False):
     # The original table remains the authority. Its expression index orders
     # bounded pages without materializing every saved request in Python.
     with journal._connection() as db:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_commit_scopes'").fetchone():return
     ordinal="CAST(json_extract(declaration,'$.request.ordinal') AS INTEGER)"
     owner="json_extract(declaration,'$.node_id')"
-    with journal.execution_guard(fence) as db:
-        db.execute('CREATE INDEX IF NOT EXISTS runtime_stream_lance_order ON runtime_commit_scopes '
-                   '(parent_action_id,'+owner+','+ordinal+',scope_id)')
+    if not readonly:
+        with journal.execution_guard(fence) as db:
+            db.execute('CREATE INDEX IF NOT EXISTS runtime_stream_lance_order ON runtime_commit_scopes '
+                       '(parent_action_id,'+owner+','+ordinal+',scope_id)')
     predicate = '' if write_scope is None else "AND json_extract(declaration,'$.request.scope')=? "
     values = () if write_scope is None else (write_scope,)
     previous=(-1,'');count=0
