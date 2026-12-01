@@ -350,7 +350,6 @@ class Dataset:
             fn_constructor_kwargs=fn_constructor_kwargs,
         )
         native_options = parse_native_options(backend_options, family="row_transform")
-        from .plan import is_async_callable
         values = dict(concurrency=concurrency, queue_depth=queue_depth, execution=execution,
                       catch=catch, label=label, callable_scope=callable_scope, hard_timeout=hard_timeout,
                       node_concurrency=node_concurrency, concurrency_group=concurrency_group)
@@ -366,14 +365,14 @@ class Dataset:
                     if hasattr(type(declared), '__get__'):
                         raise TypeError('map actor policy must be passive: ' + name)
                     values[name] = declared
-        stream_options = None
-        if (cache is not None or any(value is not None for value in values.values()) or is_async_callable(spec.target)
-                or inputs is not None and output is None and outputs is None):
-            stream_options = MapStreamOptions(row_result='mapping',
-                **{key: value for key, value in values.items() if value is not None})
-            stream_options.validate_callable(spec)
-            from .native_options import validate_stream_native_options
-            validate_stream_native_options(native_options)
+        # One row contract applies whether the declaration is sync, async or
+        # returns an awaitable dynamically. Optional policy does not select a
+        # different owner lifecycle or a second result/cardinality protocol.
+        stream_options = MapStreamOptions(row_result='mapping',
+            **{key: value for key, value in values.items() if value is not None})
+        stream_options.validate_callable(spec)
+        from .native_options import validate_stream_native_options
+        validate_stream_native_options(native_options)
         if inputs is None:
             if output is not None or outputs is not None:
                 raise TypeError("Dataset.map output(s) require inputs")
