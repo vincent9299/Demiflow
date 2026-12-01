@@ -1,15 +1,16 @@
 """Original Worker bootstrap and K3 protocol over the native host sidecar."""
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 import os
+import secrets
 import time
 import uuid
 
 import pytest
 
 from demiflow import data
-from demiflow.execution.contracts.dataflow import JOURNAL_EVENT_KINDS, WorkerLease
+from demiflow.execution.contracts.dataflow import HostDescriptor, JOURNAL_EVENT_KINDS, WorkerLease
 from demiflow.execution.contracts.dataflow_codec import encode_wire, event_from_dict, reply_frame
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.envelope import WORKER_PROTOCOL_VERSION
@@ -17,6 +18,7 @@ from demiflow.execution.contracts.recovery_contract import document
 from demiflow.execution.contracts.worker import make_worker_control_assignment
 from demiflow.execution.hosts import remote_host, remote_session
 from demiflow.execution.hosts.capacity import local_capacity
+from demiflow.execution.hosts.configuration import source_access_domains
 from demiflow.execution.hosts.remote_session import HostRunIdentity, RemoteHostRef, open_host_session
 from demiflow.resources.contracts import WorkerRequest
 from test_runtime_v3_real_seams import prepared
@@ -138,20 +140,34 @@ raise SystemExit(remote_host.main())
                                 45_000).to_dict()
         lease = WorkerLease(ALLOCATION, BOOT, stage.stage_id, stage.partitions, host.host_id, "remote-control",
                             ref, grant["expires_at_ms"])
-        services.journal_service.register_worker(lease, stage.occurrences,
-                                                 business_enabled=False, program_loading=True)
-        assignment = ex._assignment(lease, stage)
-        raw = encode_wire(assignment, type_name="WorkerAssignment", bounds=assignment.bounds)
-        assignment_ref = services.store.put(iter([raw]), max_bytes=assignment.bounds.max_control_bytes,
-                                           media_type="application/x-demiflow-worker-assignment-v3")
-        context = {"entrypoint": "dataflow_worker_v3", "bounds": asdict(assignment.bounds),
-                   "limits": dict(run.limits), "code_pin": assignment.sealed.code_pin_ref.digest,
-                   "assignment": {"ref": asdict(assignment_ref)}}
-
         def connect():
             session = open_host_session(host, run_identity, deadline=deadline())
             scope = grant["scope_id"]
             try:
+                challenge = secrets.token_bytes(32)
+                challenge_ref = services.store.put(iter((challenge,)), max_bytes=len(challenge),
+                    media_type=remote_session.CHALLENGE_MEDIA_TYPE)
+                proof = session.probe_artifact(challenge_ref, challenge, deadline=deadline())
+                observed = session.describe_host(deadline=deadline())
+                descriptor = HostDescriptor(
+                    host_id=proof.host_id, provider="native_remote",
+                    runtime_revision=session.observation.runtime_revision,
+                    store_domains=(proof.store_id,),
+                    logical_resources={key: observed[key] for key in ("cpu_millis", "memory_bytes")},
+                    isolation_capabilities=("cpu-map", "stream"))
+                hosts, domains = source_access_domains((descriptor,), ex._physical.sources,
+                    store=services.store, bounds=services.bounds, deadline_ms=services.bounds.timeout_ms)
+                assert domains == ex._source_access_domains
+                ex._services = replace(ex._services, hosts=hosts)
+                services.journal_service.register_worker(lease, stage.occurrences,
+                    business_enabled=False, program_loading=True)
+                assignment = ex._assignment(lease, stage)
+                raw = encode_wire(assignment, type_name="WorkerAssignment", bounds=assignment.bounds)
+                assignment_ref = services.store.put(iter((raw,)), max_bytes=assignment.bounds.max_control_bytes,
+                    media_type="application/x-demiflow-worker-assignment-v3")
+                context = {"entrypoint": "dataflow_worker_v3", "bounds": asdict(assignment.bounds),
+                    "limits": dict(run.limits), "code_pin": assignment.sealed.code_pin_ref.digest,
+                    "assignment": {"ref": asdict(assignment_ref)}}
                 spec_hash = session.describe_and_normalize(scope, request, deadline=deadline())["spec_hash"]
                 started = session.ensure_present(scope, request, spec_hash=spec_hash, worker_boot_id=BOOT,
                     grant_ref=ref, operation_id="start-k3-worker", launch_context=context, deadline=deadline())
