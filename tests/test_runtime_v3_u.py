@@ -358,7 +358,7 @@ def test_u013(model):
 # ---------------------------------------------------------------------------
 def test_u014(model):
     _bind()
-    result = _ds([{"document_input": "hi"}]).document_embeddings(model=model)
+    result = _ds([{"document_input": "hi"}]).map_embeddings(inputs={'document': 'document_input'}, model=model)
     assert _op_names(result) == ["EmbeddingMapOp"]
     assert RECORD.native_kinds() == ["embeddings"]
 

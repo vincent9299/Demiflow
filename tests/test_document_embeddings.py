@@ -32,7 +32,7 @@ def test_native_document_payload_and_replay(server, tmp_path):
     value, text = fixture_input(tmp_path)
     bad = deepcopy(value); bad['spans'][0]['end'] = 99999
     ds = data.from_items([{'id': 'ok', 'document_input': value},
-                          {'id': 'bad', 'document_input': bad}]).document_embeddings(
+                          {'id': 'bad', 'document_input': bad}]).map_embeddings(inputs={'document': 'document_input'},
         model=server['model'], batch_size=2, error_output='error', call_output='call',
         options={'sqlite_journal': {'path': str(tmp_path / 'journal.sqlite')}})
     # M004 and the pre-v3 native recovery guard already forbid materialize +
@@ -87,3 +87,8 @@ def test_text_import_preserves_unknown_time_and_raw_bytes(tmp_path):
     assert result['status'] == 'ok'
     replay = library.lookup('https://example.org/a',max_bytes=1024,max_document_bytes=4096)
     assert replay['document_ref'] == result['document_ref']
+
+
+def test_document_embedding_uses_only_the_common_public_entry():
+    from demiflow.data.dataset import Dataset
+    assert not hasattr(Dataset, 'document_embeddings')

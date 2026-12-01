@@ -979,6 +979,11 @@ class Dataset:
         layout for verified object inputs. Managed image/document flows require
         this root to match a registered workspace location; no arbitrary URI
         fallback occurs when it is declared.
+        inputs={'document': column} accepts verified normalized-document spans:
+        document_ref, block_id/start/end Unicode offsets, prefix and exact
+        text_sha256. Preparation preserves those original text correspondences
+        and bounded block-cache semantics without adding body text to rows.
+
         options.io_workers bounds journal work; options.response_workers separately
         bounds response parsing/validation. options.batch_request_bytes enables byte packing within each
         row batch; an oversized individual input still obeys max_request_bytes.
@@ -1025,18 +1030,6 @@ class Dataset:
             bindings=dict(typed.inputs))
         return Dataset(self._source, self._plan.append(typed), self._executor,
                        self._stages + (actor,))
-
-    def document_embeddings(self, *, model, document='document_input', **kwargs) -> "Dataset":
-        """Encode verified normalized-document spans through map_embeddings.
-
-        ``document`` names a column containing document_ref (ObjectRef), spans
-        (block_id/start/end Unicode offsets), prefix, and exact text_sha256.
-        The action's bounded preparation pool reads and verifies objects, retains
-        a bounded block cache, and reuses native batching, admission, HTTP,
-        journals, cancellation and managed services. No body text is added to
-        result rows. All map_embeddings execution/output options are accepted.
-        """
-        return self.map_embeddings(model=model, inputs={'document': document}, **kwargs)
 
     @_flow_api('pack_prompt_inputs', datasets=('self',), execution='stream',
                normalize=_prompt_packing.normalize_packing, resource_references=_prompt_packing.packing_resources,

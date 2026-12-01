@@ -661,8 +661,8 @@ def _integration_cases(source):
     neg('register-invalid-library','Dataset.register_documents','documents',lambda r:_ds().register_documents(request='r',output='out',library=None),'DocumentLibrary')
     pos('document-read','Dataset.read_documents','documents',_read_documents)
     neg('read-invalid-context','Dataset.read_documents','documents',lambda r:_ds().read_documents(request='r',output='out',context=None),'PromptContext')
-    pos('document-embeddings','Dataset.document_embeddings','documents',_document_embeddings)
-    neg('document-embedding-invalid-batch','Dataset.document_embeddings','documents',lambda r:_ds().document_embeddings(model=None,batch_size=0),'batch_size|model')
+    pos('document-embeddings','Dataset.map_embeddings','documents',_document_embeddings)
+    neg('document-embedding-invalid-batch','Dataset.map_embeddings','documents',lambda r:_ds().map_embeddings(inputs={'document': 'document_input'}, model=None,batch_size=0),'batch_size|model')
     pos('prompt-packing','Dataset.pack_prompt_inputs','documents',_packing)
     def bad_pack(root):
         args=arguments(max_items=0);prompt=args.pop('prompt');config=root/'prompt.yaml';config.write_text(definition());args['config']=str(config)
@@ -730,7 +730,7 @@ def _document_embeddings(root):
     bad=deepcopy(value);bad['spans'][0]['end']=99999
     with _http_fixture(root) as (requests,url):
         model=EmbeddingModel('owned','fixed',3,url+'/v1')
-        out=data.from_items([{'id':'ok','document_input':value},{'id':'bad','document_input':bad}]).document_embeddings(
+        out=data.from_items([{'id':'ok','document_input':value},{'id':'bad','document_input':bad}]).map_embeddings(inputs={'document': 'document_input'},
             model=model,batch_size=2,concurrency=1,error_output='error',call_output='call').take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(requests)==1 and requests[0]['body']['input']==[text]
         good=next(r for r in out if r['id']=='ok');invalid=next(r for r in out if r['id']=='bad')
