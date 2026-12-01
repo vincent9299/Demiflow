@@ -288,7 +288,7 @@ dialog{
 }
 dialog::backdrop{background:rgba(9,9,11,.28);backdrop-filter:blur(2px)}
 dialog form{display:grid;gap:14px}
-dialog input{width:100%}
+dialog input:not([type=checkbox]):not([type=radio]){width:100%}
 dialog.document-dialog{max-width:900px}
 .document-dialog h2{overflow-wrap:anywhere}
 @media(max-width:1100px){.split{grid-template-columns:1fr}}
