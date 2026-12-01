@@ -91,7 +91,7 @@ def adopt_resume(journal, db, context, *, scope_id, stage_id, origin, owner):
     maximum = context.physical.bounds.max_pending_events
     births = db.execute('SELECT worker_origin,status,birth_index FROM runtime_artifact_scope_producers '
         'WHERE scope_id=? AND stage_id=? ORDER BY birth_index LIMIT ?', (scope_id, stage_id, maximum + 1)).fetchall()
-    if not births or len(births) > maximum or births[-1][2] != proof['previous_birth']:
+    if not births or len(births) >= maximum or births[-1][2] != proof['previous_birth']:
         raise DataflowError('FENCED', 'Original producer birth changed or exceeds its control bound')
     if any(status != 'retired' or not _cleanup(journal, db, old) for old, status, _ in births):
         raise DataflowError('FENCED', 'Original producer has not physically exited before resume')

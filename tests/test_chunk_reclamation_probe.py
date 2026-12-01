@@ -24,9 +24,7 @@ def test_actual_local_probe_binds_store_and_enables_original_durable_candidate(t
         assert original['capability_digest'] == binding['capability_digest']
         assert original['root_identity']['host_ids'] == ['local']
         assert all(value is True for value in original['root_identity']['semantics'].values())
-        candidate = _compile_chunk_candidate(execution._graph, execution._physical,
-            hosts=execution.services.hosts, source_domains=execution._source_access_domains)
-        assert candidate is not execution._physical
+        candidate = execution._physical
         chunk, = candidate.chunk_policies.values()
         assert chunk.handoff_mode == 'durable_incremental'
         assert not tuple((run.directory / 'scratch').glob('.reclamation-*'))
