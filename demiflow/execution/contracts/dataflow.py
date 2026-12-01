@@ -1956,8 +1956,8 @@ class EffectReply:
 
 @dataclass(frozen=True)
 class WorkerEvent:
-    schema: Literal["demiflow.dataflow_event.v3", "demiflow.dataflow_event.v4"]
-    kind: Literal["ready", "work_started", "work_finished", "work_released", "progress", "cut", "effect", "artifact", "reserve", "read_action", "read_configuration", "restrict_recovery", "check_grant", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure", "checkpoint_captured", "checkpoint_saved", "checkpoint_gap_saved", "checkpoint_released", "checkpoint_completed", "checkpoint_storage_quiesced", "checkpoint_storage_resumed"]
+    schema: Literal["demiflow.dataflow_event.v3", "demiflow.dataflow_event.v4", "demiflow.dataflow_event.v5"]
+    kind: Literal["ready", "work_started", "work_finished", "work_released", "chunk_ready", "progress", "cut", "effect", "artifact", "reserve", "read_action", "read_configuration", "restrict_recovery", "check_grant", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure", "checkpoint_captured", "checkpoint_saved", "checkpoint_gap_saved", "checkpoint_released", "checkpoint_completed", "checkpoint_storage_quiesced", "checkpoint_storage_resumed"]
     operation_id: str
     run_id: str
     attempt: int
@@ -1973,13 +1973,15 @@ class WorkerEvent:
     assignment_epoch: int | None = None
 
     def __post_init__(self):
-        if self.schema == "demiflow.dataflow_event.v4":
+        if self.schema in ("demiflow.dataflow_event.v4", "demiflow.dataflow_event.v5"):
             _sha256(self.work_id, "WorkerEvent.work_id")
             _int(self.assignment_epoch, "WorkerEvent.assignment_epoch", minimum=1)
         elif (self.schema != "demiflow.dataflow_event.v3" or self.work_id is not None
                 or self.assignment_epoch is not None or self.kind in {"work_started", "work_finished", "work_released"}):
             raise _err("WorkerEvent work identity differs from its schema")
-        _enum(self.kind, "WorkerEvent.kind", _EVENT_KINDS)
+        from .chunk_control import CHUNK_EVENT_SCHEMA, CHUNK_EVENT_KINDS, validate_chunk_event_shape
+        _enum(self.kind, "WorkerEvent.kind",
+              CHUNK_EVENT_KINDS if self.schema == CHUNK_EVENT_SCHEMA else _EVENT_KINDS)
         _sha256(self.operation_id, "WorkerEvent.operation_id")
         _ident(self.run_id, "WorkerEvent.run_id")
         _int(self.attempt, "WorkerEvent.attempt")
@@ -2001,6 +2003,9 @@ class WorkerEvent:
             from .transport import validate_event_transport
             validate_event_transport(self.kind, self.payload, work_id=self.work_id,
                                      assignment_epoch=self.assignment_epoch)
+        validate_chunk_event_shape(self.schema, self.kind, self.payload, self.payload_ref, identity=vars(self))
+        if self.schema == CHUNK_EVENT_SCHEMA:
+            return
         if self.kind == 'work_finished':
             if self.payload is not None or self.payload_ref.media_type != WORK_COMPLETION_MEDIA:
                 raise _err('Whole work_finished requires its original completion ArtifactRef')

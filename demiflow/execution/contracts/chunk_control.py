@@ -1,0 +1,143 @@
+"""Versioned chunk facts on the original Worker control channel.
+
+These codecs prove closed shapes and identities only. Scheduling, original
+custody receipts, actual peer release and checkpoint confirmation retain their
+existing owners.
+"""
+from collections.abc import Mapping
+
+from .dataflow_errors import DataflowError
+
+CHUNK_EVENT_SCHEMA = 'demiflow.dataflow_event.v5'
+CHUNK_EVENT_KINDS = frozenset({'chunk_ready', 'work_finished', 'work_released'})
+CHUNK_COMMANDS = frozenset({'source_chunk_accepted', 'source_chunk_consumed'})
+
+
+def _bad(message):
+    raise DataflowError('INVALID_CONTRACT', message)
+
+
+def _fields(value, expected):
+    if not isinstance(value, Mapping) or set(value) != set(expected):
+        _bad('Chunk control fields are not closed')
+
+
+def _reference(value, media):
+    from .dataflow import ArtifactRef
+    if type(value) is ArtifactRef:
+        ref = value
+    else:
+        _fields(value, {'digest', 'size_bytes', 'store_id', 'key', 'media_type'})
+        ref = ArtifactRef(**value)
+    if ref.media_type != media:
+        _bad('Chunk control reference has another material type')
+    return ref
+
+
+def _inline(value, name):
+    from .dataflow import thaw_json
+    from .dataflow_codec import _validate_payload, _construct_payload
+    _fields(value, {'schema', 'type', 'payload'})
+    if value['schema'] != 'demiflow.runtime_wire.v6' or value['type'] != name:
+        _bad('Chunk inline material requires the exact v6 wire type')
+    payload = thaw_json(value['payload'])
+    _validate_payload(payload, name)
+    if name == 'WorkCompletion' and payload.get('chunk') is None:
+        _bad('Chunk completion event cannot carry whole work')
+    return _construct_payload(payload, name)
+
+
+def validate_chunk_event_shape(schema, kind, payload, payload_ref, *, identity=None):
+    """Validate new events without extending historical event vocabularies."""
+    from .dataflow import WORK_CHUNK_MEDIA, WORK_COMPLETION_MEDIA, _sha256
+    if schema != CHUNK_EVENT_SCHEMA:
+        if kind == 'chunk_ready':
+            _bad('chunk_ready requires the explicit chunk event schema')
+        return
+    if kind not in CHUNK_EVENT_KINDS:
+        _bad('Chunk event schema cannot change ordinary Worker events')
+    if kind == 'work_released':
+        if payload_ref is not None:
+            _bad('Chunk release must carry its original completion identity')
+        _fields(payload, {'completion_ref', 'completion_digest'})
+        if (payload['completion_ref'] is None) == (payload['completion_digest'] is None):
+            _bad('Chunk release requires exactly one original completion identity')
+        if payload['completion_ref'] is not None:
+            _reference(payload['completion_ref'], WORK_COMPLETION_MEDIA)
+        else:
+            _sha256(payload['completion_digest'], 'Chunk completion digest')
+        return
+    if payload_ref is not None:
+        if payload is not None:
+            _bad('Chunk event cannot repeat material carriers')
+        _reference(payload_ref, WORK_CHUNK_MEDIA if kind == 'chunk_ready' else WORK_COMPLETION_MEDIA)
+        return
+    name, field = ('WorkChunk', 'chunk_wire') if kind == 'chunk_ready' else ('WorkCompletion', 'completion_wire')
+    _fields(payload, {field})
+    value = _inline(payload[field], name)
+    if name == 'WorkCompletion' and identity is not None:
+        for key in ('run_id', 'attempt', 'fence', 'allocation_id', 'boot_id',
+                    'plan_revision', 'work_id', 'assignment_epoch'):
+            if getattr(value, key) != identity[key]:
+                _bad('Inline completion differs from the original Worker event identity')
+
+
+def decode_chunk_event(event, *, bounds):
+    """Return a bounded original ArtifactRef or explicit inline chunk DTO."""
+    from .dataflow import thaw_json
+    from .dataflow_codec import decode_wire_document
+    if event.schema != CHUNK_EVENT_SCHEMA or event.kind not in {'chunk_ready', 'work_finished'}:
+        _bad('Expected an original chunk material event')
+    # The actual ingress normally already owns the encoded frame. This pure
+    # check bounds nested material without accepting guessed reference trees.
+    from .record_codec import _json_shape
+    if event.payload_ref is not None:
+        if event.payload_ref.size_bytes > min(bounds.max_control_bytes, bounds.max_state_bytes):
+            raise DataflowError('BUDGET_EXCEEDED', 'Chunk descriptor exceeds original control bounds')
+        return event.payload_ref
+    name, field = ('WorkChunk', 'chunk_wire') if event.kind == 'chunk_ready' else ('WorkCompletion', 'completion_wire')
+    _json_shape(event.payload, bounds.max_control_bytes)
+    return decode_wire_document(thaw_json(event.payload[field]), type_name=name, bounds=bounds)
+
+
+def decode_source_chunk_command(value, *, bounds, handoff_mode=None):
+    """Decode source custody/release notices; the runner authenticates its epoch."""
+    from .dataflow import _sha256, _chunk_int, thaw_json, WORK_CHUNK_MEDIA
+    from .record_codec import _json_shape
+    from .dataflow_codec import decode_wire_document
+    if not isinstance(value, Mapping) or value.get('kind') not in CHUNK_COMMANDS:
+        _bad('Unknown source chunk command')
+    kind = value['kind']
+    common = {'schema', 'kind', 'work_id', 'assignment_epoch'}
+    extra = ({'chunk_ref', 'chunk_wire', 'transfer_operation_id'} if kind == 'source_chunk_accepted'
+             else {'domain_id', 'split_ordinal', 'through_chunk_ordinal'})
+    _fields(value, common | extra)
+    if value['schema'] != 'demiflow.' + kind + '.v1':
+        _bad('Source chunk command requires its explicit v1 schema')
+    _sha256(value['work_id'], 'Source chunk original work')
+    _chunk_int(value['assignment_epoch'], 'Source chunk assignment epoch', 1)
+    _json_shape(value, bounds.max_control_bytes)
+    if kind == 'source_chunk_consumed':
+        _sha256(value['domain_id'], 'Source chunk domain')
+        _chunk_int(value['split_ordinal'], 'Source split ordinal')
+        _chunk_int(value['through_chunk_ordinal'], 'Source released ordinal')
+        return None
+    if (value['chunk_ref'] is None) == (value['chunk_wire'] is None):
+        _bad('Source acceptance requires exactly one original chunk description')
+    receipt = value['transfer_operation_id']
+    if receipt is not None:
+        _sha256(receipt, 'Source receiving closure receipt')
+    if handoff_mode is not None:
+        if handoff_mode not in {'memory_incremental', 'durable_incremental'}:
+            _bad('Source acceptance needs the sealed handoff mode')
+        if (handoff_mode == 'durable_incremental') != (receipt is not None):
+            _bad('Source acceptance receipt differs from its original handoff mode')
+        if handoff_mode == 'durable_incremental' and value['chunk_ref'] is None:
+            _bad('Durable source acceptance requires its original typed artifact')
+    if value['chunk_ref'] is not None:
+        ref = _reference(value['chunk_ref'], WORK_CHUNK_MEDIA)
+        if ref.size_bytes > min(bounds.max_state_bytes, bounds.max_control_bytes):
+            raise DataflowError('BUDGET_EXCEEDED', 'Source chunk descriptor exceeds its original bound')
+        return ref
+    _inline(value['chunk_wire'], 'WorkChunk')
+    return decode_wire_document(thaw_json(value['chunk_wire']), type_name='WorkChunk', bounds=bounds)

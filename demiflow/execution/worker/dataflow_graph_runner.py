@@ -1392,7 +1392,10 @@ class WorkerGraphRunner:
             self._checkpoint_window.undo_empty(reservation)
             reservation = None
         if command:
-            if command['kind'] == 'data':
+            if command['kind'] in {'source_chunk_accepted', 'source_chunk_consumed'}:
+                from .source_chunks import receive_source_chunk
+                receive_source_chunk(self, command)
+            elif command['kind'] == 'data':
                 from demiflow.execution.worker.checkpoint_window import growth_scope
                 try:
                     with growth_scope(reservation):
@@ -1708,6 +1711,9 @@ class WorkerGraphRunner:
             retained = (restored_bytes + peer_bytes + kernel_bytes + reader_bytes + source_bytes + _frame_retained
                         + self._checkpoint_metadata_bytes + replay_bytes)
             from demiflow.execution.contracts.record_codec import metadata_bytes
+            receipts = getattr(self, '_source_chunk_receipts', None)
+            if receipts:
+                retained += metadata_bytes(receipts)
             with self._condition:
                 retained += sum(metadata_bytes(item['payload']) + 256
                     + (len(item['raw']) if item['raw'] is not None else 0)

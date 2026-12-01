@@ -210,8 +210,11 @@ class DataflowWorkerExecutor:
         from demiflow.execution.contracts import dataflow as df
         ident = self._identity()
         work, epoch = (self._work_binding if work_binding is None else work_binding) or (None, None)
+        chunk_event = (kind == 'chunk_ready' or work is not None and work.chunk is not None
+                       and kind in {'work_finished', 'work_released'})
         return df.WorkerEvent(
-            schema="demiflow.dataflow_event.v4" if work is not None else _EVENT_SCHEMA, kind=kind,
+            schema=("demiflow.dataflow_event.v5" if chunk_event else
+                    "demiflow.dataflow_event.v4" if work is not None else _EVENT_SCHEMA), kind=kind,
             operation_id=operation_id or self._next_operation_id(kind),
             run_id=ident["run_id"], attempt=ident["attempt"], fence=ident["fence"],
             allocation_id=ident["allocation_id"], boot_id=ident["boot_id"],

@@ -142,7 +142,7 @@ def test_durable_source_first_write_uses_original_scope_and_complete_ready(tmp_p
                              (split.split_id,), ())
         assignment = SimpleNamespace(run_id=ex._action.context.ref.run_id, action_id=ex._action.action_id,
             stages=(stage,), lease=SimpleNamespace(allocation_id=binding[0], boot_id=binding[1]))
-        services = SimpleNamespace(store=store, bounds=ex._bounds, assignment=assignment, work=work,
+        services = SimpleNamespace(store=store, journal=BoundWork(), bounds=ex._bounds, assignment=assignment, work=work,
             assignment_epoch=1, clock_ms=lambda: 0, check_stop=lambda: None,
             programs={snapshot.source_id: SimpleNamespace(value=RangeSource(8))})
         reader = open_source_reader(snapshot, split, cursor=None, services=services, chunk_policy=cp)
@@ -171,9 +171,18 @@ def test_durable_source_first_write_uses_original_scope_and_complete_ready(tmp_p
                 assert not ex._action.context.journal.pending_dataflow_staging(ex._action.context.fence)
                 before = consumed(ex._action.context)
                 _, receipt = command(ex, None, scope, 'retain_closure', ref, 'source-test-receiver')
-                command(ex, binding, scope, 'retire_scope', None, reader._owner(), transfer=receipt.operation_id)
-                command(ex, binding, scope, 'retire_scope', None, reader._owner(), transfer=receipt.operation_id)
-                reader.accept_chunk(ref)
+                from demiflow.execution.worker.source_chunks import receive_source_chunk
+                from test_chunk_control import accepted
+                if len(chunks) == 1:
+                    runner = SimpleNamespace(_work_binding=(work, 1), bounds=ex._bounds, services=services,
+                        e=SimpleNamespace(_readers={split.split_id: reader}),
+                        _frame_call=lambda fn, *a, **kw: fn(*a, **kw))
+                notice = accepted(work.work_id, ref, receipt=receipt.operation_id)
+                with pytest.raises(DataflowError, match='takeover'):
+                    receive_source_chunk(runner, dict(notice, transfer_operation_id='f'*64))
+                assert reader.ready_reference(chunk) == ref
+                receive_source_chunk(runner, notice)
+                receive_source_chunk(runner, notice)
                 assert consumed(ex._action.context) == before and reader.consumed_through == -1
                 if chunk.last_in_split:
                     break

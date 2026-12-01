@@ -707,6 +707,11 @@ def _wire_fields(type_name, payload, *, wire_schema=None):
         return (*original, ('distribution', _dto('Distribution')),
                 ('transport_requirement', _e({'any', 'same_process', 'same_host_shared'})),
                 *((('chunk_domain_id', _S),) if payload.get('chunk_domain_id') is not None else ()))
+    if type_name == 'WorkerEvent' and payload.get('schema') == 'demiflow.dataflow_event.v5':
+        from .chunk_control import CHUNK_EVENT_KINDS
+        return tuple((name, ('lit', 'demiflow.dataflow_event.v5') if name == 'schema'
+                      else _e(CHUNK_EVENT_KINDS) if name == 'kind' else spec)
+                     for name, spec in original) + (('work_id', _S), ('assignment_epoch', _i(1)))
     if type_name == 'HostDescriptor' and ('source_domains' in payload or 'online_reclamation_domains' in payload):
         return (*original, ('source_domains', _STRS), ('online_reclamation_domains', _STRS))
     if type_name == 'DomainProof' and any(key in payload for key in (
@@ -773,6 +778,8 @@ def _wire_fields(type_name, payload, *, wire_schema=None):
 
 
 def _frame_schema(type_name, payload):
+    if type_name == 'WorkerEvent' and payload.get('schema') == 'demiflow.dataflow_event.v5':
+        return 'demiflow.runtime_wire.v6'
     if (type_name == 'Distribution'
             or type_name == 'StageSpec' and 'output_distributions' in payload
             or type_name == 'ExchangeSpec' and 'distribution' in payload
@@ -936,6 +943,10 @@ def _cross_sourcepoll(p):
 
 
 def _cross_workerevent(p):
+    from .chunk_control import CHUNK_EVENT_SCHEMA, validate_chunk_event_shape
+    validate_chunk_event_shape(p['schema'], p['kind'], p['payload'], p['payload_ref'], identity=p)
+    if p['schema'] == CHUNK_EVENT_SCHEMA:
+        return
     from .checkpoint_control import validate_checkpoint_event_shape
     validate_checkpoint_event_shape(p['kind'], p['payload'], work_id=p.get('work_id'),
                                     assignment_epoch=p.get('assignment_epoch'))

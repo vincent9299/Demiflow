@@ -66,6 +66,7 @@ GUARDS = (
     'tests/test_physical_history_projection.py',
     'tests/test_chunk_scope_custody.py',
     'tests/test_chunk_source_reader.py',
+    'tests/test_chunk_control.py',
     'tests/test_shared_control_failure_workspace.py',
     'tests/test_write_selection_projection.py',
     'tests/test_forge_release_boundaries.py',
