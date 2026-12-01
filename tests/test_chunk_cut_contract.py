@@ -153,3 +153,21 @@ def test_partial_or_completed_contribution_cannot_conflate_evidence():
     completed = replace(value, completion_ref=ref, local_boundary_ref=None)
     assert decode_wire(encode_wire(completed, type_name='CutContribution', bounds=make_bounds()),
                        type_name='CutContribution', bounds=make_bounds()) == completed
+
+
+def test_chunk_completion_stays_in_original_frontier_without_whole_history_index():
+    original = done()
+    ref = ArtifactRef('8' * 64, 40, 'run', '8' * 64, WORK_COMPLETION_MEDIA)
+    f = frontier(completed={original.work_id: ref})
+    request = cut(chunk_frontiers={f.domain_id: f})
+    value = RecoveryImage(commit_id='f' * 64, cut=request, contributions=(),
+        confirmed_sinks={}, source_vector=f.source_cursors, schema=IMAGE_SCHEMA,
+        chunk_frontiers=request.chunk_frontiers, completed_work={}, evidence_refs=(ref,))
+    assert value.completed_work == {}
+    assert value.chunk_frontiers[f.domain_id].completed == {original.work_id: ref}
+    assert decode_wire(encode_wire(value, type_name='RecoveryImage', bounds=make_bounds()),
+                       type_name='RecoveryImage', bounds=make_bounds()) == value
+    with pytest.raises(DataflowError, match='only original whole-work'):
+        replace(value, completed_work={original.work_id: ref})
+    with pytest.raises(DataflowError, match='missing or unrelated'):
+        replace(value, evidence_refs=())

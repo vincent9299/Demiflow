@@ -156,7 +156,7 @@ def freeze_image(image):
         previous = key
     material, evidence = canonical_recovery_roots(image.material_roots, image.evidence_refs)
     roots, finished = material_dependencies(image.cut, frontiers, image.drained_outputs)
-    seen, participants, resumable = set(), set(), set()
+    seen, participants, resumable, whole_finished = set(), set(), set(), {}
     for item in image.contributions:
         if item.schema != CONTRIBUTION_SCHEMA or item.cut_id != image.cut.cut_id:
             _fail('Chunk image requires current contributions from the same cut')
@@ -176,11 +176,13 @@ def freeze_image(image):
             if ref.media_type != WORK_COMPLETION_MEDIA or (item.work_id in finished and finished[item.work_id] != ref):
                 _fail('Chunk image completion differs from its original evidence')
             finished[item.work_id] = ref
+            if item.chunk is None:
+                whole_finished[item.work_id] = ref
     ids = _str_tuple(image.resume_work_ids, 'RecoveryImage.resume_work_ids')
     if seen != set(image.cut.work_specs) or ids != tuple(sorted(resumable)):
         _fail('Chunk image does not cover its exact captured and resumable works')
-    if dict(image.completed_work) != finished:
-        _fail('Chunk image completed-work projection differs from its typed evidence')
+    if dict(image.completed_work) != whole_finished:
+        _fail('Chunk image completed_work contains only original whole-work completion evidence')
     if not set(finished.values()) <= set(material) | set(evidence) or not set(evidence) <= set(finished.values()):
         _fail('Chunk image completed evidence has missing or unrelated artifact roles')
     roots.update(recovery_material_lower_bound(image.cut, image.contributions,
