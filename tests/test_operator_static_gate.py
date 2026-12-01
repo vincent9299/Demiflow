@@ -246,6 +246,27 @@ def test_destructured_exports_retain_literal_aliases_and_defined_values(repos):
                for item in violations(result, 'common_domain_dependency')), result
 
 
+def test_external_reexport_is_not_an_unresolved_internal_module(repos):
+    candidate, _, _, _, _ = repos
+    fixed = candidate.commit({CONTRACT: 'from pathlib import Path as Narrow\n'})
+    result = check(repos, fixed)
+    assert result['status'] == 'passed', result
+    missing = candidate.commit({CONTRACT: 'from demiflow.missing import Path as Narrow\n'})
+    assert violations(check(repos, missing), 'unresolved_export')
+
+
+def test_implicit_module_metadata_does_not_mask_an_explicit_domain_alias(repos):
+    candidate, policy, _, _, rules = repos
+    protected = policy.commit({gate.POLICY_PATH: json.dumps({**rules,
+        'allowed_edges': [*rules['allowed_edges'], [COMMON, 'demiflow.ports'],
+                          [COMMON, 'demiflow.ports:__name__']]})})
+    fixed = candidate.commit({COMMON: 'from . import ports\nname = ports.__name__\n'})
+    result = check(repos, fixed, policy_commit=protected)
+    assert result['status'] == 'passed', result
+    bad = candidate.commit({CONTRACT: 'from .feature import Nimbus as __name__\n'})
+    assert violations(check(repos, bad, policy_commit=protected), 'common_domain_dependency')
+
+
 def test_allowance_is_exact_to_source_and_actual_definition(repos):
     candidate, _, _, _, _ = repos
     bad = candidate.commit({COMMON: "from .ports import SomethingElse as Narrow\n",

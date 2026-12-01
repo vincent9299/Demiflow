@@ -505,6 +505,13 @@ def _trace(ref, modules, exports, budget):
         path = (*path, candidate)
         symbol, _, remainder = candidate.symbol.partition(".")
         known = exports.get(candidate.module, {})
+        if not _internal(candidate.module):
+            yield candidate, path
+            continue
+        if (candidate.module in modules and not remainder and symbol not in known
+                and symbol in {'__name__', '__package__', '__file__', '__doc__'}):
+            yield candidate, path
+            continue
         if candidate.module not in modules or symbol and symbol not in known:
             yield None, path
             continue
@@ -558,6 +565,8 @@ def _check_edge(source, line, ref, modules, exports, policy, findings, budget):
             findings.add("unresolved_export", source, line, ref.text,
                          "resolvable original runtime definition", chain)
             continue
+        if not _internal(target.module):
+            continue  # External package imports have their own build-dependency checks.
         destination = modules[target.module]["path"]
         if destination == source:
             continue
@@ -695,7 +704,7 @@ def _check_behavior(behavior, modules, exports, policy, findings, budget):
             for name in sorted(fields):
                 findings.add("operator_authority", path, line, "field:" + name, expected)
             for target, chain in _definition_targets(refs, modules, exports, budget):
-                if policy["owners"].get(modules[target.module]["path"]) == "authority":
+                if target.module in modules and policy["owners"].get(modules[target.module]["path"]) == "authority":
                     findings.add("operator_authority", path, line, target.text, expected, chain)
 
 
