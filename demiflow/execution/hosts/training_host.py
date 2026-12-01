@@ -203,6 +203,17 @@ class ManagedFitHost:
             raise ValueError("Original launch cannot be authenticated")
         return json.loads(raw)
 
+    def verify_original_launch(self, request, key):
+        """Authenticate the existing job payload; neither admit nor activate it."""
+        launch = self._original_launch(key)
+        expected = dict(action=self.action.action_id, occurrence=self.occurrence, request_key=key,
+                        request=request.to_dict(), binding=self.binding.to_dict(),
+                        work_dir=str(self._directory(key)),
+                        sealed=json.loads(encode_wire(self.sealed, type_name='SealedExecution',
+                                                     bounds=self.services.bounds)))
+        if any(launch.get(name) != value for name, value in expected.items()) or not self._allocation(key).accepted():
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Initial fit recovery differs from its admitted launch')
+
     def _unit_status(self, key):
         root = self._directory(key)
         allocation = self._allocation(key)

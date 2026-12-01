@@ -26,6 +26,25 @@ class FitDependencies:
         self.fixed = {}
         bind_action_deployment(action, self.deployment.project_id, self.deployment.binding)
 
+    def verify_initial_replay(self):
+        """Prove existing jobs from sealed direct inputs before any row replay."""
+        controls = {}
+        for job in self.graph.jobs:
+            edges = [edge for edge in self.graph.value_edges if edge.consumer == job.occurrence_id]
+            # Materialized inputs and parent fits need their original row cut.
+            if (job.configuration['parent'] is not None or not edges or
+                    any(edge.kind != 'fixed_dataset' or edge.producer not in self.sources for edge in edges)):
+                return False
+            route = self.action.context.journal.source_binding(
+                'fit-route-' + identity([self.action.action_id, job.occurrence_id]))
+            if route is None:
+                return False
+            runtime = self._control(job, edges, None)
+            runtime.verify_original_launch()
+            controls[job.occurrence_id] = runtime
+        self.controls.update(controls)
+        return bool(controls)
+
     def _control(self, job, parents, image):
         conf = job.configuration
         schemas = {'train': conf['train_schema'], **conf['monitor_schemas']}

@@ -69,6 +69,47 @@ class FitRuntime:
                                          attempt=run.attempt)
         return row
 
+    def verify_original_launch(self):
+        """Authenticate one existing producer/job without claiming or dispatching."""
+        route = dict(action=self.action.action_id, occurrence=self.occurrence, instance=self.request.instance_id,
+                     project=self.request.project_id, binding_digest=identity(self.binding.to_dict()))
+        original = self.run.journal.source_binding(
+            'fit-route-' + identity([self.action.action_id, self.occurrence]))
+        row = self.index.read(self.request.instance_id)
+        if (original != route or row is None or not self._owner(row)
+                or row['run_dir'] != str(self.run.directory) or row['project'] != self.request.project_id
+                or row['provider_scope'] != self.binding.provider_scope or row['fit_key'] != self.request.fit_key
+                or row['state'] not in ('claimed', 'published') or row['attempt'] > self.run.attempt
+                or FitRequest.from_dict(json.loads(row['request'])) != self.request):
+            raise FitConflict('Initial fit recovery lacks its exact original producer/request')
+        self.index.request_keys(row)
+        fact = self._control(row)
+        if fact['state'] not in ('sent', 'unknown', 'confirmed'):
+            raise FitConflict('Initial fit recovery lacks an originally dispatched job')
+        if self.binding.hosting == 'EngineManaged':
+            self.provider.verify_original_launch(self._launch(row), row['request_key'])
+        operation = self._call('lookup', row['request_key'])
+        try:
+            while True:
+                self.run.check_stop()
+                try:
+                    next(operation)
+                except StopIteration as done:
+                    lookup = done.value
+                    break
+                time.sleep(.01)
+        finally:
+            operation.close()
+        if (type(lookup) is not JobLookup or lookup.status != 'found'
+                or lookup.job.scope != row['provider_scope']
+                or lookup.evidence.get('scope') != row['provider_scope']
+                or lookup.evidence.get('request_key') != row['request_key']
+                or fact['state'] == 'confirmed' and fact['job'] != lookup.job.to_dict()
+                or row['job'] is not None and json.loads(row['job']) != lookup.job.to_dict()):
+            raise FitConflict('Initial fit recovery cannot confirm the same original job')
+        if fact['state'] != 'confirmed':
+            self._control(row, 'confirm', job=lookup.job.to_dict(), evidence=lookup.to_dict()['evidence'])
+
     def _change(self, operation, *args, **kwargs):
         # An epoch in the project database alone cannot authorize the old
         # driver after the producer run has replaced its execution fence.

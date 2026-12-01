@@ -1047,6 +1047,27 @@ class DataflowExecution:
         self._prepared = True
         return sealed
 
+    def _verify_initial_replay(self):
+        """Compose existing domain proofs without replacing a missing row cut."""
+        writes = self._graph_write.verify_recovery(None) if self._graph_write is not None else False
+        if self._fit is None:
+            return writes
+        from demiflow.execution.journal.dataflow_stage_facts import iter_graph_write_facts
+        occurrences = {node.occurrence_id: node.kernel.configuration['commit_scope']
+                       for node in self._graph.nodes if 'completion_barrier' in node.kernel.configuration}
+        facts = iter_graph_write_facts(self._action.context.journal, self._action.action_id,
+                                      occurrences, bounds=self._bounds)
+        try:
+            for fact in facts:
+                # A fit receipt never authorizes a prior whole write or bypasses
+                # an unresolved child write. Batch replay still needs 12's proof.
+                if occurrences[fact['occurrence_id']] == 'whole' or fact['status'] != 'acked' or not writes:
+                    raise DataflowError('INCOMPATIBLE_HISTORY',
+                                        'Initial fit recovery cannot bypass an original write scope')
+        finally:
+            facts.close()
+        return self._fit.verify_initial_replay()
+
     # -- E004 start -------------------------------------------------------
     def start(self) -> None:
         if self._started:
@@ -1091,8 +1112,7 @@ class DataflowExecution:
             self._fence(), budget))
         self._scope_open = True
         self._restore_image = self._verified_completed_image or (self._checkpoint.recover(sinks=self._sinks,
-                initial_write_replay=(lambda: self._graph_write.verify_recovery(None))
-                    if self._graph_write is not None else None)
+                initial_replay=self._verify_initial_replay)
             if self._action.replaying else None)
         if self._restore_image is not None:
             from demiflow.execution.journal.dataflow_operator_observations import restore_node_metrics
