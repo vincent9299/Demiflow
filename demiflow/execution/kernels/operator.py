@@ -30,6 +30,7 @@ from demiflow.execution.contracts.dataflow import (
     KernelSpec,
     Record,
     RuntimeServices,
+    thaw_json,
 )
 from demiflow.execution.contracts.dataflow_kinds import kinds_with, record_call_kinds
 
@@ -1527,7 +1528,7 @@ class OperatorKernel:
             elif kind != 'RepartitionOp' or self._spec.configuration.get('keys'):
                 sort_spec = self._spec
                 if kind == 'RepartitionOp':
-                    sort_spec = replace(sort_spec, configuration={**dict(sort_spec.configuration),
+                    sort_spec = replace(sort_spec, configuration={**thaw_json(sort_spec.configuration),
                         'keys': list(sort_spec.configuration.get('keys') or ()),
                         'num_blocks': block_count(sort_spec.configuration, rows=port.count, max_partitions=self._services.bounds.max_partitions)})
                 if kind == 'SortOp' and sort_spec.configuration.get('wide_body_refs'):
