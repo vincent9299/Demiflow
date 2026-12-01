@@ -45,10 +45,14 @@ class SourceCapture:
     pending_records: tuple[Record, ...]
     resident_bytes: int
     retained_bytes: int
+    chunk_state: object | None = None
 
 
 def capture_source_state(reader, *, bounds) -> SourceCapture:
     """Called under the original work advance lock; never flush or write."""
+    if isinstance(reader, SourceChunkReader):
+        from .chunk_capture import capture_chunk_source
+        return capture_chunk_source(reader, bounds=bounds)
     if not isinstance(reader, _BaseReader):
         raise DataflowError('INVALID_CONTRACT', 'Source does not provide a stable capture adapter')
     reader._check_open()
@@ -71,6 +75,9 @@ def persist_source_state(capture: SourceCapture, *, store, bounds):
     """Save only a fixed source value through its registered candidate view."""
     if type(capture) is not SourceCapture:
         raise DataflowError('INVALID_CONTRACT', 'Source persistence requires an original capture')
+    if capture.chunk_state is not None:
+        from .chunk_capture import persist_chunk_source
+        return persist_chunk_source(capture, store=store, bounds=bounds)
     from demiflow.execution.contracts.record_codec import frame_parts
     pending = list(capture.cursor.pending_refs)
     for record in capture.pending_records:
@@ -125,6 +132,47 @@ class _BaseReader:
         self._schemas = RecordSchemas(services)
         self._schema_ref = None
         self._material_refs = ()
+        self._chunk_services_base = None
+        self._chunk_detached = False
+        self._chunk_schema = None
+
+    def bind_chunk_services(self, services: RuntimeServices | None) -> None:
+        """Bind one durable source scope before any write; detach preserves type.
+
+        This only borrows the original work's narrow services. Actual scope
+        admission and material custody remain with the original artifact port.
+        It never closes the parent writer or releases the old scope's owners.
+        """
+        if self._closed or self._pending_record is not None or self._replay_pending:
+            raise DataflowError('FENCED', 'Source scope switch requires an actual idle read boundary')
+        if services is None:
+            if self._chunk_detached:
+                return
+            if self._chunk_services_base is None:
+                raise DataflowError('FENCED', 'Ordinary source has no chunk scope to detach')
+            schema = self._schemas._output[0]
+            if schema is None and self._schema_ref is not None:
+                schema = self._schemas.read(self._schema_ref)
+            self._chunk_schema = schema
+            self._schema_ref = None
+            self._schemas._input = self._schemas._output = (None, None)
+            self._chunk_detached = True
+            return
+        base = self._services if self._chunk_services_base is None else self._chunk_services_base
+        if (services.bounds != base.bounds or services.assignment != base.assignment
+                or services.work != base.work or services.assignment_epoch != base.assignment_epoch
+                or not getattr(services.store, '_allocation_scope_id', None)):
+            raise DataflowError('FENCED', 'Source scope must retain its original work and narrow bounds')
+        if self._chunk_services_base is not None and not self._chunk_detached:
+            if services.store is self._services.store:
+                return
+            raise DataflowError('FENCED', 'Source must detach its original chunk view before replacement')
+        from demiflow.execution.storage.record_schema import RecordSchemas
+        schemas = RecordSchemas(services)
+        ref = schemas.put(self._chunk_schema) if self._chunk_schema is not None else None
+        self._chunk_services_base = base
+        self._services, self._schemas, self._schema_ref = services, schemas, ref
+        self._chunk_detached = False
 
     # -- lifecycle ---------------------------------------------------------
     def open(self, split: SourceSplit, cursor: SourceCursor | None) -> None:
@@ -159,6 +207,8 @@ class _BaseReader:
 
     def next_record(self) -> SourcePoll:
         self._check_open()
+        if self._chunk_detached:
+            raise DataflowError('FENCED', 'Detached source cannot pull or write pending material')
         if self._replay_pending:
             from demiflow.execution.storage.streams import read_pending_frame
             from demiflow.execution.contracts.record_codec import decode_document
@@ -1577,3 +1627,8 @@ class PinnedKeyPayload:
                 yield row.to_pylist()[0]
         if bulk:
             yield from table.to_pylist()
+
+
+# Keep the source adapter in the existing owner package. Its implementation
+# does not import an executor, scheduler, driver or journal authority.
+from .chunk_reader import SourceChunkReader

@@ -1,0 +1,357 @@
+"""Original source cursor and bounded chunk material; no scheduling authority."""
+from dataclasses import asdict
+
+from demiflow.execution.contracts.dataflow import (
+    ArtifactRef, ChunkPolicy, SourceCursor, WorkChunk, TransferBlock, WORK_CHUNK_MEDIA,
+    CONTROL_INT_MAX, stage_resident_bytes, thaw_json,
+)
+from demiflow.execution.contracts.dataflow_codec import (
+    compute_chunk_allocation_scope_id, decode_wire, encode_wire,
+)
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.recovery_contract import identity
+from .chunk_metadata import source_chunk_metadata_bounds, validate_source_chunk_metadata
+
+
+class _ChunkServices:
+    """Borrow the same work/epoch/ports with only its authenticated store view."""
+    def __init__(self, original, store):
+        self._original, self.store = original, store
+
+    def __getattr__(self, name):
+        return getattr(self._original, name)
+
+
+def _cursor(reader):
+    return SourceCursor(reader._split.split_id, reader._offset, reader._next_sequence,
+                        reader._eoi, reader._lease_ref, tuple(reader._pending))
+
+
+def validate_chunk_source_open(snapshot, split, policy, *, bounds, next_chunk_ordinal,
+                               consumed_through, put_peer):
+    """Reject unknown capability or a full W before opening any source adapter."""
+    if (type(policy) is not ChunkPolicy or split.split_id not in policy.source_split_ids
+            or split.source_id not in policy.occurrences or snapshot.replay == 'attempt_only'):
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Source lacks its sealed chunk domain')
+    if (type(next_chunk_ordinal) is not int or not 0 <= next_chunk_ordinal < CONTROL_INT_MAX
+            or type(consumed_through) is not int or not -1 <= consumed_through < next_chunk_ordinal):
+        raise DataflowError('INVALID_CONTRACT', 'Source chunk ordinals require an original bounded window')
+    if next_chunk_ordinal - consumed_through - 1 >= policy.max_pending_chunks:
+        raise DataflowError('CAPACITY_PENDING', 'Chunk source open requires an original free building slot')
+    if (policy.handoff_mode == 'memory_incremental') != callable(put_peer):
+        raise DataflowError('INVALID_CONTRACT', 'Memory chunks require the original peer callback only')
+    proof = source_chunk_metadata_bounds(snapshot, split, bounds=bounds)
+    if proof is None or proof[0] > policy.source_cursor_metadata_bytes or proof[1] > policy.source_record_metadata_bytes:
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Source lacks its sealed chunk metadata proof')
+    from demiflow.execution.contracts.record_codec import frame_storage_bound, _json_shape
+    outer = _json_shape(dict(record_id='f' * 64, sequence=CONTROL_INT_MAX), bounds.max_control_bytes)[0]
+    frame = frame_storage_bound(1, bounds.max_row_bytes, bounds=bounds,
+                               metadata_bytes=proof[1], outer_metadata_bytes=outer)
+    if frame > policy.max_input_bytes:
+        raise DataflowError('RESOURCE_INFEASIBLE', 'Chunk cannot admit one complete source frame')
+
+
+def source_chunk_view(services, policy, split, *, split_ordinal, chunk_ordinal, start):
+    """Attach the original source scope before opening or writing its reader."""
+    assignment = services.assignment
+    scope = compute_chunk_allocation_scope_id(assignment.run_id, assignment.action_id,
+        policy.domain_id, split_ordinal, chunk_ordinal)
+    proposal = dict(domain_id=policy.domain_id, split_ordinal=split_ordinal,
+                    chunk_ordinal=chunk_ordinal)
+    proposal['start'] = dict(split_id=start.split_id, offset=thaw_json(start.offset),
+        next_sequence=start.next_sequence, end_of_input=start.end_of_input,
+        lease_ref=None if start.lease_ref is None else asdict(start.lease_ref),
+        pending_refs=[asdict(ref) for ref in start.pending_refs])
+    return _ChunkServices(services, services.store.scoped(scope,
+        bounds=services.bounds, scope_proposal=proposal))
+
+
+class SourceChunkReader:
+    """Wrap one original reader, retaining at most the sealed domain window.
+
+    Accepted chunks transfer custody, while only the coordinator's actual
+    released prefix opens a new slot. The peer callback is the original
+    Worker's transport port; it does not create another source or executor.
+    """
+    def __init__(self, reader, split, *, split_ordinal, policy, services, put_peer=None,
+                 next_chunk_ordinal=0, consumed_through=-1, building=None, ready_refs=()):
+        from .source_readers import _BaseReader
+        if (not isinstance(reader, _BaseReader) or type(policy) is not ChunkPolicy
+                or type(split_ordinal) is not int or not 0 <= split_ordinal < len(policy.source_split_ids)
+                or policy.source_split_ids[split_ordinal] != split.split_id
+                or split.source_id not in policy.occurrences or reader._split != split):
+            raise DataflowError('FENCED', 'Chunk reader differs from its original source domain')
+        if (type(next_chunk_ordinal) is not int or not 0 <= next_chunk_ordinal < CONTROL_INT_MAX
+                or type(consumed_through) is not int or not -1 <= consumed_through < next_chunk_ordinal
+                or next_chunk_ordinal - consumed_through - 1 > policy.max_pending_chunks):
+            raise DataflowError('INVALID_CONTRACT', 'Chunk source window is not a bounded original range')
+        if (policy.handoff_mode == 'memory_incremental') != callable(put_peer):
+            raise DataflowError('INVALID_CONTRACT', 'Memory chunks require the original peer callback only')
+        proof = source_chunk_metadata_bounds(reader._snapshot, split, bounds=services.bounds)
+        if proof is None or proof[0] > policy.source_cursor_metadata_bytes or proof[1] > policy.source_record_metadata_bytes:
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Source lacks its sealed chunk metadata proof')
+        self.reader, self.split, self.policy, self.services = reader, split, policy, services
+        self.split_ordinal, self.next_chunk_ordinal = split_ordinal, next_chunk_ordinal
+        self.consumed_through, self._put_peer = consumed_through, put_peer
+        self._ready, self._unsent, self._ready_records = {}, [], {}
+        self._records, self._blocks, self._view = [], None, None
+        self._rows = self._bytes = 0
+        self._start, self._closed = None, False
+        self._source_eof = reader._eoi and next_chunk_ordinal > 0
+        self._building_started_ms = None
+        from demiflow.execution.contracts.record_codec import frame_storage_bound, _json_shape
+        outer = _json_shape(dict(record_id='f' * 64, sequence=CONTROL_INT_MAX),
+                            services.bounds.max_control_bytes)[0]
+        self._frame_bound = frame_storage_bound(1, services.bounds.max_row_bytes,
+            bounds=services.bounds, metadata_bytes=proof[1], outer_metadata_bytes=outer)
+        if self._frame_bound > policy.max_input_bytes:
+            raise DataflowError('RESOURCE_INFEASIBLE', 'Chunk cannot admit one complete source frame')
+        if type(ready_refs) is not tuple or len(ready_refs) > policy.max_pending_chunks:
+            raise DataflowError('INVALID_CONTRACT', 'Chunk source ready set exceeds its sealed window')
+        for ref in ready_refs:
+            chunk = self._read_descriptor(ref)
+            self._validate_chunk(chunk)
+            if not consumed_through < chunk.chunk_ordinal < next_chunk_ordinal or chunk.chunk_ordinal in self._ready:
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'Ready chunk is outside the original source window')
+            self._ready[chunk.chunk_ordinal] = (chunk, ref)
+            self._unsent.append(chunk.chunk_ordinal)
+        self._unsent.sort()
+        previous = None
+        for ordinal in self._unsent:
+            value = self._ready[ordinal][0]
+            if (value.end_cursor.next_sequence > reader._next_sequence
+                    or previous is not None and previous.chunk_ordinal + 1 == ordinal
+                    and previous.end_cursor != value.start_cursor
+                    or value.last_in_split and (ordinal != next_chunk_ordinal - 1
+                                               or value.end_cursor != _cursor(reader))):
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'Ready source ranges differ from their original cursor')
+            previous = value
+        if policy.handoff_mode == 'durable_incremental':
+            expected = compute_chunk_allocation_scope_id(services.assignment.run_id,
+                services.assignment.action_id, policy.domain_id, split_ordinal, next_chunk_ordinal)
+            if getattr(reader._services.store, '_allocation_scope_id', None) != expected:
+                raise DataflowError('FENCED', 'Durable source was opened before its original chunk scope')
+            self._view = reader._services.store
+        if building is not None:
+            self._validate_chunk(building)
+            if (building.chunk_ordinal != next_chunk_ordinal or building.last_in_split
+                    or building.end_cursor != _cursor(reader) or type(building.input_ref) is not ArtifactRef):
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'Building chunk lacks its original reliable read boundary')
+            if next_chunk_ordinal - consumed_through - 1 >= policy.max_pending_chunks:
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'Restored building exceeds the original domain window')
+            self._start = building.start_cursor
+            self._open_building()
+            if self._blocks is None:
+                from .chunk_capture import restore_chunk_records
+                self._records = list(restore_chunk_records(building, store=services.store,
+                    bounds=services.bounds, resident_bytes=policy.max_chunk_resident_bytes))
+                for row in self._records:
+                    validate_source_chunk_metadata(reader._snapshot, split, building.end_cursor,
+                                                   row, bounds=services.bounds)
+                    if row.record_id != identity([split.source_id, split.split_id, thaw_json(row.source_position)]):
+                        raise DataflowError('CORRUPT_ARTIFACT', 'Restored source member has another source identity')
+                self._rows, self._bytes = len(self._records), sum(row.encoded_bytes for row in self._records)
+            else:
+                self._blocks.restore(dict(data_ref=asdict(building.input_ref),
+                                          rows=building.row_count, bytes=building.encoded_bytes))
+                self._rows, self._bytes = building.row_count, building.encoded_bytes
+        if self._ready:
+            self._source_eof = any(item[0].last_in_split for item in self._ready.values())
+
+    def _read_descriptor(self, ref):
+        if type(ref) is not ArtifactRef or ref.media_type != WORK_CHUNK_MEDIA:
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Source ready requires its durable typed descriptor')
+        return decode_wire(b''.join(self.services.store.read(ref,
+            max_bytes=self.services.bounds.max_control_bytes)), type_name='WorkChunk', bounds=self.services.bounds)
+
+    def _validate_chunk(self, chunk):
+        if (type(chunk) is not WorkChunk or chunk.domain_id != self.policy.domain_id
+                or chunk.split_ordinal != self.split_ordinal
+                or chunk.start_cursor.split_id != self.split.split_id
+                or chunk.row_count > self.policy.max_rows or chunk.encoded_bytes > self.policy.max_input_bytes):
+            raise DataflowError('FENCED', 'Chunk material differs from the sealed source range')
+        if type(chunk.input_ref) is not ArtifactRef:
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Source recovery cannot revive a live peer')
+        from demiflow.execution.storage.segments import block_totals
+        actual = block_totals(self.services.store, chunk.input_ref, self.services.bounds)
+        if chunk.row_count == 0 and chunk.input_ref.size_bytes == 0:
+            actual = (0, 0)
+        if actual != (chunk.row_count, chunk.encoded_bytes):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Source chunk statistics differ from actual material')
+
+    def _open_building(self):
+        if self.next_chunk_ordinal >= CONTROL_INT_MAX:
+            raise DataflowError('BUDGET_EXCEEDED', 'Source chunk ordinal cannot advance within int63')
+        if self._start is None:
+            self._start = _cursor(self.reader)
+        if self._building_started_ms is None:
+            self._building_started_ms = self.services.clock_ms()
+        if self.policy.handoff_mode == 'memory_incremental' or self._blocks is not None:
+            return
+        if self._view is None:
+            view = source_chunk_view(self.services, self.policy, self.split,
+                split_ordinal=self.split_ordinal, chunk_ordinal=self.next_chunk_ordinal, start=self._start)
+            self.reader.bind_chunk_services(view)
+            self._view = view.store
+        from demiflow.execution.storage.segments import RecordBlocks
+        self._blocks = RecordBlocks(self._view, self.services.bounds, self.services.work.partition_id,
+            assignment=self.services.assignment, check_stop=self.services.check_stop,
+            partitioned=False, metadata_accounted=False, reconcile_tail=True,
+            frame_call=getattr(self.reader, '_shared_frame_call', None))
+
+    def next_chunk(self, *, max_records, deadline_ms, flush=False):
+        """Advance only admitted rows; yielding never changes durable membership."""
+        if self._closed:
+            raise DataflowError('CANCELLED', 'Chunk source is closed')
+        if (type(max_records) is not int or not 0 < max_records <= CONTROL_INT_MAX
+                or type(deadline_ms) is not int or deadline_ms <= 0 or type(flush) is not bool):
+            raise DataflowError('INVALID_CONTRACT', 'Chunk step requires bounded records and deadline')
+        if self._unsent:
+            return 'chunk', self._ready[self._unsent.pop(0)][0], 0
+        if self._source_eof:
+            return ('pending', None, 1) if self._ready else ('eoi', None, 0)
+        if (self.policy.handoff_mode == 'memory_incremental' and self._rows
+                and self._building_started_ms is not None
+                and self.services.clock_ms() - self._building_started_ms >= 10):
+            return 'chunk', self._seal(), 0
+        if flush:
+            if self.policy.handoff_mode == 'memory_incremental' and self._rows:
+                return 'chunk', self._seal(), 0
+            return 'pending', None, 1
+        if self.next_chunk_ordinal - self.consumed_through - 1 >= self.policy.max_pending_chunks:
+            return 'pending', None, 1
+        self._open_building()
+        self.services.check_stop()
+        for _ in range(max_records):
+            represented = (self._rows * self._frame_bound if self._blocks is None else self._bytes)
+            if self._rows and (self._rows >= self.policy.max_rows
+                    or represented + self._frame_bound > self.policy.max_input_bytes):
+                return 'chunk', self._seal(), 0
+            if self.services.clock_ms() >= deadline_ms:
+                return 'pending', None, 1
+            self.services.check_stop()
+            poll = self.reader.next_record()
+            if poll.status == 'pending':
+                return 'pending', None, poll.retry_after_ms
+            if poll.status == 'eoi':
+                return 'chunk', self._seal(), 0
+            record = poll.record
+            validate_source_chunk_metadata(self.reader._snapshot, self.split, _cursor(self.reader),
+                                           record, bounds=self.services.bounds)
+            if self._blocks is None:
+                from demiflow.execution.contracts.record_codec import retained_record_bytes
+                retained = sum(retained_record_bytes(item, self.services.bounds) for item in (*self._records, record))
+                if retained > min(self.policy.max_chunk_resident_bytes, self.services.bounds.max_resident_bytes):
+                    raise DataflowError('BUDGET_EXCEEDED', 'Source records exceed sealed chunk resident proof')
+                size = record.encoded_bytes
+                if size > self._frame_bound or self._bytes + size > self.policy.max_input_bytes:
+                    raise DataflowError('BUDGET_EXCEEDED', 'Actual source record exceeds its sealed proof')
+                self._records.append(record)
+            else:
+                from demiflow.execution.contracts.record_codec import frame_parts
+                size, parts = frame_parts(record, self.services.bounds,
+                    resident_bytes=stage_resident_bytes(self.services.assignment),
+                    retained=self._blocks.retained_bytes)
+                if size > self._frame_bound or self._bytes + size > self.policy.max_input_bytes:
+                    parts.close()
+                    raise DataflowError('BUDGET_EXCEEDED', 'Actual source frame exceeds its sealed proof')
+                self._blocks.append_parts(record, parts, size=size)
+            self._rows += 1
+            self._bytes += size
+            self.reader.acknowledge_output()
+            if self.reader._eoi or self._rows == self.policy.max_rows:
+                return 'chunk', self._seal(), 0
+        return 'pending', None, 1
+
+    def _seal(self):
+        end = _cursor(self.reader)
+        if self._blocks is None:
+            records = tuple(self._records)
+            locator = self._put_peer(records, format='records',
+                row_count=self._rows, encoded_bytes=self._bytes)
+            ref = TransferBlock('demiflow.transfer_block.v1',
+                identity(['source-chunk-block-v1', self.policy.domain_id,
+                          self.split_ordinal, self.next_chunk_ordinal]),
+                self._rows, self._bytes, None, locator)
+            self._ready_records[self.next_chunk_ordinal] = records
+        else:
+            keys = self._blocks.prepare_blocks()
+            if len(keys) != 1:
+                raise DataflowError('INVALID_CONTRACT', 'Source chunk cannot repartition its original records')
+            _, ref, rows, size = self._blocks.seal_block(keys[0])
+            if (rows, size) != (self._rows, self._bytes):
+                raise DataflowError('CORRUPT_ARTIFACT', 'Source material differs from admitted records')
+        chunk = WorkChunk('demiflow.work_chunk.v1', self.policy.domain_id, self.split_ordinal,
+            self.next_chunk_ordinal, ref, self._start, end, self._rows, self._bytes, end.end_of_input)
+        descriptor = chunk
+        if self._view is not None:
+            raw = encode_wire(chunk, type_name='WorkChunk', bounds=self.services.bounds)
+            descriptor = self._view.put(iter((raw,)), max_bytes=len(raw), media_type=WORK_CHUNK_MEDIA)
+            self._view.retain_closure(descriptor, owner=self._owner())
+            self.reader.bind_chunk_services(None)
+            self._blocks.close()
+            self._view.close()
+        self._ready[self.next_chunk_ordinal] = (chunk, descriptor)
+        self.next_chunk_ordinal += 1
+        self._source_eof = end.end_of_input
+        self._start, self._blocks, self._view = None, None, None
+        self._building_started_ms = None
+        self._records, self._rows, self._bytes = [], 0, 0
+        return chunk
+
+    def _owner(self):
+        a, work = self.services.assignment, self.services.work
+        return identity(['work-completion-owner-v1', a.run_id, a.action_id,
+            a.lease.allocation_id, a.lease.boot_id, work.work_id, self.services.assignment_epoch])
+
+    def ready_reference(self, chunk):
+        """Return the exact held descriptor for the original Worker's event."""
+        found = self._ready.get(chunk.chunk_ordinal)
+        if found is None or found[0] != chunk:
+            raise DataflowError('FENCED', 'Source chunk is not its original held ready description')
+        return found[1]
+
+    def accept_chunk(self, chunk_ref):
+        """Move only an exact ready description; actual release is separate."""
+        matches = [ordinal for ordinal, (_, ref) in self._ready.items() if ref == chunk_ref]
+        if len(matches) != 1:
+            raise DataflowError('FENCED', 'Accepted source chunk is not its original ready material')
+        ordinal, = matches
+        # 09 must first apply the receiving closure receipt through the
+        # original retire_scope command. That transaction owns the one release
+        # operation; a second release here would split original custody.
+        del self._ready[ordinal]
+        self._ready_records.pop(ordinal, None)
+        if ordinal in self._unsent:
+            self._unsent.remove(ordinal)
+
+    def advance_consumed(self, *, domain_id, split_ordinal, through_chunk_ordinal):
+        """Mirror the original coordinator's contiguous actual release proof."""
+        if (self._closed or domain_id != self.policy.domain_id or split_ordinal != self.split_ordinal
+                or type(through_chunk_ordinal) is not int or not 0 <= through_chunk_ordinal < self.next_chunk_ordinal
+                or any(ordinal <= through_chunk_ordinal for ordinal in self._ready)):
+            raise DataflowError('FENCED', 'Source release is not an accepted original chunk prefix')
+        self.consumed_through = max(self.consumed_through, through_chunk_ordinal)
+
+    def snapshot(self):
+        """Synchronous wrapper; the Worker uses separate capture and persistence."""
+        from .source_readers import capture_source_state, persist_source_state
+        return persist_source_state(capture_source_state(self, bounds=self.services.bounds),
+                                    store=self.services.store, bounds=self.services.bounds)
+
+    def close(self):
+        """Stop reading; no peer, domain-slot or unresolved staging refund."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.reader.close()
+        finally:
+            try:
+                if self._blocks is not None:
+                    self._blocks.close()
+            finally:
+                if self._view is not None:
+                    self._view.close()
+                self._records = []
+                self._ready_records.clear()

@@ -212,6 +212,7 @@ class _ScratchRetention:
         self._prefixes = {}
         self._readers = 0
         self._stream_closed = self._closing = self._closed = False
+        self._reconcile = False
 
     def retain(self, size):
         with self._lock:
@@ -256,8 +257,11 @@ class _ScratchRetention:
                 self._prefixes[size] = count - 1
         self.drain()
 
-    def close_stream(self):
+    def close_stream(self, *, reconcile=False):
         with self._lock:
+            # This is intent only. Every captured prefix and actual reader
+            # still owns the original charged inode until the final drain.
+            self._reconcile |= reconcile
             self._stream_closed = True
         self.drain()
 
@@ -267,7 +271,10 @@ class _ScratchRetention:
                 return
             self._closing = True
         try:
-            self.file.close_local()
+            if self._reconcile:
+                self.file.__exit__(None, None, None)
+            else:
+                self.file.close_local()
         except BaseException:
             with self._lock:
                 self._closing = False
@@ -411,12 +418,15 @@ class ScratchStream:
             raise DataflowError('INVALID_CONTRACT', 'Scratch capture requires a complete nonempty prefix')
         return self._retention.retain(size)
 
-    def close(self):
+    def close(self, *, reconcile=False):
+        """Close this writer; optional settlement still waits for all readers."""
+        if type(reconcile) is not bool:
+            raise TypeError('Scratch reconciliation intent must be boolean')
         if self.closed:
             if self._retention is not None:
                 self._retention.drain()
             return
         self.closed = True
         if self._retention is not None:
-            self._retention.close_stream()
+            self._retention.close_stream(reconcile=reconcile)
 

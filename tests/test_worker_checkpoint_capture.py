@@ -230,135 +230,67 @@ def test_original_p_saver_call_must_really_return_before_completion_and_close(tm
 
 
 def test_public_dataset_continues_while_original_capture_store_is_blocked(tmp_path, monkeypatch):
-    """Real SDK/09/15 writer lifecycle; candidate commit/proof is a separate gate."""
+    """Actual 03 capture, 09 save, 13 ACK and release share the sealed P."""
     from threading import Event
-    import time
     from demiflow import data
     from demiflow.execution.pipeline.run_context import RunContext
+    from demiflow.execution.pipeline.execution_config import ExecutionConfig
     from demiflow.execution.action_driver.dataflow import DataflowExecution
     from demiflow.execution.storage.objects import RunArtifactStore
     from demiflow.execution.storage.staging import CheckpointArtifactPort
-    from demiflow.execution.contracts.dataflow import CutRequest
-    from demiflow.execution.contracts.dataflow_codec import compute_participant_id, compute_physical_digest, wire_digest
-    from demiflow.execution.contracts.local_boundary import checkpoint_logical_unit_id, checkpoint_capture_key
-    from demiflow.execution.contracts.checkpoint_control import checkpoint_capture_command, decode_checkpoint_saved
+    from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_saved
 
     entered, resume_write = Event(), Event()
     observed = {'rows_while_saving': 0}
-    marker = str(tmp_path / 'saved')
-    # Pause business only after it has demonstrated progress during the blocked
-    # actual write. This keeps the original work live while 03/08 integration is
-    # still being joined; no test grants permission to an old physical owner.
     def callback(row):
-        import os
         import time
         time.sleep(.02)
-        if row['id'] == 6:
-            end = time.monotonic() + 5
-            while not os.path.exists(marker):
-                if time.monotonic() >= end:
-                    raise RuntimeError('actual saver did not return')
-                time.sleep(.005)
         return row
 
     put, event, prepare = RunArtifactStore.put, DataflowExecution._handle_event, DataflowExecution.prepare
     def prepared(execution):
         result = prepare(execution)
-        context = execution._action.context
-        context.journal.reserve_checkpoint_plan(context.fence, execution._action.action_id,
-            physical_digest=execution._physical.plan_id)
+        assert execution._physical.checkpoint_storage_bytes > 0
         return result
     def blocked(store, chunks, **kwargs):
         if isinstance(store._journal, CheckpointArtifactPort) and not entered.is_set():
             entered.set()
             assert resume_write.wait(4), 'driver observed no continued data flow'
         return put(store, chunks, **kwargs)
-
     def handle(execution, value):
-        if value.kind == 'terminal' and 'capture_id' not in observed:
-            result = event(execution, value)
-            work = execution._works[value.work_id]
-            bounds, context = execution._bounds, execution._action.context
-            cut_id = identity(['sdk-lifecycle-capture', execution._action.action_id])
-            unit = dict(stage_id=work.stage_id, partition_id=work.partition_id)
-            unit['unit_id'] = checkpoint_logical_unit_id(plan_revision=execution._physical.plan_revision, **unit)
-            root = dict(schema='demiflow.checkpoint_storage.v1', run_id=context.ref.run_id,
-                action_id=execution._action.action_id, attempt=context.attempt, fence=context.fence,
-                cut_id=cut_id, plan_id=execution._physical.plan_id, plan_revision=execution._physical.plan_revision,
-                physical_digest=compute_physical_digest(execution._physical),
-                reserved_bytes=execution._physical.checkpoint_storage_bytes,
-                logical_units=[unit])
-            key = context.journal.register_checkpoint_storage(context.fence, binding=root, bounds=bounds)
-            cut = CutRequest(cut_id, 0, root['plan_revision'], 0,
-                (compute_participant_id(work.stage_id, work.partition_id),), False,
-                schema='demiflow.dataflow_cut_request.v4', work_specs={work.work_id: work},
-                work_assignments={work.work_id: (value.allocation_id, value.boot_id, value.assignment_epoch)},
-                chunk_frontiers={}, handoff_completions={})
-            capture_id = checkpoint_capture_key(key, plan_revision=root['plan_revision'],
-                                                stage_id=work.stage_id, partition_id=work.partition_id)
-            binding = dict(schema='demiflow.checkpoint_capture.v1', cut_key=key, cut_id=cut_id,
-                unit_id=unit['unit_id'], plan_revision=root['plan_revision'], role='business',
-                request_digest=wire_digest(cut, 'CutRequest', bounds),
-                works=[dict(work_id=work.work_id, work_digest=wire_digest(work, 'PartitionWork', bounds),
-                    allocation_id=value.allocation_id, boot_id=value.boot_id,
-                    assignment_epoch=value.assignment_epoch, allocation_scope_id=None)], completed=[], gap=None)
-            context.journal.register_checkpoint_capture(context.fence, cut_key=key,
-                capture_key=capture_id, binding=binding, bounds=bounds)
-            observed.update(capture_id=capture_id, cut_key=key)
-            execution._endpoints[value.allocation_id].request_capture(checkpoint_capture_command(cut,
-                capture_id=capture_id, role='business', work_id=work.work_id,
-                assignment_epoch=value.assignment_epoch, deadline_ms=5000, gap_binding=None, bounds=bounds))
-            return result
-        if value.kind == 'checkpoint_captured':
+        if value.kind == 'checkpoint_captured' and 'captured' not in observed:
             observed['captured'] = value
-            return
-        if value.kind == 'checkpoint_saved':
-            contribution = decode_checkpoint_saved(value, bounds=execution._bounds)
-            assert resume_write.is_set() and observed['rows_while_saving'] >= 2
-            observed['saved'] = contribution
-            context = execution._action.context
-            context.journal.close_checkpoint_storage(context.fence, cut_key=observed['cut_key'], bounds=execution._bounds)
-            assert context.journal.retire_checkpoint_storage(context.fence, cut_key=observed['cut_key'],
-                bounds=execution._bounds, contributions={observed['capture_id']: (contribution,)})
-            # Inject only the trusted 03 receipt for this 09 lifecycle test;
-            # it is deliberately not evidence of a 13 proof/commit.
-            endpoint = execution._endpoints[value.allocation_id]
-            from demiflow.execution.exchange.local_capture import read_saved_boundary
-            from demiflow.execution.exchange.boundary_prefix import next_boundary_prefix
-            from demiflow.execution.contracts.dataflow import thaw_json
-            boundary, _ = read_saved_boundary(contribution, work=execution._works[value.work_id],
-                graph=execution._graph, physical=execution._physical, store=execution._store, bounds=execution._bounds)
-            endpoint.send_business(dict(kind='receipt', cut_id=contribution.cut_id,
-                capture_id=observed['capture_id'], commit_id=identity('lifecycle-test-receipt'),
-                work_id=value.work_id, assignment_epoch=value.assignment_epoch,
-                next_prefix=thaw_json(next_boundary_prefix(boundary, bounds=execution._bounds))))
-            endpoint.flush_business()
-            from pathlib import Path
-            Path(marker).touch()
-            return
-        if value.kind == 'checkpoint_released':
-            assert 'saved' in observed
-            endpoint = execution._endpoints[value.allocation_id]
-            endpoint.acknowledge_checkpoint_release(value)
-            assert value.payload['capture_id'] not in endpoint._checkpoint_captures
-            observed['released'] = value
-            return
-        if value.kind == 'terminal' and entered.is_set() and 'saved' not in observed:
+        if (value.kind == 'terminal' and entered.is_set() and 'saved' not in observed):
             observed['rows_while_saving'] += value.payload['block']['row_count']
             if observed['rows_while_saving'] >= 2:
                 resume_write.set()
-        return event(execution, value)
+        if value.kind == 'checkpoint_saved' and 'saved' not in observed:
+            assert resume_write.is_set() and observed['rows_while_saving'] >= 2
+            observed['saved'] = decode_checkpoint_saved(value, bounds=execution._bounds)
+        result = event(execution, value)
+        if value.kind == 'checkpoint_released' and 'released' not in observed:
+            assert 'saved' in observed
+            observed['released'] = value
+            # This comes from the actual 13 confirmation, never a test receipt.
+            generation = execution._action.context.journal.recovery_generation(execution._action.action_id)
+            assert generation is not None
+        return result
 
     monkeypatch.setattr(RunArtifactStore, 'put', blocked)
     monkeypatch.setattr(DataflowExecution, 'prepare', prepared)
     monkeypatch.setattr(DataflowExecution, '_handle_event', handle)
     try:
-        with RunContext.start(tmp_path / 'sdk', limits={'timeout_s': 10}), data.local_execution(
-                workers=1, partitions=1, worker_mode='thread'):
-            assert data.range(8).map(callback).take_all(max_rows=8, max_bytes=65536) == [{'id': i} for i in range(8)]
+        with RunContext.start(tmp_path / 'sdk',
+                execution=ExecutionConfig(workers=1, partitions=1, worker_mode='thread'),
+                limits={'timeout_s': 10, 'checkpoint_rows': 2,
+                        'max_row_bytes': 4096, 'max_batch_bytes': 4096,
+                        'max_state_bytes': 1024**2, 'max_control_bytes': 4 * 1024**2,
+                        'max_scratch_bytes': 64 * 1024**2}):
+            assert data.range(8).map(callback, concurrency=1, node_concurrency=1).take_all(
+                max_rows=8, max_bytes=65536) == [{'id': i} for i in range(8)]
         assert observed['captured'].payload['boundary_digest']
         assert observed['saved'].sources[0].next_sequence > 0
-        assert observed['released'].payload['capture_id'] == observed['capture_id']
+        assert observed['released'].payload['capture_id'] == observed['captured'].payload['capture_id']
     finally:
         resume_write.set()
 

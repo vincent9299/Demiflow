@@ -652,10 +652,15 @@ def _resolve_reader(reader_symbol: str) -> type:
 
 def open_source_reader(
     snapshot: SourceSnapshot, split: SourceSplit, *, cursor: SourceCursor | None,
-    services: RuntimeServices,
+    services: RuntimeServices, chunk_policy=None, put_peer=None,
+    next_chunk_ordinal=0, consumed_through=-1, building=None, ready_refs=(),
 ) -> SourceReader:
     """Assemble the frozen reader from the single source registry, verified by domain."""
     from demiflow.planning.dataflow_registry import source_registry
+    if chunk_policy is not None:
+        from .chunk_reader import validate_chunk_source_open
+        validate_chunk_source_open(snapshot, split, chunk_policy, bounds=services.bounds,
+            next_chunk_ordinal=next_chunk_ordinal, consumed_through=consumed_through, put_peer=put_peer)
 
     # CSV's FileReader verifies the manifest and its assigned file once. A
     # worker opening a single split need not hash every file in the source.
@@ -674,7 +679,31 @@ def open_source_reader(
         raise DataflowError("INVALID_CONTRACT", f"no registered reader for kind: {snapshot.kind}")
     reader_class = _resolve_reader(definition.reader_symbol)
     reader = reader_class(snapshot, services=services)
-    reader.open(split, cursor)
+    if chunk_policy is not None:
+        from .chunk_reader import SourceChunkReader, source_chunk_view
+        split_ordinal = chunk_policy.source_split_ids.index(split.split_id)
+        if chunk_policy.handoff_mode == 'durable_incremental':
+            start = (building.start_cursor if building is not None else cursor or
+                SourceCursor(split.split_id, split.start_cursor, 0, False, None, ()))
+            view = source_chunk_view(services, chunk_policy, split, split_ordinal=split_ordinal,
+                                     chunk_ordinal=next_chunk_ordinal, start=start)
+            reader.bind_chunk_services(view)
+        try:
+            reader.open(split, cursor)
+            return SourceChunkReader(reader, split, split_ordinal=split_ordinal,
+                policy=chunk_policy, services=services, put_peer=put_peer,
+                next_chunk_ordinal=next_chunk_ordinal, consumed_through=consumed_through,
+                building=building, ready_refs=ready_refs)
+        except BaseException:
+            reader.close()
+            if chunk_policy.handoff_mode == 'durable_incremental':
+                view.store.close()
+            raise
+    try:
+        reader.open(split, cursor)
+    except BaseException:
+        reader.close()
+        raise
     return reader
 
 

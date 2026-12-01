@@ -328,7 +328,7 @@ class SegmentForest:
 class RecordBlocks:
     """At most one scratch FD is open; block switches seal only new tail bytes."""
     def __init__(self, store, bounds, partition_id, *, assignment=None, check_stop, partitioned=True, budget=None, frame_call=None,
-                 coalesce_allowed=None):
+                 coalesce_allowed=None, metadata_accounted=True, reconcile_tail=False):
         self.store, self.bounds = store, bounds
         self.assignment, self.check_stop = assignment, check_stop
         self.partition_id, self.partitioned = partition_id, partitioned
@@ -336,6 +336,9 @@ class RecordBlocks:
         self._workspace_limit = None
         self._frame_call = frame_call
         self._coalesce_allowed = coalesce_allowed
+        if type(metadata_accounted) is not bool or type(reconcile_tail) is not bool:
+            raise DataflowError('INVALID_CONTRACT', 'Block workspace and tail ownership must be explicit booleans')
+        self._metadata_accounted, self._reconcile_tail = metadata_accounted, reconcile_tail
         self._pending_resident = 0
         self._metadata_owners = []
         self.columns = None
@@ -381,6 +384,11 @@ class RecordBlocks:
         self._tail_key = None
         self._tail_rows = self._tail_bytes = 0
         self._tail_materials = False
+        if not metadata_accounted and self._workspace_limit is None:
+            # A source spool is absent from the runner's live terminal table.
+            # Its own metadata must be added to the same frame owner, not
+            # subtracted merely because a frame callback was supplied.
+            self._workspace_limit = min(bounds.max_resident_bytes, granted)
 
     @property
     def retained_bytes(self):
@@ -430,7 +438,8 @@ class RecordBlocks:
         if self._frame_call is not None:
             # Replace the index already included by the shared frame owner;
             # peer buffers, queued commands and readers remain charged there.
-            self._frame_call(admit_workspace, peak, self.bounds, _frame_retained=-current)
+            self._frame_call(admit_workspace, peak, self.bounds,
+                             _frame_retained=-current if self._metadata_accounted else 0)
         else:
             admit_workspace(peak, self.bounds, resident_bytes=stage_resident_bytes(self.assignment))
 
@@ -445,6 +454,8 @@ class RecordBlocks:
     def _index_call(self, function, *args, _frame_retained=0, **kwargs):
         retained = self._pending_resident + _frame_retained
         if self._frame_call is not None:
+            if not self._metadata_accounted:
+                retained += self.retained_bytes
             return self._frame_call(function, *args, _frame_retained=retained, **kwargs)
         return function(*args, resident_bytes=stage_resident_bytes(self.assignment),
                         retained=self.retained_bytes + retained, **kwargs)
@@ -584,7 +595,8 @@ class RecordBlocks:
                 return retained + size <= resident_limit(bounds, resident_bytes)
             # The shared owner already counts this terminal's workspace
             # metadata. Finite spools are distinct owners and count theirs here.
-            return self._frame_call(fits, record, peak - self.retained_bytes, self.bounds)
+            return self._frame_call(fits, record,
+                peak - self.retained_bytes if self._metadata_accounted else peak, self.bounds)
         return peak <= resident_limit(self.bounds, stage_resident_bytes(self.assignment))
 
     def flush(self):
@@ -625,7 +637,10 @@ class RecordBlocks:
         media = MATERIAL_RECORDS_MEDIA if self._tail_materials else RECORDS_MEDIA
         ref = self.store.put(chunks(), max_bytes=max(1, self._tail_bytes), media_type=media)
         self.blocks[self._tail_key][1].append(ref, rows=self._tail_rows)
-        stream.close()
+        if self._reconcile_tail:
+            stream.close(reconcile=True)
+        else:
+            stream.close()
         self._tail = None
         self._tail_rows = self._tail_bytes = 0
         self._tail_materials = False
