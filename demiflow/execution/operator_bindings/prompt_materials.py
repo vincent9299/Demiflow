@@ -120,5 +120,3 @@ def program_prompt_materials(declaration: ProgramDeclaration, *, max_depth=4, ma
     except ValueError as exc:
         return ProgramPromptMaterials(declaration.occurrence_id, 'unavailable', reason=str(exc))
     return ProgramPromptMaterials(declaration.occurrence_id, 'available' if prompts else 'none', tuple(prompts))
-
-
