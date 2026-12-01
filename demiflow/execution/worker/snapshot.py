@@ -362,7 +362,11 @@ def _capture_snapshot(runner, command, *, deadline, captures):
                     chunk_progress=chunk_progress,
                     channels=[channels.snapshot_document(spec.channel_id) for spec in channels.specs])))
     runner._frame_call(admit_workspace, retained, bounds)
-    scoped = services.store.scoped(None, bounds=bounds, checkpoint_id=command.cut.cut_id,
+    # Capture writes use the registered P purpose on this exact work journal.
+    # A durable work's business store already wraps the chunk L purpose; it
+    # must not wrap a second, incompatible checkpoint command authority.
+    capture_store = e._instance_store.with_journal(services.journal)
+    scoped = capture_store.scoped(None, bounds=bounds, checkpoint_id=command.cut.cut_id,
                                    checkpoint_capture_id=command.capture_id)
     captured_services = copy(services)
     object.__setattr__(captured_services, 'store', scoped)
