@@ -1651,7 +1651,7 @@ class OperatorKernel:
                 self.observations.release_output()
 
     # -- K020 snapshot ------------------------------------------------------
-    def snapshot(self, *, capture_bytes=None, capture_workspace=None) -> bytes:
+    def snapshot(self, *, capture_bytes=None, capture_workspace=None, capture_admit=None) -> bytes:
         """Fix semantic state at the caller's safe point; perform no storage I/O.
 
         The Worker owns the returned immutable bytes. Persistence may outlive
