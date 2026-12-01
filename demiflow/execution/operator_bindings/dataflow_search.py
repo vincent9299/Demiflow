@@ -10,6 +10,9 @@ def budget_projection(actor, bounds):
     if actor.when is not None and function_residency_kind(actor.when) != 'none':
         raise DataflowError('UNSUPPORTED_CAPABILITY',
                             'Search predicate requires its original semantic state adapter')
+    if actor.request_policy_ref is not None:
+        raise DataflowError('UNSUPPORTED_CAPABILITY',
+                            'Search request policy requires authenticated child HTTP senders')
     search_facts(actor)
     config = actor.session.search_config
     return {'declaration_digest': identity(['ordinary-search-http-v1', actor.recovery_identity()]),

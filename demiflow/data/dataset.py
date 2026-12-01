@@ -20,10 +20,7 @@ from . import flow_grouping as _flow_grouping
 from ..embeddings import authoring as _embedding_authoring
 from ..operator_llm.flow_contract import normalize_prompt as _normalize_prompt, prompt_resources as _prompt_resources, analyze_prompt as _analyze_prompt
 from ..lance.flow_contract import normalize_lookup as _normalize_lookup, lookup_resources as _lookup_resources, analyze_lookup as _analyze_lookup
-from ..lance.flow_contract import normalize_save as _normalize_save, analyze_save as _analyze_save
 from ..collect import flow_contract as _collect_contract
-from ..collect import fetch_flow as _fetch_flow
-from demiflow.execution.executors import queue_flow as _queue_flow
 from ..operator_llm import packing as _prompt_packing
 from .datasink import Datasink
 from .plan import (
@@ -659,54 +656,32 @@ class Dataset:
         return Dataset(self._source, self._plan.append(node_type(**vars(operation), **fields)),
                        self._executor, declared._stages)
 
-    def search_web(self, *, requests, output, session, max_candidates=5,
-                   request_concurrency=2, concurrency=8, queue_depth=None, when=None,
-                   checkpoint=None, checkpoint_operator='search_web', checkpoint_lease_s=300.0,
-                   label='search_web', node_concurrency=None, concurrency_group=None):
-        """Search each row's bounded list of {request_id,query,bindings} requests.
+    def map_search_web(self, *, requests: str, output: str, session, max_candidates: int=5,
+                       query_concurrency: int=2, concurrency: int=8, queue_depth: int | None=None,
+                       when=None, label: str='map_search_web', node_concurrency: int | None=None,
+                       concurrency_group: str | None=None, request_policy: str | None=None) -> Dataset:
+        """Append bounded search candidates and technical receipts to each input row.
 
-        Optional per-request language, pageno, safesearch, time_range, engines,
-        categories, engine_data and network are passed to the session. With
-        WebSession(search=SearchConfig(...)), bundled sources execute natively.
-
-        Preserve row grain; output is a list of candidate/technical receipts.
-        Session is a lazy WebSession shared with fetch nodes in this action.
-        Neither snippets nor engine rank are semantic acceptance decisions.
-        ``checkpoint`` is an execution ledger path (or mapping with path,
-        operator and lease_s); it records each opaque request task and its
-        result. It is independent of business sinks such as ``save_lance``.
+        Queries discover links and snippets; downstream operators decide what
+        to download, accept and write. Query concurrency is internal to a row;
+        request_policy names the run's shared actual HTTP request limits.
         """
         from ..collect.operators import SearchWeb
         from .plan import SearchWebOp
-        self._validate_web_node(requests, output, when, request_concurrency, max_candidates)
-        if not callable(getattr(session,'search',None)) or not callable(getattr(session,'aclose',None)):
-            raise TypeError('search_web session must provide search and aclose')
-        if checkpoint is not None:
-            from pathlib import Path
-            if isinstance(checkpoint, dict):
-                checkpoint_path = checkpoint.get('path')
-                checkpoint_operator = checkpoint.get('operator', checkpoint_operator)
-                checkpoint_lease_s = checkpoint.get('lease_s', checkpoint_lease_s)
-            else:
-                checkpoint_path = checkpoint
-            if not checkpoint_path:
-                raise ValueError('search_web checkpoint requires a path')
-            checkpoint_path = str(Path(checkpoint_path))
-        else:
-            checkpoint_path = None
-        actor = SearchWeb(requests, output, session, when, max_candidates, request_concurrency,
-                          checkpoint=checkpoint_path, checkpoint_operator=checkpoint_operator,
-                          checkpoint_lease_s=checkpoint_lease_s)
+        self._validate_web_node(requests, output, when, query_concurrency, max_candidates)
+        if not callable(getattr(session, 'search', None)) or not callable(getattr(session, 'aclose', None)):
+            raise TypeError('map_search_web session must provide search and aclose')
+        if request_policy is not None and (type(request_policy) is not str or not request_policy):
+            raise ValueError('map_search_web request_policy must be a nonempty reference')
+        actor = SearchWeb(requests, output, session, when, max_candidates, query_concurrency,
+                          request_policy_ref=request_policy)
         from ..planning.dataflow_declaration import validate_native_operation
-        validate_native_operation("search_web",
-            configuration={"requests": requests, "output": output,
-                           "max_candidates": max_candidates,
-                           "request_concurrency": request_concurrency,
-                           "concurrency": concurrency, "label": label},
-            bindings={"requests": requests})
+        validate_native_operation('map_search_web',
+            configuration={'requests': requests, 'output': output, 'max_candidates': max_candidates,
+                           'query_concurrency': query_concurrency, 'concurrency': concurrency, 'label': label},
+            bindings={'requests': requests})
         return self._native_web_node(actor, SearchWebOp,
-            dict(requests=requests, output=output, checkpoint=checkpoint_path,
-                 checkpoint_operator=checkpoint_operator, checkpoint_lease_s=checkpoint_lease_s),
+            dict(requests=requests, output=output, request_policy=request_policy),
             concurrency, queue_depth, label, node_concurrency=node_concurrency, concurrency_group=concurrency_group)
 
     @_flow_api('read_object', datasets=('self',), execution='stream', effects=('objects',),
@@ -801,26 +776,6 @@ class Dataset:
                                concurrency, depth, (), label, node_concurrency=node_concurrency, concurrency_group=concurrency_group)
         return Dataset(self._source, self._plan.append(operation), self._executor, self._stages)
 
-    @_flow_api('fetch',datasets=('self',),execution='stream',effects=('network','objects'),
-               normalize=_fetch_flow.normalize_fetch,resource_references=_fetch_flow.fetch_resources,
-               analyze=_fetch_flow.analyze_fetch)
-    def fetch(self, *, request='request', output='result', store, policy=None,
-              concurrency=4, queue_depth=None, label='fetch'):
-        """Acquire one complete raw HTTP(S)/COS object per input row.
-
-        Preserve input fields and append a bounded durable receipt. Object bytes
-        stay in the declared LocalObjectStore. Parsing and business acceptance
-        belong to subsequent ordinary functions/actors.
-        """
-        from demiflow.execution.native_queue.raw_fetch import RawFetch
-        actor = RawFetch(request=request, output=output, store=store, policy=policy,
-                         concurrency=concurrency, queue_depth=queue_depth, label=label)
-        from ..planning.dataflow_declaration import validate_native_operation
-        validate_native_operation("fetch",
-            configuration={"request": request, "output": output,
-                           "concurrency": concurrency, "label": label},
-            bindings={"request": request})
-        return self.map_async(actor, concurrency=concurrency, queue_depth=queue_depth, label=label)
 
     def register_documents(self, *, request, output, library, max_bytes=2*1024*1024,
                            max_document_bytes=8*1024*1024, concurrency=4, queue_depth=None,
@@ -908,37 +863,7 @@ class Dataset:
         if when is not None and not callable(when): raise TypeError('when must be a row predicate')
         if any(type(v) is not int or v < 1 for v in limits): raise ValueError('Concurrency/size limits must be positive integers')
 
-    @_flow_api('enqueue', datasets=('self',), execution='stream', effects=('queue',),
-               normalize=_queue_flow.normalize_enqueue, analyze=_queue_flow.analyze_untyped)
-    def enqueue(self, config, *, producer, messages='messages', queue_depth=1):
-        """Publish bounded task messages from a fixed source, one input unit at a time.
 
-        Open a ProducerRef first. Native progress records empty expansions and
-        actual source EOS; QueueChannel.seal then closes the producer explicitly.
-        """
-        from demiflow.execution.native_queue.queue_producer import QueueProducer
-        actor=QueueProducer(config,producer=producer,messages=messages,queue_depth=queue_depth)
-        from ..planning.dataflow_declaration import validate_native_operation
-        validate_native_operation("enqueue",
-            configuration={"messages": messages, "queue_depth": queue_depth},
-            bindings={"messages": messages})
-        return self.map_async(actor,concurrency=1,queue_depth=queue_depth,label='enqueue')
-
-    @_flow_api('ack_queue', datasets=('self',), execution='stream', effects=('queue',),
-               normalize=_queue_flow.normalize_ack, analyze=_queue_flow.analyze_untyped)
-    def ack_queue(self, config, *, result='result', queue_depth=1, keep_row=True):
-        """Settle each task through native result commit at an explicit graph tail.
-
-        Requires read_queue(settlement='explicit') and run_stream. It uses the
-        same QueueResultSink and atomic source completion as automatic mode.
-        """
-        from demiflow.execution.native_queue.queue_ack import QueueAcknowledge
-        actor=QueueAcknowledge(config,result=result,queue_depth=queue_depth,keep_row=keep_row)
-        from ..planning.dataflow_declaration import validate_native_operation
-        validate_native_operation("ack_queue",
-            configuration={"result": result, "queue_depth": queue_depth, "keep_row": keep_row},
-            bindings={"result": result})
-        return self.map_async(actor,concurrency=1,queue_depth=queue_depth,label='ack_queue')
 
     def admit_rows(self, *, path, key, unique_on=(), quotas=(), output='admission', when=None,
                    max_entries=100000, max_key_bytes=16384, max_disk_bytes=256*1024**2,
@@ -1051,43 +976,6 @@ class Dataset:
             source_dataset=other, max_rows=max_rows, max_row_bytes=max_row_bytes)),
             self._executor, self._stages)
 
-    @_flow_api('save_lance', datasets=('self',), effects=('write_table',), execution='stream',
-               normalize=_normalize_save, analyze=_analyze_save,
-               callable_ports=({'name': 'when', 'role': 'predicate', 'optional': True},))
-    def save_lance(self, uri, *, schema, key, stage, max_batch=32, flush_interval=5., queue_depth=64,
-                   output_ref=None, mode='overwrite', when=None, max_rows=1000000,
-                   max_row_bytes=16*1024**2, max_key_bytes=4096, max_index_bytes=512*1024**2):
-        """Commit verified microbatches and pass rows downstream, with one writer.
-
-        Declaration performs no I/O. run_stream owns target locks, initial empty
-        snapshots, tail flush and cleanup. stats.outputs[stage] is a fixed URI /
-        version receipt, also exposed to on_drain on a failed action.
-        Optional output_ref adds this microbatch's committed uri/version to each
-        downstream row. It is not persisted in this table or inferred from head.
-        mode='append' retains the existing snapshot. Repeated keys must have
-        identical saved content; changed content fails instead of overwriting.
-        when selects which rows to persist; other rows pass through unchanged.
-        """
-        from demiflow.execution.native_queue.stream_lance import StreamLanceSink
-        from .plan import SaveLanceOp
-        import math
-        if not isinstance(stage,str) or not stage: raise ValueError('save_lance stage is required')
-        if type(queue_depth) is not int or queue_depth < 1: raise ValueError('save_lance queue_depth must be positive')
-        if type(flush_interval) not in (int,float) or not math.isfinite(flush_interval) or flush_interval <= 0:
-            raise ValueError('save_lance flush_interval must be positive and finite')
-        actor = StreamLanceSink(uri,schema,key=key,stage=stage,output_ref=output_ref,
-            mode=mode, when=when, max_rows=max_rows, max_row_bytes=max_row_bytes,
-            max_key_bytes=max_key_bytes, max_index_bytes=max_index_bytes)
-        declared = self.batch_map(actor.__call__,max_batch=max_batch,flush_interval=flush_interval,
-                                  concurrency=1,queue_depth=queue_depth,label='save_'+stage)
-        op = declared._plan.operations[-1]
-        from ..planning.dataflow_declaration import validate_native_operation
-        validate_native_operation("save_lance",
-            configuration={"uri": actor.uri, "stage": stage, "mode": mode,
-                           "max_batch": max_batch, "queue_depth": queue_depth},
-            bindings={"stage": stage})
-        return Dataset(self._source,self._plan.append(SaveLanceOp(**vars(op),uri=actor.uri,stage=stage,key=key,output_ref=output_ref,mode=mode)),
-                       self._executor,self._stages+(actor,))
 
     @_flow_api("run_stream", datasets=("self",), execution="action")
     def run_stream(

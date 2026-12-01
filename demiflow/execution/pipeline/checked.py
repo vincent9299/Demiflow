@@ -385,40 +385,7 @@ class CheckedExecution:
             self.record(matches[0]['id'], 'stage_commit', {'reference': ref, 'checkpoint_node': origin,
                         'revision': checkpoint.state['revision'], 'schema_identity': facts['outputs'][stage]['schema_identity']})
 
-    def native_save_policy(self, execution, node, writer):
-        """Resolve a native writer through the sealed bridge to its target grant."""
-        from demiflow.execution.journal.dataflow_stage_facts import stage_binding
-        _, binding = stage_binding(execution._action.context.journal,
-            execution._action.context.directory, execution._action.action_id, node, self.report_digest)
-        declared = self.nodes.get(binding['report_node_id'])
-        if (declared is None or declared['kind'] != 'save_lance'
-                or declared['parameters']['uri'] != writer.uri
-                or declared['parameters']['stage'] != writer.stage
-                or declared['parameters']['mode'] != writer.mode):
-            raise RuntimeContractError('Native stream writer differs from its checked report node')
-        if type(self.targets) is not dict or writer.uri not in self.targets:
-            raise RuntimeContractError('Native stream writer has no sealed output grant')
-        policy = dict(self.targets[writer.uri])
-        if (writer.mode != 'overwrite' or policy.get('mode') not in {'create', 'overwrite'}
-                or policy.get('mode') == 'create' and policy.get('expected_version') is not None
-                or policy.get('mode') == 'overwrite' and type(policy.get('expected_version')) is not int):
-            raise RuntimeContractError('Native stream writer requires create or fixed-baseline overwrite permission')
-        return policy
 
-    def native_stage_commit(self, execution, scope_id, commit_id):
-        """Project only the original ACK; never turn UI events into commit authority."""
-        from demiflow.execution.journal.dataflow_stage_facts import native_stage_commit
-        run = execution._action.context
-        fact = native_stage_commit(run.journal, run.directory, scope_id=scope_id,
-            commit_id=commit_id, report_digest=self.report_digest)
-        if fact is None:
-            return
-        node = self.nodes.get(fact['report_node_id'])
-        if (node is None or node['kind'] != 'save_lance'
-                or node['parameters']['uri'] != fact['reference']['uri']
-                or node['normalized_parameters']['schema']['identity'] != fact['schema_identity']):
-            raise RuntimeContractError('Native stage receipt differs from its checked output')
-        self.record(node['id'], 'stage_commit', fact)
 
     def dependency_identity(self, identity):
         """Bind a completed write to its actual fixed sources and native values."""
@@ -643,15 +610,6 @@ class CheckedAction:
         self.completed = True
 
 
-def _validate_action_source(kind, value):
-    if value.plan is not None:
-        from demiflow.execution.native_queue.queue_producer import producer_actor, validate_source
-        producer = producer_actor(value.plan)
-        if producer is not None:
-            from demiflow.execution.contracts.recovery_contract import RecoveryContractError
-            if kind != 'run_stream':
-                raise RecoveryContractError('Incremental enqueue requires run_stream; source capture and other terminals cannot publish tasks')
-            validate_source(value.source, producer[1].producer.source)
 
 
 @contextmanager
@@ -671,7 +629,6 @@ def action(kind, source, plan, spec=None, *, arguments=None):
         # run. The real request is intercepted at the single driver entry.
         from demiflow.execution.pipeline.run_context import payload_scope
         value = CheckedAction(None, None, source, plan)
-        _validate_action_source(kind, value)
         with payload_scope(capture.context, plan, arguments=arguments, source=source,
                            physical_dataflow=True):
             yield value
@@ -688,7 +645,6 @@ def action(kind, source, plan, spec=None, *, arguments=None):
     with execution_scope() as run, payload_scope(run, plan,
             owner_limits=owner._limits if owner is not None else None, arguments=arguments,source=source,
             physical_dataflow=True), checks as value:
-        _validate_action_source(kind, value)
         declaration = plan_identity(kind, value.source, value.plan, spec, arguments)
         with run.action(declaration, action_id=value.identity) as execution:
             value.execution = execution

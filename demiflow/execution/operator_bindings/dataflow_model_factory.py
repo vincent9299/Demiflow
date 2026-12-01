@@ -114,10 +114,6 @@ def native_model_declaration(operation):
     import types
     target = getattr(getattr(operation, 'callable', None), 'target', None)
     actor = target.__self__ if type(target) in (types.MethodType, types.BuiltinMethodType) else target
-    from demiflow.data.plan import SaveLanceOp
-    if type(operation) is SaveLanceOp:
-        from demiflow.execution.native_queue.dataflow_stream_lance import StreamLanceFactory, declaration
-        return CallableSpec.create(StreamLanceFactory, fn_constructor_args=(declaration(operation, actor), actor.when))
     # None and ordinary functions cannot be one of the exact native actor
     # classes below. Typed model operations retain their original fact guards,
     # including rejection of a forged function in place of their native actor.
@@ -146,18 +142,6 @@ def native_model_declaration(operation):
         if actor.started:
             raise ValueError('Native search requires an unstarted actor declaration')
         return CallableSpec.create(NativeSearchCall, fn_constructor_args=(actor,))
-    from demiflow.execution.native_queue.queue_producer import QueueProducer, producer_facts
-    if type(actor) is QueueProducer:
-        from demiflow.execution.native_queue.dataflow_acquisition_call import ProducerCall
-        producer_facts(actor)
-        return CallableSpec.create(ProducerCall)
-    from demiflow.execution.native_queue.raw_fetch import RawFetch, raw_fetch_facts
-    from demiflow.execution.native_queue.queue_ack import QueueAcknowledge, ack_facts
-    if type(actor) in (RawFetch, QueueAcknowledge):
-        from demiflow.execution.native_queue.dataflow_acquisition_call import AcquisitionCall
-        (raw_fetch_facts if type(actor) is RawFetch else ack_facts)(actor)
-        return CallableSpec.create(AcquisitionCall, fn_constructor_args=(
-            'acquire' if type(actor) is RawFetch else 'finalize', getattr(actor, 'keep_row', True)))
     from demiflow.data.result_cache import CachedMap, CachedSyncMap
     if type(actor) in (CachedMap, CachedSyncMap):
         from types import SimpleNamespace

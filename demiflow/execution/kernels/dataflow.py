@@ -639,7 +639,7 @@ def invoke_batch(
             )
         result = invoke_callback(instance, batch)
         out_rows = _batch_to_rows(result, batch_format, on_schema=output_schema)
-    elif kind in ("BatchMapOp", "AddColumnOp", "embedding", "EmbeddingMapOp", "RegisterDocumentsBatchOp", "SaveLanceOp"):
+    elif kind in ("BatchMapOp", "AddColumnOp", "embedding", "EmbeddingMapOp", "RegisterDocumentsBatchOp"):
         if input_bytes > services.bounds.max_batch_bytes:
             raise _err("BUDGET_EXCEEDED", "batch exceeds max_batch_bytes", bytes=input_bytes)
         if kind == "AddColumnOp":
@@ -652,10 +652,6 @@ def invoke_batch(
             column = _cfg(spec, "column")
             out_rows = add_column_rows(rows, column, values, schema=schema, on_schema=output_schema)
         else:
-            if kind == "SaveLanceOp":
-                from demiflow.lance.flow_contract import stream_lance_output_schema
-                output_schema(stream_lance_output_schema(schema, cfg.get("output_ref")))
-                instance.bind_records(tuple(record.record_id for record in records), instance.native_call_ordinal)
             import time
             started, miss = time.perf_counter_ns(), None
             try:

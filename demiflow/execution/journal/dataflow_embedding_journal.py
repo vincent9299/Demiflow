@@ -29,8 +29,6 @@ def bind_private_embedding_contracts(service, graph):
     from demiflow.execution.pipeline.checked import current
     if current() is not None:
         raise RecoveryContractError('Managed execution requires the native embedding journal')
-    if service._native is not None or any(node.kernel.kind == 'SaveLanceOp' for node in graph.nodes):
-        raise RecoveryContractError('Native acquisition/writes cannot coexist with a private SQLite journal')
     if service._action.replaying:
         raise RecoveryContractError('Cannot resume attempt-only private embedding journal delivery')
     service._private_embedding_nodes = nodes

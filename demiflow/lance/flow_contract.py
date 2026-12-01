@@ -45,65 +45,10 @@ def lookup_facts(actor):
         name: getattr(actor, name) for name in ('source', 'on', 'columns', 'output', 'max_matches', 'max_bytes')})}
 
 
-def normalize_save(arguments):
-    from .schema import build_schema, schema_identity
-    import pyarrow as pa
-    import math
-    values = dict(arguments)
-    schema = values['schema']
-    if type(schema) is dict and set(schema) == {'schema_declaration'}:
-        schema = build_schema(schema['schema_declaration'])
-    if not isinstance(schema, pa.Schema):
-        raise ValueError('Managed save requires an explicit native Arrow schema')
-    values['schema'] = {'identity': schema_identity(schema)}
-    key = values['key']
-    values['key'] = [key] if isinstance(key, str) else list(key)
-    if not values['key'] or len(values['key']) > 32 or len(set(values['key'])) != len(values['key']) or set(values['key']) - set(schema.names):
-        raise ValueError('Save keys must be unique fields in the declared schema')
-    if values['mode'] not in {'append', 'overwrite'}:
-        raise ValueError('Managed stream save requires append or overwrite')
-    if type(values['stage']) is not str or not values['stage'].isidentifier() or len(values['stage']) > 64:
-        raise ValueError('Invalid save stage identity')
-    for name, maximum in [('max_batch', 128), ('queue_depth', 128), ('max_rows', 100_000_000),
-                          ('max_row_bytes', 64 * 1024**2), ('max_key_bytes', 65536), ('max_index_bytes', 16 * 1024**3)]:
-        if type(values[name]) is not int or not 1 <= values[name] <= maximum:
-            raise ValueError('Invalid managed save bound: ' + name)
-    if type(values['flush_interval']) not in (int, float) or not math.isfinite(values['flush_interval']) or values['flush_interval'] <= 0:
-        raise ValueError('Invalid stream flush interval')
-    output = values['output_ref']
-    if output is not None and (type(output) is not str or not 1 <= len(output) <= 128 or output in schema.names):
-        raise ValueError('Save output_ref must be distinct from saved fields')
-    return values
 
 
-def analyze_save(arguments, *, inputs, callables, resources):
-    from ..data.flow_contract import scalar, field, compatible, require_fields
-    fields, saved = inputs[0], resources['schema_fields']
-    if not compatible({**scalar('record'), 'fields': fields}, {**scalar('record'), 'fields': saved}):
-        raise ValueError('Stream save schema conflicts with input fields or nullability')
-    require_fields(saved, arguments['key'])
-    if any(saved[k]['type']['kind'] not in {'str', 'int', 'bool'} for k in arguments['key']):
-        raise ValueError('Stream save keys require scalar field types')
-    output = arguments['output_ref']
-    if output in fields:
-        raise ValueError('Save output_ref would overwrite an input field')
-    if output is not None:
-        fields = {**fields, output: field({**scalar('record'), 'fields': {
-            'uri': field(scalar('str')), 'version': field(scalar('int'))}}, required=not callables)}
-    stream = {'concurrency': 1, 'queue_depth': arguments['queue_depth'], 'catch': [],
-              'label': 'save_' + arguments['stage'], 'hard_timeout': None,
-              'max_batch': arguments['max_batch'], 'flush_interval': arguments['flush_interval']}
-    return {'fields': fields, 'driver': 'stream', 'kind': 'batch_map', 'input_driver': 'either',
-            'cardinality': 'one', 'order': 'preserved', 'stream_arguments': stream,
-            'native': {'contract': 'demiflow.save_lance', 'arguments': arguments, 'when': bool(callables)},
-            'reserved_bytes': 8 * 1024**2 + arguments['max_batch'] * arguments['max_row_bytes'] * 3}
 
 
-def save_facts(actor, operation):
-    values = {name: getattr(actor, name) for name in ('uri', 'schema', 'key', 'stage', 'output_ref',
-              'mode', 'max_rows', 'max_row_bytes', 'max_key_bytes', 'max_index_bytes')}
-    values.update({name: getattr(operation, name) for name in ('max_batch', 'flush_interval', 'queue_depth')})
-    return {'contract': 'demiflow.save_lance', 'arguments': normalize_save(values), 'when': actor.when is not None}
 
 
 def lookup_declaration(actor, target):
@@ -144,14 +89,3 @@ def vector_search_facts(operation):
                                "keys": sorted(storage)}
     return {'contract': 'demiflow.search_vectors',
             'arguments': dict(spec, query=operation.query, output=operation.output)}
-
-
-def stream_lance_output_schema(schema, output_ref):
-    """A native publication passes input fields through and may add a receipt."""
-    if schema is None or output_ref is None:
-        return schema
-    if output_ref in schema.names:
-        raise ValueError('output_ref would overwrite an input field')
-    import pyarrow as pa
-    return schema.append(pa.field(output_ref,
-        pa.struct([pa.field('uri', pa.string()), pa.field('version', pa.int64())]), nullable=True))

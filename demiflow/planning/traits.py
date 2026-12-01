@@ -67,8 +67,6 @@ def unified_operation_traits(op):
         updates["cardinality"] = "zero_or_one"
     if isinstance(op, (ops.OperatorLLMMapOp, ops.EmbeddingMapOp, ops.SearchWebOp)):
         updates["effect_kind"] = "external_paid"
-    if isinstance(op, ops.SaveLanceOp):
-        updates["effect_kind"] = "external_unknown"
     if isinstance(op, (ops.BatchMapOp, ops.MapBatchesOp)) or getattr(op, "stream_options", None) is not None:
         updates["batching"] = "batch"
     callable_spec = getattr(op, "callable", None)

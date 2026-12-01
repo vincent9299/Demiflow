@@ -783,17 +783,8 @@ class RunContext:
                                         'snapshot_state/restore_state is required')
         if old is not None and declaration.get('kind')=='delivery':
             raise RecoveryContractError('Delivery has no replay guarantee; committed image artifacts remain readable')
-        source=declaration.get('source')
-        source_contract=source.get('contract') if type(source) is dict else None
-        native_stream=(source_contract=='demiflow.queue.source.v2' or any(
-            type(part) is dict and type(part.get('native')) is dict and
-            part['native'].get('contract')=='demiflow.queue.enqueue.v2' for part in declaration.get('operations',[])))
-        native_writer = (self.journal.source_binding(action_id + '-stream-lance') is not None
-            and self.journal.source_binding(action_id + '-dataflow-sealed') is not None)
-        native_stream = native_stream or native_writer
-        authority=self.journal.source_binding('queue-budget-authority')
-        if authority is not None and not native_stream:
-            raise RecoveryContractError('Queue task runs cannot also authorize local durable actions; use a separate bounded run')
+        if self.journal.source_binding('queue-budget-authority') is not None:
+            raise RecoveryContractError('Retired queue task authority cannot execute a new action')
         native_file = (declaration.get('kind') == 'write_file'
             and self.journal.source_binding(action_id + '-file-target') is not None
             and self.journal.source_binding(action_id + '-dataflow-sealed') is not None)
@@ -805,10 +796,10 @@ class RunContext:
         # not proof of success/recoverability: code, sources, actor state, effects
         # and the original journal cut must still pass before a worker starts.
         # An old delivery-only action or a directory containing no cut gains no
-        # recovery authority, and queue authorization above is unchanged.
+        # recovery authority.
         if old is not None and (declaration.get('kind') == 'delivery' or
                 declaration.get('kind') == 'write_file' and not native_file or
-                declaration.get('kind')=='run_stream' and not native_stream and not checkpointed_stream or
+                declaration.get('kind')=='run_stream' and not checkpointed_stream or
                 declaration.get('kind') == 'write_table' and not self.journal.execution_commits(action_id)
                 and not self._create_target_was_absent(action_id, declaration)):
             raise RecoveryContractError('This delivery-only entry needs its P3 native sink adapter before replay')
@@ -982,13 +973,6 @@ def payload_scope(run, plan, *, owner_limits=None, arguments=None, source=None, 
         for name in PAYLOAD_FIELDS:
             if name in owner_limits:
                 limits[name] = min(limits[name], owner_limits[name])
-    if source is not None:
-        from demiflow.execution.native_queue.queue_execution import queue_source
-        queued=queue_source(source)
-        if queued is not None:
-            ceiling=min(queued.config.limits.max_payload_bytes,queued.config.limits.max_result_bytes)
-            limits['max_row_bytes']=min(limits['max_row_bytes'],ceiling)
-            limits['max_batch_bytes']=min(limits['max_batch_bytes'],ceiling)
     # The unified physical plan admits each worker/edge profile. Applying the
     # former folded single-stream residency model here both invents a second
     # topology and rejects valid combinations (e.g. async model -> sort).

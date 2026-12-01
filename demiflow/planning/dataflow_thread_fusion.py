@@ -72,7 +72,7 @@ def fuse_thread_suffix(graph, stages, *, policy, bounds, hosts):
     # ceiling. The per-host and explicit-profile checks below still apply.
     async_suffix = (policy.max_active_workers is not None
         and sum(len(s.partitions) for s in stages) > policy.max_active_workers
-        and any(n.kernel.kind in {'AsyncMapOp', 'DeduplicateOp', 'SaveLanceOp'} for n in graph.nodes))
+        and any(n.kernel.kind in {'AsyncMapOp', 'DeduplicateOp'} for n in graph.nodes))
     if policy.worker_mode != 'thread' and not bounded_suffix and not prepend_tail and not async_suffix:
         return stages
     owner = {occ: stage for stage in stages for occ in stage.occurrences}
@@ -97,8 +97,7 @@ def fuse_thread_suffix(graph, stages, *, policy, bounds, hosts):
                 kernel = node.kernel
                 native_committing = (kernel.effect == 'committing'
                     and kernel.state in {'adapter', 'auto_json', 'nonrecoverable'}
-                    and (kernel.kind == 'SaveLanceOp' and kernel.resource_role == 'io'
-                         or kernel.kind == 'DeduplicateOp' and kernel.resource_role == 'cpu'))
+                    and kernel.kind == 'DeduplicateOp' and kernel.resource_role == 'cpu')
                 prepend = (prepend_tail and kernel.kind == 'StreamPrependOp'
                            and {port.name: port.requirement for port in kernel.inputs}
                            == {'main': 'incremental', 'prefix': 'finite_complete'})
@@ -121,7 +120,7 @@ def fuse_thread_suffix(graph, stages, *, policy, bounds, hosts):
                     or s.profile.limits or s.profile.requirements
                     or set(s.profile.requests) - {'cpu_millis', 'memory_bytes'} for s in members)
                 or not (bounded_suffix or any(nodes[o].kernel.configuration.get('streaming_map')
-                           or nodes[o].kernel.kind in {'AsyncMapOp', 'DeduplicateOp', 'SaveLanceOp'}
+                           or nodes[o].kernel.kind in {'AsyncMapOp', 'DeduplicateOp'}
                            or prepend_tail and nodes[o].kernel.kind == 'StreamPrependOp' for o in suffix))):
             continue
         resident = sum(max(s.resident_bytes, s.profile.requests['memory_bytes']) for s in members)

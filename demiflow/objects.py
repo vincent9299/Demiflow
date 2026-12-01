@@ -232,19 +232,6 @@ class LocalObjectStore:
         sha256 = _hash(sha256)
         return ObjectRef((self.directory / sha256[:2] / sha256).as_uri(), sha256)
 
-    def resolve(self, reference, *, domain):
-        """Bind a native raw reference to this explicit, existing read domain.
-
-        Returns a new URI with the original SHA; never changes the receipt,
-        creates a store, searches registrations, moves bytes or downloads. Only
-        a shared domain with the same persistent marker can change mount root.
-        This checks address/domain, not content or completion. For descriptor-
-        guarded bounded reads use read_local_object(ref.uri, ref.sha256,
-        root=self.directory, max_bytes=...). Ordinary ObjectRef.read/verify keep
-        their existing location/alias semantics and are not no-follow readers.
-        """
-        from demiflow.execution.native_queue.raw_objects import resolve_raw_reference
-        return resolve_raw_reference(self, reference, domain=domain)
 
     def put(self, value, *, sha256=None, temporary=None, max_bytes=None):
         # In-memory bytes already have a cheap, exact identity. Verify existing

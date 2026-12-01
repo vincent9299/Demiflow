@@ -43,19 +43,6 @@ def source_facts(source):
     from demiflow.data.sources import DatasourceSource, KeyedSource, LanceSource, MaterializedSource, UnionSource
     from demiflow.lance.model import LanceScanSpec
 
-    from demiflow.execution.native_queue.queue_source import QueueDatasource
-    from demiflow.execution.sources.queue_history import QueueHistoryDatasource
-    if type(source) is DatasourceSource and type(source.datasource) is QueueHistoryDatasource:
-        if source.native_options is not None:raise RuntimeContractError('History has no alternate execution backend')
-        from demiflow.execution.contracts.queue_contract import resource
-        return {'kind':'read_queue_records','arguments':source.datasource.declaration(),'inputs':0,
-                'effects':['queue_read','objects_read'], 'resources':[resource(source.datasource.config,'read')]}
-    if type(source) is DatasourceSource and type(source.datasource) is QueueDatasource:
-        if source.native_options is not None:
-            raise RuntimeContractError('Queue source has no alternate execution backend')
-        from demiflow.execution.contracts.queue_contract import resource
-        return {'kind':'read_queue','arguments':source.datasource.declaration(),'inputs':0,
-                'effects':['queue'], 'resources':[resource(source.datasource.config,'claim')]}
     if type(source) is LanceSource:
         query = source.query
         if type(query) is not LanceScanSpec or source.native_options is not None:
@@ -249,29 +236,14 @@ def operation_facts(operation):
                          config={"schema_version": str(operation.config.schema_version),
                                  "content_hash": operation.config.content_hash})
     domain = {}
-    if type(operation) is ops.SaveLanceOp:
-        from demiflow.execution.native_queue.stream_lance import StreamLanceSink
-        from demiflow.lance.flow_contract import save_facts
-        target = operation.callable.target
-        target = target.__self__ if inspect.ismethod(target) else target
-        if type(target) is not StreamLanceSink:
-            raise RuntimeContractError('Save node must use its native streaming sink')
-        native = save_facts(target, operation)
-        for name in ('uri', 'stage', 'output_ref', 'mode'):
-            if getattr(operation, name) != getattr(target, name):
-                raise RuntimeContractError('Stream sink declaration differs from actual actor')
-        actual_key = [operation.key] if isinstance(operation.key, str) else list(operation.key)
-        if actual_key != native['arguments']['key']:
-            raise RuntimeContractError('Stream sink key differs from actual actor')
-        domain = {'native': native, 'reserved_bytes': 8 * 1024**2 + operation.max_batch * target.max_row_bytes * 3}
     if type(operation) is ops.SearchWebOp:
         from demiflow.collect.operators import SearchWeb
         from demiflow.collect.search_contract import search_facts
         target=getattr(operation.callable.target,'__self__',operation.callable.target)
         if type(target) is not SearchWeb or operation.requests!=target.requests or operation.output!=target.output:
             raise RuntimeContractError('Search declaration differs from actual native actor')
-        if operation.checkpoint is not None or operation.checkpoint_operator!='search_web' or operation.checkpoint_lease_s!=300.0:
-            raise RuntimeContractError('Explicit search checkpoint orchestration is retired')
+        if operation.request_policy != target.request_policy_ref:
+            raise RuntimeContractError('Search request policy differs from the sealed declaration')
         domain=search_facts(target)
     if type(operation) is ops.AsyncMapOp:
         from demiflow.operators.lookup import LanceLookup
@@ -279,16 +251,7 @@ def operation_facts(operation):
         from demiflow.operator_llm.native_actor import is_native_prompt_actor
         target = operation.callable.target
         target = target.__self__ if inspect.ismethod(target) else target
-        from demiflow.execution.native_queue.raw_fetch import RawFetch, raw_fetch_facts
-        from demiflow.execution.native_queue.queue_producer import QueueProducer, producer_facts
-        from demiflow.execution.native_queue.queue_ack import QueueAcknowledge, ack_facts
-        if type(target) is QueueAcknowledge:
-            domain=ack_facts(target)
-        elif type(target) is QueueProducer:
-            domain = producer_facts(target)
-        elif type(target) is RawFetch:
-            domain = raw_fetch_facts(target)
-        elif type(target) is LanceLookup:
+        if type(target) is LanceLookup:
             domain = {'native': lookup_facts(target), 'reserved_bytes': 8 * 1024**2 + 2 * target.max_bytes}
         elif is_native_prompt_actor(target):
             from demiflow.operator_llm.flow_contract import prompt_facts

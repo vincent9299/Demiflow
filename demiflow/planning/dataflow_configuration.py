@@ -70,7 +70,6 @@ TASK_KINDS = kinds_with('task')
 # Column projections never start a task group; they stay in the one they follow.
 TASK_FOLLOWERS = frozenset({'SelectColumnsOp', 'DropColumnsOp', 'RenameColumnsOp', 'RandomSampleOp'})
 TASK_KEYS = ('task_batch_rows', 'task_group', 'task_origin')
-NATIVE_OPERATIONS = frozenset({'acquire', 'finalize', 'producer', 'search'})
 PUBLICATION_SCHEMAS = frozenset({'demiflow.native_publication_workspace.v1',
                                  'demiflow.native_publication_workspace.v2'})
 
@@ -173,8 +172,6 @@ COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     _key('streaming_map', 'lowering', _true, 'the map declared stream options and runs as a streaming actor'),
     _key('row_result', 'lowering', lambda value: value == 'mapping', 'a standard map returns a single row mapping'),
     _key('callable_scope', 'lowering', _text, 'stream option: one callable per stage or per worker'),
-    _key('native_operation', 'lowering', lambda v: _text(v) and v in NATIVE_OPERATIONS, 'the service a recognised declaration performs'),
-    _key('native_key', 'lowering', _text, 'declaration key of an acquire or search service'),
     _key('fixed_worker_min_bytes', 'budget', _count, 'mandatory task working set within its declared worker grant; bytes'),
     _key('codec_min_bytes', 'budget', _count, 'smallest supported kernel workspace; bytes'),
     _key('call_input_min_bytes', 'budget', _count, 'in-flight input the kernel minimum reserves for concurrent per-record calls; bytes'),
@@ -209,7 +206,7 @@ COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
 STREAM_KEYS = frozenset({'streaming_map', 'concurrency', 'callable_scope', 'execution', 'queue_depth', 'catch',
                          'row_result', 'hard_timeout', 'node_concurrency', 'concurrency_group'})
 CONTROL_KEYS = frozenset({'concurrency', 'node_concurrency', 'concurrency_group', 'control_declaration_id'})
-VARIANT_KEYS = frozenset({'native_operation', 'native_key', 'resource_budget'})
+VARIANT_KEYS = frozenset({'resource_budget', 'request_policy_ref'})
 GRAPH_MARKS = frozenset({'graph_route', 'graph_reader', 'graph_observe', 'graph_private_tag', 'graph_literal_prefix'})
 SHARED_KEYS = frozenset({'actor_binding_version', 'actor_recovery_rows', 'shared_actor'})
 
@@ -223,8 +220,6 @@ SOURCE_KEYS: Mapping[str, frozenset] = {
     'materialized': frozenset({'kind', 'row_count', 'reference'}),
     'iterable': frozenset({'kind', 'factory'}),
     'datasource': frozenset({'kind', 'datasource'}),
-    'queue': frozenset({'kind', 'datasource'}),
-    'queue_history': frozenset({'kind', 'datasource'}),
     'literal_empty': frozenset({'kind'}),
     'join': _KEYED | {'output_carrier', 'small_right_index'},
     'exclude_keys': _KEYED | {'lance_key_source', 'payload_columns', 'bulk_key_hydration'},
@@ -444,9 +439,6 @@ def _node_findings(node, by_occurrence, *, stage='final'):
                 yield finding('task_follower', 'a projection may only join a task group')
         elif present:
             yield finding('task_outside_scope', 'task keys on a kernel that is not task-scoped')
-    if ('native_key' in configuration and not invalid.intersection(('native_key', 'native_operation'))
-            and configuration.get('native_operation') not in ('acquire', 'search')):
-        yield finding('native_key_owner', 'native_key without an acquire or search declaration', key='native_key')
     if ('default_batch_size' in configuration and 'default_batch_size' not in invalid
             and configuration.get('batch_size')):
         yield finding('batch_default_conflict', 'default_batch_size beside a declared batch_size', key='default_batch_size')

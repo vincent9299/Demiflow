@@ -1386,11 +1386,6 @@ class OperatorKernel:
             # and finishes the node only after pending_calls becomes false.
             outputs = self._calls.finish() if wait_for_calls else self._calls.poll(max_records=1)
             yield from self._emit(outputs)
-        if kind == 'SaveLanceOp':
-            # Empty native output still publishes its declared empty table at
-            # real EOI; this creates only the passive driver RPC proxy.
-            instance = self._slot_instance(0)
-            instance.finish(instance.native_call_ordinal)
         if self._fixed_write_batch:
             from demiflow.execution.outputs.write_operator import submit_write_batch
             submit_write_batch(self._spec, (), services=self._services, ordinal=self._batch_ordinal, finish=True)

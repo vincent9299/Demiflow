@@ -875,13 +875,6 @@ def make_native_terminal_sink(spec, *, request, services, publication_reserved_b
                 else:
                     raise LanceWriteConflict('Create target already exists')
     else:
-        from demiflow.execution.native_queue.queue_sinks import QueueResultSink
-        if isinstance(declaration, QueueResultSink):
-            # Each task is already atomically settled by the original queue
-            # authority before the terminal can publish it. This cut only owns
-            # the Dataset result manifest; never submit those tasks twice.
-            return _DataflowArtifactSink(sink_id=request.kind, store=services.store,
-                action=services.action, bounds=services.bounds, configuration=dict(spec.configuration))
         native = resolve_native_target(services.action, declaration, write_options=write_options)
     batch_rows = min(256, (services.policy.native_limits or {}).get("batch_rows", 256),
                      services.action.context.limits['batch_rows'])

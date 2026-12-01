@@ -5,7 +5,6 @@ from collections import deque
 from collections.abc import Mapping
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.record_schema import KEY, encode, decode, encode_schema
-from demiflow.lance.flow_contract import stream_lance_output_schema
 
 
 def node_schemas(graph, physical=None, *, bounds):
@@ -49,9 +48,6 @@ def node_schemas(graph, physical=None, *, bounds):
                 metadata_bytes += len(cfg['arguments'][KEY])
             elif node.kind == 'terminal' or kind in preserved:
                 schema = base
-            elif base is not None and kind == 'SaveLanceOp':
-                schema = stream_lance_output_schema(base, cfg.get('output_ref'))
-                metadata_bytes += len(encode_schema(schema, bounds=bounds))
             elif base is not None and kind in ('SelectColumnsOp', 'DropColumnsOp', 'RenameColumnsOp'):
                 if kind == 'SelectColumnsOp':
                     fields = [base.field(name) for name in cfg['columns']]

@@ -18,8 +18,8 @@ def session(tmp_path, engines):
 
 
 def dataset(value, queries=('oak',)):
-    return data.from_items([{'queries': [{'query': query} for query in queries]}]).search_web(
-        requests='queries', output='found', session=value, request_concurrency=1,
+    return data.from_items([{'queries': [{'query': query} for query in queries]}]).map_search_web(
+        requests='queries', output='found', session=value, query_concurrency=1,
         concurrency=1, queue_depth=1)
 
 

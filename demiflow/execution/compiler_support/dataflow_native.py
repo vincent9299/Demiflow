@@ -1,7 +1,7 @@
 """Which native declaration is this? Answered next to the classes that define it.
 
 The plan compiler needs to know a few facts about native declarations: which
-factory a validated declaration names, whether a datasource is a queue, whether
+factory a validated declaration names, how a datasource is read, whether
 a Lance source reads keys only, whether a sink publishes natively. Each answer
 is an identity check against one concrete class. Those checks live here, on the
 execution side, so the compiler asks a question and never names the class.
@@ -34,12 +34,6 @@ from demiflow.execution.contracts.dataflow_kinds import binding_adapter_for, kin
 ROUTED_PROMPT = 'routed_prompt'
 PROMPT = 'prompt'
 CACHE = 'cache'
-# Service declarations that add configuration to an ordinary kernel.
-ACQUISITION = 'acquisition'
-PRODUCER = 'producer'
-STREAM_WRITE = 'stream_write'                     # passive RPC factory, no user predicate
-STREAM_WRITE_PREDICATE = 'stream_write_predicate'  # the same factory carrying a user predicate
-
 
 # The lowering function of a recognised model declaration, as a symbol the plan
 # compiler resolves on use:
@@ -113,39 +107,18 @@ def native_variant(operation, declaration, *, bounds=None) -> NativeVariant | No
     if declaration is None:
         return None
     name, configuration = None, {}
-    from demiflow.execution.native_queue.dataflow_acquisition_call import AcquisitionCall
-    from demiflow.execution.native_queue.dataflow_acquisition_call import ProducerCall
-    if declaration.target is AcquisitionCall:
-        name = ACQUISITION
-        configuration['native_operation'] = declaration.constructor_args[0]
-        if configuration['native_operation'] == 'acquire':
-            actor = getattr(operation.callable.target, '__self__', operation.callable.target)
-            from demiflow.execution.native_queue.dataflow_fetch import fetch_declaration_key
-            configuration['native_key'] = fetch_declaration_key(actor)
-    if declaration.target is ProducerCall:
-        name = PRODUCER
-        configuration['native_operation'] = 'producer'
     from demiflow.execution.operator_bindings.dataflow_search import NativeSearchCall
     if declaration.target is NativeSearchCall:
         from demiflow.execution.operator_bindings.dataflow_search import budget_projection
         name = 'resource_effect'
         configuration['resource_budget'] = budget_projection(declaration.constructor_args[0], bounds)
-    from demiflow.execution.native_queue.dataflow_stream_lance import StreamLanceFactory
-    if declaration.target is StreamLanceFactory:
-        # With no predicate this is the verified passive RPC factory, not the
-        # original driver writer object. A user predicate has unproven state.
-        name = STREAM_WRITE if declaration.constructor_args[1] is None else STREAM_WRITE_PREDICATE
+        if declaration.constructor_args[0].request_policy_ref is not None:
+            configuration['request_policy_ref'] = declaration.constructor_args[0].request_policy_ref
     return NativeVariant(name, configuration) if name is not None else None
 
 
 def datasource_kind(datasource) -> str:
-    """The source kind of a datasource: a queue, a queue history, or an ordinary datasource."""
-    from demiflow.execution.native_queue.queue_source import QueueDatasource
-    from demiflow.execution.sources.queue_history import QueueHistoryDatasource
-    if type(datasource) is QueueDatasource:
-        return 'queue'
-    if type(datasource) is QueueHistoryDatasource:
-        return 'queue_history'
+    """Ordinary datasource declarations use the common task reader."""
     return 'datasource'
 
 
@@ -162,13 +135,8 @@ def narrow_to_keys(source, columns):
 
 
 def publishes_natively(sink) -> bool:
-    """Whether a datasink terminal publishes through the native path.
-
-    Queue tasks were settled by their original authority already; that terminal
-    only publishes the result manifest, without Arrow.
-    """
-    from demiflow.execution.native_queue.queue_sinks import QueueResultSink
-    return not isinstance(sink, QueueResultSink)
+    """A datasink publishes through the common native output path."""
+    return True
 
 
 def validate_terminal_write_declaration(request) -> None:
@@ -201,18 +169,10 @@ def declared_output_growth(operation, *, row_bytes):
         return None
     target = declaration.target
     actor = target.__self__ if type(target) is types.MethodType else target
-    from demiflow.execution.native_queue.raw_fetch import RawFetch, raw_fetch_facts
-    if type(actor) is RawFetch:
-        # The fetch actor appends one receipt to the row and checks it with
-        # document(receipt, max_receipt_bytes) before returning it; object
-        # bytes stay in the object store.
-        policy = next(resource['policy'] for resource in raw_fetch_facts(actor)['resources']
-                      if resource['kind'] == 'network')
-        return TYPED_ROW_EXPANSION * policy['max_receipt_bytes'] + OUTPUT_FIELD_BYTES
     from demiflow.collect.operators import SearchWeb
     if type(actor) is SearchWeb:
-        # The whole returned row is the response committed through the native
-        # search sink, which checks it with document(row, response_bytes(...)).
+        # The bound worker adapter validates the complete ordinary output row
+        # with document(row, response_bytes(...)) before it leaves the kernel.
         from demiflow.collect.search_contract import response_bytes
         return TYPED_ROW_EXPANSION * response_bytes(row_bytes) + OUTPUT_FIELD_BYTES
     from demiflow.operator_llm.runtime import PromptActor
@@ -333,16 +293,13 @@ def describe_operator(operation, *, bounds):
 
 
 def _effect(spec, operation, ordinary_fetch):
-    native_operation = spec.configuration.get('native_operation')
     if spec.configuration.get('resource_budget') is not None:
         return 'replayable_external'
-    if native_operation in ('acquire', 'producer', 'finalize'):
-        return 'committing'
     if spec.effect != 'journaled':
         return spec.effect
     original_kind = type(operation).__name__
     if spec.kind == 'WriteOp' or original_kind in {
-            'DeduplicateOp', 'SaveLanceOp', 'RegisterDocumentsOp', 'RegisterDocumentsBatchOp'}:
+            'DeduplicateOp', 'RegisterDocumentsOp', 'RegisterDocumentsBatchOp'}:
         return 'committing'
     if spec.kind in {'prompt', 'embedding'} or original_kind in {
             'SearchWebOp', 'VectorSearchOp', 'ReadDocumentsOp'}:

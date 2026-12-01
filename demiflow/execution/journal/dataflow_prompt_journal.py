@@ -38,8 +38,7 @@ def bind_private_prompt_contracts(service, graph):
     # Ordinary Prompt may finish its current attempt into the ORIGINAL result
     # manifest. A result commit does not make private HTTP intents resumable.
     materialize = kind == 'materialize' and all(route is None for _, route in nodes)
-    if (kind not in _DELIVERY and not materialize or current() is not None
-            or service._native is not None or any(node.kernel.kind == 'SaveLanceOp' for node in graph.nodes)):
+    if kind not in _DELIVERY and not materialize or current() is not None:
         raise RecoveryContractError('Private Prompt SQLite requires unmanaged delivery or ordinary current-attempt materialization; managed writes/recovery cannot coexist')
     if service._action.replaying:
         raise RecoveryContractError('Cannot resume attempt-only private Prompt journal delivery')

@@ -28,10 +28,10 @@ from demiflow.execution.contracts.recovery_contract import document, identity
 
 _RECORD_MEDIA_TYPE = "application/vnd.demiflow.record.v3"
 _MANIFEST_MEDIA_TYPE = "application/vnd.demiflow.source-manifest.v3"
-_REPLAY_KINDS = ("seek", "durable_spool", "lease_queue", "attempt_only")
+_REPLAY_KINDS = ("seek", "durable_spool", "attempt_only")
 _SOURCE_KINDS = {"ItemsSource": "items", "RangeSource": "range", "FileSource": "file",
                  "SqlSource": "sql", "LanceSource": "lance", "MaterializedSource": "materialized",
-                 "IterableSource": "iterable", "task": "datasource", "history": "queue_history"}
+                 "IterableSource": "iterable", "task": "datasource"}
 
 
 def _canonical_kind(kind):
@@ -321,14 +321,6 @@ def _lance_version(source: LanceSource) -> int:
 
 
 def _datasource_kind(datasource: Datasource) -> str:
-    from demiflow.execution.sources.legacy_queue import LegacyQueueHistoryDatasource
-    from demiflow.execution.sources.queue_history import QueueHistoryDatasource
-    from demiflow.execution.native_queue.queue_source import QueueDatasource
-
-    if isinstance(datasource, QueueDatasource):
-        return "queue"
-    if isinstance(datasource, (QueueHistoryDatasource, LegacyQueueHistoryDatasource)):
-        return "history"
     return "task"
 
 
@@ -412,13 +404,7 @@ def snapshot_source(
     elif isinstance(source, DatasourceSource):
         kind = _datasource_kind(source.datasource)
         snapshot_identity = source.datasource.snapshot_identity()
-        if kind == "queue":
-            replay, finite = "lease_queue", False
-            immutable = {"kind": "queue", "declaration": source.datasource.declaration()}
-        elif kind == "history":
-            replay, finite = "seek", True
-            immutable = {"kind": "history", "declaration": snapshot_identity}
-        elif snapshot_identity is None:
+        if snapshot_identity is None:
             replay, finite = "attempt_only", False
             immutable = {"kind": "task", "declaration": None}
         else:
@@ -519,7 +505,7 @@ def plan_source_splits(
         return (_split(source_id, {"partition": "0"},
                        {"snapshot_id": immutable.get("snapshot_id"), "partition": "0", "last_key": None},
                        estimated_bytes=None, required_domain=domain),)
-    if kind in ("datasource", "queue_history"):
+    if kind == "datasource":
         if isinstance(source, DatasourceSource):
             tasks = source.datasource.get_read_tasks(target_partitions)
         else:
@@ -535,16 +521,6 @@ def plan_source_splits(
     if kind == "iterable":
         return (_split(source_id, {"partition": 0}, {"index": 0},
                        estimated_bytes=None, required_domain=domain),)
-    if kind == "queue":
-        declaration = snapshot.immutable_identity.get("declaration", {})
-        binding = {
-            "source_id": source_id, "mode": "sink",
-            "contract_digest": _json_digest(declaration), "generation": None,
-            "pool": declaration.get("pool"), "source_occurrence": source_id,
-            "fetch_occurrence": source_id, "final_occurrence": None,
-        }
-        return (_split(source_id, {"binding": binding}, {"claim_ref": "", "record_index": 0},
-                       estimated_bytes=None, required_domain="driver"),)
     raise DataflowError("INVALID_CONTRACT", f"unknown source kind: {kind}")
 
 
@@ -610,14 +586,8 @@ def verify_source_snapshot(snapshot: SourceSnapshot, *, store: Any, bounds: Boun
     if not isinstance(snapshot.immutable_identity, Mapping):
         raise DataflowError("INVALID_CONTRACT", "snapshot immutable_identity must be a mapping")
     kind = _canonical_kind(snapshot.kind)
-    if kind == 'producer':
-        from dataclasses import replace
-        from demiflow.execution.contracts.dataflow_codec import _thaw_json
-        original = replace(snapshot, kind=snapshot.immutable_identity['original_kind'],
-                           immutable_identity=_thaw_json(snapshot.immutable_identity['original_identity']))
-        return verify_source_snapshot(original, store=store, bounds=bounds)
     if kind not in ("items", "range", "file", "sql", "lance",
-                    "materialized", "iterable", "datasource", "queue_history", "queue"):
+                    "materialized", "iterable", "datasource"):
         raise DataflowError("INVALID_CONTRACT", f"unknown source kind: {kind}")
 
     if kind in ('items', 'materialized') and snapshot.manifest_ref is not None:

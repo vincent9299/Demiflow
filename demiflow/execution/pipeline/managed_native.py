@@ -43,8 +43,6 @@ def submission_contract(request, compiled, *, bounds):
     from demiflow.execution.contracts.dataflow_codec import encode_wire
     from demiflow.lance.schema import schema_identity
     from demiflow.lance.model import LanceWriteSpec
-    from demiflow.execution.native_queue.dataflow_stream_lance import StreamLanceFactory
-    import pyarrow as pa
     if request.provider != 'local' or request.kind != 'write_lance':
         raise DataflowError('UNSUPPORTED_CAPABILITY',
                             'Managed native submission currently requires a Local write_lance terminal')
@@ -58,18 +56,6 @@ def submission_contract(request, compiled, *, bounds):
     outputs = [dict(node_id=request.action.action_id, occurrence_id=terminal,
                     uri=spec.uri, mode='create', expected_version=None,
                     schema_identity=schema_identity(spec.schema), write_spec=spec.to_dict())]
-    for declaration in compiled.declarations:
-        factory = declaration.callable_spec
-        if factory is None or factory.target is not StreamLanceFactory:
-            continue
-        config = factory.constructor_args[0]
-        if config['mode'] not in {'append', 'overwrite'}:
-            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Unsupported managed stage write mode')
-        schema = pa.ipc.read_schema(pa.BufferReader(bytes.fromhex(config['schema'])))
-        outputs.append(dict(node_id=declaration.occurrence_id,
-            occurrence_id=declaration.occurrence_id, uri=config['uri'], mode='create',
-            expected_version=None, writer_mode=config['mode'], stage=config['stage'],
-            schema_identity=schema_identity(schema), max_index_bytes=config['max_index_bytes']))
     if len(outputs) > 32 or len({o['uri'] for o in outputs}) != len(outputs):
         raise DataflowError('INVALID_CONTRACT', 'Managed native outputs must be unique and bounded to 32')
     for output in outputs:
@@ -172,15 +158,6 @@ class NativeExecution(CheckedExecution):
             for node in (*compiled.graph.nodes, *compiled.graph.jobs))
         return replace(compiled, report_bindings=bindings)
 
-    def native_save_policy(self, execution, node, writer):
-        from demiflow.execution.journal.dataflow_stage_facts import stage_binding
-        _, binding = stage_binding(execution._action.context.journal,
-            execution._action.context.directory, execution._action.action_id, node, self.report_digest)
-        declared = next((o for o in self.contract['outputs'] if o['node_id'] == binding['report_node_id']), None)
-        if (declared is None or declared['uri'] != writer.uri or declared.get('stage') != writer.stage
-                or declared.get('writer_mode') != writer.mode):
-            raise DataflowError('INVALID_CONTRACT', 'Native stage differs from admitted output')
-        return dict(mode='create', expected_version=None)
 
 
 def capture_pipeline(entry, arguments, *, on_compiled=None, limits=None, explicit_limits=None, _submission=False) -> "CapturedAction":

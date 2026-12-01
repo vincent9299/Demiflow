@@ -1,10 +1,9 @@
-"""Nine frozen source readers (lane S, C04).
+"""Bounded ordinary source readers (lane S, C04).
 
 Each reader owns its snapshot, split, next-read cursor, read-but-not-sent refs
 and a bounded decoder/FD. ``next_record`` advances at most one bounded record;
 ``snapshot`` reports the next read position plus pending refs (the sent frontier
-lives in the channel, never here). QueueReader only talks to the driver queue
-service port and never ACKs on close.
+lives in the channel, never here).
 """
 from __future__ import annotations
 
@@ -21,7 +20,7 @@ from pathlib import Path
 from typing import Any, Iterator, Mapping
 
 from demiflow.data.sources import DatasourceSource, FileSource, ItemsSource, IterableSource, LanceSource, MaterializedSource, RangeSource, SqlSource
-from demiflow.execution.contracts.dataflow import ArtifactRef, QueueBinding, QueueCommand, Record, RuntimeServices, SourceCursor, SourcePoll, SourceSnapshot, SourceSplit
+from demiflow.execution.contracts.dataflow import ArtifactRef, Record, RuntimeServices, SourceCursor, SourcePoll, SourceSnapshot, SourceSplit
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.dataflow import thaw_record_value
 from demiflow.execution.contracts.recovery_contract import identity
@@ -232,8 +231,7 @@ class _BaseReader:
         """A quiescent cut has captured every already-published record downstream.
 
         Cursor admission may precede publication. Pending transfer documents are
-        retained until this acknowledgement; queue claim references stay owned
-        by the native queue settlement protocol.
+        retained until this acknowledgement.
         """
         self._check_open()
         self._pending_record = None
@@ -1253,148 +1251,10 @@ def _precheck_factory(factory: Any) -> None:
             )
 
 
-class QueueReader(_BaseReader):
-    """Claims only through the driver queue service port; close never ACKs."""
-
-    def _setup(self, split: SourceSplit) -> None:
-        facts = self._services.journal.read_configuration()
-        self._binding = QueueBinding(**dict(facts['queue_binding']))
-        if (self._binding.action_id != self._services.assignment.action_id or
-                self._binding.source_occurrence != self._snapshot.source_id):
-            raise DataflowError('FENCED', 'Queue reader differs from the driver-sealed source')
-        self._record_index = int(self._offset.get("record_index", 0))
-        self._claim_ref = self._offset.get("claim_ref", "")
-        self._delivery_ref: ArtifactRef | None = None
-
-    def next_record(self) -> SourcePoll:
-        self._check_open()
-        if self._replay_pending:
-            # Re-deliver the already captured record, without claiming another
-            # task. This restores provenance only; the driver still owns lease
-            # validation before any acquire/finalize operation.
-            poll = super().next_record()
-            encoded = poll.record.source_position.get("queue_delivery_ref")
-            if not isinstance(encoded, str):
-                raise DataflowError("INCOMPATIBLE_HISTORY", "pending queue record lacks delivery provenance")
-            try:
-                delivery = ArtifactRef(**json.loads(encoded))
-            except (TypeError, ValueError) as exc:
-                raise DataflowError("INCOMPATIBLE_HISTORY", "pending queue delivery provenance is invalid") from exc
-            if self._lease_ref != delivery:
-                raise DataflowError("INCOMPATIBLE_HISTORY", "pending queue delivery differs from cursor lease")
-            self._delivery_ref = delivery
-            return poll
-        if self._eoi:
-            return SourcePoll("eoi", None, 0)
-        self._pending = ()
-        # Match _BaseReader's ordered-publication acknowledgement. The native
-        # lease remains held independently; pending/eoi must not reseal a row
-        # already handed off before this pull.
-        self._pending_record = None
-        from demiflow.execution.native_queue.dataflow_acquisition_call import queue_service_request
-
-        operation_id = identity([
-            self._binding.action_id, self._snapshot.source_id, self._record_index,
-            self._claim_ref, "poll",
-        ])
-        command = QueueCommand(
-            operation_id=operation_id, operation="poll", binding=self._binding,
-            record_id=None, delivery_ref=None, row_ref=None,
-        )
-        reply = queue_service_request(command, services=self._services)
-        if reply.status == "pending":
-            return SourcePoll("pending", None, max(1, reply.retry_after_ms))
-        if reply.status == "eoi":
-            self._eoi = True
-            return SourcePoll("eoi", None, 0)
-        if reply.status != "record" or reply.row_ref is None:
-            raise DataflowError("INTERNAL_PROTOCOL", f"unexpected queue reply: {reply.status}")
-        from dataclasses import asdict
-        if reply.delivery_ref is None:
-            raise DataflowError('FENCED', 'Queue delivery lacks native ownership')
-        row = json.loads(b''.join(self._services.store.read(reply.row_ref,
-                         max_bytes=self._services.bounds.max_row_bytes)))
-        position = {"claim_ref": reply.delivery_ref.key,
-                    "queue_delivery_ref": json.dumps(asdict(reply.delivery_ref), sort_keys=True),
-                    "record_index": self._record_index}
-        sequence = self._next_sequence
-        record_id = identity([self._snapshot.source_id, self._split.split_id, position])
-        record = Record(record_id, position, None, row,
-                        _encoded_size(row, max_bytes=self._services.bounds.max_row_bytes), sequence)
-        self._delivery_ref = reply.delivery_ref
-        self._claim_ref = position["claim_ref"]
-        self._record_index += 1
-        self._next_sequence += 1
-        self._offset = {"claim_ref": self._claim_ref, "record_index": self._record_index}
-        self._pending_record = record
-        self._lease_ref = reply.delivery_ref
-        return SourcePoll("record", record, 0)
-
-    def _advance(self) -> tuple[Any, dict[str, Any]] | None:
-        raise DataflowError("INTERNAL_PROTOCOL", "QueueReader uses its own poll loop")
 
 
-class ProducerReader(QueueReader):
-    """Fixed native source enumeration; transformations run in graph workers."""
-
-    def _setup(self, split):
-        super()._setup(split)
-        self._offset.setdefault('record_index', self._record_index)
-
-    def next_record(self):
-        from demiflow.execution.contracts.dataflow import clone_record
-        from demiflow.execution.contracts.dataflow_codec import _thaw_json
-        import json
-        replaying = bool(self._replay_pending)
-        poll = super().next_record()
-        if poll.status != 'record' or replaying:
-            # Producer provenance and next cursor were already sealed together.
-            # Rewriting them would advance the producer a second time.
-            return poll
-        descriptor = json.loads(b''.join(self._services.store.read(self._delivery_ref,
-            max_bytes=self._services.bounds.max_control_bytes)))
-        self._offset.update(producer_position=descriptor['position'] + 1,
-                            producer_cursor=descriptor['next_cursor'])
-        position = _thaw_json(poll.record.source_position)
-        position.update(queue_delivery_kind='producer', producer_unit=descriptor['position'])
-        record = clone_record(poll.record, record_id=descriptor['occurrence'], source_position=position)
-        self._pending_record = record
-        return SourcePoll('record', record, 0)
 
 
-class HistoryReader(_BaseReader):
-    """Fixed historical queue/legacy/document receipts, read-only; no claim or fetch."""
-
-    def _setup(self, split: SourceSplit) -> None:
-        plan = _source_plan(self._snapshot, self._services)
-        if not isinstance(plan, DatasourceSource):
-            raise DataflowError("INVALID_CONTRACT", "HistoryReader requires a history datasource")
-        self._plan = plan
-        task_index = int(split.locator.get("task_index", 0))
-        if split.locator.get("empty"):
-            self._rows = iter(())
-        else:
-            tasks = plan.datasource.get_read_tasks(1)
-            if task_index >= len(tasks):
-                raise DataflowError("INVALID_CONTRACT", "history task index outside plan")
-            self._rows = self._task_rows(tasks[task_index])
-        self._index = int(self._offset.get("index", 0))
-        for _ in range(self._index):
-            if next(self._rows, None) is None:
-                break
-
-    def _task_rows(self, task: Any) -> Iterator[Any]:
-        for block in task.read_fn():
-            yield from _block_rows(block)
-
-    def _advance(self) -> tuple[Any, dict[str, Any]] | None:
-        row = next(self._rows, None)
-        if row is None:
-            return None
-        position = {"index": self._index}
-        self._index += 1
-        self._offset = {"index": self._index}
-        return row, position
 
 
 def _block_rows(block: Any) -> Iterator[Any]:

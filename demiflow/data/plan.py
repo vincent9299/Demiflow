@@ -645,9 +645,7 @@ class SearchWebOp(AsyncMapOp):
     """Native web search node; request/result fields are recorded in the plan."""
     requests: str = ''
     output: str = ''
-    checkpoint: str | None = None
-    checkpoint_operator: str = 'search_web'
-    checkpoint_lease_s: float = 300.0
+    request_policy: str | None = None
 
 
 @dataclass(frozen=True)
@@ -668,13 +666,6 @@ class ReadDocumentsOp(AsyncMapOp):
     output: str = ''
 
 
-@dataclass(frozen=True)
-class SaveLanceOp(BatchMapOp):
-    uri: str = ''
-    stage: str = ''
-    key: str = ''
-    output_ref: str | None = None
-    mode: str = 'overwrite'
 
 
 def actor_owner(target):
