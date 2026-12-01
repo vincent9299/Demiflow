@@ -145,3 +145,38 @@ def test_sealed_mutable_state_cannot_claim_pending_snapshot(tmp_path):
     configuration['execution_contract']['pending_image']['snapshot_pending'] = True
     with pytest.raises(DataflowError, match='Invalid sealed operator execution contract'):
         replace(spec, configuration=configuration)
+
+
+def test_gap_admission_does_not_keep_released_stable_images_alive():
+    import gc
+    import weakref
+    from types import SimpleNamespace
+    from demiflow.execution.worker.snapshot import SnapshotHandle, _bind_gap_admission
+    from demiflow.execution.worker.frame_workspace import FrameWorkspace
+    from test_d14_gap_capture import capture
+    from test_d11_transports import bounds
+    limit = bounds.__wrapped__()
+    gap = capture(limit)
+    workspace = FrameWorkspace(65536, lambda _: None)
+    handle = SnapshotHandle(SimpleNamespace(capture_id='capture'), None,
+        SimpleNamespace(bounds=limit), 0, 'fixed', (), (), {'kernel': b'stable'}, (),
+        None, b'{}', None, None, None, False, (), (), 100,
+        gaps=(gap,), workspace=workspace)
+    _bind_gap_admission(handle)
+    callback = gap._capture_admission
+    callback(1024)
+    assert workspace.query() == 65536 - 1124
+    reference = weakref.ref(handle)
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        handle.close_roots()
+        workspace.release_capture('capture')
+        del handle
+        assert reference() is None, 'physical release must not wait for cyclic GC'
+        assert gap._capture_admission is None and workspace.query() == 65536
+        with pytest.raises(DataflowError, match='FENCED'):
+            callback(2048)
+    finally:
+        if was_enabled:
+            gc.enable()

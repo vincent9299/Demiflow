@@ -35,6 +35,21 @@ def _check_deadline(deadline):
         raise DataflowError('DEADLINE_EXCEEDED', 'Original checkpoint capture save deadline')
 
 
+def _bind_gap_admission(handle):
+    # A gap belongs to the handle. Its accounting callback must not retain
+    # that same handle and all stable images after their actual release.
+    from functools import partial
+    import weakref
+    owner = weakref.ref(handle)
+    def admit(index, size):
+        actual = owner()
+        if actual is None:
+            raise DataflowError('FENCED', 'Gap lost its original capture memory owner')
+        actual.admit_gap_metadata(index, size)
+    for index, gap in enumerate(handle.gaps):
+        gap.bind_capture_admission(partial(admit, index))
+
+
 @dataclass(frozen=True)
 class SnapshotHandle:
     """In-process immutable boundary; never a serialized runner or authority."""
@@ -440,8 +455,7 @@ def _capture_snapshot(runner, command, *, deadline, captures):
         finite_gaps=tuple(_freeze(value) for value in finite_gaps), graph=e._graph,
         chunk_input=chunk_input, chunk_output=chunk_output, chunk_retained=chunk_retained, chunk_progress=_freeze(chunk_progress))
     from functools import partial
-    for index, gap in enumerate(gaps):
-        gap.bind_capture_admission(partial(handle.admit_gap_metadata, index))
+    _bind_gap_admission(handle)
     object.__setattr__(captured_services, 'check_stop', partial(_check_deadline, deadline))
     return handle
 

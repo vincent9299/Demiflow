@@ -559,6 +559,7 @@ class GapCapture:
             if self._closed:
                 return
             self._closed = True
+            self._capture_admission = None
             self._retained_metadata = self._frontier_metadata = 0
             self._frontier = self._expected = None
             self._saved = {}
