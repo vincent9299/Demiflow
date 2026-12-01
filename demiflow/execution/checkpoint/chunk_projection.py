@@ -341,9 +341,11 @@ def verify_ranges(image, *, boundaries, completions, physical, store, bounds):
 def boundary_proof_for(projection, *, physical, action_id, digests):
     """Existing ACK-prefix carrier; chunk material has no incremental live credit."""
     from demiflow.execution.exchange.boundary_proof import BoundaryProof
+    from demiflow.execution.exchange.boundary_prefix import next_boundary_prefix
     return BoundaryProof(projection.request.cut_id, physical.plan_id, MappingProxyType(dict(digests)),
         action_id, projection.request.sequence,
-        MappingProxyType({key: boundary['prefix'] for key, boundary in projection.boundaries.items()}),
+        MappingProxyType({key: next_boundary_prefix(boundary, bounds=physical.bounds)
+                          for key, boundary in projection.boundaries.items()}),
         MappingProxyType({key: boundary['chunk_state']['completed_digest']
                           for key, boundary in projection.boundaries.items()
                           if boundary['chunk_state']['completed_digest'] is not None}), MappingProxyType({}))

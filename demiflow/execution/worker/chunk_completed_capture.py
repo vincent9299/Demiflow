@@ -168,7 +168,8 @@ def persist_completed(handle):
         chunk_state=state)
     handle.frame_call(admit_workspace, 4 * metadata_bytes(local), bounds)
     ref = _put(handle.services.store, encode_local_boundary(local, bounds=bounds), LOCAL_BOUNDARY_MEDIA_V3)
-    handle.saved['next_prefix'] = thaw_json(handle.prefix)
+    from demiflow.execution.exchange.boundary_prefix import next_boundary_prefix
+    handle.saved['next_prefix'] = next_boundary_prefix(local, bounds=bounds)
     return CutContribution(schema=CONTRIBUTION_SCHEMA, cut_id=handle.command.cut.cut_id,
         participant_id=participant(handle.work), boot_id=material.completion.boot_id,
         sources=(), operator_states={}, channels={}, buffers=(), effects=(), sinks=material.completion.sinks,

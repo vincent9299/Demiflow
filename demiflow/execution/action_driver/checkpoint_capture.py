@@ -26,8 +26,9 @@ def downstream_stage_order(graph, physical, stage_ids):
 
 class CaptureRound:
     """Only volatile orchestration; 13/15 still own registration and publication."""
-    def __init__(self, execution, works, owners, *, completed=None, residency=None):
+    def __init__(self, execution, works, owners, *, completed=None, residency=None, chunk_frontiers=None):
         self.execution = execution
+        self.chunk = chunk_frontiers is not None
         completed = completed or {}
         self.registrations, self.captured, self.saved, self.released = {}, {}, set(), set()
         self.boundary_digests = {}
@@ -35,6 +36,7 @@ class CaptureRound:
         self.completion_frontiers = dict(getattr(execution._restore_image, 'completed_work', {}))
         self.completion_frontiers.update(completed)
         self.sent = set()
+        self.anchor_by_work, self.groups = {}, {}
         self.work_order = self._downstream_first(works)
         from ..exchange.streams import exchange_stream_targets
         self.downstream = {key: set() for key in works}
@@ -45,22 +47,37 @@ class CaptureRound:
                 targets = exchange_stream_targets(spec, producer.partition_id)
                 self.downstream[producer_id].update(key for key, work in works.items()
                     if key != producer_id and work.partition_id in targets)
+        from ..contracts.chunk_checkpoint import participant
         self.cut = execution._checkpoint.begin(final=False, residency=residency,
-            participants=tuple(compute_participant_id(w.stage_id, w.partition_id) for w in works.values()),
-            work_specs=works, work_assignments=owners, completed_work={}, chunk_frontiers={}, handoff_completions={},
-            logical_units=tuple((w.stage_id, w.partition_id) for w in works.values()),
+            participants=tuple(participant(w) for w in works.values()),
+            work_specs=works, work_assignments=owners, completed_work={},
+            chunk_frontiers=chunk_frontiers or {}, handoff_completions=completed if self.chunk else {},
+            logical_units=tuple(dict.fromkeys((w.stage_id, w.partition_id) for w in works.values())),
             checkpoint_storage_bytes=execution._physical.checkpoint_storage_bytes)
         for work_id in self.work_order:
+            if work_id in self.anchor_by_work:
+                continue
             work = works[work_id]
-            self.registrations[work_id] = execution._checkpoint.register_capture(self.cut.cut_id,
-                logical_unit=(work.stage_id, work.partition_id), works={work_id: work},
-                assignments={work_id: owners[work_id]},
-                completed={work_id: completed[work_id]} if work_id in completed else {})
-            if work_id in completed:
+            members = ({key: value for key, value in works.items()
+                if (value.stage_id, value.partition_id) == (work.stage_id, work.partition_id)}
+                if self.chunk else {work_id: work})
+            active = [key for key in members if key not in completed]
+            if self.chunk and len(active) > 1:
+                raise DataflowError('FENCED', 'One capture unit has multiple active original works')
+            anchor = active[0] if active else work_id
+            registration = execution._checkpoint.register_capture(self.cut.cut_id,
+                logical_unit=(work.stage_id, work.partition_id), works=members,
+                assignments={key: owners[key] for key in members},
+                completed={key: completed[key] for key in members if key in completed})
+            self.groups[anchor] = tuple(members)
+            for key in members:
+                self.anchor_by_work[key] = anchor
+                self.registrations[key] = registration
+            if not self.chunk and work_id in completed:
                 value = execution._checkpoint.contribute_completion(self.cut.cut_id, completed[work_id])
                 execution._contributions[value.participant_id] = value
-                # No capture/saver is launched for a work already durably
-                # complete. 13 recorded that original proof at registration.
+                # Ordinary durable completion needs no material saver. Chunk
+                # memory completion still has actual held output to save.
                 self.saved.add(work_id)
                 self.released.add(work_id)
 
@@ -89,9 +106,11 @@ class CaptureRound:
             e._send_completion_accepted(work_id)
             for receiver_id in self.captured:
                 self._forward(receiver_id, work_id)
-        for work_id in self.work_order:
+        for work_id in self.groups:
+            members = self.groups[work_id]
+            dependencies = set().union(*(self.downstream[key] for key in members))
             if (work_id in self.captured or work_id in self.saved or work_id in self.sent
-                    or not self.downstream[work_id] <= self.captured.keys() | self.saved):
+                    or not dependencies <= self.captured.keys() | self.saved):
                 continue
             if work_id not in self.sent:
                 registration = self.registrations[work_id]
@@ -100,7 +119,7 @@ class CaptureRound:
                 e._endpoints[allocation].request_capture(checkpoint_capture_command(registration.request,
                     capture_id=registration.capture_id, role='business', work_id=work_id,
                     assignment_epoch=epoch, deadline_ms=deadline, gap_binding=None, bounds=e._bounds))
-                self.sent.add(work_id)
+                self.sent.update(members)
             # Independent partitions are dispatched in this same original
             # control turn. Only a real downstream capture blocks its producer;
             # an unrelated slow capture or background save is not a barrier.
@@ -157,7 +176,7 @@ class CaptureRound:
             raise DataflowError('INVALID_CONTRACT', 'Unexpected business capture event')
 
     def _forward(self, receiver_id, producer_id):
-        if receiver_id == producer_id:
+        if self.chunk or receiver_id == producer_id:
             return
         e = self.execution
         receiver = self.cut.work_specs[receiver_id]

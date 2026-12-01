@@ -16,6 +16,7 @@ def test_independent_capture_does_not_wait_for_other_partition_or_saver(monkeypa
     round.cut = NS(work_assignments={key: (key, 'boot', 1) for key in ids})
     round.registrations = {key: NS(request=object(), capture_id=key) for key in ids}
     round.work_order = ids
+    round.groups = {key: (key,) for key in ids}
     round.downstream = {'sink-a': set(), 'sink-b': set(), 'map-a': {'sink-a'},
                         'map-b': {'sink-b'}, 'source': {'map-a', 'map-b'}}
     round.completed, round.captured, round.saved, round.sent = {}, {}, set(), set()

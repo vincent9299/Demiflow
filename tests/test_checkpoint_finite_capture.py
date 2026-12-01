@@ -126,7 +126,7 @@ def test_finite_reader_needs_no_racing_live_frontier_after_its_fixed_capture():
     from demiflow.execution.action_driver.checkpoint_capture import CaptureRound
     stream = NS(mode='finite_sealed', producer_partitions=('p',), consumer_partitions=('c',))
     execution = NS(_physical=NS(exchanges=(stream,)), _works={'producer': NS(partition_id='p')})
-    round = NS(execution=execution, cut=NS(work_specs={'consumer': NS(partition_id='c')}))
+    round = NS(chunk=False, execution=execution, cut=NS(work_specs={'consumer': NS(partition_id='c')}))
     # No endpoint/control send: the immutable finite gap is already complete.
     CaptureRound._forward(round, 'consumer', 'producer')
 
@@ -151,7 +151,7 @@ def test_cold_incremental_forward_uses_original_validated_completion_coordinates
             exchanges=(NS(mode='memory_incremental', routing='forward',
                 producer_partitions=('p',), consumer_partitions=('c',)),)),
         _endpoints={'receiver-allocation': NS(send_checkpoint_frontier=sent.append)})
-    round = NS(execution=execution, completion_frontiers={producer_id: ref},
+    round = NS(chunk=False, execution=execution, completion_frontiers={producer_id: ref},
         registrations={'consumer': NS(capture_id='capture')},
         cut=NS(cut_id='cut', work_specs={'consumer': NS(partition_id='c')},
             work_assignments={'consumer': ('receiver-allocation', 'boot', 2)}))

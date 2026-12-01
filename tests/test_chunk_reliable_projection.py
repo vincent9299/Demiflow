@@ -193,3 +193,45 @@ def test_real_chunk_capture_commits_one_original_ack_and_only_that_image_can_res
                     SimpleNamespace(bounds=ex._bounds, chunk_policies=policies)})
                 with pytest.raises(RecoveryContractError, match='original sealed domains'):
                     _read_image(ex._action.context.journal, ex._action.action_id, image.commit_id, fact['prepared'])
+
+
+@pytest.mark.parametrize('mode', ['thread', 'process'])
+def test_original_driver_captures_one_bundle_per_unit_and_receipts_every_real_member(tmp_path, monkeypatch, mode):
+    candidate_compile(monkeypatch)
+    with prepared(tmp_path, data.range(256).select_columns(['id']),
+            limits={**LIMITS, 'checkpoint_rows': 1000, 'checkpoint_interval_ms': 60000},
+            options={'max_active_workers': 3, 'default_partitions': 1, 'worker_mode': mode}) as ex:
+        cp, = ex._physical.chunk_policies.values()
+        ex.start()
+        state = ex._chunk_domains[cp.domain_id]
+        deadline = time.monotonic() + 12
+        while (len(state['completed']) < cp.max_pending_chunks or
+                not all(item['released'] for item in ex._pending_completions.values())) and time.monotonic() < deadline:
+            ex.pump(deadline_ms=10)
+        assert len(state['completed']) == cp.max_pending_chunks
+        originals = set(ex._phase_work_assignments)
+        commands, released = [], set()
+        for endpoint in ex._endpoints.values():
+            original = endpoint.request_capture
+            def capture(command, original=original):
+                commands.append(command)
+                return original(command)
+            monkeypatch.setattr(endpoint, 'request_capture', capture)
+        handle = ex._handle_event
+        def observed(event):
+            if event.kind == 'checkpoint_released':
+                released.add(event.work_id)
+            return handle(event)
+        monkeypatch.setattr(ex, '_handle_event', observed)
+        assert not ex._exchange.can_cut(domain_id=cp.domain_id, position=(0, 0))
+        ex.request_checkpoint()
+        deadline = time.monotonic() + 12
+        while (ex._restore_image is None or ex._capture_round is not None) and time.monotonic() < deadline:
+            ex.pump(deadline_ms=10)
+        image = ex._restore_image
+        assert image is not None and ex._capture_round is None
+        assert len(commands) == len({(work.stage_id, work.partition_id) for work in image.cut.work_specs.values()}) == 3
+        assert released == originals == set(image.cut.work_specs)
+        assert ex._checkpoint.recover(sinks=ex._sinks) == image
+        assert state['released_position'] == (0, 0)
+        assert not ex._exchange.can_cut(domain_id=cp.domain_id, position=(0, 0))
