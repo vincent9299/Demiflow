@@ -1,4 +1,4 @@
-"""Original receive, pending UNKNOWN and release progress under real saturation."""
+"""Original received requests wait while independent returns still progress."""
 from collections import deque
 from dataclasses import replace
 import json
@@ -53,7 +53,7 @@ def test_original_deque_reserves_return_slot_and_preserves_business_order(tmp_pa
         assert not any(budget.usage().values())
 
 
-def test_received_refusal_keeps_original_input_until_real_ack_without_reexecuting_effect(tmp_path, monkeypatch):
+def test_received_backpressure_keeps_original_input_until_real_ack_without_reexecuting_effect(tmp_path, monkeypatch):
     with service_env(tmp_path) as env:
         owner, budget = owner_for(env)
         first = event(env, 1)
@@ -68,14 +68,13 @@ def test_received_refusal_keeps_original_input_until_real_ack_without_reexecutin
             return dispatch(value)
         monkeypatch.setattr(env.service,'dispatch',counted)
         refused=event(env,2)
-        assert owner.admit_event(refused) and env.service.submit(refused)
-        assert env.service.submit(refused)  # Same pending request is not resent.
-        replies=env.service.poll_replies(max_replies=8)
-        denied=next(x for x in replies if x.reply.operation_id==refused.operation_id)
-        assert denied.reply.error_code=='UNKNOWN_EFFECT' and not calls
-        assert env.service._pending_payloads[refused.operation_id] is refused
-        original_hold=env.service._control_holds[refused.operation_id]
-        assert not original_hold.released and env.run.journal.budget_consumed('requests')==1
+        assert owner.admit_event(refused) and not env.service.submit(refused)
+        assert not env.service.submit(refused)  # Still the same deferred receive.
+        assert [x.reply.operation_id for x in env.service.poll_replies(max_replies=8)] == [first.operation_id]
+        assert not calls and refused.operation_id not in env.service._pending_payloads
+        original_hold = owner._events[id(refused)]
+        assert not original_hold.released and original_hold.lane == 'ingress'
+        assert env.run.journal.budget_consumed('requests') == 1
         from demiflow.execution.contracts.dataflow import EffectCommand
         original=EffectCommand(event(env,20).operation_id,'reserve','external-request','sender','1'*64,None,{'requests':1})
         assert env.service.effect(original,lease=None).status=='reserved'
@@ -84,12 +83,19 @@ def test_received_refusal_keeps_original_input_until_real_ack_without_reexecutin
         assert owner.admit_event(release) and env.service.submit(release)
         wait_dispatched(env.service)
         assert calls==[release.operation_id]
-        assert not original_hold.released  # Release progressed while negative ACK is slow.
+        assert not original_hold.released  # Real return progressed while admission waits.
         for reply in env.service.poll_replies(max_replies=8):
             env.service.acknowledge_reply(reply)
-        assert original_hold.released and env.run.journal.budget_consumed('requests')==2
-        assert env.service.effect(replace(original,kind='lookup'),lease=None).status=='unknown'
         blocker.release()
+        assert env.service.submit(refused) and env.service.submit(refused)
+        assert env.service._control_holds[refused.operation_id] is original_hold
+        wait_dispatched(env.service)
+        resumed, = env.service.poll_replies(max_replies=8)
+        assert resumed.reply.status == 'ok' and calls == [release.operation_id, refused.operation_id]
+        assert not original_hold.released
+        env.service.acknowledge_reply(resumed)
+        assert original_hold.released and env.run.journal.budget_consumed('requests') == 3
+        assert env.service.effect(replace(original,kind='lookup'),lease=None).status=='unknown'
         owner.close()
         assert not any(budget.usage().values())
 
@@ -110,20 +116,29 @@ def test_one_socket_decodes_full_ordinary_then_real_return_on_original_owner(tmp
             frames=reader.read_ready(max_messages=2,admission=admission)
             assert len(frames)==1  # The refused original frame leaves room for handoff.
             received=owner.event_from_frame(frames[0],event_from_dict(frames[0]['event'],bounds=env.bounds))
-            assert received.kind=='reserve' and env.service.submit(received)
-            # The same socket is then able to deliver the actual release; even
-            # the prior refused input/negative reply remains held until ACK.
+            deferred = received
+            assert deferred.kind == 'reserve' and not env.service.submit(deferred)
+            deferred_hold = owner._events[id(deferred)]
+            # The same socket still delivers the actual return, although the
+            # first request remains in the original driver receive ownership.
             frames=reader.read_ready(max_messages=2,admission=admission)
             assert len(frames)==1
             received=owner.event_from_frame(frames[0],event_from_dict(frames[0]['event'],bounds=env.bounds))
             assert received.kind=='effect' and env.service.submit(received)
             wait_dispatched(env.service)
             replies=env.service.poll_replies(max_replies=8)
-            assert len(replies)==2
-            assert next(x for x in replies if x.reply.operation_id==ordinary.operation_id).reply.error_code=='UNKNOWN_EFFECT'
-            assert env.run.journal.budget_consumed('requests')==0
-            for reply in replies:env.service.acknowledge_reply(reply)
-            assert budget.usage()['ingress']==0 and budget.usage()['completion']==0
+            assert len(replies) == 1 and replies[0].reply.operation_id == release.operation_id
+            assert env.run.journal.budget_consumed('requests') == 0 and not deferred_hold.released
+            for reply in replies: env.service.acknowledge_reply(reply)
+            blocker.release()
+            assert env.service.submit(deferred)
+            assert env.service._control_holds[deferred.operation_id] is deferred_hold
+            wait_dispatched(env.service)
+            resumed, = env.service.poll_replies(max_replies=8)
+            assert resumed.reply.status == 'ok'
+            env.service.acknowledge_reply(resumed)
+            assert env.run.journal.budget_consumed('requests') == 1
+            assert budget.usage()['ingress'] == 0 and budget.usage()['completion'] == 0
         finally:
             receiver.close();sender.close()
             blocker.release();owner.close()
@@ -156,14 +171,23 @@ def test_original_request_waiters_keep_one_slot_for_completion_under_slow_reply(
                 assert len(mailbox._pending)==2
                 received=mailbox.drain(max_events=2,admission=owner.admit_event)
                 assert received==(release_event(env),event(env,1))
-                for value in received:assert env.service.submit(value)
+                assert env.service.submit(received[0])
+                assert not env.service.submit(received[1])
                 wait_dispatched(env.service)
                 assert not pending.done() and not returning.done()
                 for reply in env.service.poll_replies(max_replies=2):
                     mailbox.deliver(reply.reply)
                     env.service.acknowledge_reply(reply)
-                assert pending.result(1).error_code=='UNKNOWN_EFFECT'
-                assert returning.result(1).operation_id==release_event(env).operation_id
+                assert returning.result(1).operation_id == release_event(env).operation_id
+                assert not pending.done()
+                blocker.release()
+                assert env.service.submit(received[1])
+                wait_dispatched(env.service)
+                resumed, = env.service.poll_replies(max_replies=2)
+                mailbox.deliver(resumed.reply)
+                env.service.acknowledge_reply(resumed)
+                assert pending.result(1).status == 'ok'
+                assert env.run.journal.budget_consumed('requests') == 1
                 assert not mailbox._pending
             finally:
                 mailbox.close()
@@ -290,3 +314,18 @@ def test_same_unconsumed_thread_failure_reply_keeps_one_original_hold(tmp_path):
         assert owner._received_values[id(original)] is response and not original.released
         owner.close()
         assert original.released and not any(budget.usage().values())
+
+
+def test_indivisible_received_request_cannot_wait_forever_above_lane_capacity(tmp_path):
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    with service_env(tmp_path) as env:
+        owner, budget = owner_for(env)
+        value = event(env, 1)
+        assert owner.admit_event(value)
+        held = owner._events[id(value)]
+        with pytest.raises(DataflowError, match='Control transfer exceeds'):
+            owner.claim_event(value, size=budget.capacities['control'] + 1, lane='control')
+        assert owner._events[id(value)] is held and not held.released
+        owner.discard_event(value)
+        owner.close()
+        assert not any(budget.usage().values())

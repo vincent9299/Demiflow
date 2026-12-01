@@ -85,13 +85,6 @@ class DriverControlResidency:
                 raise
             return False  # Original received owner stays until explicit reply/cleanup.
 
-    def reject_event(self, event):
-        """Hand a received but unadmitted RPC to its original negative reply."""
-        hold = self._events.pop(id(event), None)
-        if hold is not None:
-            self._received_values.pop(id(hold), None)
-        return hold
-
     def discard_event(self, event):
         """Drop only a consumed/refused receive copy, never an effect/exit fact."""
         hold = self._events.pop(id(event), None)
@@ -153,12 +146,9 @@ class DriverControlResidency:
         hold = self._events.get(id(event))
         if hold is None:
             return None
-        try:
-            if not self.budget.transfer(hold, lane=lane, size=size):
-                return False
-        except DataflowError as error:
-            if error.code != 'BUDGET_EXCEEDED':
-                raise
+        # A permanently oversized object is an explicit budget error. Only
+        # temporary occupancy leaves the original received request deferred.
+        if not self.budget.transfer(hold, lane=lane, size=size):
             return False
         del self._events[id(event)]
         self._received_values.pop(id(hold), None)
@@ -243,8 +233,9 @@ class _FrameAdmission:
                 self.owner._route_event(hold, event.get('kind'), event.get('payload'))
 
     def more_frames(self):
-        # A refused ordinary frame must reach its original negative-reply
-        # handoff before another batch fills this same receive workspace.
+        # Hand one deferred ordinary frame back to the original driver deque
+        # before decoding more. Later polls may still receive actual returns;
+        # every retained frame keeps its original finite receive hold.
         return not any(hold.lane == 'ingress' for values in
                        (self.owner._frames, self.owner._events) for hold in values.values())
 
