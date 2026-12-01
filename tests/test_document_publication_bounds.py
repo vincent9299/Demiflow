@@ -60,7 +60,7 @@ def test_unknown_null_cast_shape_remains_refused(target):
         cast_allocation(pa.table({'value':pa.nulls(1)}),pa.schema([('value',target)]))
 
 
-def test_null_nested_cast_refuses_before_any_arrow_payload_allocation(monkeypatch):
+def test_null_nested_cast_refuses_before_any_arrow_payload_allocation(tmp_path, monkeypatch):
     from demiflow.execution.outputs.batch_conversion import _cast_sink_batch
     from demiflow.execution.contracts.record_schema import encode
     from demiflow.planning.dataflow_policy import PREFLIGHT_BOUNDS
@@ -73,7 +73,8 @@ def test_null_nested_cast_refuses_before_any_arrow_payload_allocation(monkeypatc
     pa.set_memory_pool(pool)
     try:
         with allocation_envelope({'allocation_id':'null-cast','spec_hash':'0'*64,
-                'resource_directory':'/tmp/demiflow-null-cast-bound','cpu_millis':1000,'memory_bytes':maximum-1}):
+                'resource_directory':str(tmp_path/'capacity'),'cpu_millis':1000,'memory_bytes':maximum-1,
+                'schema':'demiflow.allocation_envelope.v2','scratch_bytes':0,'control_reserved':None}):
             with pytest.raises(DataflowError,match='input and cast output'):
                 _cast_sink_batch(table,schema_bytes=encoded,max_bytes=maximum-1)
         assert pool.max_memory()==0

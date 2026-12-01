@@ -85,6 +85,8 @@ class GraphWriteService:
         self.confirm_output = None
         graph = execution._graph
         physical = execution._physical
+        self.batch_rows = min(self.run.limits['batch_rows'],
+                              (physical.policy.native_limits or {}).get('batch_rows', self.run.limits['batch_rows']))
         for node in nodes:
             incoming = [edge for edge in graph.edges if edge.consumer == node.occurrence_id]
             hosts = [stage for stage in physical.stages if node.occurrence_id in stage.occurrences]
@@ -496,7 +498,7 @@ class GraphWriteService:
                     from .write_projection import selected_blocks, selection_bits
                     def input_blocks(read_bounds):
                         original = publication_blocks(manifest, store=self.store, bounds=read_bounds,
-                            batch_rows=self.run.limits['batch_rows'],
+                            batch_rows=self.batch_rows,
                             publication_workspace=read_bounds.max_resident_bytes,
                             publication_metadata=True, finite=True)
                         return selected_blocks(original,

@@ -267,7 +267,7 @@ class GraphWriteBatches:
                         total_bytes=0 if target is None else target['size_bytes'], columns=None)
                     def input_blocks(read_bounds):
                         original = publication_blocks(manifest, store=self.store, bounds=read_bounds,
-                            batch_rows=self.run.limits['batch_rows'],
+                            batch_rows=self.service.batch_rows,
                             publication_workspace=read_bounds.max_resident_bytes, publication_metadata=True)
                         from .write_projection import selected_blocks
                         members = None if batch.get('selected') is None else frozenset(batch['selected'])

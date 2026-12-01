@@ -278,17 +278,27 @@ def compile_write(operation, *, program_ref, bounds):
     if batch:
         config['batch_size'] = config.get('fixed_input_batch_rows', 256)
     from demiflow.execution.compiler_support.dataflow_native import write_publication_workspace
-    resident = (payload_workspace(bounds) + bounds.max_batch_bytes
-                + write_publication_workspace(operation, input_bytes=bounds.max_row_bytes))
+    fixed = write_publication_workspace(operation, input_bytes=bounds.max_row_bytes)
+    resident = payload_workspace(bounds) + bounds.max_batch_bytes + fixed
+    # Publication decodes, converts and feeds the native writer through the
+    # original measured workspace. Its preferred codec room is elastic just
+    # like a worker's, but one input batch, one row and target-owned fixed
+    # costs must still fit. The runtime checks every actual co-resident copy
+    # before conversion; this does not promise that every maximum-sized row
+    # fits a smaller physical allocation.
+    minimum = bounds.max_batch_bytes + bounds.max_row_bytes + fixed
     if config['target_kind'] == 'lance_schema_merge':
         from demiflow.lance.schema_merge import SCHEMA_MERGE_RSS
         resident += SCHEMA_MERGE_RSS
+        minimum = resident  # Keep the specialized whole native working set.
         control = max(1, min(bounds.max_control_bytes, bounds.max_resident_bytes // 8))
         if resident + control >= bounds.max_resident_bytes:
             raise _error('RESOURCE_INFEASIBLE', 'Lance schema merge leaves no owned write worker memory',
                          resource='memory_bytes', required=resident + control + 1, available=bounds.max_resident_bytes)
     config[FIELD] = {'schema': PHASE_SCHEMA,
                      'resident_bytes': resident}
+    if minimum < resident:
+        config['publication_min_bytes'] = minimum
     return KernelSpec(kind='WriteOp', implementation_ref=program_ref, configuration=config,
                       inputs=(InputPort(name='main', requirement='incremental', ordering='global', schema_ref=None)
                               if batch else _input_port('main', 'WriteOp'),), state=state, effect='journaled',
