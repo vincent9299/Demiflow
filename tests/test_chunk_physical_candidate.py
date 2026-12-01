@@ -246,7 +246,8 @@ def test_public_unknown_or_nonindependent_shapes_keep_complete_whole_candidate(t
 
 
 def test_absent_source_access_and_insufficient_original_disk_keep_whole(tmp_path):
-    with prepared(tmp_path, data.range(8).select_columns(['id']), limits={'max_row_bytes': 128},
+    with prepared(tmp_path, data.range(8).select_columns(['id']),
+                  limits={'max_row_bytes': 128, 'max_scratch_bytes': 16 * 1024**2},
                   options={'default_partitions': 1}) as execution:
         original = execution._physical
         declared = source_facts(execution)

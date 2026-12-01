@@ -61,7 +61,9 @@ def chunk_storage_bound(*, payload_bytes: int, record_count: int, bounds) -> int
     binary merge indexes, new leaves and still-charged scratch concurrently.
     With only aggregate inputs this conservatively allows one tail per record;
     the planner may separately use owner-proved smaller writer concurrency.
-    Memory handoff must not call this durable-storage query.
+    Memory business handoff does not allocate this storage. A checkpoint
+    saver writing reliable RecordBlocks may query the same physical format
+    under its original P reservation, without creating a business chunk scope.
     """
     from .staging import staging_reservation_bound
     if any(type(value) is not int or not 0 <= value < 2**63 for value in (payload_bytes, record_count)):

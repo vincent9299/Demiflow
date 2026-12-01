@@ -880,7 +880,8 @@ def capture_memory_bound(graph, stage, *, bounds, splits):
 class ChunkSnapshotOverhead:
     """Domain-wide additions beside existing per-work capture proofs.
 
-    The frontier is one domain value, never copied into each Worker's grant.
+    The coordinator owns one frontier; each capturing unit also holds the
+    same bounded global cut context under its original stage grant.
     Material bytes count only memory handoff needing reliable capture; durable
     roots are already under their original owners and are not saved again.
     """
@@ -892,6 +893,8 @@ class ChunkSnapshotOverhead:
     chunk_spill_bytes: int
     chunk_metadata_bytes: int
     stage_retained_bytes: tuple[tuple[str, int], ...]
+    stage_capture_memory: tuple[tuple[str, CheckpointMemory], ...]
+    local_bytes: int
 
 
 def chunk_snapshot_overhead(graph, stages, *, exchanges, sources, splits,
@@ -902,10 +905,10 @@ def chunk_snapshot_overhead(graph, stages, *, exchanges, sources, splits,
     a capture registration. C1 must prove the complete independent linear domain
     and the solver must account for these coordinator/domain bytes exactly once.
     """
-    from demiflow.execution.contracts.chunk_bounds import chunk_metadata_bounds
+    from demiflow.execution.contracts.chunk_bounds import chunk_metadata_bounds, chunk_capture_metadata_bounds
     from demiflow.execution.sources.source_readers import source_chunk_metadata_bounds
     from demiflow.execution.exchange.gap_capture import checkpoint_transfer_metadata_bound
-    from demiflow.execution.storage.segments import finite_spool_storage_bound
+    from demiflow.execution.storage.segments import chunk_storage_bound
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     windows = checkpoint_work_windows(graph, stages, exchanges=exchanges, splits=splits,
                                       policy=policy, bounds=bounds, chunk_policy=chunk_policy)
@@ -918,6 +921,11 @@ def chunk_snapshot_overhead(graph, stages, *, exchanges, sources, splits,
         source_bounds = [source_chunk_metadata_bounds(source_map[split.source_id], split, bounds=bounds)
                          for split in splits]
         if not source_bounds or any(value is None for value in source_bounds):
+            return None
+        from demiflow.execution.sources.chunk_metadata import source_control_memory_bound
+        source_memory = [source_control_memory_bound(source_map[split.source_id], split, bounds=bounds)
+                         for split in splits]
+        if any(value is None for value in source_memory):
             return None
         cursor_bytes = max(value[0] for value in source_bounds)
         if cursor_bytes > chunk_policy.source_cursor_metadata_bytes:
@@ -942,49 +950,58 @@ def chunk_snapshot_overhead(graph, stages, *, exchanges, sources, splits,
         if input_bytes > chunk_policy.max_input_bytes:
             return None
         block_rows = max(row_totals)
-        transfer_bytes = max(checkpoint_transfer_metadata_bound(spec=spec, store_id=policy.store_id,
-            layout_bytes=block_rows * layout.encoded_bytes,
-            layout_memory=block_rows * layout.metadata_bytes, row_count=block_rows)[0]
-            for spec in exchanges)
-        owners = {occ: stage.stage_id for stage in stages for occ in stage.occurrences}
-        channel_count = max(sum(owners[edge.producer] == stage.stage_id or owners[edge.consumer] == stage.stage_id
-                                for edge in graph.edges if owners[edge.producer] != owners[edge.consumer])
-                            for stage in stages)
+        # SourceChunkReader and ChunkOutput publish records, not native-layout
+        # descriptors. Backing owners remain fully counted in the body proof.
+        transfers = [checkpoint_transfer_metadata_bound(spec=spec, store_id=policy.store_id,
+            row_count=block_rows) for spec in exchanges]
+        transfer_bytes, transfer_memory = max(v[0] for v in transfers), max(v[1] for v in transfers)
         metadata = chunk_metadata_bounds(chunk_policy, source_cursor_bytes=cursor_bytes,
-            transfer_bytes=transfer_bytes, input_refs=channel_count, channels=channel_count,
-            buffers=channel_count, effects=0, sinks=1, bounds=bounds)
+            transfer_bytes=transfer_bytes, input_refs=1, channels=1,
+            buffers=0, effects=0, sinks=1, bounds=bounds,
+            source_cursor_memory=max(source_memory), transfer_memory=transfer_memory)
         if metadata is None:
             return None
         if max(metadata[key] for key in ('work_chunk', 'partition_work', 'work_completion')) > chunk_policy.max_chunk_metadata_bytes:
+            return None
+        capture_metadata = chunk_capture_metadata_bounds(metadata,
+            work_units=sum(len(stage.partitions) for stage in stages),
+            source_units=len(next(stage for stage in stages if stage.stage_id == source_stage).partitions),
+            window=chunk_policy.max_pending_chunks, input_refs=1, bounds=bounds)
+        if capture_metadata is None:
             return None
         per_chunk_body = sum(row_totals) * body
         if per_chunk_body > chunk_policy.max_chunk_resident_bytes:
             return None
         owned = 0
         if chunk_policy.handoff_mode == 'durable_incremental':
-            from demiflow.execution.storage.segments import chunk_storage_bound
             owned = chunk_storage_bound(payload_bytes=sum(row_totals) * frame,
                 record_count=sum(row_totals), bounds=bounds)
             if owned > chunk_policy.max_chunk_spill_bytes:
                 return None
-        count = sum(row_totals) * chunk_policy.max_pending_chunks
+        count = 2 * sum(row_totals) * chunk_policy.max_pending_chunks
         if count >= 2**63:
             return None
         # A memory cut may preserve a nonempty window; it needs reliable source,
         # pending and handoff bodies. Durable mode keeps only existing refs.
-        material = (finite_spool_storage_bound(count,
-                    sum(len(stage.partitions) for stage in stages), bounds)
+        material = (chunk_storage_bound(payload_bytes=count * frame, record_count=count, bounds=bounds)
                     if chunk_policy.handoff_mode == 'memory_incremental' else 0)
         # This is additional cut material under P, not a business chunk scope.
-        # The existing finite-frame format bound includes all frame/index/put
-        # scratch even when a capture needs only one of those representations.
+        # The original RecordBlocks format includes every actual frame/index/put
+        # scratch. It is queried for reliable saver output, never memory business storage.
         if material >= 2**63 or material > bounds.max_spill_bytes:
             return None
-        captured = metadata['resident_bytes'] + count * body
-        saving = 4 * metadata['resident_bytes'] + 2 * frame + codec
+        # Coordinator retains metadata only. Each actual physical unit separately
+        # holds its global context and local W descriptors plus owned capture bodies.
+        captured = capture_metadata['coordinator_memory']
+        saving = 4 * captured + 2 * capture_metadata['global_cut_bytes']
+        unit_memory = tuple((stage.stage_id, CheckpointMemory(
+            capture_metadata['unit_capture_memory'] +
+                chunk_policy.max_pending_chunks * (stage_rows[stage.stage_id] + max(row_totals)) * body,
+            capture_metadata['unit_save_memory'] + 2 * frame + codec)) for stage in stages)
         return ChunkSnapshotOverhead(metadata['chunk_frontier'], material,
             CheckpointMemory(captured, saving), input_bytes, per_chunk_body, owned,
             max(metadata[key] for key in ('work_chunk', 'partition_work', 'work_completion')),
-            tuple((stage_id, rows * body) for stage_id, rows in stage_rows.items()))
+            tuple((stage_id, rows * body) for stage_id, rows in stage_rows.items()),
+            unit_memory, capture_metadata['all_local_bytes'])
     except (DataflowError, ValueError, OverflowError, RecoveryContractError, KeyError):
         return None

@@ -3,11 +3,12 @@ from types import MappingProxyType
 
 from .dataflow import ChunkPolicy, CONTROL_INT_MAX
 from .dataflow_errors import DataflowError
-from .record_codec import _json_shape, json_metadata_memory_bound
+from .record_codec import _json_shape, json_metadata_memory_bound, metadata_structure_bound
 
 
 def chunk_metadata_bounds(policy, *, source_cursor_bytes, transfer_bytes,
-                          input_refs, channels, buffers, effects, sinks, bounds):
+                          input_refs, channels, buffers, effects, sinks, bounds,
+                          source_cursor_memory=None, transfer_memory=None):
     """Bound all five W roles using source/transport owner-proved field widths.
 
     Returns encoded maxima for WorkChunk, PartitionWork, WorkCompletion and
@@ -26,6 +27,11 @@ def chunk_metadata_bounds(policy, *, source_cursor_bytes, transfer_bytes,
     if (max(input_refs, channels, buffers, effects, sinks, policy.max_pending_chunks) > bounds.max_pending_events
             or len(policy.source_split_ids) > bounds.max_partitions):
         return None
+    for value in (source_cursor_memory, transfer_memory):
+        if value is not None and (type(value) is not int or not 0 < value <= CONTROL_INT_MAX):
+            raise DataflowError('INVALID_CONTRACT', 'Chunk metadata resident proof must be positive and bounded')
+    source_memory = source_cursor_memory if source_cursor_memory is not None else json_metadata_memory_bound(source_cursor_bytes)
+    transfer_memory = transfer_memory if transfer_memory is not None else json_metadata_memory_bound(transfer_bytes)
     maximum = CONTROL_INT_MAX
     ref = dict(digest='f' * 64, size_bytes=maximum, store_id='s' * 128,
                key='\x01' * 1024, media_type='\x01' * 256)
@@ -90,5 +96,82 @@ def chunk_metadata_bounds(policy, *, source_cursor_bytes, transfer_bytes,
         raise
     if max(result.values()) > min(bounds.max_control_bytes, bounds.max_state_bytes):
         return None
-    result['resident_bytes'] = json_metadata_memory_bound(result['chunk_frontier'])
+    # Compose the exact closed metadata trees. Unknown owner subtrees use
+    # their explicit bound; encoded bytes are never treated as resident bytes.
+    mem = metadata_structure_bound
+    none = mem(None)
+    reference_memory = mem(ref)
+    material_memory = max(mem(typed('ArtifactRef')) - none + reference_memory,
+                          mem(typed('TransferBlock')) - none + transfer_memory)
+    chunk_memory = mem(wc) - 3 * none + material_memory + 2 * source_memory
+    work_memory = mem(work) - (1 + input_refs) * none + chunk_memory + input_refs * material_memory
+    output_memory = mem(output) - none + material_memory
+    completion_memory = (mem(completion) - (1 + len(policy.source_split_ids) + channels + buffers + effects + sinks) * none
+        + chunk_memory + len(policy.source_split_ids) * source_memory + channels * output_memory
+        + (buffers + effects + sinks) * reference_memory)
+    # Mapping and sequence entries include their real bounded key/pointer
+    # envelopes; all leaves are charged independently without alias discount.
+    evidence_memory = max(reference_memory + mem(typed('ArtifactRef')) - none,
+                          completion_memory + mem(typed('WorkCompletion')) - none)
+    slot_memory = max(chunk_memory + 64, work_memory + 64, evidence_memory + mem('f' * 64) + 128,
+                      work_memory + mem(['a' * 128, 'b' * 128, maximum]) + 2 * mem('f' * 64) + 256)
+    frontier_memory = (mem(frontier) + len(policy.source_split_ids) * (source_memory - none)
+                       + policy.max_pending_chunks * slot_memory)
+    for name, amount in (('work_chunk', chunk_memory), ('partition_work', work_memory),
+                         ('work_completion', completion_memory), ('chunk_frontier', frontier_memory)):
+        result[name + '_memory'] = mem(dict(schema='demiflow.runtime_wire.v6', type=name, payload=None)) - none + amount
+    result['resident_bytes'] = result['chunk_frontier_memory']
     return MappingProxyType(result)
+
+
+def chunk_capture_metadata_bounds(metadata, *, work_units, source_units, window, input_refs, bounds):
+    """Bound global cut context and each original unit's v3 capture bundle.
+
+    Every compute position may retain completion and work identity in the
+    cut, while its data owner has an active or completed local contribution.
+    The complete global context is resident on each capturing physical unit.
+    The caller separately charges the coordinator and the original stage grants.
+    """
+    values = work_units, source_units, window, input_refs
+    if any(type(value) is not int or value <= 0 for value in values) or source_units > work_units:
+        raise DataflowError('INVALID_CONTRACT', 'Chunk capture needs sealed unit and W counts')
+    count = source_units + (work_units - source_units) * window
+    if count > bounds.max_pending_events:
+        return None
+    def base(value):
+        return _json_shape(value, bounds.max_control_bytes)[0], metadata_structure_bound(value)
+    cut = dict(schema='demiflow.dataflow_cut_request.v5', cut_id='f' * 64, sequence=CONTROL_INT_MAX,
+        plan_revision=CONTROL_INT_MAX, route_epoch=CONTROL_INT_MAX, final=False, participants=[],
+        work_specs={}, work_assignments={}, chunk_frontiers={}, handoff_completions={})
+    cut_wire, cut_memory = base(cut)
+    binding_wire, binding_memory = base(['a' * 128, 'b' * 128, CONTROL_INT_MAX])
+    key_wire, key_memory = base('f' * 64)
+    cut_wire += metadata['chunk_frontier'] + count * (metadata['partition_work'] +
+        metadata['work_completion'] + binding_wire + 4 * (key_wire + 4))
+    cut_memory += metadata['chunk_frontier_memory'] + count * (metadata['partition_work_memory'] +
+        metadata['work_completion_memory'] + binding_memory + 4 * (key_memory + 128))
+    # Work identity, source building/ready/retained W descriptors, original
+    # input/ref cursor, partial output and completed_digest use the same closed
+    # local envelope. A source owns W descriptors; a compute work owns its
+    # input roots and partial output. These modes cannot occur in one local.
+    position = dict(member_index=CONTROL_INT_MAX, frame_position=CONTROL_INT_MAX)
+    state = dict(completed_digest='f' * 64, work_identity=None,
+        input_cursor=dict(schema='demiflow.chunk-input-cursor.v1', work_id='f' * 64,
+            input_refs=[None] * input_refs, **position), input_origins=['f' * 64] * input_refs,
+        processed_input=position, output=dict(root_ref=None, rows=CONTROL_INT_MAX, encoded_bytes=CONTROL_INT_MAX),
+        building_chunks=[], ready_chunks=[], retained_chunks=[])
+    local = dict(schema='demiflow.local_boundary.v3', cut_id='f' * 64, work_id='f' * 64,
+        plan_revision=CONTROL_INT_MAX, inputs=[], outputs=[], pending_inputs=[], gaps=[], state_ids=[],
+        prefix=dict(inputs=[], outputs=[], output_positions=[]), chunk_state=state)
+    local_wire, local_memory = base(local)
+    local_wire += metadata['partition_work'] + max(window, input_refs + 1) * metadata['work_chunk']
+    local_memory += metadata['partition_work_memory'] + max(window, input_refs + 1) * metadata['work_chunk_memory']
+    all_local = count * local_wire
+    if (cut_wire > bounds.max_control_bytes or local_wire > min(bounds.max_control_bytes, bounds.max_state_bytes)
+            or all_local > bounds.max_state_bytes):
+        return None
+    return MappingProxyType(dict(global_cut_bytes=cut_wire, global_cut_memory=cut_memory,
+        local_bytes=local_wire, local_memory=local_memory, all_local_bytes=all_local,
+        coordinator_memory=cut_memory + count * (local_memory + metadata['work_completion_memory']),
+        unit_capture_memory=cut_memory + window * (local_memory + metadata['work_completion_memory']),
+        unit_save_memory=4 * local_memory + 2 * local_wire))

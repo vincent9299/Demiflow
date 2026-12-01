@@ -67,6 +67,7 @@ def _linear_exchange(exchange):
 def _stage_grants(graph, stages, chunk, works, overhead):
     nodes = {node.occurrence_id: node for node in graph.nodes}
     retained = dict(overhead.stage_retained_bytes)
+    captures = dict(overhead.stage_capture_memory)
     result = []
     for stage in stages:
         business = sum((stage.kernel_memory_bytes or {}).get(occ,
@@ -74,7 +75,8 @@ def _stage_grants(graph, stages, chunk, works, overhead):
         # Frozen older bodies can coexist with the next active work. Their W
         # footprint replaces the original ordinary output window; it is not a
         # second grant and is never subtracted from a live allocation.
-        required = business + chunk.max_pending_chunks * retained[stage.stage_id] + works[stage.stage_id].memory.additional_bytes
+        required = (business + chunk.max_pending_chunks * retained[stage.stage_id]
+                    + works[stage.stage_id].memory.additional_bytes + captures[stage.stage_id].additional_bytes)
         resident = max(stage.resident_bytes, stage.profile.requests['memory_bytes'], required)
         split = ({} if stage.work_buffer_bytes is None else
                  {'work_buffer_bytes': resident - stage.instance_resident_bytes})

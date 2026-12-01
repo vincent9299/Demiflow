@@ -119,9 +119,9 @@ def checkpoint_storage_bound(graph, stages, *, bounds, exchanges=(), residency=N
         total = (states + local + channels + gaps + publication + completion_wrappers
                  + 2 * bounds.max_state_bytes + staging)
         if chunk is not None:
-            if states + local + chunk.frontier_bytes > bounds.max_state_bytes:
+            if states + local + chunk.local_bytes + chunk.frontier_bytes > bounds.max_state_bytes:
                 return None
-            total += chunk.material_bytes + 2 * chunk.frontier_bytes
+            total += chunk.material_bytes + 2 * (chunk.frontier_bytes + chunk.local_bytes)
             if total >= 2**63 or total > bounds.max_spill_bytes:
                 return None
         return total

@@ -772,6 +772,7 @@ class _EndpointBase:
         self._last_completed_capture = identity, ref
         self._checkpoint_captures.pop(payload['capture_id'], None)
         self._checkpoint_capture_sizes.pop(payload['capture_id'], None)
+        self._checkpoint_capture_releases.pop(payload['capture_id'], None)
 
     def request_checkpoint_storage(self, command):
         """Route original pause/resume; neither command is a quiescence proof."""
