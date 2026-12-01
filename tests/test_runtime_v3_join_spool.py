@@ -1,4 +1,5 @@
 """Join scratch is bounded before write, recoverable, and never copies payloads on partitioning."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import replace
 import os
 from pathlib import Path
@@ -124,7 +125,7 @@ def test_real_wide_join_under_small_memory_grant(tmp_path):
     with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 16 * 1024**2,
         'max_row_bytes': 512 * 1024, 'max_batch_bytes': 512 * 1024,
         'max_state_bytes': 1024 * 1024, 'max_scratch_bytes': 64 * 1024**2}) as run:
-        with data.local_execution():
+        with _local_execution():
             rows = data.read_lance(str(left), version=1).join(
                 data.read_lance(str(right), version=1), on='k').take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(rows) == 24
@@ -158,7 +159,7 @@ def test_public_join_streams_left_only_after_the_entire_right_fits(tmp_path, mon
         appends.clear()
         index_results.clear()
         limits = {'memory_bytes': 8 << 20, 'max_row_bytes': 4096, 'max_batch_bytes': 65536}
-        with RunContext.start(tmp_path / str(right_count), limits=limits), data.local_execution(
+        with RunContext.start(tmp_path / str(right_count), limits=limits), _local_execution(
                 worker_mode='thread', workers=1, partitions=1):
             left = data.from_items([{'lk': 0}, {'lk': right_count - 1}, {'lk': None}])
             build = data.from_items([{'rk': i, 'value': i} for i in range(right_count)])
@@ -202,7 +203,7 @@ def test_public_lance_join_vector_probes_only_true_inner_and_semi_batches(tmp_pa
     monkeypatch.setattr(ArrowBatchCache, 'locate', bind)
     monkeypatch.setattr(ArrowBatchCache, 'row', read)
     with RunContext.start(tmp_path/'run', limits={'max_row_bytes': 65536, 'max_batch_bytes': 2 << 20}):
-        with data.local_execution(workers=1, partitions=1, worker_mode='thread'):
+        with _local_execution(workers=1, partitions=1, worker_mode='thread'):
             result = data.read_lance(uri, version=1, batch_size=16).join(
                 data.from_items([{'k': 2}, {'k': 63}, {'k': None}]), on='k', how=how).take_all(max_rows=1_000_000, max_bytes=1024**3)
     physical = load_sealed_plan(tmp_path/'run', 'action-1', version='v3')['physical']
@@ -244,7 +245,7 @@ def test_public_hot_duplicate_group_reads_cached_or_disk_backed_right_bodies(tmp
     monkeypatch.setattr(spool_algorithm.JoinSpool, 'append', append_input)
     monkeypatch.setattr(spool_algorithm.JoinSpool, '_document', read_body)
     with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 128 << 20,
-             'max_batch_bytes': 2 << 20, 'max_row_bytes': 256 << 10}), data.local_execution(
+             'max_batch_bytes': 2 << 20, 'max_row_bytes': 256 << 10}), _local_execution(
              workers=1, worker_mode='thread', partitions=1):
         left = data.from_items([{'lk': 1, 'a': i} for i in range(4)])
         right = data.from_items([{'rk': 1, 'b': i, 'body': 'x' * width} for i in range(3)])

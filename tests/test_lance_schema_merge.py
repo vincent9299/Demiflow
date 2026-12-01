@@ -1,4 +1,5 @@
 """Single-CAS native column addition using the fixed Lance runtime."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from pathlib import Path
 
 import pyarrow as pa
@@ -203,7 +204,7 @@ def test_unsupported_graph_write_fails_before_computing_rows(tmp_path, mode, mem
                           schema=pa.schema([('id', pa.int64()), ('added', pa.string())]))
     trace = tmp_path / 'source.trace'
     with pytest.raises(DataflowError) as failure, RunContext.start(
-            tmp_path / 'run', limits={'memory_bytes': memory}), data.local_execution(
+            tmp_path / 'run', limits={'memory_bytes': memory}), _local_execution(
                 workers=2, worker_mode='thread', memory_bytes=memory):
         data.range(2).map(_graph_source, fn_kwargs={'trace': str(trace)}).write(spec, mode=mode).take(1)
     assert failure.value.code == code
@@ -239,7 +240,7 @@ def test_public_whole_write_and_original_marker_recovery(tmp_path, monkeypatch, 
 
     if fault:
         with pytest.raises(RuntimeError, match='fault after native CAS'), RunContext.start(
-                tmp_path / 'run', limits=limits) as run, data.local_execution(
+                tmp_path / 'run', limits=limits) as run, _local_execution(
                     workers=2, worker_mode='thread', memory_bytes=limits['memory_bytes']):
             ref = run.ref
             with monkeypatch.context() as patch:
@@ -250,7 +251,7 @@ def test_public_whole_write_and_original_marker_recovery(tmp_path, monkeypatch, 
     else:
         context = RunContext.start(tmp_path / 'run', limits=limits)
     if fault == 'marker_missing':
-        with pytest.raises(DataflowError) as failure, context as run, data.local_execution(
+        with pytest.raises(DataflowError) as failure, context as run, _local_execution(
                 workers=2, worker_mode='thread', memory_bytes=limits['memory_bytes']):
             pipeline().take_all(max_rows=2, max_bytes=65536)
         assert failure.value.code == 'UNKNOWN_EFFECT'
@@ -263,7 +264,7 @@ def test_public_whole_write_and_original_marker_recovery(tmp_path, monkeypatch, 
         prepared = original['prepared']['sinks']['lance']['schema_merge']
         assert all((run.directory / reference['path']).is_file() for reference in prepared['artifacts'])
         return
-    with context as run, data.local_execution(workers=2, worker_mode='thread', memory_bytes=limits['memory_bytes']):
+    with context as run, _local_execution(workers=2, worker_mode='thread', memory_bytes=limits['memory_bytes']):
         graph = pipeline()
         assert lance.dataset(spec.uri).version == base.version + int(fault is not None)
         assert graph.take_all(max_rows=2, max_bytes=65536) == [{'seen': 3}, {'seen': 4}]

@@ -10,6 +10,7 @@ admission contract, so a wiring regression fails the test rather than silently
 falling back to an old executor path.
 """
 from __future__ import annotations
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow.collect.documents import DecodeDocument
 from demiflow.collect.image_resize import EncodeImage
 from demiflow.collect.wiki_syntax import ParseWikitext
@@ -184,7 +185,7 @@ def test_u001():
 # ---------------------------------------------------------------------------
 def test_u002(monkeypatch, tmp_path):
     _bind()
-    with data.local_execution(worker_mode="thread"):
+    with _local_execution(worker_mode="thread"):
         a = data.from_items([{"x": 1}])
         b = data.from_items([{"x": 2}])
         result = a.union(b)

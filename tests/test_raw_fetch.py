@@ -1,4 +1,5 @@
 """Ordinary map_fetch preserves the original HTTP and content guarantees."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from collections import Counter
 from contextlib import contextmanager
 import hashlib
@@ -67,7 +68,7 @@ def policy(**kwargs):
 def fetch(root, requests, p=None, concurrency=1, durable=False):
     rows=[{'key':n,'request':r} for n,r in enumerate(requests)]
     # The run owns transient material; destination belongs to a downstream writer.
-    with data.local_execution(workers=1, partitions=1, worker_mode="thread"):
+    with _local_execution(workers=1, partitions=1, worker_mode="thread"):
         result=data.from_items(rows).map_fetch(policy=p or policy(),concurrency=concurrency)
         if durable:result=result.materialize()
         return result.take_all(max_rows=1_000_000, max_bytes=1024**3)

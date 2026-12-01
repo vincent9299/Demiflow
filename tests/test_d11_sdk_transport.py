@@ -1,4 +1,5 @@
 """Actual Dataset routes, native values and observed terminal carrier choices."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import numpy as np
 import pytest
 
@@ -80,7 +81,7 @@ def test_public_repartition_native_vectors_and_actual_terminal_carrier(
     with RunContext.start(tmp_path / 'run', execution=config,
             limits={'timeout_s': 30, 'cancel_grace_s': 10,
                     'max_row_bytes': 32768, 'max_batch_bytes': 131072}) as run:
-        with data.local_execution(workers=8, partitions=2, worker_mode=mode,
+        with _local_execution(workers=8, partitions=2, worker_mode=mode,
                 memory_bytes=256 << 20, batch_rows=2, block_size=2):
             dataset = data.from_items([{'id': n} for n in range(8)]).map_batches(
                 _vectors, batch_size=2).repartition(2)

@@ -1,4 +1,5 @@
 """Public Arrow callbacks preserve business grouping and publish only complete output."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import lance
 import pyarrow as pa
 import pytest
@@ -24,7 +25,7 @@ def _append_n(batch):
 def test_public_callback_groups_across_fragments(tmp_path, rows, group, window):
     uri, table, schema = _source_table(tmp_path, rows=rows)
     target = str(tmp_path/'output')
-    with RunContext.start(tmp_path/'run', limits={'batch_rows':window}), data.local_execution(
+    with RunContext.start(tmp_path/'run', limits={'batch_rows':window}), _local_execution(
             workers=1, worker_mode='thread', partitions=1):
         data.read_lance(uri, version=1).map_batches(
             _append_n, batch_format='pyarrow', batch_size=group).write_lance(target, mode='create')
@@ -45,7 +46,7 @@ def test_failed_yielding_callback_cannot_publish_prefix(tmp_path):
         raise ValueError('stopped after first batch')
 
     with pytest.raises((ValueError, DataflowError), match='stopped after first batch'):
-        with RunContext.start(tmp_path/'run'), data.local_execution(workers=1, worker_mode='thread'):
+        with RunContext.start(tmp_path/'run'), _local_execution(workers=1, worker_mode='thread'):
             data.read_lance(uri, version=1).map_batches(
                 fail_after_yield, batch_format='pyarrow', batch_size=2).write_lance(str(output), mode='create')
     assert marker.read_text().splitlines() == ['2']

@@ -1,4 +1,5 @@
 """Kill actual Dataset file publication drivers at original commit boundaries."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ CHILD = r'''
 import json,os,sys
 from pathlib import Path
 from demiflow import data
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow.execution.checkpoint import commit
 from runtime_v3_recovery_scenarios import _scope
 root=Path(sys.argv[1]); boundary=sys.argv[2]; mode=sys.argv[3]; kind=sys.argv[4]
@@ -24,7 +26,7 @@ if mode=='crash':
                 f.write(json.dumps({'name':name,'commit':commit_id}));f.flush();os.fsync(f.fileno())
             os._exit(79)
     commit.fault_point=at
-with _scope(root/'run') as run, data.local_execution():
+with _scope(root/'run') as run, _local_execution():
     getattr(data.from_items([{'id':2,'v':'b'},{'id':1,'v':'a'},{'id':1,'v':'a'}]),'write_'+kind)(str(root/('result.'+kind)))
     with run.journal._connection() as db:
         budget=dict(db.execute('select name,consumed from runtime_budgets'))
@@ -57,7 +59,7 @@ def test_real_file_crash_and_resume_does_not_republish_or_recharge(tmp_path,boun
 def test_file_failure_does_not_replace_existing_target(tmp_path):
     target=tmp_path/'out.json';target.write_text('keep old bytes')
     with pytest.raises(DataflowError,match='budget'):
-        with RunContext.start(tmp_path/'run',limits={'max_output_bytes':100}) as run, data.local_execution():
+        with RunContext.start(tmp_path/'run',limits={'max_output_bytes':100}) as run, _local_execution():
             data.from_items([{'text':'x'*400}]).write_json(str(target))
     assert target.read_text()=='keep old bytes'
     assert not any(c['status']=='acked' for c in run.journal.execution_commits('action-1'))
@@ -73,7 +75,7 @@ def test_file_concurrent_destination_is_not_adopted(tmp_path,monkeypatch):
         return result
     monkeypatch.setattr(FileSink,'prepare',replace_target)
     with pytest.raises(DataflowUnresolvedCommit,match='unknown or concurrent'):
-        with RunContext.start(tmp_path/'run') as run, data.local_execution():
+        with RunContext.start(tmp_path/'run') as run, _local_execution():
             data.from_items([{'v':1}]).write_json(str(target))
     assert target.read_text()=='foreign publication'
     assert not any(c['status']=='acked' for c in run.journal.execution_commits('action-1'))

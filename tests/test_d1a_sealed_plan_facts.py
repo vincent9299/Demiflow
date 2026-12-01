@@ -1,4 +1,5 @@
 """Published v1 carriers remain readable and immutable alongside fresh native v3 runs."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import hashlib
 import json
 import sqlite3
@@ -83,7 +84,7 @@ def test_v3_local_caller_seals_and_persists(tmp_path):
     def double(row):
         return {**row, "x": row["x"] * 2}
     with RunContext.start(root, limits=LIMITS):
-        with data.local_execution(workers=1, worker_mode="thread", partitions=1):
+        with _local_execution(workers=1, worker_mode="thread", partitions=1):
             data.from_items([{"x": i} for i in range(6)]).map(
                 double, concurrency=1).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert load_sealed_plan(root, "action-1", version="v3")["version"] == "v3"
@@ -106,7 +107,7 @@ def test_v3_fetch_caller_seals_and_persists(tmp_path):
         return 'downloaded' if status == 'ok' else 'failed'
     with origin_server() as (url, calls):
         with RunContext.start(root, limits=LIMITS):
-            with data.local_execution(workers=1, worker_mode="thread", partitions=1):
+            with _local_execution(workers=1, worker_mode="thread", partitions=1):
                 ds = data.from_items([{'request':url+'/file'}]).map_fetch(concurrency=1,
                     policy=FetchPolicy(max_object_bytes=131072,
                                        http=HttpSource(allow_private=True)))

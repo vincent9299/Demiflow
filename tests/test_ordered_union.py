@@ -1,4 +1,5 @@
 """Public union preserves declaration order with original bounded input owners."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import pytest
 
 from demiflow import data
@@ -35,7 +36,7 @@ def test_union_declaration_keeps_all_owners_scope_and_only_compatible_flattening
 
 @pytest.mark.parametrize('ordered', [False, True])
 def test_public_union_reads_each_input_and_keeps_duplicates(tmp_path, ordered):
-    with RunContext.start(tmp_path / 'run', limits=LIMITS), data.local_execution(
+    with RunContext.start(tmp_path / 'run', limits=LIMITS), _local_execution(
             workers=4, partitions=1, worker_mode='thread'):
         rows = data.from_items([{'id': 1}, {'id': 1}]).union(
             data.from_items([{'id': 2}, {'id': 3}]), ordered=ordered).take_all(max_rows=4, max_bytes=65536)
@@ -51,7 +52,7 @@ def test_default_small_mapped_inputs_use_original_finite_fallback_when_capture_i
         prepared.append(execution._physical)
         return result
     monkeypatch.setattr(DataflowExecution, 'prepare', observed)
-    with RunContext.start(tmp_path / 'run'), data.local_execution(
+    with RunContext.start(tmp_path / 'run'), _local_execution(
             workers=4, partitions=1, worker_mode='thread'):
         rows = data.range(3).map(identity).union(
             data.from_items([{'id': 7}, {'id': 8}]).map(identity), ordered=True).take_all(max_rows=5, max_bytes=65536)
@@ -91,7 +92,7 @@ def test_finite_prefix_reaches_downstream_before_live_tail_can_produce(tmp_path,
         if row['id'] == 1:
             ready.write_text('seen')
         return row
-    with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 2, 'timeout_s': 20}), data.local_execution():
+    with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 2, 'timeout_s': 20}), _local_execution():
         rows = data.from_items([{'id': i} for i in range(1, prefix_rows + 1)]).union(
             data.from_iter(tail), ordered=True).map(observed).take(prefix_rows + 1)
     assert rows == [{'id': i} for i in range(1, prefix_rows + 2)]
@@ -116,7 +117,7 @@ def test_ordered_live_tail_cancellation_keeps_original_run_completion(tmp_path):
             ready.write_text('seen')
         return row
     with pytest.raises(RecoveryContractError, match='[Cc]ancel'):
-        with RunContext.start(tmp_path / 'run', limits={'timeout_s': 20}) as run, data.local_execution():
+        with RunContext.start(tmp_path / 'run', limits={'timeout_s': 20}) as run, _local_execution():
             def cancel():
                 until = time.monotonic() + 10
                 while not ready.exists() and time.monotonic() < until:
@@ -151,14 +152,14 @@ def test_multiport_original_capture_and_cold_resume_keep_order_and_exact_rows(tm
                     raise InterruptedAfterAcknowledgement()
         return finish(execution, image)
     with pytest.raises(InterruptedAfterAcknowledgement):
-        with RunContext.start(tmp_path / 'run', limits=LIMITS) as run, data.local_execution(
+        with RunContext.start(tmp_path / 'run', limits=LIMITS) as run, _local_execution(
                 workers=4, partitions=1, worker_mode=worker_mode):
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, '_finish_publication', interrupt)
                 _ordered_ranges().take_all(max_rows=37, max_bytes=65536)
     assert len(observed) == 2
-    with RunContext.resume(ref) as run, data.local_execution(workers=4, partitions=1, worker_mode=worker_mode):
+    with RunContext.resume(ref) as run, _local_execution(workers=4, partitions=1, worker_mode=worker_mode):
         before = run.journal.execution_commits('action-1')
         assert _ordered_ranges().take_all(max_rows=37, max_bytes=65536) == [
             {'id': i} for i in (*range(24), *range(13))]
@@ -215,7 +216,7 @@ def test_original_multiport_window_advances_during_slow_save_without_growing_fut
     monkeypatch.setattr(RunArtifactStore, 'put', slow_save)
     monkeypatch.setattr(DataflowExecution, '_handle_event', observe)
     try:
-        with RunContext.start(tmp_path / 'run', limits=LIMITS), data.local_execution(
+        with RunContext.start(tmp_path / 'run', limits=LIMITS), _local_execution(
                 workers=4, partitions=1, worker_mode='thread'):
             assert _ordered_ranges().take_all(max_rows=37, max_bytes=65536) == [
                 {'id': i} for i in (*range(24), *range(13))]
@@ -241,7 +242,7 @@ def test_shared_source_is_not_reexecuted_and_empty_inputs_do_not_block_order(tmp
         with open(seen, 'a') as output:
             output.write(str(row['id']) + '\n')
         return row
-    with RunContext.start(tmp_path / 'run', limits=LIMITS), data.local_execution(
+    with RunContext.start(tmp_path / 'run', limits=LIMITS), _local_execution(
             workers=4, partitions=1, worker_mode='thread'):
         shared = data.range(5).map(note)
         empty = data.range(0)
@@ -256,7 +257,7 @@ def test_shared_source_is_not_reexecuted_and_empty_inputs_do_not_block_order(tmp
 
 @pytest.mark.parametrize('ordered', [False, True])
 def test_single_input_union_and_early_close_use_actual_input_lifecycle(tmp_path, ordered):
-    with RunContext.start(tmp_path / 'run', limits=LIMITS), data.local_execution(
+    with RunContext.start(tmp_path / 'run', limits=LIMITS), _local_execution(
             workers=4, partitions=1, worker_mode='thread'):
         assert data.range(9).union(ordered=ordered).take(3) == [{'id': i} for i in range(3)]
 
@@ -264,7 +265,7 @@ def test_single_input_union_and_early_close_use_actual_input_lifecycle(tmp_path,
 def test_early_take_closes_unread_ordered_input_without_reordering_it(tmp_path, monkeypatch):
     from test_checkpoint_window_sdk import separated
     separated(monkeypatch, 'ephemeral')
-    with RunContext.start(tmp_path / 'run', limits=LIMITS), data.local_execution(
+    with RunContext.start(tmp_path / 'run', limits=LIMITS), _local_execution(
             workers=4, partitions=1, worker_mode='thread'):
         assert data.range(100).union(data.range(75), ordered=True).take(3) == [{'id': i} for i in range(3)]
 
@@ -367,7 +368,7 @@ def test_repeated_cold_restore_does_not_grow_unread_future_port(tmp_path, monkey
     for generation in range(5):
         with pytest.raises(InterruptedAfterAcknowledgement):
             context = RunContext.start(tmp_path / 'run', limits={**LIMITS, 'timeout_s': 60}) if ref is None else RunContext.resume(ref)
-            with context as run, data.local_execution(workers=4, partitions=1, worker_mode='thread'):
+            with context as run, _local_execution(workers=4, partitions=1, worker_mode='thread'):
                 ref = run.ref
                 if original_deadline is None:
                     original_deadline = run.deadline
@@ -381,7 +382,7 @@ def test_repeated_cold_restore_does_not_grow_unread_future_port(tmp_path, monkey
         assert context._lease is None and not context._draining
     assert len(seen) == 5
     try:
-        with RunContext.resume(ref) as run, data.local_execution(workers=4, partitions=1, worker_mode='thread'):
+        with RunContext.resume(ref) as run, _local_execution(workers=4, partitions=1, worker_mode='thread'):
             assert run.deadline == original_deadline
             assert _ordered_ranges().take_all(max_rows=37, max_bytes=65536) == [
                 {'id': i} for i in (*range(24), *range(13))]

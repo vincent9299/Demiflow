@@ -1,4 +1,5 @@
 """run_stream must not escape the public worker/memory limits of Dataset actions."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import pytest
 
 from demiflow import data
@@ -27,7 +28,7 @@ def test_stream_terminal_uses_original_allocator_and_public_envelope(tmp_path, m
         return value
     monkeypatch.setattr(DataflowExecution, 'prepare', capture)
     monkeypatch.setattr(RunResourceState, '_charged', charge)
-    with RunContext.start(tmp_path/'run') as run, data.local_execution(workers=workers, memory_bytes=128*1024):
+    with RunContext.start(tmp_path/'run') as run, _local_execution(workers=workers, memory_bytes=128*1024):
         stats = data.from_items([{'n': n} for n in range(6)]).map(_increment, concurrency=1).run_stream()
         assert stats.emitted == 6 and stats.metrics['committed_output'] == {'rows': 6}
         assert all(commit['status'] == 'acked' for commit in run.journal.execution_commits('action-1'))
@@ -46,6 +47,6 @@ def test_stream_refuses_an_indivisible_stage_before_upstream_start(tmp_path, mon
         # this run holds after its control reserve.
         with RunContext.start(tmp_path/'run', limits={
                 'max_row_bytes': 32 * 1024, 'max_batch_bytes': 32 * 1024}), \
-                data.local_execution(workers=1, memory_bytes=96 * 1024):
+                _local_execution(workers=1, memory_bytes=96 * 1024):
             data.from_items([{'n': 1}]).map(_increment, concurrency=4).run_stream()
     assert not started

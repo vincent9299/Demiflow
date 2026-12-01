@@ -39,6 +39,7 @@ activity. In-process tests inject the real commit.py fault seam and re-stage wit
 fresh sink generation to simulate worker re-production; only the captured logical
 output is repeated. No paid model, no network. Tests write only under pytest tmp_path.
 """
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from contextlib import contextmanager
 import sys
 
@@ -459,7 +460,7 @@ def _output_budgets(directory):
 def _clean_baseline(tmp_path, rows_in, transform):
     clean_root = tmp_path / "clean"
     with RunContext.start(clean_root, limits=LIMITS):
-        with data.local_execution(workers=1, worker_mode="thread", partitions=1):
+        with _local_execution(workers=1, worker_mode="thread", partitions=1):
             rows = (data.from_items(rows_in).map(transform, concurrency=1)
                     .materialize().take_all(max_rows=1_000_000, max_bytes=1024**3))
     return clean_root, {r["input"]: r["value"] for r in rows}
@@ -483,11 +484,11 @@ def test_s6_gate9_real_worker_sigkill_recovery_same_quota(tmp_path, monkeypatch)
     with pytest.raises(DataflowError, match="UNKNOWN_EFFECT: worker connection closed"):
         with RunContext.start(root, limits=LIMITS) as run:
             reference = run.ref
-            with data.local_execution(workers=1, worker_mode="process", partitions=1):
+            with _local_execution(workers=1, worker_mode="process", partitions=1):
                 pipeline().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert marker.exists(), "first run must SIGKILL the worker after acked cuts"
     with RunContext.resume(reference):
-        with data.local_execution(workers=1, worker_mode="process", partitions=1):
+        with _local_execution(workers=1, worker_mode="process", partitions=1):
             resumed = pipeline().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert {r["input"]: r["value"] for r in resumed} == clean_values
     assert _output_budgets(root) == clean_budget, "real-worker SIGKILL recovery doubled output quota"
@@ -524,7 +525,7 @@ def test_s6_gate9_real_worker_window3_recovery_same_quota(tmp_path, monkeypatch)
     with pytest.raises((RecoveryContractError, OSError)):
         with RunContext.start(root, limits=LIMITS) as run:
             reference = run.ref
-            with data.local_execution(workers=1, worker_mode="process", partitions=1):
+            with _local_execution(workers=1, worker_mode="process", partitions=1):
                 (data.from_items(rows_in).map(transform, concurrency=1)
                  .materialize().take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert crashed[0], "driver must crash in window-3 with a real worker running"
@@ -533,7 +534,7 @@ def test_s6_gate9_real_worker_window3_recovery_same_quota(tmp_path, monkeypatch)
         "window-3 must leave a pending commit to re-prepare on resume"
     monkeypatch.setattr(commit_module, "fault_point", lambda *_: None)
     with RunContext.resume(reference):
-        with data.local_execution(workers=1, worker_mode="process", partitions=1):
+        with _local_execution(workers=1, worker_mode="process", partitions=1):
             resumed = (data.from_items(rows_in).map(transform, concurrency=1)
                        .materialize().take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert {r["input"]: r["value"] for r in resumed} == clean_values

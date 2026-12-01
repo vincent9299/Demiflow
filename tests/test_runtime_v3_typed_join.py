@@ -1,4 +1,5 @@
 """Typed matching through public Dataset actions and real source batches."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import pytest
 import pyarrow as pa
 import pyarrow.csv as pacsv
@@ -46,7 +47,7 @@ def test_string_join_uses_raw_columns_after_structural_chain(tmp_path, monkeypat
         return original(left, right, **kwargs)
     monkeypatch.setattr(typed_join, 'typed_join_positions', select)
     with RunContext.start(tmp_path/'run', limits={'memory_bytes': 1<<30, 'max_row_bytes':8192,
-                                                 'max_batch_bytes':65536}) as run, data.local_execution(
+                                                 'max_batch_bytes':65536}) as run, _local_execution(
             workers=1, partitions=1, worker_mode='thread', memory_bytes=1<<30):
         rows = build().take_all(max_rows=1_000_000, max_bytes=1024**3)
         plan = load_sealed_plan(run.directory, 'action-1')['physical']
@@ -84,7 +85,7 @@ def test_fixed_typed_lance_join_admits_keys_when_right_payload_exceeds_index(tmp
         return result
     monkeypatch.setattr(typed_join, 'typed_join_positions', select)
     with RunContext.start(tmp_path/'run', limits={'memory_bytes':1<<30,'max_row_bytes':8192,'max_batch_bytes':65536}), \
-            data.local_execution(workers=1, partitions=1, worker_mode='thread', memory_bytes=1<<30):
+            _local_execution(workers=1, partitions=1, worker_mode='thread', memory_bytes=1<<30):
         rows = data.read_lance(str(tmp_path/'left'), version=1).join(
             data.read_lance(str(tmp_path/'right'), version=1), on='k', how='left'
         ).take_all(max_rows=7, max_bytes=65536)
@@ -102,7 +103,7 @@ def test_typed_projection_preserves_schema_and_field_metadata_at_both_public_ter
     expected_schema = pa.schema([schema.field('k'), schema.field('v').with_name('value')],
                                 metadata=schema.metadata)
     with RunContext.start(tmp_path/'run', limits={'memory_bytes':1<<30, 'max_batch_bytes':65536,
-                                                 'max_row_bytes':8192}), data.local_execution(
+                                                 'max_row_bytes':8192}), _local_execution(
             workers=1, partitions=1, memory_bytes=1<<30, worker_mode='thread'):
         left = data.read_lance(str(tmp_path/'left'), version=1).select_columns(['k','v']).rename_columns({'v':'value'})
         result = left.join(data.read_lance(str(tmp_path/'right'), version=1), on='k', right_on='key', how='semi')
@@ -121,7 +122,7 @@ def test_typed_join_ineligible_conditions_keep_the_original_input(tmp_path, monk
     monkeypatch.setattr(typed_join, 'typed_join_positions', no_typed_match)
     grant = 32 << 20 if reason == 'native_grant' else 1 << 30
     with RunContext.start(tmp_path/'run', limits={'memory_bytes':grant, 'max_row_bytes':8192,
-                                                 'max_batch_bytes':65536}), data.local_execution(
+                                                 'max_batch_bytes':65536}), _local_execution(
             workers=1, partitions=1, worker_mode='thread', memory_bytes=grant):
         left = csv_table(tmp_path/'left.csv', ['k','v'], [('a','1'),('b','2'),('a','3')])
         right = csv_table(tmp_path/'right.csv', ['k','r'], [('a','4')])
@@ -143,7 +144,7 @@ def test_typed_join_completed_resume_does_not_scan_or_match(tmp_path, monkeypatc
     class Interrupted(Exception):
         pass
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path/'run', limits={'memory_bytes':1<<30}) as run, data.local_execution(
+        with RunContext.start(tmp_path/'run', limits={'memory_bytes':1<<30}) as run, _local_execution(
                 workers=1, partitions=1, worker_mode='thread', memory_bytes=1<<30):
             ref = run.ref
             expected = build().take_all(max_rows=1_000_000, max_bytes=1024**3)
@@ -153,7 +154,7 @@ def test_typed_join_completed_resume_does_not_scan_or_match(tmp_path, monkeypatc
         pytest.fail('completed result re-executed')
     monkeypatch.setattr(typed_join, 'typed_join_positions', forbidden)
     monkeypatch.setattr(pacsv, 'open_csv', forbidden)
-    with RunContext.resume(ref) as run, data.local_execution(workers=1, partitions=1, worker_mode='thread', memory_bytes=1<<30):
+    with RunContext.resume(ref) as run, _local_execution(workers=1, partitions=1, worker_mode='thread', memory_bytes=1<<30):
         assert build().take_all(max_rows=1_000_000, max_bytes=1024**3) == expected
         assert run.journal.execution_commits('action-1') == commits
 
@@ -183,7 +184,7 @@ def test_legacy_partial_terminal_closure_is_rejected_before_workers_start(tmp_pa
     with monkeypatch.context() as patch:
         patch.setattr(DataflowExecution, 'satisfy_terminal', legacy_close)
         with pytest.raises(Interrupted):
-            with RunContext.start(tmp_path/'run', limits={'memory_bytes':1<<30}) as run, data.local_execution(
+            with RunContext.start(tmp_path/'run', limits={'memory_bytes':1<<30}) as run, _local_execution(
                     workers=1, partitions=1, worker_mode='thread', memory_bytes=1<<30):
                 ref = run.ref
                 stream = build().iter_rows()
@@ -197,7 +198,7 @@ def test_legacy_partial_terminal_closure_is_rejected_before_workers_start(tmp_pa
         pytest.fail('invalid historical closure must fail before participant startup')
     monkeypatch.setattr(DataflowExecution, '_launch_phase', forbidden)
     with pytest.raises(DataflowError, match='incomplete action closed its terminal input'):
-        with RunContext.resume(ref), data.local_execution(workers=1, partitions=1, worker_mode='thread', memory_bytes=1<<30):
+        with RunContext.resume(ref), _local_execution(workers=1, partitions=1, worker_mode='thread', memory_bytes=1<<30):
             list(build().iter_rows())
     assert RunJournal(ref.directory).execution_commits('action-1') == commits
 
@@ -261,7 +262,7 @@ def test_typed_join_output_bound_falls_back_on_the_same_finite_inputs(tmp_path, 
 
     monkeypatch.setattr(pacsv, 'open_csv', opening)
     monkeypatch.setattr(typed_join, 'typed_join_positions', constrained)
-    with RunContext.start(tmp_path/'run', limits={'memory_bytes':1<<30}), data.local_execution(
+    with RunContext.start(tmp_path/'run', limits={'memory_bytes':1<<30}), _local_execution(
             workers=1, partitions=1, worker_mode='thread', memory_bytes=1<<30):
         left = csv_table(tmp_path/'left.csv', ['k'], [('left'+str(i),) for i in range(300)])
         right = csv_table(tmp_path/'right.csv', ['k'], [('right'+str(i),) for i in range(300)])
@@ -280,7 +281,7 @@ def test_typed_join_failure_is_not_retried_through_a_second_algorithm(tmp_path, 
     monkeypatch.setattr(typed_join, 'typed_join_positions', failing)
     monkeypatch.setattr(join_spool, 'join_pairs', lambda *a, **k: pytest.fail('typed matching failure retried'))
     with pytest.raises(DataflowError, match='injected typed matching failure'):
-        with RunContext.start(tmp_path/'run', limits={'memory_bytes':1<<30}) as run, data.local_execution(
+        with RunContext.start(tmp_path/'run', limits={'memory_bytes':1<<30}) as run, _local_execution(
                 workers=1, partitions=1, worker_mode='thread', memory_bytes=1<<30):
             left = csv_table(tmp_path/'left.csv', ['k'], [('x',)])
             right = csv_table(tmp_path/'right.csv', ['k'], [('x',)])

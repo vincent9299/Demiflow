@@ -1,4 +1,5 @@
 """Frozen control provenance composes with block metadata without public coercion."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import replace
 from types import MappingProxyType
 import hashlib
@@ -76,7 +77,7 @@ def test_actual_task_block_batch_sink_and_same_run_recovery(tmp_path):
     class Interrupted(Exception):
         pass
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path / 'run') as run, data.local_execution(batch_rows=3):
+        with RunContext.start(tmp_path / 'run') as run, _local_execution(batch_rows=3):
             ref = run.ref
             build().write_lance(str(output), schema=schema, mode='create')
             commits = run.journal.execution_commits('action-1')
@@ -85,7 +86,7 @@ def test_actual_task_block_batch_sink_and_same_run_recovery(tmp_path):
     before_events = events(path)
     assert sorted(event['row'] for event in before_events if event['event'] == 'before') == list(range(7))
     assert sorted(event['row'] for event in before_events if event['event'] == 'after') == list(range(7))
-    with RunContext.resume(ref) as run, data.local_execution(batch_rows=3):
+    with RunContext.resume(ref) as run, _local_execution(batch_rows=3):
         build().write_lance(str(output), schema=schema, mode='create')
         assert run.journal.execution_commits('action-1') == commits
     assert events(path) == before_events

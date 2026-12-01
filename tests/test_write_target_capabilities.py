@@ -1,4 +1,5 @@
 """Passive target admission through the original whole-write driver."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -97,7 +98,7 @@ def test_existing_whole_writes_preserve_file_and_lance_publication(tmp_path):
     target = str(tmp_path / 'output.lance')
     output = tmp_path / 'output.json'
     schema = pa.schema([('id', pa.int64())])
-    with data.local_execution(workers=1, worker_mode='thread', temp_directory=str(tmp_path)):
+    with _local_execution(workers=1, worker_mode='thread', temp_directory=str(tmp_path)):
         one = data.from_items([{'id': 1}])
         two = data.from_items([{'id': 2}])
         created = one.write_lance(target, mode='create', schema=schema, return_receipt=True)
@@ -131,13 +132,13 @@ def test_merge_without_original_marker_is_unknown_and_never_reissued(tmp_path, m
 
     monkeypatch.setattr(LanceSink, 'commit', drop_receipt)
     with pytest.raises(UnresolvedCommit) as first:
-        with RunContext.start(tmp_path / 'run') as run, data.local_execution(
+        with RunContext.start(tmp_path / 'run') as run, _local_execution(
                 workers=1, worker_mode='thread', temp_directory=str(tmp_path)):
             reference = run.ref
             execute()
     assert first.value.code == 'UNKNOWN_EFFECT'
     with pytest.raises(UnresolvedCommit) as second:
-        with RunContext.resume(reference) as run, data.local_execution(
+        with RunContext.resume(reference) as run, _local_execution(
                 workers=1, worker_mode='thread', temp_directory=str(tmp_path)):
             execute()
     assert second.value.code == 'UNKNOWN_EFFECT'

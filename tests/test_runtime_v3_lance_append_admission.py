@@ -1,4 +1,5 @@
 """Append mismatches fail before native preparation or publication."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import lance
 import pyarrow as pa
 import pytest
@@ -20,7 +21,7 @@ def test_native_append_schema_refused_before_staging_and_publication(tmp_path, m
         raise AssertionError('fragment allocation before append schema admission')
     monkeypatch.setattr(lance.fragment.LanceFragment, 'create', forbidden)
     with pytest.raises(InvalidLanceRequest):
-        with RunContext.start(tmp_path/'run', limits=LIMITS) as run, data.local_execution():
+        with RunContext.start(tmp_path/'run', limits=LIMITS) as run, _local_execution():
             data.from_items([{'id':'wrong'}]).write_lance(target, mode='append',
                 schema=pa.schema([('id',pa.string())]) if explicit else None)
     assert not calls
@@ -36,7 +37,7 @@ def test_append_keeps_existing_explicit_schema_cast(tmp_path):
     schema = pa.schema([('id',pa.int64())])
     lance.write_dataset(pa.table({'id':[1]}, schema=schema), target)
     source = pa.table({'id':pa.array([2], type=pa.int32())})
-    with RunContext.start(tmp_path/'run', limits=LIMITS) as run, data.local_execution():
+    with RunContext.start(tmp_path/'run', limits=LIMITS) as run, _local_execution():
         data.from_arrow(source).write_lance(target, mode='append', expected_version=1, schema=schema)
         assert run.journal.execution_commits('action-1')[-1]['status']=='acked'
     assert lance.dataset(target).version==2

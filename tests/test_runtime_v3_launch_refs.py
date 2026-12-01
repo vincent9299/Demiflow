@@ -1,4 +1,5 @@
 """Original bounded store/GC owns thin worker launch references."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import asdict, replace
 from types import SimpleNamespace as NS
 import json
@@ -149,12 +150,12 @@ def test_real_process_assignment_and_restore_launch_stay_below_original_64k(tmp_
         return data.from_items([{'i': i} for i in range(6)]).map(lambda row: row)
     with pytest.raises(Interrupted):
         with RunContext.start(tmp_path/'run', limits={'checkpoint_rows':2,
-                'checkpoint_interval_ms':60000}) as run, data.local_execution(workers=2, worker_mode='process'):
+                'checkpoint_interval_ms':60000}) as run, _local_execution(workers=2, worker_mode='process'):
             reference = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowCheckpointCoordinator, 'commit', interrupt)
                 pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
-    with RunContext.resume(reference) as run, data.local_execution(workers=2, worker_mode='process'):
+    with RunContext.resume(reference) as run, _local_execution(workers=2, worker_mode='process'):
         assert pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'i': i} for i in range(6)]
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
     assert observed and restores

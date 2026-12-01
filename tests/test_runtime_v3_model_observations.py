@@ -1,4 +1,5 @@
 """Embedding telemetry is real actor work, never reconstructed billing."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -52,7 +53,7 @@ def test_real_final_metrics_and_original_history_audit_reach_on_drain(tmp_path, 
     observed = []
     path = tmp_path/'calls.sqlite'
     for reused in (0, 4):
-        with data.local_execution(workers=4):
+        with _local_execution(workers=4):
             stats = data.from_items([{'text': str(i)} for i in range(4)]).map_embeddings(
                 model=server['model'], inputs={'text': 'text'}, batch_size=1, concurrency=2,
                 options={'sqlite_journal': {'path': str(path)}, 'profile_path': str(tmp_path/'profile.json')}).run_stream(
@@ -77,7 +78,7 @@ def test_prompt_summary_has_no_invented_embedding_fields():
 
 
 def test_real_prompt_and_embedding_keep_both_observed_models(server, prompt_server):
-    with data.local_execution(workers=4):
+    with _local_execution(workers=4):
         flow = prompt(data.from_items([{'item': i, 'text': str(i)} for i in range(2)]), concurrency=2)
         stats = flow.map_embeddings(model=server['model'], inputs={'text': 'text'},
                                     batch_size=1, concurrency=2).run_stream()
@@ -134,7 +135,7 @@ def test_real_routed_prompts_keep_named_child_call_metrics(prompt_server):
     routes = {name: {'config': parse_prompt_pack(PACK.replace('mock-model', name)), 'concurrency': 1}
               for name in ('a', 'b')}
     routes['a']['request_policy'] = {'initial_concurrency': 1, 'max_concurrency': 1}
-    with data.local_execution(workers=4):
+    with _local_execution(workers=4):
         stats = data.from_items([{'item': i, 'route': name} for i, name in enumerate(('a', 'a', 'b'))]).map_prompt(
             'enrich', config=config, inputs={'payload': 'item'}, output='answer',
             routes=routes, route='route', concurrency=2).run_stream()

@@ -1,4 +1,5 @@
 """Evidence rules, not claims that the corresponding business scenarios passed."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from types import SimpleNamespace
 
 import pytest
@@ -89,7 +90,7 @@ def test_stream_facade_alias_is_observed_even_when_imported_before_recorder(tmp_
     from demiflow.execution.action_driver import stream as dataflow_stream
     from demiflow.execution.pipeline.run_context import RunContext
     for attempt in range(2):
-        with RunContext.start(tmp_path/str(attempt)),data.local_execution():
+        with RunContext.start(tmp_path/str(attempt)),_local_execution():
             with support._ExecuteActionRecorder() as recorder:
                 data.from_items([{'i':attempt}]).map_batches(lambda rows:rows,batch_size=1, batch_format='rows').run()
             assert len(recorder.calls)==1

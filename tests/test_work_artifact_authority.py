@@ -1,4 +1,5 @@
 """Work-scoped artifact operations use the original Worker and SQLite authority."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import asdict, replace
 
 import pytest
@@ -141,7 +142,7 @@ def test_authentic_worker_loading_admits_only_original_kernel_scratch(tmp_path, 
 
     monkeypatch.setenv('DEMIFLOW_RESOURCE_ROOT', str(tmp_path / 'capacity'))
     monkeypatch.setattr(runtime, 'load_worker_programs', load)
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution(worker_mode='thread', workers=1):
+    with RunContext.start(tmp_path / 'run') as run, _local_execution(worker_mode='thread', workers=1):
         assert data.range(1).map(lambda row: row).take_all(max_rows=1, max_bytes=65536) == [{'id': 0}]
         assert seen
         with run.journal._connection() as db:
@@ -203,7 +204,7 @@ def test_real_worker_wait_release_only_cleans_its_original_material(tmp_path, mo
     monkeypatch.setattr(DriverJournalService, 'register_worker', register)
     monkeypatch.setattr(WorkerGraphRunner, '_push_node', push)
     with (pytest.raises(DataflowError, match='original material cleanup probe ended'),
-          RunContext.start(tmp_path / 'run') as run, data.local_execution(worker_mode='thread', workers=1)):
+          RunContext.start(tmp_path / 'run') as run, _local_execution(worker_mode='thread', workers=1)):
         data.range(1).map(lambda row: row).take_all(max_rows=1, max_bytes=65536)
     assert len(done) == 1
     owners, _ = run.journal.artifact_owners(done[0], limit=10)
@@ -241,7 +242,7 @@ def test_binding_revision_change_between_worker_auth_and_sql_leaves_no_reservati
     monkeypatch.setattr(DriverJournalService, 'artifact', change_phase)
     monkeypatch.setattr(WorkerGraphRunner, '_push_node', push)
     with (pytest.raises(DataflowError, match='binding changed before the transaction'),
-          RunContext.start(tmp_path / 'run') as run, data.local_execution(worker_mode='thread', workers=1)):
+          RunContext.start(tmp_path / 'run') as run, _local_execution(worker_mode='thread', workers=1)):
         data.range(1).map(lambda row: row).take_all(max_rows=1, max_bytes=65536)
     with run.journal._connection() as db:
         assert db.execute('SELECT 1 FROM runtime_dataflow_staging WHERE reservation_id=?',

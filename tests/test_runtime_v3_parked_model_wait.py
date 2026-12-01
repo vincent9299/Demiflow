@@ -1,4 +1,5 @@
 """Parking drains live model requests without spending cut-coordination time."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from types import SimpleNamespace as NS
 
 import pytest
@@ -74,7 +75,7 @@ def test_serial_native_model_completes_under_smaller_checkpoint_budget(tmp_path,
     with RunContext.start(tmp_path/'run', limits={
         'memory_bytes': 80*1024**2, 'max_state_bytes': 1024**2, 'max_row_bytes': 16*1024**2,
         'max_batch_bytes': 32*1024**2, 'checkpoint_timeout_s': 2,
-        'checkpoint_interval_ms': 100, 'timeout_s': 60}), data.local_execution(worker_mode='thread'):
+        'checkpoint_interval_ms': 100, 'timeout_s': 60}), _local_execution(worker_mode='thread'):
         rows = data.from_items([{'task': 'one', 'images': []}]).map_prompt(
             'author', config=pack, inputs=['task', 'images'], output='answer',
             max_requests=1, options=options, concurrency=1, queue_depth=1).map_prompt(

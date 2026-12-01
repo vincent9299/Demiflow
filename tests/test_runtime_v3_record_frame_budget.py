@@ -1,3 +1,4 @@
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow.execution.contracts import record_codec
 from demiflow.execution.storage.streams import read_document
 """Payload limits do not charge provenance and JSON escaping as business data."""
@@ -33,7 +34,7 @@ def test_real_small_budget_typed_rows_keep_payload_bound(tmp_path):
               'max_batch_bytes': 8192, 'max_state_bytes': 32768,
               'checkpoint_rows': 1, 'checkpoint_interval_ms': 60000}
     with RunContext.start(tmp_path / 'run', limits=limits) as run:
-        with data.local_execution(workers=2):
+        with _local_execution(workers=2):
             actual = data.from_items(rows).map(lambda row: row).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert actual == rows
         assert all(isinstance(row['value'], tuple) and math.copysign(1, row['value'][2]) == -1 for row in actual)
@@ -119,13 +120,13 @@ def test_real_nonfinal_ack_resume_and_stored_handle_keep_wide_typed_rows(tmp_pat
             raise Interrupted('real acknowledged prefix')
         return image
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path/'run', limits=limits) as run, data.local_execution(workers=2):
+        with RunContext.start(tmp_path/'run', limits=limits) as run, _local_execution(workers=2):
             reference = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowCheckpointCoordinator, 'commit', stop)
                 flow().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(prefixes) == 1 and 0 < prefixes[0] < len(rows)
-    with RunContext.resume(reference) as run, data.local_execution(workers=2):
+    with RunContext.resume(reference) as run, _local_execution(workers=2):
         before = run.journal.execution_commits('action-1')
         assert before and all(c['status']=='acked' for c in before)
         assert not StateArtifacts(run).read(before[-1]['prepared']['state']['dataflow-cut-v3'])['cut']['final']
@@ -133,7 +134,7 @@ def test_real_nonfinal_ack_resume_and_stored_handle_keep_wide_typed_rows(tmp_pat
         after = run.journal.execution_commits('action-1')
         assert after[:len(before)] == before
         assert StateArtifacts(run).read(after[-1]['prepared']['state']['dataflow-cut-v3'])['cut']['final']
-    with RunContext.start(tmp_path/'stored', limits=limits), data.local_execution(workers=2):
+    with RunContext.start(tmp_path/'stored', limits=limits), _local_execution(workers=2):
         saved = data.from_items(rows).materialize()
         try: assert saved.take_all(max_rows=1_000_000, max_bytes=1024**3) == rows
         finally: saved.release()
@@ -161,7 +162,7 @@ def test_real_near_row_limit_scalar_uses_bounded_old_frame(tmp_path):
     encoded = _encode_payload(row, max_bytes=4096)
     assert 4000 <= len(encoded) <= 4096
     with RunContext.start(tmp_path/'run', limits={'memory_bytes':1024*1024,
-            'max_row_bytes':4096,'max_batch_bytes':8192,'max_state_bytes':32768}), data.local_execution(workers=2):
+            'max_row_bytes':4096,'max_batch_bytes':8192,'max_state_bytes':32768}), _local_execution(workers=2):
         assert data.from_items([row]).size_bytes() == len(encoded)
 
 

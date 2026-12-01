@@ -1,4 +1,5 @@
 """Public native budgets constrain the unified path and survive recovery."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 
 from demiflow.execution.action_driver import services as action_services
 import json
@@ -79,7 +80,7 @@ def test_public_native_limits_constrain_real_lance_input_join_and_sink(tmp_path,
                   max_scratch_bytes=64*1024**2, batch_rows=1, timeout_s=45,
                   admission_timeout_s=10, threads=1, partitions=1)
     output = tmp_path/'result.lance'
-    with RunContext.start(tmp_path/'run') as run, data.local_execution(workers=2, native_resources=limits):
+    with RunContext.start(tmp_path/'run') as run, _local_execution(workers=2, native_resources=limits):
         data.read_lance(str(source)).join(data.from_items([{'n': i, 'v': i+1} for i in range(4)]),
                                          on='n').write_lance(str(output), mode='create')
         assert all(c['status'] == 'acked' for c in run.journal.execution_commits('action-1'))
@@ -98,7 +99,7 @@ def test_public_native_limits_constrain_real_lance_input_join_and_sink(tmp_path,
 def test_public_native_row_cap_rejects_before_lance_publication(tmp_path):
     output = tmp_path/'reject.lance'
     with pytest.raises((DataflowError, ValueError), match='[Rr]ow|row|payload'):
-        with RunContext.start(tmp_path/'run'), data.local_execution(native_resources={'max_row_bytes': 512}):
+        with RunContext.start(tmp_path/'run'), _local_execution(native_resources={'max_row_bytes': 512}):
             data.from_items([{'n': 'x'*2048}]).write_lance(str(output), mode='create')
     assert not (output/'_versions').exists()
 
@@ -107,7 +108,7 @@ def test_public_native_rss_cap_rejects_before_any_worker_launch(tmp_path, monkey
     launches = []
     monkeypatch.setattr(DataflowExecution, '_prepare_launch', lambda *args: launches.append(args))
     with pytest.raises(DataflowError, match='RSS'):
-        with RunContext.start(tmp_path/'run'), data.local_execution(native_resources={'max_rss_bytes': 1}):
+        with RunContext.start(tmp_path/'run'), _local_execution(native_resources={'max_rss_bytes': 1}):
             data.from_items([{'n': 1}]).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert not launches
 
@@ -137,7 +138,7 @@ def test_resume_retains_native_ceilings_and_original_plan_when_option_omitted(tm
         sealed.append(execution._physical)
         raise Interrupted()
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path/'run') as run, data.local_execution(workers=2,
+        with RunContext.start(tmp_path/'run') as run, _local_execution(workers=2,
                 native_resources={'memory_bytes': 4*1024**2, 'batch_rows': 1}):
             ref = run.ref
             with monkeypatch.context() as patch:
@@ -152,7 +153,7 @@ def test_resume_retains_native_ceilings_and_original_plan_when_option_omitted(tm
         assert execution.services.policy.native_limits['memory_bytes'] == 4*1024**2
         observed.append(execution._bounds)
         return original(execution, lease, stage)
-    with RunContext.resume(ref), data.local_execution(workers=2):
+    with RunContext.resume(ref), _local_execution(workers=2):
         with monkeypatch.context() as patch:
             patch.setattr(DataflowExecution, '_prepare_launch', launch)
             assert _mapped().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': i+1} for i in range(8)]
@@ -168,7 +169,7 @@ def test_public_native_admission_deadline_bounds_real_scheduler_retry(tmp_path, 
         raise DataflowError('CAPACITY_PENDING', 'fixture capacity unavailable', retryable=True)
     monkeypatch.setattr(DataflowScheduler, 'place', pending)
     with pytest.raises(DataflowError, match='admission deadline'):
-        with RunContext.start(tmp_path/'run'), data.local_execution(
+        with RunContext.start(tmp_path/'run'), _local_execution(
                 native_resources={'admission_timeout_s': .03}):
             data.from_items([{'n':1}]).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(retries) > 1
@@ -183,7 +184,7 @@ def test_public_native_execution_deadline_does_not_publish_result(tmp_path, monk
         return original(execution)
     monkeypatch.setattr(DataflowExecution, 'start', start)
     with pytest.raises(DataflowError, match='admitted execution timeout'):
-        with RunContext.start(tmp_path/'run') as run, data.local_execution(
+        with RunContext.start(tmp_path/'run') as run, _local_execution(
                 native_resources={'timeout_s': .02}):
             try:
                 data.from_items([{'n':1}]).take_all(max_rows=1_000_000, max_bytes=1024**3)

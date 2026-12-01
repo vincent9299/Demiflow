@@ -1,4 +1,5 @@
 """Consumption notifications follow successful delivery and explicit close."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -31,7 +32,7 @@ def test_real_delivery_marks_checked_action_complete(tmp_path, monkeypatch, kind
         return consumed(action, rows=rows)
     monkeypatch.setattr(checked, 'action', require_complete)
     monkeypatch.setattr(checked.CheckedAction, 'consumed', record)
-    with RunContext.start(tmp_path/'run') as run, data.local_execution(worker_mode='thread'):
+    with RunContext.start(tmp_path/'run') as run, _local_execution(worker_mode='thread'):
         source = data.range(7)
         if kind == 'take':
             assert source.take(2) == [{'id': 0}, {'id': 1}]

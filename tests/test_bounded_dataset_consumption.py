@@ -1,4 +1,5 @@
 """D09 through the public Dataset API, original runtime, and run journal."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import sys
 
 import pyarrow as pa
@@ -15,7 +16,7 @@ def test_take_supports_original_batch_formats_and_never_starts_zero_limit_source
     def fail_if_called(row):
         raise AssertionError('zero-row preview ran an upstream UDF')
 
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution(
+    with RunContext.start(tmp_path / 'run') as run, _local_execution(
             workers=1, worker_mode='thread', temp_directory=str(tmp_path)):
         source = data.range(7)
         assert source.map(fail_if_called).take(0, format='pyarrow').num_rows == 0
@@ -33,7 +34,7 @@ def test_take_supports_original_batch_formats_and_never_starts_zero_limit_source
 
 
 def test_complete_limit_requires_eoi_and_byte_limit_applies_to_real_result(tmp_path):
-    with RunContext.start(tmp_path / 'exact') as run, data.local_execution(
+    with RunContext.start(tmp_path / 'exact') as run, _local_execution(
             workers=1, worker_mode='thread', temp_directory=str(tmp_path)):
         source = data.range(3).map(lambda row: row)
         assert source.take_all(max_rows=3, max_bytes=65536) == [{'id': 0}, {'id': 1}, {'id': 2}]
@@ -44,7 +45,7 @@ def test_complete_limit_requires_eoi_and_byte_limit_applies_to_real_result(tmp_p
         assert data.range(0).take_all(max_rows=0, max_bytes=sys.getsizeof([])) == []
 
     with pytest.raises(ValueError, match='take_all limit of 2 rows'), RunContext.start(
-            tmp_path / 'row-overflow') as run, data.local_execution(
+            tmp_path / 'row-overflow') as run, _local_execution(
                 workers=1, worker_mode='thread', temp_directory=str(tmp_path)):
         try:
             data.range(3).map(lambda row: row).take_all(max_rows=2, max_bytes=65536)
@@ -53,7 +54,7 @@ def test_complete_limit_requires_eoi_and_byte_limit_applies_to_real_result(tmp_p
 
     for name, count, maximum in [('empty', 0, sys.getsizeof([]) - 1), ('nonempty', 1, 1024)]:
         with pytest.raises(DataflowError, match='bounded terminal window'), RunContext.start(
-                tmp_path / name), data.local_execution(
+                tmp_path / name), _local_execution(
                     workers=1, worker_mode='thread', temp_directory=str(tmp_path)):
             data.range(count).map(lambda row: {'payload': b'a' * 8192}).take_all(
                 max_rows=count, max_bytes=maximum)
@@ -61,7 +62,7 @@ def test_complete_limit_requires_eoi_and_byte_limit_applies_to_real_result(tmp_p
 
 def test_run_output_row_limit_is_stricter_than_the_user_limit(tmp_path):
     with pytest.raises(DataflowError, match='output row budget|disk/row budget') as failure, RunContext.start(
-            tmp_path / 'run-cap', limits={'max_output_rows': 2}), data.local_execution(
+            tmp_path / 'run-cap', limits={'max_output_rows': 2}), _local_execution(
                 workers=1, worker_mode='thread', temp_directory=str(tmp_path)):
         data.range(3).take_all(max_rows=4, max_bytes=65536)
     assert failure.value.code == 'BUDGET_EXCEEDED'
@@ -75,7 +76,7 @@ def test_formatted_projection_failure_never_returns_a_public_success(tmp_path, m
 
     monkeypatch.setattr(terminals, '_convert_batch', fail_conversion)
     with pytest.raises(ArithmeticError, match='injected projection error'), RunContext.start(
-            tmp_path / 'convert') as run, data.local_execution(
+            tmp_path / 'convert') as run, _local_execution(
                 workers=1, worker_mode='thread', temp_directory=str(tmp_path)):
         try:
             data.range(2).take(2, format='pyarrow')
@@ -85,7 +86,7 @@ def test_formatted_projection_failure_never_returns_a_public_success(tmp_path, m
 
 
 def test_public_arguments_reject_before_binding_an_action(tmp_path):
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution(
+    with RunContext.start(tmp_path / 'run') as run, _local_execution(
             workers=1, worker_mode='thread', temp_directory=str(tmp_path)):
         rows = data.range(1)
         for value in (True, 1.25, -1, "2"):
@@ -132,6 +133,6 @@ def test_retired_unconfirmed_consumption_is_rejected_before_driver(tmp_path, mon
 
     monkeypatch.setattr(dataflow, 'make_driver_services', fail_if_activated)
     with pytest.raises(RecoveryContractError, match='start a new run'), RunContext.resume(
-            run_ref) as run, data.local_execution(
+            run_ref) as run, _local_execution(
                 workers=1, worker_mode='thread', temp_directory=str(tmp_path)):
         data.range(1).take_all(max_rows=1, max_bytes=65536)

@@ -1,4 +1,5 @@
 """Checkpoint row policy counts a logical frontier, independently of graph depth."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from types import SimpleNamespace as NS
 from collections import deque
 import time
@@ -229,14 +230,14 @@ def test_finite_join_after_source_eoi_naturally_checkpoints_and_resumes(tmp_path
         patch.setattr(DataflowCheckpointCoordinator, 'commit', committed)
         with pytest.raises(Interrupted, match='naturally triggered finite output ACK'):
             with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 64,
-                    'checkpoint_interval_ms': 60000, 'timeout_s': 60}) as run, data.local_execution(workers=4):
+                    'checkpoint_interval_ms': 60000, 'timeout_s': 60}) as run, _local_execution(workers=4):
                 run_ref = run.ref
                 pipeline().count()
     assert 0 < boundary['emitted'] < 1000
     # The two finite-source handoffs may have real ACKs. They are below the
     # unchanged row threshold and cannot be the cause of this output-driven cut.
     assert observed and any(item['acks'] < 64 and item['source_eoi'] for item in observed)
-    with RunContext.resume(run_ref) as run, data.local_execution(workers=4):
+    with RunContext.resume(run_ref) as run, _local_execution(workers=4):
         assert pipeline().count() == 1000
         assert any(fact['commit_id'] == boundary['commit_id'] and fact['status'] == 'acked'
                    for fact in run.journal.execution_commits('action-1'))

@@ -7,6 +7,7 @@ inventory and scenario mapping are retained in the external W17 evidence pack.
 HTTP/search/fetch composition is exercised by runtime_v3_operator_business_scenarios.
 D13 retires default node reports; original sealed plans and ACKs prove execution.
 """
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from _forge_project_fixtures import declare_existing_flow
 import importlib
 import importlib.util
@@ -330,7 +331,7 @@ def _chain_recovery(fixture, *, fault):
                 .map(hook, concurrency=1))
 
     def execute():
-        with data.local_execution(workers=1, worker_mode='process', partitions=1):
+        with _local_execution(workers=1, worker_mode='process', partitions=1):
             return pipeline().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
 
     run_dir = root / 'run'
@@ -639,7 +640,7 @@ def test_explicit_merge_rejects_duplicate_or_null_keys_before_commit(tmp_path,ke
         mode='merge',on=('id',),expected_version=1)
     rows=[{'id':key,'added':'changed'} for key in keys]
     with pytest.raises((InvalidLanceRequest,DataflowError),match='[Dd]uplicate|unique|null'),RunContext.start(
-            tmp_path/'run',limits={'memory_bytes':1024**3,'max_scratch_bytes':64*1024**2}),data.local_execution(
+            tmp_path/'run',limits={'memory_bytes':1024**3,'max_scratch_bytes':64*1024**2}),_local_execution(
                 workers=2,worker_mode='thread',memory_bytes=1024**3):
         data.from_arrow(pa.Table.from_pylist(rows,schema=spec.schema)).write(spec,mode='merge').run()
     assert lance.dataset(str(uri)).version==1

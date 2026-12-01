@@ -1,4 +1,5 @@
 """Real ACKed output replays through original read credit before data decoding."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from functools import partial
 from demiflow.execution.hosts.endpoints import batch_business_commands
 from demiflow.execution.contracts import record_codec
@@ -37,7 +38,7 @@ def test_final_ack_replay_admits_each_window_and_preserves_result(tmp_path, monk
     source.write_text(''.join(json.dumps(row) + '\n' for row in rows))
     limits = {'timeout_s': 30, 'max_row_bytes': 16 * 1024, 'max_batch_bytes': 32 * 1024}
     with pytest.raises(InterruptedAfterAction):
-        with RunContext.start(tmp_path / 'run', limits=limits) as run, data.local_execution(memory_bytes=256*1024):
+        with RunContext.start(tmp_path / 'run', limits=limits) as run, _local_execution(memory_bytes=256*1024):
             ref = run.ref
             assert data.read_json(str(source)).take_all(max_rows=1_000_000, max_bytes=1024**3) == rows
             previous = run.journal.execution_commits('action-1')
@@ -63,7 +64,7 @@ def test_final_ack_replay_admits_each_window_and_preserves_result(tmp_path, monk
         patch.setattr(TerminalSubscription, 'read_admitted', observe_read)
         patch.setattr(dataflow.DataflowExecution, '_launch_phase', forbidden_launch)
         def replay():
-            with RunContext.resume(ref) as run, data.local_execution(workers=1,
+            with RunContext.resume(ref) as run, _local_execution(workers=1,
                     memory_bytes=(96 if limited else 256)*1024):
                 result = data.read_json(str(source)).take_all(max_rows=1_000_000, max_bytes=1024**3)
                 assert result == rows
@@ -89,7 +90,7 @@ def test_final_ack_replay_admits_each_window_and_preserves_result(tmp_path, monk
 def test_shared_source_respects_total_limit(tmp_path,limit,overflow):
     from collections import Counter
     def work():
-        with RunContext.start(tmp_path/'run',limits={'timeout_s':30,'max_output_rows':4}) as run,data.local_execution(workers=4) as scope:
+        with RunContext.start(tmp_path/'run',limits={'timeout_s':30,'max_output_rows':4}) as run,_local_execution(workers=4) as scope:
             source=data.from_items([{'i':0},{'i':1}])
             result=source.map(lambda r:{**r,'side':'a'}).union(source.map(lambda r:{**r,'side':'b'})).take_all(max_rows=limit, max_bytes=1024**3)
             assert Counter((r['i'],r['side']) for r in result)==Counter((i,s) for i in (0,1) for s in ('a','b'))
@@ -114,14 +115,14 @@ def test_checkpoint_prefix_counts_toward_limit(tmp_path,monkeypatch,count,overfl
         return original(ex,image)
     rows=[{'i':i} for i in range(count)]
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path/'run',limits=limits) as run,data.local_execution():
+        with RunContext.start(tmp_path/'run',limits=limits) as run,_local_execution():
             ref=run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution,'_retire_phase',stop)
                 data.from_items(rows).take_all(max_rows=4, max_bytes=1024**3)
     assert prefix and prefix[0]==2
     def resume():
-        with RunContext.resume(ref) as run,data.local_execution():
+        with RunContext.resume(ref) as run,_local_execution():
             old=run.journal.execution_commits('action-1')
             result=data.from_items(rows).take_all(max_rows=4, max_bytes=1024**3)
             assert result==rows
@@ -147,7 +148,7 @@ def test_original_published_blocks_probe_limit_without_decoding_payload(tmp_path
         return original(execution, image)
     with monkeypatch.context() as patch:
         patch.setattr(dataflow.DataflowExecution, '_set_result', remember)
-        with RunContext.start(tmp_path/'run', limits={'timeout_s':30}) as run, data.local_execution():
+        with RunContext.start(tmp_path/'run', limits={'timeout_s':30}) as run, _local_execution():
             rows = [{'i':i,'typed':(b'\xff', -0.0, None)} for i in range(3)]
             assert data.from_items(rows).repartition(2).take_all(max_rows=1_000_000, max_bytes=1024**3) == rows
             before = run.journal.execution_commits('action-1')
@@ -183,7 +184,7 @@ def test_streaming_does_not_accumulate_the_entire_action_budget(tmp_path, mode):
     source = tmp_path/'stream.jsonl'
     source.write_text(''.join(json.dumps({'i':i,'payload':'x'*6000})+'\n' for i in range(64)))
     limits={'timeout_s':30,'max_row_bytes':8*1024,'max_batch_bytes':32*1024}
-    with RunContext.start(tmp_path/'run',limits=limits), data.local_execution(workers=2,memory_bytes=192*1024):
+    with RunContext.start(tmp_path/'run',limits=limits), _local_execution(workers=2,memory_bytes=192*1024):
         ds=data.read_json(str(source))
         if mode=='rows':
             count=0

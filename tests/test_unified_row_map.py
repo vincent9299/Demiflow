@@ -1,3 +1,4 @@
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import asyncio
 import os
 
@@ -14,7 +15,7 @@ def test_async_map_uses_the_normal_process_kernel_and_preserves_one_row(tmp_path
         await asyncio.sleep(0)
         return {'value': row['id'] + 1, 'pid': os.getpid()}
 
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution(workers=1, worker_mode='process'):
+    with RunContext.start(tmp_path / 'run') as run, _local_execution(workers=1, worker_mode='process'):
         rows = data.range(5).map(transform, concurrency=2).take_all(max_rows=5, max_bytes=256 << 10)
         graph = load_sealed_plan(run.directory, 'action-1')['graph']
         kernels = [node.kernel for node in graph.nodes if node.kind == 'transform']
@@ -29,7 +30,7 @@ def test_async_bound_map_returns_complete_row_or_explicit_projection():
         await asyncio.sleep(0)
         return {'calculated': value + 1}
 
-    with data.local_execution(workers=1, worker_mode='process'):
+    with _local_execution(workers=1, worker_mode='process'):
         rows = data.range(3)
         assert rows.map(transform, inputs={'value': 'id'}).take(3) == [
             {'calculated': 1}, {'calculated': 2}, {'calculated': 3},
@@ -42,7 +43,7 @@ def test_async_bound_map_returns_complete_row_or_explicit_projection():
 @pytest.mark.parametrize('result', [None, [{'id': 1}]])
 def test_map_rejects_empty_or_expanding_values_even_with_stream_options(result):
     with pytest.raises(DataflowError, match='map callable must return a mapping row'), (
-        data.local_execution(workers=1, worker_mode='thread')
+        _local_execution(workers=1, worker_mode='thread')
     ):
         data.range(1).map(lambda row: result, concurrency=1).take(1)
 

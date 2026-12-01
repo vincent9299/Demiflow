@@ -1,4 +1,5 @@
 """Document import/index/history integrity through the ordinary write contract."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import asyncio
 from dataclasses import replace
 from pathlib import Path
@@ -17,7 +18,7 @@ URL='https://source.example/page'
 
 @pytest.fixture(autouse=True)
 def execution(tmp_path):
-    with RunContext.start(tmp_path/'run', limits=LIMITS), data.local_execution(workers=4, worker_mode='thread'):
+    with RunContext.start(tmp_path/'run', limits=LIMITS), _local_execution(workers=4, worker_mode='thread'):
         yield
 
 

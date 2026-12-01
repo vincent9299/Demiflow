@@ -1,4 +1,5 @@
 """Real process loss through the checked stream and its native effect journal."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import importlib.util
 import json
 import os
@@ -44,7 +45,7 @@ def execute(root):
     directory = root / 'runtime'
     prior = RunJournal(directory).recovery_identity()
     scope = RunContext.resume(RunRef(str(directory), prior['run_id'])) if prior else RunContext.start(directory, limits={'memory_bytes': 1024**3})
-    with scope, data.local_execution(worker_mode='thread', memory_bytes=512*1024**2) as session:
+    with scope, _local_execution(worker_mode='thread', memory_bytes=512*1024**2) as session:
         session._executor.resource_root = root
         with checked.bind_context():
             flow.run(source=str(root/'input.lance'), target=str(root/'out.lance'))

@@ -1,4 +1,5 @@
 """Document targets use the public WriteOp and ordinary map contract."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from pathlib import Path
 import sqlite3
 
@@ -41,7 +42,7 @@ def test_actual_fixed_batches_tail_selection_and_original_rows(tmp_path, monkeyp
         return original(self, command, body, ref)
     monkeypatch.setattr(GraphWriteBatches, 'request', observed)
     target = declaration(tmp_path)
-    with RunContext.start(tmp_path/'run', limits=LIMITS), data.local_execution(workers=4, worker_mode='thread', batch_rows=1):
+    with RunContext.start(tmp_path/'run', limits=LIMITS), _local_execution(workers=4, worker_mode='thread', batch_rows=1):
         result = pipeline(target, predicate=even).take_all(max_rows=5, max_bytes=65536)
     assert seen == [(2, [0]), (2, [0]), (1, [0])]  # Runtime batch_rows=1 did not regroup the business batch.
     assert [row['id'] for row in result] == list(range(5))
@@ -82,7 +83,7 @@ def test_public_write_cold_resume_preserves_original_receipts_and_zero_extra_pub
     monkeypatch.setattr(document_index, 'publish_prepared', observed)
     target = declaration(tmp_path)
     with pytest.raises(RuntimeError, match='later graph action'):
-        with RunContext.start(tmp_path/'run', limits=LIMITS) as run, data.local_execution(workers=4, worker_mode=worker_mode, batch_rows=1):
+        with RunContext.start(tmp_path/'run', limits=LIMITS) as run, _local_execution(workers=4, worker_mode=worker_mode, batch_rows=1):
             reference = run.ref
             before = pipeline(target).take_all(max_rows=5, max_bytes=256*1024)
             raise RuntimeError('later graph action')
@@ -90,7 +91,7 @@ def test_public_write_cold_resume_preserves_original_receipts_and_zero_extra_pub
     # frame. This explicit result window is distinct from the 256 MiB run grant.
     assert len(calls) == 3
     assert [row['receipt_ref']['index'] for row in before] == [0, 1, 0, 1, 0]
-    with RunContext.resume(reference), data.local_execution(workers=4, worker_mode=worker_mode, batch_rows=1):
+    with RunContext.resume(reference), _local_execution(workers=4, worker_mode=worker_mode, batch_rows=1):
         after = pipeline(target).take_all(max_rows=5, max_bytes=256*1024)
     assert after == before and len(calls) == 3
     with sqlite3.connect(target.library.index_path) as db:
@@ -104,7 +105,7 @@ def never(row):
 @pytest.mark.parametrize('rows,predicate', [(0, None), (5, never)])
 def test_empty_and_unselected_pipeline_does_not_manufacture_business_success(tmp_path, rows, predicate):
     target = declaration(tmp_path)
-    with RunContext.start(tmp_path/'run', limits=LIMITS) as run, data.local_execution(workers=4, worker_mode='thread'):
+    with RunContext.start(tmp_path/'run', limits=LIMITS) as run, _local_execution(workers=4, worker_mode='thread'):
         result = pipeline(target, predicate=predicate, rows=rows).take_all(max_rows=5, max_bytes=65536)
         with run.journal._connection() as db:
             scopes = [record[0] for record in db.execute('SELECT scope_id FROM runtime_commit_scopes')]
@@ -133,13 +134,13 @@ def test_actual_lost_document_receipt_keeps_unknown_and_original_paid_effect_cou
     monkeypatch.setattr(commit, 'fault_point', fault)
     target = declaration(tmp_path)
     with pytest.raises(Exception, match='lost document receipt'):
-        with RunContext.start(tmp_path/'run', limits=LIMITS) as run, data.local_execution(workers=4, worker_mode='thread'):
+        with RunContext.start(tmp_path/'run', limits=LIMITS) as run, _local_execution(workers=4, worker_mode='thread'):
             reference = run.ref
             pipeline(target).run()
     assert len(calls) == 1
     monkeypatch.setattr(commit, 'fault_point', lambda *args: None)
     with pytest.raises((DataflowError, UnresolvedCommit), match='UNKNOWN_EFFECT|first-dispatch'):
-        with RunContext.resume(reference), data.local_execution(workers=4, worker_mode='thread'):
+        with RunContext.resume(reference), _local_execution(workers=4, worker_mode='thread'):
             pipeline(target).run()
     assert len(calls) == 1
     with sqlite3.connect(target.library.index_path) as db:
@@ -148,10 +149,10 @@ def test_actual_lost_document_receipt_keeps_unknown_and_original_paid_effect_cou
 
 def test_plain_copied_reference_has_no_original_material_authority(tmp_path):
     target = declaration(tmp_path, batch_rows=1)
-    with RunContext.start(tmp_path/'original', limits=LIMITS), data.local_execution(workers=4, worker_mode='thread'):
+    with RunContext.start(tmp_path/'original', limits=LIMITS), _local_execution(workers=4, worker_mode='thread'):
         row, = pipeline(target, rows=1).take_all(max_rows=1, max_bytes=65536)
     with pytest.raises(DataflowError, match='trusted material dependency'):
-        with RunContext.start(tmp_path/'other', limits=LIMITS), data.local_execution(workers=2, worker_mode='thread'):
+        with RunContext.start(tmp_path/'other', limits=LIMITS), _local_execution(workers=2, worker_mode='thread'):
             data.from_items([row]).map(ReadDocumentReceipt(column='receipt_ref', output='copy',
                 max_receipt_bytes=2048)).run()
 
@@ -162,7 +163,7 @@ def test_original_document_redirect_and_invalid_receipts_keep_selected_order(tmp
         dict(format='redirect', url='https://example.test/alias', target_url='https://example.test/doc'),
         dict(format='redirect', url='https://example.test/alias', target_url='https://example.test/other'),
         dict(format='text', text='', source={})]
-    with RunContext.start(tmp_path/'run', limits=LIMITS), data.local_execution(workers=4, worker_mode='thread'):
+    with RunContext.start(tmp_path/'run', limits=LIMITS), _local_execution(workers=4, worker_mode='thread'):
         result = (data.from_items([dict(id=i, request=request) for i, request in enumerate(requests)])
             .write(target, mode='write', commit_scope='batch', output_ref='receipt_ref')
             .map(ReadDocumentReceipt(column='receipt_ref', output='receipt', max_receipt_bytes=2048))
@@ -192,12 +193,12 @@ def test_explicit_original_runref_reads_only_its_confirmed_material_without_muta
     from demiflow.execution.contracts.recovery_contract import RunRef
     from demiflow.execution.journal.run_reader import read_confirmed_write_material, RunReadError
     target = declaration(tmp_path, batch_rows=1)
-    with RunContext.start(tmp_path/'original', limits=LIMITS) as run, data.local_execution(workers=4, worker_mode='thread'):
+    with RunContext.start(tmp_path/'original', limits=LIMITS) as run, _local_execution(workers=4, worker_mode='thread'):
         producer = run.ref
         row, = pipeline(target, rows=1).take_all(max_rows=1, max_bytes=65536)
     journal = Path(producer.directory)/'run.sqlite'
     before = hashlib.sha256(journal.read_bytes()).hexdigest()
-    with RunContext.start(tmp_path/'consumer', limits=LIMITS), data.local_execution(workers=2, worker_mode='process'):
+    with RunContext.start(tmp_path/'consumer', limits=LIMITS), _local_execution(workers=2, worker_mode='process'):
         actual, = data.from_items([row]).map(ReadDocumentReceipt(column='receipt_ref', output='copy',
             max_receipt_bytes=2048, run_ref=producer)).take_all(max_rows=1, max_bytes=256*1024)
     assert actual['copy'] == row['receipt']
@@ -253,7 +254,7 @@ def test_present_material_without_original_ack_cannot_be_read_with_runref(tmp_pa
     monkeypatch.setattr(commit, 'fault_point', lost)
     target = declaration(tmp_path, batch_rows=1)
     with pytest.raises(Exception, match='no original ACK'):
-        with RunContext.start(tmp_path/'producer', limits=LIMITS) as run, data.local_execution(workers=4, worker_mode='thread'):
+        with RunContext.start(tmp_path/'producer', limits=LIMITS) as run, _local_execution(workers=4, worker_mode='thread'):
             producer = run.ref
             pipeline(target, rows=1).run()
     assert len(actual) == 1

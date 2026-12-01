@@ -1,4 +1,5 @@
 """Real cache workers, delegated business state and native model authority."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import pytest
 
 from demiflow import data
@@ -17,7 +18,7 @@ def test_cache_real_workers_keep_current_row_and_reuse_result(tmp_path, synchron
     async def async_compute(value):
         return compute(value)
     for n in range(2):
-        with RunContext.start(tmp_path / f'run-{n}'), data.local_execution():
+        with RunContext.start(tmp_path / f'run-{n}'), _local_execution():
             rows = data.from_items([{'value': 'one', 'current': n}]).map(compute if synchronous else async_compute, inputs=['value'], output='answer', cache={'cache_dir': tmp_path / 'cache', 'version': 'v1'}).take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert rows == [{'value': 'one', 'current': n, 'answer': 'ONE'}]
     assert calls.read_text().splitlines() == ['one']
@@ -27,7 +28,7 @@ def test_cache_real_workers_keep_current_row_and_reuse_result(tmp_path, synchron
 def test_native_result_cache_rejects_before_any_request_or_charge(tmp_path, native_server, kind):
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     with pytest.raises(DataflowError, match='Native external effects'):
-        with RunContext.start(tmp_path / 'run') as run, data.local_execution():
+        with RunContext.start(tmp_path / 'run') as run, _local_execution():
             source = data.from_items([{'item': 'one'}])
             if kind == 'prompt':
                 actor = source.map_prompt('enrich', config=parse_prompt_pack(PACK),
@@ -53,7 +54,7 @@ def test_public_worker_error_preserves_builtin_and_closes_owner(tmp_path):
         async def aclose(self):
             closed.write_text('closed')
     with pytest.raises(ValueError, match='business input rejected'):
-        with RunContext.start(tmp_path / 'run'), data.local_execution():
+        with RunContext.start(tmp_path / 'run'), _local_execution():
             data.from_items([{'i': 1}]).map(Actor).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert closed.read_text() == 'closed'
 
@@ -87,12 +88,12 @@ def test_cached_partial_actor_state_and_lifecycle_survive_checkpoint(tmp_path, m
             raise Interrupted()
         return result
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 2}) as run, data.local_execution():
+        with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 2}) as run, _local_execution():
             reference = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, 'pump', interrupt)
                 pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert closed.read_text().splitlines() == ['closed']
-    with RunContext.resume(reference), data.local_execution():
+    with RunContext.resume(reference), _local_execution():
         assert pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'value': n, 'count': n + 1} for n in range(6)]
     assert closed.read_text().splitlines() == ['closed', 'closed']

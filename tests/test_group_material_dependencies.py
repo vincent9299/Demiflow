@@ -1,4 +1,5 @@
 """Grouping keeps original trusted download dependencies through its row output."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import hashlib
 
 import pytest
@@ -15,7 +16,7 @@ from test_raw_fetch import BODY, origin_server, policy
 def test_grouped_download_remains_readable_in_confirmed_output(tmp_path, worker_mode):
     with origin_server() as (url, calls), RunContext.start(tmp_path / 'run', limits={
             'max_row_bytes': 8192, 'max_batch_bytes': 65536}) as run:
-        with data.local_execution(workers=4, partitions=1, worker_mode=worker_mode):
+        with _local_execution(workers=4, partitions=1, worker_mode=worker_mode):
             result = (data.from_items([{'key': 'a', 'request': url + '/file'}])
                 .map_fetch(policy=policy(), concurrency=1)
                 .group_batches('key', max_rows=2, flush_interval=1,
@@ -60,7 +61,7 @@ def test_pending_group_materials_follow_original_checkpoint_and_cold_restore(tmp
             patch.setattr(commit, 'fault_point', interrupt)
             with pytest.raises(RuntimeError, match='original grouped checkpoint interrupted'):
                 with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 1,
-                        'checkpoint_interval_ms': 60000, 'max_row_bytes': 32768, 'max_batch_bytes': 65536}) as run, data.local_execution(
+                        'checkpoint_interval_ms': 60000, 'max_row_bytes': 32768, 'max_batch_bytes': 65536}) as run, _local_execution(
                             workers=4, partitions=1, worker_mode='thread'):
                     holders.append(run)
                     original_ref = run.ref
@@ -68,7 +69,7 @@ def test_pending_group_materials_follow_original_checkpoint_and_cold_restore(tmp
         assert fired
         before = holders[0].journal.execution_commits('action-2')
         assert calls == {'/file': 3}
-        with RunContext.resume(original_ref) as resumed, data.local_execution(workers=4, partitions=1, worker_mode='thread'):
+        with RunContext.resume(original_ref) as resumed, _local_execution(workers=4, partitions=1, worker_mode='thread'):
             groups = action()
             assert_prefix_unchanged(before, resumed.journal.execution_commits('action-2'))
             rows = [row for group in groups for row in group['items']]

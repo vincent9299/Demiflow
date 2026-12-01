@@ -1,4 +1,5 @@
 """Key-only exclusion preserves scan semantics without staging wide payloads."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import os
 
 import lance
@@ -117,7 +118,7 @@ def test_close_after_first_survivor_can_resume_full_ordered_result(tmp_path):
         return left.exclude_keys(right, on='key').iter_rows()
 
     def local():
-        return data.local_execution(worker_mode='thread', workers=2, partitions=1,
+        return _local_execution(worker_mode='thread', workers=2, partitions=1,
                                     memory_bytes=1 << 30, temp_directory=str(tmp_path))
 
     with pytest.raises(InterruptedAfterAction):
@@ -163,7 +164,7 @@ def test_right_scan_reads_only_the_required_composite_columns(tmp_path, monkeypa
             yield batch
 
     monkeypatch.setattr(read, '_iter_scan', observed)
-    with RunContext.start(tmp_path / 'run', limits={'max_row_bytes': 16384}), data.local_execution(
+    with RunContext.start(tmp_path / 'run', limits={'max_row_bytes': 16384}), _local_execution(
             workers=2, partitions=1, worker_mode='thread'):
         rhs = data.read_lance(uri, version=version, columns=['raw', 'wide', 'n'],
                               filter='keep = true', limit=1)
@@ -180,7 +181,7 @@ def test_right_scan_keeps_callback_input_and_other_consumers(tmp_path):
     right = lance.write_dataset(pa.table({
         'raw': ['a'], 'alternate': ['b'], 'keep': [True], 'wide': [b'z' * 131072],
     }), tmp_path / 'right')
-    with RunContext.start(tmp_path / 'run', limits={'max_row_bytes': 16384}), data.local_execution(
+    with RunContext.start(tmp_path / 'run', limits={'max_row_bytes': 16384}), _local_execution(
             workers=2, partitions=1, worker_mode='thread'):
         lhs = data.read_lance(left.uri, version=1)
         rhs = data.read_lance(right.uri, version=1)
@@ -195,6 +196,6 @@ def test_right_projection_keeps_errors_in_unused_expressions(tmp_path):
     right = lance.write_dataset(pa.table({'k': ['a', 'a'], 'textnum': ['1', 'junk']}), tmp_path / 'right')
     # Arrow reports the bad cast with a ValueError subclass; the caller sees ValueError.
     with pytest.raises(ValueError, match="Cannot cast string 'junk'"):
-        with RunContext.start(tmp_path / 'run'), data.local_execution(workers=2, partitions=1, worker_mode='thread'):
+        with RunContext.start(tmp_path / 'run'), _local_execution(workers=2, partitions=1, worker_mode='thread'):
             rhs = data.read_lance(right.uri, version=1, projection={'k': 'k', 'aux': 'cast(textnum as int)'})
             list(data.read_lance(left.uri, version=1).exclude_keys(rhs, on='k').iter_rows())

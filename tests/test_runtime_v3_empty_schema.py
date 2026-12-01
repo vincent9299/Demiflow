@@ -1,4 +1,5 @@
 """Zero rows must not erase a sealed source's declared Arrow schema."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import lance
 import pandas as pd
 import pyarrow as pa
@@ -29,7 +30,7 @@ def typed_source(tmp_path, kind):
 @pytest.mark.parametrize('action', ['schema', 'take_batch', 'materialize'])
 def test_empty_typed_public_result_keeps_exact_schema(tmp_path, kind, action, monkeypatch):
     build, expected = typed_source(tmp_path, kind)
-    with data.local_execution():
+    with _local_execution():
         ds = build()
         if action == 'schema':
             if kind == 'lance':
@@ -59,7 +60,7 @@ def test_empty_typed_materialized_same_run_restore_keeps_schema(tmp_path, kind):
     class Interrupted(Exception):
         pass
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path / 'run') as run, data.local_execution():
+        with RunContext.start(tmp_path / 'run') as run, _local_execution():
             ref = run.ref
             saved = build().materialize()
             try:
@@ -69,7 +70,7 @@ def test_empty_typed_materialized_same_run_restore_keeps_schema(tmp_path, kind):
             finally:
                 saved.release()
             raise Interrupted()
-    with RunContext.resume(ref) as run, data.local_execution():
+    with RunContext.resume(ref) as run, _local_execution():
         saved = build().materialize()
         try:
             assert saved.schema().equals(expected, check_metadata=True)
@@ -90,7 +91,7 @@ def test_empty_literal_type_change_cannot_reuse_old_result(tmp_path, kind):
     class Interrupted(Exception):
         pass
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path / 'run') as run, data.local_execution():
+        with RunContext.start(tmp_path / 'run') as run, _local_execution():
             ref = run.ref
             saved = build(original).materialize()
             saved.release()
@@ -98,7 +99,7 @@ def test_empty_literal_type_change_cannot_reuse_old_result(tmp_path, kind):
             raise Interrupted()
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     with pytest.raises(DataflowError, match='schema'):
-        with RunContext.resume(ref) as run, data.local_execution():
+        with RunContext.resume(ref) as run, _local_execution():
             saved = build(changed).materialize()
             saved.release()
     assert run.journal.execution_commits('action-1') == commits
@@ -109,7 +110,7 @@ def test_filter_projection_keeps_declared_empty_types_and_field_order(tmp_path):
         pa.field('text', pa.large_string()), pa.field('discard', pa.int16())], metadata={b'app': b'v1'})
     table = pa.Table.from_pylist([{'id': 1, 'text': 'x', 'discard': 2}], schema=schema)
     expected = pa.schema([schema.field('text').with_name('body'), schema.field('id')], metadata=schema.metadata)
-    with data.local_execution():
+    with _local_execution():
         ds = data.from_arrow(table).filter(lambda row: False).drop_columns(['discard']).rename_columns(
             {'text': 'body'}).select_columns(['body', 'id'])
         assert ds.schema().equals(expected, check_metadata=True)
@@ -159,7 +160,7 @@ def test_combined_schema_conflict_rejected_and_missing_field_preserved(tmp_path)
 def test_heterogeneous_inputs_remain_valid_row_collections(composition):
     first = pa.table({'value': pa.array([1], type=pa.int32())})
     second = pa.table({'value': pa.array(['x'], type=pa.large_string())})
-    with data.local_execution():
+    with _local_execution():
         ds = data.from_arrow([first, second]) if composition == 'blocks' else data.from_arrow(first).union(
             data.from_arrow(second))
         assert sorted(ds.take_all(max_rows=1_000_000, max_bytes=1024**3), key=lambda row: str(row['value'])) == [{'value': 1}, {'value': 'x'}]

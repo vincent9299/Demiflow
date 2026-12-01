@@ -1,4 +1,5 @@
 """Automatic pure linear co-location keeps asynchronous progress independent."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import replace
 from pathlib import Path
 import asyncio
@@ -91,7 +92,7 @@ def test_blocking_source_cannot_starve_async_or_timer_before_first_public_result
     ds=data.from_iter(source)
     if kind=='async':ds=ds.map(echo,concurrency=1)
     else:ds=ds.map_batches(lambda batch:batch,batch_size=8,flush_interval=.04,concurrency=1, batch_format='rows')
-    with RunContext.start(tmp_path/'run',limits={'timeout_s':25}),data.local_execution(workers=4,worker_mode=mode):
+    with RunContext.start(tmp_path/'run',limits={'timeout_s':25}),_local_execution(workers=4,worker_mode=mode):
         cursor=ds.iter_rows()
         try:
             assert next(cursor)=={'v':1}
@@ -124,14 +125,14 @@ def test_resume_uses_original_unfused_seal_instead_of_new_automatic_layout(tmp_p
         if not image.cut.final:raise AfterOriginalAck()
         return image
     limits={'checkpoint_rows':2,'checkpoint_interval_ms':60000,'timeout_s':30}
-    with pytest.raises(AfterOriginalAck),RunContext.start(tmp_path/'run',limits=limits) as run,data.local_execution(workers=4):
+    with pytest.raises(AfterOriginalAck),RunContext.start(tmp_path/'run',limits=limits) as run,_local_execution(workers=4):
         ref=run.ref
         with monkeypatch.context() as patch:
             patch.setattr(dataflow_fusion,'fuse_single_worker_pipeline',previous_layout)
             patch.setattr(DataflowCheckpointCoordinator,'commit',interrupt)
             simple().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(plans[0][1].stages)==2
-    with RunContext.resume(ref) as resumed,data.local_execution(workers=4):
+    with RunContext.resume(ref) as resumed,_local_execution(workers=4):
         before=resumed.journal.execution_commits('action-1')
         assert simple().take_all(max_rows=1_000_000, max_bytes=1024**3)==[{'v':4},{'v':10},{'v':16}]
         after=resumed.journal.execution_commits('action-1')

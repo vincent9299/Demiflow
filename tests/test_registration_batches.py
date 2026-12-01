@@ -1,4 +1,5 @@
 """Generic text imports, native reuse and bounded batch publication."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import replace
 import sqlite3
 import pytest
@@ -20,7 +21,7 @@ def execution(tmp_path, request):
     if request.node.name == 'test_cancel_waits_for_original_index_commit_before_closing_publication':
         yield
         return
-    with RunContext.start(tmp_path/'run', limits=RUN_LIMITS), data.local_execution(workers=4, worker_mode='thread'):
+    with RunContext.start(tmp_path/'run', limits=RUN_LIMITS), _local_execution(workers=4, worker_mode='thread'):
         yield
 
 
@@ -123,7 +124,7 @@ def test_cancel_waits_for_original_index_commit_before_closing_publication(libra
         finally:
             release.set()
     with pytest.raises(Exception, match='cancel'):
-        with RunContext.start(tmp_path/'run', limits=RUN_LIMITS) as run, data.local_execution(workers=4, worker_mode='thread'):
+        with RunContext.start(tmp_path/'run', limits=RUN_LIMITS) as run, _local_execution(workers=4, worker_mode='thread'):
             stopper = threading.Thread(target=stop)
             stopper.start()
             try:

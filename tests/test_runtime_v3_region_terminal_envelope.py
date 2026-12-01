@@ -1,4 +1,5 @@
 """The original full-value reducer counterexample, through the native region."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import pytest
 
 from demiflow import data
@@ -23,7 +24,7 @@ def test_region_legal_fold_payload_survives_terminal_envelope(tmp_path, row_byte
     assert all(len(_encode_payload(row, max_bytes=row_bytes)) <= row_bytes for row in expected)
     limits = {'memory_bytes': 256 * row_bytes, 'max_row_bytes': row_bytes,
               'max_batch_bytes': 2 * row_bytes, 'max_state_bytes': 32768, 'checkpoint_rows': 64}
-    with RunContext.start(tmp_path / 'run', limits=limits) as run, data.local_execution(workers=2) as local:
+    with RunContext.start(tmp_path / 'run', limits=limits) as run, _local_execution(workers=2) as local:
         actual = data.from_items(left).join(data.from_items(right), on='k', how='left').join(
             data.from_items(last), on='k', how='left').reduce_by_key('k', lambda state, row: {
                 'k': row['k'], 'values': (state or {}).get('values', []) + [

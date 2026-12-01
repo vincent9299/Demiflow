@@ -1,4 +1,5 @@
 """Metadata peek never executes a lazy Dataset; real fetching uses native execution."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -22,7 +23,7 @@ def _record_read(row, *, path):
 @pytest.mark.parametrize('method', ['schema', 'columns'])
 def test_metadata_peek_does_not_read_call_model_or_commit(tmp_path, native_server, method):
     marker = tmp_path / 'read-marker'
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution():
+    with RunContext.start(tmp_path / 'run') as run, _local_execution():
         dataset = data.from_items([{'item': 'a'}]).map(_record_read,
             fn_kwargs={'path': str(marker)}).map_prompt('enrich',
             config=parse_prompt_pack(PACK), inputs={'payload': 'item'}, output='answer',

@@ -1,4 +1,5 @@
 """Checked native image execution with real loopback HTTP and synthetic pixels."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from _local_fetch_fixture import fetched_body, PROJECTION_SOURCE
 from demiflow.forge.project import initialize_project
 import importlib.util
@@ -123,7 +124,7 @@ def test_checked_chain_http_object_ref_same_stream_read_and_lance(tmp_path,fixtu
     flow=load(root/'flows/image.py')
     with RunContext.start(tmp_path/'run',limits={'memory_bytes':160*1024**2,'max_row_bytes':65536,
             'max_batch_bytes':262144,'max_output_bytes':1024**2,'max_scratch_bytes':2*1024**2}):
-        with data.local_execution(workers=1,worker_mode='thread',partitions=1,memory_bytes=128*1024**2) as session:
+        with _local_execution(workers=1,worker_mode='thread',partitions=1,memory_bytes=128*1024**2) as session:
             session._executor.resource_root=root
             with context.bind_context():receipt=flow.run(target=target)
     row,=lance.dataset(target).to_table().to_pylist()
@@ -144,7 +145,7 @@ def test_declared_http_protocols_without_business_materialize(tmp_path,fixture_h
     flow=load(root/'flows/image.py')
     with RunContext.start(tmp_path/'run',limits={'memory_bytes':160*1024**2,'max_row_bytes':65536,
             'max_batch_bytes':262144,'max_output_bytes':1024**2,'max_scratch_bytes':2*1024**2}):
-        with data.local_execution(workers=1,worker_mode='thread',partitions=1,memory_bytes=128*1024**2) as session:
+        with _local_execution(workers=1,worker_mode='thread',partitions=1,memory_bytes=128*1024**2) as session:
             session._executor.resource_root=root
             with checked.bind_context():flow.run(target=target)
     row,=lance.dataset(target).to_table().to_pylist()
@@ -162,7 +163,7 @@ def test_same_graph_generation_read_object_and_vision_scoring(tmp_path,fixture_h
     flow=load(root/'flows/image.py')
     with RunContext.start(tmp_path/'run',limits={'memory_bytes':160*1024**2,'max_row_bytes':65536,
             'max_batch_bytes':262144,'max_output_bytes':1024**2,'max_scratch_bytes':2*1024**2}):
-        with data.local_execution(workers=1,worker_mode='thread',partitions=1,memory_bytes=128*1024**2) as session:
+        with _local_execution(workers=1,worker_mode='thread',partitions=1,memory_bytes=128*1024**2) as session:
             session._executor.resource_root=root
             with checked.bind_context():flow.run(target=target)
     row,=lance.dataset(target).to_table().to_pylist()
@@ -259,7 +260,7 @@ def test_checked_same_graph_generation_read_and_edit(tmp_path,fixture_http,monke
             'max_row_bytes':65536,'max_batch_bytes':262144},record=lambda *a:None,check_stop=lambda:None)
     flow=load(root/'flows/image.py')
     with RunContext.start(tmp_path/'run',limits=run_limits()):
-        with data.local_execution(workers=1,worker_mode='thread',partitions=1,memory_bytes=128*1024**2) as session:
+        with _local_execution(workers=1,worker_mode='thread',partitions=1,memory_bytes=128*1024**2) as session:
             session._executor.resource_root=root
             with checked.bind_context():flow.run(target=target)
     row,=lance.dataset(target).to_table().to_pylist()

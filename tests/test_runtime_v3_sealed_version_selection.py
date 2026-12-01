@@ -20,6 +20,7 @@ import demiflow
 from types import SimpleNamespace
 
 from demiflow import data
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow.execution.action_driver.dataflow import DataflowExecution
 from demiflow.execution.dataflow_api import make_action_request
 from demiflow.execution.dataflow_services import make_driver_services
@@ -31,7 +32,7 @@ from demiflow.planning.dataflow_policy import resolve_runtime_policy
 assert Path(demiflow.__file__).resolve().parent.parent == Path(sys.argv[1])
 root = Path(sys.argv[2])
 shape, kind, also_v3 = sys.argv[3:]
-with RunContext.start(root) as run, data.local_execution():
+with RunContext.start(root) as run, _local_execution():
     ds = data.range(3).map(lambda row: row)
     if shape == 'union':
         ds = ds.union(data.range(4).map(lambda row: row))

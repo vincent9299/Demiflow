@@ -1,4 +1,5 @@
 """Historical checkpoint guarantees on the original managed run protocol."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 from pathlib import Path
 
@@ -25,7 +26,7 @@ def save(rows, outputs, schema, **options):
     declaration = outputs['out']
     target = LanceWriteSpec(str(declaration['uri']), schema=schema,
         mode=declaration.get('mode', 'create'), expected_version=declaration.get('expected_version'))
-    with data.local_execution(worker_mode='thread', batch_rows=1):
+    with _local_execution(worker_mode='thread', batch_rows=1):
         return source.write(target, mode=target.mode, commit_scope='batch', **options).run()
 
 
@@ -239,7 +240,7 @@ def test_confirmed_write_reads_original_version_without_republishing_or_workers(
     schema, outputs = declared(tmp_path)
     target = LanceWriteSpec(outputs['out']['uri'], mode='create', schema=schema)
     def execute():
-        with data.local_execution(workers=2, worker_mode='thread', batch_rows=1):
+        with _local_execution(workers=2, worker_mode='thread', batch_rows=1):
             return data.from_items([{'id': 'a'}, {'id': 'b'}]).write(target,
                 mode='create', commit_scope=scope).run()
     reference = interrupt_after_success(tmp_path / 'run', execute)
@@ -294,7 +295,7 @@ def test_completed_whole_write_rejects_redirect_before_target_access(tmp_path, m
     schema, outputs = declared(tmp_path)
     target = LanceWriteSpec(outputs['out']['uri'], mode='create', schema=schema)
     def execute():
-        with data.local_execution(workers=2, worker_mode='thread'):
+        with _local_execution(workers=2, worker_mode='thread'):
             return data.from_items([{'id': 'a'}]).write(target, mode='create').run()
     reference = interrupt_after_success(tmp_path / 'run', execute)
     journal = RunJournal(reference.directory)
@@ -330,7 +331,7 @@ def test_original_write_baseline_cannot_be_recreated_from_current_head(tmp_path,
     target = LanceWriteSpec(outputs['out']['uri'], mode='overwrite', schema=schema, expected_version=1)
     lance.write_dataset(pa.Table.from_pylist([{'id': 'old'}], schema=schema), target.uri)
     def execute():
-        with data.local_execution(workers=2, worker_mode='thread'):
+        with _local_execution(workers=2, worker_mode='thread'):
             return data.from_items([{'id': 'a'}]).write(target, mode='overwrite', commit_scope=scope).run()
     reference = interrupt_after_success(tmp_path / 'run', execute)
     journal = RunJournal(reference.directory)

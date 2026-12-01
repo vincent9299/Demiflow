@@ -1,4 +1,5 @@
 """Actual I/O workspaces use the original credit, not four declared max rows."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import pytest
 
 from demiflow import data
@@ -21,7 +22,7 @@ def test_default_single_worker_small_memory_live_and_replay(tmp_path, monkeypatc
         return [row for batch in ds.iter_batches(batch_size=2, batch_format='pyarrow')
                 for row in batch.to_pylist()]
     with pytest.raises(InterruptedAfterAction):
-        with RunContext.start(tmp_path/'run', limits={'timeout_s': 30}) as run, data.local_execution(
+        with RunContext.start(tmp_path/'run', limits={'timeout_s': 30}) as run, _local_execution(
                 workers=1, memory_bytes=96*1024, worker_mode='thread'):
             ref = run.ref
             assert consume() == rows
@@ -31,7 +32,7 @@ def test_default_single_worker_small_memory_live_and_replay(tmp_path, monkeypatc
     def forbidden_launch(*args, **kwargs):
         raise AssertionError('final ACK replay launched workers')
     monkeypatch.setattr(DataflowExecution, '_launch_phase', forbidden_launch)
-    with RunContext.resume(ref) as run, data.local_execution(
+    with RunContext.resume(ref) as run, _local_execution(
             workers=1, memory_bytes=96*1024, worker_mode='thread'):
         assert consume() == rows
         assert run.journal.execution_commits('action-1') == commits
@@ -74,7 +75,7 @@ def test_schema_change_conversion_retains_real_replay_prefetch(tmp_path, monkeyp
     def work():
         return list(data.from_arrow([first, second]).iter_batches(batch_size=33, batch_format='pyarrow'))
     with pytest.raises(InterruptedAfterAction):
-        with RunContext.start(tmp_path/'run', limits=limits) as run, data.local_execution(
+        with RunContext.start(tmp_path/'run', limits=limits) as run, _local_execution(
                 workers=1, memory_bytes=256*1024, worker_mode='thread'):
             ref = run.ref
             batches = work()
@@ -104,7 +105,7 @@ def test_schema_change_conversion_retains_real_replay_prefetch(tmp_path, monkeyp
         return original(rows, fmt, handle, **kw)
     monkeypatch.setattr(terminals, '_convert_batch', convert)
     def resume():
-        with RunContext.resume(ref) as run, data.local_execution(
+        with RunContext.resume(ref) as run, _local_execution(
                 workers=1, memory_bytes=(64 if limited else 96)*1024, worker_mode='thread'):
             batches = work()
             assert batches[0].equals(first) and batches[1].equals(second)

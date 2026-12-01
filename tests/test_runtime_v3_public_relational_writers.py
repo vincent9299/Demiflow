@@ -1,4 +1,5 @@
 """Actual public relational and file-output seams, with original native commits."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -16,7 +17,7 @@ def _fold(acc,row,*,scale):
 def test_real_file_writer_commits_and_readable_rows(kind,tmp_path):
     rows=[{'id':2,'v':'b'},{'id':1,'v':'a'},{'id':1,'v':'a'}]
     target=tmp_path/('out.'+kind)
-    with RunContext.start(tmp_path/'run') as run, data.local_execution():
+    with RunContext.start(tmp_path/'run') as run, _local_execution():
         assert getattr(data.from_items(rows),'write_'+kind)(str(target)) is None
         commits=run.journal.execution_commits('action-1')
         assert commits and all(c['status']=='acked' for c in commits)

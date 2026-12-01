@@ -1,4 +1,5 @@
 """Ordinary callback tasks are logical batches, independent of physical placement."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import time
 
 import pytest
@@ -40,7 +41,7 @@ def test_public_task_batch_rebuilds_every_callable_shape(tmp_path, form):
     callback = {'class': Number, 'closure': closure(path), 'method': Number(path).__call__}[form]
     # Initial driver instance construction is not a worker invocation.
     before = len(events(path))
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution(workers=2, batch_rows=3):
+    with RunContext.start(tmp_path / 'run') as run, _local_execution(workers=2, batch_rows=3):
         options = {'fn_constructor_args': [path]} if form == 'class' else {}
         actual = data.from_items([{'i': i} for i in range(7)]).map(callback, **options).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert [row['within_task'] for row in actual] == [1, 2, 3, 1, 2, 3, 1]
@@ -70,7 +71,7 @@ def test_public_task_batch_rebuilds_every_callable_shape(tmp_path, form):
 
 @pytest.mark.parametrize('scope', ['stage', 'worker'])
 def test_explicit_streaming_scope_does_not_become_task_scope(scope):
-    with data.local_execution(batch_rows=3):
+    with _local_execution(batch_rows=3):
         result = data.from_items([{'i': i} for i in range(7)]).map(Number,
             execution='thread', callable_scope=scope, concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert [row['within_task'] for row in result] == list(range(1, 8))
@@ -141,7 +142,7 @@ def test_task_state_rejects_aliases_mutable_globals_and_invalid_frontier():
 
 
 def test_filtered_and_expanded_chains_keep_original_task_boundaries():
-    with data.local_execution(batch_rows=3):
+    with _local_execution(batch_rows=3):
         source = data.from_items([{'i': i} for i in range(7)])
         filtered = source.filter(lambda row: row['i'] % 2 == 0).select_columns(['i']).map(Number)
         assert [row['within_task'] for row in filtered.take_all(max_rows=1_000_000, max_bytes=1024**3)] == [1, 2, 1, 1]
@@ -198,7 +199,7 @@ def test_actual_driver_resume_preserves_partial_task_and_committed_prefix(tmp_pa
         patch.setattr(DataflowCheckpointCoordinator, 'commit', interrupt)
         with pytest.raises(Interrupted, match='native ACK'):
             with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 1,
-                    'checkpoint_interval_ms': 1, 'checkpoint_unconfirmed_rows': 2}) as run, data.local_execution(workers=4, batch_rows=5):
+                    'checkpoint_interval_ms': 1, 'checkpoint_unconfirmed_rows': 2}) as run, _local_execution(workers=4, batch_rows=5):
                 ref = run.ref
                 build().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert 0 < cut['frontier'] < 23
@@ -211,7 +212,7 @@ def test_actual_driver_resume_preserves_partial_task_and_committed_prefix(tmp_pa
     commits_before = journal.execution_commits('action-1')
     started = time.monotonic()
     with pytest.raises(DataflowError, match='ready cohort exceeds admitted host or resident capacity') as rejected:
-        with RunContext.resume(ref), data.local_execution(workers=2, batch_rows=999):
+        with RunContext.resume(ref), _local_execution(workers=2, batch_rows=999):
             # This seal has a 3-worker memory cohort. A tighter live envelope
             # cannot silently replace its exchanges or start a partial cohort.
             build().take_all(max_rows=1_000_000, max_bytes=1024**3)
@@ -219,7 +220,7 @@ def test_actual_driver_resume_preserves_partial_task_and_committed_prefix(tmp_pa
     assert time.monotonic() - started < 30
     assert events(path) == before
     assert journal.execution_commits('action-1') == commits_before
-    with RunContext.resume(ref) as resumed, data.local_execution(workers=4, batch_rows=999):
+    with RunContext.resume(ref) as resumed, _local_execution(workers=4, batch_rows=999):
         # Feasible resources still use the original sealed batch size, never
         # today's executor default or a replay of the committed task prefix.
         rows = build().take_all(max_rows=1_000_000, max_bytes=1024**3)

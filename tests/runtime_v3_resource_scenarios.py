@@ -1,5 +1,6 @@
 """Real V012/V023 resource experiments; measurements never grant resources."""
 from __future__ import annotations
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 
 from contextlib import contextmanager, closing
 import hashlib
@@ -100,7 +101,7 @@ def _executor(provider, *, workers, memory_bytes, batch_rows=1):
     from demiflow.data.api import _use_executor
     from demiflow.execution.executors.ray import RayDatasetExecutor
     if provider == 'local':
-        with data.local_execution(workers=workers, memory_bytes=memory_bytes, batch_rows=batch_rows) as session:
+        with _local_execution(workers=workers, memory_bytes=memory_bytes, batch_rows=batch_rows) as session:
             yield session
         return
     executor = RayDatasetExecutor(workers=workers,

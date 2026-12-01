@@ -6,6 +6,7 @@ so an owner reads until its actual bytes pass its share: small rows are not read
 per checkpoint, and any row within max_row_bytes is read even when it is larger than
 the share. A window the caller declared is still never exceeded.
 """
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import pytest
 
 from demiflow import data
@@ -46,7 +47,7 @@ def _read(tmp_path, paths, limits, monkeypatch=None):
             plans.append(self._physical)
             return prepare(self, *args, **kwargs)
         monkeypatch.setattr(DataflowExecution, '_prepare_launch', capture)
-    with RunContext.start(tmp_path / 'run', limits=limits) as run, data.local_execution(
+    with RunContext.start(tmp_path / 'run', limits=limits) as run, _local_execution(
             workers=8, worker_mode='thread', memory_bytes=limits['memory_bytes']):
         rows = data.read_text(paths).take_all(max_rows=1_000_000, max_bytes=1024**3)
     return rows, RunJournal(run.ref.directory).execution_commits('action-1'), plans

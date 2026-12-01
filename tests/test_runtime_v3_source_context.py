@@ -1,4 +1,5 @@
 """Real worker callbacks retain run identity without gaining driver authority."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 import os
 
@@ -47,7 +48,7 @@ def test_source_open_pull_close_has_only_original_run_view(tmp_path, mode, failu
         return rows()
 
     def execute():
-        with RunContext.start(tmp_path / 'run') as run, data.local_execution(worker_mode=mode):
+        with RunContext.start(tmp_path / 'run') as run, _local_execution(worker_mode=mode):
             try:
                 result = data.from_iter(factory).take_all(max_rows=1_000_000, max_bytes=1024**3)
                 assert result == [{'key': key} for key in range(3)]

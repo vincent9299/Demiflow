@@ -1,4 +1,5 @@
 """Existing routes API, real native workers/journal/HTTP and original ACK recovery."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from collections import Counter
 import json
 import threading
@@ -80,7 +81,7 @@ def _calls(run):
 def test_routed_native_overlap_and_provider_isolation(tmp_path, routed_server):
     rows = [{'item': i, 'route': name} for i, name in enumerate(['slow', 'broken', 'fast', 'fast', 'fast'])]
     routes = {name: {'concurrency': 1, 'max_requests': 5} for name in ('slow', 'broken', 'fast')}
-    with RunContext.start(tmp_path/'run') as run, data.local_execution():
+    with RunContext.start(tmp_path/'run') as run, _local_execution():
         pipeline = _pipeline(rows, total=5, routes=routes, concurrency=5)
         saved = pipeline.take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(saved) == len(routed_server.calls) == 5
@@ -105,7 +106,7 @@ def test_routed_native_overlap_and_provider_isolation(tmp_path, routed_server):
 def test_routed_native_atomic_budget_layers(tmp_path, routed_server, scope, total, route_a, run_limit, expected, concurrency):
     names = ['a', 'a', 'b'] if scope == 'route' else ['a', 'b', 'a']
     rows = [{'item': i, 'route': name} for i, name in enumerate(names)]
-    with RunContext.start(tmp_path/'run', limits={'max_requests': run_limit}) as run, data.local_execution():
+    with RunContext.start(tmp_path/'run', limits={'max_requests': run_limit}) as run, _local_execution():
         saved = _pipeline(rows, total=total, routes={
             'a': {'concurrency': 1, 'max_requests': route_a},
             'b': {'concurrency': 1, 'max_requests': 3}}, concurrency=concurrency).take_all(max_rows=1_000_000, max_bytes=1024**3)
@@ -163,19 +164,19 @@ def test_routed_native_unknown_request_stays_unknown(tmp_path, routed_server):
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     from demiflow.operator_llm.journal import UncertainPromptCall
     rows = [{'item': 'a', 'route': 'a'}, {'item': '__drop_response__', 'route': 'b'}]
-    with pytest.raises(DataflowError), RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 1}) as run, data.local_execution():
+    with pytest.raises(DataflowError), RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 1}) as run, _local_execution():
         ref = run.ref
         _pipeline(rows, total=2, concurrency=1, error_output=None).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(routed_server.calls) == 2
     calls, budgets = _calls(run)
     assert sum(row[1] is None for row in calls) == 1 and budgets['requests'] == 2
-    with pytest.raises(UncertainPromptCall), RunContext.resume(ref), data.local_execution():
+    with pytest.raises(UncertainPromptCall), RunContext.resume(ref), _local_execution():
         _pipeline(rows, total=2, concurrency=1, error_output=None).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(routed_server.calls) == 2
 
 
 def test_unknown_route_never_selects_another_model(tmp_path, routed_server):
-    with pytest.raises(KeyError, match='undeclared'), RunContext.start(tmp_path/'run') as run, data.local_execution():
+    with pytest.raises(KeyError, match='undeclared'), RunContext.start(tmp_path/'run') as run, _local_execution():
         _pipeline([{'item': 'a', 'route': 'undeclared'}]).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert not routed_server.calls
     assert not run.journal.execution_commits('action-1')
@@ -209,7 +210,7 @@ def test_routed_mutable_predicate_cannot_claim_http_only_recovery(tmp_path, rout
             raise Interrupted()
         return status
     with pytest.raises(Interrupted), RunContext.start(tmp_path/'run', limits={
-            'checkpoint_rows': 1, 'max_state_bytes': 1024**2}) as run, data.local_execution():
+            'checkpoint_rows': 1, 'max_state_bytes': 1024**2}) as run, _local_execution():
         ref = run.ref
         with monkeypatch.context() as patch:
             patch.setattr(DataflowExecution, 'pump', interrupt)
@@ -217,7 +218,7 @@ def test_routed_mutable_predicate_cannot_claim_http_only_recovery(tmp_path, rout
     before = len(routed_server.calls)
     assert 0 < before < 4
     with pytest.raises((DataflowError, RecoveryContractError), match='attempt|recover|state'), \
-            RunContext.resume(ref), data.local_execution():
+            RunContext.resume(ref), _local_execution():
         pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(routed_server.calls) == before
 
@@ -252,7 +253,7 @@ def test_routed_global_stop_is_not_provider_route_failure(tmp_path,routed_server
         return reply
     monkeypatch.setattr(DriverJournalService,'native_request',stop_after_original_reservation)
     with pytest.raises(ServiceStopped):
-        with RunContext.start(tmp_path/'run') as run, data.local_execution():
+        with RunContext.start(tmp_path/'run') as run, _local_execution():
             _pipeline([{'item':0,'route':'a'},{'item':1,'route':'a'}],total=2,
                 routes={'a':{'concurrency':1,'max_requests':2}},concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(routed_server.calls)==len(routed_server.finished)==1

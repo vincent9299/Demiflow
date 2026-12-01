@@ -1,4 +1,5 @@
 """Real public terminal windows, with worker-owned lazy input and bounded returns."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 import math
 import os
@@ -35,7 +36,7 @@ def _events(root):
 
 def test_public_take_all_rejects_accumulation_over_driver_budget(tmp_path):
     with pytest.raises(DataflowError, match='collected bytes') as error:
-        with RunContext.start(tmp_path / 'run', limits={'timeout_s': 30}), data.local_execution(
+        with RunContext.start(tmp_path / 'run', limits={'timeout_s': 30}), _local_execution(
             workers=2, worker_mode='process', memory_bytes=MEMORY,
         ) as local:
             data.from_iter(_source(tmp_path, 48)).take_all(max_rows=1_000_000, max_bytes=1024**3)
@@ -48,7 +49,7 @@ def test_public_take_all_rejects_accumulation_over_driver_budget(tmp_path):
 
 def test_public_batch_rejects_before_reading_whole_requested_batch(tmp_path):
     with pytest.raises(DataflowError, match='batch.*byte') as error:
-        with RunContext.start(tmp_path / 'run', limits={'timeout_s': 30}), data.local_execution(
+        with RunContext.start(tmp_path / 'run', limits={'timeout_s': 30}), _local_execution(
             workers=2, worker_mode='thread', memory_bytes=MEMORY,
         ):
             list(data.from_iter(_source(tmp_path, 128)).iter_batches(
@@ -59,7 +60,7 @@ def test_public_batch_rejects_before_reading_whole_requested_batch(tmp_path):
 
 
 def test_public_take_all_within_budget_preserves_typed_rows(tmp_path):
-    with RunContext.start(tmp_path / 'run', limits={'timeout_s': 30}), data.local_execution(
+    with RunContext.start(tmp_path / 'run', limits={'timeout_s': 30}), _local_execution(
         workers=2, worker_mode='process', memory_bytes=MEMORY,
     ) as local:
         result = data.from_iter(_source(tmp_path, 12)).take_all(max_rows=1_000_000, max_bytes=1024**3)
@@ -71,7 +72,7 @@ def test_public_take_all_within_budget_preserves_typed_rows(tmp_path):
 
 
 def test_take_all_exact_output_row_limit_is_not_charged_for_probe(tmp_path):
-    with RunContext.start(tmp_path / 'run', limits={'timeout_s': 30, 'max_output_rows': 3}), data.local_execution(
+    with RunContext.start(tmp_path / 'run', limits={'timeout_s': 30, 'max_output_rows': 3}), _local_execution(
         workers=2, worker_mode='thread', memory_bytes=MEMORY,
     ):
         result = data.from_iter(_source(tmp_path, 3, width=10)).take_all(max_rows=3, max_bytes=1024**3)
@@ -79,7 +80,7 @@ def test_take_all_exact_output_row_limit_is_not_charged_for_probe(tmp_path):
 
 
 def test_take_all_zero_limit_empty_input_succeeds(tmp_path):
-    with RunContext.start(tmp_path / 'run', limits={'timeout_s': 30}), data.local_execution(
+    with RunContext.start(tmp_path / 'run', limits={'timeout_s': 30}), _local_execution(
         workers=2, worker_mode='thread', memory_bytes=MEMORY,
     ):
         assert data.from_iter(_source(tmp_path, 0)).take_all(max_rows=0, max_bytes=1024**3) == []
@@ -92,7 +93,7 @@ def test_direct_collection_stops_input_at_first_overflow(tmp_path, worker_mode, 
     from demiflow.execution.journal.run_journal import RunJournal
     with pytest.raises(ValueError, match='more than the take_all limit'):
         with RunContext.start(tmp_path / 'run', limits={'timeout_s': 30,
-                'checkpoint_rows': 8}), data.local_execution(workers=2, worker_mode=worker_mode):
+                'checkpoint_rows': 8}), _local_execution(workers=2, worker_mode=worker_mode):
             data.from_iter(_source(tmp_path, limit + 10, width=10)).take_all(max_rows=limit, max_bytes=1024**3)
     assert [event['i'] for event in _events(tmp_path)] == list(range(limit + 1))
     assert (tmp_path / 'source.closed').exists()
@@ -103,7 +104,7 @@ def test_direct_collection_stops_input_at_first_overflow(tmp_path, worker_mode, 
 
 
 def test_collection_output_limit_does_not_limit_filtered_input(tmp_path):
-    with RunContext.start(tmp_path / 'run', limits={'timeout_s': 30}), data.local_execution(
+    with RunContext.start(tmp_path / 'run', limits={'timeout_s': 30}), _local_execution(
             workers=2, worker_mode='process'):
         result = data.from_iter(_source(tmp_path, 6, width=10)).filter(
             lambda row: row['i'] >= 4).take_all(max_rows=2, max_bytes=1024**3)
@@ -115,7 +116,7 @@ def test_collection_output_limit_does_not_limit_filtered_input(tmp_path):
 @pytest.mark.parametrize('limit,count', [(0, 1), (2, 3), (3, 4)])
 def test_take_all_limit_rejects_overflow_without_truncation(tmp_path, limit, count):
     with pytest.raises(ValueError, match='take_all limit'):
-        with RunContext.start(tmp_path / 'run', limits={'timeout_s': 30, 'max_output_rows': 3}), data.local_execution(
+        with RunContext.start(tmp_path / 'run', limits={'timeout_s': 30, 'max_output_rows': 3}), _local_execution(
             workers=2, worker_mode='thread', memory_bytes=MEMORY,
         ):
             data.from_iter(_source(tmp_path, count, width=10)).take_all(max_rows=limit, max_bytes=1024**3)
@@ -123,7 +124,7 @@ def test_take_all_limit_rejects_overflow_without_truncation(tmp_path, limit, cou
 
 @pytest.mark.parametrize('drop_last,lengths', [(False, [3, 3, 1]), (True, [3, 3])])
 def test_explicit_batch_size_and_tail_are_preserved(tmp_path, drop_last, lengths):
-    with RunContext.start(tmp_path / 'run', limits={'timeout_s': 30}), data.local_execution(
+    with RunContext.start(tmp_path / 'run', limits={'timeout_s': 30}), _local_execution(
         workers=2, worker_mode='thread', memory_bytes=MEMORY,
     ):
         batches = list(data.from_iter(_source(tmp_path, 7, width=10)).iter_batches(

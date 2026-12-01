@@ -1,4 +1,5 @@
 """Public run returns original commit facts through the one action lifetime."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -102,7 +103,7 @@ def test_run_projection_preserves_unknown_count_and_never_claims_complete():
 @pytest.mark.parametrize('worker_mode', ['thread', 'process'])
 def test_real_run_uses_one_action_and_original_callbacks(tmp_path, worker_mode):
     observed = []
-    with RunContext.start(tmp_path/'run') as run, data.local_execution(worker_mode=worker_mode):
+    with RunContext.start(tmp_path/'run') as run, _local_execution(worker_mode=worker_mode):
         result = data.range(5).run(on_drain=observed.append)
         assert result.run_ref == run.ref and result.action_id == 'action-1'
         assert run.position == 1
@@ -115,7 +116,7 @@ def test_real_run_uses_one_action_and_original_callbacks(tmp_path, worker_mode):
 
 def test_run_whole_write_receipt_is_original_acked_scope(tmp_path):
     path = tmp_path/'rows.jsonl'
-    with RunContext.start(tmp_path/'run') as run, data.local_execution(workers=3, worker_mode='thread'):
+    with RunContext.start(tmp_path/'run') as run, _local_execution(workers=3, worker_mode='thread'):
         result = data.range(3).write(data.FileWriteTarget('json', str(path)), mode='overwrite').run()
         receipt, = result.write_receipts.values()
         fact = run.journal.execution_commit(receipt['commit_id'])
@@ -127,7 +128,7 @@ def test_run_whole_write_receipt_is_original_acked_scope(tmp_path):
 
 def test_run_preserves_two_distinct_write_occurrences(tmp_path):
     first, second = tmp_path/'first.jsonl', tmp_path/'second.jsonl'
-    with RunContext.start(tmp_path/'run') as run, data.local_execution(workers=3, worker_mode='thread'):
+    with RunContext.start(tmp_path/'run') as run, _local_execution(workers=3, worker_mode='thread'):
         flow = data.range(3).write(data.FileWriteTarget('json', str(first)), mode='create')
         result = flow.write(data.FileWriteTarget('json', str(second)), mode='create').run()
         assert len(result.write_receipts) == 2
@@ -158,7 +159,7 @@ def test_run_retains_original_positive_checkpoint_window(tmp_path, monkeypatch):
     monkeypatch.setattr(DataflowExecution, 'prepare', inspect)
     limits = dict(checkpoint_rows=2, max_scratch_bytes=64*1024**2,
         max_state_bytes=1024**2, max_control_bytes=1024**2, max_row_bytes=4096, max_batch_bytes=4096)
-    with RunContext.start(tmp_path/'run', limits=limits), data.local_execution(
+    with RunContext.start(tmp_path/'run', limits=limits), _local_execution(
             workers=8, partitions=1, worker_mode='thread'):
         result = data.range(8).map(identity_row, concurrency=1, node_concurrency=1).run()
     assert result.committed_output_rows == 8
@@ -171,7 +172,7 @@ def test_run_batch_receipt_keeps_finish_and_previous_native_evidence(tmp_path):
     from demiflow.lance.model import LanceWriteSpec
 
     target = LanceWriteSpec(str(tmp_path/'rows.lance'), mode='create', schema=pa.schema([('id', pa.int64())]))
-    with RunContext.start(tmp_path/'run', limits={'memory_bytes': 512*1024**2}) as run, data.local_execution(
+    with RunContext.start(tmp_path/'run', limits={'memory_bytes': 512*1024**2}) as run, _local_execution(
             workers=3, worker_mode='thread', batch_rows=2, memory_bytes=512*1024**2):
         result = data.range(5).write(target, mode='create', commit_scope='batch').run()
         occurrence, = result.write_receipts
@@ -204,7 +205,7 @@ def test_run_cancellation_preserves_confirmed_prefix(tmp_path):
     def progress(stats):
         if stats.emitted >= 2:
             token.requested = True
-    with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 2}) as run, data.local_execution(
+    with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 2}) as run, _local_execution(
             worker_mode='thread', batch_rows=1):
         result = data.range(200).run(on_progress=progress, on_drain=observed.append, cancellation=token)
         assert result.completion == 'cancelled'
@@ -223,7 +224,7 @@ def test_run_cleanup_does_not_hide_business_failure(tmp_path):
         drained.append(stats)
         raise RuntimeError('drain failure')
     with pytest.raises(ValueError, match='original business failure'):
-        with RunContext.start(tmp_path/'run'), data.local_execution(worker_mode='thread'):
+        with RunContext.start(tmp_path/'run'), _local_execution(worker_mode='thread'):
             data.range(1).map(fail_row).run(on_drain=drain)
     assert len(drained) == 1
 
@@ -238,7 +239,7 @@ def test_run_external_cancel_without_confirmed_result_still_raises(tmp_path, mon
         return pump(execution, **kwargs)
     monkeypatch.setattr(DataflowExecution, 'pump', cancel)
     with pytest.raises(DataflowError) as failure:
-        with RunContext.start(tmp_path/'run'), data.local_execution(worker_mode='thread'):
+        with RunContext.start(tmp_path/'run'), _local_execution(worker_mode='thread'):
             data.range(5).run()
     assert failure.value.code == 'CANCELLED'
 
@@ -256,12 +257,12 @@ def test_run_reuses_confirmed_prefix_on_cold_resume(tmp_path, monkeypatch):
         return result
     limits = {'checkpoint_rows': 2, 'checkpoint_interval_ms': 60000}
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path/'run', limits=limits) as run, data.local_execution(worker_mode='thread'):
+        with RunContext.start(tmp_path/'run', limits=limits) as run, _local_execution(worker_mode='thread'):
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowCheckpointCoordinator, 'commit', interrupt)
                 data.range(8).run()
-    with RunContext.resume(ref) as run, data.local_execution(worker_mode='thread'):
+    with RunContext.resume(ref) as run, _local_execution(worker_mode='thread'):
         before = run.journal.execution_commits('action-1')
         result = data.range(8).run()
         assert run.journal.execution_commits('action-1')[:len(before)] == before

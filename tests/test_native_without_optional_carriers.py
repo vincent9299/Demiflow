@@ -17,8 +17,9 @@ class NoOptionalCarrier(importlib.abc.MetaPathFinder):
             raise AssertionError('Ordinary execution touched optional carrier: ' + fullname)
 sys.meta_path.insert(0, NoOptionalCarrier())
 from demiflow import data
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow.execution.hosts import endpoints, configuration
-with data.local_execution(workers=1, worker_mode='thread'):
+with _local_execution(workers=1, worker_mode='thread'):
     rows = data.from_items([{'id': 1}, {'id': 2}]).map(lambda row: {'id': row['id'] + 1}).take_all(max_rows=4, max_bytes=65536)
 assert sorted(row['id'] for row in rows) == [2, 3]
 assert not any(n.split('.')[0] in {'ray', 'datafusion'} for n in sys.modules)

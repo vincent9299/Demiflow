@@ -1,4 +1,5 @@
 """Finite aggregation as a normal Dataset transform and normal action input."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import pytest
 
 from demiflow import data
@@ -26,7 +27,7 @@ class Ordered(AggregateFnV2):
 
 
 def test_aggregate_emits_to_downstream_only_after_real_eoi(tmp_path):
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution(
+    with RunContext.start(tmp_path / 'run') as run, _local_execution(
             workers=3, partitions=3, worker_mode='thread', temp_directory=str(tmp_path)):
         source = data.range(97).filter(lambda row: row['id'] % 3 == 0)
         aggregate = source.aggregate(Sum('id', alias_name='total'), Count(alias_name='count'), Ordered())
@@ -39,7 +40,7 @@ def test_aggregate_emits_to_downstream_only_after_real_eoi(tmp_path):
 
 
 def test_empty_input_produces_a_normal_row_with_builtin_and_custom_values(tmp_path):
-    with RunContext.start(tmp_path / 'run'), data.local_execution(
+    with RunContext.start(tmp_path / 'run'), _local_execution(
             workers=1, worker_mode='thread', temp_directory=str(tmp_path)):
         aggregate = data.range(0).aggregate(Count('id', ignore_nulls=True), Sum('id', ignore_nulls=False),
                                             Mean('id', ignore_nulls=False), Ordered(),
@@ -58,7 +59,7 @@ def test_completed_aggregate_result_replays_through_ordinary_action(tmp_path, mo
 
     expected = [{'total': 21}]
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path / 'run') as run, data.local_execution(
+        with RunContext.start(tmp_path / 'run') as run, _local_execution(
                 workers=1, worker_mode='thread', temp_directory=str(tmp_path)):
             reference = run.ref
             assert pipeline() == expected
@@ -67,7 +68,7 @@ def test_completed_aggregate_result_replays_through_ordinary_action(tmp_path, mo
             raise Interrupted('stop after the committed action')
     from demiflow.execution.kernels import aggregate
     monkeypatch.setattr(aggregate, 'finish_aggregate', lambda *a, **k: pytest.fail('finished node was folded again'))
-    with RunContext.resume(reference) as resumed, data.local_execution(
+    with RunContext.resume(reference) as resumed, _local_execution(
             workers=1, worker_mode='thread', temp_directory=str(tmp_path)):
         assert pipeline() == expected
         assert resumed.journal.execution_commits('action-1') == commits
@@ -96,12 +97,12 @@ def test_recovery_after_first_input_cut_yields_one_aggregate_row(tmp_path, monke
         patched.setattr(DataflowCheckpointCoordinator, 'commit', commit)
         with pytest.raises(Interrupted, match='finite input checkpoint'):
             with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 16,
-                    'checkpoint_interval_ms': 60000}) as run, data.local_execution(
+                    'checkpoint_interval_ms': 60000}) as run, _local_execution(
                         workers=2, worker_mode='thread', temp_directory=str(tmp_path)):
                 reference = run.ref
                 consume()
     assert len(boundary) == 1
-    with RunContext.resume(reference) as resumed, data.local_execution(
+    with RunContext.resume(reference) as resumed, _local_execution(
             workers=2, worker_mode='thread', temp_directory=str(tmp_path)):
         assert consume() == [{'total': sum(range(193)), 'count': 193}]
         assert any(fact['commit_id'] == boundary[0] and fact['status'] == 'acked'
@@ -117,7 +118,7 @@ def test_recovery_after_first_input_cut_yields_one_aggregate_row(tmp_path, monke
     ('std', ('id',), {'std(id)': 1.0}),
 ])
 def test_public_helpers_remain_lazy_until_take(tmp_path, method, args, expected):
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution(
+    with RunContext.start(tmp_path / 'run') as run, _local_execution(
             workers=1, worker_mode='thread', temp_directory=str(tmp_path)):
         source = data.range(3)
         result = getattr(source, method)(*args)

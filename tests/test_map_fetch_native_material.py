@@ -1,4 +1,5 @@
 """The public destination-free fetch uses ordinary workers and run artifacts."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import hashlib
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -38,7 +39,7 @@ def test_map_fetch_downloads_through_the_regular_sdk_and_keeps_the_result(tmp_pa
         monkeypatch.setattr(KernelScratch, 'promote', observe)
     with origin_server() as (url, calls), RunContext.start(tmp_path / 'run') as run:
         policy = FetchPolicy(max_object_bytes=128*1024, http=HttpSource(allow_private=True))
-        with data.local_execution(workers=2, partitions=1, worker_mode=worker_mode):
+        with _local_execution(workers=2, partitions=1, worker_mode=worker_mode):
             dataset = data.from_items([{'request': url + '/file'}]).map_fetch(policy=policy, concurrency=1)
             result = dataset.repartition(2).map(digest_download).take_all(max_rows=4, max_bytes=4*1024**2)
         digest = hashlib.sha256(BODY).hexdigest()
@@ -77,7 +78,7 @@ def test_failed_bodies_and_real_http_retries_close_the_original_scratch(
     with origin_server() as (url, calls), RunContext.start(tmp_path / 'run') as run:
         policy = FetchPolicy(max_object_bytes=maximum, max_attempts=2, backoff_initial_s=.001,
                              http=HttpSource(allow_private=True))
-        with data.local_execution(workers=1, partitions=1, worker_mode='thread'):
+        with _local_execution(workers=1, partitions=1, worker_mode='thread'):
             rows = data.from_items([{'request': {'uri': url + path, **constraints}}]).map_fetch(
                 policy=policy, concurrency=1).take_all(max_rows=4, max_bytes=4*1024**2)
         assert rows[0]['result']['status'] == 'error'
@@ -105,13 +106,13 @@ def test_acked_download_reopens_from_publication_without_resending(tmp_path):
             pass
 
         with pytest.raises(Interrupted):
-            with RunContext.start(tmp_path / 'run') as run, data.local_execution(worker_mode='thread', partitions=1):
+            with RunContext.start(tmp_path / 'run') as run, _local_execution(worker_mode='thread', partitions=1):
                 original = action()
                 commits = run.journal.execution_commits('action-1')
                 assert commits[-1]['status'] == 'acked'
                 ref = run.ref
                 raise Interrupted
-        with RunContext.resume(ref) as replay, data.local_execution(worker_mode='thread', partitions=1):
+        with RunContext.resume(ref) as replay, _local_execution(worker_mode='thread', partitions=1):
             assert action() == original
             assert replay.journal.execution_commits('action-1') == commits
             assert calls == {'/file': 1}
@@ -124,7 +125,7 @@ def test_map_fetch_has_no_destination_and_rejects_undeclared_request_policy(tmp_
             dataset.map_fetch(store='first-result')
         policy = FetchPolicy(http=HttpSource(allow_private=True))
         with pytest.raises(DataflowError, match='Unknown run request policy: undeclared'):
-            with RunContext.start(tmp_path / 'run'), data.local_execution(worker_mode='thread', partitions=1):
+            with RunContext.start(tmp_path / 'run'), _local_execution(worker_mode='thread', partitions=1):
                 dataset.map_fetch(policy=policy, request_policy='undeclared').take_all(max_rows=1, max_bytes=65536)
         assert calls == {}
 
@@ -148,7 +149,7 @@ def test_unknown_transport_drain_preserves_grant_and_fences_reopened_sdk(tmp_pat
                 policy=policy, concurrency=1).take_all(max_rows=4, max_bytes=4*1024**2)
 
         with pytest.raises(IntentionalInterruption):
-            with RunContext.start(tmp_path / 'run') as run, data.local_execution(worker_mode='thread', partitions=1):
+            with RunContext.start(tmp_path / 'run') as run, _local_execution(worker_mode='thread', partitions=1):
                 ref = run.ref
                 with monkeypatch.context() as patch:
                     patch.setattr(httpx.Response, 'aclose', lose_close)
@@ -160,7 +161,7 @@ def test_unknown_transport_drain_preserves_grant_and_fences_reopened_sdk(tmp_pat
                 assert reserved_wire > len(BODY) and run.journal.budget_consumed('raw_disk_bytes') == 0
                 raise IntentionalInterruption
         with pytest.raises(IntentionalInterruption):
-            with RunContext.resume(ref) as replay, data.local_execution(worker_mode='thread', partitions=1):
+            with RunContext.resume(ref) as replay, _local_execution(worker_mode='thread', partitions=1):
                 with pytest.raises((DataflowError, ValueError)):
                     action()
                 assert calls == {'/file': 1}
@@ -175,7 +176,7 @@ def test_unsealed_ordinary_callback_cannot_attach_a_typed_material(tmp_path):
     async def forged(row):
         return MaterialOutput(row)
 
-    with interrupted_run(tmp_path / 'run'), data.local_execution(worker_mode='thread', partitions=1):
+    with interrupted_run(tmp_path / 'run'), _local_execution(worker_mode='thread', partitions=1):
         rows = data.from_items([{'i': 1}]).map(forged)
         with pytest.raises(DataflowError, match='Ordinary callback cannot attach runtime materials'):
             rows.take_all(max_rows=4, max_bytes=4*1024**2)

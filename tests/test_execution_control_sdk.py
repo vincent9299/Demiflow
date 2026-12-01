@@ -3,6 +3,7 @@
 The business probes record actual callback lifetime, including generator yields.
 They never grant capacity or replace the scheduler, journal, or worker transport.
 """
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import asyncio
 from contextlib import contextmanager
 import os
@@ -69,7 +70,7 @@ def execution(directory, *, groups=None, mode='process', workers=4, partitions=1
     with RunContext.start(directory, execution=config,
             limits={'timeout_s': 20, 'cancel_grace_s': 3,
                     'max_row_bytes': 8192, 'max_batch_bytes': 65536}) as run:
-        with data.local_execution(workers=workers, worker_mode=mode, partitions=partitions,
+        with _local_execution(workers=workers, worker_mode=mode, partitions=partitions,
                 memory_bytes=config.memory_bytes, batch_rows=4, block_size=2):
             yield run
 

@@ -1,4 +1,5 @@
 """Real separate Worker stages enforce a sealed window beside actual saves."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import replace
 import threading
 import time
@@ -75,7 +76,7 @@ def test_separate_real_workers_progress_during_save_then_stop_at_original_window
     monkeypatch.setattr(DataflowExecution, '_handle_event', observe)
     monkeypatch.setattr(DataflowExecution, '_finish_publication', finished)
     try:
-        with RunContext.start(tmp_path / 'run', limits=LIMITS), data.local_execution(
+        with RunContext.start(tmp_path / 'run', limits=LIMITS), _local_execution(
                 workers=4, partitions=1, worker_mode='thread'):
             assert pipeline().take_all(max_rows=16, max_bytes=65536) == [{'id': i} for i in range(16)]
         assert len(runners) >= 2 and entered.is_set() and returned.is_set()
@@ -105,14 +106,14 @@ def test_separate_real_workers_cold_resume_original_boundary_without_duplicate_r
                 raise InterruptedAfterAcknowledgement()
         return finish(execution, image)
     with pytest.raises(InterruptedAfterAcknowledgement):
-        with RunContext.start(tmp_path / 'run', limits=LIMITS) as run, data.local_execution(
+        with RunContext.start(tmp_path / 'run', limits=LIMITS) as run, _local_execution(
                 workers=4, partitions=1, worker_mode=worker_mode):
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, '_finish_publication', interrupt)
                 pipeline().take_all(max_rows=16, max_bytes=65536)
     assert len(acknowledged) == 1
-    with RunContext.resume(ref) as run, data.local_execution(workers=4, partitions=1, worker_mode=worker_mode):
+    with RunContext.resume(ref) as run, _local_execution(workers=4, partitions=1, worker_mode=worker_mode):
         before = run.journal.execution_commits('action-1')
         assert pipeline().take_all(max_rows=16, max_bytes=65536) == [{'id': i} for i in range(16)]
         assert run.journal.execution_commits('action-1')[:len(before)] == before

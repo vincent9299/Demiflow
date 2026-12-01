@@ -1,4 +1,5 @@
 """Ordinary fetch cannot publish a short or failed scratch write as content."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import errno
 import hashlib
 import os
@@ -35,7 +36,7 @@ def test_partial_writes_complete_or_fail_before_prepare(tmp_path,monkeypatch,fai
     monkeypatch.setattr(os,'pwrite',short_write)
     with origin_server() as (url,calls):
         try:
-            with RunContext.start(tmp_path/'run'), data.local_execution(
+            with RunContext.start(tmp_path/'run'), _local_execution(
                     workers=1,partitions=1,worker_mode='thread'):
                 rows=data.from_items([{'request':{'uri':url+'/file'}}]).map_fetch(
                     concurrency=1,policy=FetchPolicy(max_object_bytes=128*1024,

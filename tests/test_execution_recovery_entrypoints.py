@@ -1,4 +1,5 @@
 """Platform entry scopes and the formal sink SPI, without business adapters."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 from pathlib import Path
 
@@ -113,7 +114,7 @@ def test_pipeline_reuses_launcher_scope_and_bad_return_cannot_succeed(tmp_path):
 
 def test_local_session_and_plain_python_use_same_context(tmp_path):
     with RunContext.start(tmp_path / 'run') as run:
-        with data.local_execution(workers=1, worker_mode='thread') as session:
+        with _local_execution(workers=1, worker_mode='thread') as session:
             assert session.run_ref == run.ref
             assert data.range(3).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'id': 0}, {'id': 1}, {'id': 2}]
     assert RunJournal(tmp_path / 'run').execution_status()['status'] == 'succeeded'

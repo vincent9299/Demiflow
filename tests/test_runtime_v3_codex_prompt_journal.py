@@ -1,4 +1,5 @@
 """Codex Prompt uses the original native journal, including replay and ceilings."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 
 import pytest
@@ -25,7 +26,7 @@ def test_native_codex_response_and_replay_have_one_budget_authority(tmp_path, fa
 
     limits = {'memory_bytes': 2 * 1024**3, 'max_state_bytes': 16 * 1024**2}
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path/'run', limits=limits) as run, data.local_execution(workers=8):
+        with RunContext.start(tmp_path/'run', limits=limits) as run, _local_execution(workers=8):
             ref = run.ref
             rows = pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert rows[0]['answer'] == 7 and rows[0].get('error') is None
@@ -34,7 +35,7 @@ def test_native_codex_response_and_replay_have_one_budget_authority(tmp_path, fa
                 assert db.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone() is None
                 assert db.execute("SELECT consumed FROM runtime_budgets WHERE name='requests'").fetchone()[0] == 1
             raise Interrupted()
-    with RunContext.resume(ref) as run, data.local_execution(workers=8):
+    with RunContext.resume(ref) as run, _local_execution(workers=8):
         assert pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3) == rows
         with run.journal._connection() as db:
             assert db.execute("SELECT consumed FROM runtime_budgets WHERE name='requests'").fetchone()[0] == 1

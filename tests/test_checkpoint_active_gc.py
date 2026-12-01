@@ -1,4 +1,5 @@
 """Actual original two-generation retirement, live pause and physical refund."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -59,7 +60,7 @@ def test_only_retired_p_material_is_removed_during_original_live_action(tmp_path
             return reference
         return state_put(artifacts, state_id, value)
     with pytest.raises(FirstGeneration):
-        with RunContext.start(tmp_path / 'run') as run, data.local_execution(worker_mode='thread', workers=1):
+        with RunContext.start(tmp_path / 'run') as run, _local_execution(worker_mode='thread', workers=1):
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowCheckpointCoordinator, '_project_whole_image', extra)
@@ -143,6 +144,6 @@ def test_only_retired_p_material_is_removed_during_original_live_action(tmp_path
         StateArtifacts(run).read(fact['prepared']['state']['dataflow-cut-v3'])
         return finish(execution, image)
     monkeypatch.setattr(DataflowExecution, '_finish_publication', collect)
-    with RunContext.resume(ref) as run, data.local_execution(worker_mode='thread', workers=1):
+    with RunContext.resume(ref) as run, _local_execution(worker_mode='thread', workers=1):
         assert data.range(4).take_all(max_rows=10, max_bytes=65536) == [{'id': i} for i in range(4)]
     assert checked

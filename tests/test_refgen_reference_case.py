@@ -1,4 +1,5 @@
 """Full reference Dataset graph; only external model transport is synthetic."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from collections import Counter
 import importlib.util
 import json
@@ -90,7 +91,7 @@ def test_full_case_real_http_objects_fixed_delivery_and_history_replay(case_modu
         # before it could finalize. Resume must return that authenticated result.
         with pytest.raises(InterruptedAfterFinalAck):
             with RunContext.start(root / 'run', limits=LIMITS) as run:
-                with data.local_execution(workers=4, partitions=1, worker_mode='thread', memory_bytes=384 * 1024**2):
+                with _local_execution(workers=4, partitions=1, worker_mode='thread', memory_bytes=384 * 1024**2):
                     receipt = flow._execute(**config)
                 raise InterruptedAfterFinalAck('controlled interruption after the final action ACK')
         assert receipt.status == 'committed'
@@ -131,7 +132,7 @@ def test_full_case_real_http_objects_fixed_delivery_and_history_replay(case_modu
         before_counts = dict(server['counts'])
         before_versions = {name: lance.dataset(str(root / name)).version for name in ('questions.lance', 'results.lance')}
         with RunContext.resume(run.ref):
-            with data.local_execution(workers=4, partitions=1, worker_mode='thread', memory_bytes=384 * 1024**2):
+            with _local_execution(workers=4, partitions=1, worker_mode='thread', memory_bytes=384 * 1024**2):
                 replay = flow._execute(**config)
         assert replay.status == 'committed'
         assert server['counts'] == before_counts
@@ -145,7 +146,7 @@ def test_failed_generation_keeps_both_score_positions_and_fixed_denominators(cas
     with fixture.model_transport(fail_boogu_at=1) as server:
         config = fixture.create_inputs(root, base=server['base'])
         with RunContext.start(root / 'run', limits=LIMITS):
-            with data.local_execution(workers=4, partitions=1, worker_mode='thread', memory_bytes=384 * 1024**2):
+            with _local_execution(workers=4, partitions=1, worker_mode='thread', memory_bytes=384 * 1024**2):
                 flow._execute(**config)
         assert not server['errors'], server['errors']
         assert server['counts'] == Counter(quality=2, focus=1, author=1, synthesis=1,
@@ -186,7 +187,7 @@ def test_unreadable_inputs_preserve_failed_scores_without_model_calls(case_modul
         for image in (root / 'input-images').glob('*.png'):
             image.unlink()
         with RunContext.start(root / 'run', limits=LIMITS):
-            with data.local_execution(workers=4, partitions=1, worker_mode='thread', memory_bytes=384 * 1024**2):
+            with _local_execution(workers=4, partitions=1, worker_mode='thread', memory_bytes=384 * 1024**2):
                 receipt = flow._execute(**config)
         assert receipt.status == 'committed'
         assert not server['requests'] and not server['errors']

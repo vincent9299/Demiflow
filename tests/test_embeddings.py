@@ -1,4 +1,5 @@
 """Real HTTP, object reads and journals; deterministic fixture vectors, no GPU."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import asyncio
 import base64
 from dataclasses import replace
@@ -189,7 +190,7 @@ def test_adaptive_gate_bounds_fresh_requests_and_excludes_replay(server, tmp_pat
     monkeypatch.setattr(EmbeddingActor, 'astart', observe_start)
     # Bind the Dataset while entering the provider, then observe the actual
     # worker-owned gates. Existing Datasets retain their original executor.
-    with data.local_execution(worker_mode='thread'):
+    with _local_execution(worker_mode='thread'):
         ds = node(server, tmp_path, [{'text': str(i)} for i in range(9)],
                   batch_size=1, concurrency=3, queue_depth=1, request_policy=policy)
         ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
@@ -289,7 +290,7 @@ def test_budget_and_blocking_io_stay_bounded(server, tmp_path, monkeypatch):
             with lock: state['active'] -= 1
     monkeypatch.setattr(runtime, 'prepare', slow_prepare)
     with pytest.raises(PromptBudgetExceededError):
-        with data.local_execution(worker_mode='thread'):
+        with _local_execution(worker_mode='thread'):
             ds = node(server, tmp_path, batch_size=1, concurrency=4, max_requests=2)
             ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(server['bodies']) <= 2 and 0 < state['peak'] <= 2
@@ -478,7 +479,7 @@ def test_prefetch_overlaps_cpu_http_without_diagnostic_report_or_exceeding_reque
     profile = tmp_path / 'profile.json'
     # Bind creation as well as execution to this actual thread worker so the
     # preparation and HTTP observers see the same in-memory events.
-    with data.local_execution(worker_mode='thread'):
+    with _local_execution(worker_mode='thread'):
         ds = data.from_items([{'text': 'first'}, {'text': 'second'}, {'text': 'third'}]).map_embeddings(
             model=server['model'], inputs={'text': 'text'}, batch_size=1, concurrency=1,
             prefetch_batches=1, call_output='call', options={'prepare_workers': 1, 'io_workers': 1,
@@ -588,7 +589,7 @@ def test_byte_packing_decodes_each_image_once_and_preserves_pixels(server, tmp_p
         Image.effect_noise((size,size),100).convert('RGB').save(path)
         rows.append({'id':i, 'image':{'uri':path.as_uri(),'sha256':hashlib.sha256(path.read_bytes()).hexdigest()}})
     model=replace(server['model'], input_format='chat', image_transport='original_if_compatible')
-    with data.local_execution(worker_mode='thread'):
+    with _local_execution(worker_mode='thread'):
         result=data.from_items(rows).map_embeddings(model=model, inputs={'image':'image'},
             batch_size=5, call_output='call', error_output='error',
             options={'batch_request_bytes':8000,'max_request_bytes':128*1024}).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)

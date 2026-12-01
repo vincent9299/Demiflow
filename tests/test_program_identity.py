@@ -1,4 +1,5 @@
 """Program identity records actual current definitions, without historical projection."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from copy import deepcopy
 from hashlib import sha256
 import inspect
@@ -77,7 +78,7 @@ def test_current_sdk_nested_closure_roundtrips_with_its_real_identity(tmp_path):
     def predicate(output):
         return data.from_items([{'id': 1, 'k': 'z'}]).deduplicate(
             'k', path=tmp_path / 'seen', key='id', output=output)._plan.operations[-1].callable.target
-    with data.local_execution():
+    with _local_execution():
         original = predicate('dedup')
         different = predicate('second')
     assert describe(original)['source_hash'] == sha256(_source(original)).hexdigest()

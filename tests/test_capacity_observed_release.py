@@ -4,6 +4,7 @@ Real processes and private capacity domains throughout. The ledger releases a
 record only on the physical facts of the cleanup contract; everything it cannot
 establish keeps its charge, and the original run still settles its own scope.
 """
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from concurrent.futures import ProcessPoolExecutor
 import json
 import multiprocessing
@@ -182,7 +183,7 @@ def test_a_wait_longer_than_a_second_admits_as_soon_as_capacity_returns(tmp_path
         pool.cancel_reservation('other-run')
         freed.append(time.monotonic())
     threading.Timer(1.6, free).start()
-    with RunContext.start(tmp_path / 'run'), data.local_execution():
+    with RunContext.start(tmp_path / 'run'), _local_execution():
         assert data.from_items([{'x': 1}]).map(lambda row: {'x': row['x'] + 1}).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'x': 2}]
     assert freed and time.monotonic() - freed[0] < 5
     assert pool.snapshot()['charged'] == {'cpu_millis': 0, 'memory_bytes': 0}
@@ -422,7 +423,7 @@ def test_an_admission_timeout_says_who_holds_the_domain(tmp_path, monkeypatch):
     monkeypatch.setattr(driver, 'make_driver_services', lambda action, *, policy, bounds: original(
         action, policy=replace(policy, control_timeout_ms=300), bounds=bounds))
     with pytest.raises(DataflowError) as error:
-        with RunContext.start(tmp_path / 'run'), data.local_execution():
+        with RunContext.start(tmp_path / 'run'), _local_execution():
             data.from_items([{'x': 1}]).map(lambda row: row).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert error.value.code == 'CAPACITY_PENDING'
     assert str(error.value).startswith('CAPACITY_PENDING: Worker admission deadline exceeded before business activation: ')

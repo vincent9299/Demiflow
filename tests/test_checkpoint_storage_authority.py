@@ -1,4 +1,5 @@
 """A real ACKed SDK generation and real inode facts authorize only one pause."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import replace
 import time
 
@@ -26,7 +27,7 @@ def _in_generation(tmp_path, monkeypatch, check):
             checked.append(True)
         return finish(execution, image)
     monkeypatch.setattr(DataflowExecution, '_finish_publication', inspect)
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution(worker_mode='thread'):
+    with RunContext.start(tmp_path / 'run') as run, _local_execution(worker_mode='thread'):
         assert data.range(3).take_all(max_rows=10, max_bytes=65536) == [{'id': i} for i in range(3)]
     assert checked
 

@@ -1,4 +1,5 @@
 """Real block layout, identity-compatible sidecars, and append-only snapshots."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import asdict, replace
 import hashlib
 import json
@@ -67,7 +68,7 @@ def test_forest_appends_without_rewriting_prior_prefix_and_restores():
 @pytest.mark.parametrize('rows,blocks', [(7, 3), (2, 5), (0, 4)])
 def test_real_materialize_has_requested_blocks_and_preserves_rows(tmp_path, rows, blocks):
     source = [{'n': i} for i in range(rows)]
-    with RunContext.start(tmp_path/'run'), data.local_execution(workers=1, memory_bytes=32 << 20):
+    with RunContext.start(tmp_path/'run'), _local_execution(workers=1, memory_bytes=32 << 20):
         result = data.from_items(source).repartition(blocks).map(lambda r: {'n': r['n'] + 1}).materialize()
         try:
             assert result.num_blocks() == blocks
@@ -78,7 +79,7 @@ def test_real_materialize_has_requested_blocks_and_preserves_rows(tmp_path, rows
 
 def test_real_target_rows_and_shuffle_partition_setting(tmp_path):
     source = [{'n': i} for i in range(9)]
-    with RunContext.start(tmp_path/'run'), data.local_execution(workers=1, partitions=4, memory_bytes=32 << 20):
+    with RunContext.start(tmp_path/'run'), _local_execution(workers=1, partitions=4, memory_bytes=32 << 20):
         target = data.from_items(source).repartition(target_num_rows_per_block=2).materialize()
         shuffled = data.from_items(source).random_shuffle(seed=17).materialize()
         try:
@@ -116,7 +117,7 @@ def _block_records(saved):
 
 def test_real_hash_blocks_colocate_keys_sort_and_keep_multiplicity(tmp_path):
     source = [{'key': i % 4, 'n': i} for i in range(12)]
-    with RunContext.start(tmp_path/'run'), data.local_execution(workers=2, memory_bytes=32 << 20):
+    with RunContext.start(tmp_path/'run'), _local_execution(workers=2, memory_bytes=32 << 20):
         saved = data.from_items(source).repartition(3, shuffle=True, keys=['key'], sort=True).materialize()
         try:
             seen = {}
@@ -141,7 +142,7 @@ def test_batch_flushes_at_real_block_boundary_and_scalar_is_global(tmp_path):
     def batch(table):
         rows = table.to_pylist()
         return [{'n': row['n'], 'batch': len(rows)} for row in rows]
-    with RunContext.start(tmp_path/'run'), data.local_execution(workers=2, memory_bytes=32 << 20):
+    with RunContext.start(tmp_path/'run'), _local_execution(workers=2, memory_bytes=32 << 20):
         saved = data.from_items([{'n': n} for n in range(7)]).repartition(3).map_batches(batch, batch_size=10, batch_format="pyarrow").materialize()
         try:
             assert saved.num_blocks() == 3
@@ -167,12 +168,12 @@ def test_real_partition_manifest_survives_native_committed_recovery(tmp_path, mo
             raise Interrupted()
         return image
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path/'run') as run, data.local_execution(workers=2, memory_bytes=32 << 20):
+        with RunContext.start(tmp_path/'run') as run, _local_execution(workers=2, memory_bytes=32 << 20):
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowCheckpointCoordinator, 'commit', after_final)
                 recovery_dataset().materialize()
-    with RunContext.resume(ref) as run, data.local_execution(workers=2, memory_bytes=32 << 20):
+    with RunContext.resume(ref) as run, _local_execution(workers=2, memory_bytes=32 << 20):
         before = run.journal.execution_commits('action-1')
         saved = recovery_dataset().materialize()
         try:
@@ -184,7 +185,7 @@ def test_real_partition_manifest_survives_native_committed_recovery(tmp_path, mo
 
 
 def test_randomize_blocks_preserves_within_block_order_and_empty_blocks(tmp_path):
-    with RunContext.start(tmp_path/'run'), data.local_execution(workers=2, memory_bytes=32 << 20):
+    with RunContext.start(tmp_path/'run'), _local_execution(workers=2, memory_bytes=32 << 20):
         saved = data.from_items([{'n': i} for i in range(8)]).repartition(4).randomize_block_order(seed=23).materialize()
         empty = data.from_items([]).repartition(4).randomize_block_order(seed=23).materialize()
         try:

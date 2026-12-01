@@ -1,4 +1,5 @@
 """Cooperative effect drain uses original admission and lifecycle authorities."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -103,7 +104,7 @@ def test_real_native_and_private_admitted_responses_survive_cooperative_stop(tmp
     options = {'sqlite_journal': {'path': str(path)}} if private else {}
     with pytest.raises(ServiceStopped, match='operator_stop_file'):
         with RunContext.start(tmp_path/'run', limits={'max_requests': 2}) as run, \
-                data.local_execution(workers=4, worker_mode=mode):
+                _local_execution(workers=4, worker_mode=mode):
             data.from_items([{'text': str(i)} for i in range(10)]).map_embeddings(
                 model=server['model'], inputs={'text': 'text'}, batch_size=1, concurrency=2,
                 options=options).run_stream(stop_file=stop)

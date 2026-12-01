@@ -48,6 +48,7 @@ CHILD = r'''
 import json,os,sys
 from pathlib import Path
 from demiflow import data
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow.embeddings import EmbeddingModel
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.journal.run_journal import RunJournal
@@ -88,7 +89,7 @@ p=root/'run'
 prior=RunJournal(p).recovery_identity() if p.exists() else None
 ctx=RunContext.resume(RunRef(str(p),prior['run_id'])) if prior else RunContext.start(p,
  limits={'timeout_s':45,'checkpoint_rows':64,'checkpoint_interval_ms':100,'max_requests':1})
-with ctx as run,data.local_execution(workers=4):
+with ctx as run,_local_execution(workers=4):
  rows=data.from_items([{'text':'one'}]).map_embeddings(
    model=EmbeddingModel('fixture','v1',3,url+'/v1'),inputs={'text':'text'},
    batch_size=8,concurrency=2,max_requests=1).take_all(max_rows=128, max_bytes=65536)

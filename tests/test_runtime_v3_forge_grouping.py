@@ -1,4 +1,5 @@
 """Real finite/timed grouping and prefix inputs through checked Dataset plans."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import importlib.util
 import lance
 import pytest
@@ -28,7 +29,7 @@ def test_group_and_prefix_checked_actual_receipt(tmp_path,catalog,expression,exp
         source_root=tmp_path,limits=DEFAULT_LIMITS,record=lambda *args:None,
         observe=lambda *args,**kwargs:observations.append((args,kwargs)),check_stop=lambda:None,
         report_digest=report['digest'])
-    with RunContext.start(tmp_path/'run') as run,data.local_execution(workers=8),checked.bind_context():
+    with RunContext.start(tmp_path/'run') as run,_local_execution(workers=8),checked.bind_context():
         receipt=module.run(**args)
         assert run.journal.execution_commits(report['actions'][0])[-1]['status']=='acked'
     assert lance.dataset(str(args['target'].uri)).to_table().to_pylist()==expected
@@ -60,6 +61,6 @@ def test_prepend_actual_prefix_is_recursively_checked(tmp_path,catalog):
     checked=CheckedExecution(**{k:report[k] for k in ('nodes','edges','actions','operators')},
         source_root=tmp_path,limits=DEFAULT_LIMITS,record=lambda *args:None,check_stop=lambda:None)
     from demiflow.data.runtime_contract import RuntimeContractError
-    with RunContext.start(tmp_path/'run'),data.local_execution(workers=8),pytest.raises(RuntimeContractError,match='limit'):
+    with RunContext.start(tmp_path/'run'),_local_execution(workers=8),pytest.raises(RuntimeContractError,match='limit'):
         with checked.bind_context():module.run(**args)
     assert not (tmp_path/'output.lance').exists()

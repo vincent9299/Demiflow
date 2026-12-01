@@ -4,6 +4,7 @@
 and binds the report context. ``lower_action`` resolves it once at entry when the
 caller passes none, and uses exactly what it is given when the caller passes one.
 """
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import os
 
 import pytest
@@ -233,7 +234,7 @@ def test_public_sdk_action_passes_driver_local_inputs_and_runs_in_requested_proc
         return execute(request, **options)
 
     monkeypatch.setattr(dataflow_api, 'execute_action', observe_request)
-    with RunContext.start(tmp_path / 'run'), data.local_execution(
+    with RunContext.start(tmp_path / 'run'), _local_execution(
         workers=1, partitions=1, batch_rows=3, worker_mode='process'
     ) as session:
         dataset = data.from_items([{'x': 1}, {'x': 2}]).map(identity)

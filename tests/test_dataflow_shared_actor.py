@@ -1,4 +1,5 @@
 """Actual shared actor execution, lifecycle and original checkpoint authority."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import asyncio
 import json
 from pathlib import Path
@@ -85,7 +86,7 @@ def test_same_actor_has_one_state_and_lifecycle(tmp_path, monkeypatch, worker_mo
     traces = capture_images(monkeypatch)
     actor = Counter(tmp_path/'actor.jsonl')
     with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 4, 'checkpoint_interval_ms': 60000, 'max_row_bytes': 1024**2, 'max_batch_bytes': 1024**2}), \
-            data.local_execution(worker_mode=worker_mode, workers=3, partitions=1):
+            _local_execution(worker_mode=worker_mode, workers=3, partitions=1):
         result = build(actor).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(result, key=lambda r: r['id']) == [{'id': i} for i in range(12)]
     assert traces and any(not trace["final"] for trace in traces)
@@ -106,7 +107,7 @@ def test_distinct_same_value_actors_keep_two_owners(tmp_path, monkeypatch):
     traces = capture_images(monkeypatch)
     first, second = Counter(tmp_path/'events'), Counter(tmp_path/'events')
     with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 4, 'max_row_bytes': 1024**2, 'max_batch_bytes': 1024**2}), \
-            data.local_execution(worker_mode='thread', workers=3, partitions=1):
+            _local_execution(worker_mode='thread', workers=3, partitions=1):
         result = build(first, second=second).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(result) == 12
     assert traces
@@ -163,10 +164,10 @@ def test_shared_actor_resumes_original_cut_once(tmp_path, monkeypatch, worker_mo
     limits = {'checkpoint_rows': 4, 'checkpoint_interval_ms': 60000,
               'max_row_bytes': 1024**2, 'max_batch_bytes': 1024**2}
     with pytest.raises(RuntimeError, match='shared-owner-cut-crash'):
-        with RunContext.start(tmp_path/'run', limits=limits) as run, data.local_execution(worker_mode=worker_mode, workers=3, partitions=1):
+        with RunContext.start(tmp_path/'run', limits=limits) as run, _local_execution(worker_mode=worker_mode, workers=3, partitions=1):
             build(actor).materialize()
     assert len(fault) == 1
-    with RunContext.resume(run.ref), data.local_execution(worker_mode=worker_mode, workers=3, partitions=1):
+    with RunContext.resume(run.ref), _local_execution(worker_mode=worker_mode, workers=3, partitions=1):
         result = build(Counter(tmp_path/'events')).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(result, key=lambda r: r['id']) == [{'id': i} for i in range(12)]
     events = [json.loads(v) for v in Path(actor.log).read_text().splitlines()]
@@ -196,7 +197,7 @@ def test_shared_explicit_infeasible_grant_rejects_before_start(tmp_path):
         # Three concurrent stages share one actor and so one worker; each holds
         # at least one call (3 x 16 MiB), more than a 128 MiB run grants one worker.
         with RunContext.start(tmp_path/'run', limits={'max_row_bytes': 16*1024**2,
-                'max_batch_bytes': 16*1024**2}), data.local_execution(
+                'max_batch_bytes': 16*1024**2}), _local_execution(
                 worker_mode='thread', workers=3, partitions=1, memory_bytes=128*1024**2):
             build(actor, concurrency=4).materialize()
     assert error.value.code == 'BUDGET_EXCEEDED'
@@ -213,7 +214,7 @@ def test_shared_sync_owner_survives_original_task_boundaries(tmp_path):
     actor = SyncCounter(tmp_path/'events')
     with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 2,
             'max_row_bytes': 1024**2, 'max_batch_bytes': 1024**2}), \
-            data.local_execution(batch_rows=2, workers=3, partitions=1):
+            _local_execution(batch_rows=2, workers=3, partitions=1):
         result = data.from_items([{'id': i} for i in range(6)]).map(
             actor, fn_kwargs={'amount': 2}).map(actor, fn_kwargs={'amount': 3}).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert result == [{'id': i} for i in range(6)]

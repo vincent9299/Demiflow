@@ -1,4 +1,5 @@
 """Logical release consumes original material and RPC evidence, preserving the host."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import asdict, replace
@@ -362,7 +363,7 @@ def test_actual_worker_releases_handoff_without_retiring_its_physical_instance(t
     monkeypatch.setattr(DriverJournalService, 'register_worker', capture)
     monkeypatch.setattr(WorkerGraphRunner, '_push_node', push)
     with (pytest.raises(DataflowError, match='original worker release probe ended'),
-          RunContext.start(tmp_path / 'run') as run, data.local_execution(worker_mode='thread', workers=1)):
+          RunContext.start(tmp_path / 'run') as run, _local_execution(worker_mode='thread', workers=1)):
         data.range(1).map(lambda row: row).take_all(max_rows=1, max_bytes=65536)
     assert len(done) == 1
     assert run.journal.artifact_owners(done[0], limit=10)[0] == ('driver-handoff',)

@@ -1,4 +1,5 @@
 """Real native recovery harness and explicitly separate actor component calls."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import asyncio
 
 import pytest
@@ -33,7 +34,7 @@ def collect_before_commit(dataset, directory, monkeypatch):
         raise BeforeCommit('test interruption before native commit')
 
     with pytest.raises(BeforeCommit):
-        with RunContext.start(directory) as run, data.local_execution():
+        with RunContext.start(directory) as run, _local_execution():
             reference = run.ref
             with monkeypatch.context() as fault:
                 fault.setattr(TerminalSubscription, 'read_admitted', observed)
@@ -45,7 +46,7 @@ def collect_before_commit(dataset, directory, monkeypatch):
 
 
 def resume_collect(dataset, reference):
-    with RunContext.resume(reference), data.local_execution():
+    with RunContext.resume(reference), _local_execution():
         return dataset.take_all(max_rows=1_000_000, max_bytes=1024**3)
 
 

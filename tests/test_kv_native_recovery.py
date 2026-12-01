@@ -1,4 +1,5 @@
 """Real Dataset writes and original commit recovery against a SQLite destination."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 import math
 import os
@@ -32,6 +33,7 @@ import json, os, sys
 from pathlib import Path
 import demiflow
 from demiflow import data
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow.kv import SQLiteKV
 from demiflow.execution.contracts.recovery_contract import UnresolvedCommit
 from demiflow.execution.checkpoint import commit
@@ -64,7 +66,7 @@ def finish(self, fact, sinks, acknowledge, *, initial_dispatch=False):
         raise
 commit.CommitCoordinator._finish=finish
 store=SQLiteKV(root/'index.sqlite','test',missing='empty')
-with _scope(root/'run') as run, data.local_execution(workers=1):
+with _scope(root/'run') as run, _local_execution(workers=1):
     sink=store.datasink(batch_rows=1,batch_bytes=32)
     result=data.from_items([{'key':'a','value':1},{'key':'b','value':2}]).map(observe).write(sink, mode='write').run()
     (root/'result.json').write_text(json.dumps({'attempt':run.attempt,
@@ -92,7 +94,7 @@ def test_empty_or_typed_duplicate_rows_keep_original_kv_encoding(tmp_path, empty
         {'key':'中文','value':{'text':'first','number':1.,'items':[1,None]}},
         {'key':'中文','value':{'text':'你好','number':-0.,'items':[2,None]}},
         {'key':'null','value':None}]
-    with RunContext.start(tmp_path/'run'), data.local_execution(workers=1):
+    with RunContext.start(tmp_path/'run'), _local_execution(workers=1):
         sink = store.datasink(batch_rows=1)
         result = data.from_items(rows).write(sink, mode='write').run()
         assert next(iter(result.write_receipts.values()))['data']['rows'] == len(rows)
@@ -175,7 +177,7 @@ def test_sqlite_duplicate_commit_and_abort_do_not_reapply_or_delete_publication(
         assert self.inspect(prepared, context) == result
         return result
     monkeypatch.setattr(KVDatasink, 'commit', twice)
-    with RunContext.start(tmp_path/'run') as run, data.local_execution(workers=1, worker_mode='thread'):
+    with RunContext.start(tmp_path/'run') as run, _local_execution(workers=1, worker_mode='thread'):
         sink = store.datasink()
         result = data.from_items([{'key': 'a', 'value': 1}]).write(sink, mode='write').run()
         assert next(iter(result.write_receipts.values()))['data']['rows'] == 1
@@ -187,7 +189,7 @@ def test_sqlite_capacity_failure_rolls_back_whole_native_commit(tmp_path):
     store = SQLiteKV(tmp_path/'index.sqlite', 'test', max_entries=1)
     store.put_many([('a', {'original': 1})])
     with pytest.raises(ValueError, match='capacity'):
-        with RunContext.start(tmp_path/'run') as run, data.local_execution(workers=1):
+        with RunContext.start(tmp_path/'run') as run, _local_execution(workers=1):
             data.from_items([{'key':'a','value':2}, {'key':'b','value':3}]).write(store.datasink(batch_rows=1), mode='write').run()
     assert store.get('a')['value'] == {'original': 1} and not store.get('b')['hit']
     assert _markers(store) == []
@@ -211,7 +213,7 @@ def test_prepare_inspection_locked_target_and_unpublished_abort(tmp_path, monkey
         raise ValueError('abort test finished without publication')
     monkeypatch.setattr(KVDatasink, 'prepare', checked)
     with pytest.raises(ValueError, match='abort test finished'):
-        with RunContext.start(tmp_path/'run'), data.local_execution(workers=1, worker_mode='thread'):
+        with RunContext.start(tmp_path/'run'), _local_execution(workers=1, worker_mode='thread'):
             data.from_items([{'key':'a','value':1}]).write(store.datasink(), mode='write').run()
     assert _markers(store) == []
 
@@ -228,7 +230,7 @@ def test_corrupt_prepared_payload_rolls_back_prior_upserts(tmp_path, monkeypatch
         return prepared
     monkeypatch.setattr(KVDatasink, 'prepare', corrupt)
     with pytest.raises(RecoveryContractError, match='checksum'):
-        with RunContext.start(tmp_path/'run'), data.local_execution(workers=1, worker_mode='thread'):
+        with RunContext.start(tmp_path/'run'), _local_execution(workers=1, worker_mode='thread'):
             data.from_items([{'key':'a','value':1}, {'key':'b','value':2}]).write(store.datasink(), mode='write').run()
     assert store.get('a')['value'] == 50 and not store.get('b')['hit']
     assert _markers(store) == []
@@ -254,6 +256,6 @@ def test_sqlite_scratch_uses_aggregate_original_run_admission(tmp_path, monkeypa
             run.release_temporaries([other])
     monkeypatch.setattr(KVDatasink, 'prepare', compete)
     with pytest.raises(ValueError, match='original aggregate admission'):
-        with RunContext.start(tmp_path/'run'), data.local_execution(workers=1, worker_mode='thread'):
+        with RunContext.start(tmp_path/'run'), _local_execution(workers=1, worker_mode='thread'):
             data.from_items([{'key':'a','value':1}]).write(store.datasink(), mode='write').run()
     assert observed == [True] and not Path(store.path).exists()

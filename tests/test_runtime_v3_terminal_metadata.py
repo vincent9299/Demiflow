@@ -1,4 +1,5 @@
 """A terminal reserves index metadata alongside the same payload grant."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from types import SimpleNamespace
 import pytest
 from runtime_v3_resource_scenarios import arrow_worker_preallocation, observe_execution
@@ -23,7 +24,7 @@ def test_insufficient_terminal_state_fails_before_any_launch(tmp_path):
     with observe_execution(workers=4, memory_bytes=4 * 1024**2) as observed:
         with pytest.raises(DataflowError, match='terminal state budget cannot hold one block and root'):
             with RunContext.start(tmp_path/'run', limits=dict(memory_bytes=4*1024**2,
-                    max_row_bytes=1024, max_batch_bytes=4096, max_state_bytes=2048)), data.local_execution(workers=4):
+                    max_row_bytes=1024, max_batch_bytes=4096, max_state_bytes=2048)), _local_execution(workers=4):
                 data.from_items([{'v': 1}]).count()
     assert not observed['launches']
 

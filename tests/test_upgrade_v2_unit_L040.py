@@ -9,6 +9,7 @@ the REAL native source dataclasses — no stand-in source type, no stub.
 Scope: root collection only (order, boundedness, passivity, fail-closed). The
 module BFS itself is L041's; the pin/archive consequences are L042/L043's.
 """
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import functools
 import sys
 
@@ -28,7 +29,7 @@ from demiflow.execution.contracts.recovery_contract import RecoveryContractError
 @pytest.fixture(autouse=True)
 def local_executor():
     """Real public local-execution scope; declaration only, no action is run."""
-    with data.local_execution(workers=1, worker_mode="thread", partitions=1):
+    with _local_execution(workers=1, worker_mode="thread", partitions=1):
         yield
 
 

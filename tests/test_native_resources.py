@@ -1,4 +1,5 @@
 """Explicit Dataset budgets retain shared, weighted native admission."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import replace
 import fcntl
 import json
@@ -122,7 +123,7 @@ def test_real_dataset_uses_explicit_limits_and_preserves_join_multiplicity(tmp_p
     lance.write_dataset(pa.table({'k': [1, 1, None, 2], 'w': [3, 4, 9, 5]}), str(right))
     budget = dict(memory_bytes=64*2**20, max_rss_bytes=2*GiB, threads=1,
         partitions=1, batch_rows=2, max_scratch_bytes=GiB, timeout_s=30, admission_timeout_s=30)
-    with RunContext.start(tmp_path/'run') as run, data.local_execution(workers=1, worker_mode='thread', native_resources=budget):
+    with RunContext.start(tmp_path/'run') as run, _local_execution(workers=1, worker_mode='thread', native_resources=budget):
         data.read_lance(str(left), version=1).join(data.read_lance(str(right), version=1), on='k').write_lance(
             str(output), schema=pa.schema([('k', pa.int64()), ('v', pa.string()), ('w', pa.int64())]))
         physical = load_sealed_plan(run.directory, 'action-1', version='v3')['physical']

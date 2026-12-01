@@ -1,4 +1,5 @@
 """Sync map, deferred factory construction, and worker cancellation are public semantics."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import asyncio
 import os
 
@@ -40,7 +41,7 @@ class ObservedSyncActor:
 @pytest.mark.parametrize('rows', [[], [{'i': 1}]])
 @pytest.mark.parametrize('scope', ['stage', 'worker'])
 def test_empty_and_filtered_class_never_constructs(tmp_path, rows, scope):
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution():
+    with RunContext.start(tmp_path / 'run') as run, _local_execution():
         actual = data.from_items(rows).filter(lambda row: False).map(NeverConstruct,
             concurrency=3, callable_scope=scope, execution='thread').take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert actual == []
@@ -50,7 +51,7 @@ def test_empty_and_filtered_class_never_constructs(tmp_path, rows, scope):
 @pytest.mark.parametrize('worker_mode', ['process', 'thread'])
 def test_worker_factory_constructs_only_invoked_slot(tmp_path, worker_mode):
     path = tmp_path / 'events'
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution(worker_mode=worker_mode):
+    with RunContext.start(tmp_path / 'run') as run, _local_execution(worker_mode=worker_mode):
         actual = data.from_items([{'i': 1}]).map(ObservedSyncActor,
             fn_constructor_args=[str(path)], callable_scope='worker', execution='thread', concurrency=3).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert actual == [{'i': 1, 'count': 1}]
@@ -66,7 +67,7 @@ def test_worker_factory_constructs_only_invoked_slot(tmp_path, worker_mode):
 def test_existing_instance_empty_action_still_starts_and_closes(tmp_path):
     path = tmp_path / 'events'
     actor = ObservedSyncActor(path)
-    with data.local_execution():
+    with _local_execution():
         assert data.from_items([]).map(actor).take_all(max_rows=1_000_000, max_bytes=1024**3) == []
     observed = events(path)
     assert [item['event'] for item in observed] == ['construct', 'start', 'stop', 'close']
@@ -85,7 +86,7 @@ def test_sync_map_hidden_awaitable_is_rejected_without_running_it(tmp_path, exec
     if bound:
         options.update(inputs={'value': 'i'}, output='answer')
     with pytest.raises(TypeError, match='awaitable'):
-        with data.local_execution():
+        with _local_execution():
             data.from_items([{'i': 1}]).map(lambda value: hidden(value), **options).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert not path.exists()
 
@@ -107,7 +108,7 @@ def test_callback_cancel_preserves_exception_closes_actor_and_does_not_commit(tm
         async def aclose(self):
             emit(path, 'close')
     with pytest.raises(asyncio.CancelledError, match='callback cancelled'):
-        with RunContext.start(tmp_path / 'run') as run, data.local_execution():
+        with RunContext.start(tmp_path / 'run') as run, _local_execution():
             ds = data.from_items([{'i': 1}])
             if async_callback:
                 ds.map(Cancel(), execution=execution, catch=(Exception,)).take_all(max_rows=1_000_000, max_bytes=1024**3)
@@ -128,7 +129,7 @@ def test_thread_callback_returning_an_awaitable_is_rejected_closes_actor_and_doe
         async def aclose(self):
             emit(path, 'close')
     with pytest.raises(TypeError, match='awaitable'):
-        with RunContext.start(tmp_path / 'run') as run, data.local_execution():
+        with RunContext.start(tmp_path / 'run') as run, _local_execution():
             data.from_items([{'i': 1}]).map(Hidden(), execution='thread').take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert [item['event'] for item in events(path)] == ['close']
     assert not run.journal.execution_commits('action-1')

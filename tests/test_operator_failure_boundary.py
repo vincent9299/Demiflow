@@ -1,4 +1,5 @@
 """Domain failures keep public meaning while common transport remains neutral."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import ast
 import json
 from pathlib import Path
@@ -150,7 +151,7 @@ def test_omitted_group_members_remain_unknown_after_transport_and_public_restore
 @pytest.mark.parametrize('callback', [grouped_unknown_failure, grouped_budget_failure, grouped_stop_failure])
 def test_real_grouped_control_failure_cannot_become_a_caught_row(tmp_path, mode, callback):
     with pytest.raises(ExceptionGroup) as caught:
-        with RunContext.start(tmp_path / 'run'), data.local_execution(workers=1, worker_mode=mode):
+        with RunContext.start(tmp_path / 'run'), _local_execution(workers=1, worker_mode=mode):
             data.range(1).map(callback, catch=(Exception,)).take_all(max_rows=1, max_bytes=65536)
     if callback is grouped_unknown_failure:
         assert dataflow_failures.failure_code(caught.value) == 'UNKNOWN_EFFECT'
@@ -159,7 +160,7 @@ def test_real_grouped_control_failure_cannot_become_a_caught_row(tmp_path, mode,
 
 @pytest.mark.parametrize('mode', ['thread', 'process'])
 def test_real_grouped_business_failure_still_supports_explicit_catch(tmp_path, mode):
-    with RunContext.start(tmp_path / 'run'), data.local_execution(workers=1, worker_mode=mode):
+    with RunContext.start(tmp_path / 'run'), _local_execution(workers=1, worker_mode=mode):
         assert data.range(1).map(grouped_business_failure, catch=(Exception,)).take_all(
             max_rows=1, max_bytes=65536) == []
 
@@ -176,7 +177,7 @@ def test_common_failure_codec_imports_no_domain_implementations():
                                          (uncertain_failure, UncertainPromptCall)])
 def test_real_worker_failure_reaches_public_action_and_unknown_is_not_caught(tmp_path, mode, callback, kind):
     with pytest.raises(kind) as caught:
-        with RunContext.start(tmp_path / 'run'), data.local_execution(workers=1, worker_mode=mode):
+        with RunContext.start(tmp_path / 'run'), _local_execution(workers=1, worker_mode=mode):
             # Broad catch must never turn an unknown paid effect into a row miss.
             catch = (Exception,) if callback is uncertain_failure else ()
             data.range(1).map(callback, catch=catch).take_all(max_rows=1, max_bytes=65536)
@@ -187,5 +188,5 @@ def test_real_worker_failure_reaches_public_action_and_unknown_is_not_caught(tmp
 @pytest.mark.parametrize('phase', ['start', 'close'])
 def test_real_lifecycle_error_also_reaches_the_public_boundary(tmp_path, mode, phase):
     with pytest.raises(PromptResponseContractError, match='original ' + phase + ' failed'):
-        with RunContext.start(tmp_path / 'run'), data.local_execution(workers=1, worker_mode=mode):
+        with RunContext.start(tmp_path / 'run'), _local_execution(workers=1, worker_mode=mode):
             data.range(1).map(BrokenLifecycle, fn_constructor_args=[phase]).materialize()

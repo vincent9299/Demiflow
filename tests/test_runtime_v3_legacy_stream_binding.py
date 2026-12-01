@@ -1,4 +1,5 @@
 """Current terminal recovery and side-effect-free rejection of a retired SDK program."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 import os
 import subprocess
@@ -27,6 +28,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import pyarrow as pa
 from demiflow import data
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow.execution import commit
 from demiflow.execution.checked import action
 from demiflow.execution import dataflow_api
@@ -46,7 +48,7 @@ schema = pa.schema([('id', pa.int32())], metadata={b'sealed': b'original'})
 profile = SimpleNamespace(profile={'limits': {'memory_bytes': 96<<20, 'cpu_millis': 4000}},
                           stage_ids=('original',), stage_limits={'original': {'inflight_rows': 2,
                                                                               'inflight_bytes': 1<<20}})
-with RunContext.start(root/'run', limits={'checkpoint_rows':4, 'checkpoint_interval_ms':60000}) as run, data.local_execution(workers=4, worker_mode='thread') as session:
+with RunContext.start(root/'run', limits={'checkpoint_rows':4, 'checkpoint_interval_ms':60000}) as run, _local_execution(workers=4, worker_mode='thread') as session:
     (root/'run-id').write_text(run.ref.run_id)
     def stop(name, ident):
         if name == 'after_checkpoint_committed':
@@ -67,6 +69,7 @@ import json, os, sys
 from pathlib import Path
 import pyarrow as pa
 from demiflow import data
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow.data.plan import CallableSpec, MapBatchesOp
 from demiflow.execution.checkpoint import commit
 from demiflow.execution.pipeline.checked import action
@@ -86,7 +89,7 @@ arguments = {'batch_format': 'pyarrow', 'batch_size': 2,
                                          'inflight_rows': 2, 'inflight_bytes': 1<<20},
              'declared_arrow_schema': encoded}
 (root/'args.json').write_text(json.dumps(arguments))
-with RunContext.start(root/'run', limits={'checkpoint_rows':4, 'checkpoint_interval_ms':60000}) as run, data.local_execution(workers=4, worker_mode='thread') as session:
+with RunContext.start(root/'run', limits={'checkpoint_rows':4, 'checkpoint_interval_ms':60000}) as run, _local_execution(workers=4, worker_mode='thread') as session:
     (root/'run-id').write_text(run.ref.run_id)
     def stop(name, ident):
         if name == 'after_checkpoint_committed':
@@ -136,7 +139,7 @@ def test_terminal_keeps_its_bounds_schema_and_borrowed_action(tmp_path, monkeypa
     monkeypatch.setattr(DataflowExecution, '_prepare_launch', observed)
 
     def read(arguments, *, projection='id'):
-        with RunContext.resume(ref) as run, data.local_execution(workers=4, worker_mode='thread') as session:
+        with RunContext.resume(ref) as run, _local_execution(workers=4, worker_mode='thread') as session:
             ds = data.read_lance(uri, version=1).select_columns([projection])
             with action('iter_batches', ds._source, ds._plan, arguments={'batch_format':'pyarrow'}) as owner:
                 original_seal = run.journal.source_binding('action-1-dataflow-sealed')

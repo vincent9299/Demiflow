@@ -1,4 +1,5 @@
 """Original model values → checked native embeddings → original run receipts."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import importlib.util
 from pathlib import Path
 import lance
@@ -50,7 +51,7 @@ def test_checked_original_embedding_model_real_http_receipt(tmp_path,catalog,exp
         checked=CheckedExecution(**{k:report[k] for k in ('nodes','edges','actions','operators')},
             source_root=tmp_path,limits=DEFAULT_LIMITS,record=lambda *a:None,
             observe=lambda *a,**kw:obs.append((a,kw)),check_stop=lambda:None,report_digest=report['digest'])
-        with RunContext.start(tmp_path/'run') as run,data.local_execution(workers=4),checked.bind_context():
+        with RunContext.start(tmp_path/'run') as run,_local_execution(workers=4),checked.bind_context():
             receipt=module.run(**args)
             assert run.journal.execution_commits(report['actions'][0])[-1]['status']=='acked'
             native=_native_calls(run.journal)
@@ -108,7 +109,7 @@ def test_native_factory_keeps_actual_checked_vector_contract(tmp_path,catalog,mo
         with pytest.raises(RuntimeContractError,match='sequence length'):
             # A real thread worker observes this deliberate implementation fault;
             # transport, original native request/response and sink remain real.
-            with RunContext.start(tmp_path/'run'),data.local_execution(workers=4,worker_mode='thread'),checked.bind_context():
+            with RunContext.start(tmp_path/'run'),_local_execution(workers=4,worker_mode='thread'),checked.bind_context():
                 module.run(**args)
         assert len(requests)==1 and not Path(args['target']).exists()
 

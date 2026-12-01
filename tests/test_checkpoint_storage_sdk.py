@@ -1,4 +1,5 @@
 """Actual SDK Worker storage handoff on an original confirmed generation."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import pytest
 
 from demiflow import data
@@ -34,7 +35,7 @@ def test_active_worker_yields_and_reacquires_original_store_without_losing_rows(
 
     monkeypatch.setattr(DataflowExecution, '_continue_after_cut', pause_once)
     monkeypatch.setattr(DataflowExecution, '_handle_event', observe)
-    with RunContext.start(tmp_path / 'run', limits=LIMITS), data.local_execution(
+    with RunContext.start(tmp_path / 'run', limits=LIMITS), _local_execution(
             worker_mode=worker_mode, workers=1, partitions=1):
         assert pipeline(32).take_all(max_rows=32, max_bytes=65536) == [{'id': i} for i in range(32)]
     assert len(rounds) == 1

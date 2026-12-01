@@ -1,4 +1,5 @@
 """Compile actual Dataset actions without granting execution or faking results."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 
 import pytest
@@ -229,7 +230,7 @@ def test_lance_write_keeps_original_program_without_publication(no_execution, tm
 
 def test_local_configuration_resolves_native_limits_without_run(no_execution):
     def entry():
-        with data.local_execution(workers=2, worker_mode='thread', memory_bytes=64 * 1024**2,
+        with _local_execution(workers=2, worker_mode='thread', memory_bytes=64 * 1024**2,
                                   native_resources={'memory_bytes': 32 * 1024**2, 'batch_rows': 7}):
             return data.range(4).take_all(max_rows=1_000_000, max_bytes=1024**3)
 

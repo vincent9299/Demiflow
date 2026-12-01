@@ -1,4 +1,5 @@
 """Source fanout shares the existing bounded delivery window and ACK frontier."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from types import SimpleNamespace as NS
 from collections import Counter
 
@@ -68,7 +69,7 @@ def test_actual_shared_source_fanout_keeps_one_read_and_original_ack(tmp_path, m
         'max_state_bytes':2*1024**2,'max_scratch_bytes':2*1024**3,'timeout_s':120,
         'checkpoint_rows':2,'checkpoint_interval_ms':60000}
     def execute():
-        with RunContext.start(tmp_path/'run',limits=limits) as run, data.local_execution(workers=4,worker_mode='thread'):
+        with RunContext.start(tmp_path/'run',limits=limits) as run, _local_execution(workers=4,worker_mode='thread'):
             nonlocal reference
             reference=run.ref
             return _flow().take_all(max_rows=1_000_000, max_bytes=1024**3)
@@ -87,7 +88,7 @@ def test_actual_shared_source_fanout_keeps_one_read_and_original_ack(tmp_path, m
         assert reads == list(range(first_attempt_reads))
         acked_source = source_frontiers[0]
         assert acked_source <= first_attempt_reads <= 5
-        with RunContext.resume(reference), data.local_execution(workers=4,worker_mode='thread'):
+        with RunContext.resume(reference), _local_execution(workers=4,worker_mode='thread'):
             rows=_flow().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert journal.execution_commits('action-1')[:len(before)]==before
     assert Counter((r['i'],r['branch']) for r in rows)==Counter((i,b) for i in range(5) for b in range(16))
@@ -143,7 +144,7 @@ def test_unfused_source_parks_at_64_real_deliveries_before_reading_fifth_row(tmp
         with RunContext.start(tmp_path/'run', limits={'memory_bytes':256*1024**2,
                 'max_row_bytes':65536,'max_batch_bytes':262144,'max_state_bytes':2*1024**2,
                 'max_scratch_bytes':2*1024**3,'timeout_s':30,
-                'checkpoint_rows':64,'checkpoint_interval_ms':60000}) as run, data.local_execution(
+                'checkpoint_rows':64,'checkpoint_interval_ms':60000}) as run, _local_execution(
                     workers=4,worker_mode='thread'):
             reference = run.ref
             _flow().take_all(max_rows=1_000_000, max_bytes=1024**3)
@@ -165,7 +166,7 @@ def test_single_source_invocation_wider_than_all_slots_still_rejects(tmp_path, m
     with pytest.raises(DataflowError, match='one operator invocation exceeds the parked durable credit window'):
         with RunContext.start(tmp_path/'run', limits={'memory_bytes':256*1024**2,
                 'max_row_bytes':65536,'max_batch_bytes':262144,'max_state_bytes':2*1024**2,
-                'max_scratch_bytes':2*1024**3,'timeout_s':30}) as run, data.local_execution(
+                'max_scratch_bytes':2*1024**3,'timeout_s':30}) as run, _local_execution(
                     workers=4,worker_mode='thread'):
             reference=run.ref
             _flow(rows=1,branches=65).take_all(max_rows=1_000_000, max_bytes=1024**3)

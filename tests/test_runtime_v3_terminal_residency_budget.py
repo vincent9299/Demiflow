@@ -1,4 +1,5 @@
 """Optional terminal index space must fit beside the original live payload."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import pytest
 
 from demiflow import data
@@ -13,7 +14,7 @@ def test_terminal_metadata_uses_only_room_after_control_and_payload(tmp_path):
         pass
     with observe_execution(workers=4, memory_bytes=LIMITS['memory_bytes']) as observed:
         with pytest.raises(StopAfterResult):
-            with RunContext.start(tmp_path / 'run', limits=LIMITS) as run, data.local_execution(workers=4):
+            with RunContext.start(tmp_path / 'run', limits=LIMITS) as run, _local_execution(workers=4):
                 ref = run.ref
                 assert data.from_items([{'n': n} for n in range(8)]).take_all(max_rows=1_000_000, max_bytes=1024**3) == [
                     {'n': n} for n in range(8)]
@@ -31,7 +32,7 @@ def test_terminal_metadata_uses_only_room_after_control_and_payload(tmp_path):
         assert terminal['kernel']['profile']['requests']['memory_bytes'] == 35 * 1024
         assert observed['charged_peak']['memory_bytes'] == 35 * 1024
         launches = len(observed['launches'])
-        with RunContext.resume(ref) as resumed, data.local_execution(workers=4):
+        with RunContext.resume(ref) as resumed, _local_execution(workers=4):
             assert data.from_items([{'n': n} for n in range(8)]).take_all(max_rows=1_000_000, max_bytes=1024**3) == [
                 {'n': n} for n in range(8)]
             assert resumed.journal.execution_commits('action-1') == commits
@@ -56,7 +57,7 @@ def test_terminal_accounts_live_index_and_payload_in_one_worker_grant(tmp_path, 
 
     monkeypatch.setattr(TerminalBlocks, '_check_workspace', observe)
     with observe_execution(workers=4, memory_bytes=limits['memory_bytes']) as observed:
-        with RunContext.start(tmp_path / 'run', limits=limits), data.local_execution(workers=4, worker_mode='thread'):
+        with RunContext.start(tmp_path / 'run', limits=limits), _local_execution(workers=4, worker_mode='thread'):
             assert data.from_items([{'n': 1}]).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': 1}]
 
     sealed = observed['plans'][0]
@@ -79,7 +80,7 @@ def test_terminal_minimum_workspace_and_index_reject_before_launch(tmp_path, ove
     limits = {**LIMITS, **overrides}
     with observe_execution(workers=4, memory_bytes=limits['memory_bytes']) as observed:
         with pytest.raises(DataflowError) as raised:
-            with RunContext.start(tmp_path / 'run', limits=limits) as run, data.local_execution(workers=4):
+            with RunContext.start(tmp_path / 'run', limits=limits) as run, _local_execution(workers=4):
                 data.from_items([{'n': 1}]).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert raised.value.code == 'RESOURCE_INFEASIBLE'
         assert dict(raised.value.context) == {'resource': resource, 'required': required, 'available': available}
@@ -91,7 +92,7 @@ def test_terminal_small_grant_rejects_real_codec_peak(tmp_path):
     limits = {**LIMITS, 'memory_bytes': 30 * 1024}
     row = {'text': 'a' * 7000}
     with pytest.raises(DataflowError, match='workspace') as raised:
-        with RunContext.start(tmp_path / 'run', limits=limits), data.local_execution(worker_mode='thread'):
+        with RunContext.start(tmp_path / 'run', limits=limits), _local_execution(worker_mode='thread'):
             data.from_items([row]).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert raised.value.code == 'BUDGET_EXCEEDED'
 

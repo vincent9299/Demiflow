@@ -1,4 +1,5 @@
 """Check actual whole-work admission against the ACK from an interrupted run."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 
 import pytest
 
@@ -64,7 +65,7 @@ def test_parked_work_can_resume_only_in_its_selected_successor_phase(tmp_path, m
         return lease
 
     with pytest.raises(Interrupted), RunContext.start(tmp_path / 'run', limits=limits) as run, \
-            data.local_execution(**provider):
+            _local_execution(**provider):
         ref = run.ref
         with monkeypatch.context() as patch:
             patch.setattr(DataflowExecution, '_retire_phase', stop_in_parked_transition)
@@ -74,7 +75,7 @@ def test_parked_work_can_resume_only_in_its_selected_successor_phase(tmp_path, m
     selected.clear()
     excluded.clear()
 
-    with RunContext.resume(ref) as run, data.local_execution(**provider):
+    with RunContext.resume(ref) as run, _local_execution(**provider):
         before = run.journal.execution_commits('action-1')
         with monkeypatch.context() as patch:
             patch.setattr(DataflowExecution, '_prepare_launch', observe_prepare)

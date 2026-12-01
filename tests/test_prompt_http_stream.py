@@ -1,4 +1,5 @@
 """Real socket lifecycle and bounded SSE failures through Dataset.map_prompt."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import asyncio
 import json
 import os
@@ -249,7 +250,7 @@ def test_service_stop_drains_paid_response_but_does_not_publish_partial_success(
         # One-row batches let the paid row reach the prompt while the other row is still
         # upstream. Nothing follows the prompt: a later operator lets a finite action run
         # the prompt only after its whole input is complete, and no call would be in flight.
-        with RunContext.start(tmp_path/'run'), data.local_execution(batch_rows=1, block_size=1):
+        with RunContext.start(tmp_path/'run'), _local_execution(batch_rows=1, block_size=1):
             prompt(data.from_items([{'item':'paid'},{'item':'stop'}]).map(upstream,concurrency=2),
                    options={'stream':True,'trust_env':False,'timeout_s':request_timeout}).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert received.exists() and len(sse_server['requests']) == 1
@@ -293,7 +294,7 @@ def test_failure_evidence_and_no_hidden_retries(monkeypatch,tmp_path,status,body
     monkeypatch.setattr(httpx,'AsyncClient',lambda **kw:original(**{**kw,'transport':httpx.MockTransport(handler)}))
     options={'stream':True}
     # Thread workers send through the transport patched in this process.
-    with RunContext.start(tmp_path/'run'), data.local_execution(worker_mode='thread'):
+    with RunContext.start(tmp_path/'run'), _local_execution(worker_mode='thread'):
         row=prompt(data.from_items([{'item':'test'}]),options=options,error_output='error').materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)[0]
     assert row['error']['category']==expected and len(requests)==1 and 'answer' not in row
     call=row['error']['call']

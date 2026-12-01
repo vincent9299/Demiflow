@@ -1,4 +1,5 @@
 """Checked authoring and real managed execution use the same pure operators."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import importlib.util
 import json
 from pathlib import Path
@@ -31,7 +32,7 @@ def test_ordering_checked_and_actual_commit(tmp_path,catalog,expression,expected
     module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
     checked=CheckedExecution(**{k:report[k] for k in ('nodes','edges','actions','operators')},
         source_root=tmp_path,limits=DEFAULT_LIMITS,record=lambda *args:None,check_stop=lambda:None)
-    with RunContext.start(tmp_path/'run') as run, data.local_execution(workers=4), checked.bind_context():
+    with RunContext.start(tmp_path/'run') as run, _local_execution(workers=4), checked.bind_context():
         receipt=module.run(**args)
         assert run.journal.execution_commits(report['actions'][0])[-1]['status']=='acked'
     assert lance.dataset(receipt.uri).to_table().to_pylist()==expected
@@ -80,7 +81,7 @@ def test_async_join_sort_is_one_checked_pipeline(tmp_path,catalog,monkeypatch):
     checked=CheckedExecution(**{k:report[k] for k in ('nodes','edges','actions','operators')},
         source_root=tmp_path,limits=DEFAULT_LIMITS,record=lambda *args:None,check_stop=lambda:None)
     try:
-        with RunContext.start(tmp_path/'run') as run,data.local_execution(workers=8),checked.bind_context():
+        with RunContext.start(tmp_path/'run') as run,_local_execution(workers=8),checked.bind_context():
             receipt=module.run(**args)
             assert run.journal.execution_commits(report['actions'][0])[-1]['status']=='acked'
         assert lance.dataset(receipt.uri).to_table().to_pylist()==[{'x':1},{'x':2}]

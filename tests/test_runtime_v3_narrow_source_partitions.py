@@ -4,6 +4,7 @@ When the plan cannot keep every stage resident, the planner tries narrower sourc
 widths before parking an edge. A parked window moves a bounded number of rows per
 checkpoint and relaunches its stages each time; a narrower source keeps streaming.
 """
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow import data
 from demiflow.execution.action_driver.dataflow import DataflowExecution
 
@@ -43,7 +44,7 @@ def _count(state, row):
 
 def test_many_files_are_read_by_fewer_partitions_instead_of_parking(tmp_path, monkeypatch):
     launches = _launches(monkeypatch)
-    with data.local_execution(workers=4, worker_mode='thread'):
+    with _local_execution(workers=4, worker_mode='thread'):
         rows = data.read_text(_files(tmp_path, 8)).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(r['text'] for r in rows) == sorted('line %d of %d' % (i, f) for f in range(8) for i in range(5))
     (physical,) = {p.plan_id: p for p in launches}.values()
@@ -56,7 +57,7 @@ def test_many_files_are_read_by_fewer_partitions_instead_of_parking(tmp_path, mo
 
 def test_a_source_too_wide_for_the_budget_is_narrowed_instead_of_refused(tmp_path, monkeypatch):
     launches = _launches(monkeypatch)
-    with data.local_execution(workers=8, worker_mode='thread'):
+    with _local_execution(workers=8, worker_mode='thread'):
         rows = data.read_text(_files(tmp_path, 8)).map(_key).reduce_by_key('k', _count).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted((r['k'], r['n']) for r in rows) == [(0, 24), (1, 16)]
     physical = launches[0]
@@ -68,7 +69,7 @@ def test_a_narrower_source_that_parks_no_fewer_edges_keeps_its_width(tmp_path, m
     # The reducer and its consumer must be parked at any source width; the two
     # readers and the map fit together, so reading with one would only be slower.
     launches = _launches(monkeypatch)
-    with data.local_execution(workers=4, worker_mode='thread'):
+    with _local_execution(workers=4, worker_mode='thread'):
         rows = data.read_text(_files(tmp_path, 2)).map(_key).reduce_by_key('k', _count).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted((r['k'], r['n']) for r in rows) == [(0, 6), (1, 4)]
     physical = launches[0]

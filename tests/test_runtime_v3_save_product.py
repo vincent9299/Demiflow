@@ -287,7 +287,7 @@ def test_single_worker_native_adapter_recovery_preserves_microbatch_identity(tmp
     target=root/'output.lance'
     lance.write_dataset(pa.Table.from_pylist([{'id':'old','value':-1}],schema=SCHEMA),str(target))
     (root/'original-target.json').write_text(json.dumps({'mode':'overwrite','version':1}))
-    child=CHILD.replace('data.local_execution(batch_rows=1):','data.local_execution(workers=1,batch_rows=1):')
+    child=CHILD.replace('_local_execution(batch_rows=1):','_local_execution(workers=1,batch_rows=1):')
     worktree=Path(__file__).resolve().parents[1]
     env=dict(os.environ,PYTHONPATH=str(worktree)+':'+str(worktree/'tests'),PYTHONDONTWRITEBYTECODE='1',
         DEMIFLOW_RESOURCE_ROOT=str(tmp_path/'resources'), DEMIFLOW_RESOURCE_HOME=str(tmp_path/'resource-home'))

@@ -1,4 +1,5 @@
 """Public Arrow delivery keeps the run and native resource ceilings."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import lance
 import pyarrow as pa
 
@@ -16,7 +17,7 @@ def _write_source(tmp_path, rows=8):
 
 def test_execute_bound_tightens_real_native_output_batches(tmp_path):
     uri, table = _write_source(tmp_path)
-    with RunContext.start(tmp_path/'run'), data.local_execution(
+    with RunContext.start(tmp_path/'run'), _local_execution(
             workers=2, worker_mode='thread', native_resources={'batch_rows': 2}):
         ds = data.read_lance(uri, version=1).select_columns(['id'])
         batches = list(ds.iter_batches(batch_size=2, batch_format='pyarrow'))

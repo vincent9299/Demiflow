@@ -1,4 +1,5 @@
 """Small native writes share one real residency envelope, including recovery."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow.execution.contracts.dataflow import stage_resident_bytes
 from types import SimpleNamespace as NS
 from hashlib import sha256
@@ -46,7 +47,7 @@ def test_real_small_native_publication_keeps_live_terminal_grant_and_original_re
         patch.setattr(DataflowExecution,'prepare',prepare)
         patch.setattr(LanceSink,'commit',lost)
         with pytest.raises(Interrupted, match='actual native publication'):
-            with RunContext.start(tmp_path/'run',limits=LIMITS) as run, data.local_execution():
+            with RunContext.start(tmp_path/'run',limits=LIMITS) as run, _local_execution():
                 ref = run.ref
                 data.from_items(expected).write_lance(str(target),mode='create',return_receipt=True)
     facts = run.journal.execution_commits('action-1')
@@ -55,7 +56,7 @@ def test_real_small_native_publication_keeps_live_terminal_grant_and_original_re
     def forbidden(*args,**kwargs):pytest.fail('confirmed native publication restarted a worker')
     with monkeypatch.context() as patch:
         patch.setattr(DataflowExecution,'_prepare_launch',forbidden)
-        with RunContext.resume(ref) as resumed, data.local_execution():
+        with RunContext.resume(ref) as resumed, _local_execution():
             receipt=data.from_items(expected).write_lance(str(target),mode='create',return_receipt=True)
             after=resumed.journal.execution_commits('action-1')
             assert after[:-1]==facts[:-1] and after[-1]['status']=='acked'
@@ -78,7 +79,7 @@ def test_same_40k_envelope_rejects_a_real_unfit_row_before_native_constructor(tm
     monkeypatch.setattr(conversion,'native_arrow_table',forbidden)
     target=tmp_path/'blocked.lance'
     with pytest.raises(DataflowError,match='record frame codec workspace') as error:
-        with RunContext.start(tmp_path/'run',limits=LIMITS) as run, data.local_execution():
+        with RunContext.start(tmp_path/'run',limits=LIMITS) as run, _local_execution():
             data.from_items([{'n':n,'value':'x'*4500} for n in range(8)]).write_lance(str(target),mode='create')
     assert error.value.code=='BUDGET_EXCEEDED'
     assert 'source' in launched and 'terminal' in launched

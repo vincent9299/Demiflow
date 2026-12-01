@@ -1,4 +1,5 @@
 """A cached and ordinary occurrence retain one actual semantic actor owner."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import asyncio
 import json
 
@@ -60,7 +61,7 @@ LIMITS = {'checkpoint_rows': 2, 'checkpoint_interval_ms': 60000,
 def test_shared_cache_has_one_state_lifecycle_and_all_frontiers(tmp_path, monkeypatch, worker_mode, cache_last):
     traces = capture_images(monkeypatch)
     actor = Actor(tmp_path / 'events')
-    with RunContext.start(tmp_path / 'run', limits=LIMITS), data.local_execution(worker_mode=worker_mode, workers=3, batch_rows=2):
+    with RunContext.start(tmp_path / 'run', limits=LIMITS), _local_execution(worker_mode=worker_mode, workers=3, batch_rows=2):
         rows = flow(tmp_path, actor, cache_last=cache_last).take_all(max_rows=16, max_bytes=65536)
     assert sorted(rows, key=lambda row: row['id']) == [{'id': n} for n in range(8)]
     assert traces
@@ -99,12 +100,12 @@ def test_shared_cache_restores_semantic_actor_once_from_original_cut(tmp_path, m
                 raise RuntimeError('shared-cache-cut')
         return image
     with pytest.raises(RuntimeError, match='shared-cache-cut'):
-        with RunContext.start(tmp_path / 'run', limits=LIMITS) as run, data.local_execution(worker_mode=worker_mode, workers=3, batch_rows=2):
+        with RunContext.start(tmp_path / 'run', limits=LIMITS) as run, _local_execution(worker_mode=worker_mode, workers=3, batch_rows=2):
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowCheckpointCoordinator, 'commit', interrupt)
                 flow(tmp_path, Actor(tmp_path / 'events')).materialize()
     assert len(fault) == 1
-    with RunContext.resume(run.ref), data.local_execution(worker_mode=worker_mode, workers=3, batch_rows=2):
+    with RunContext.resume(run.ref), _local_execution(worker_mode=worker_mode, workers=3, batch_rows=2):
         rows = flow(tmp_path, Actor(tmp_path / 'events')).materialize().take_all(max_rows=16, max_bytes=65536)
     assert sorted(rows, key=lambda row: row['id']) == [{'id': n} for n in range(8)]
     events = [json.loads(line) for line in (tmp_path / 'events').read_text().splitlines()]

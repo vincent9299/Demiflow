@@ -1,4 +1,5 @@
 """Native streaming publication preserves declared input types in its result."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import lance
 import pyarrow as pa
 import pytest
@@ -25,7 +26,7 @@ def test_typed_passthrough_and_nullable_receipt(tmp_path,empty,output_ref,scope)
         when=lambda row:row['keep'],output_ref=output_ref)
     assert planned.schema().equals(expected,check_metadata=True)
     assert not (tmp_path/'saved.lance').exists()
-    with RunContext.start(tmp_path/'run') as run,data.local_execution(batch_rows=1):
+    with RunContext.start(tmp_path/'run') as run,_local_execution(batch_rows=1):
         saved=planned.materialize()
         try:
             assert saved.schema().equals(expected,check_metadata=True)

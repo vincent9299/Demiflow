@@ -25,6 +25,7 @@ never mixed rows. The by-value factories use nested classes/functions so they cr
 the worker BY VALUE; the captured business module crosses BY NAME (re-imported from
 PYTHONPATH). No paid model, no network. Tests write only under pytest tmp_path.
 """
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import functools
 import importlib
 import os
@@ -170,7 +171,7 @@ def _assert_capture_resume_code_pin(tmp_path, monkeypatch, form, owner_factory):
         with pytest.raises(DataflowError, match="UNKNOWN_EFFECT"):
             with RunContext.start(root, limits=LIMITS) as run:
                 reference = run.ref
-                with data.local_execution(workers=1, worker_mode="process", partitions=1):
+                with _local_execution(workers=1, worker_mode="process", partitions=1):
                     pipeline().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert_worker_killed(marker, root)
         assert_released(root)
@@ -183,7 +184,7 @@ def _assert_capture_resume_code_pin(tmp_path, monkeypatch, form, owner_factory):
         pre = [f for f in run.journal.execution_commits(materialize_action_id(run))
                if f["status"] == "acked"]
         assert pre
-        with data.local_execution(workers=1, worker_mode="process", partitions=1):
+        with _local_execution(workers=1, worker_mode="process", partitions=1):
             rows = control_pipeline().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows == [{"input": i, "value": i + 1} for i in range(8)]
         after = {f["commit_id"]: f for f in run.journal.execution_commits(materialize_action_id(run))}
@@ -197,7 +198,7 @@ def _assert_capture_resume_code_pin(tmp_path, monkeypatch, form, owner_factory):
     importlib.reload(sys.modules[helper])
     with pytest.raises((RecoveryContractError, DataflowError), match="code") as excinfo:
         with RunContext.resume(reference):
-            with data.local_execution(workers=1, worker_mode="process", partitions=1):
+            with _local_execution(workers=1, worker_mode="process", partitions=1):
                 pipeline().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     if isinstance(excinfo.value, DataflowError):
         assert excinfo.value.code == "INVALID_CONTRACT"
@@ -267,7 +268,7 @@ def test_g2_closure_clean_run_succeeds(tmp_path, monkeypatch, form):
     rows_in = [{"x": i} for i in range(8)]
     root = tmp_path / "run"
     with RunContext.start(root, limits=LIMITS):
-        with data.local_execution(workers=1, worker_mode="thread", partitions=1):
+        with _local_execution(workers=1, worker_mode="thread", partitions=1):
             rows = (data.from_items(rows_in).map(transform, concurrency=1)
                     .materialize().take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert {r["input"]: r["value"] for r in rows} == {i: i + 1 for i in range(8)}
@@ -407,7 +408,7 @@ def test_g4_fetch_closure_end_to_end_seals_helper(tmp_path, monkeypatch):
     root = tmp_path / 'run'
     with origin_server() as (url, calls):
         with RunContext.start(root, limits=LIMITS) as run:
-            with data.local_execution(workers=1, worker_mode="process", partitions=1):
+            with _local_execution(workers=1, worker_mode="process", partitions=1):
                 rows=(data.from_items([{'request':url+'/file'}]).map_fetch(concurrency=1,
                     policy=FetchPolicy(max_object_bytes=131072,http=HttpSource(allow_private=True)))
                     .map(label_fn).take_all(max_rows=1,max_bytes=1024**2))

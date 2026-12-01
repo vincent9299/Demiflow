@@ -32,6 +32,7 @@ from pathlib import Path
 import pyarrow as pa
 import demiflow
 from demiflow import data
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow.lance.model import LanceWriteSpec
 from demiflow.execution import RunContext,RunRef
 from demiflow.execution.checkpoint import commit
@@ -49,7 +50,7 @@ def observation(self,call,*,error=False):
     with (root/('observed-'+mode+'.jsonl')).open('a') as f:
         f.write(json.dumps({'reused':call.get('reused'),'error':error,'summary':self.summary()})+'\n')
 CallMetrics.observe=observation
-with context as run,data.local_execution(workers=16,worker_mode='thread',memory_bytes=2*1024**3,batch_rows=1):
+with context as run,_local_execution(workers=16,worker_mode='thread',memory_bytes=2*1024**3,batch_rows=1):
     (root/'ref.json').write_text(json.dumps({'directory':run.ref.directory,'run_id':run.ref.run_id}))
     if mode=='crash':
         def fault(name,commit_id):

@@ -1,4 +1,5 @@
 """Passive capabilities from normal Dataset declarations and their original seal."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import replace
 
 import pytest
@@ -148,7 +149,7 @@ def test_one_fetch_occurrence_runs_two_real_sender_processes_on_the_original_led
     memory = 1024**3
     configuration = ExecutionConfig(workers=4, partitions=2, worker_mode='process', memory_bytes=memory)
     with origin_server() as (url, calls), RunContext.start(tmp_path / 'run',
-            limits={'memory_bytes': memory}, execution=configuration) as run, data.local_execution(
+            limits={'memory_bytes': memory}, execution=configuration) as run, _local_execution(
                 workers=4, partitions=2, worker_mode='process', memory_bytes=memory):
         rows = data.from_items([{'id': i, 'request': f'{url}/body/{i}'} for i in range(8)])
         result = rows.map_fetch(policy=FetchPolicy(max_object_bytes=128*1024,

@@ -1,4 +1,5 @@
 """Original logical partitions survive smaller, fully proved instance targets."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from collections import Counter
 from dataclasses import replace
 from types import SimpleNamespace
@@ -140,7 +141,7 @@ def test_real_source_partitions_execute_once_in_smaller_original_waves(tmp_path,
         return value
     monkeypatch.setattr(DataflowExecution, '_dispatch_work', dispatched)
     with RunContext.start(tmp_path / 'run', limits={'checkpoint_interval_ms': 60000}), \
-            data.local_execution(workers=8, partitions=8, worker_mode='thread'):
+            _local_execution(workers=8, partitions=8, worker_mode='thread'):
         rows = data.read_text(paths).take_all(max_rows=100, max_bytes=65536)
     assert Counter(row['text'] for row in rows) == Counter(f'original-{index}' for index in range(8))
     physical, = {plan.plan_id: plan for plan in plans}.values()

@@ -1,4 +1,5 @@
 """Managed native flows use the original service, journal and fixed results."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from _forge_project_fixtures import declare_existing_flow
 import json
 from pathlib import Path
@@ -380,7 +381,7 @@ def test_project_dependency_bootstrap_reaches_real_local_stage_process(tmp_path,
     try:
         from stage_dependency_fixture.callback import enrich
         assert 'stage_dependency_fixture.later' not in sys.modules
-        with data.local_execution(worker_mode='process', workers=1, partitions=1):
+        with _local_execution(worker_mode='process', workers=1, partitions=1):
             rows = data.from_items([{'x': 3}]).map(enrich).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows[0]['x'] == 10 and rows[0]['pid'] != os.getpid()
     finally:

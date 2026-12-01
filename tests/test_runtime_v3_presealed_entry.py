@@ -1,4 +1,5 @@
 """First-attempt sealed submission uses the same authenticated engine path."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -24,7 +25,7 @@ def _prepared(tmp_path,*,thread=False,wrong_program_pin=False):
     mode='thread' if thread else 'process'
     class PreparedOnly(Exception):pass
     try:
-        with RunContext.start(tmp_path/'run') as run,data.local_execution(workers=3,worker_mode=mode):
+        with RunContext.start(tmp_path/'run') as run,_local_execution(workers=3,worker_mode=mode):
             ds=data.from_items([{'i':0},{'i':1}]).map(live,execution='thread') if thread else data.from_items([{'i':0},{'i':1}]).map(_plain)
             request=make_action_request(ds._executor,ds._source,ds._plan,kind='take_all',arguments={'max_rows': 1_000_000, 'max_bytes': 1024**3})
             policy,bounds=resolve_runtime_policy({'worker_mode':mode},run.limits,provider='local')
@@ -131,7 +132,7 @@ def test_prepared_files_without_original_cut_still_cannot_resume(tmp_path):
             assert not run.journal.execution_commits('action-1')
             raise PreparedOnly()
     with pytest.raises(DataflowError,match='No committed cut with journal proof'):
-        with RunContext.resume(reference),data.local_execution(worker_mode='process'):
+        with RunContext.resume(reference),_local_execution(worker_mode='process'):
             data.from_items([{'i':0},{'i':1}]).map(_plain).take_all(max_rows=1_000_000, max_bytes=1024**3)
 
 

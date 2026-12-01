@@ -1,4 +1,5 @@
 """Physical public aggregate calls, ordered fallback, and bounded failure."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from collections import Counter
 from contextlib import contextmanager
 import sys
@@ -35,7 +36,7 @@ def observed_blocks():
 def test_integer_aggregates_follow_real_row_and_byte_limits(tmp_path):
     limits = {'max_row_bytes': 4096, 'max_batch_bytes': 4096, 'batch_rows': 7,
               'memory_bytes': 32 * 2**20}
-    with RunContext.start(tmp_path/'run', limits=limits), data.local_execution(
+    with RunContext.start(tmp_path/'run', limits=limits), _local_execution(
             workers=1, worker_mode='thread', temp_directory=str(tmp_path)):
         with observed_blocks() as (sizes, merges):
             result = data.from_items([{'n': i} for i in range(27)]).aggregate(Count(), Sum('n')).take_all(max_rows=1_000_000, max_bytes=1024**3)[0]
@@ -50,7 +51,7 @@ def test_integer_aggregates_follow_real_row_and_byte_limits(tmp_path):
 
 
 def test_public_512_integer_rows_share_native_partials(tmp_path):
-    with RunContext.start(tmp_path/'run', limits={'batch_rows': 32}), data.local_execution(
+    with RunContext.start(tmp_path/'run', limits={'batch_rows': 32}), _local_execution(
             workers=1, worker_mode='thread', temp_directory=str(tmp_path)):
         with observed_blocks() as (sizes, merges):
             result = data.from_items([{'n': i} for i in range(512)]).aggregate(Count(), Sum('n')).take_all(max_rows=1_000_000, max_bytes=1024**3)[0]
@@ -72,7 +73,7 @@ class Ordered(AggregateFnV2):
 
 
 def test_ordered_user_aggregate_mixed_floats_and_nulls(tmp_path):
-    with RunContext.start(tmp_path/'run'), data.local_execution(
+    with RunContext.start(tmp_path/'run'), _local_execution(
             workers=1, worker_mode='thread', temp_directory=str(tmp_path)):
         ns = [1.0e16, 1, 1, -1.0e16, None, 3]
         with observed_blocks() as (sizes, merges):
@@ -101,7 +102,7 @@ class SingletonSum(Sum):
 def test_modified_sum_and_subclass_keep_each_callback(tmp_path):
     patched = Sum('n')
     patched.aggregate_partial = singleton_partial
-    with RunContext.start(tmp_path/'run'), data.local_execution(
+    with RunContext.start(tmp_path/'run'), _local_execution(
             workers=1, worker_mode='thread', temp_directory=str(tmp_path)):
         dataset = data.from_items([{'n': i} for i in range(6)])
         for aggregate in (patched, SingletonSum('n')):
@@ -122,7 +123,7 @@ def test_failed_aggregate_does_not_publish(tmp_path, fault):
     rows = [{'n': 1}, {'n': b'x'*1024}] if fault == 'row' else [{'n': 1}]
     agg = {'row': Count(), 'state': TooLarge(), 'column': Sum('missing')}[fault]
     with pytest.raises(KeyError if fault == 'column' else DataflowError, match='missing' if fault == 'column' else 'BUDGET_EXCEEDED'):
-        with RunContext.start(tmp_path/'run', limits=limits) as run, data.local_execution(
+        with RunContext.start(tmp_path/'run', limits=limits) as run, _local_execution(
                 workers=1, worker_mode='thread', temp_directory=str(tmp_path)):
             data.from_items(rows).aggregate(agg).take_all(max_rows=1_000_000, max_bytes=1024**3)
     action = run.journal.execution_action('action-1')

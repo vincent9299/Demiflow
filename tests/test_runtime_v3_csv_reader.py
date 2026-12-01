@@ -338,13 +338,14 @@ def test_public_csv_runs_in_local_worker_with_datafusion_import_blocked(tmp_path
         import pyarrow.csv as pacsv
         from csv_worker_check import assert_isolated
         from demiflow import data
+        from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
         from demiflow.execution import RunContext
 
         if __name__ == '__main__':
             file = Path.cwd() / 'input.csv'
             file.write_text('id,value\\n001,"line\\nnext"\\n002,NULL\\n')
             assert_isolated({})
-            with RunContext.start('run'), data.local_execution(workers=1, worker_mode='process'):
+            with RunContext.start('run'), _local_execution(workers=1, worker_mode='process'):
                 cases = {
                     'string': ({}, [{'id': '001', 'value': 'line\\nnext'}, {'id': '002', 'value': 'NULL'}]),
                     'arrow': ({

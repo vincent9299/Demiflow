@@ -1,4 +1,5 @@
 """Unified writes preserve original rows and publish only selected target members."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from pathlib import Path
 
 import lance
@@ -38,7 +39,7 @@ def test_selected_rows_write_but_all_original_rows_continue(tmp_path, scope, wor
     path = str(tmp_path / 'target.lance')
     rows = [{'id': i, 'keep': i % 2 == 0} for i in range(4)]
     target = LanceWriteSpec(path, mode='create', schema=SCHEMA)
-    with RunContext.start(tmp_path / 'run'), data.local_execution(workers=2, worker_mode=worker_mode, batch_rows=1):
+    with RunContext.start(tmp_path / 'run'), _local_execution(workers=2, worker_mode=worker_mode, batch_rows=1):
         result = data.from_items(rows).write(target, mode='create', commit_scope=scope,
             when=even, output_ref='snapshot').take_all(max_rows=4, max_bytes=65536)
     assert [{k: v for k, v in row.items() if k != 'snapshot'} for row in result] == rows
@@ -62,7 +63,7 @@ def test_zero_selection_keeps_rows_but_true_eoi_creates_required_empty_target(tm
             zero_batches.append(batch['selected'])
         return result
     monkeypatch.setattr(GraphWriteBatches, 'request', request)
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution(workers=2, worker_mode='thread', batch_rows=1):
+    with RunContext.start(tmp_path / 'run') as run, _local_execution(workers=2, worker_mode='thread', batch_rows=1):
         rows = data.range(3).write(target, mode='create', commit_scope=scope,
             when=never, output_ref='snapshot').take_all(max_rows=3, max_bytes=65536)
         assert rows == [{'id': i} for i in range(3)]
@@ -86,11 +87,11 @@ def test_mutable_predicate_confirmed_recovery_keeps_exact_selection(tmp_path, sc
         return data.range(5).write(target, mode='create', commit_scope=scope,
             when=Alternating(), output_ref='snapshot').take_all(max_rows=5, max_bytes=65536)
     with pytest.raises(RuntimeError, match='later'):
-        with RunContext.start(tmp_path / 'run') as run, data.local_execution(workers=2, worker_mode='thread', batch_rows=1):
+        with RunContext.start(tmp_path / 'run') as run, _local_execution(workers=2, worker_mode='thread', batch_rows=1):
             reference = run.ref
             before = execute()
             raise RuntimeError('later')
-    with RunContext.resume(reference), data.local_execution(workers=2, worker_mode='thread', batch_rows=1):
+    with RunContext.resume(reference), _local_execution(workers=2, worker_mode='thread', batch_rows=1):
         after = execute()
     assert before == after
     assert lance.dataset(path).to_table().to_pylist() == [{'id': 0}, {'id': 2}, {'id': 4}]
@@ -99,7 +100,7 @@ def test_mutable_predicate_confirmed_recovery_keeps_exact_selection(tmp_path, sc
 
 def test_custom_callback_selection_uses_same_whole_barrier(tmp_path):
     path = tmp_path / 'callback.jsonl'
-    with RunContext.start(tmp_path / 'run'), data.local_execution(workers=2, worker_mode='thread'):
+    with RunContext.start(tmp_path / 'run'), _local_execution(workers=2, worker_mode='thread'):
         assert data.range(4).write(Callback(path), mode='write', when=even).take_all(max_rows=4, max_bytes=65536) == [
             {'id': i} for i in range(4)]
     import json
@@ -110,7 +111,7 @@ def test_custom_callback_selection_uses_same_whole_barrier(tmp_path):
 def test_reference_collision_refuses_before_publication(tmp_path, scope):
     target = LanceWriteSpec(str(tmp_path / 'untouched.lance'), mode='create', schema=SCHEMA)
     with pytest.raises(DataflowError, match='overwrite'), RunContext.start(tmp_path / 'run'), \
-            data.local_execution(workers=2, worker_mode='thread'):
+            _local_execution(workers=2, worker_mode='thread'):
         data.from_items([{'id': 1, 'snapshot': None}]).write(target, mode='create', commit_scope=scope,
             output_ref='snapshot').run()
     assert not Path(target.uri).exists()
@@ -186,17 +187,17 @@ def test_whole_partial_output_cut_retains_selection_and_does_not_reinvoke_when(t
             with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 64,
                     'checkpoint_interval_ms': 60000, 'timeout_s': 90,
                     'max_row_bytes': 64 * 1024, 'max_batch_bytes': 256 * 1024}) as run, \
-                    data.local_execution(workers=4, worker_mode='thread', batch_rows=1):
+                    _local_execution(workers=4, worker_mode='thread', batch_rows=1):
                 reference = run.ref
                 execute()
     assert trace.read_text().count('\n') == count
     if corrupt_bits:
         boundary['path'].unlink()
         with pytest.raises(Exception, match='ARTIFACT|artifact|material|missing|absent'):
-            with RunContext.resume(reference), data.local_execution(workers=4, worker_mode='thread', batch_rows=1):
+            with RunContext.resume(reference), _local_execution(workers=4, worker_mode='thread', batch_rows=1):
                 execute()
     else:
-        with RunContext.resume(reference), data.local_execution(workers=4, worker_mode='thread', batch_rows=1):
+        with RunContext.resume(reference), _local_execution(workers=4, worker_mode='thread', batch_rows=1):
             rows = execute()
         assert [row['id'] for row in rows] == list(range(count))
         assert sum('snapshot' in row for row in rows) == 20
@@ -245,7 +246,7 @@ def test_whole_first_publication_rejects_incomplete_or_unconfirmed_producer_imag
 
     monkeypatch.setattr(GraphWriteService, 'request', request)
     with RunContext.start(tmp_path / 'run', limits={'max_row_bytes': 64 * 1024,
-            'max_batch_bytes': 256 * 1024}), data.local_execution(workers=4, worker_mode='thread'):
+            'max_batch_bytes': 256 * 1024}), _local_execution(workers=4, worker_mode='thread'):
         rows = data.range(4).repartition(2).write(target, mode='create').take_all(max_rows=4, max_bytes=65536)
     assert checked and sorted(row['id'] for row in rows) == list(range(4))
     assert lance.dataset(target.uri).count_rows() == 4

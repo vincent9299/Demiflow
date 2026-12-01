@@ -1,4 +1,5 @@
 """The public graph write through finite handoff, native scope, and downstream."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 from pathlib import Path
 
@@ -40,7 +41,7 @@ def _scoped_commits(run):
 
 def test_write_is_lazy_and_original_rows_follow_whole_commit(tmp_path):
     target, trace = tmp_path / 'rows.jsonl', tmp_path / 'trace'
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution(
+    with RunContext.start(tmp_path / 'run') as run, _local_execution(
             workers=3, worker_mode='thread', temp_directory=str(tmp_path)):
         written = _plan(target, trace)
         assert not target.exists() and not trace.exists()
@@ -75,7 +76,7 @@ def test_process_worker_uses_the_same_whole_write_and_downstream_path(tmp_path, 
     monkeypatch.setattr(GraphWriteService, 'request', observe)
     target = tmp_path / 'rows.jsonl'
     target.write_text('{"old":1}\n')
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution(
+    with RunContext.start(tmp_path / 'run') as run, _local_execution(
             workers=3, worker_mode='process', temp_directory=str(tmp_path)):
         rows = data.range(4).write(data.FileWriteTarget('json', str(target)), mode='overwrite')
         assert _read(target) == [{'old': 1}]
@@ -90,7 +91,7 @@ def test_process_worker_uses_the_same_whole_write_and_downstream_path(tmp_path, 
 @pytest.mark.parametrize('preview', [0, 1])
 def test_take_limits_public_rows_after_the_entire_write(tmp_path, preview):
     target, trace = tmp_path / 'rows.jsonl', tmp_path / 'trace'
-    with RunContext.start(tmp_path / 'run'), data.local_execution(
+    with RunContext.start(tmp_path / 'run'), _local_execution(
             workers=3, worker_mode='thread', temp_directory=str(tmp_path)):
         written = _plan(target, trace)
         output = written if preview else written.map(lambda row: 1 / 0)
@@ -100,7 +101,7 @@ def test_take_limits_public_rows_after_the_entire_write(tmp_path, preview):
 
 def test_empty_graph_end_of_input_writes_empty_file(tmp_path):
     target, trace = tmp_path / 'rows.jsonl', tmp_path / 'trace'
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution(
+    with RunContext.start(tmp_path / 'run') as run, _local_execution(
             workers=2, worker_mode='thread', temp_directory=str(tmp_path)):
         assert _plan(target, trace, count=0).take_all(max_rows=0, max_bytes=65536) == []
         assert target.read_bytes() == b''
@@ -121,7 +122,7 @@ def test_unsupported_target_contract_rejects_before_source_and_file_prepare(tmp_
     monkeypatch.setattr(FileSink, '__init__', forbidden)
     monkeypatch.setattr(dataflow, 'snapshot_source', forbidden)
     target, trace = tmp_path / 'rows.jsonl', tmp_path / 'trace'
-    with pytest.raises(DataflowError) as error, RunContext.start(tmp_path / 'run'), data.local_execution(
+    with pytest.raises(DataflowError) as error, RunContext.start(tmp_path / 'run'), _local_execution(
             workers=2, worker_mode='thread', temp_directory=str(tmp_path)):
         data.range(4).map(_mark, fn_kwargs={'trace': str(trace)}).write(
             data.FileWriteTarget('json', str(target)), **options).take(1)
@@ -151,7 +152,7 @@ def test_publication_recovery_reuses_the_original_finite_input_and_file(tmp_path
 
     monkeypatch.setattr(FileSink, 'commit', counted)
     with pytest.raises(RuntimeError, match='injected graph write fault'), RunContext.start(
-            tmp_path / 'run') as run, data.local_execution(
+            tmp_path / 'run') as run, _local_execution(
                 workers=3, worker_mode='thread', temp_directory=str(tmp_path)):
         run_ref = run.ref
 
@@ -172,7 +173,7 @@ def test_publication_recovery_reuses_the_original_finite_input_and_file(tmp_path
         assert target.exists() and len(calls) == 1
         original_inode = target.stat().st_ino
 
-    with RunContext.resume(run_ref) as run, data.local_execution(
+    with RunContext.resume(run_ref) as run, _local_execution(
             workers=3, worker_mode='thread', temp_directory=str(tmp_path)):
         actual = _plan(target, trace).map(_after_write, fn_kwargs={'path': str(target), 'total': 4}).take_all(
             max_rows=4, max_bytes=65536)
@@ -196,7 +197,7 @@ def test_an_incomplete_source_cannot_submit_a_whole_write(tmp_path, monkeypatch)
         return row
 
     with pytest.raises(RuntimeError, match='incomplete upstream'), RunContext.start(
-            tmp_path / 'run'), data.local_execution(
+            tmp_path / 'run'), _local_execution(
                 workers=3, worker_mode='thread', temp_directory=str(tmp_path)):
         data.range(4).map(fail_before_eoi).write(
             data.FileWriteTarget('json', str(target)), mode='overwrite').take(1)
@@ -214,7 +215,7 @@ def test_lost_original_file_evidence_prevents_repeat_or_downstream_output(tmp_pa
 
     monkeypatch.setattr(FileSink, 'commit', counted)
     with pytest.raises(RuntimeError, match='fault after original file published'), RunContext.start(
-            tmp_path / 'run') as run, data.local_execution(
+            tmp_path / 'run') as run, _local_execution(
                 workers=3, worker_mode='thread', temp_directory=str(tmp_path)):
         run_ref = run.ref
 
@@ -230,7 +231,7 @@ def test_lost_original_file_evidence_prevents_repeat_or_downstream_output(tmp_pa
     other = target.with_name('another-publication')
     other.write_text('{}\n')
     other.replace(target)
-    with pytest.raises(DataflowError) as failure, RunContext.resume(run_ref) as run, data.local_execution(
+    with pytest.raises(DataflowError) as failure, RunContext.resume(run_ref) as run, _local_execution(
             workers=3, worker_mode='thread', temp_directory=str(tmp_path)):
         _plan(target, trace).take_all(max_rows=4, max_bytes=65536)
     assert failure.value.code == 'UNKNOWN_EFFECT'

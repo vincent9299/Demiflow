@@ -1,4 +1,5 @@
 """Real original Prompt cache identities, bounded driver ownership and recovery refusal."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import asyncio
 from dataclasses import replace
 import json
@@ -58,7 +59,7 @@ def test_original_private_prompt_keys_and_rows_survive_native_delivery(tmp_path,
     before = _rows(path)
     assert len(before) == len(native_server) == 2
     assert all('native_occurrence' not in json.loads(row[1]) for row in before)
-    with RunContext.start(tmp_path/'replay', limits={'max_requests': 1}) as run, data.local_execution():
+    with RunContext.start(tmp_path/'replay', limits={'max_requests': 1}) as run, _local_execution():
         result = _pipeline(path, asynchronous=asynchronous).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert [row['answer'] for row in result] == ['ok', 'ok']
         assert _charged(run) == 0
@@ -70,7 +71,7 @@ def test_original_private_prompt_keys_and_rows_survive_native_delivery(tmp_path,
 @pytest.mark.parametrize('scope', ['run', 'node', 'private'])
 def test_private_prompt_all_budgets_precede_provider(tmp_path, native_server, scope):
     path = tmp_path/'private.sqlite'
-    with RunContext.start(tmp_path/'run', limits={'max_requests': 1 if scope == 'run' else 5}) as run, data.local_execution():
+    with RunContext.start(tmp_path/'run', limits={'max_requests': 1 if scope == 'run' else 5}) as run, _local_execution():
         result = _pipeline(path, maximum=1 if scope == 'node' else 5,
             private_limit=1 if scope == 'private' else 5, error_output='error').take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(result) == 2 and len(native_server) == 1
@@ -85,21 +86,21 @@ def test_private_prompt_all_budgets_precede_provider(tmp_path, native_server, sc
 def test_private_prompt_unknown_never_resends(tmp_path, native_server):
     path = tmp_path/'private.sqlite'
     from demiflow.execution.contracts.dataflow_errors import DataflowError
-    with pytest.raises(DataflowError, match='response|RemoteProtocolError'), RunContext.start(tmp_path/'failed') as run, data.local_execution():
+    with pytest.raises(DataflowError, match='response|RemoteProtocolError'), RunContext.start(tmp_path/'failed') as run, _local_execution():
         ref = run.ref
         _pipeline(path, items=('__drop_response__',)).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(native_server) == 1
     assert _rows(path)[0][2] is None and _charged(run) == 1
     with pytest.raises(RecoveryContractError, match='attempt|recover|private'), RunContext.resume(ref):
         _pipeline(path, items=('__drop_response__',)).take_all(max_rows=1_000_000, max_bytes=1024**3)
-    with pytest.raises(UncertainPromptCall), RunContext.start(tmp_path/'new'), data.local_execution():
+    with pytest.raises(UncertainPromptCall), RunContext.start(tmp_path/'new'), _local_execution():
         _pipeline(path, items=('__drop_response__',)).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(native_server) == 1
 
 
 def test_private_prompt_materialization_reuses_original_committed_result(tmp_path, native_server):
     path = tmp_path/'private.sqlite'
-    with RunContext.start(tmp_path/'run') as run, data.local_execution():
+    with RunContext.start(tmp_path/'run') as run, _local_execution():
         saved = _pipeline(path).materialize()
         try:
             handle = saved._source.handle
@@ -127,7 +128,7 @@ def test_interrupted_private_materialization_never_becomes_a_resumable_result(tm
         if execution._restore_image is not None and not execution._restore_image.cut.final:
             raise Interrupted()
         return status
-    with pytest.raises(Interrupted), RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 1}) as run, data.local_execution():
+    with pytest.raises(Interrupted), RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 1}) as run, _local_execution():
         ref = run.ref
         with monkeypatch.context() as patch:
             patch.setattr(DataflowExecution, 'pump', interrupt)
@@ -162,10 +163,10 @@ def test_private_prompt_ray_materializes_current_attempt_without_reissuing_http(
 def test_private_prompt_read_only_miss_does_not_send_or_charge(tmp_path, native_server):
     from demiflow.operator_llm.errors import PromptReplayMissError
     path = tmp_path/'private.sqlite'
-    with RunContext.start(tmp_path/'seed'), data.local_execution():
+    with RunContext.start(tmp_path/'seed'), _local_execution():
         assert _pipeline(path, items=('a',)).take_all(max_rows=1_000_000, max_bytes=1024**3)[0]['answer'] == 'ok'
     before = _rows(path)
-    with pytest.raises(PromptReplayMissError, match='Read-only'), RunContext.start(tmp_path/'run') as run, data.local_execution():
+    with pytest.raises(PromptReplayMissError, match='Read-only'), RunContext.start(tmp_path/'run') as run, _local_execution():
         _pipeline(path, items=('missing',), read_only=True).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert _charged(run) == 0
     assert len(native_server) == 1 and _rows(path) == before
@@ -206,7 +207,7 @@ def test_private_prompt_cannot_change_sealed_route_over_rpc(tmp_path, native_ser
         return original(service, replace(command, options={**dict(command.options), 'prompt_route': 'undeclared'}), request)
     monkeypatch.setattr(module, 'private_prompt_request', attack)
     path = tmp_path/'private.sqlite'
-    with RunContext.start(tmp_path/'run'), data.local_execution():
+    with RunContext.start(tmp_path/'run'), _local_execution():
         result = _pipeline(path, items=('a',), error_output='error').take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert result[0]['error']['type'] == 'DataflowError'
     assert not path.exists() and not native_server
@@ -222,7 +223,7 @@ def test_private_prompt_original_retry_history_and_finite_charges(tmp_path, retr
             'enrich', config=parse_prompt_pack(RETRY_PACK), inputs={'payload': 'item'},
             output='answer', call_output='call', concurrency=1, max_requests=4,
             options=options(path, limit=4))
-    with RunContext.start(tmp_path/'first', limits={'max_requests': 4}) as run, data.local_execution():
+    with RunContext.start(tmp_path/'first', limits={'max_requests': 4}) as run, _local_execution():
         result = pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert [row['answer'] for row in result] == ['ok', 'ok']
         assert _charged(run) == 4
@@ -236,7 +237,7 @@ def test_private_prompt_original_retry_history_and_finite_charges(tmp_path, retr
     totals = journal_totals(path)
     assert (totals['requests'], totals['responses'], totals['http_errors'], totals['http_successes']) == (4, 4, 2, 2)
     before = _rows(path)
-    with RunContext.start(tmp_path/'replay', limits={'max_requests': 1}) as replay, data.local_execution():
+    with RunContext.start(tmp_path/'replay', limits={'max_requests': 1}) as replay, _local_execution():
         again = pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert all(row['call']['reused'] for row in again) and _charged(replay) == 0
     assert len(retry_server['requests']) == 4 and _rows(path) == before
@@ -394,7 +395,7 @@ def test_private_prompt_two_database_crash_retains_admission_and_refuses_resume(
             assert original(journal, request)
         raise RuntimeError('injected-private-prompt-reserve-gap')
     monkeypatch.setattr(SQLitePromptJournal, 'reserve', fail)
-    with pytest.raises(RuntimeError, match='injected-private-prompt-reserve-gap'), RunContext.start(tmp_path/'run', limits={'max_requests': 1}) as run, data.local_execution():
+    with pytest.raises(RuntimeError, match='injected-private-prompt-reserve-gap'), RunContext.start(tmp_path/'run', limits={'max_requests': 1}) as run, _local_execution():
         ref = run.ref
         _pipeline(path, items=('a',)).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert not native_server and _charged(run) == 1
@@ -403,11 +404,11 @@ def test_private_prompt_two_database_crash_retains_admission_and_refuses_resume(
     with pytest.raises(RecoveryContractError, match='attempt|recover|private'), RunContext.resume(ref):
         _pipeline(path, items=('a',)).take_all(max_rows=1_000_000, max_bytes=1024**3)
     if after_private:
-        with pytest.raises(UncertainPromptCall), RunContext.start(tmp_path/'again'), data.local_execution():
+        with pytest.raises(UncertainPromptCall), RunContext.start(tmp_path/'again'), _local_execution():
             _pipeline(path, items=('a',)).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert not native_server
     else:
-        with RunContext.start(tmp_path/'again'), data.local_execution():
+        with RunContext.start(tmp_path/'again'), _local_execution():
             assert _pipeline(path, items=('a',)).take_all(max_rows=1_000_000, max_bytes=1024**3)[0]['answer'] == 'ok'
         assert len(native_server) == 1
 
@@ -457,7 +458,7 @@ def test_private_routed_prompt_keeps_all_original_budget_layers(tmp_path, routed
         # TOTAL request count, a distinct private budget verified above.
         'options': {'trust_env': False, 'sqlite_journal': {'path': str(path), 'max_requests': None}}} for name in ('a', 'b')}
     names = ['a', 'a', 'b'] if scope == 'route' else ['a', 'b', 'a']
-    with RunContext.start(tmp_path/'run', limits={'max_requests': run_limit}) as run, data.local_execution():
+    with RunContext.start(tmp_path/'run', limits={'max_requests': run_limit}) as run, _local_execution():
         rows = route_pipeline([{'item': str(i), 'route': name} for i, name in enumerate(names)],
             routes=routes, total=total, concurrency=3).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(rows) == 3 and sum('answer' in row for row in rows) == expected
@@ -470,7 +471,7 @@ def test_private_routed_prompt_keeps_all_original_budget_layers(tmp_path, routed
 def test_routed_private_and_native_children_keep_distinct_original_authorities(tmp_path, routed_server):
     from test_runtime_v3_routed_prompt import _pipeline as route_pipeline
     path = tmp_path/'private.sqlite'
-    with RunContext.start(tmp_path/'run') as run, data.local_execution():
+    with RunContext.start(tmp_path/'run') as run, _local_execution():
         rows = route_pipeline([{'item': 'same', 'route': name} for name in ('a', 'b')], routes={
             'a': {'options': {'trust_env': False, 'sqlite_journal': {'path': str(path)}}}, 'b': {}}).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert sorted(row['answer'] for row in rows) == ['a', 'b']

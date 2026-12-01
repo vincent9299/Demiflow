@@ -67,6 +67,7 @@ import json,os,sys,time
 from pathlib import Path
 import pyarrow as pa
 from demiflow import data
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.pipeline.execution_config import ExecutionConfig
 from demiflow.lance.model import LanceWriteSpec
@@ -149,7 +150,7 @@ prior=RunJournal(directory).recovery_identity() if directory.exists() else None
 context=RunContext.resume(RunRef(str(directory),prior['run_id'])) if prior else RunContext.start(directory,
     limits={'timeout_s':60,'max_row_bytes':262144,'max_batch_bytes':524288,'max_requests':2,'checkpoint_rows':1 if kind=='timer' else 64},
     execution=ExecutionConfig(batch_rows=1) if kind=='write' else None)
-with context as run,data.local_execution(workers=8,**({'worker_mode':os.environ['DF_BATCH_TIMER_WORKER']}
+with context as run,_local_execution(workers=8,**({'worker_mode':os.environ['DF_BATCH_TIMER_WORKER']}
         if 'DF_BATCH_TIMER_WORKER' in os.environ else {})):
     run_holder.append(run)
     ds=data.from_items([{'id':'a','value':1,'text':'one'},{'id':'b','value':2,'text':'two'}]).map(Slow,concurrency=1)

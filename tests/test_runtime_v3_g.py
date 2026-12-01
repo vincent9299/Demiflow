@@ -7,6 +7,7 @@ originally exercised. Carrier doubles are unit evidence, not Local/Ray or
 end-to-end acceptance evidence.
 """
 from __future__ import annotations
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 
 import os
 import subprocess
@@ -279,7 +280,7 @@ def test_g006():
     def unread_source():
         raise AssertionError("take(0) must never invoke the source")
         yield {"x": 1}
-    with data.local_execution(worker_mode="thread"):
+    with _local_execution(worker_mode="thread"):
         assert data.from_iter(unread_source).take(0) == []
 
     schema = lower_action(_req(ItemsSource(items=({"x": 1},)), LogicalPlan(), kind="schema",

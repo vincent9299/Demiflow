@@ -1,4 +1,5 @@
 """Automatic physical selection with real Lance data, unchanged Dataset API."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import lance
 import pyarrow as pa
 import pytest
@@ -137,7 +138,7 @@ def test_isolated_prepare_guard_cannot_commit(tmp_path, monkeypatch):
     # actual v3 host RSS safeguard under the same sealed native policy.
     with pytest.raises(DataflowError, match='sampled RSS exceeds max_rss_bytes') as exc:
         with RunContext.start(tmp_path / 'run') as run:
-            with data.local_execution(native_resources={'max_rss_bytes': 1024 * 1024}):
+            with _local_execution(native_resources={'max_rss_bytes': 1024 * 1024}):
                 data.read_lance(source, version=1).write_lance(target, mode='merge', on='id', update_columns=['value'])
     assert exc.value.code == 'BUDGET_EXCEEDED'
     assert run.journal.execution_commits('action-1') == []

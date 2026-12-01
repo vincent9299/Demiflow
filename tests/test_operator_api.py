@@ -1,4 +1,5 @@
 """Arbitrary native API dispatch and field-declared images; no model service."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import asyncio
 import io
 import json
@@ -66,7 +67,7 @@ def test_http_dispatches_two_native_apis_and_attaches_images(APIs, server):
         return {'api_calls': [], 'response': {'result': 'done'}}
     server['respond'] = respond
     # Thread workers share operators.fixtures.calls with this test.
-    with data.local_execution(worker_mode='thread'):
+    with _local_execution(worker_mode='thread'):
         row = collect(node(declaration(APIs, 'demiflow')))[0]
     assert row.get('answer') == 'done', row.get('error')
     observations = row['call']['environment']['observations']
@@ -98,7 +99,7 @@ def test_image_budget_and_read_failure_remain_visible(APIs, app_server, monkeypa
     monkeypatch.setenv('DF_TEST_CODEX_CALLS', json.dumps([
         {'method': 'fixture_pictures', 'arguments': {'query': 'one'}},
         {'method': 'fixture_pictures', 'arguments': {'query': 'again'}}]))
-    with data.local_execution(worker_mode='thread'):  # shares operators.fixtures.calls
+    with _local_execution(worker_mode='thread'):  # shares operators.fixtures.calls
         row = collect(node(declaration(APIs, 'codex', max_tool_images=1),
             {'codex_agent': {'bin': str(app_server[0])}, 'timeout_s': 4}))[0]
     observations = row['call']['environment']['observations']
@@ -138,7 +139,7 @@ def test_bad_api_arguments_are_returned_for_repair(APIs, app_server, monkeypatch
         {'method': 'fixture_scale', 'arguments': {'value': 'wrong'}},
         {'method': 'fixture_scale', 'arguments': {'value': 2}},
         {'method': 'not_exposed', 'arguments': {}}]))
-    with data.local_execution(worker_mode='thread'):  # shares operators.fixtures.calls
+    with _local_execution(worker_mode='thread'):  # shares operators.fixtures.calls
         row = collect(node(declaration(APIs, 'codex'), {'codex_agent': {'bin': str(app_server[0])}, 'timeout_s': 4}))[0]
     assert row.get('answer') == 'done', row.get('error')
     observed = row['call']['environment']['observations']

@@ -1,4 +1,5 @@
 """Cache result sharing cannot impersonate this owner's acknowledged state."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import asyncio
 import hashlib
 import json
@@ -165,13 +166,13 @@ def test_native_kv_sink_keeps_creator_metadata_and_refuses_replacement(tmp_path)
     from demiflow.execution.pipeline.run_context import RunContext
     store = SQLiteKV(tmp_path / 'index.sqlite', 'n', max_value_bytes=128, max_bytes=128)
     store.put_many([('a', 1)], _origin='x' * 126)
-    with RunContext.start(tmp_path / 'run'), data.local_execution():
+    with RunContext.start(tmp_path / 'run'), _local_execution():
         data.from_items([{'key': 'a', 'value': 1}, {'key': 'b', 'value': 3}]).write(store.datasink(), mode='write').run()
     assert store.get('a', _with_origin=True) == {'hit': True, 'value': 1, 'origin': 'x' * 126}
     with sqlite3.connect(store.path) as db:
         assert db.execute('SELECT entries,bytes FROM kv_usage WHERE namespace=?', ('n',)).fetchone() == (2, 128)
     with pytest.raises(ValueError, match='provenance'):
-        with RunContext.start(tmp_path / 'rejected'), data.local_execution():
+        with RunContext.start(tmp_path / 'rejected'), _local_execution():
             data.from_items([{'key': 'a', 'value': 22}]).write(store.datasink(), mode='write').run()
     assert store.get('a', _with_origin=True) == {'hit': True, 'value': 1, 'origin': 'x' * 126}
 
@@ -201,7 +202,7 @@ def test_stage_owner_counts_only_actual_cache_misses(tmp_path):
     from demiflow.execution.pipeline.run_context import RunContext
     # Unified map keeps one declared stage owner; transport/task batch_rows do
     # not reset business state. Duplicate cache hits still cause no invocation.
-    with RunContext.start(tmp_path / 'run'), data.local_execution(batch_rows=2):
+    with RunContext.start(tmp_path / 'run'), _local_execution(batch_rows=2):
         rows = data.from_items([{'value': n} for n in (0, 1, 1, 2, 2, 3)]).map(Counter(), inputs=['value'], output='count', cache={'cache_dir': tmp_path / 'cache', 'version': 'v1'}).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert [row['count'] for row in rows] == [1, 2, 2, 3, 3, 4]
 
@@ -211,6 +212,7 @@ import functools, json, os, sqlite3, sys, time
 from pathlib import Path
 import demiflow
 from demiflow import data
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow.execution.action_driver.dataflow import DataflowExecution
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.journal.run_journal import RunJournal
@@ -286,7 +288,7 @@ if mode=='crash': DataflowExecution.pump=crash_after_original_ack
 identity=RunJournal(root/'run').recovery_identity() if (root/'run').exists() else None
 scope=(RunContext.resume(RunRef(str(root/'run'),identity['run_id'])) if identity else
        RunContext.start(root/'run',limits={'checkpoint_rows':2}))
-with scope as run, data.local_execution():
+with scope as run, _local_execution():
     rows=data.from_items([{'value':n} for n in range(6)]).map(callback(),inputs=['value'],output='count',cache={'cache_dir':root/'cache','version':'v1'}).take_all(max_rows=128, max_bytes=65536)
     bundle=load_sealed_plan(run.ref.directory,'action-1')
     (root/'result.json').write_text(json.dumps({'rows':rows,'commits':run.journal.execution_commits('action-1'),

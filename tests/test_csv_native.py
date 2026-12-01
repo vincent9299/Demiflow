@@ -1,3 +1,4 @@
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import csv
 import gzip
 from pathlib import Path
@@ -26,7 +27,7 @@ def test_gzip_csv_join_keeps_original_strings_and_multiplicity(tmp_path, how):
     lp = tmp_path / 'left.lance'
     lance.write_dataset(pa.Table.from_pylist(left), str(lp))
     with RunContext.start(tmp_path / 'run') as run, \
-            data.local_execution(workers=1, partitions=2, temp_directory=str(tmp_path)):
+            _local_execution(workers=1, partitions=2, temp_directory=str(tmp_path)):
         csv_rows = data.read_csv(str(path),
             parse_options=pacsv.ParseOptions(newlines_in_values=True),
             convert_options=pacsv.ConvertOptions(column_types={'id': pa.string(), 'description': pa.string()}))
@@ -65,7 +66,7 @@ def test_tsv_strict_width_and_literal_quotes(tmp_path):
         stream.write('id\tname\na\t"quoted"\nb\t\n')
     lp = tmp_path / 'keys.lance'
     lance.write_dataset(pa.table({'id': ['a', 'b']}), str(lp))
-    with data.local_execution(workers=1, partitions=2, temp_directory=str(tmp_path)):
+    with _local_execution(workers=1, partitions=2, temp_directory=str(tmp_path)):
         right = data.read_csv(str(path), parse_options=pacsv.ParseOptions(delimiter='\t', quote_char=False),
             convert_options=pacsv.ConvertOptions(column_types={'id': pa.string(), 'name': pa.string()}))
         rows = data.read_lance(str(lp), version=1).join(right, on='id').take_all(max_rows=1_000_000, max_bytes=1024**3)
@@ -76,7 +77,7 @@ def test_tsv_strict_width_and_literal_quotes(tmp_path):
     # so the context does not mistake a swallowed parser error for success.
     with pytest.raises(ValueError, match='Expected 2 columns'), \
             RunContext.start(tmp_path / 'invalid-run') as failed_run, \
-            data.local_execution(workers=1, partitions=2, temp_directory=str(tmp_path)):
+            _local_execution(workers=1, partitions=2, temp_directory=str(tmp_path)):
         right = data.read_csv(str(path), parse_options=pacsv.ParseOptions(delimiter='\t', quote_char=False),
             convert_options=pacsv.ConvertOptions(column_types={'id': pa.string(), 'name': pa.string()}))
         data.read_lance(str(lp), version=1).join(right, on='id').take_all(max_rows=1_000_000, max_bytes=1024**3)
