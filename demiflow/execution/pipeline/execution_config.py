@@ -2,7 +2,6 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-import math
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
@@ -21,7 +20,7 @@ _SCHEMA = 'demiflow.execution-config.v1'
 _DURABLE_FIELDS = frozenset(('schema', 'worker_host_ref', 'workers', 'partitions', 'worker_mode', 'batch_rows',
                              'memory_bytes', 'native_resources', 'resource_root', 'block_size', 'planning',
                              'node_groups', 'requests'))
-_DIAGNOSTICS = frozenset(('callback_timing', 'request_timing'))
+from demiflow.execution.contracts.diagnostics import diagnostic_selection as _diagnostic_selection
 
 
 def _positive(name, value):
@@ -58,29 +57,6 @@ def _freeze_mapping(value):
 
 def _plain_mapping(value):
     return {key: _plain_mapping(item) if isinstance(item, Mapping) else item for key, item in value.items()}
-
-
-def _diagnostic_selection(value, byte_budget):
-    if type(value) is not tuple:
-        raise TypeError('diagnostics must be a tuple of category and sample probability')
-    if type(byte_budget) is not int:
-        raise TypeError('diagnostic_buffer_bytes must be an integer')
-    if not value:
-        if byte_budget != 0:
-            raise ValueError('Disabled diagnostics require zero diagnostic buffer')
-        return ()
-    _positive('diagnostic_buffer_bytes', byte_budget)
-    normalized = {}
-    for item in value:
-        if type(item) is not tuple or len(item) != 2:
-            raise TypeError('Each diagnostic selection must be a category and probability tuple')
-        name, probability = item
-        if type(name) is not str or name not in _DIAGNOSTICS or name in normalized:
-            raise ValueError('Diagnostic category is unknown or repeated')
-        if type(probability) not in (int, float) or not 0 < probability <= 1 or not math.isfinite(probability):
-            raise ValueError('Diagnostic probability must be in (0, 1]')
-        normalized[name] = float(probability)
-    return tuple(sorted(normalized.items()))
 
 
 @dataclass(frozen=True)

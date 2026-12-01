@@ -614,9 +614,11 @@ def _wire_fields(type_name, payload):
     original = _WIRE_TYPES[type_name][1]
     if type_name == "TerminalResult" and "write_receipts" in payload:
         return (*original, ("write_receipts", _JMM))
-    if type_name == 'WorkerAssignment' and payload.get('schema') == 'demiflow.dataflow_assignment.v5':
-        return (('schema', ('lit', 'demiflow.dataflow_assignment.v5')), *original[1:],
+    if type_name == 'WorkerAssignment' and payload.get('schema') in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6'):
+        fields = (('schema', ('lit', payload['schema'])), *original[1:],
                 ('model_bindings', _OJM), ('exchange_shared_min_bytes', _i(1)), ('chunk_policies', _OJM))
+        return fields + ((('diagnostics', _J), ('diagnostic_buffer_bytes', _i()))
+                         if payload['schema'] == 'demiflow.dataflow_assignment.v6' else ())
     if type_name == 'ResidencyPlan' and (payload.get('execution_progress') or payload.get('execution_group_progress')):
         return (*original, ('execution_progress', _JMM), ('execution_group_progress', _JMM))
     if type_name == 'PhysicalDataflow' and payload.get('schema') in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6'):
@@ -661,7 +663,7 @@ def _frame_schema(type_name, payload):
     if type_name == "RunResult" or type_name == "TerminalResult" and "write_receipts" in payload:
         return "demiflow.runtime_wire.v5"
     if type_name in {'TransportEndpoint', 'TransferBlock'} or (type_name == 'WorkerAssignment'
-            and payload.get('schema') == 'demiflow.dataflow_assignment.v5'):
+            and payload.get('schema') in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6')):
         return 'demiflow.runtime_wire.v5'
     if (type_name == 'ResidencyPlan' and (payload.get('execution_progress') or payload.get('execution_group_progress'))
             or type_name == 'PhysicalDataflow' and payload.get('schema') in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6')):
@@ -750,12 +752,21 @@ def _cross_transferblock(payload):
 
 
 def _cross_transport_assignment(payload):
-    if payload.get('schema') == 'demiflow.dataflow_assignment.v5':
+    if payload.get('schema') in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6'):
         from .dataflow import _int
         _int(payload['exchange_shared_min_bytes'], 'WorkerAssignment.exchange_shared_min_bytes',
              minimum=1, maximum=2**63 - 1)
         if payload['chunk_policies']:
             raise _err('nonempty assignment chunk policies require D14 implementation')
+        if payload['schema'] == 'demiflow.dataflow_assignment.v6':
+            from .diagnostics import diagnostic_selection
+            try:
+                value = payload['diagnostics']
+                if type(value) is not list or any(type(item) is not list for item in value):
+                    raise ValueError('diagnostic selection must be an array of pairs')
+                diagnostic_selection(tuple(tuple(item) for item in value), payload['diagnostic_buffer_bytes'])
+            except (TypeError, ValueError) as exc:
+                raise _err(str(exc)) from None
 
 
 def _cross_sourcepoll(p):
@@ -958,6 +969,8 @@ def _construct_payload(payload, type_name):
         optional = (type_name, name) in {("StageSpec", "kernel_memory_bytes"), ("Record", "schema_ref"), ("Record", "block_partition"), ("RuntimePolicy", "max_active_workers"), ("RuntimePolicy", "native_limits"), ("RuntimePolicy", "worker_mode"), ("WorkerAssignment", "native_limits")}
         value = payload.get(name) if optional else payload[name]
         kwargs[name] = _construct_field(value, spec, type_name + "." + name)
+    if type_name == 'WorkerAssignment' and 'diagnostics' in kwargs:
+        kwargs['diagnostics'] = tuple(tuple(item) for item in kwargs['diagnostics'])
     if type_name == "TerminalResult" and "write_receipts" not in kwargs:
         # Original v3 result frames remain readable; new v5 frames require it.
         kwargs["write_receipts"] = {}
@@ -1349,7 +1362,9 @@ def _identity_project(value):
             and not (isinstance(value, WorkerAssignment) and field.name == "native_limits"
                      and value.native_limits is None)
             and not (isinstance(value, WorkerAssignment) and field.name in {'exchange_shared_min_bytes', 'chunk_policies'}
-                     and value.schema != 'demiflow.dataflow_assignment.v5')
+                     and value.schema not in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6'))
+            and not (isinstance(value, WorkerAssignment) and field.name in {'diagnostics', 'diagnostic_buffer_bytes'}
+                     and value.schema != 'demiflow.dataflow_assignment.v6')
             and not (isinstance(value, (WorkerAssignment, RecoveryImage)) and field.name == "model_bindings"
                      and value.model_bindings is None)
             and not (isinstance(value, (PhysicalDataflow, DataflowGraph)) and field.name in {"jobs", "value_edges"}

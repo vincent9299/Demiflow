@@ -1286,7 +1286,7 @@ class WorkerLease:
 
 @dataclass(frozen=True)
 class WorkerAssignment:
-    schema: Literal["demiflow.dataflow_assignment.v3", "demiflow.dataflow_assignment.v4", "demiflow.dataflow_assignment.v5"]
+    schema: Literal["demiflow.dataflow_assignment.v3", "demiflow.dataflow_assignment.v4", "demiflow.dataflow_assignment.v5", "demiflow.dataflow_assignment.v6"]
     run_id: str
     action_id: str
     attempt: int
@@ -1306,15 +1306,21 @@ class WorkerAssignment:
     model_bindings: Mapping[str, Json] | None = None
     exchange_shared_min_bytes: int = 1 << 20
     chunk_policies: Mapping[str, Json] | None = None
+    diagnostics: tuple[tuple[str, float], ...] = ()
+    diagnostic_buffer_bytes: int = 0
 
     def __post_init__(self):
+        from .diagnostics import diagnostic_selection
+        object.__setattr__(self, 'diagnostics', diagnostic_selection(self.diagnostics, self.diagnostic_buffer_bytes))
+        if self.schema != 'demiflow.dataflow_assignment.v6' and self.diagnostics:
+            raise _err('diagnostic deployment configuration requires assignment v6')
         if self.model_bindings is not None:
             object.__setattr__(self, "model_bindings", _json_map(self.model_bindings, "WorkerAssignment.model_bindings"))
         version = "v4" if self.model_bindings is not None else "v3"
-        if self.schema != 'demiflow.dataflow_assignment.v5' and self.schema != "demiflow.dataflow_assignment." + version:
+        if self.schema not in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6') and self.schema != "demiflow.dataflow_assignment." + version:
             raise _err("assignment model bindings differ from its schema")
         _int(self.exchange_shared_min_bytes, 'WorkerAssignment.exchange_shared_min_bytes', minimum=1, maximum=2**63 - 1)
-        if self.schema != 'demiflow.dataflow_assignment.v5':
+        if self.schema not in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6'):
             if self.exchange_shared_min_bytes != 1 << 20 or self.chunk_policies is not None:
                 raise _err('transport configuration requires explicit assignment v5')
         if self.chunk_policies is not None:
@@ -2182,8 +2188,12 @@ class DriverServices:
     # Borrowed from the run owner; private 07 state is never encoded or copied.
     execution_shares: object | None = None
     exchange_shared_min_bytes: int = 1 << 20
+    diagnostics: tuple[tuple[str, float], ...] = ()
+    diagnostic_buffer_bytes: int = 0
 
     def __post_init__(self):
+        from .diagnostics import diagnostic_selection
+        object.__setattr__(self, 'diagnostics', diagnostic_selection(self.diagnostics, self.diagnostic_buffer_bytes))
         _int(self.exchange_shared_min_bytes, 'DriverServices.exchange_shared_min_bytes', minimum=1, maximum=2**63 - 1)
         if not isinstance(self.policy, RuntimePolicy):
             raise _err("DriverServices.policy must be a RuntimePolicy")

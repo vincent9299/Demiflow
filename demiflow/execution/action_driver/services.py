@@ -36,6 +36,8 @@ def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: 
         return DriverServices(action=action, journal_service=journal_service, store=store,
                               resources=resources, policy=policy, bounds=bounds, hosts=hosts,
                               clock_ms=lambda: int(time.time() * 1000), job_resources=job_resources, job_gpu=job_gpu,
+                              diagnostics=getattr(run.execution, 'diagnostics', ()),
+                              diagnostic_buffer_bytes=getattr(run.execution, 'diagnostic_buffer_bytes', 0),
                               exchange_shared_min_bytes=exchange_shared_min_bytes)
     except BaseException as failure:
         try:

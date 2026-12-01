@@ -401,7 +401,8 @@ class DataflowExecution:
                                                      if s.source_id == source_id)
                        if stage.partitions[index % len(stage.partitions)] in lease.partition_ids)
         return WorkerAssignment(
-            schema="demiflow.dataflow_assignment.v5",
+            schema="demiflow.dataflow_assignment.v6" if self.services.diagnostics else "demiflow.dataflow_assignment.v5",
+            diagnostics=self.services.diagnostics, diagnostic_buffer_bytes=self.services.diagnostic_buffer_bytes,
             model_bindings=({o: self._fit.bindings[o] for o in stage.occurrences if o in self._fit.bindings}
                             if self._fit else None), run_id=self._run_id(),
             action_id=self._action.action_id, attempt=self._attempt(), fence=self._fence(),

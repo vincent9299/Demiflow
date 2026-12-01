@@ -394,7 +394,7 @@ class DataflowWorkerExecutor:
 
     def _validate_assignment(self, assignment):
         if assignment.schema not in ("demiflow.dataflow_assignment.v3", "demiflow.dataflow_assignment.v4",
-                                      "demiflow.dataflow_assignment.v5"):
+                                      "demiflow.dataflow_assignment.v5", "demiflow.dataflow_assignment.v6"):
             raise _dataflow_error("INVALID_CONTRACT", "unsupported assignment schema")
         if not assignment.stages:
             raise _dataflow_error("INVALID_CONTRACT", "assignment has no stages")
