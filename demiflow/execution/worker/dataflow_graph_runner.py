@@ -225,10 +225,17 @@ class WorkerGraphRunner:
         declaration = declared_blocks(executor._graph, occurrence, self.bounds) if occurrence else None
         scalar = self._terminal_spec is not None and self._terminal_spec.kind in (
             'count', 'schema', 'columns', 'size_bytes', 'aggregate')
+        # Durable chunk retirement requires every original staging owner to
+        # settle before its producer can leave the shared chunk scope. Keep
+        # settlement on the real scratch close, which still waits for captured
+        # prefixes/readers; a later work-released reconciliation is too late.
+        reconcile_terminal = (work.chunk is not None and
+            physical.chunk_policies[work.chunk.domain_id].handoff_mode == 'durable_incremental')
         self._terminal_blocks = TerminalBlocks(self.services, self.partition,
             declaration=declaration, partitioned=not scalar,
             budget=self._terminal_spec.configuration.get('terminal_memory') if self._terminal_spec else None,
-            frame_call=self._frame_call, coalesce_allowed=lambda: not self._finite)
+            frame_call=self._frame_call, coalesce_allowed=lambda: not self._finite,
+            reconcile_tail=reconcile_terminal)
         self._batch_source = None
         if (self._terminal_spec and self._terminal_spec.kind == 'write_lance'
                 and self._terminal_spec.configuration.get('input_carrier') == FIXED_SCAN_BATCHES
