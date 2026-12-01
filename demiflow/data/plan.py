@@ -13,7 +13,6 @@ import inspect
 import copy
 import math
 import uuid
-from ..operator_llm.model import PromptPack
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Optional, Sequence, Tuple
 from .native_options import NativeOptions
@@ -213,27 +212,6 @@ class BoundMapOp(LogicalOp):
     native_options: NativeOptions | None = None
     stream_options: MapStreamOptions | None = None
     cache: Mapping[str, Any] | None = field(default=None, kw_only=True)
-    _execution_token: str | None = field(default=None, repr=False, compare=False, kw_only=True)
-
-    def __post_init__(self):
-        _initialize_execution_control(self)
-
-
-@dataclass(frozen=True)
-class OperatorLLMMapOp(LogicalOp):
-    """A model node owns its prompt, transport options and request budget."""
-    prompt_name: str
-    config: PromptPack
-    inputs: Mapping[str, str]
-    output: Optional[str] = None
-    outputs: Optional[Mapping[str, str]] = None
-    native_options: NativeOptions | None = None
-    options: Mapping[str, Any] | None = None
-    max_requests: int | None = None
-    node_id: str = field(default_factory=lambda: uuid.uuid4().hex)
-    concurrency: int = field(default=1, kw_only=True)
-    node_concurrency: int | None = field(default=None, kw_only=True)
-    concurrency_group: str | None = field(default=None, kw_only=True)
     _execution_token: str | None = field(default=None, repr=False, compare=False, kw_only=True)
 
     def __post_init__(self):

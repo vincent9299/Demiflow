@@ -429,9 +429,10 @@ from demiflow.operator_llm.runtime import (
 from demiflow.operator_llm.client import AsyncOperatorLLMClient, create_async_operator_llm_client
 from demiflow.operator_llm.parser import parse_prompt_pack
 from demiflow.data.plan import (
-    OperatorLLMMapOp, EmbeddingMapOp, AgentMapOp, SearchWebOp, VectorSearchOp,
+    EmbeddingMapOp, AgentMapOp, SearchWebOp, VectorSearchOp,
     ReadDocumentsOp, MapOp, CallableSpec,
 )
+from demiflow.operator_llm.declaration import PromptCallSpec
 from demiflow.embeddings import EmbeddingModel
 from demiflow.embeddings.runtime import EmbeddingActor
 from demiflow.services.blocking_io import BlockingIOPool
@@ -755,7 +756,7 @@ def prompt_server(monkeypatch):
 
 def make_prompt_actor(options=None, *, max_requests=None):
     pack = parse_prompt_pack(PACK)
-    operation = OperatorLLMMapOp(prompt_name='enrich', config=pack,
+    operation = PromptCallSpec(prompt_name='enrich', config=pack,
                                  inputs={'payload': 'item'}, output='answer')
     coordinator = InProcessOperatorLLMCoordinator(max_requests=max_requests)
     actor = PromptActor(operation, pack, coordinator, options)
@@ -768,7 +769,7 @@ def test_m001():
     bounds = services.bounds
     program_ref = store.put(iter([b'code']), max_bytes=1024, media_type='application/octet-stream')
     pack = parse_prompt_pack(PACK)
-    prompt_op = OperatorLLMMapOp(prompt_name='enrich', config=pack,
+    prompt_op = PromptCallSpec(prompt_name='enrich', config=pack,
                                  inputs={'payload': 'item'}, output='answer')
     # driver model construction count must stay zero while freezing config
     constructed = []
@@ -813,7 +814,7 @@ def test_m001():
         model_plan.build_model_factory(MapOp(callable=CallableSpec.create(lambda row: row)),
                                    program_ref=None, bounds=bounds)
     assert unsupported.value.code == 'UNSUPPORTED_CAPABILITY'
-    live_op = OperatorLLMMapOp(prompt_name='enrich', config=pack, inputs={'payload': 'item'},
+    live_op = PromptCallSpec(prompt_name='enrich', config=pack, inputs={'payload': 'item'},
                                output='answer', options={'live': object()})
     with pytest.raises(DataflowError) as invalid:
         model_plan.build_model_factory(live_op, program_ref=None, bounds=bounds)

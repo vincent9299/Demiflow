@@ -10,7 +10,7 @@ from dataclasses import dataclass
 
 from .plan import (
     AddColumnOp, BoundMapOp, DropColumnsOp, FilterOp, FlatMapOp, LimitOp,
-    LogicalPlan, MapBatchesOp, MapOp, OperatorLLMMapOp, RandomSampleOp,
+    LogicalPlan, MapBatchesOp, MapOp, RandomSampleOp,
     RandomShuffleOp, RandomizeBlockOrderOp, RenameColumnsOp, RepartitionOp,
     SelectColumnsOp, SortOp,
 )
@@ -53,7 +53,7 @@ def analyze_stage_work_units(
     bound = _source_upper_bound(source)
     values: list[int | None] = [bound]
     non_expanding = (
-        MapOp, BoundMapOp, OperatorLLMMapOp, FilterOp, SelectColumnsOp,
+        MapOp, BoundMapOp, FilterOp, SelectColumnsOp,
         DropColumnsOp, RenameColumnsOp, AddColumnOp, RandomSampleOp, SortOp,
         RepartitionOp, RandomShuffleOp, RandomizeBlockOrderOp,
     )

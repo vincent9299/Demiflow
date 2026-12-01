@@ -3,15 +3,16 @@
 import re
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from dataclasses import replace
+from demiflow.operator_llm.declaration import PromptCallSpec
 
-from demiflow.data.plan import CallableSpec, OperatorLLMMapOp, EmbeddingMapOp
+from demiflow.data.plan import CallableSpec, EmbeddingMapOp
 
 
 def supports_prompt_residency(operation, settings):
     """Original ordinary HTTP settings with work-local request and response state."""
     from demiflow.operator_llm.model import PromptPack, PromptDefinition, PromptModel
 
-    if (type(operation) is not OperatorLLMMapOp or type(operation.config) is not PromptPack
+    if (type(operation) is not PromptCallSpec or type(operation.config) is not PromptPack
             or any(settings.get(name) is not None for name in ('when', 'environment', 'service', 'request_policy'))):
         return False
     prompt = operation.config.prompt_definitions[operation.prompt_name]
@@ -202,16 +203,6 @@ def native_model_declaration(operation):
         synchronous = operation.stream_options is not None and operation.stream_options.execution == 'thread'
         return CallableSpec.create(CacheFactory,
             fn_constructor_args=(declaration, directory, version, options, synchronous))
-    if isinstance(operation, OperatorLLMMapOp):
-        from demiflow.operator_llm.runtime import validate_prompt_binding
-        validate_prompt_binding(operation, operation.config)
-        # The execution occurrence supplies the per-node request namespace.
-        # The graph alone owns shared execution declarations. A construction
-        # token must not enter the actual serialized factory program either.
-        value = replace(operation, node_id=None, node_concurrency=None,
-                        concurrency_group=None, _execution_token=None)
-        return CallableSpec.create(PromptFactory,
-            fn_constructor_args=(value, {'concurrency': operation.concurrency}))
     import types
     target = getattr(getattr(operation, 'callable', None), 'target', None)
     actor = target.__self__ if type(target) in (types.MethodType, types.BuiltinMethodType) else target
@@ -276,7 +267,7 @@ def native_model_declaration(operation):
 
 
 def native_environment_names(spec, *, depth=0):
-    from demiflow.data.plan import CallableSpec, OperatorLLMMapOp
+    from demiflow.data.plan import CallableSpec
     from demiflow.operator_llm.model import PromptPack, PromptDefinition, PromptModel
     from demiflow.embeddings.model import EmbeddingModel
 
@@ -301,7 +292,7 @@ def native_environment_names(spec, *, depth=0):
             for name in native_environment_names(child, depth=depth + 1)}))
     elif spec.target is PromptFactory:
         operation = args[0]
-        if type(operation) is not OperatorLLMMapOp or type(operation.config) is not PromptPack:
+        if type(operation) is not PromptCallSpec or type(operation.config) is not PromptPack:
             raise DataflowError('INVALID_CONTRACT', 'Native prompt environment requires the original passive declaration')
         pack = operation.config
         if (any(type(prompt) is not PromptDefinition or type(prompt.model) is not PromptModel

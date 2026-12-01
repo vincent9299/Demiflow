@@ -14,7 +14,7 @@ def source_traits(source):
 
 def operation_traits(op):
     if isinstance(op, ops.VectorSearchOp): return OperatorTraits("transform","reusable","resident","reusable_worker")
-    if isinstance(op, (ops.OperatorLLMMapOp, ops.EmbeddingMapOp)): return OperatorTraits("network_io","reusable","resident","network_io_worker")
+    if isinstance(op, ops.EmbeddingMapOp): return OperatorTraits("network_io","reusable","resident","network_io_worker")
     if isinstance(op,(ops.MapOp,ops.FlatMapOp,ops.MapBatchesOp,ops.BoundMapOp,ops.FilterOp,ops.AddColumnOp)):
         return _callable_traits(op.callable)
     if isinstance(op,(ops.SortOp,ops.RepartitionOp,ops.RandomShuffleOp,ops.AggregateOp)): return OperatorTraits("global","ephemeral","barrier","ephemeral_worker")
@@ -65,7 +65,7 @@ def unified_operation_traits(op):
         updates["cardinality"] = "many"
     if isinstance(op, ops.FilterOp):
         updates["cardinality"] = "zero_or_one"
-    if isinstance(op, (ops.OperatorLLMMapOp, ops.EmbeddingMapOp, ops.SearchWebOp)):
+    if isinstance(op, (ops.EmbeddingMapOp, ops.SearchWebOp)):
         updates["effect_kind"] = "external_paid"
     if isinstance(op, (ops.BatchMapOp, ops.MapBatchesOp)) or getattr(op, "stream_options", None) is not None:
         updates["batching"] = "batch"
@@ -113,7 +113,7 @@ def check_call(fact, *, backend="local", driver="pull"):
         'flat_map': 'FlatMapOp', 'filter': 'FilterOp', 'project': 'SelectColumnsOp',
         'drop': 'DropColumnsOp', 'rename': 'RenameColumnsOp', 'limit': 'LimitOp',
         'map_batches': 'MapBatchesOp', 'predict': 'PredictOp', 'add_column': 'AddColumnOp',
-        'sample': 'RandomSampleOp', 'model_map': 'OperatorLLMMapOp',
+        'sample': 'RandomSampleOp',
         'sort': 'SortOp', 'repartition': 'RepartitionOp',
         'shuffle': 'RandomShuffleOp', 'block_order': 'RandomizeBlockOrderOp',
         'aggregate': 'AggregateOp',

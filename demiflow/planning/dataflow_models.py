@@ -3,12 +3,13 @@ from __future__ import annotations
 
 
 from dataclasses import replace
+from demiflow.operator_llm.declaration import PromptCallSpec
 
 from demiflow.execution.contracts.dataflow import ArtifactRef, Bounds, InputPort, KernelSpec
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.dataflow_codec import _json_config
 from demiflow.execution.contracts.recovery_contract import identity
-from demiflow.data.plan import AgentMapOp, EmbeddingMapOp, LogicalOp, OperatorLLMMapOp, ReadDocumentsOp, RegisterDocumentsBatchOp, RegisterDocumentsOp, SearchWebOp, VectorSearchOp
+from demiflow.data.plan import AgentMapOp, EmbeddingMapOp, LogicalOp, ReadDocumentsOp, RegisterDocumentsBatchOp, RegisterDocumentsOp, SearchWebOp, VectorSearchOp
 from demiflow.planning.dataflow_budget import _model_profile
 
 
@@ -22,14 +23,14 @@ def _input_ports(names):
     return tuple(InputPort(name=name, requirement='incremental', ordering='none', schema_ref=None)
                  for name in names)
 
-def build_model_factory(operation: LogicalOp, *, program_ref: ArtifactRef | None, bounds: Bounds) -> KernelSpec:
+def build_model_factory(operation: LogicalOp | PromptCallSpec, *, program_ref: ArtifactRef | None, bounds: Bounds) -> KernelSpec:
     """Freeze the full declarative config/construction declaration of a model node.
 
     No model, client, lock or pool is constructed here (driver construction count
     is zero); the program artifact carries code, the configuration carries only
     strict-JSON declaration.
     """
-    if isinstance(operation, OperatorLLMMapOp):
+    if isinstance(operation, PromptCallSpec):
         prompt = operation.config.prompt_definitions[operation.prompt_name]
         gpu = prompt.model.transport == 'diffusers'
         role = 'gpu' if gpu else 'remote_api'
@@ -88,8 +89,7 @@ def build_model_factory(operation: LogicalOp, *, program_ref: ArtifactRef | None
     elif isinstance(operation, (SearchWebOp, VectorSearchOp)):
         config = {'output': operation.output, 'concurrency': operation.concurrency}
         if isinstance(operation, SearchWebOp):
-            config.update({'requests': operation.requests, 'checkpoint': operation.checkpoint,
-                           'checkpoint_operator': operation.checkpoint_operator})
+            config.update({'requests': operation.requests})
         else:
             config.update({'query': operation.query, 'search_spec': _json_config(operation.search_spec)})
         kind, state, effect, role = 'fetch', 'none', 'journaled', 'remote_api'
@@ -114,7 +114,7 @@ def build_model_factory(operation: LogicalOp, *, program_ref: ArtifactRef | None
 
 def lower_prompt_declaration(operation: LogicalOp, declaration, *, program_ref: ArtifactRef | None,
                              bounds: Bounds) -> KernelSpec:
-    """Lower a validated prompt-factory declaration (map_prompt, map_agent, typed prompt).
+    """Lower a validated prompt-factory declaration (map_prompt and map_agent).
 
     The declaration carries the native operation and the actor settings. The model
     kernel is the one build_model_factory freezes; concurrency, the caught

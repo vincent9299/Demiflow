@@ -408,14 +408,11 @@ def operation_identity(operation):
     try:
         fact = operation_facts(operation)
     except (RuntimeError, ValueError, TypeError):
-        if specialized or type(operation) is ops.OperatorLLMMapOp:
+        if specialized:
             raise
         return describe(operation)
     native = fact.get('native')
     if native is None:
-        if type(operation) is ops.OperatorLLMMapOp:
-            # UUID node coordinates are execution ownership, not prompt semantics.
-            return {'model_map': fact['arguments']}
         return describe(operation)
     names = ('concurrency', 'queue_depth', 'catch', 'hard_timeout', 'execution',
              'node_concurrency', 'concurrency_group')

@@ -16,30 +16,29 @@ ROOT = Path(__file__).resolve().parents[1]
 # The registered names, in order. Sealing admits a node without a user program by
 # membership in these registries, so a change here changes what a sealed plan may omit.
 OPERATORS = (
-    'MapOp', 'FlatMapOp', 'PredictOp', 'MapBatchesOp', 'BoundMapOp', 'OperatorLLMMapOp', 'FilterOp', 'AsyncMapOp', 'DeduplicateOp',
-    'AgentMapOp', 'BatchMapOp', 'EmbeddingMapOp', 'StreamGroupBatchesOp', 'StreamPrependOp', 'LimitOp',
+    'MapOp', 'FlatMapOp', 'PredictOp', 'MapBatchesOp', 'BoundMapOp', 'FilterOp', 'AsyncMapOp', 'DeduplicateOp',
+    'AgentMapOp', 'BatchMapOp', 'EmbeddingMapOp', 'StreamGroupBatchesOp', 'LimitOp',
     'SelectColumnsOp', 'DropColumnsOp', 'RenameColumnsOp', 'AddColumnOp', 'RandomSampleOp', 'SortOp', 'RepartitionOp',
     'RandomShuffleOp', 'RandomizeBlockOrderOp', 'VectorSearchOp', 'SearchWebOp', 'RegisterDocumentsOp',
     'RegisterDocumentsBatchOp', 'ReadDocumentsOp', 'AggregateOp', 'WriteOp',
     'prompt', 'embedding', 'agent', 'lance_lookup', 'search_vectors',
-    'map_search_web', 'deduplicate', 'group_batches', 'stream_prepend', 'register_documents',
+    'map_search_web', 'deduplicate', 'group_batches', 'register_documents',
     'register_documents_batch', 'read_documents', 'pack_prompt_inputs', 'read_local_object', 'decode_document',
     'encode_image', 'parse_wikitext')
 SOURCES = ('items', 'range', 'file', 'lance', 'sql', 'materialized', 'iterable', 'datasource', 'join', 'exclude_keys', 'reduce', 'groups', 'union')
-TERMINALS = ('take', 'take_all', 'iter_rows', 'iter_batches', 'count', 'aggregate', 'schema', 'columns',
-             'size_bytes', 'materialize', 'write_datasink', 'write_lance', 'write_file', 'run_stream')
+TERMINALS = ('take', 'take_all', 'iter_rows', 'iter_batches', 'materialize', 'run')
 
 
 def test_registry_keys_and_their_order_are_unchanged():
     from demiflow.planning.dataflow_registry import operator_registry, source_registry, terminal_registry
-    assert tuple(operator_registry()) == OPERATORS and len(OPERATORS) == 48
+    assert tuple(operator_registry()) == OPERATORS and len(OPERATORS) == 45
     assert tuple(source_registry()) == SOURCES and tuple(terminal_registry()) == TERMINALS
     assert tuple(name for name, record in kind_records().items() if record.operator is not None) == OPERATORS
 
 
 def test_rows_are_well_formed():
     records = kind_records()
-    assert len(records) == 56
+    assert len(records) == 53
     for name, record in records.items():
         assert record.name == name and record.roles <= set(ROLES)
         assert (record.entry is None) == (record.operator is None) == (record.traits is None), name
@@ -51,7 +50,7 @@ def test_rows_are_well_formed():
             assert role in {'cpu', 'io', 'remote_api'} and type(mergeable) is bool, name
     typed = [name for name, record in records.items() if record.entry == TYPED]
     native = [name for name, record in records.items() if record.entry == NATIVE]
-    assert tuple(typed + native) == OPERATORS and len(typed) == 31 and len(native) == 17
+    assert tuple(typed + native) == OPERATORS and len(typed) == 29 and len(native) == 16
     assert all(name[:1].isupper() for name in typed) and all(name[:1].islower() for name in native)
 
 
@@ -81,22 +80,22 @@ def test_what_the_table_makes_visible():
     from demiflow.planning.dataflow_registry import source_registry, terminal_registry
     without_kernel = [name for name, record in records.items() if record.operator is not None and not record.roles]
     native_declarations = OPERATORS[OPERATORS.index('lance_lookup'):]
-    assert len(native_declarations) == 14
+    assert len(native_declarations) == 13
     assert without_kernel == ['PredictOp', *native_declarations]
     not_registered = [name for name, record in records.items() if record.operator is None]
     assert not_registered == ['fetch', 'document', 'join', 'exclude_keys', 'reduce', 'groups', 'union', 'aggregate']
     assert kinds_with('relational') <= set(source_registry())
     assert kinds_with('aggregate') == {'AggregateOp', 'aggregate'}
-    assert 'AggregateOp' in OPERATORS and 'aggregate' in terminal_registry()
+    assert 'AggregateOp' in OPERATORS and 'aggregate' not in terminal_registry()
     assert not {'fetch', 'document'} & (set(OPERATORS) | set(source_registry()) | set(terminal_registry()))
 
 
 def test_a_native_declaration_is_refused_by_name_not_by_accident(tmp_path):
-    """All 17 native names are declaration names. Placed in a plan directly, each is refused, and told why."""
+    """All 16 native names are declaration names. Placed in a plan directly, each is refused, and told why."""
     import compile_contract_corpus as corpus
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     native = tuple(name for name, record in kind_records().items() if record.entry == NATIVE)
-    assert native == corpus.NATIVE_NAMES and len(native) == 17
+    assert native == corpus.NATIVE_NAMES and len(native) == 16
     context = corpus.Context(tmp_path)
     for name in native:
         with pytest.raises(DataflowError) as refused:
@@ -149,7 +148,7 @@ def test_the_literal_tables_are_gone():
 
 def test_the_table_loads_without_the_engine():
     script = ("import sys\nimport demiflow.execution.contracts.dataflow_kinds as kinds\n"
-              "assert len(kinds.kind_records()) == 56\n"
+              "assert len(kinds.kind_records()) == 53\n"
               "heavy = [name for name in sys.modules if name.startswith('demiflow.planning') or name in ("
               "'pyarrow', 'lance', 'demiflow.execution.kernels.operator', 'demiflow.data.plan')]\n"
               "assert not heavy, heavy\n")
@@ -169,7 +168,7 @@ def test_the_loaded_matrix_is_self_consistent():
     assert not cells['PredictOp']['admitted'] and not any(cells['PredictOp']['sealable_as'].values())
     assert cells['MapBatchesOp']['admitted'] and cells['MapBatchesOp']['batch_call']
     assert not any(any(cells[kind]['sealable_as'].values()) for kind in compile_contract_matrix.UNKNOWN)
-    assert cells['OperatorLLMMapOp']['row_call'] and cells['MapOp']['task_scoped'] and not cells['LimitOp']['task_scoped']
+    assert cells['prompt']['row_call'] and cells['MapOp']['task_scoped'] and not cells['LimitOp']['task_scoped']
 
 
 def test_prediction_expands_into_model_bound_batch_kernels(tmp_path):

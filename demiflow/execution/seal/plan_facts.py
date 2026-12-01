@@ -84,7 +84,7 @@ def operation_capability(operation):
         ops.AsyncMapOp: "async_map", ops.BatchMapOp: "batch_map",
         ops.LimitOp: "limit", ops.SelectColumnsOp: "project", ops.DropColumnsOp: "drop",
         ops.RenameColumnsOp: "rename", ops.AddColumnOp: "add_column",
-        ops.RandomSampleOp: "sample", ops.OperatorLLMMapOp: "model_map",
+        ops.RandomSampleOp: "sample",
         ops.SortOp: "sort", ops.RepartitionOp: "repartition",
         ops.RandomShuffleOp: "shuffle", ops.RandomizeBlockOrderOp: "block_order",
         ops.AggregateOp: "aggregate",
@@ -237,15 +237,6 @@ def operation_facts(operation):
         aggregates = operation.aggregates
         row_count = len(aggregates) == 1 and is_builtin_row_count(aggregates[0])
         arguments.update(names=list(operation.names), row_count=row_count)
-    elif kind == "model_map":
-        from demiflow.operator_llm.flow_contract import model_map_options
-        arguments.update(prompt_name=operation.prompt_name, inputs=dict(operation.inputs),
-                         output=operation.output,
-                         outputs=dict(operation.outputs) if operation.outputs is not None else None,
-                         options=model_map_options(operation.options),
-                         max_requests=operation.max_requests,
-                         config={"schema_version": str(operation.config.schema_version),
-                                 "content_hash": operation.config.content_hash})
     domain = {}
     if type(operation) is ops.SearchWebOp:
         from demiflow.collect.operators import SearchWeb
@@ -293,9 +284,6 @@ def operation_facts(operation):
     return {**fact, "arguments": arguments, **domain}
 
 
-# Business-semantic prompt options projected into permanent model_map facts.
-# Credentials (request_options.api_key/extra_headers) and runtime environment
-# paths (journal/log/offline/codex/object_store) never enter the sealed identity.
 
 
 

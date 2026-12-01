@@ -136,7 +136,7 @@ def _operation_semantic_facts(operation: LogicalOp) -> Mapping[str, Any]:
             fact = operation_facts(operation)
         except (RuntimeError, ValueError, TypeError):
             fact = {}
-        if fact.get('native') is not None or type(operation) is ops.OperatorLLMMapOp:
+        if fact.get('native') is not None:
             return operation_identity(operation)
         return {
             "type": type(operation).__module__ + "." + type(operation).__qualname__,

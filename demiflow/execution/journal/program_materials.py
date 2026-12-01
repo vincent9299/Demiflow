@@ -47,7 +47,8 @@ def program_prompt_materials(declaration: ProgramDeclaration, *, max_depth=4, ma
     layouts report unavailable materials without rejecting the compiled graph.
     """
     from demiflow.execution.contracts.dataflow import ProgramDeclaration
-    from demiflow.data.plan import CallableSpec, OperatorLLMMapOp
+    from demiflow.data.plan import CallableSpec
+    from demiflow.operator_llm.declaration import PromptCallSpec
     from demiflow.operator_llm.model import PromptPack, PromptDefinition
     from demiflow.execution.compiler_support.dataflow_native import model_variant, CACHE, ROUTED_PROMPT, PROMPT
 
@@ -86,7 +87,7 @@ def program_prompt_materials(declaration: ProgramDeclaration, *, max_depth=4, ma
                 visit(child, depth + 1, prefix + route + '/')
         elif variant == PROMPT:
             operation = args[0]
-            if type(operation) is not OperatorLLMMapOp or type(operation.config) is not PromptPack:
+            if type(operation) is not PromptCallSpec or type(operation.config) is not PromptPack:
                 raise ValueError('The native Prompt declaration material is unavailable.')
             definitions = operation.config.prompts
             if type(definitions) is not tuple or len(definitions) > 256 or len(prompts) >= max_prompts:

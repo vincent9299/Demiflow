@@ -302,9 +302,9 @@ def test_prompt_actor_cancellation_closes_pending_startup(managed, monkeypatch):
         [sys.executable, '-c', 'import time; time.sleep(60)'], os.environ.copy()))
     # This is the domain owner's component lifecycle, independent of the
     # public SDK's passive ManagedHTTPService declaration/worker handoff.
-    from demiflow.data.plan import OperatorLLMMapOp
+    from demiflow.operator_llm.declaration import PromptCallSpec
     from demiflow.operator_llm.runtime import PromptActor, InProcessOperatorLLMCoordinator
-    operation = OperatorLLMMapOp('test', pack, {'value': 'value'}, output='result')
+    operation = PromptCallSpec('test', pack, {'value': 'value'}, output='result')
     actor = PromptActor(operation, pack, InProcessOperatorLLMCoordinator(), service=service)
     async def run():
         task = asyncio.create_task(actor({'value': 1}))

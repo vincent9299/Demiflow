@@ -291,11 +291,28 @@ def test_u009():
 def test_u010(pack):
     _bind()
     result = _ds().map_prompt("enrich", config=pack, inputs={"payload": "item"}, output="answer")
-    assert _op_names(result) == ["OperatorLLMMapOp"]
-    assert RECORD.native_kinds() == ["prompt"]
+    assert _op_names(result) == ["AsyncMapOp"]
+    assert RECORD.native_kinds() == ["prompt", "prompt"]
     decl = RECORD.native[0]
     assert decl.configuration["prompt_name"] == "enrich"
     assert decl.bindings == {"payload": "item"}
+
+
+def test_prompt_call_spec_is_a_passive_value_not_an_alternate_logical_node(pack):
+    from dataclasses import fields
+    from demiflow.data import plan
+    from demiflow.planning.dataflow_policy import resolve_runtime_policy
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.operator_llm.declaration import PromptCallSpec
+    from demiflow.planning.dataflow_compile import compile_kernel_spec
+    value = PromptCallSpec('enrich', pack, {'payload': 'item'}, output='answer')
+    assert not isinstance(value, plan.LogicalOp)
+    assert not hasattr(plan, 'OperatorLLMMapOp')
+    assert not {'concurrency', 'node_concurrency', 'concurrency_group', '_execution_token'} & {
+        field.name for field in fields(value)}
+    _, bounds = resolve_runtime_policy({}, {}, provider='local')
+    with pytest.raises(DataflowError, match='not registered'):
+        compile_kernel_spec(value, program_ref=None, bounds=bounds)
 
 
 # ---------------------------------------------------------------------------

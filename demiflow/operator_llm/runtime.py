@@ -275,7 +275,7 @@ class BoundOperatorLLMMap:
 
     def values(self, row):
         if not isinstance(row, Mapping):
-            raise TypeError('OperatorLLMMapOp expects a mapping row')
+            raise TypeError('Prompt calls expect a mapping row')
         values = {}
         for argument, field in self._operation.inputs.items():
             if field not in row:

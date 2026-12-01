@@ -9,6 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 from copy import deepcopy
 from ..operator_llm.model import PromptPack
+from ..operator_llm.declaration import PromptCallSpec
 from ..operator_llm.parser import load_prompt_pack
 
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
@@ -38,7 +39,6 @@ from .plan import (
     MapOp,
     MapStreamOptions,
     MapBatchesOp,
-    OperatorLLMMapOp,
     RandomSampleOp,
     RandomShuffleOp,
     RandomizeBlockOrderOp,
@@ -1008,8 +1008,7 @@ class Dataset:
         temperature: float | None = None,
         max_requests: int | None = None,
         backend_options=None,
-        concurrency: int = 1, node_concurrency: int | None = None, concurrency_group: str | None = None,
-    ) -> OperatorLLMMapOp:
+    ) -> PromptCallSpec:
         """Validate the original passive prompt value, without starting a client."""
         name = str(prompt or "").strip()
         if not name:
@@ -1033,7 +1032,7 @@ class Dataset:
         normalized_output = str(output) if output is not None else None
         if normalized_output == "":
             raise TypeError("Dataset.map_prompt output must be non-empty")
-        operation = OperatorLLMMapOp(
+        operation = PromptCallSpec(
             name,
             pack,
             normalize_bound_inputs(inputs),
@@ -1042,7 +1041,6 @@ class Dataset:
             parse_native_options(backend_options, family="row_transform"),
             options=deepcopy(dict(merged_options)) if merged_options is not None else None,
             max_requests=max_requests,
-            node_concurrency=node_concurrency, concurrency_group=concurrency_group, concurrency=concurrency,
         )
         validate_prompt_options(merged_options)
         from ..operator_llm.runtime import validate_prompt_binding
@@ -1361,7 +1359,7 @@ class Dataset:
             declared_request_policy, transport=definition.model.transport)
         operation = self._prompt_operation(prompt, config=config, inputs=inputs,
             output=output, outputs=outputs, options=merged_options, max_requests=max_requests,
-            backend_options=backend_options, concurrency=concurrency)
+            backend_options=backend_options)
         from ..planning.dataflow_declaration import validate_native_operation
         # This is a passive declaration on either host. The unified compiler
         # seals its factory; the worker constructs the execution-owned actor.
