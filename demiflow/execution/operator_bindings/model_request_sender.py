@@ -36,7 +36,7 @@ class ModelRequestSender:
             access = SenderRequestAccess(check_active,
                 partial(journal.request_quota_shares, self.occurrence), journal.return_quota_shares)
             route = HttpRequestRoute(control, access, self.reference, adaptive=True, select_resources=False)
-            control.attach()
+            control.attach(desired_concurrency=self.concurrency)
         except BaseException:
             await pool.aclose()
             raise

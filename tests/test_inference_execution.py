@@ -3,6 +3,7 @@ import asyncio
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 import threading
 import time
 
@@ -13,18 +14,19 @@ from demiflow.inference import request_admission_config
 from demiflow.services.blocking_io import BlockingIOPool
 from demiflow.services.request_limits import RequestGate
 from demiflow.execution.pipeline.run_context import RunContext
+from model_policy_fixture import execution_policy
 from test_embeddings import server as embedding_server
 from test_map_prompt_async import server as prompt_server, prompt, PACK
 
 
 def test_execution_configuration_round_trip_and_copy(tmp_path):
-    policy = dict(initial_concurrency=1, max_concurrency=2)
-    options = {'sqlite_journal': {'path': tmp_path / 'calls.sqlite'}, 'profile_path': tmp_path / 'profile.json'}
+    policy = 'model'
+    options = {'sqlite_journal': {'path': tmp_path / 'calls.sqlite'}}
     cfg = embedding_execution_config(concurrency=3, request_policy=policy, options=options)
     assert embedding_execution_config(**json.loads(json.dumps(cfg))) == cfg
-    cfg['request_policy']['max_concurrency'] = 1
+    cfg['request_policy'] = 'other'
     cfg['options']['sqlite_journal']['path'] = 'other'
-    assert policy['max_concurrency'] == 2 and options['sqlite_journal']['path'] == tmp_path / 'calls.sqlite'
+    assert policy == 'model' and options['sqlite_journal']['path'] == tmp_path / 'calls.sqlite'
     assert not list(tmp_path.iterdir())
 
 
@@ -38,53 +40,51 @@ def test_execution_configuration_round_trip_and_copy(tmp_path):
     {'concurrency': 2, 'request_policy': {'max_concurrency': 4}},
 ])
 def test_invalid_execution_budgets_rejected_before_resources(kwargs):
-    with pytest.raises(ValueError):
+    with pytest.raises((TypeError,ValueError)):
         embedding_execution_config(**kwargs)
 
 
 @pytest.mark.parametrize('kind', ['prompt', 'embedding'])
 def test_declared_admission_bounds_fresh_calls_and_excludes_replay(kind, prompt_server, embedding_server, tmp_path):
-    policy = request_admission_config({'initial_concurrency': 2, 'max_concurrency': 2}, concurrency=4)
+    policy = request_admission_config({'initial_concurrency':2,'max_concurrency':2},concurrency=4)
     if kind == 'prompt':
-        # Prompt recovery is execution-owned; repeat-action replay and its
-        # admission/budget exclusion are covered by test_prompt_stream_recovery.py:133-145.
-        prompt_server['respond'] = lambda *_: (time.sleep(.04) or {'result': 'ok'})
-        ds = prompt(data.from_items([{'item': i} for i in range(8)]), concurrency=4, request_policy=policy)
-        first = ds.run_stream()
-        admission = next(iter(first.metrics['models'].values()))['shared_admission']
-        assert first.emitted == len(prompt_server['requests']) == admission['requests'] == 8
-        assert 1 < prompt_server['peak'] <= 2 and admission['adaptive']['fresh_responses'] == 8
-        return
-    options = {'sqlite_journal': {'path': str(tmp_path / 'calls.sqlite')}, 'collect_journal_totals': False}
-    # Keep the first request in flight until a second actually reaches the HTTP fixture.
-    # A sleep can expire between requests on a loaded release runner.
-    overlap = threading.Event()
-    def observe_overlap():
-        if embedding_server['active'] >= 2:
-            overlap.set()
-        assert overlap.wait(timeout=5), 'Two admitted embedding requests never overlapped'
-    embedding_server['on_request'] = observe_overlap
-    ds = data.from_items([{'text': str(i)} for i in range(8)]).map_embeddings(
-        model=embedding_server['model'], inputs={'text': 'text'},
-        **embedding_execution_config(batch_size=1, concurrency=4,
-            request_policy=policy, options=options))
-    state, key = embedding_server, 'bodies'
-    first = ds.run_stream()
-    admission = next(iter(first.metrics['models'].values()))['shared_admission']
-    assert first.emitted == len(state[key]) == admission['requests'] == 8
-    assert 1 < state['peak'] <= 2 and admission['adaptive']['fresh_responses'] == 8
-    second = ds.run_stream()
-    model = next(iter(second.metrics['models'].values()))
-    assert second.emitted == 8 and len(state[key]) == 8 and model['reused'] == 8
-    assert model['shared_admission']['requests'] == model['shared_admission']['adaptive']['fresh_responses'] == 0
-    assert second.metrics['native_journal_totals_skipped']
+        prompt_server['respond']=lambda *_:(time.sleep(.04) or {'result':'ok'})
+        state,key=prompt_server,'requests'
+        configuration=execution_policy(os.environ['TEST_PROMPT_URL'],credential_env='TEST_PROMPT_KEY',adaptive=policy)
+        ds=prompt(data.from_items([{'item':i} for i in range(8)]),concurrency=4,request_policy='model',max_requests=8)
+    else:
+        overlap=threading.Event()
+        def observe_overlap():
+            if embedding_server['active']>=2:overlap.set()
+            assert overlap.wait(5),'Two admitted embedding requests never overlapped'
+        embedding_server['on_request']=observe_overlap
+        state,key=embedding_server,'bodies'
+        configuration=execution_policy(state['model'].base_url,adaptive=policy)
+        ds=data.from_items([{'text':str(i)} for i in range(8)]).map_embeddings(
+            model=state['model'],inputs={'text':'text'},batch_size=1,concurrency=4,request_policy='model',max_requests=8)
+    class Interrupted(Exception):pass
+    with pytest.raises(Interrupted):
+        with RunContext.start(tmp_path/'run',execution=configuration,limits={'max_requests':8}) as run:
+            reference=run.ref
+            first=ds.run()
+            assert first.committed_output_rows==8 and run.journal.budget_consumed('requests')==8
+            assert not run.request_shares._senders
+            raise Interrupted('after original confirmed action')
+    assert len(state[key])==8 and 1<state['peak']<=2
+    with RunContext.resume(reference) as run:
+        second=ds.run()
+        assert second.committed_output_rows==8 and run.journal.budget_consumed('requests')==8
+        assert not run.request_shares._senders
+    assert len(state[key])==8
 
 
-def test_embedding_policy_and_explicit_shared_gate_conflict_before_http(embedding_server):
-    with pytest.raises(ValueError, match='Choose request_policy or request_gate'):
-        data.from_items([{'text': 'a'}]).map_embeddings(model=embedding_server['model'],
-            inputs={'text': 'text'}, concurrency=2, request_gate=RequestGate(2),
-            request_policy={'initial_concurrency': 1, 'max_concurrency': 2})
+def test_embedding_policy_and_explicit_shared_gate_reject_before_http(embedding_server):
+    with pytest.raises(TypeError,match='request_gate'):
+        data.from_items([{'text':'a'}]).map_embeddings(model=embedding_server['model'],
+            inputs={'text':'text'},concurrency=2,request_gate=RequestGate(2),request_policy='model')
+    with pytest.raises(TypeError,match='name a run'):
+        data.from_items([{'text':'a'}]).map_embeddings(model=embedding_server['model'],
+            inputs={'text':'text'},request_policy={'initial_concurrency':1,'max_concurrency':2})
     assert not embedding_server['bodies']
 
 
@@ -214,7 +214,7 @@ def test_prompt_keepalive_policy_controls_actual_connections(expiry, expected_co
     try:
         ds = prompt(data.from_items([{'item': i} for i in range(3)]),
                     options={'keepalive_expiry_s': expiry}, concurrency=1)
-        assert ds.run_stream().emitted == 3 and len(ports) == expected_connections
+        assert ds.run().committed_output_rows == 3 and len(ports) == expected_connections
     finally:
         http.shutdown()
         http.server_close()

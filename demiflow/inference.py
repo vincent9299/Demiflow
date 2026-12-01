@@ -47,7 +47,7 @@ def named_http_options(options, reference, *, transport):
     result = dict(options or {})
     if (transport not in {'openai_compatible', 'azure_openai', 'systemone'}
             or any(name in result for name in ('offline_dir', 'offline_store', 'codex_exec',
-                                               'codex_agent', 'cli', 'gateway'))):
+                                               'codex_agent', 'cli'))):
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Named request policy requires a controlled actual HTTP sender')
     if result.get('trust_env', False) is not False:
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Named request policy requires trust_env=False for actual egress proof')

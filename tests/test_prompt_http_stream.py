@@ -1,6 +1,7 @@
 """Real socket lifecycle and bounded SSE failures through Dataset.map_prompt."""
 import asyncio
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -20,6 +21,7 @@ from demiflow.services.request_limits import ServiceStopped
 from demiflow.execution.journal.run_journal import RunJournal
 from demiflow.execution.pipeline.run_context import RunContext
 from test_map_prompt_async import PACK, prompt
+from model_policy_fixture import pool_connections,assert_reused_pools
 
 
 def event(value):
@@ -102,15 +104,17 @@ def sse_server(monkeypatch):
     server.shutdown();server.server_close();thread.join()
 
 
-def test_concurrent_rows_reuse_the_pool_under_the_declared_request_policy(sse_server,tmp_path):
+def test_concurrent_rows_reuse_the_pool_under_the_declared_request_policy(sse_server,tmp_path,pool_connections):
+    from model_policy_fixture import execution_policy
     options={'stream':True,'gateway':'litellm','trust_env':False}
     ds=prompt(DataAPI().from_items([{'item':i} for i in range(6)]),concurrency=3,
-              request_policy={'initial_concurrency':2,'max_concurrency':2}, options=options,call_output='call')
-    with RunContext.start(tmp_path/'run'):
+              request_policy='model', options=options,call_output='call')
+    with RunContext.start(tmp_path/'run',execution=execution_policy(os.environ['TEST_PROMPT_URL'],
+            credential_env='TEST_PROMPT_KEY',adaptive={'initial_concurrency':2,'max_concurrency':2})):
         rows=ds.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(json.loads(r['answer']) for r in rows)==list(range(6))
     assert sse_server['peak']==2  # the policy, not node concurrency 3, bounds requests in flight
-    assert len(set(sse_server['ports']))<=2  # sockets survive successive requests
+    assert_reused_pools(pool_connections,6,2)
     assert all(r['call']['stream_complete'] and not r['call']['reused'] for r in rows)
     assert all(r['call']['usage']['completion_tokens']==7 for r in rows)
     assert all(b['num_retries']==b['max_retries']==0 and b['fallbacks']==[] for b in sse_server['requests'])
@@ -308,3 +312,16 @@ def test_pool_timeouts_do_not_change_identity_but_wire_stream_option_does(monkey
     streamed=AsyncOperatorLLMClient(model,{'stream':True}).record(request)
     assert plain.request_key==tuned.request_key and plain.request_key!=streamed.request_key
     assert 'stream' not in plain['payload'] and 'num_retries' not in plain['payload']
+
+
+@pytest.mark.parametrize('named',[False,True])
+def test_explicit_gateway_retries_stay_disabled_under_same_http_sender(sse_server,tmp_path,named):
+    from model_policy_fixture import execution_policy
+    configuration=(execution_policy(os.environ['TEST_PROMPT_URL'],credential_env='TEST_PROMPT_KEY') if named else None)
+    with RunContext.start(tmp_path/'run',execution=configuration) as run:
+        result=prompt(data.from_items([{'item':0}]),request_policy='model' if named else None,
+            options={'stream':True,'gateway':'litellm','trust_env':False}).take_all(max_rows=1,max_bytes=65536)
+        assert run.journal.budget_consumed('requests')==1
+    assert len(result)==1 and len(sse_server['requests'])==1
+    body=sse_server['requests'][0]
+    assert body['num_retries']==body['max_retries']==0 and body['fallbacks']==[]

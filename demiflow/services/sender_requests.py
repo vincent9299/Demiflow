@@ -24,6 +24,7 @@ class SenderRequestAccess:
 class _Share:
     grant: QuotaGrant
     release: Callable[[RequestShareReturn], None]
+    requested_concurrency: int | None
     active: int = 0
     next_start: float = 0
     stopped: bool = False
@@ -61,14 +62,33 @@ class SenderRequestControl:
         self._highest_grant_id = self._sequence = 0
         self._demand = self._job = self._failed = None
         self._return_scheduled = False
+        self._desired_concurrency = 1
         journal.bind_request_share_receiver(self.reclaim)
         journal.bind_request_share_wakeup(self.wakeup)
 
-    def attach(self):
+    def attach(self, *, desired_concurrency=1):
+        """Declare local demand; only the original authority can grant capacity.
+
+        Later clients may need a larger share than an earlier serial client.
+        Retire that old grant after its real calls close, then request again;
+        never enlarge an installed grant or repeatedly retry a fair partial one.
+        """
+        if type(desired_concurrency) is not int or not 1 <= desired_concurrency < 2**63:
+            raise DataflowError('INVALID_CONTRACT', 'Request sender demand must be a positive bounded integer')
         loop = asyncio.get_running_loop()
         with self._lock:
             self._loops[loop] = self._loops.get(loop, 0) + 1
+            self._desired_concurrency = max(self._desired_concurrency, desired_concurrency)
+            for key, share in self._shares.items():
+                if self._needs_larger_request(share, self.keys.limits[key]):
+                    share.stopped = True
             self._queue_returns()
+            self._notify()
+
+    def _needs_larger_request(self, share, limit):
+        return (share.grant.concurrency is not None
+                and share.requested_concurrency < self._desired_concurrency
+                and share.grant.concurrency < min(self._desired_concurrency, limit.concurrency))
 
     async def detach(self):
         loop = asyncio.get_running_loop()
@@ -207,7 +227,8 @@ class SenderRequestControl:
                 for grant in reply:
                     limit = limits[grant.quota_key]
                     if ((grant.concurrency is not None) != (limit.concurrency is not None)
-                            or grant.concurrency not in (None, 1)
+                            or grant.concurrency is not None and (command.desired_concurrency is None
+                                or not 1 <= grant.concurrency <= min(command.desired_concurrency, limit.concurrency))
                             or (grant.rate_shares is not None) != (limit.rate is not None)
                             or limit.rate is not None and (grant.rate_shares > limit.rate.starts
                                                           or grant.period_s != limit.rate.period_s)):
@@ -220,7 +241,9 @@ class SenderRequestControl:
                     self._highest_grant_id = max(self._highest_grant_id, int(grant.grant_id))
                     stopped = grant.grant_id in self._early_reclaims
                     self._early_reclaims.discard(grant.grant_id)
-                    self._shares[grant.quota_key] = _Share(grant, access.release, stopped=stopped)
+                    share = _Share(grant, access.release, command.desired_concurrency, stopped=stopped)
+                    share.stopped |= self._needs_larger_request(share, limit)
+                    self._shares[grant.quota_key] = share
         except (Exception, asyncio.CancelledError) as exc:
             with self._lock:
                 self._failed = exc
@@ -254,7 +277,7 @@ class SenderRequestControl:
                                     or demand.retry_at is not None and demand.retry_at <= now)):
                             command = RequestShareRequest(
                                 self._sender, self._epoch, self._next(), identity,
-                                1 if any(limit.concurrency is not None for limit in limits.values()) else None,
+                                self._desired_concurrency if any(limit.concurrency is not None for limit in limits.values()) else None,
                                 {key: limit.rate.starts for key, limit in limits.items() if limit.rate is not None})
                             self._demand = _Demand(command.operation_id, event)
                             self._job = asyncio.create_task(self._request_shares(
