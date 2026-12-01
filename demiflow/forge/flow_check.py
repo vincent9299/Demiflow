@@ -922,6 +922,10 @@ class FlowChecker:
             self.tree.files[rel_str] = hashlib.sha256(raw).hexdigest()
         return raw
 
+    @staticmethod
+    def _option_value(value):
+        return repr(value) if isinstance(value, str) else '(not a fixed string)'
+
     def _native(self, api, args, kwargs, node, module):
         record = api.record
         sem = record["native_semantics"]
@@ -1015,6 +1019,24 @@ class FlowChecker:
                     node,
                     module,
                 )
+        # Option values a run rejects are checked before the callable's contract, whose checks stop at the first
+        # gap (an untyped row parameter is one): such a mistake must not wait for the execution plan check.
+        if "execution" in values and values["execution"] not in (None, "inline", "thread"):
+            self.fail(
+                "FL-08",
+                f"Unsupported execution mode {self._option_value(values['execution'])}: execution is 'inline' "
+                "(the default) or 'thread'; for one callable-class instance per worker, set callable_scope='worker'",
+                node,
+                module,
+            )
+        if "callable_scope" in values and values["callable_scope"] not in (None, "stage", "worker"):
+            self.fail(
+                "OP-07",
+                f"Invalid callable scope {self._option_value(values['callable_scope'])}: callable_scope is 'stage' "
+                "(the default; the node shares one callable) or 'worker' (a callable class, one instance per worker)",
+                node,
+                module,
+            )
         for port in sem["datasets"]:
             value = values.get(port, ())
             parts = value if isinstance(value, tuple) else (value,)
@@ -1378,16 +1400,12 @@ class FlowChecker:
                                 node,
                                 module,
                             )
-                    if values.get("execution") not in (None, "inline", "thread"):
-                        self.fail("FL-08", "Unsupported execution mode", node, module)
                     if values.get("label") is not None and (
                         type(values["label"]) is not str or not values["label"].strip()
                     ):
                         self.fail(
                             "OP-07", "label must be a nonempty string", node, module
                         )
-                    if values.get("callable_scope") not in (None, "stage", "worker"):
-                        self.fail("OP-07", "Invalid callable scope", node, module)
                     if (
                         values.get("callable_scope") == "worker"
                         and not description["class"]

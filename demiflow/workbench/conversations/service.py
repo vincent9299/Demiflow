@@ -28,6 +28,8 @@ from demiflow.forge.development import (
     review_requested as needs_review,
     run_development_turn,
     session_options,
+    turn_write_scope,
+    write_scope_enforced,
 )
 from demiflow.forge.development.state import claim_writer, start_writer, writer_key
 from demiflow.forge.process import process_identity
@@ -526,6 +528,7 @@ class Service:
                         denied_paths=prewarm_denied,
                         delivery_review=(len(deployment.providers) > 1 or bool(deployment.providers)),
                         previous_review=(self.store.recent_review(target_sid) if (not reserved and project['kind'] == 'pipeline') else None),
+                        write_scope=turn_write_scope(project, mode=deployment.mode),
                     )
                 except (OSError, ValueError):
                     return dict(status='skipped')
@@ -1041,6 +1044,7 @@ class Service:
             baseline = capture(project['root'], watched, exclude=excluded, source_dir=scratch / 'sources') if watched else {}
             self.store.update(tid, baseline=wire(baseline).decode())
 
+            write_scope = None
             if compact:
                 context_prompt = ''
                 manifest = dict(operation='compact', provider=session_row['provider'], delivery='not_applicable')
@@ -1051,11 +1055,13 @@ class Service:
                     from demiflow.forge.runtime.context import sdk_identity
                     if sdk_identity(coding['catalog']) != coding['sdk_revision']:
                         reject('Native SDK changed before context delivery', 'conflict')
-                rules_update = None
-                if coding is not None and saved_provider_session:
-                    # The authoring rules reach the agent with its first turn; a resumed agent gets what changed.
-                    from demiflow.forge.runtime.context.rules_meta import rules_update as pending_rules_update
-                    rules_update = pending_rules_update(self.store.delivered_rules(session_id))
+                # The guidance reaches the agent with its first turn; a resumed agent is first told what changed
+                # since: its write scope, the authoring rules, the skill and the platform.
+                from demiflow.forge.runtime.context.session_update import session_update
+                write_scope = turn_write_scope(project, mode=policy.mode)
+                update = session_update(
+                    self.store.delivered_guidance(session_id), scope=write_scope,
+                    resumed=bool(saved_provider_session), coding=coding is not None)
                 manifest, context_instructions = assemble(
                     project,
                     ctrl.turn_row['text'],
@@ -1067,7 +1073,9 @@ class Service:
                     denied_paths=source_denied,
                     delivery_review=delivery_review is not None,
                     previous_review=self.store.recent_review(session_id) if guided else None,
-                    rules_update=None if rules_update is None else rules_update['summary'],
+                    rules_update=update['rules'],
+                    write_scope=write_scope,
+                    session_update=update['summary'] if update['text'] else None,
                 )
                 self.store.update(tid, context=wire(manifest).decode(), delivery='prepared')
                 self.store.event(tid, 'context.bound', {
@@ -1080,8 +1088,8 @@ class Service:
                 self.notify()
                 if not saved_provider_session and context_instructions:
                     options.agent_config['_developer_instructions'] = context_instructions
-                context_prompt = ctrl.turn_row['text'] if rules_update is None else (
-                    rules_update['text'] + '\n\n' + ctrl.turn_row['text'])
+                context_prompt = (update['text'] + '\n\n' + ctrl.turn_row['text']) if update['text'] else (
+                    ctrl.turn_row['text'])
 
             if forge_opts.get('origin') == 'forge':
                 if not feedback_current(
@@ -1219,6 +1227,9 @@ class Service:
             self.store.event(tid, 'provider.bound', bound_payload)
             provider_bound_emitted = True
             self.notify()
+
+            if write_scope is not None and not write_scope_enforced(managed_session, write_scope):
+                reject('Write scope changed during preparation; no model turn sent', 'conflict')
 
             if watched:
                 prepared = capture(project['root'], watched, exclude=excluded, source_dir=scratch / 'sources')

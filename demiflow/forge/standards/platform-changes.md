@@ -1,0 +1,31 @@
+# 平台变化说明
+
+面向开发助手，只记影响开发方式的平台变化，不记内部重构。每条写明日期、上线版本、变化与用法。条款变化见开发指南，工具用法变化见 Forge 技能说明；这里只补二者之外、会推翻旧结论的变化。
+
+已开的开发会话在续接的轮次收到上次送达之后的新条目；`demiflow forge context --root . --topic changes` 查看全部条目。发版管理者每次发版时追加条目，发版记录逐条核对。
+
+## PC-001 · 2026-11-27 · main-20261127-15
+受管开发会话的实现阶段（Pipeline 项目）可写整个项目目录（受保护文件除外）。此前沙箱只放开授权中已存在的目录，空项目的首轮因此改不了任何文件。现在每轮的可写范围以消息前的"本轮写权限"说明为准。
+
+## PC-002 · 2026-11-29 · main-20261129-1
+`demiflow forge dep vendor` 接受省略 `__init__.py` 的子包（PEP 420 命名空间子包）。以前因子包缺 `__init__.py` 被拒、于是改用 `importlib` 延迟加载或要求所有者手工交付的，现在可以直接 vendor 原始源码，再改回普通导入。
+
+## PC-003 · 2026-11-29 · main-20261129-2
+`notebooks/` 与 `data_tools/` 是工作台数据页的目录：Forge 不检查它们（`data_tools/` 不再报 DF-02），但 Flow 与算子不得以任何方式引用其中的代码。
+
+## PC-004 · 2026-11-30 · main-20261130-3
+编排的运行与管理移入 Forge：用 `demiflow forge workflow list|validate|run|runs|status|logs|cancel|reconcile|resume --root .`，`demiflow workbench workflow` 已删除。`workflows/*.json` 的 `projects` 按路径引用其他项目（绝对路径，或相对本项目根目录的路径）。
+
+## PC-005 · 2026-11-30 · main-20261130-4
+`demiflow forge check --entry REL.py:SYMBOL --params REL.json` 在静态检查之后像正式运行一样解析执行计划（不读写数据）；不指定入口时解析已登记的入口与参数组合（最多 16 个）。受管会话改到 Flow、算子、Prompt、配置或依赖时，轮末自动解析，失败按 DF-08 返工。
+
+## PC-006 · 2026-12-01 · main-20261201-1
+测试里用 `from demiflow.forge.testing import bind` 取得平台实际传给 `run()` 的入参（`run(**bind('flows/x.py:run', 'configs/x.json', outputs=tmp_path))`）。`forge check` 按 DF-08 静态标出三种写法：对表 `uri` 做 `data/` 前缀判断、在代码里引用已登记的参数文件、用 `__file__` 或当前目录拼接数据路径。
+
+## PC-007 · 2026-12-01 · main-20261201-2
+开发沙箱里运行 `forge check` 时，声明了依赖的项目的执行计划检查不再报 `lance-io … spill.rs: Permission denied`：这是平台缺陷，已修复，不是瞬时环境问题。独立评审包含本轮修改，不再因 "Source changed since the observed edit" 而未完成。
+
+## PC-008 · 2026-12-01 · main-20261201-3
+- 每轮消息前说明本轮写权限：写入被拒绝就是超出范围，不是文件系统故障。续接的会话收到本条之类的平台变化、技能说明变化与条款变化。`forge context --topic changes|skill` 查看全文。
+- `Dataset.map` 的 `execution` 只有 `'inline'`（默认）与 `'thread'`；要每个 worker 各持一个可调用类实例，用 `callable_scope='worker'`。`forge check` 静态核对这两个取值，算子类型没写全也会报出。
+- 沙箱里用 PATH 上的 `python` / `pytest`，不要写业务 Python 的绝对路径（会绕过项目依赖与测试设置）。从项目目录运行 `pytest` 时，根目录与 conftest 边界固定为项目目录，不读项目以外的 pytest 配置。`forge init` 新建的项目带 `pyproject.toml`，其中有 `[tool.pytest.ini_options]`（`testpaths = ["tests"]`）。

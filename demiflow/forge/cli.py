@@ -228,7 +228,7 @@ def register(main: click.Group) -> None:
     @forge.command()
     @root_option
     @click.option('--path', 'paths', multiple=True, help='Project-relative target path.')
-    @click.option('--topic', help='Progressive-disclosure topic: sdk, rules, files, flow, operator, prompt, workflow.')
+    @click.option('--topic', help='Progressive-disclosure topic: sdk, rules, files, changes, skill, flow, operator, prompt, workflow.')
     @click.option('--api', multiple=True, help='Public symbol ID(s) in the installed SDK catalogue (repeatable or comma-separated).')
     @click.option('--source', 'sources', multiple=True, help='Include a specific project document.')
     @json_option

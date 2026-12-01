@@ -78,7 +78,8 @@ def rules_basis():
 def rules_update(delivered):
     """The authoring-rule update a resumed session's agent needs, or ``None`` when it holds the current rules.
 
-    The rules reach an agent with its session's first turn. ``delivered`` says what it has received since:
+    An agent's first turn points it to the current rules (its skill sends it to them before it writes code; the
+    overview names their version). ``delivered`` says what it has been told since:
     ``{'basis': {...}}``, the per-rule digests recorded with its latest acknowledged turn, or ``{'rules_id': ...}``,
     the version its first turn carried for sessions recorded before bases existed (``None`` when no turn is known
     to have arrived); individual changes are then unknown and every current rule is restated. An empty ``delivered``

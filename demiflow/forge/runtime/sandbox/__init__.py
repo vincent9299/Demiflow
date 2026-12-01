@@ -14,6 +14,7 @@ from .policy import (
     default_private_read_paths,
     default_runtime_paths,
     development_read_scope,
+    development_write_scope,
 )
 from .readonly_guard import enter_readonly
 from .sandbox import (
@@ -49,6 +50,7 @@ __all__ = [
     'default_private_read_paths',
     'default_runtime_paths',
     'development_read_scope',
+    'development_write_scope',
     'enter_readonly',
     'execution_identity',
     'implementation_digest',

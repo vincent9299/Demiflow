@@ -76,10 +76,11 @@ Directories are created when needed. Initialize a directory that already has cod
 
 | Command | What it does |
 |---|---|
-| `forge init --root DIR` | Creates the project declaration and the SDK snapshot |
+| `forge init --root DIR` | Creates the project declaration, the SDK snapshot and `pyproject.toml` (its pytest configuration roots tests at the project) |
 | `forge context --root DIR` | Shows coding rules, SDK signatures and facts about this project |
 | `forge context --root DIR --api demiflow.data:Dataset.filter` | Looks up the signature and origin of one interface |
 | `forge context --root DIR --topic prompt` | Shows the rules of one topic |
+| `forge context --root DIR --topic changes` | Shows the platform changes that affect how projects are developed; `--topic skill` shows the full Forge skill |
 | `forge add flow NAME --root DIR` | Creates a Flow file |
 | `forge add operator NAME --root DIR` | Creates an operator; `--actor` creates a stateful one |
 | `forge add prompt NAME --root DIR --from FILE` | Creates a prompt definition; `-` as `FILE` reads standard input |
