@@ -271,7 +271,7 @@ def parse(value):
             if any(type(consumer[k]) is not str or not _DIGEST.fullmatch(consumer[k])
                    for k in ("module_sha256", "ast_sha256")):
                 raise ValueError("consumer requires fixed source identity")
-        result.append({**claim, "observed": set(), "failed": False, "facts_by_site": {}, "seen_consumers": set(), "observed_facts": 0, "metadata_symbols": set(), "metadata_routes": {}, "metadata_passive": {}})
+        result.append({**claim, "observed": set(), "failed": False, "facts_by_site": {}, "seen_consumers": set(), "observed_facts": 0, "fact_callers": frozenset(fact["caller"] for fact in claim["facts"]), "metadata_symbols": set(), "metadata_routes": {}, "metadata_passive": {}})
     return result
 
 
@@ -542,6 +542,8 @@ def finish(certificates, fail):
 def source_fact(certificates, caller, expression, target=None):
     if not isinstance(expression, ast.AST) or not hasattr(expression, "lineno"):
         return None
+    if not any(cert.get("valid") and caller in cert.get("fact_callers", ()) for cert in certificates):
+        return None
     key = (caller, expression.lineno, expression.col_offset, digest(expression))
     for cert in certificates:
         if cert.get("valid") and key in cert["facts_by_site"]:
@@ -568,13 +570,7 @@ def loader_site(certificates, caller, call):
 def check_consumer(certificates, caller, target, fail):
     """A new direct consumer cannot inherit a pinned chain's permission."""
     for cert in certificates:
-        roots = {"worker_work_v1": {HOST, KERNEL, RUNTIME + "make_runtime_services", WORKER + "DataflowWorkerExecutor"},
-                 "driver_bind_v1": {BINDER},
-                 "operator_lifecycle_v1": {"demiflow.execution.kernels.operator:_resolve_instance",
-                    "demiflow.execution.kernels.operator:OperatorInstancePool",
-                    "demiflow.execution.kernels.async_instance:AsyncInstance"},
-                 "sealed_loader_v1": {PICKLE + "load_payload", PICKLE + "load_private_payload"},
-                 **{kind: _metadata_roots(kind) for kind in METADATA_KINDS}}[cert["kind"]]
+        roots = _CONSUMER_ROOTS[cert["kind"]]
         if (target in roots or cert["kind"] == "public_identity_v1" and any(target.startswith(root + ".") for root in roots)) and (caller, target) not in cert["seen_consumers"]:
             cert["failed"] = True
             cert["valid"] = False
@@ -895,3 +891,16 @@ def metadata_field_consumers(certificates, meta, fail):
                     fail(cert['kind'], 'new or mutable symbol-field consumer: ' + scope.definition)
 
 _ORIGINAL_KINDS_DIGEST = '815a092b952257e93b1e33741e9a1de9130d95a3e2192b3e365a0cc2664e0853'
+
+
+# Reuse the finite root sets for every dependency. Building every lifecycle's
+# root dictionary inside every certificate/edge iteration retained no state but
+# multiplied allocation work across the complete repository scan.
+_CONSUMER_ROOTS = {
+    "worker_work_v1": frozenset({HOST, KERNEL, RUNTIME + "make_runtime_services", WORKER + "DataflowWorkerExecutor"}),
+    "driver_bind_v1": frozenset({BINDER}),
+    "operator_lifecycle_v1": frozenset({"demiflow.execution.kernels.operator:_resolve_instance",
+        "demiflow.execution.kernels.operator:OperatorInstancePool", "demiflow.execution.kernels.async_instance:AsyncInstance"}),
+    "sealed_loader_v1": frozenset({PICKLE + "load_payload", PICKLE + "load_private_payload"}),
+    **{kind: frozenset(_metadata_roots(kind)) for kind in METADATA_KINDS},
+}
