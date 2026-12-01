@@ -51,7 +51,8 @@ def test_prepend_injects_pending_at_boundary_even_when_upstream_empty(tmp_path):
     assert events(upstream) == [] and [e['value'] for e in events(seen)] == ['pending']
 
 
-def test_prepend_streams_without_waiting_for_upstream(tmp_path):
+@pytest.mark.parametrize('restart_after_prefix', [False, True])
+def test_prepend_streams_without_waiting_for_upstream(tmp_path, monkeypatch, restart_after_prefix):
     released = tmp_path / 'prefix-consumed'
     seen = str(tmp_path / 'prepend-order.jsonl')
     async def wait(row):
@@ -66,7 +67,29 @@ def test_prepend_streams_without_waiting_for_upstream(tmp_path):
         return row
     source = (data.from_items([{'id': 'new', 'value': 'x'}]).map_async(wait)
         .prepend(data.from_items([{'id': 'old', 'value': 'y'}]), max_rows=1).map(consume))
-    write(source, tmp_path / 'out.lance').run()
+    def execute():
+        write(source, tmp_path / 'out.lance').run()
+    if restart_after_prefix:
+        from demiflow.execution.checkpoint import commit
+        from demiflow.execution.journal.run_journal import RunJournal
+        def stop_after_prefix(name, commit_id):
+            if name == 'after_acked':
+                fact = RunJournal(tmp_path / 'run').execution_commit(commit_id)
+                if fact['sequence'] == 2 and fact['intent']['sinks'] == ['run']:
+                    # Prefix source and prepend have each saved their original
+                    # whole frontier; the downstream callback is still parked.
+                    assert not released.exists()
+                    raise RuntimeError('prefix frontier acknowledged')
+        monkeypatch.setattr(commit, 'fault_point', stop_after_prefix)
+        with pytest.raises(RuntimeError, match='prefix frontier acknowledged'):
+            with RunContext.start(tmp_path / 'run') as run:
+                reference = run.ref
+                execute()
+        monkeypatch.setattr(commit, 'fault_point', lambda *args: None)
+        with RunContext.resume(reference):
+            execute()
+    else:
+        execute()
     assert [e['value'] for e in events(seen)] == ['old', 'new']
 
 

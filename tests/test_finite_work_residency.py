@@ -65,3 +65,43 @@ def test_finite_launch_keeps_idle_shell_out_of_original_exchange_controls():
     state._exchange.launch_parked = launch
     list(state.launched({'active': active, 'spare': spare}, {'active': active}))
     assert assigned == [(active, {'active'})] and messages == []
+
+
+def test_unsealed_finite_prerequisite_runs_before_independent_live_input():
+    def edge(name, producer, consumer, mode):
+        return SimpleNamespace(edge_id=name, channel_id=name, mode=mode,
+            producer_partitions=(producer,), consumer_partitions=(consumer,))
+    physical = SimpleNamespace(stages=tuple(SimpleNamespace(stage_id=p,
+        occurrences=(p,)) for p in ('main', 'callback', 'prefix', 'merge')),
+        exchanges=(edge('main', 'main', 'callback', 'durable_incremental'),
+                   edge('prefix', 'prefix', 'merge', 'finite_sealed'),
+                   edge('callback', 'callback', 'merge', 'durable_incremental')))
+    groups = tuple((s.stage_id,) for s in physical.stages)
+    common = dict(value_inputs={}, sources={'main', 'prefix'}, edge_eoi=set())
+    assert choose_durable_phase(physical, groups, groups, completed=set(),
+        finite_seals={}, waiting_for=lambda parts: 'callback' in parts, **common) == 2
+    # Once the original seal exists, its receiver may consume the prefix even
+    # before the main input has data or EOI. Downstream readiness still wins.
+    assert choose_durable_phase(physical, groups, groups, completed={'prefix'},
+        finite_seals={'prefix': object()}, waiting_for=lambda parts: 'merge' in parts, **common) == 3
+
+
+def test_sealed_finite_input_ready_until_original_consumer_finishes_port():
+    from demiflow.execution.exchange.deliveries import DeliveryExchange
+    exchange = DeliveryExchange()
+    spec = SimpleNamespace(edge_id='prefix', channel_id='prefix-channel', mode='finite_sealed',
+        producer_partitions=('source',), consumer_partitions=('left', 'right'))
+    assert not exchange.parked_work_ready({'left'}, (spec,))
+    exchange.finite_seals[spec.channel_id] = object()
+    assert exchange.parked_work_ready({'left'}, (spec,))
+    # Merely adopting a manifest, or consuming a prefix, is not port EOI.
+    exchange.prove_frontier('cut1', 'left', {'finite_reads': {'prefix': {'positions': {'source': 1}}}})
+    assert exchange.parked_work_ready({'left'}, (spec,))
+    exchange.prove_frontier('cut2', 'left', {'finished_ports': ['prefix']})
+    assert not exchange.parked_work_ready({'left'}, (spec,))
+    assert exchange.parked_work_ready({'right'}, (spec,))
+    recovered = DeliveryExchange()
+    recovered.finite_seals.update(exchange.finite_seals)
+    recovered.observe_finished_ports('left', {'finished_ports': ['prefix']})
+    assert not recovered.parked_work_ready({'left'}, (spec,))
+    assert recovered.parked_work_ready({'right'}, (spec,))

@@ -2015,6 +2015,7 @@ class DataflowExecution:
             partition = owners[contribution.participant_id]
             frontier = read_worker_frontier(contribution, partition, self._store,
                 self._bounds, image=image, physical=self._physical)
+            self._exchange.observe_finished_ports(partition, frontier)
             for edge_id in frontier.get('emitted_eoi', ()):
                 spec = edges.get(edge_id)
                 if spec is not None and spec.mode != 'finite_sealed' and partition in spec.producer_partitions:

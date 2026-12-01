@@ -126,25 +126,47 @@ def partition_phases(physical):
 
 def choose_durable_phase(physical, groups, partition_groups, *, completed, value_inputs,
                          sources, finite_seals, edge_eoi, waiting_for):
-    # A ready consumer runs promptly, before admitting another source window.
-    for index in reversed(range(len(groups))):
-        group = set(partition_groups[index])
-        if any(value_inputs.get(s, set()) - completed for s in groups[index]):
-            continue
-        if group <= completed:
-            continue
-        inputs = [edge for edge in physical.exchanges
-                  if set(edge.consumer_partitions) & group and not set(edge.producer_partitions) <= group]
-        if any(edge.mode == 'finite_sealed' and edge.channel_id not in finite_seals for edge in inputs):
-            continue
-        pending = waiting_for(group)
-        eof = bool(inputs) and all(edge.mode == 'finite_sealed' or
-                all((edge.edge_id, p) in edge_eoi for p in edge.producer_partitions) for edge in inputs)
-        if pending or eof:
-            return index
-    for index, group in enumerate(groups):
-        if set(partition_groups[index]) <= completed:
-            continue
-        if any(set(s.occurrences) & sources for s in physical.stages if s.stage_id in group):
-            return index
+    # Finish original finite prerequisites before starting an independent live
+    # input. Otherwise a live callback can occupy the only resident slot while
+    # its downstream operator is still waiting for that finite input.
+    required = {p for edge in physical.exchanges
+                if edge.mode == 'finite_sealed' and edge.channel_id not in finite_seals
+                and not set(edge.consumer_partitions) <= completed
+                for p in edge.producer_partitions}
+    while True:
+        expanded = required | {p for edge in physical.exchanges
+            if set(edge.consumer_partitions) & required for p in edge.producer_partitions}
+        expanded.update(p for index, stages in enumerate(groups)
+            if set(partition_groups[index]) & required
+            for stage in stages for p in value_inputs.get(stage, ()))
+        if expanded == required:
+            break
+        required = expanded
+    # Within each dependency class a ready consumer runs before another source
+    # window. All readiness facts still belong to the original channel/cut.
+    for prerequisites in (True, False):
+        candidates = [index for index in range(len(groups))
+            if bool(set(partition_groups[index]) & required) == prerequisites]
+        for index in reversed(candidates):
+            group = set(partition_groups[index])
+            if any(value_inputs.get(s, set()) - completed for s in groups[index]):
+                continue
+            if group <= completed:
+                continue
+            inputs = [edge for edge in physical.exchanges
+                      if set(edge.consumer_partitions) & group and not set(edge.producer_partitions) <= group]
+            if any(edge.mode == 'finite_sealed' and edge.channel_id not in finite_seals for edge in inputs):
+                continue
+            pending = waiting_for(group)
+            eof = bool(inputs) and all(edge.mode == 'finite_sealed' or
+                    all((edge.edge_id, p) in edge_eoi for p in edge.producer_partitions) for edge in inputs)
+            if pending or eof:
+                return index
+        for index in candidates:
+            if set(partition_groups[index]) <= completed:
+                continue
+            if any(value_inputs.get(s, set()) - completed for s in groups[index]):
+                continue
+            if any(set(s.occurrences) & sources for s in physical.stages if s.stage_id in groups[index]):
+                return index
     raise DataflowError('RESOURCE_INFEASIBLE', 'no runnable parked stage has input or an authenticated EOI')

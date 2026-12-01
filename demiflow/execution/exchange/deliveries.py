@@ -71,6 +71,7 @@ class DeliveryExchange:
         self._satisfied_consumers = {}  # Immediate authenticated events, including internal edges.
         self._finite_completions = {}
         self._finite_acks = {}
+        self._finished_input_ports = set()  # Projection of original cut frontiers only.
         self.finite_seals = {}
 
     @staticmethod
@@ -538,6 +539,11 @@ class DeliveryExchange:
         if self.waiting_for(partitions):
             return True
         for spec in exchanges:
+            if (spec.mode == 'finite_sealed' and spec.channel_id in self.finite_seals
+                    and any(p in partitions and (spec.edge_id, p) not in self._finished_input_ports
+                            and (spec.edge_id, p) not in self.satisfied_inputs
+                            for p in spec.consumer_partitions)):
+                return True  # The original sealed input still has work at this consumer.
             if not self.consumers_satisfied(spec.edge_id, spec.consumer_partitions):
                 continue
             if any(p in partitions and not self._output_ended(spec, p) for p in spec.producer_partitions):
@@ -601,7 +607,14 @@ class DeliveryExchange:
             del self._pending_eoi[key]
         return tuple(ready)
 
+    def observe_finished_ports(self, partition, state):
+        # This bounded graph membership projection is rebuilt from the original
+        # authenticated frontier on recovery. Receipt of a seal is not EOI.
+        self._finished_input_ports.update((edge_id, partition)
+                                         for edge_id in state.get('finished_ports', ()))
+
     def prove_frontier(self, cut_id, partition, state):
+        self.observe_finished_ports(partition, state)
         for edge_id in state.get('closed_inputs', ()):
             self.satisfied_inputs.add((edge_id, partition))
         for edge_id, producer in self.edge_eoi:
