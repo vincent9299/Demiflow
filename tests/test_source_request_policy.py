@@ -39,10 +39,12 @@ READERS = ('read_parquet', 'read_json', 'read_csv', 'read_text', 'read_binary_fi
 
 @pytest.mark.parametrize('name', READERS)
 def test_policy_is_explicit_and_rejected_before_identity_snapshot_or_open(tmp_path, monkeypatch, name):
+    from demiflow.execution.action_driver import dataflow
     from demiflow.execution.sources import snapshots
     def unopened(*args, **kwargs):
         raise AssertionError('source snapshot started before capability admission')
     monkeypatch.setattr(snapshots, 'snapshot_source', unopened)
+    monkeypatch.setattr(dataflow, 'snapshot_source', unopened)
     dataset = declared(name, tmp_path / 'missing', 'limited')
     assert dataset._source.request_policy == 'limited'
     assert 'request_policy' not in getattr(dataset._source, 'options', {})

@@ -337,7 +337,7 @@ def source_identity(source):
         _SOURCE_WALK.reset(token)
 
 def _source_identity(source):
-    from demiflow.execution.sources.request_control import validate_source_request_policy
+    from demiflow.execution.compiler_support.capabilities import validate_source_request_policy
     validate_source_request_policy(getattr(source, 'request_policy', None))
     from demiflow.data.sources import DatasourceSource, FileSource, ItemsSource, KeyedSource, MaterializedSource, UnionSource, SqlSource, LanceSource
     # Composite plans bind child identities, never runtime handles/executors.
