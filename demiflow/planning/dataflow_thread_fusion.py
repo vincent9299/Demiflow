@@ -11,6 +11,23 @@ _TERMINALS = frozenset({'take', 'take_all', 'iter_rows', 'iter_batches',
     'write_lance', 'write_file'})
 
 
+def _overlapping_calls(kernel):
+    config = kernel.configuration
+    return (config.get('streaming_map', False) or config.get('concurrency', 1) > 1
+            or config.get('flush_interval') is not None)
+
+
+def _incremental_commit(kernel):
+    # Co-location preserves each original call and semantic owner; it neither
+    # merges transactions nor supplies a recovery proof. Fixed publication
+    # batches and whole-input targets retain their independent boundaries.
+    contract = kernel.configuration.get('execution_contract', {})
+    return (kernel.effect == 'committing' and kernel.resource_role == 'cpu'
+            and kernel.state in {'adapter', 'auto_json', 'nonrecoverable'}
+            and contract.get('batch_membership') == 'row'
+            and kernel.inputs and all(port.requirement == 'incremental' for port in kernel.inputs))
+
+
 def fuse_thread_suffix(graph, stages, *, policy, bounds, hosts):
     if not policy.fusion:
         return stages
@@ -66,7 +83,7 @@ def fuse_thread_suffix(graph, stages, *, policy, bounds, hosts):
     # ceiling. The per-host and explicit-profile checks below still apply.
     async_suffix = (policy.max_active_workers is not None
         and sum(len(s.partitions) for s in stages) > policy.max_active_workers
-        and any(n.kernel.kind in {'AsyncMapOp', 'DeduplicateOp'} for n in graph.nodes))
+        and any(_overlapping_calls(n.kernel) or _incremental_commit(n.kernel) for n in graph.nodes))
     if policy.worker_mode != 'thread' and not bounded_suffix and not async_suffix:
         return stages
     owner = {occ: stage for stage in stages for occ in stage.occurrences}
@@ -91,11 +108,8 @@ def fuse_thread_suffix(graph, stages, *, policy, bounds, hosts):
                     continue
                 node, stage = nodes[candidate], owner[candidate]
                 kernel = node.kernel
-                native_committing = (kernel.effect == 'committing'
-                    and kernel.state in {'adapter', 'auto_json', 'nonrecoverable'}
-                    and kernel.kind == 'DeduplicateOp' and kernel.resource_role == 'cpu')
                 if (not (node.kind == 'transform' or node.kind == 'relational' and kernel.kind == 'union')
-                        or not (kernel.effect == 'pure' and kernel.resource_role == 'cpu' or native_committing)
+                        or not (kernel.effect == 'pure' and kernel.resource_role == 'cpu' or _incremental_commit(kernel))
                         or not (kernel.inputs
                                 and all(port.requirement == 'incremental' for port in kernel.inputs))
                         or not bounded_suffix and len(outgoing.get(candidate, ())) != 1
@@ -112,8 +126,8 @@ def fuse_thread_suffix(graph, stages, *, policy, bounds, hosts):
         if (len(suffix) < 2 or any(len(s.partitions) != 1 or len(s.occurrences) != 1
                     or s.profile.limits or s.profile.requirements
                     or set(s.profile.requests) - {'cpu_millis', 'memory_bytes'} for s in members)
-                or not (bounded_suffix or any(nodes[o].kernel.configuration.get('streaming_map')
-                           or nodes[o].kernel.kind in {'AsyncMapOp', 'DeduplicateOp'} for o in suffix))):
+                or not (bounded_suffix or any(_overlapping_calls(nodes[o].kernel)
+                           or _incremental_commit(nodes[o].kernel) for o in suffix))):
             continue
         resident = sum(max(s.resident_bytes, s.profile.requests['memory_bytes']) for s in members)
         # GraphRunner passes the very same immutable Record directly into a
@@ -127,9 +141,7 @@ def fuse_thread_suffix(graph, stages, *, policy, bounds, hosts):
                 continue
             endpoints = (nodes[edge.producer].kernel, nodes[edge.consumer].kernel)
             if all(k.state == 'none' and k.effect == 'pure' and k.resource_role == 'cpu'
-                   and not k.configuration.get('streaming_map')
-                   and k.kind != 'AsyncMapOp'
-                   and k.configuration.get('concurrency', 1) == 1
+                   and not _overlapping_calls(k)
                    and 'codec_min_bytes' in k.configuration
                    and k.profile.requests['memory_bytes'] >= bounds.max_row_bytes + bounds.max_batch_bytes
                    for k in endpoints):

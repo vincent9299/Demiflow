@@ -67,6 +67,7 @@ GUARDS = (
     'tests/test_ordered_union.py',
     'tests/test_checkpoint_rpc_read_admission.py',
     'tests/test_independent_source_residency.py',
+    'tests/test_incremental_suffix_capabilities.py',
     'tests/test_control_response_decode.py',
     'tests/test_failure_workspace_bound.py',
     'tests/test_physical_history_projection.py',
