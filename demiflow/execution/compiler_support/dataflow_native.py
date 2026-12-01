@@ -469,6 +469,9 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
     instance_bytes = operator_instance_resident_bytes(operation)
     if instance_bytes:
         fields['instance_resident_bytes'] = instance_bytes
+    fetch_declaration = _ordinary_fetch_declaration(operation)
+    if fetch_declaration is not None and fetch_declaration.policy.local is not None:
+        fields['local_read_roots'] = [fetch_declaration.policy.local.root]
     return fields, effect
 
 

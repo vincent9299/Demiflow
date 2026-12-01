@@ -721,6 +721,8 @@ class DataflowExecution:
             self._bind_source_access(physical.sources, historical_splits=physical.splits)
             replay_compiled = self._compile_execution_controls(graph)
             if self._action.record['result'] is None:
+                from ..hosts.configuration import validate_local_read_access
+                validate_local_read_access(graph, self._services.hosts)
                 _check_request_transport(graph, execution_config)
             from demiflow.execution.seal.program_identity import validate_shared_actor_binding
             validate_shared_actor_binding(self._request, graph, bounds=physical.bounds)
@@ -733,6 +735,8 @@ class DataflowExecution:
                 self._action, graph, physical, sealed, store=self._store, bounds=self._bounds)
         else:
             compiled = self._compile_execution_controls()
+            from ..hosts.configuration import validate_local_read_access
+            validate_local_read_access(compiled.graph, self._services.hosts)
             _check_request_transport(compiled.graph, execution_config)
             from demiflow.execution.pipeline.checked import current
             from demiflow.execution.pipeline.managed_native import NativeExecution

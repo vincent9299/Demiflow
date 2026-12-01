@@ -26,6 +26,14 @@ def _base(arguments, source):
 def normalize_object(arguments):
     a = _base(arguments, 'reference')
     _integer(a, 'max_bytes', 1, 128 * 1024**2)
+    location = local_object_location(a['root'], a['relocations'], a['layout'])
+    a.update(location)
+    return a
+
+
+def local_object_location(root, relocations, layout):
+    """Validate explicit local roots and layout without opening a path."""
+    a = dict(root=root, relocations=relocations, layout=layout)
     if a['layout'] not in {'path', 'sha256_prefix2'}:
         raise ValueError('Unknown local object path layout')
     if type(a['relocations']) not in (list, tuple) or len(a['relocations']) > 16:

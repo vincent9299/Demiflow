@@ -142,6 +142,33 @@ class CosSource:
 
 
 @dataclass(frozen=True)
+class LocalSource:
+    """Explicit local content access for map_fetch, never an output destination.
+
+    Root is the actual canonical absolute read directory. Relocations names at
+    most 16 disjoint historical roots; only their relative suffix is reused.
+    Path_layout is path or sha256_prefix2. Every request still needs its exact
+    URI and SHA256, and readers reject symlinks and changes during the read.
+    Remote workers need a provider path-access proof before execution.
+    """
+    root: str
+    relocations: tuple[str, ...] = ()
+    path_layout: str = 'path'
+
+    def __post_init__(self):
+        from .flow_contract import local_object_location
+        value = local_object_location(self.root, self.relocations, self.path_layout)
+        from demiflow.execution.contracts.filesystem_access import local_read_roots
+        for root in (self.root, *self.relocations):
+            local_read_roots((root,))
+        object.__setattr__(self, 'relocations', tuple(value['relocations']))
+
+    def declaration(self):
+        """Return the bounded read-only declaration, with no filesystem access."""
+        return dict(root=self.root, relocations=list(self.relocations), path_layout=self.path_layout)
+
+
+@dataclass(frozen=True)
 class FetchPolicy:
     max_object_bytes: int = 1024**3
     chunk_bytes: int = 65536
@@ -161,6 +188,7 @@ class FetchPolicy:
     ephemeral_redirect_refreshes: int = 1
     http: HttpSource = field(default_factory=HttpSource)
     cos: tuple = ()
+    local: LocalSource | None = None
 
     def __post_init__(self):
         for name, low, high in [('max_object_bytes',1,1024**4), ('chunk_bytes',16384,1024**2),
@@ -180,13 +208,19 @@ class FetchPolicy:
             raise ValueError('cos requires at most 16 declared CosSource resources')
         if len({v.bucket for v in self.cos}) != len(self.cos):
             raise ValueError('COS bucket resources must be unique')
+        local = LocalSource(**self.local) if type(self.local) is dict else self.local
+        if local is not None and type(local) is not LocalSource:
+            raise ValueError('local requires LocalSource')
+        if local is not None:
+            local = LocalSource(**vars(local))
+        object.__setattr__(self, 'local', local)
         object.__setattr__(self,'http',http)
         object.__setattr__(self,'cos',tuple(self.cos))
         document(self.declaration(),65536)
 
     def declaration(self):
-        return {k: v.declaration() if k == 'http' else [s.declaration() for s in v] if k == 'cos' else v
-                for k,v in vars(self).items()}
+        return {k: v.declaration() if k in {'http', 'local'} else [s.declaration() for s in v] if k == 'cos' else v
+                for k,v in vars(self).items() if k != 'local' or v is not None}
 
 
 def fetch_policy(value=None):

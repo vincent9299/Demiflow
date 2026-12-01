@@ -45,20 +45,13 @@ def local_object_directory(directory, *, base=None):
     return ((Path(base) / value) if base is not None else Path(value)).absolute()
 
 
-def read_local_object(uri, sha256, *, root, max_bytes):
-    """Read one exact, bounded local object under an explicit root.
-
-    No implicit relocation, network, prefix guessing or symlink traversal.
-    Callers resolve declared historical locations before invoking this reader.
-    """
-    _hash(sha256)
-    if type(max_bytes) is not int or not 1 <= max_bytes <= 128 * 1024**2:
-        raise ValueError('Local object byte budget must be 1..128 MiB')
+@contextmanager
+def _local_object_reader(uri, *, root, max_bytes):
     root, path = Path(root).absolute(), _local_path(uri)
     if '..' in root.parts or '..' in path.parts or not path.is_relative_to(root) or len(path.parts) > 64:
         raise ValueError('Object is outside its declared local root')
-    # Walk held directory descriptors: a concurrently replaced parent must not
-    # turn a checked local path into a symlink traversal between check and open.
+    # Held directory descriptors prohibit symlink substitution between check
+    # and open. At most two descriptors coexist during this path walk.
     parent = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
     try:
         for part in path.parts[1:-1]:
@@ -72,14 +65,56 @@ def read_local_object(uri, sha256, *, root, max_bytes):
         before = os.fstat(source.fileno())
         if not stat.S_ISREG(before.st_mode) or before.st_size > max_bytes:
             raise ValueError('Local object is not a bounded regular file')
-        raw = source.read(max_bytes + 1)
+        yield source
         after = os.fstat(source.fileno())
-    if len(raw) > max_bytes or (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
-            after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
-        raise ValueError('Local object changed or exceeded its byte budget')
+        fields = ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns')
+        if any(getattr(before, name) != getattr(after, name) for name in fields):
+            raise ValueError('Local object changed during its read')
+
+
+def read_local_object(uri, sha256, *, root, max_bytes):
+    """Read one exact, bounded local object under an explicit root.
+
+    No implicit relocation, network, prefix guessing or symlink traversal.
+    Callers resolve declared historical locations before invoking this reader.
+    """
+    _hash(sha256)
+    if type(max_bytes) is not int or not 1 <= max_bytes <= 128 * 1024**2:
+        raise ValueError('Local object byte budget must be 1..128 MiB')
+    with _local_object_reader(uri, root=root, max_bytes=max_bytes) as source:
+        raw = source.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError('Local object exceeded its byte budget')
     if hashlib.sha256(raw).hexdigest() != sha256:
         raise ValueError('Local object SHA256 mismatch')
     return raw
+
+
+def iter_local_object(uri, sha256, *, root, max_bytes, chunk_bytes, check_stop):
+    """Stream a verified local object into an uncommitted bounded destination.
+
+    The caller must consume the iterator completely before publication and
+    close it on failure. The final digest and unchanged-file check happen only
+    after all chunks; a partial stream never proves verified content.
+    """
+    _hash(sha256)
+    if (type(max_bytes) is not int or not 1 <= max_bytes < 2**63
+            or type(chunk_bytes) is not int or not 1 <= chunk_bytes <= 1024**2):
+        raise ValueError('Local object streaming limits must be finite positive bounds')
+    digest, size = hashlib.sha256(), 0
+    with _local_object_reader(uri, root=root, max_bytes=max_bytes) as source:
+        while True:
+            check_stop()
+            chunk = source.read(min(chunk_bytes, max_bytes - size + 1))
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > max_bytes:
+                raise ValueError('Local object exceeded its byte budget')
+            digest.update(chunk)
+            yield chunk
+    if digest.hexdigest() != sha256:
+        raise ValueError('Local object SHA256 mismatch')
 
 
 def local_object_uri(ref, *, root, relocations=(), layout='path'):

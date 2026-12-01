@@ -194,6 +194,26 @@ def _ray_hosts(policy: RuntimePolicy, revision: str, *, provider=None) -> tuple[
     return tuple(hosts)
 
 
+def validate_local_read_access(graph, hosts):
+    """Check sealed filesystem requirements against actual provider placement.
+
+    Local thread/process providers share the driver's filesystem namespace.
+    Other providers currently have no independent path-access probe. Artifact
+    reachability and a source runtime domain do not establish filesystem access.
+    This check performs no file read, source snapshot, or business callback.
+    """
+    from demiflow.execution.contracts.filesystem_access import local_read_roots
+    required = False
+    for node in graph.nodes:
+        if 'local_read_roots' in node.kernel.configuration:
+            local_read_roots(node.kernel.configuration['local_read_roots'])
+            required = True
+    if required and (not hosts or any(host.provider != 'local' for host in hosts)):
+        raise DataflowError('UNSUPPORTED_CAPABILITY',
+            'Local filesystem reads require an actual provider path-access proof; '
+            'remote and Ray workers have no such proof')
+
+
 def source_access_domains(hosts, snapshots, *, store, bounds, deadline_ms, access_bindings=None):
     """Prove source access separately from artifact readability on actual hosts.
 

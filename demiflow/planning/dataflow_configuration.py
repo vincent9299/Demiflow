@@ -52,7 +52,7 @@ STAGES = ('capture', 'graph', 'budget', 'final')
 # or future 'invariant' category. The shape predicates remain in COMPILER_KEYS.
 _REJECT_BINDINGS = frozenset({'occurrence_binding', 'program_binding', 'terminal_kind'})
 _REJECT_SHAPES = frozenset({'actor_binding_version', 'occurrence_id', 'program',
-    'publication_workspace', 'row_result', 'task_batch_rows', 'task_group', 'task_origin', 'terminal_memory'})
+    'local_read_roots', 'publication_workspace', 'row_result', 'task_batch_rows', 'task_group', 'task_origin', 'terminal_memory'})
 _NEW = object()
 _HISTORY_REVALIDATION = object()
 _SCHEMA_ONLY = object()
@@ -155,6 +155,15 @@ def _policy_refs(value):
         return False
 
 
+def _local_read_roots(value):
+    from demiflow.execution.contracts.filesystem_access import local_read_roots
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    try:
+        return bool(local_read_roots(value))
+    except DataflowError:
+        return False
+
+
 COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     _key('control_declaration_id', 'shared', _text, 'canonical shared execution declaration bound after graph adaptation'),
     _key('node_concurrency', 'capture', lambda value: value is None or _count(value), 'run-wide node call limit'),
@@ -176,6 +185,7 @@ COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     _key('payload_columns', 'capture', _sequence, 'the columns the excluded side originally selected'),
     _key('default_batch_size', 'capture', _count, 'map_batches batch size taken from the executor when none is declared; rows'),
     _key('batch_size', 'capture', _count, 'fixed write batch size taken from the executor; rows'),
+    _key('local_read_roots', 'lowering', _local_read_roots, 'sealed local filesystem reads requiring actual deployment access proof'),
     _key('instance_resident_bytes', 'lowering', lambda value: type(value) is int and value >= 0, 'proven fixed instance bytes within the original worker memory grant'),
     _key('task_load_bytes', 'seal', _count, 'peak input buffer bytes for private task program loading'),
     _key('task_batch_rows', 'capture', _count, 'rows per task of a task-scoped kernel; from the executor, else 8192'),
@@ -310,7 +320,7 @@ def _admitted(node) -> frozenset | None:
     kind = node.kernel.kind
     if node.kind == 'terminal':
         return TERMINAL_KEYS | {'occurrence_id', 'codec_min_bytes', 'publication_min_bytes'} | ({'sink_id'} if kind == 'fixed_dataset' else set())
-    contract = {'execution_contract', 'ordered_output', 'binding_adapter', 'instance_resident_bytes'}
+    contract = {'execution_contract', 'ordered_output', 'binding_adapter', 'instance_resident_bytes', 'local_read_roots'}
     if node.kind in ('source', 'relational'):
         keys = SOURCE_KEYS.get(kind)
         return None if keys is None else (keys | {'occurrence_id', SCHEMA_KEY, 'graph_observe', 'codec_min_bytes'}

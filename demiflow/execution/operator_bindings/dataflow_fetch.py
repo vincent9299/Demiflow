@@ -156,6 +156,8 @@ class FetchCall:
         scope = current_row_scope()
         if scope is None:
             raise DataflowError('FENCED', 'Download lacks an authenticated invocation')
+        if value is None:
+            return MaterialOutput({**row, declaration.output: None})
         # A business locator is only a selector into the original authenticated
         # Record dependencies. It cannot introduce another file or store domain.
         if type(value) is ObjectRef or type(value) is dict and 'sha256' in value:
@@ -218,12 +220,41 @@ class FetchCall:
                 material = ref
                 break
         if material is None:
+            if self.declaration.policy.local is not None:
+                return await self._local(row, value)
             raise DataflowError('FENCED', 'Content reference is not an authenticated input material')
         if material.size_bytes > self.projection['max_object_bytes']:
             return self._result(row, status='error', reason='object_too_large')
         if self.declaration.layout == 'reference':
             await self.io.run(self._verify_material, material)
         return await self._success(row, material, source={'uri': value.uri}, attempts=0, http_requests=0)
+
+    async def _local(self, row, value):
+        from demiflow.objects import local_object_uri
+        local = self.declaration.policy.local
+        try:
+            uri = local_object_uri(value.to_dict(), root=local.root,
+                                   relocations=local.relocations, layout=local.path_layout)
+            material = await self.io.run(self._copy_local, uri, value.sha256)
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            return self._result(row, status='error', reason='invalid_local_object',
+                                detail=str(error)[:240], attempts=0, http_requests=0)
+        return await self._success(row, material,
+            source={'uri': value.uri, 'resolved_uri': uri}, attempts=0, http_requests=0)
+
+    def _copy_local(self, uri, digest):
+        from demiflow.objects import iter_local_object
+        bound = self.projection['max_object_bytes']
+        # The source is one current file plus directory-walk headroom, charged
+        # beside the existing artifact writer's own descriptor accounting.
+        with self.store.file_slots(2):
+            chunks = iter_local_object(uri, digest, root=self.declaration.policy.local.root,
+                max_bytes=bound, chunk_bytes=min(self.declaration.policy.chunk_bytes,
+                                               self.bounds.max_row_bytes), check_stop=self.check_stop)
+            try:
+                return self.store.put(chunks, max_bytes=bound, media_type='application/octet-stream')
+            finally:
+                chunks.close()
 
     def _verify_material(self, ref):
         chunks = self.store.read(ref, max_bytes=max(1, self.projection['max_object_bytes']),

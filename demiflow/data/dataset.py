@@ -591,7 +591,19 @@ class Dataset:
     def map_fetch(self, *, request='request', output='result', policy=None,
                   layout='reference', max_bytes=8 * 1024**2, concurrency=4, queue_depth=None,
                   label='map_fetch', node_concurrency=None, concurrency_group=None, request_policy=None):
-        """Fetch into an ordinary result row backed by the run's artifact store."""
+        """Fetch a URL or verified content reference into an ordinary result row.
+
+        Output is a bounded status record with raw_ref (reference layout) or
+        body (explicit bytes layout). Null requests propagate null without I/O.
+        Input material references reuse their authenticated dependency. External
+        local URI/SHA256 references require policy.local=LocalSource(...), whose
+        root, relocations and path_layout are sealed; no directory is searched.
+        Local bytes are verified and copied to the same run artifact store before
+        output, with no HTTP attempt or separate acquisition ledger. File errors
+        return status='error'; callers can filter them or raise in an ordinary map.
+        Local thread/process workers share the source namespace. Remote providers
+        without a verified filesystem access capability reject before execution.
+        """
         from demiflow.collect.fetch_declaration import FetchFactory, declare_fetch
 
         plan, depth = declare_fetch(request=request, output=output, policy=policy, layout=layout,
@@ -966,7 +978,7 @@ class Dataset:
         """Encode images or text through a native, bounded async embedding node.
 
         ``model`` is demiflow.embeddings.EmbeddingModel. ``inputs`` maps one of
-        image/text to a row column. Images are SHA256 ObjectRefs, optionally a
+        image/text/document to a row column. Images are SHA256 ObjectRefs, optionally a
         list of alternate locations for the same bytes. Existing columns survive;
         output holds a validated float32 vector. error_output retains input
         failures; provider, service, protocol and journal failures stop the action.

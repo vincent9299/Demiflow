@@ -489,6 +489,9 @@ class KernelSpec:
         _int(self.output_bound_bytes, "KernelSpec.output_bound_bytes")
         _bool(self.mergeable, "KernelSpec.mergeable")
         validate_execution_contract(self)
+        if 'local_read_roots' in self.configuration:
+            from .filesystem_access import local_read_roots
+            local_read_roots(self.configuration['local_read_roots'])
 
     def uses_measured_workspace(self, sealed_bounds):
         """Did this physical grant select actual occupancy for codec and task state?"""
