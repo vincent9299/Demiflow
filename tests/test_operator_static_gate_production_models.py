@@ -171,6 +171,22 @@ def test_conditional_function_bodies_remain_distinct_and_binding_is_not_selected
     assert len(scope.bindings['callback']) == 2
 
 
+def test_real_runtime_import_survives_duplicate_static_type_import():
+    _, _, scopes = definitions('''from typing import TYPE_CHECKING
+from authority import Value
+if TYPE_CHECKING:
+ from authority import Value
+def use(): return Value()
+''')
+    assert scopes[0].bindings['Value'] == [gate.Ref('authority', 'Value')]
+
+
+@pytest.mark.parametrize('mutation', ['typing.TYPE_CHECKING = True', 'setattr(typing, "TYPE_CHECKING", True)', 'escape(typing)'])
+def test_mutated_or_escaped_typing_namespace_cannot_hide_runtime_import(mutation):
+    _, _, scopes = definitions('import typing\n'+mutation+'\nif typing.TYPE_CHECKING:\n from authority import Value\n')
+    assert scopes[0].bindings['Value'] == [gate.Ref('authority', 'Value')]
+
+
 @pytest.mark.parametrize('future,guard,rebound,runtime,expected', [
     (True, 'TYPE_CHECKING', '', False, True),
     (True, 'TYPE_CHECKING', 'TYPE_CHECKING = True\n', False, False),

@@ -658,15 +658,36 @@ def _static_types(tree):
     arm inactive. Future annotations are syntax, never capability producers.
     The original runtime body and the guard's else arm remain scanned.
     """
-    imports = defaultdict(list)
-    stores = set()
+    direct, namespaces = set(), set()
     future = False
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.level == 0:
+            if node.module == "typing":
+                direct.update(a.asname or a.name for a in node.names if a.name == "TYPE_CHECKING")
+            elif node.module == "__future__":
+                future |= any(a.name == "annotations" for a in node.names)
+        elif isinstance(node, ast.Import):
+            namespaces.update(a.asname or a.name for a in node.names if a.name == "typing")
+    if not future and not direct and not namespaces:
+        return
+    imports, stores, escaped, guards = defaultdict(list), set(), set(), []
+    namespace_mutation = False
+    def mark(node):
+        for child in ast.walk(node):
+            child._gate_type_only = True
     for node in ast.walk(tree):
+        if future:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.returns:
+                mark(node.returns)
+            elif isinstance(node, ast.arg) and node.annotation:
+                mark(node.annotation)
+            elif isinstance(node, ast.AnnAssign):
+                mark(node.annotation)
+        if not direct and not namespaces:
+            continue
         if isinstance(node, ast.ImportFrom):
             for alias in node.names:
                 imports[alias.asname or alias.name].append((node.module, alias.name, node.level))
-            if node in tree.body and node.module == "__future__":
-                future |= any(a.name == "annotations" for a in node.names)
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 imports[alias.asname or alias.name.split(".")[0]].append((alias.name, "", 0))
@@ -676,39 +697,25 @@ def _static_types(tree):
             stores.add(node.arg)
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             stores.add(node.name)
-    names = {name for name, values in imports.items() if name not in stores
-             and values == [("typing", "TYPE_CHECKING", 0)]}
-    modules = {name for name, values in imports.items() if name not in stores
-               and values == [("typing", "", 0)]}
-    for node in ast.walk(tree):
-        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                and node.func.id in {"globals", "locals", "exec", "eval"}):
-            names.clear()
-            modules.clear()
-            break
+        elif isinstance(node, ast.If):
+            guards.append(node)
         if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)) and isinstance(node.value, ast.Name):
-            modules.discard(node.value.id)
+            escaped.add(node.value.id)
         if isinstance(node, ast.Call):
-            escaped = {part.id for arg in (*node.args, *(kw.value for kw in node.keywords))
-                       for part in ast.walk(arg) if isinstance(part, ast.Name)}
-            modules -= escaped
-    def mark(node):
-        for child in ast.walk(node):
-            child._gate_type_only = True
-    for node in ast.walk(tree):
-        if isinstance(node, ast.If) and (
-                isinstance(node.test, ast.Name) and node.test.id in names or
+            namespace_mutation |= isinstance(node.func, ast.Name) and node.func.id in {"globals", "locals", "exec", "eval"}
+            if namespaces:
+                escaped.update(part.id for arg in (*node.args, *(kw.value for kw in node.keywords))
+                               for part in ast.walk(arg) if isinstance(part, ast.Name) and part.id in namespaces)
+    if namespace_mutation:
+        return
+    names = {name for name in direct if name not in stores and imports[name] == [("typing", "TYPE_CHECKING", 0)]}
+    modules = {name for name in namespaces if name not in stores | escaped and imports[name] == [("typing", "", 0)]}
+    for node in guards:
+        if (isinstance(node.test, ast.Name) and node.test.id in names or
                 isinstance(node.test, ast.Attribute) and node.test.attr == "TYPE_CHECKING"
                 and isinstance(node.test.value, ast.Name) and node.test.value.id in modules):
             for child in node.body:
                 mark(child)
-        if future:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.returns:
-                mark(node.returns)
-            elif isinstance(node, ast.arg) and node.annotation:
-                mark(node.annotation)
-            elif isinstance(node, ast.AnnAssign):
-                mark(node.annotation)
 
 
 def _definition_forms(tree, budget):
@@ -742,19 +749,24 @@ def _definition_forms(tree, budget):
             repeated = {name: nodes for name, nodes in groups.items() if len(nodes) > 1}
             if repeated:
                 candidates.append((holder, repeated))
+    # Index conditional syntax once per module, rather than repeatedly
+    # traversing every enclosing function body (which grows quadratically).
+    conditional = defaultdict(lambda: defaultdict(list))
+    pending = [(tree, None, False)]
+    while pending:
+        child, holder, guarded = pending.pop()
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if isinstance(holder, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                conditional = defaultdict(list)
-                pending = [(n, False) for n in holder.body]
-                while pending:
-                    child, guarded = pending.pop()
-                    if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        conditional[child.name].append((child, guarded))
-                    elif not isinstance(child, (ast.ClassDef, ast.Lambda)):
-                        pending.extend((n, guarded or isinstance(child, ast.If)) for n in ast.iter_child_nodes(child))
-                for name, entries in conditional.items():
-                    if len(entries) > 1 and all(guarded for _, guarded in entries):
-                        for node, _ in entries:
-                            node._gate_name = name + f".__branch_{node.lineno}_{node.col_offset}"
+                conditional[holder][child.name].append((child, guarded))
+            holder, guarded = child, False
+        elif isinstance(child, (ast.ClassDef, ast.Lambda)):
+            holder, guarded = child, False
+        pending.extend((n, holder, guarded or isinstance(child, ast.If)) for n in ast.iter_child_nodes(child))
+    for groups in conditional.values():
+        for name, entries in groups.items():
+            if len(entries) > 1 and all(guarded for _, guarded in entries):
+                for node, _ in entries:
+                    node._gate_name = name + f".__branch_{node.lineno}_{node.col_offset}"
     if not candidates:
         return
     overloads = {alias.asname or alias.name for node in tree.body
@@ -854,6 +866,10 @@ def _scopes(tree, package, modules, budget, *, module):
             remaining.extend((child, scope) for child in ast.iter_child_nodes(node) if child not in body_nodes)
         else:
             remaining.extend((child, scope) for child in reversed(list(ast.iter_child_nodes(node))))
+    for scope in scopes:
+        for name, values in scope.bindings.items():
+            if any(not isinstance(value, _TypeOnly) for value in values):
+                scope.bindings[name] = [value for value in values if not isinstance(value, _TypeOnly)]
     return scopes
 
 
