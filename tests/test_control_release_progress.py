@@ -4,6 +4,7 @@ from dataclasses import replace
 import json
 import socket
 from types import SimpleNamespace
+import pytest
 
 from demiflow.execution.action_driver.control_residency import DriverControlResidency, _RETAINED_FIELDS
 from demiflow.execution.contracts.control_memory import control_completion
@@ -209,3 +210,83 @@ def test_exact_transport_repeat_retires_only_new_receive_copy_before_original_ac
         assert held.released and env.run.journal.budget_consumed('requests')==1
         owner.close()
         assert not any(budget.usage().values())
+
+
+@pytest.mark.parametrize('frame_first', (False, True))
+def test_final_transport_acks_share_reply_until_both_consumers_finish(tmp_path, frame_first):
+    from demiflow.execution.hosts.endpoints import _EndpointBase
+    with service_env(tmp_path) as env:
+        owner, budget = owner_for(env)
+        endpoint = _EndpointBase.__new__(_EndpointBase)
+        endpoint._services = SimpleNamespace(bounds=env.bounds)
+        endpoint._control_residency = owner
+        received = []
+        endpoint._early_event = received.append
+        originals = [replace(event(env, i), schema='demiflow.dataflow_event.v4',
+            work_id='c' * 64, assignment_epoch=1, kind='ack', payload={
+            'phase': 'producer_released', 'delivery_id': f'{i:064x}',
+            'producer_partition': 'p0'}) for i in range(1, 5)]
+        response = {'receipt': {'state': 'Drained'}, 'final_transport_acks': [
+            json.loads(encode_wire(value, type_name='WorkerEvent', bounds=env.bounds))['payload']
+            for value in originals]}
+        owner.frame_admission(endpoint).admit_owned_reply(response)
+        hold = owner._frames[id(response)]
+        blocker = budget.acquire(('held', 'other-completion'),
+            budget.available('completion'), lane='completion')
+        before = budget.usage()
+        endpoint._accept_final_observations(response)
+        assert received == originals and budget.usage() == before
+        assert not owner._events  # No second per-ACK response reservation.
+        if frame_first:
+            owner.finish_frame(response)
+        for value in received[:-1]:
+            owner.finish_event(value)
+            assert not hold.released
+        owner.finish_event(received[-1])
+        assert hold.released is frame_first
+        if not frame_first:
+            owner.finish_frame(response)
+        assert hold.released and not owner._event_frames and not owner._frame_consumers
+        blocker.release()
+        owner.close()
+        assert not any(budget.usage().values())
+
+
+def test_final_ack_decode_cannot_escape_original_reply_space(tmp_path, monkeypatch):
+    import demiflow.execution.hosts.endpoints as endpoints
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    with service_env(tmp_path) as env:
+        owner, budget = owner_for(env)
+        endpoint = endpoints._EndpointBase.__new__(endpoints._EndpointBase)
+        endpoint._services = SimpleNamespace(bounds=env.bounds)
+        endpoint._control_residency = owner
+        response = {'receipt': {}, 'final_transport_acks': [{'untrusted': 'value'}]}
+        hold = owner.acquire(1024, lane='completion')
+        owner.frame_admission(endpoint).accept(response, hold)
+        blocker = budget.acquire(('held', 'other-completion'),
+            budget.available('completion'), lane='completion')
+        def forbidden(*args, **kwargs):
+            raise AssertionError('DTO allocation occurred before original workspace admission')
+        monkeypatch.setattr(endpoints, '_event_from_dict', forbidden)
+        with pytest.raises(DataflowError, match='original reply workspace'):
+            endpoint._accept_final_observations(response)
+        assert not hold.released and owner._received_values[id(hold)] is response
+        blocker.release()
+        owner.close()
+        assert not any(budget.usage().values())
+
+
+def test_same_unconsumed_thread_failure_reply_keeps_one_original_hold(tmp_path):
+    with service_env(tmp_path) as env:
+        owner, budget = owner_for(env)
+        response = {'error': {'code': 'UNKNOWN_EFFECT'}, 'final_transport_acks': []}
+        port = owner.frame_admission(object())
+        port.admit_owned_reply(response)
+        original, before = owner._frames[id(response)], budget.usage()
+        # A retry of the same completed cleanup Future does not create a new
+        # received object or abandon the original UNKNOWN response charge.
+        port.admit_owned_reply(response)
+        assert owner._frames[id(response)] is original and budget.usage() == before
+        assert owner._received_values[id(original)] is response and not original.released
+        owner.close()
+        assert original.released and not any(budget.usage().values())

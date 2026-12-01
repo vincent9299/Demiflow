@@ -611,14 +611,17 @@ class _EndpointBase:
         document(transport, self._services.bounds.max_control_bytes)
         if type(transport) is not list or len(transport) > self._services.bounds.max_pending_events:
             raise DataflowError('BUDGET_EXCEEDED', 'Final transport receipts exceed their original window')
+        residency = getattr(self, '_control_residency', None)
+        if transport and residency is not None:
+            residency.prepare_frame_events(result, transport)
         from demiflow.execution.contracts.transport import validate_transport_ack
         for item in transport:
             event = _event_from_dict(item, bounds=self._services.bounds)
             if event.kind != 'ack':
                 raise DataflowError('INVALID_CONTRACT', 'Final transport receipts must be original acknowledgements')
             validate_transport_ack(event.payload)
-            if getattr(self, '_control_residency', None) is not None and not self._control_residency.admit_event(event):
-                raise DataflowError('BUDGET_EXCEEDED', 'Final observation has no original receive room')
+            if residency is not None:
+                residency.event_from_shared_frame(result, event)
             self._early_event(event)
 
     def take_cleanup_observations(self):

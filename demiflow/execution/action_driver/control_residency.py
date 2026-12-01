@@ -30,6 +30,8 @@ class DriverControlResidency:
         # id keys alone cannot own received values: a discarded event's id may
         # be reused before cleanup and overwrite an otherwise still live hold.
         self._received_values = {}
+        self._frame_consumers, self._event_frames = {}, {}
+        self._finished_frames = set()
         # The immutable sealed graph already has its original plan owner.
         # Only this execution's additional mutable control containers live here.
         self._base = 4096
@@ -98,10 +100,54 @@ class DriverControlResidency:
             hold.release()
 
     def finish_frame(self, frame):
+        key = id(frame)
+        if key in self._frame_consumers:
+            self._finished_frames.add(key)
+            self._finish_shared_frame(key)
+            return
         hold = self._frames.pop(id(frame), None)
         if hold is not None:
             self._received_values.pop(id(hold), None)
             hold.release()
+
+    def prepare_frame_events(self, frame, items):
+        """Retain final ACK reconstructions inside their original reply owner.
+
+        These closed one-way receipts do not each require another RPC reply
+        workspace. The received frame, frozen events, handler copies and local
+        consumer indexes nevertheless coexist until their actual consumers end.
+        Prove that space before constructing any of the event DTOs.
+        """
+        key = id(frame)
+        hold = self._frames.get(key)
+        if hold is None or key in self._frame_consumers:
+            raise DataflowError('FENCED', 'Final acknowledgements need their original reply owner')
+        maximum = self.budget.capacity_bytes
+        required = (owned_control_memory(frame, maximum=maximum)
+                    + 3 * owned_control_memory(items, maximum=maximum)
+                    + 4096 + 1024 * len(items))
+        if required > hold.size and not hold.grow(required - hold.size):
+            raise DataflowError('BUDGET_EXCEEDED', 'Final acknowledgements exceed original reply workspace')
+        self._frame_consumers[key] = {}
+
+    def event_from_shared_frame(self, frame, event):
+        """Borrow an admitted final-reply copy; retain its exact DTO identity."""
+        key = id(frame)
+        consumers = self._frame_consumers.get(key)
+        if consumers is None or key in self._finished_frames or id(event) in self._event_frames:
+            raise DataflowError('FENCED', 'Final acknowledgement lost its original reply consumer')
+        consumers[id(event)] = event
+        self._event_frames[id(event)] = key
+
+    def _finish_shared_frame(self, key):
+        if key not in self._finished_frames or self._frame_consumers[key]:
+            return
+        hold = self._frames[key]
+        # Do not discard any ownership evidence if settlement refuses growth.
+        self.budget.settle(self._retained, hold, size=self._base + self.retained_bytes())
+        del self._frames[key], self._frame_consumers[key]
+        self._finished_frames.remove(key)
+        self._received_values.pop(id(hold), None)
 
     def claim_event(self, event, *, size, lane):
         hold = self._events.get(id(event))
@@ -137,6 +183,11 @@ class DriverControlResidency:
         return ControlDecode(hold)
 
     def finish_event(self, event):
+        frame_key = self._event_frames.get(id(event))
+        if frame_key is not None:
+            del self._frame_consumers[frame_key][id(event)], self._event_frames[id(event)]
+            self._finish_shared_frame(frame_key)
+            return
         hold = self._events.get(id(event))
         if hold is not None:
             size = self._base + self.retained_bytes()
@@ -150,6 +201,9 @@ class DriverControlResidency:
         for field in _RETAINED_FIELDS:
             getattr(self.execution, field).clear()
         self._received_values.clear()
+        self._frame_consumers.clear()
+        self._event_frames.clear()
+        self._finished_frames.clear()
         for values in (self._events, self._frames, self._raw, self._auxiliary):
             for hold in values.values():
                 hold.release()
@@ -169,6 +223,11 @@ class _FrameAdmission:
     def admit_owned_reply(self, value):
         # Thread Future transfers an existing immutable platform result. It
         # performs no deserialize/allocation; reserve before any driver copies.
+        previous = self.owner._frames.get(id(value))
+        if previous is not None:
+            if previous.released or self.owner._received_values.get(id(previous)) is not value:
+                raise DataflowError('FENCED', 'Repeated control reply lost its original received owner')
+            return  # Cleanup can retry the same completed Future after failure.
         size = 5 * owned_control_memory(value, maximum=self.owner.budget.capacity_bytes) + SMALL_REPLY_BYTES
         hold = self.owner.acquire(size, lane='completion')
         if hold is None:

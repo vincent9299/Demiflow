@@ -331,7 +331,8 @@ def test_repeated_cold_restore_does_not_grow_unread_future_port(tmp_path, monkey
         try:
             return close(execution)
         except BaseException as error:
-            close_failures.append((type(error).__name__, str(error)))
+            close_failures.append((type(error).__name__, str(error),
+                                   tuple(getattr(error, '__notes__', ()))))
             raise
     monkeypatch.setattr(DataflowExecution, 'close', closed)
     seen = []
