@@ -142,7 +142,7 @@ def is_key_only(source) -> bool:
 def narrow_to_keys(source, columns):
     """The key-only reading of a Lance source, for the excluded side of exclude_keys."""
     from demiflow.execution.sources.lance_key_source import LanceKeySource
-    return LanceKeySource(replace(source.query, columns=tuple(columns)))
+    return LanceKeySource(replace(source.query, columns=tuple(columns)), request_policy=source.request_policy)
 
 
 def publishes_natively(sink) -> bool:

@@ -329,6 +329,8 @@ def snapshot_source(
     source_id: str | None = None,
 ) -> SourceSnapshot:
     """Freeze version/membership with bounded metadata; never list the whole source."""
+    from .request_control import validate_source_request_policy
+    validate_source_request_policy(getattr(source, 'request_policy', None))
     action_id = getattr(action, "action_id", None)
     if not isinstance(action_id, str) or not action_id:
         raise DataflowError("INVALID_CONTRACT", "snapshot requires a bound action_id")
@@ -588,6 +590,8 @@ def verify_source_snapshot(snapshot: SourceSnapshot, *, store: Any, bounds: Boun
         raise DataflowError("INVALID_CONTRACT", f"unknown replay mode: {snapshot.replay}")
     if not isinstance(snapshot.immutable_identity, Mapping):
         raise DataflowError("INVALID_CONTRACT", "snapshot immutable_identity must be a mapping")
+    from .request_control import validate_source_request_policy
+    validate_source_request_policy(snapshot.immutable_identity.get('request_policy'))
     kind = _canonical_kind(snapshot.kind)
     if kind not in ("items", "range", "file", "sql", "lance",
                     "materialized", "iterable", "datasource"):
@@ -657,6 +661,11 @@ def open_source_reader(
 ) -> SourceReader:
     """Assemble the frozen reader from the single source registry, verified by domain."""
     from demiflow.planning.dataflow_registry import source_registry
+    from .request_control import validate_source_request_policy
+    validate_source_request_policy(snapshot.immutable_identity.get('request_policy'))
+    program = services.programs.get(snapshot.source_id)
+    if program is not None:
+        validate_source_request_policy(getattr(program.value, 'request_policy', None))
     if chunk_policy is not None:
         from .chunk_reader import validate_chunk_source_open
         validate_chunk_source_open(snapshot, split, chunk_policy, bounds=services.bounds,

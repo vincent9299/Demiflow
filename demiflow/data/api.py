@@ -126,7 +126,7 @@ class DataAPI:
 
     def _read_file(
         self, format_name: str, paths: str | Sequence[str],
-        options: Mapping[str, Any], backend_options=None,
+        options: Mapping[str, Any], backend_options=None, *, request_policy: str | None = None,
     ) -> Dataset:
         normalized = (paths,) if isinstance(paths, str) else tuple(str(p) for p in paths)
         if not normalized:
@@ -134,13 +134,13 @@ class DataAPI:
         return Dataset(
             FileSource(
                 format_name, normalized, frozen_options(options),
-                parse_native_options(backend_options, family="source"),
+                parse_native_options(backend_options, family="source"), request_policy=request_policy,
             ),
             LogicalPlan(), self._executor,
         )
 
     def read_parquet(
-        self, paths: str | Sequence[str], *, filesystem=None, columns=None, partition_filter=None,
+        self, paths: str | Sequence[str], *, request_policy: str | None = None, filesystem=None, columns=None, partition_filter=None,
         include_paths: bool = False, backend_options=None, **arrow_parquet_args: Any,
     ) -> Dataset:
         """Create a lazy Dataset from one or more Parquet locations using backend-supported options."""
@@ -149,10 +149,10 @@ class DataAPI:
         _optional(options, "columns", columns)
         _optional(options, "partition_filter", partition_filter)
         if include_paths: options["include_paths"] = True
-        return self._read_file("parquet", paths, options, backend_options)
+        return self._read_file("parquet", paths, options, backend_options, request_policy=request_policy)
 
     def read_json(
-        self, paths: str | Sequence[str], *, filesystem=None, partition_filter=None,
+        self, paths: str | Sequence[str], *, request_policy: str | None = None, filesystem=None, partition_filter=None,
         partitioning=None, include_paths: bool = False, backend_options=None, **arrow_json_args: Any,
     ) -> Dataset:
         """Create a lazy Dataset from JSON or JSON-Lines locations.
@@ -165,20 +165,20 @@ class DataAPI:
         options = {**arrow_json_args}
         for name, value in (("filesystem", filesystem), ("partition_filter", partition_filter), ("partitioning", partitioning)): _optional(options, name, value)
         if include_paths: options["include_paths"] = True
-        return self._read_file("json", paths, options, backend_options)
+        return self._read_file("json", paths, options, backend_options, request_policy=request_policy)
 
     def read_csv(
-        self, paths: str | Sequence[str], *, filesystem=None, partition_filter=None,
+        self, paths: str | Sequence[str], *, request_policy: str | None = None, filesystem=None, partition_filter=None,
         partitioning=None, include_paths: bool = False, backend_options=None, **arrow_csv_args: Any,
     ) -> Dataset:
         """Create a lazy Dataset from one or more CSV locations using backend-supported options."""
         options = {**arrow_csv_args}
         for name, value in (("filesystem", filesystem), ("partition_filter", partition_filter), ("partitioning", partitioning)): _optional(options, name, value)
         if include_paths: options["include_paths"] = True
-        return self._read_file("csv", paths, options, backend_options)
+        return self._read_file("csv", paths, options, backend_options, request_policy=request_policy)
 
     def read_text(
-        self, paths: str | Sequence[str], *, encoding: str = "utf-8",
+        self, paths: str | Sequence[str], *, request_policy: str | None = None, encoding: str = "utf-8",
         drop_empty_lines: bool = True, filesystem=None,
         include_paths: bool = False, backend_options=None,
     ) -> Dataset:
@@ -186,19 +186,19 @@ class DataAPI:
         options = {"encoding": encoding, "drop_empty_lines": drop_empty_lines}
         _optional(options, "filesystem", filesystem)
         if include_paths: options["include_paths"] = True
-        return self._read_file("text", paths, options, backend_options)
+        return self._read_file("text", paths, options, backend_options, request_policy=request_policy)
 
     def read_binary_files(
-        self, paths: str | Sequence[str], *, include_paths: bool = False,
+        self, paths: str | Sequence[str], *, request_policy: str | None = None, include_paths: bool = False,
         filesystem=None, backend_options=None,
     ) -> Dataset:
         """Create a lazy Dataset of binary file records; optionally include source paths."""
         options = {"include_paths": include_paths}
         _optional(options, "filesystem", filesystem)
-        return self._read_file("binary_files", paths, options, backend_options)
+        return self._read_file("binary_files", paths, options, backend_options, request_policy=request_policy)
 
     def read_images(
-        self, paths: str | Sequence[str], *, filesystem=None,
+        self, paths: str | Sequence[str], *, request_policy: str | None = None, filesystem=None,
         size: tuple[int, int] | None = None, mode: str | None = None,
         include_paths: bool = False, backend_options=None,
     ) -> Dataset:
@@ -206,30 +206,30 @@ class DataAPI:
         options = {}
         for name, value in (("filesystem", filesystem), ("size", size), ("mode", mode)): _optional(options, name, value)
         if include_paths: options["include_paths"] = True
-        return self._read_file("images", paths, options, backend_options)
+        return self._read_file("images", paths, options, backend_options, request_policy=request_policy)
 
     def read_sql(
-        self, sql: str, connection_factory: Callable[[], Any], *, backend_options=None, **options: Any,
+        self, sql: str, connection_factory: Callable[[], Any], *, request_policy: str | None = None, backend_options=None, **options: Any,
     ) -> Dataset:
         """Create a lazy Dataset from a SQL query and serializable worker connection factory."""
         return Dataset(
-            SqlSource(sql, connection_factory, frozen_options(options), parse_native_options(backend_options, family="source")),
+            SqlSource(sql, connection_factory, frozen_options(options), parse_native_options(backend_options, family="source"), request_policy=request_policy),
             LogicalPlan(), self._executor,
         )
 
     def read_datasource(
-        self, datasource, *, backend_options=None, **read_args: Any,
+        self, datasource, *, request_policy: str | None = None, backend_options=None, **read_args: Any,
     ) -> Dataset:
         """Create a lazy Dataset from a backend-neutral Datasource; IO begins only at an action."""
         if read_args:
             raise TypeError(f"unsupported read_datasource arguments: {sorted(read_args)}")
         return Dataset(
-            DatasourceSource(datasource, parse_native_options(backend_options, family="source")),
+            DatasourceSource(datasource, parse_native_options(backend_options, family="source"), request_policy=request_policy),
             LogicalPlan(), self._executor,
         )
 
     def read_lance(
-        self, uri: str, *, version: int | None = None,
+        self, uri: str, *, request_policy: str | None = None, version: int | None = None,
         columns: Sequence[str] | None = None, filter: str | None = None,
         limit: int | None = None, storage_options: Mapping[str, str] | None = None,
         batch_size: int | None = None, batch_readahead: int | None = None,
@@ -255,7 +255,7 @@ class DataAPI:
             limit=limit, storage_options=storage_options,
             batch_size=batch_size, batch_readahead=batch_readahead,
             fragment_readahead=fragment_readahead, projection=projection,
-            backend_options=backend_options,
+            backend_options=backend_options, request_policy=request_policy,
         )
         return Dataset(source, LogicalPlan(), self._executor)
 

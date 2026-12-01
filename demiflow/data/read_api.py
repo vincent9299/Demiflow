@@ -109,6 +109,7 @@ def from_pandas(frames: Any) -> MaterializedDataset:
 def read_parquet(
     paths: str | Sequence[str],
     *,
+    request_policy: str | None = None,
     filesystem=None,
     columns=None,
     partition_filter=None,
@@ -116,14 +117,19 @@ def read_parquet(
     backend_options=None,
     **arrow_parquet_args: Any,
 ) -> Dataset:
-    """Create a lazy Dataset from one or more Parquet locations using backend-supported options."""
+    """Create a lazy Dataset from one or more Parquet locations using backend-supported options.
+
+    request_policy is a named run policy, separate from connector options.
+    These readers cannot intercept SDK attempts; a non-None policy is rejected
+    before source snapshot or open. None preserves the ordinary reader.
+    """
     return DataAPI(_current_executor.get()).read_parquet(
         paths,
         filesystem=filesystem,
         columns=columns,
         partition_filter=partition_filter,
         include_paths=include_paths,
-        backend_options=backend_options,
+        backend_options=backend_options, request_policy=request_policy,
         **arrow_parquet_args,
     )
 
@@ -131,6 +137,7 @@ def read_parquet(
 def read_json(
     paths: str | Sequence[str],
     *,
+    request_policy: str | None = None,
     filesystem=None,
     partition_filter=None,
     partitioning=None,
@@ -143,14 +150,19 @@ def read_json(
     ``paths`` may be one location or a sequence. Distributed Ray output may
     be a directory containing part files rather than one physical file.
     Reading starts only when a terminal action executes the plan; use
-    ``take`` for bounded inspection and do not assume global row order."""
+    ``take`` for bounded inspection and do not assume global row order.
+
+    request_policy is a named run policy, separate from connector options.
+    These readers cannot intercept SDK attempts; a non-None policy is rejected
+    before source snapshot or open. None preserves the ordinary reader.
+    """
     return DataAPI(_current_executor.get()).read_json(
         paths,
         filesystem=filesystem,
         partition_filter=partition_filter,
         partitioning=partitioning,
         include_paths=include_paths,
-        backend_options=backend_options,
+        backend_options=backend_options, request_policy=request_policy,
         **arrow_json_args,
     )
 
@@ -158,6 +170,7 @@ def read_json(
 def read_csv(
     paths: str | Sequence[str],
     *,
+    request_policy: str | None = None,
     filesystem=None,
     partition_filter=None,
     partitioning=None,
@@ -165,14 +178,19 @@ def read_csv(
     backend_options=None,
     **arrow_csv_args: Any,
 ) -> Dataset:
-    """Create a lazy Dataset from one or more CSV locations using backend-supported options."""
+    """Create a lazy Dataset from one or more CSV locations using backend-supported options.
+
+    request_policy is a named run policy, separate from connector options.
+    These readers cannot intercept SDK attempts; a non-None policy is rejected
+    before source snapshot or open. None preserves the ordinary reader.
+    """
     return DataAPI(_current_executor.get()).read_csv(
         paths,
         filesystem=filesystem,
         partition_filter=partition_filter,
         partitioning=partitioning,
         include_paths=include_paths,
-        backend_options=backend_options,
+        backend_options=backend_options, request_policy=request_policy,
         **arrow_csv_args,
     )
 
@@ -180,65 +198,92 @@ def read_csv(
 def read_text(
     paths: str | Sequence[str],
     *,
+    request_policy: str | None = None,
     encoding: str = 'utf-8',
     drop_empty_lines: bool = True,
     filesystem=None,
     include_paths: bool = False,
     backend_options=None,
 ) -> Dataset:
-    """Create a lazy Dataset from text files with explicit encoding and empty-line behavior."""
+    """Create a lazy Dataset from text files with explicit encoding and empty-line behavior.
+
+    request_policy is a named run policy, separate from connector options.
+    These readers cannot intercept SDK attempts; a non-None policy is rejected
+    before source snapshot or open. None preserves the ordinary reader.
+    """
     return DataAPI(_current_executor.get()).read_text(
         paths,
         encoding=encoding,
         drop_empty_lines=drop_empty_lines,
         filesystem=filesystem,
         include_paths=include_paths,
-        backend_options=backend_options,
+        backend_options=backend_options, request_policy=request_policy,
     )
 
 
 def read_binary_files(
-    paths: str | Sequence[str], *, include_paths: bool = False, filesystem=None, backend_options=None
+    paths: str | Sequence[str], *, request_policy: str | None = None, include_paths: bool = False, filesystem=None, backend_options=None
 ) -> Dataset:
-    """Create a lazy Dataset of binary file records; optionally include source paths."""
+    """Create a lazy Dataset of binary file records; optionally include source paths.
+
+    request_policy is a named run policy, separate from connector options.
+    These readers cannot intercept SDK attempts; a non-None policy is rejected
+    before source snapshot or open. None preserves the ordinary reader.
+    """
     return DataAPI(_current_executor.get()).read_binary_files(
-        paths, include_paths=include_paths, filesystem=filesystem, backend_options=backend_options
+        paths, include_paths=include_paths, filesystem=filesystem, backend_options=backend_options, request_policy=request_policy
     )
 
 
 def read_images(
     paths: str | Sequence[str],
     *,
+    request_policy: str | None = None,
     filesystem=None,
     size: tuple[int, int] | None = None,
     mode: str | None = None,
     include_paths: bool = False,
     backend_options=None,
 ) -> Dataset:
-    """Create a lazy Dataset from image files with backend-supported decoding options."""
+    """Create a lazy Dataset from image files with backend-supported decoding options.
+
+    request_policy is a named run policy, separate from connector options.
+    These readers cannot intercept SDK attempts; a non-None policy is rejected
+    before source snapshot or open. None preserves the ordinary reader.
+    """
     return DataAPI(_current_executor.get()).read_images(
         paths,
         filesystem=filesystem,
         size=size,
         mode=mode,
         include_paths=include_paths,
-        backend_options=backend_options,
+        backend_options=backend_options, request_policy=request_policy,
     )
 
 
 def read_sql(
-    sql: str, connection_factory: Callable[[], Any], *, backend_options=None, **options: Any
+    sql: str, connection_factory: Callable[[], Any], *, request_policy: str | None = None, backend_options=None, **options: Any
 ) -> Dataset:
-    """Create a lazy Dataset from a SQL query and serializable worker connection factory."""
+    """Create a lazy Dataset from a SQL query and serializable worker connection factory.
+
+    request_policy is a named run policy, separate from connector options.
+    These readers cannot intercept SDK attempts; a non-None policy is rejected
+    before source snapshot or open. None preserves the ordinary reader.
+    """
     return DataAPI(_current_executor.get()).read_sql(
-        sql, connection_factory, backend_options=backend_options, **options
+        sql, connection_factory, backend_options=backend_options, request_policy=request_policy, **options
     )
 
 
-def read_datasource(datasource, *, backend_options=None, **read_args: Any) -> Dataset:
-    """Create a lazy Dataset from a backend-neutral Datasource; IO begins only at an action."""
+def read_datasource(datasource, *, request_policy: str | None = None, backend_options=None, **read_args: Any) -> Dataset:
+    """Create a lazy Dataset from a backend-neutral Datasource; IO begins only at an action.
+
+    request_policy is a named run policy, separate from connector options.
+    These readers cannot intercept SDK attempts; a non-None policy is rejected
+    before source snapshot or open. None preserves the ordinary reader.
+    """
     return DataAPI(_current_executor.get()).read_datasource(
-        datasource, backend_options=backend_options, **read_args
+        datasource, backend_options=backend_options, request_policy=request_policy, **read_args
     )
 
 
@@ -246,6 +291,7 @@ def read_datasource(datasource, *, backend_options=None, **read_args: Any) -> Da
 def read_lance(
     uri: str,
     *,
+    request_policy: str | None = None,
     version: int | None = None,
     columns: Sequence[str] | None = None,
     filter: str | None = None,
@@ -269,6 +315,10 @@ def read_lance(
     ``{'item_n': 'array_length(items)'}``), mutually exclusive with ``columns``.
     Expressions execute in Lance; this does not promise storage-level pruning
     of every referenced nested field. Nulls and projected Arrow types survive.
+
+    request_policy is a named run policy, separate from connector options.
+    These readers cannot intercept SDK attempts; a non-None policy is rejected
+    before source snapshot or open. None preserves the ordinary reader.
     """
     return DataAPI(_current_executor.get()).read_lance(
         uri,
@@ -281,5 +331,5 @@ def read_lance(
         batch_readahead=batch_readahead,
         fragment_readahead=fragment_readahead,
         projection=projection,
-        backend_options=backend_options,
+        backend_options=backend_options, request_policy=request_policy,
     )

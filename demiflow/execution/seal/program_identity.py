@@ -96,7 +96,8 @@ def _recipe_actor_relation(request, *, bounds):
                 selected = item.source
                 if isinstance(source, KeyedSource) and source.kind == 'exclude_keys' and item.port == 'left':
                     from demiflow.execution.sources.lance_key_source import LanceKeySource
-                    selected = LanceKeySource(replace(item.source.query, columns=tuple(source.on)))
+                    selected = LanceKeySource(replace(item.source.query, columns=tuple(source.on)),
+                                              request_policy=item.source.request_policy)
                     retained.append(selected)
                 chain(selected, item.plan, item.path)
             if isinstance(source, KeyedSource) and source.kind == 'reduce':
@@ -336,7 +337,9 @@ def source_identity(source):
         _SOURCE_WALK.reset(token)
 
 def _source_identity(source):
-    from demiflow.data.sources import DatasourceSource, FileSource, ItemsSource, KeyedSource, MaterializedSource, UnionSource
+    from demiflow.execution.sources.request_control import validate_source_request_policy
+    validate_source_request_policy(getattr(source, 'request_policy', None))
+    from demiflow.data.sources import DatasourceSource, FileSource, ItemsSource, KeyedSource, MaterializedSource, UnionSource, SqlSource, LanceSource
     # Composite plans bind child identities, never runtime handles/executors.
     # In particular a captured materialization is identified by its receipts,
     # not by serializing the lazy _CheckpointBlocks reader into a declaration.
@@ -366,8 +369,13 @@ def _source_identity(source):
     if isinstance(source, FileSource):
         # Declaration identity cannot read or version an external source. The
         # original prepare/snapshot path captures content identity exactly once.
-        return {"source": describe(source)}
-    return describe(source)
+        declaration = describe(source)
+        declaration['fields'].pop('request_policy', None)
+        return {"source": declaration}
+    declaration = describe(source)
+    if isinstance(source, (SqlSource, LanceSource)):
+        declaration['fields'].pop('request_policy', None)
+    return declaration
 
 def operation_identity(operation):
     """One semantic projection for action identity and code pins.

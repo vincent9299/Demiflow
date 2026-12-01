@@ -701,6 +701,8 @@ class _Capture:
             self.visiting.discard(key)
 
     def _capture_leaf(self, source: SourcePlan, path: tuple[str, ...]) -> int:
+        from demiflow.execution.sources.request_control import validate_source_request_policy
+        validate_source_request_policy(getattr(source, 'request_policy', None))
         kind = _source_kind(source)
         if source_registry().get(kind) is None and kind != "literal_empty":
             raise _error("UNSUPPORTED_CAPABILITY", "source kind is not registered: " + kind)
