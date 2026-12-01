@@ -16,6 +16,21 @@ from test_runtime_v3_artifact_accounting import consumed
 from test_runtime_v3_real_seams import PreparationOnly
 
 
+def test_join_checks_port_file_costs_before_opening_or_consuming():
+    from types import SimpleNamespace
+    from demiflow.execution.contracts.dataflow import ArtifactFileWindow
+    from demiflow.execution.kernels.join_spool import join_pairs
+    from test_runtime_v3_k import services
+    svc = services()
+    def forbidden(*args, **kwargs):
+        pytest.fail('infeasible join must not consume input or open scratch')
+    svc.store = SimpleNamespace(
+        file_window=lambda **kw: ArtifactFileWindow(6, 2, 5, 3), scratch=forbidden)
+    with pytest.raises(DataflowError, match='open file budget'):
+        next(join_pairs(forbidden, forbidden, left_keys=('k',), right_keys=('k',),
+                        how='inner', services=svc))
+
+
 def test_scratch_reserves_before_growth_and_releases_only_after_unlink(tmp_path, monkeypatch):
     with pytest.raises(PreparationOnly), RunContext.start(tmp_path / 'run') as run:
         store, _, _ = _store(run, ceiling=200000)
@@ -178,7 +193,7 @@ def test_public_lance_join_vector_probes_only_true_inner_and_semi_batches(tmp_pa
     import pyarrow as pa
     import pyarrow.compute as pc
     from demiflow.execution.storage.arrow_payload import ArrowBatchCache
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
 
     uri = str(tmp_path / 'source.lance')
     keys = [None, *range(1, 128)]
@@ -206,7 +221,7 @@ def test_public_lance_join_vector_probes_only_true_inner_and_semi_batches(tmp_pa
         with _local_execution(workers=1, partitions=1, worker_mode='thread'):
             result = data.read_lance(uri, version=1, batch_size=16).join(
                 data.from_items([{'k': 2}, {'k': 63}, {'k': None}]), on='k', how=how).take_all(max_rows=1_000_000, max_bytes=1024**3)
-    physical = load_sealed_plan(tmp_path/'run', 'action-1', version='v3')['physical']
+    physical = load_execution_plan(tmp_path/'run', 'action-1')['physical']
     source = next(source for source in physical.sources if source.kind == 'lance')
     member = how in ('inner', 'semi')
     assert (source.immutable_identity.get('record_carrier_v1') == 'arrow_batch') == member

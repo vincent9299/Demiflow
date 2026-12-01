@@ -3125,8 +3125,38 @@ def _is_action_program(value, label):
 from ...data.dataflow_operation import NativeOperation
 
 
+@dataclass(frozen=True)
+class ArtifactFileWindow:
+    """Passive file costs and current free slots of one bound artifact store.
+
+    Costs include the store's leases and temporary files for a read, put or
+    scratch extent. Zero costs explicitly describe a store that opens no files.
+    This snapshot grants no slots; each actual operation still acquires them
+    from the original owner and can fail if another operation consumes them.
+    """
+    available: int
+    read_files: int
+    put_files: int
+    scratch_files: int
+
+    def __post_init__(self):
+        for value in (self.available, self.read_files, self.put_files, self.scratch_files):
+            if type(value) is not int or not 0 <= value < 2**63:
+                raise DataflowError('INVALID_CONTRACT', 'Artifact file costs must be finite nonnegative integers')
+
+    def require(self, count: int) -> None:
+        """Reject an infeasible concurrent file window without reserving it."""
+        if type(count) is not int or count < 0:
+            raise DataflowError('INVALID_CONTRACT', 'Required artifact file count must be nonnegative')
+        if count > self.available:
+            raise DataflowError('BUDGET_EXCEEDED', 'Artifact open file budget is insufficient')
+
+
 @runtime_checkable
 class ArtifactStore(Protocol):
+    def file_window(self, *, maximum: int) -> ArtifactFileWindow:
+        """Read original file costs/free slots under the caller's finite bound."""
+        ...
     def scratch(self, *, max_bytes: int, max_io_bytes: int) -> Any: ...
     def put(self, chunks: Iterator[bytes], *, max_bytes: int, media_type: str) -> ArtifactRef: ...
     def read(self, ref: ArtifactRef, *, max_bytes: int, chunk_bytes: int | None = None) -> Iterator[bytes]: ...

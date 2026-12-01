@@ -130,14 +130,9 @@ def bind_spool(file, services, *, spool_type=None, **options):
 def join_pairs(left, right, *, left_keys, right_keys, how, services, bounded=False, retained_key=None, try_small_right=False):
     """Yield matching real Records; spill/FD/RAM limits precede growth."""
     bounds = services.bounds
-    if bounds.max_open_files < 2:
-        raise _err('RESOURCE_INFEASIBLE', 'Join needs one scratch file and its owner lease')
-    from demiflow.execution.storage.objects import RunArtifactStore
-    if isinstance(services.store,RunArtifactStore):
-        # One scratch extent, a streaming input record and a possible external
-        # payload read coexist. Preserve the original same-store file authority.
-        services.store.require_file_slots(services.store.SCRATCH_FILES + 2*services.store.READ_FILES,
-                                          maximum=bounds.max_open_files)
+    # The scratch extent, input reader and external payload reader coexist.
+    files = services.store.file_window(maximum=bounds.max_open_files)
+    files.require(files.scratch_files + 2 * files.read_files)
     with services.store.scratch(max_bytes=bounds.max_spill_bytes,
             max_io_bytes=max(1, _resident_limit(services) // 4)) as file:
         spool = bind_spool(file, services, bounded=bounded, retained_key=retained_key, reuse_groups=try_small_right)

@@ -58,12 +58,8 @@ class RelationalRegionRuntime:
     def records(self):
         bounds = self.services.bounds
         store = self.services.store
-        from ..storage.objects import RunArtifactStore
-        if isinstance(store, RunArtifactStore):
-            store.require_file_slots(store.SCRATCH_FILES + 2 * store.READ_FILES,
-                                     maximum=bounds.max_open_files)
-        elif bounds.max_open_files < 2:
-            raise _err('RESOURCE_INFEASIBLE', 'relational region needs a scratch file and owner lease')
+        files = store.file_window(maximum=bounds.max_open_files)
+        files.require(files.scratch_files + 2 * files.read_files)
         self.active = True
         self.counters = {key: 0 for key in self.counters}
         specs = [self.kernels[o].spec for o in self.plan.occurrences]

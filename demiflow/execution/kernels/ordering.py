@@ -157,15 +157,14 @@ def sort_with_body_references(records, *, spec, services, rows, window, retain, 
     from demiflow.execution.contracts.record_codec import _json_shape, _typed_shape, admit_workspace, decode_document, encode_document, raw_workspace, resident_limit
     from demiflow.execution.storage.streams import read_document
     from demiflow.execution.contracts.record_codec import is_arrow_record
-    from demiflow.execution.storage.objects import RunArtifactStore
 
     from demiflow.operators.ordering import wide_sort_body_reference, measured_merge_window
 
     bounds, store = services.bounds, services.store
     grant = resident_limit(bounds, stage_resident_bytes(getattr(services, 'assignment', None)))
     codec = OrderingServices(services, window.codec_bytes)
-    room = not isinstance(store, RunArtifactStore) or store.available_file_slots(maximum=bounds.max_open_files) >= (
-        store.SCRATCH_FILES + store.PUT_FILES + 2 * store.READ_FILES)
+    files = store.file_window(maximum=bounds.max_open_files)
+    room = files.available >= files.scratch_files + files.put_files + 2 * files.read_files
     extent = None
     largest = 0
 
@@ -318,17 +317,13 @@ def merge_sort_runs(
         window.validate(services.bounds)
     if not runs:
         return
-    from demiflow.execution.storage.objects import RunArtifactStore
-    if isinstance(services.store, RunArtifactStore):
-        store = services.store
-        available = store.available_file_slots(maximum=services.bounds.max_open_files)
-        # Readers remain open across yield. The immediate downstream consumer
-        # may publish through this same store before requesting another row, so
-        # the final merge needs the same output window as intermediate spills.
-        final_fan_in = fan_in = min(_MERGE_FAN_IN,max(0,(available - store.PUT_FILES) // store.READ_FILES))
-    else:
-        # In-memory contract stores have no physical files or lease overhead.
-        final_fan_in = fan_in = min(_MERGE_FAN_IN,services.bounds.max_open_files)
+    files = services.store.file_window(maximum=services.bounds.max_open_files)
+    # Readers stay open across yield while the downstream consumer may put.
+    # The common store port reports both costs; backend identity grants nothing.
+    files.require(files.put_files)
+    reader_limit = ((files.available - files.put_files) // files.read_files
+                    if files.read_files else services.bounds.max_open_files)
+    final_fan_in = fan_in = min(_MERGE_FAN_IN, reader_limit)
     if window is not None:
         final_fan_in = fan_in = min(fan_in, window.merge_fan_in)
     def merge_frames(group, window):

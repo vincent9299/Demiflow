@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterator
 
-from ..contracts.dataflow import ArtifactRef, ArtifactCommand
+from ..contracts.dataflow import ArtifactRef, ArtifactCommand, ArtifactFileWindow
 from ..contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import identifier, identity, RecoveryContractError
 from .io_pause import StoreIOGate, store_operation, store_iterator
@@ -382,6 +382,13 @@ class RunArtifactStore:
         maximum = self._bounds.max_open_files if maximum is None else min(maximum,self._bounds.max_open_files)
         with self._file_state.lock:
             return max(0,self._remaining_files_locked(maximum))
+
+    def file_window(self, *, maximum):
+        """Expose file costs and shared remaining slots without granting capacity."""
+        if type(maximum) is not int or not 0 <= maximum < 2**63:
+            raise DataflowError('INVALID_CONTRACT', 'Artifact file maximum must be a finite nonnegative integer')
+        return ArtifactFileWindow(self.available_file_slots(maximum=maximum),
+                                  self.READ_FILES, self.PUT_FILES, self.SCRATCH_FILES)
 
     def require_file_slots(self, count, *, maximum=None):
         maximum = self._bounds.max_open_files if maximum is None else min(maximum,self._bounds.max_open_files)

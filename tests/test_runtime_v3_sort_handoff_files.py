@@ -29,11 +29,17 @@ def sorted_runs(tmp_path,count):
 
 
 @pytest.mark.parametrize('count',[1,5,11])
-def test_final_merge_immediately_publishes_each_typed_record_with_live_readers(tmp_path,count):
+@pytest.mark.parametrize('wrapped', [False, True])
+def test_final_merge_immediately_publishes_each_typed_record_with_live_readers(tmp_path,count,wrapped):
     with sorted_runs(tmp_path,count) as (runtime,spec,records,runs):
         store=runtime.store;old=store._bounds
         store._bounds=replace(old,max_open_files=10)
         narrow=replace(runtime,bounds=store._bounds)
+        if wrapped:
+            from types import SimpleNamespace
+            # A legitimate port need not expose or inherit the concrete backend.
+            narrow=replace(narrow,store=SimpleNamespace(file_window=store.file_window,
+                read=store.read, put=store.put, release=store.release))
         iterator=ordering.merge_sort_runs(runs,spec=spec,services=narrow)
         seen=[]
         try:

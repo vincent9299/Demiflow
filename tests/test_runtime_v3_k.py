@@ -262,6 +262,10 @@ def _bind_tree():
 # Fake store / services / record helpers (test domain).
 # ---------------------------------------------------------------------------
 class FakeStore:
+    def file_window(self, *, maximum):
+        from demiflow.execution.contracts.dataflow import ArtifactFileWindow
+        return ArtifactFileWindow(maximum, 0, 0, 0)
+
     def __init__(self):
         self.objects = {}
         self.released = []
