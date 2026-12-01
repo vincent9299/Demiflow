@@ -293,6 +293,9 @@ class WorkerGraphRunner:
             non_mapping_values = _manifest_non_mapping_values(manifest)
             blocks.restore(manifest)
             self._terminal_rows, self._terminal_bytes = manifest["rows"], manifest["bytes"]
+            # A parked/recovered logical work resumes the original continuous
+            # output range. Assignment epochs do not restart its row ordinal.
+            self._terminal_delivery_sequence = self._terminal_rows
             blocks.retain_columns(manifest['columns'])
             self._terminal_columns = manifest["columns"]
             self._terminal_non_mapping_values = non_mapping_values
@@ -1259,6 +1262,7 @@ class WorkerGraphRunner:
             self._send('terminal', {'delivery_id': delivery, 'producer_partition': self.partition,
                 'result_batch': _artifact_json(ref), 'rows': count, 'sequence': first,
                 'schema_ref': _artifact_json(self._terminal_schema_ref)})
+            self._terminal_delivery_sequence = first + count
             self._metrics[terminal_occurrence]['rows_input'] += count
             self._metrics[terminal_occurrence]['rows_output'] += count
             self._dirty_metrics.add(terminal_occurrence)
