@@ -816,7 +816,7 @@ class WorkerGraphRunner:
                 try:
                     close()
                 except BaseException as exc:
-                    if primary is None:
+                    if primary is None or isinstance(primary, GeneratorExit):
                         raise
                     primary.add_note('Business iterator close also failed: ' + str(exc))
 

@@ -217,3 +217,24 @@ def test_business_failure_remains_primary_when_original_iterator_close_also_fail
     assert caught.value is failure
     assert any('original iterator close failed' in note for note in failure.__notes__)
     assert not runner._checkpoint_business_calls
+
+
+def test_cancel_does_not_hide_an_original_iterator_that_failed_to_close():
+    runner = _runner()
+    runner.e = NS(_kernels={})
+    runner._checkpoint_wait_requested = runner._park_wait_authorized = True
+    runner._activity_generation = 1
+    class Unclosed:
+        def __iter__(self):
+            return self
+        def __next__(self):
+            return 1
+        def close(self):
+            raise RuntimeError('still physically open')
+    kernel = NS(business_call_activity=None, _spec=NS(configuration={
+        'execution_contract': {'business_wait': 'work_retirement'}}))
+    result = runner._business_results('call', kernel, Unclosed())
+    assert next(result) == 1
+    with pytest.raises(RuntimeError, match='still physically open'):
+        result.close()
+    assert not runner._checkpoint_business_calls
