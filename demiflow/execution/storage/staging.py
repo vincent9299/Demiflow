@@ -82,6 +82,7 @@ def _same_inode(path, fd):
 class StagingLease:
     def __init__(self, path, fd):
         self.path, self.fd = path, fd
+        self._root_access = None
         self.inode = _same_inode(path, fd)
 
     @classmethod
@@ -103,22 +104,56 @@ class StagingLease:
             raise
 
     @classmethod
-    def claim(cls, path, inode):
+    def claim(cls, path, inode, *, physical_proof=None, reclamation_binding=None):
         """None means the original owner is alive or its exit is unprovable."""
+        access, fd = None, None
         try:
+            if physical_proof is not None:
+                from .lease import validate_reclamation_binding, shared_access
+                path = Path(path)
+                store_id, root = path.parents[1].name, path.parents[2]
+                reservation_id = path.name.removeprefix('.owner-')
+                if path.parent.name != 'staging' or not path.name.startswith('.owner-'):
+                    return None
+                identifier(reservation_id)
+                binding = validate_reclamation_binding(reclamation_binding, store_id=store_id)
+                if (binding is None or binding['root_identity']['provider_id'] != 'local'
+                        or binding['root_identity']['host_ids'] != ('local',)):
+                    return None  # No cross-host observation is installed yet.
+                lock_domain = identity(['artifact-lock-domain-v1', binding['reclamation_protocol'],
+                                        binding['root_identity']['root_v2']])
+                proof = physical_proof
+                if (type(proof) is not dict or set(proof) != {'schema', 'capability_digest', 'lock_domain',
+                        'owner_inode', 'owner_version', 'creator_host'}
+                        or proof['schema'] != 'demiflow.staging_owner_proof.v1'
+                        or proof['capability_digest'] != binding['capability_digest']
+                        or proof['lock_domain'] != lock_domain or proof['creator_host'] != 'local'
+                        or type(proof['owner_inode']) is not int or not 0 <= proof['owner_inode'] < 2**63
+                        or proof['owner_version'] != identity(['staging-owner-v1', lock_domain,
+                            store_id, reservation_id, proof['owner_inode']])):
+                    return None
+                access = shared_access(root, binding['root_identity']['root_v2'], require_protocol=True)
+                root_lease = access.__enter__()
             fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
-        except OSError:
-            return None
-        try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             lease = cls(path, fd)
             if lease.inode != inode:
-                os.close(fd)
                 return None
+            if physical_proof is not None:
+                root_lease.check()
+                if (lease.inode[1] != physical_proof['owner_inode']
+                        or os.fstatvfs(fd).f_fsid != binding['root_identity']['root_v2'][1]):
+                    return None
+            lease._root_access, access = access, None
+            fd = None
             return lease
-        except (OSError, DataflowError):
-            os.close(fd)
+        except (OSError, DataflowError, ValueError):
             return None
+        finally:
+            if fd is not None:
+                os.close(fd)
+            if access is not None:
+                access.__exit__(None, None, None)
 
     def remove(self):
         from demiflow.execution.storage.objects import _sync_directory
@@ -127,7 +162,14 @@ class StagingLease:
         _sync_directory(self.path.parent)
 
     def close(self):
-        os.close(self.fd)
+        if self.fd is not None:
+            fd, self.fd = self.fd, None
+            try:
+                os.close(fd)
+            finally:
+                if self._root_access is not None:
+                    access, self._root_access = self._root_access, None
+                    access.__exit__(None, None, None)
 
 
 def inspect_held_owner(path, *, original_program_owner=None):

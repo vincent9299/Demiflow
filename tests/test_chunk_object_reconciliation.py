@@ -132,3 +132,37 @@ def test_original_root_ex_does_not_downgrade_pending_object_mode(tmp_path):
             gc._reconcile(observer, run.fence, observer.item)
         assert observer.confirmed == observer.finished == 1
         assert observer.item['mode'] == 'chunk_object'
+
+
+def test_staging_claim_needs_original_binding_and_actual_writer_release(tmp_path):
+    from demiflow.execution.contracts.recovery_contract import identity
+    from demiflow.execution.storage.staging import StagingLease, staging_paths
+    with store_fixture(tmp_path) as (run, store, port):
+        _, observer = intent(run, store)
+        binding = observer.binding
+        owner, _ = staging_paths(store.root, store.store_id, 'claim-test')
+        writer = StagingLease.create(owner)
+        inode = writer.inode
+        lock_domain = observer.item['physical_proof']['lock_domain']
+        proof = dict(schema='demiflow.staging_owner_proof.v1', capability_digest=binding['capability_digest'],
+            lock_domain=lock_domain, owner_inode=inode[1], creator_host='local',
+            owner_version=identity(['staging-owner-v1', lock_domain, store.store_id, 'claim-test', inode[1]]))
+        assert StagingLease.claim(owner, inode, physical_proof=proof, reclamation_binding=binding) is None
+        writer.close()
+        writer.close()
+        assert StagingLease.claim(owner, inode, physical_proof=proof) is None
+        for field in ('owner_version', 'capability_digest', 'lock_domain', 'creator_host'):
+            assert StagingLease.claim(owner, inode, physical_proof={**proof, field: 'bad'},
+                                      reclamation_binding=binding) is None
+        lease = StagingLease.claim(owner, inode, physical_proof=proof, reclamation_binding=binding)
+        assert lease is not None and not _exclusive_probe(owner)
+        try:
+            store.close()
+            with pytest.raises(BlockingIOError):
+                with exclusive_access(store.root, store._lease_identity):
+                    pytest.fail('Claimed staging still owns its original root SH')
+            lease.remove()
+        finally:
+            lease.close()
+        with exclusive_access(store.root, store._lease_identity):
+            pass
