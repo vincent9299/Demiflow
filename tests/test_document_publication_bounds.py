@@ -99,3 +99,23 @@ def test_struct_cast_accounts_missing_nullable_children_and_original_names():
     duplicate=pa.schema([('value',pa.struct([('known',pa.string()),('known',pa.string())]))])
     with pytest.raises(RecoveryContractError,match='field mapping'):
         cast_allocation(table,duplicate)
+
+
+@pytest.mark.parametrize('source',[pa.nulls(2),pa.array([b'x',b'y'])])
+@pytest.mark.parametrize('width',[2**28,2**29,2**31-1])
+def test_extremely_wide_binary_bound_never_uses_overflowed_c_bit_width(source,width):
+    from demiflow.execution.contracts.record_codec import admit_workspace
+    from demiflow.planning.dataflow_policy import PREFLIGHT_BOUNDS
+    table=pa.table({'value':source});schema=pa.schema([('value',pa.binary(width))])
+    maximum=cast_allocation(table,schema)
+    assert maximum >= 2*width and maximum > 8*1024**2
+    # This is intentionally only a type/count proof: no giant null array or
+    # IPC decoding (which independently rejects an over-wide type) is needed.
+    original=pa.default_memory_pool();pool=pa.proxy_memory_pool(original)
+    pa.set_memory_pool(pool)
+    try:
+        with pytest.raises(DataflowError,match='workspace'):
+            admit_workspace(maximum,replace(PREFLIGHT_BOUNDS,max_resident_bytes=8*1024**2))
+        assert pool.max_memory()==0
+    finally:
+        pa.set_memory_pool(original)

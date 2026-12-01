@@ -2062,10 +2062,17 @@ def cast_allocation(table, schema):
         if pa.types.is_dictionary(target) or isinstance(target, pa.ExtensionType):
             raise RecoveryContractError('Arrow null cast needs a bounded allocation contract for ' + str(target))
         validity = aligned((n + 7) // 8)
+        if pa.types.is_fixed_size_binary(target):
+            width = target.byte_width
+            if type(width) is not int or width < 0:
+                raise RecoveryContractError('Arrow cast binary width must be nonnegative')
+            return validity + aligned(n * width)
         try:
             bits = target.bit_width
         except (ValueError, AttributeError):
             bits = None
+        if bits is not None and bits < 0:
+            raise RecoveryContractError('Arrow cast bit width must be nonnegative')
         if bits is not None:
             return validity + aligned((n * bits + 7) // 8)
         if pa.types.is_struct(target):
@@ -2092,10 +2099,19 @@ def cast_allocation(table, schema):
         validity = aligned((n + 7) // 8)
         if pa.types.is_null(target):
             return 0
+        if pa.types.is_fixed_size_binary(target):
+            width = target.byte_width
+            if type(width) is not int or width < 0:
+                raise RecoveryContractError('Arrow cast binary width must be nonnegative')
+            dictionary = (bound(array.dictionary, target, depth + 1)
+                          if pa.types.is_dictionary(array.type) else 0)
+            return validity + aligned(n * width) + dictionary
         try:
             bits = target.bit_width
         except (ValueError, AttributeError):
             bits = None
+        if bits is not None and bits < 0:
+            raise RecoveryContractError('Arrow cast bit width must be nonnegative')
         if bits is not None:
             dictionary = (bound(array.dictionary, target, depth + 1)
                           if pa.types.is_dictionary(array.type) else 0)
