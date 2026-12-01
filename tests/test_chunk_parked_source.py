@@ -2,6 +2,8 @@
 import time
 import json
 
+import pytest
+
 from test_checkpoint_work_window import prepared
 from test_chunk_driver_handoff import candidate_compile
 from test_chunk_physical_candidate import LIMITS
@@ -9,7 +11,8 @@ from test_chunk_durable_reopen import items
 from test_chunk_cold_restore import resumed
 
 
-def test_durable_compute_cut_inherits_source_without_a_new_capture(tmp_path, monkeypatch):
+@pytest.mark.parametrize('mode', ['thread', 'process'])
+def test_durable_compute_cut_inherits_source_without_a_new_capture(tmp_path, monkeypatch, mode):
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     original_register = DataflowCheckpointCoordinator.register_capture
     registrations = []
@@ -40,7 +43,7 @@ def test_durable_compute_cut_inherits_source_without_a_new_capture(tmp_path, mon
     candidate_compile(monkeypatch)
     with prepared(tmp_path, items(),
             limits={**LIMITS, 'checkpoint_rows': 1000, 'checkpoint_interval_ms': 60000},
-            options={'max_active_workers': 1, 'default_partitions': 1, 'worker_mode': 'thread'}) as ex:
+            options={'max_active_workers': 1, 'default_partitions': 1, 'worker_mode': mode}) as ex:
         ex.start()
         reference = ex._action.context.ref
         source_births = {endpoint._boot_id for endpoint in ex._endpoints.values()}
@@ -69,7 +72,7 @@ def test_durable_compute_cut_inherits_source_without_a_new_capture(tmp_path, mon
                        for cut, members in registrations)
         count = sum(work.chunk.row_count for work in first.chunk_frontiers[next(iter(first.chunk_frontiers))].ready_work)
         assert count > 0
-    with resumed(reference, items(), 'thread', workers=1) as ex:
+    with resumed(reference, items(), mode, workers=1) as ex:
         ex.start()
         values = []
         deadline = time.monotonic() + 12
