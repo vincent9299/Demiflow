@@ -42,11 +42,11 @@ def declared_blocks(graph, terminal, bounds):
 class TerminalBlocks(RecordBlocks):
     """Final-result block layout and receipt descriptors over one physical store."""
     def __init__(self, services, partition_id, *, declaration=None, partitioned=True, budget=None,
-                 frame_call=None, coalesce_allowed=None):
+                 frame_call=None, coalesce_allowed=None, reconcile_tail=False):
         super().__init__(getattr(services, 'store', None), services.bounds, partition_id,
             assignment=getattr(services, 'assignment', None), check_stop=getattr(services, 'check_stop', None),
             partitioned=partitioned, budget=budget, frame_call=frame_call,
-            coalesce_allowed=coalesce_allowed)
+            coalesce_allowed=coalesce_allowed, reconcile_tail=reconcile_tail)
         if declaration is not None and partitioned:
             self._layouts.add(declaration)
             occurrence, count = declaration

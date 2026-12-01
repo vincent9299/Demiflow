@@ -85,7 +85,7 @@ def _slice_leaf(ref, rows, start, end, *, store, bounds, schema_ref):
     from demiflow.execution.contracts.record_codec import decode_document, encode_frame
     reader = _reader(store, bounds, ref, rows, schema_ref)
     blocks = TerminalBlocks(SimpleNamespace(store=store, bounds=bounds, check_stop=lambda: None),
-                            'boundary', partitioned=False)
+                            'boundary', partitioned=False, reconcile_tail=True)
     try:
         native = (_native_arrow(ref, rows, store=store, bounds=bounds, schema_ref=schema_ref)
                   if ref.media_type == ARROW_STREAM_MEDIA else None)
