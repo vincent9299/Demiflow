@@ -364,6 +364,35 @@ def grow_staging(journal, operation, *, reserved, required, maximum, spill_budge
         return admit(required)
 
 
+class ChunkArtifactPort:
+    """Attach one original durable scope; this wrapper grants no storage budget."""
+
+    def __init__(self, original, *, allocation_scope_id, scope_proposal):
+        if allocation_scope_id is None:
+            raise DataflowError('FENCED', 'Chunk view requires its original nonempty scope')
+        # Freeze through the central command validator, including full start cursor.
+        checked = ArtifactCommand(identity(['chunk-view', allocation_scope_id]), 'begin_staging', None,
+            'scope-view', 1, allocation_scope_id=allocation_scope_id, scope_proposal=scope_proposal)
+        self._original, self._scope = original, allocation_scope_id
+        self._proposal = checked.scope_proposal
+
+    def artifact(self, command):
+        """Forward the same operation with an immutable, authenticated purpose."""
+        from dataclasses import replace, asdict
+        from demiflow.execution.contracts.dataflow import thaw_json
+        if (command.checkpoint_id is not None or command.allocation_scope_id not in (None, self._scope)
+                or command.scope_proposal is not None and thaw_json(command.scope_proposal) != thaw_json(self._proposal)):
+            raise DataflowError('FENCED', 'Artifact command differs from its original chunk scope')
+        if command.kind == 'reserve_staging':
+            raise DataflowError('FENCED', 'Chunk view requires actual held staging owner admission')
+        operation = command.operation_id
+        if command.kind in {'retain_closure', 'release_closure'}:
+            operation = identity([command.kind, asdict(command.ref), command.owner, self._scope])
+        return self._original.artifact(replace(command, operation_id=operation,
+            allocation_scope_id=self._scope,
+            scope_proposal=self._proposal if command.kind == 'begin_staging' else None))
+
+
 class CheckpointArtifactPort:
     """Attach one immutable cut purpose to existing staging commands only."""
 

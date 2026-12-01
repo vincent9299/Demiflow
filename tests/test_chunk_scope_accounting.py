@@ -184,3 +184,38 @@ def test_scope_full_peak_is_admitted_before_first_byte_not_after_writing(tmp_pat
         finally:
             # Admission did not write any body; physical absence precedes refund.
             run.release_temporaries([path])
+
+
+def test_chunk_view_sends_actual_source_proposal_and_does_not_close_parent(tmp_path, monkeypatch):
+    with original_source(tmp_path, monkeypatch) as (ex, binding, scope, proposal, cp):
+        class BoundWork:
+            def artifact(self, command):
+                return apply_artifact_command(ex._action, command, bounds=ex._bounds, binding=binding)
+        physical = ex.services.store
+        work_view = physical.with_journal(BoundWork())
+        source_view = work_view.scoped(scope, bounds=ex._bounds, scope_proposal=proposal)
+        before = ex._action.context.journal.storage_usage()
+        try:
+            ref = source_view.put(iter([b'actual scoped source body']), max_bytes=64, media_type='application/octet-stream')
+            assert ex._action.context.journal.storage_usage() == before + ref.size_bytes
+            assert amounts(ex, scope)[1][1] == cp.max_chunk_spill_bytes-ref.size_bytes
+            with ex._action.context.journal._connection() as db:
+                registered = db.execute('SELECT allocation_scope_id,physical_proof FROM runtime_dataflow_staging '
+                    'WHERE reservation_id IN (SELECT charge_id FROM runtime_dataflow_objects WHERE digest=?)',
+                    (ref.digest,)).fetchone()
+            assert registered[0] == scope and registered[1] is not None
+            with pytest.raises(DataflowError, match='original chunk scope'):
+                source_view._journal.artifact(ArtifactCommand('a'*64, 'grow_staging', None, 'reservation', 1,
+                                                             allocation_scope_id='f'*64))
+        finally:
+            source_view.close()
+            work_view.close()
+        physical._check_writer_open()
+        assert b''.join(physical.read(ref, max_bytes=ref.size_bytes)) == b'actual scoped source body'
+        # A driver-created wrapper is not enough to acquire a worker chunk grant.
+        denied = physical.scoped(scope, bounds=ex._bounds, scope_proposal=proposal)
+        try:
+            with pytest.raises(DataflowError, match='original assigned work'):
+                denied.put(iter([b'not authorized']), max_bytes=32, media_type='application/octet-stream')
+        finally:
+            denied.close()

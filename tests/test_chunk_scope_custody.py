@@ -291,3 +291,71 @@ def test_old_gc_intent_read_defaults_to_original_mode_without_migration(tmp_path
     assert item['mode'] == 'run_exclusive' and item['physical_proof'] is None
     assert journal.dataflow_gc_intents(mode='chunk_object', action_id='action') == []
     assert path.read_bytes() == original
+
+
+def test_incomplete_producer_custody_retires_only_after_actual_original_process_exit(tmp_path, monkeypatch):
+    from demiflow.execution.hosts.run_state import RunResourceState
+    from demiflow.resources.local import LocalResourceProvider
+    from demiflow.resources.capacity import LocalCapacityPool
+    from demiflow.resources.process_unit import ManagedProcessUnit
+    from demiflow.resources.manager import ResourceManager, ManagerBounds
+    from demiflow.resources.contracts import ResourceScope
+    from test_u2_resources_local import context, plan_payload, sleep_argv, reconcile
+    from demiflow.execution.journal import chunk_custody
+    with original_source(tmp_path, monkeypatch) as (ex, binding, scope, proposal, cp):
+        run = ex._action.context
+        pool = LocalCapacityPool(tmp_path/'pool', capacity={'cpu_millis':1000, 'memory_bytes':1024**2})
+        unit = ManagedProcessUnit(tmp_path/'units')
+        provider = LocalResourceProvider(pool, unit)
+        resources = RunResourceState(run.journal, claim_lease_ms=1)
+        manager = ResourceManager(provider, resources, bounds=ManagerBounds(claim_lease_ms=1))
+        resources.open_scope(run.fence, ResourceScope('scope-1', run.ref.run_id, {'provider':'local'}, run.fence,
+            {'cpu_millis':1000,'memory_bytes':1024**2,'max_workers':1}))
+        try:
+            manager.apply(context(run,'source-start',0), plan_payload('scope-1',[binding[0]],sleep_argv(30),cpu=1,mem=1024))
+            reconcile(manager, run)
+            assert manager.get('scope-1')['allocations'][0]['phase'] == 'RUNNING'
+            chunk, ref, owner = source_ready(ex, binding, scope, proposal, cp)
+            original = chunk_custody.complete
+            def interrupted(*args, **kwargs):
+                if kwargs.get('seal',True):
+                    raise OSError('cut before complete custody')
+                return original(*args, **kwargs)
+            with monkeypatch.context() as fault:
+                fault.setattr(chunk_custody,'complete',interrupted)
+                with pytest.raises(OSError,match='cut before complete custody'):
+                    command(ex,binding,scope,'retain_closure',ref,owner)
+            with run.journal._connection() as db:
+                assert db.execute("SELECT status FROM runtime_artifact_closures WHERE owner=?",(owner,)).fetchone() == ('registering',)
+                count = db.execute('SELECT count(*) FROM runtime_artifact_closure_members WHERE owner=?',(owner,)).fetchone()[0]
+            assert count > 0
+            before = run.journal.storage_usage()
+            with pytest.raises(DataflowError,match='physical cleanup'):
+                command(ex,None,scope,'retire_scope',None,owner)
+            manager.close(context(run,'source-stop',1), {'mode':'DRAINED','engine_receipt_ref':'original-closed',
+                'terminate_deadline_ms':3000,'reason':'source aborted'})
+            reconcile(manager, run)
+            assert resources.confirmed_work_exit(run_id=run.ref.run_id,fence=run.fence,
+                allocation_id=binding[0],boot_id=binding[1],registered_boot=binding[1])
+            # Fault during member release leaves a resumable retirement, not an implicit empty root.
+            release = run.journal.release_artifact_closure
+            with monkeypatch.context() as fault:
+                fault.setattr(run.journal,'release_artifact_closure',lambda *a,**kw: (_ for _ in ()).throw(OSError('retirement interrupted')))
+                with pytest.raises(OSError,match='retirement interrupted'):
+                    command(ex,None,scope,'retire_scope',None,owner)
+            command(ex,None,scope,'retire_scope',None,owner)
+            command(ex,None,scope,'retire_scope',None,owner)
+            with run.journal._connection() as db:
+                assert db.execute('SELECT count(*) FROM runtime_artifact_closure_members WHERE owner=?',(owner,)).fetchone() == (0,)
+                assert db.execute('SELECT status FROM runtime_artifact_scope_producers WHERE scope_id=? AND owner=?',
+                    (scope,owner)).fetchone() == ('retired',)
+            assert run.journal.storage_usage() == before
+            # C5 must separately prove this building position is not needed by
+            # recovery and has no future stage; actual source exit alone cannot.
+            assert amounts(ex,scope)[1][2] == 'building'
+            assert run.journal.settled_artifact_scopes(run.fence,ex._action.action_id) == ((),None)
+        finally:
+            for process in list(provider._spawned.values()):
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=5)

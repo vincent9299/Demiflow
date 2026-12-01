@@ -298,7 +298,7 @@ class RunArtifactStore:
 
     def scoped(self, allocation_scope_id, *, bounds, scope_proposal=None,
                checkpoint_id=None, checkpoint_capture_id=None):
-        """Borrow the original physical writer for one registered cut capture.
+        """Borrow the original writer for one fixed chunk or registered cut capture.
 
         This view survives release of its earlier logical-work view, while the
         physical parent still fences all writes. Its fixed purpose is validated
@@ -307,21 +307,28 @@ class RunArtifactStore:
         from copy import copy
         from dataclasses import fields
         from demiflow.execution.contracts.dataflow import Bounds
-        from demiflow.execution.storage.staging import CheckpointArtifactPort
+        from demiflow.execution.storage.staging import CheckpointArtifactPort, ChunkArtifactPort
         self._check_writer_open()
         if (type(bounds) is not Bounds or any(getattr(bounds, field.name) > getattr(self._bounds, field.name)
                                               for field in fields(Bounds))):
             raise DataflowError('BUDGET_EXCEEDED', 'Artifact view cannot widen its original bounds')
-        if scope_proposal is not None or checkpoint_id is None:
-            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Chunk scope admission requires its original source domain')
-        # Central command validation also enforces paired cut/capture identities.
-        ArtifactCommand(identity(['checkpoint-scope', checkpoint_id, checkpoint_capture_id]),
+        # Both views carry only a fixed purpose. Actual byte admission still
+        # goes through the same 15 transaction with the original worker binding.
+        ArtifactCommand(identity(['artifact-scope', allocation_scope_id, checkpoint_id, checkpoint_capture_id]),
             'begin_staging', None, self.store_id, 1, allocation_scope_id=allocation_scope_id,
-            checkpoint_id=checkpoint_id, checkpoint_capture_id=checkpoint_capture_id)
+            scope_proposal=scope_proposal, checkpoint_id=checkpoint_id, checkpoint_capture_id=checkpoint_capture_id)
+        if checkpoint_id is None:
+            port = ChunkArtifactPort(self._journal, allocation_scope_id=allocation_scope_id,
+                                     scope_proposal=scope_proposal)
+        else:
+            if scope_proposal is not None:
+                raise DataflowError('INVALID_CONTRACT', 'Checkpoint capture cannot propose a new source scope')
+            port = CheckpointArtifactPort(self._journal, allocation_scope_id=allocation_scope_id,
+                checkpoint_id=checkpoint_id, checkpoint_capture_id=checkpoint_capture_id)
         view = copy(self)
         view._bounds = bounds
-        view._journal = CheckpointArtifactPort(self._journal, allocation_scope_id=allocation_scope_id,
-            checkpoint_id=checkpoint_id, checkpoint_capture_id=checkpoint_capture_id)
+        view._journal = port
+        view._allocation_scope_id = allocation_scope_id
         view._writer_parent = getattr(self, '_writer_parent', self)
         view._writer_lease, view._writer_slot = None, False
         view.__dict__.pop('_arrow_payload_cache', None)

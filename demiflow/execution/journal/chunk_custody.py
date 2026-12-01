@@ -101,6 +101,29 @@ def _cleanup(journal, db, origin):
         allocation_id=allocation, boot_id=boot, registered_boot=original['boot_id'], _db=db)
 
 
+def _release_exited_closures(journal, fence, scope_id, origin):
+    """Release only this dead producer's complete/incomplete member roles.
+
+    Complete receiver/recovery owners are untouched. The same original release
+    routine pages members; changing a descriptor to absent is never a shortcut.
+    """
+    from demiflow.execution.contracts.recovery_contract import identity
+    while True:
+        with journal.execution_guard(fence) as db:
+            if not _cleanup(journal, db, origin):
+                raise DataflowError('FENCED', 'Incomplete closure requires actual original producer exit')
+            row = db.execute("SELECT operation_id,root_document,owner,status,release_operation_id FROM runtime_artifact_closures "
+                "WHERE allocation_scope_id=? AND worker_origin=? AND status!='released' "
+                'ORDER BY operation_id LIMIT 1', (scope_id, origin)).fetchone()
+            if row is None:
+                return
+            release = row[4] or identity(['abort-chunk-incomplete-v1', scope_id, origin, row[0]])
+            db.execute("UPDATE runtime_artifact_closures SET status='releasing',release_operation_id=? "
+                       "WHERE operation_id=? AND status IN ('registering','complete','releasing')", (release, row[0]))
+        journal.release_artifact_closure(fence, ArtifactRef(**json.loads(row[1])),
+                                        owner=row[2], operation_id=release)
+
+
 def retire(journal, fence, scope_id, *, owner, transfer_operation_id, binding):
     identifier(scope_id)
     identifier(owner)
@@ -137,10 +160,12 @@ def retire(journal, fence, scope_id, *, owner, transfer_operation_id, binding):
         db.execute("UPDATE runtime_artifact_scope_producers SET status='retiring',transfer_operation_id=? "
                    'WHERE scope_id=? AND owner=?', (transfer_operation_id, scope_id, owner))
         db.execute('UPDATE runtime_artifact_scopes SET revision=revision+1 WHERE scope_id=?', (scope_id,))
+    if transfer_operation_id is None:
+        _release_exited_closures(journal, fence, scope_id, producer[1])
     with journal._connection() as db:
         own_root = db.execute('SELECT root_document FROM runtime_artifact_scope_roots WHERE scope_id=? AND owner=?',
                               (scope_id, owner)).fetchone()
-    if own_root is not None:
+    if own_root is not None and transfer_operation_id is not None:
         from demiflow.execution.contracts.recovery_contract import identity
         journal.release_artifact_closure(fence, ArtifactRef(**json.loads(own_root[0])), owner=owner,
             operation_id=identity(['retire-chunk-producer-root-v1', scope_id, owner, transfer_operation_id]), binding=binding)
