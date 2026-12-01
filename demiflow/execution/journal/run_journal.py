@@ -1764,6 +1764,12 @@ class RunJournal:
                         (root['action_id'], fence, work['boot_id'], work['work_id'], work['assignment_epoch'], unit['partition_id'])
                         or not actual.get('business_enabled')):
                     raise DataflowError('FENCED', 'Capture does not name the original active work and birth')
+            from demiflow.execution.journal.checkpoint_completed import completed_owner, check_completed_birth
+            for member in value['completed']:
+                completion = completed_owner(member['completion'], root=root, unit=unit, bounds=bounds)
+                if completion is not None:
+                    check_completed_birth(db, completion, action_id=root['action_id'], fence=fence,
+                                          digest=member['completion']['digest'])
             db.execute('INSERT INTO runtime_sources(action_id,document,checkpoint_cut_key) VALUES (?,?,?)',
                        (capture_key, raw, cut_key))
 
@@ -1791,7 +1797,15 @@ class RunJournal:
         if not any((member['allocation_id'], member['boot_id'], member['work_id'], member['assignment_epoch'],
                     member['allocation_scope_id']) == (allocation, boot, work, epoch, allocation_scope_id)
                    for member in capture['works']):
-            raise DataflowError('FENCED', 'Checkpoint capture cannot authorize a different work or scope')
+            from demiflow.execution.journal.checkpoint_completed import registered_completed, check_completed_birth
+            unit = next((unit for unit in root['logical_units'] if unit['unit_id'] == capture['unit_id']), None)
+            completed = (None if unit is None else registered_completed(capture, root=root, unit=unit,
+                bounds=bounds, binding=binding, allocation_scope_id=allocation_scope_id))
+            if completed is None:
+                raise DataflowError('FENCED', 'Checkpoint capture cannot authorize a different work or scope')
+            from demiflow.execution.contracts.dataflow_codec import wire_digest
+            check_completed_birth(db, completed, action_id=action_id, fence=fence,
+                                  digest=wire_digest(completed, 'WorkCompletion', bounds))
         return cut_key, json.dumps(binding[:4], separators=(',', ':')), closed
 
     def close_checkpoint_storage(self, fence, *, cut_key, bounds):

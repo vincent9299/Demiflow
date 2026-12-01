@@ -68,6 +68,8 @@ class SnapshotHandle:
     chunk_output: object = None
     chunk_retained: object = None
     chunk_progress: object = None
+    completed_material: object = None
+    completed_handles: tuple = ()
     completion_refs: dict = field(default_factory=dict, compare=False)
     completion_lock: object = field(default_factory=threading.Lock, compare=False)
     saved: dict = field(default_factory=dict, compare=False)  # Single saver-owned persistence progress.
@@ -110,7 +112,10 @@ class SnapshotHandle:
             raise DataflowError('DEADLINE_EXCEEDED', 'Original checkpoint capture save deadline')
 
     def close_roots(self):
-        for capture in (self.chunk_input, self.chunk_output, self.chunk_retained):
+        for child in self.completed_handles:
+            child.close_roots()
+            child.services.store.close()
+        for capture in (self.chunk_input, self.chunk_output, self.chunk_retained, self.completed_material):
             if capture is not None:
                 capture.close()
         for gap in self.gaps:
@@ -130,7 +135,19 @@ def capture_snapshot(runner, command, *, deadline):
     """Called only under the original business step lock; perform no writes."""
     captures = []
     try:
-        return _capture_snapshot(runner, command, deadline=deadline, captures=captures)
+        handle = _capture_snapshot(runner, command, deadline=deadline, captures=captures)
+        if handle.chunk_progress is not None:
+            from .chunk_completed_capture import attach_completed
+            try:
+                handle = attach_completed(runner.e, handle)
+                runner._frame_call(admit_workspace, handle.retained_bytes, runner.bounds)
+            except BaseException:
+                for child in handle.completed_handles:
+                    child.close_roots()
+                    child.services.store.close()
+                handle.services.store.close()
+                raise
+        return handle
     except BaseException:
         for capture in captures:
             capture.close()
@@ -453,6 +470,9 @@ def persist_snapshot(handle):
     registered capture/P purpose. It remains valid across logical work release.
     The caller sends checkpoint_saved only after collecting this call's result.
     """
+    if handle.completed_material is not None:
+        from .chunk_completed_capture import persist_completed
+        return persist_completed(handle)
     from demiflow.execution.kernels.image_pack import snapshot_kernel_images
     from demiflow.execution.sources.source_readers import persist_source_state
     from demiflow.execution.exchange.dataflow_channels import snapshot_channels
@@ -595,6 +615,8 @@ class CheckpointSaver:
             with scope:
                 try:
                     result = persist_snapshot(handle)
+                    if handle.completed_handles:
+                        result = (result, *(persist_snapshot(child) for child in handle.completed_handles))
                 except BaseException as failure:
                     # Clear every error stack before returning the temporary
                     # memory claim. A chained traceback can still own buffers

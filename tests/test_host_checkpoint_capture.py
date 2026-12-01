@@ -20,6 +20,8 @@ def host_case():
     endpoint._work_binding = work.work_id, command['assignment_epoch']
     endpoint._checkpoint_captures, endpoint._cuts = {}, {}
     endpoint._checkpoint_capture_sizes = {}
+    endpoint._checkpoint_capture_releases = {}
+    endpoint._last_checkpoint_bundle_release = frozenset()
     endpoint._last_checkpoint_release = None
     endpoint._last_completed_capture = None
     sent = []

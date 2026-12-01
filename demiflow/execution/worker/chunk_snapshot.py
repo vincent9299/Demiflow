@@ -302,7 +302,7 @@ def captured_progress(work, *, input_capture, output_capture, source_captures, r
     ranges = [item for source in source_captures for item in captured_chunk_progress(source)[1]]
     if retained_capture is not None:
         ranges.extend(source_range_identity(chunk, role='retained') for chunk in retained_capture.chunks)
-    return validate_progress(dict(work_identity=work_identity(work),
+    return validate_progress(dict(completed_digest=None, work_identity=work_identity(work),
         input_origins=[wire_digest(ref, type(ref).__name__, bounds) for ref in work.input_refs],
         read_position=None if input_capture is None else dict(
             member_index=input_capture.member, frame_position=input_capture.read_position),
@@ -320,7 +320,7 @@ def persist_chunk_state(handle):
     saved = handle.saved['source_states']
     def wire(value):
         return json.loads(encode_wire(value, type_name='WorkChunk', bounds=handle.services.bounds))
-    state = dict(work_identity=work_identity(handle.work), input_cursor=None, input_origins=[],
+    state = dict(completed_digest=None, work_identity=work_identity(handle.work), input_cursor=None, input_origins=[],
         processed_input=None, output=None,
         building_chunks=[wire(value[1]) for value in saved if value[1] is not None],
         ready_chunks=[wire(chunk) for value in saved for chunk in value[2]], retained_chunks=[])

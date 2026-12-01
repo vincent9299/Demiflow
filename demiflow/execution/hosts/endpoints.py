@@ -125,6 +125,8 @@ class _EndpointBase:
         self._cuts: dict[str, "CutRequest"] = {}
         self._checkpoint_captures = {}
         self._checkpoint_capture_sizes = {}
+        self._checkpoint_capture_releases = {}
+        self._last_checkpoint_bundle_release = frozenset()
         self._last_checkpoint_release = None
         self._last_completed_capture = None
         from .checkpoint_storage import StoragePauseRoute
@@ -672,17 +674,30 @@ class _EndpointBase:
                 (item.cut.cut_id, item.work_id, item.assignment_epoch) ==
                 (value.cut.cut_id, value.work_id, value.assignment_epoch)
                 for item in self._checkpoint_captures.values())
-            if not current and not previous:
+            from ..contracts.chunk_checkpoint import CUT_SCHEMA
+            from ..contracts.dataflow import WorkCompletion
+            from ..contracts.chunk_boundary import completed_identity
+            completed = value.cut.handoff_completions.get(value.work_id)
+            historical = False
+            if value.cut.schema == CUT_SCHEMA and type(completed) is WorkCompletion:
+                digest = completed_identity(value.cut.work_specs[value.work_id], completed, bounds=self._services.bounds)
+                last = self._last_released_work
+                historical = (last is not None and last[1] >= value.assignment_epoch and
+                    (last[1] != value.assignment_epoch or last == (value.work_id, value.assignment_epoch, digest)))
+            if not current and not previous and not historical:
                 raise DataflowError('FENCED', 'Capture has neither current work nor its original retained handle')
             if len(self._checkpoint_captures) >= self._services.bounds.max_pending_events:
                 raise DataflowError('CAPACITY_PENDING', 'Original capture routing window is full', retryable=True)
             # CutRequest and endpoint facts are retained as original values;
             # no second durable identity or authorization is created here.
-            size = len(document(command, self._services.bounds.max_control_bytes))
+            from ..contracts.checkpoint_control import checkpoint_bundle_members
+            members = checkpoint_bundle_members(value, bounds=self._services.bounds)
+            size = len(document(command, self._services.bounds.max_control_bytes)) + 128 * len(members)
             if sum(self._checkpoint_capture_sizes.values()) + size > self._services.bounds.max_control_bytes:
                 raise DataflowError('CAPACITY_PENDING', 'Capture routes exceed original control metadata allowance', retryable=True)
             self._checkpoint_captures[value.capture_id] = value
             self._checkpoint_capture_sizes[value.capture_id] = size
+            self._checkpoint_capture_releases[value.capture_id] = set()
         self.send_business(command)
         self.flush_business()
 
@@ -707,13 +722,16 @@ class _EndpointBase:
         decoded = decoders[event.kind](event, bounds=self._services.bounds)
         payload = event.payload
         identity = (payload['cut_id'], payload['capture_id'], event.work_id, event.assignment_epoch)
-        if event.kind == 'checkpoint_released' and identity == self._last_checkpoint_release:
+        if event.kind == 'checkpoint_released' and (identity == self._last_checkpoint_release
+                or identity in self._last_checkpoint_bundle_release):
             return
         if event.kind == 'checkpoint_completed' and (identity, decoded) == self._last_completed_capture:
             return
         capture = self._checkpoint_captures.get(payload['capture_id'])
-        if (capture is None or (capture.cut.cut_id, capture.capture_id, capture.work_id,
-                               capture.assignment_epoch) != identity):
+        from ..contracts.checkpoint_control import checkpoint_bundle_members
+        members = {} if capture is None else checkpoint_bundle_members(capture, bounds=self._services.bounds)
+        if (capture is None or (capture.cut.cut_id, capture.capture_id) != identity[:2]
+                or members.get(event.work_id) != event.assignment_epoch):
             raise DataflowError('FENCED', 'Checkpoint observation has no original capture route')
         if (event.kind in {'checkpoint_captured', 'checkpoint_saved', 'checkpoint_completed'} and capture.role != 'business'
                 or event.kind == 'checkpoint_gap_saved' and capture.role != 'material_only'):
@@ -725,9 +743,22 @@ class _EndpointBase:
             raise DataflowError('INVALID_CONTRACT', 'Capture retirement needs its original released event')
         self._check_event_identity(event)
         payload = event.payload
-        self._last_checkpoint_release = (payload['cut_id'], payload['capture_id'], event.work_id, event.assignment_epoch)
+        identity = (payload['cut_id'], payload['capture_id'], event.work_id, event.assignment_epoch)
+        if identity in self._last_checkpoint_bundle_release:
+            return
+        self._last_checkpoint_release = identity
+        capture = self._checkpoint_captures[payload['capture_id']]
+        from ..contracts.checkpoint_control import checkpoint_bundle_members
+        expected = checkpoint_bundle_members(capture, bounds=self._services.bounds)
+        released = self._checkpoint_capture_releases[payload['capture_id']]
+        released.add(event.work_id)
+        if released != expected.keys():
+            return  # Actual other member holders have not reported exit.
+        self._last_checkpoint_bundle_release = frozenset((payload['cut_id'], payload['capture_id'], key, epoch)
+                                                        for key, epoch in expected.items())
         self._checkpoint_captures.pop(payload['capture_id'], None)
         self._checkpoint_capture_sizes.pop(payload['capture_id'], None)
+        self._checkpoint_capture_releases.pop(payload['capture_id'], None)
 
     def acknowledge_completed_capture(self, event, *, completion_ref):
         """Retire unused capture routing after 13 authenticates natural completion."""

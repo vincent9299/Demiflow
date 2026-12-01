@@ -332,3 +332,29 @@ def validate_checkpoint_capture_owner(command, *, assignment, work, assignment_e
             assignment_epoch=assignment_epoch)
     if command.capture_id != expected:
         raise DataflowError('FENCED', 'Capture identity differs from the registered original purpose')
+
+
+def checkpoint_bundle_members(command, *, bounds):
+    """Closed original members for one physical/unit capture, not global rights."""
+    from .chunk_checkpoint import CUT_SCHEMA
+    from .dataflow import WorkCompletion
+    from .chunk_boundary import completed_identity
+    anchor = command.cut.work_specs[command.work_id]
+    owner = command.cut.work_assignments[command.work_id]
+    members = {command.work_id: command.assignment_epoch}
+    if command.cut.schema != CUT_SCHEMA:
+        return members
+    for key, completion in command.cut.handoff_completions.items():
+        work = command.cut.work_specs.get(key)
+        if (type(completion) is not WorkCompletion or work is None
+                or (work.stage_id, work.partition_id) != (anchor.stage_id, anchor.partition_id)
+                or (completion.allocation_id, completion.boot_id) != owner[:2]):
+            continue
+        completed_identity(work, completion, bounds=bounds)
+        if command.cut.work_assignments.get(key) != (completion.allocation_id,
+                completion.boot_id, completion.assignment_epoch):
+            raise DataflowError('FENCED', 'Capture bundle member differs from its original frozen owner')
+        members[key] = completion.assignment_epoch
+    if len(members) > bounds.max_pending_events:
+        raise DataflowError('BUDGET_EXCEEDED', 'Capture bundle exceeds its original membership bound')
+    return members

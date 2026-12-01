@@ -932,6 +932,9 @@ class DataflowWorkerExecutor:
             decode_checkpoint_capture_command, validate_checkpoint_capture_owner)
         command = decode_checkpoint_capture_command(value, bounds=self._instance_services.bounds)
         from dataclasses import replace
+        from demiflow.execution.contracts.chunk_checkpoint import CUT_SCHEMA
+        if command.cut.schema == CUT_SCHEMA and command.work_id in command.cut.handoff_completions:
+            return self._request_completed_material_capture(command)
         completed = None
         with self._work_condition:
             previous = self._checkpoint_completed
@@ -1033,15 +1036,11 @@ class DataflowWorkerExecutor:
             if self._checkpoint_saver is None:
                 self._checkpoint_saver = CheckpointSaver(self._wake_checkpoint)
             self._checkpoint_waiting = self._checkpoint_saved = False
-            event = self._event('checkpoint_captured', work_binding=handle.work_binding,
-                payload=dict(cut_id=command.cut.cut_id, capture_id=command.capture_id,
-                    boundary_digest=handle.boundary_digest,
-                    output_frontier=handle.output_frontier()))
             runner._cut_credit[command.cut.cut_id] = (runner._unconfirmed_rows, runner._unconfirmed_bytes)
             window = getattr(runner, '_checkpoint_window', None)
             if window is not None:
                 window.capture(command.cut.cut_id)
-        self._mailbox.send(event)
+        self._emit_checkpoint_captured_bundle(handle)
         self._checkpoint_submitted_generation = self._checkpoint_generation
         self._checkpoint_submitted_memory = self._checkpoint_memory_generation
         with self._work_condition:
@@ -1051,6 +1050,42 @@ class DataflowWorkerExecutor:
                 self._checkpoint_waiting = 'storage'
         runner.captured_progress()
         return True
+
+    def _emit_checkpoint_captured_bundle(self, handle):
+        for member in (handle, *handle.completed_handles):
+            self._mailbox.send(self._event('checkpoint_captured', work_binding=member.work_binding,
+                payload=dict(cut_id=member.command.cut.cut_id, capture_id=member.command.capture_id,
+                    boundary_digest=member.boundary_digest, output_frontier=member.output_frontier())))
+
+    def _request_completed_material_capture(self, command):
+        from dataclasses import replace
+        from .chunk_completed_capture import capture_completed, attach_completed
+        from .snapshot import CheckpointSaver
+        with self._work_condition:
+            if self._cancel_event.is_set() or self._closed or self._storage_pause is not None:
+                raise _dataflow_error('FENCED', 'Physical Worker stopped completed-material capture admission')
+            old = self._checkpoint_command
+            if old is not None:
+                if replace(command, deadline_ms=old[0].deadline_ms) != old[0]:
+                    raise _dataflow_error('CAPACITY_PENDING', 'Physical Worker already owns another capture')
+                return
+            deadline = time.monotonic() + command.deadline_ms / 1000
+            handle = capture_completed(self, command, deadline=deadline)
+            try:
+                handle = attach_completed(self, handle)
+                self._frame_workspace.hold_capture(command.capture_id, handle.retained_bytes)
+            except BaseException:
+                handle.close_roots()
+                handle.services.store.close()
+                raise
+            self._checkpoint_command = command, deadline
+            self._checkpoint_handle = handle
+            self._checkpoint_retained_bytes = handle.retained_bytes
+            self._checkpoint_waiting = self._checkpoint_saved = False
+            if self._checkpoint_saver is None:
+                self._checkpoint_saver = CheckpointSaver(self._wake_checkpoint)
+            self._emit_checkpoint_captured_bundle(handle)
+            self._checkpoint_saver.submit(handle)
 
     def _receive_checkpoint_frontier(self, value):
         from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_frontier_command
@@ -1139,7 +1174,8 @@ class DataflowWorkerExecutor:
             self._checkpoint_retained_bytes = 0
             self._checkpoint_waiting = self._checkpoint_saved = False
             self._work_condition.notify_all()
-        self._emit_checkpoint_released(handle.command, handle.work)
+        for member in (handle, *handle.completed_handles):
+            self._emit_checkpoint_released(member.command, member.work)
 
     def _pump_checkpoint(self):
         saver = self._checkpoint_saver
@@ -1155,15 +1191,18 @@ class DataflowWorkerExecutor:
                     raise error
             else:
                 from demiflow.execution.contracts.dataflow_codec import encode_wire
-                raw = encode_wire(contribution, type_name='CutContribution', bounds=handle.services.bounds)
-                # The save call has returned through its writer finally blocks.
-                # This pump, not Future cancellation or thread residency, owns
-                # the checkpoint_saved event for that real call completion.
-                self._snapshot_contributions[handle.command.cut.cut_id] = contribution
+                members = (handle, *handle.completed_handles)
+                contributions = contribution if type(contribution) is tuple else (contribution,)
+                if len(contributions) != len(members):
+                    raise _dataflow_error('FENCED', 'Original saver changed its fixed unit membership')
+                # All writes have actually returned through their finally blocks.
+                self._snapshot_contributions[handle.command.cut.cut_id] = contributions[0]
                 self._checkpoint_saved = True
-                self._mailbox.send(self._event('checkpoint_saved', work_binding=handle.work_binding,
-                    payload=dict(cut_id=handle.command.cut.cut_id, capture_id=handle.command.capture_id,
-                        boundary_digest=handle.boundary_digest, contribution_wire=raw.decode())))
+                for member, value in zip(members, contributions):
+                    raw = encode_wire(value, type_name='CutContribution', bounds=member.services.bounds)
+                    self._mailbox.send(self._event('checkpoint_saved', work_binding=member.work_binding,
+                        payload=dict(cut_id=member.command.cut.cut_id, capture_id=member.command.capture_id,
+                            boundary_digest=member.boundary_digest, contribution_wire=raw.decode())))
                 self._checkpoint_waiting = False
             with self._work_condition:
                 self._work_condition.notify_all()
@@ -1454,6 +1493,10 @@ class DataflowWorkerExecutor:
                     if self._checkpoint_receipt_prefix not in (None, command['next_prefix']):
                         raise _dataflow_error('FENCED', 'Repeated receipt changed its confirmed prefix')
                     self._checkpoint_receipt_prefix = command['next_prefix']
+                    if handle.completed_material is not None:
+                        self._snapshot_contributions.pop(handle.command.cut.cut_id, None)
+                        self._request_checkpoint_release(handle.command.cut.cut_id, command['commit_id'])
+                        return
                 elif released is not None and command['capture_id'] == released[0].capture_id:
                     old, work, commit, prefix = released
                     if (command.get('cut_id'), command.get('work_id'), command.get('assignment_epoch'),

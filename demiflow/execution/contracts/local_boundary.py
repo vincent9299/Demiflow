@@ -835,6 +835,10 @@ def _boundary(value, budget):
         ordinary = {key: item for key, item in value.items() if key != 'chunk_state'}
         ordinary['schema'] = LOCAL_BOUNDARY_SCHEMA_V2
         parsed = _boundary(ordinary, budget)
+        if chunk_state['completed_digest'] is not None and (any(parsed[key] for key in
+                ('inputs', 'outputs', 'pending_inputs', 'gaps', 'state_ids'))
+                or any(parsed['prefix'].values())):
+            _fail('completed material cannot fabricate active state or input/output progress')
         return {**parsed, 'schema': LOCAL_BOUNDARY_SCHEMA_V3, 'chunk_state': chunk_state}
     versioned = value.get('schema') == LOCAL_BOUNDARY_SCHEMA_V2
     _fields(value, _BOUNDARY_KEYS | ({'prefix'} if versioned else set()))

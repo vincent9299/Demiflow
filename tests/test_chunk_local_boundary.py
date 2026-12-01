@@ -21,7 +21,7 @@ def wire(value):
 
 def state():
     value = work()
-    return dict(work_identity=work_identity(value), input_origins=[wire_digest(ref, type(ref).__name__, BOUNDS) for ref in value.input_refs], input_cursor=dict(schema=INPUT_SCHEMA,
+    return dict(completed_digest=None, work_identity=work_identity(value), input_origins=[wire_digest(ref, type(ref).__name__, BOUNDS) for ref in value.input_refs], input_cursor=dict(schema=INPUT_SCHEMA,
         work_id=value.work_id, input_refs=[asdict(ref) for ref in value.input_refs],
         member_index=0, frame_position=2), processed_input=dict(member_index=0, frame_position=1),
         output=None, building_chunks=[], ready_chunks=[], retained_chunks=[])

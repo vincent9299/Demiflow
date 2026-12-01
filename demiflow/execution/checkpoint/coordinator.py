@@ -724,7 +724,8 @@ class DataflowCheckpointCoordinator:
                     raise DataflowError('FENCED', 'Saved contribution lacks its original captured frontier')
                 boundary, digest = read_saved_boundary(contribution,
                     work=capture.request.work_specs[contribution.work_id], graph=self._boundary_graph(),
-                    physical=self._physical, store=self._store, bounds=self._physical.bounds)
+                    physical=self._physical, store=self._store, bounds=self._physical.bounds,
+                    completion=capture.request.handoff_completions.get(contribution.work_id))
                 if digest != captured.payload['boundary_digest'] or digest != event.payload['boundary_digest']:
                     raise DataflowError('CORRUPT_ARTIFACT', 'Saved state bytes differ from the fixed capture digest')
                 document({**{key: thaw_json(value) for key, value in pending.local_boundaries.items()},
@@ -735,7 +736,13 @@ class DataflowCheckpointCoordinator:
                 pending.local_boundaries[contribution.work_id] = boundary
                 pending.boundary_digests[contribution.work_id] = digest
             self._contribute(contribution)
-            pending.saved_captures[capture_id] = (contribution,)
+            previous = {item.work_id: item for item in pending.saved_captures.get(capture_id, ())}
+            if contribution.work_id in previous and previous[contribution.work_id] != contribution:
+                raise DataflowError('FENCED', 'Original saver member changed its completed contribution')
+            previous[contribution.work_id] = contribution
+            if not previous.keys() <= capture.work_ids:
+                raise DataflowError('FENCED', 'Original saver exceeded its registered unit membership')
+            pending.saved_captures[capture_id] = tuple(previous[key] for key in sorted(previous))
 
     def _prove_local_candidate(self, pending):
         from demiflow.execution.exchange.boundary_proof import prove_local_boundaries

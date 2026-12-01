@@ -10,7 +10,7 @@ from .dataflow_errors import DataflowError
 SCHEMA = 'demiflow.local_boundary.v3'
 MEDIA = 'application/x-demiflow-local-boundary-v3'
 INPUT_SCHEMA = 'demiflow.chunk-input-cursor.v1'
-_FIELDS = {'work_identity', 'input_cursor', 'input_origins', 'processed_input', 'output',
+_FIELDS = {'completed_digest', 'work_identity', 'input_cursor', 'input_origins', 'processed_input', 'output',
            'building_chunks', 'ready_chunks', 'retained_chunks'}
 
 
@@ -78,7 +78,12 @@ def parse(value, budget, *, work_id):
     work = _work_identity(value['work_identity'], budget, work_id)
     cursor, processed = value['input_cursor'], value['processed_input']
     origins = [_digest(item) for item in budget.items(value['input_origins'])]
-    if work['chunk'] is None:
+    completed = value['completed_digest']
+    if completed is not None:
+        _digest(completed)
+        if work['chunk'] is None or cursor is not None or processed is not None or origins:
+            _fail('completed material cannot claim active input progress')
+    elif work['chunk'] is None:
         if cursor is not None or processed is not None or origins:
             _fail('a whole source cannot claim a chunk input cursor')
     else:
@@ -161,14 +166,19 @@ def validate_progress(value, *, bounds):
     from .local_boundary import _Budget, _fields, _digest, _uint, _cursor
     budget = _Budget(bounds)
     value = budget.copy(value)
-    _fields(value, {'work_identity', 'read_position', 'processed_position', 'input_origins',
+    _fields(value, {'completed_digest', 'work_identity', 'read_position', 'processed_position', 'input_origins',
                     'output_rows', 'source_ranges'})
     work = _work_identity(value['work_identity'], budget, value['work_identity']['work_id'])
     origins = [_digest(item) for item in budget.items(value['input_origins'])]
-    if len(origins) != work['input_count']:
+    completed = value['completed_digest']
+    if len(origins) != (0 if completed is not None else work['input_count']):
         _fail('logical original input membership differs')
     read, processed = value['read_position'], value['processed_position']
-    if work['chunk'] is None:
+    if completed is not None:
+        _digest(completed)
+        if work['chunk'] is None or read is not None or processed is not None:
+            _fail('completed material cannot claim active input progress')
+    elif work['chunk'] is None:
         if read is not None or processed is not None:
             _fail('whole source cannot invent chunk input progress')
     else:
@@ -226,7 +236,23 @@ def saved_progress(state, *, bounds):
               for role, field in (('building', 'building_chunks'), ('ready', 'ready_chunks'),
                                   ('retained', 'retained_chunks')) for value in state[field]]
     read = state['input_cursor']
-    return validate_progress(dict(work_identity=state['work_identity'],
+    return validate_progress(dict(completed_digest=state['completed_digest'], work_identity=state['work_identity'],
         read_position=None if read is None else {key: read[key] for key in ('member_index', 'frame_position')},
         processed_position=state['processed_input'], input_origins=state['input_origins'],
         output_rows=None if state['output'] is None else state['output']['rows'], source_ranges=ranges), bounds=bounds)
+
+
+def completed_identity(work, completion, *, bounds):
+    """Verify original typed completion coordinates before binding its digest.
+
+    13/15 separately authenticate current attempt/birth and capture membership.
+    This closed value query grants no execution or storage permission.
+    """
+    from .dataflow import WorkCompletion
+    from .dataflow_codec import wire_digest
+    if (type(completion) is not WorkCompletion or work.chunk is None or completion.chunk != work.chunk
+            or (completion.work_id, completion.stage_id, completion.partition_id) !=
+               (work.work_id, work.stage_id, work.partition_id)
+            or completion.sources or completion.operator_states or completion.effects):
+        _fail('completed material differs from its original independent work')
+    return wire_digest(completion, 'WorkCompletion', bounds)
