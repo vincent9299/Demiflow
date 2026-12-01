@@ -90,6 +90,7 @@ def _restore_domains(ex, image):
                                     (last.split_ordinal, last.chunk_ordinal + 1))
         else:
             state['next_source'] = frontier.released_position
+        _retire_confirmed_durable(ex, domain)
 
 
 def _hold(ex, value, *, copies=1):
@@ -322,6 +323,7 @@ def advance(ex, domain_id):
     if ex._cut is not None or ex._checkpoint_requested or ex._stopping:
         return
     _retire_confirmed_memory(ex, domain_id)
+    _retire_confirmed_durable(ex, domain_id)
     for position, entry in sorted(tuple(state['ready'].items())):
         if not entry['source_accepted']:
             _source_accept(ex, entry)
@@ -404,6 +406,16 @@ def next_phase(ex):
     for domain in ex._physical.chunk_policies:
         state = ex._chunk_domains[domain]
         if not state['ready']:
+            if state['retained']:
+                # A cold consumed window may still await actual object GC.
+                # Its parked source must not reopen that full/obsolete input.
+                return next(index for index, members in enumerate(residency.partition_groups)
+                    if any(stage.stage_id == state['stages'][-1] and set(stage.partitions) & set(members)
+                           for stage in ex._physical.stages))
+            if not state['source_closed'] and not state['completed']:
+                return next(index for index, members in enumerate(residency.partition_groups)
+                    if any(stage.stage_id == state['stages'][0] and set(stage.partitions) & set(members)
+                           for stage in ex._physical.stages))
             continue
         _, entry = min(state['ready'].items())
         work = entry['work']
@@ -420,6 +432,93 @@ def next_phase(ex):
             return None  # Finish filling the original bounded source admission.
         return target
     return None
+
+
+def restored_source_frontier(ex, domain):
+    """Project the same ACK with only its original durably settled prefix."""
+    from dataclasses import replace
+    frontier = ex._restore_image.chunk_frontiers[domain]
+    state = ex._chunk_domains[domain]
+    if state['released_position'] == frontier.released_position:
+        return frontier
+    if (state['released_position'] < frontier.released_position
+            or state['released_position'] > (frontier.next_split_ordinal, frontier.next_chunk_ordinal)):
+        raise DataflowError('FENCED', 'Source settlement crosses its original ACKed consumed prefix')
+    completed = ex._checkpoint.confirmed_chunk_completions(ex._restore_image)
+    retained = {key: ref for key, ref in frontier.retained_deliveries.items()
+        if (completed[key].chunk.split_ordinal, completed[key].chunk.chunk_ordinal) >= state['released_position']}
+    return replace(frontier, released_position=state['released_position'], retained_deliveries=retained)
+
+
+def _retire_confirmed_durable(ex, domain_id):
+    """Drop temporary holds after ACK; only 15's actual settled facts return W."""
+    policy, image = ex._physical.chunk_policies[domain_id], ex._restore_image
+    if (policy.handoff_mode != 'durable_incremental' or image is None
+            or image.schema != 'demiflow.dataflow_recovery_image.v6'
+            or not any(output.domain_id == domain_id for output in image.drained_outputs)
+            or not image.evidence_refs):
+        return
+    state, frontier = ex._chunk_domains[domain_id], image.chunk_frontiers[domain_id]
+    through = frontier.next_split_ordinal, frontier.next_chunk_ordinal
+    if through > state['next_delivery']:
+        raise DataflowError('FENCED', 'Durable settlement exceeds actual consumed delivery')
+    wanted = {}
+    for position, entry in sorted(state['retained'].items()):
+        if not frontier.released_position <= position < through:
+            continue
+        if entry['completion'].work_id not in frontier.retained_deliveries:
+            raise DataflowError('FENCED', 'Durable settlement lost its original ACKed terminal member')
+        ex._exchange.release_chunk_material(domain_id=domain_id, position=position)
+        if not ex._exchange.can_cut(domain_id=domain_id, position=position):
+            return
+        members = [key for key, work in ex._works.items() if work.chunk is not None
+            and (work.chunk.domain_id, work.chunk.split_ordinal, work.chunk.chunk_ordinal) == (domain_id, *position)]
+        for key in members:
+            item = ex._pending_completions.get(key)
+            if item is None:
+                continue  # Original cold ACK has no current producer custody.
+            if not item['released'] or image.cut.handoff_completions.get(key) != item['ref']:
+                return
+            item['committed'] = True
+            ex._release_completed_hold(item)
+        ref, owner = entry['source_ref'], entry['source_hold']
+        if type(ref) is ArtifactRef and not entry.get('source_hold_released', False):
+            reply = _scope_store(ex, entry['chunk']).release_closure(ref, owner=owner)
+            if reply.present is not None or reply.charged_bytes:
+                raise DataflowError('UNKNOWN_EFFECT', 'Original durable source hold release is incomplete')
+            entry['source_hold_released'] = True
+        scope = compute_chunk_allocation_scope_id(ex._run_id(), ex._action.action_id, domain_id, *position)
+        wanted[scope] = (position, members)
+    if not wanted:
+        return
+    from demiflow.execution.storage.gc import collect_retired_chunks
+    result = collect_retired_chunks(ex._action, bounds=ex._bounds)
+    settled = state.setdefault('settled_scopes', set())
+    settled.intersection_update(wanted)
+    settled.update(scope for scope in result['settled_scopes'] if scope in wanted)
+    while state['released_position'] < through:
+        position = state['released_position']
+        scope = compute_chunk_allocation_scope_id(ex._run_id(), ex._action.action_id, domain_id, *position)
+        if scope not in settled:
+            return
+        entry = state['retained'][position]
+        _, members = wanted[scope]
+        ex._scheduler.complete_phase(commit_id=image.commit_id, completed_work_ids=members)
+        for key in members:
+            ex._works.pop(key)
+            ex._pending_completions.pop(key, None)
+            ex._phase_work_assignments.pop(key, None)
+            ex._work_restore_refs.pop(key, None)
+            ex._started_works.discard(key)
+            from demiflow.execution.contracts.chunk_checkpoint import participant
+            ex._contributions.pop(participant(image.cut.work_specs[key]), None)
+        state['retained'].pop(position)
+        settled.remove(scope)
+        if state['last_ready'] is not None and state['last_ready']['position'] == position:
+            state['last_ready'] = None
+        chunk = entry['chunk']
+        state['released_position'] = ((chunk.split_ordinal + 1, 0) if chunk.last_in_split
+                                      else (chunk.split_ordinal, chunk.chunk_ordinal + 1))
 
 
 def _retire_confirmed_memory(ex, domain_id):

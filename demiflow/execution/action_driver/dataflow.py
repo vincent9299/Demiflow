@@ -603,7 +603,8 @@ class DataflowExecution:
                                 if set(work.source_split_ids) <= set(policy.source_split_ids)]
                     if len(policies) != 1:
                         raise DataflowError('FENCED', 'Source restore lacks one original domain')
-                    frontier = image.chunk_frontiers[policies[0].domain_id]
+                    from .chunk_domains import restored_source_frontier
+                    frontier = restored_source_frontier(self, policies[0].domain_id)
                 raw = encode_chunk_restore(contribution, frontier, work=work, bounds=self._bounds)
                 restore_ref = self._store.put(iter((raw,)), max_bytes=self._bounds.max_control_bytes, media_type=MEDIA)
             elif contribution is not None:
