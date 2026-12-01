@@ -488,9 +488,6 @@
    "parent": [
     "planning/dataflow_training.py"
    ],
-   "partition_id": [
-    "execution/outputs/sinks.py"
-   ],
    "payload_columns": [
     "execution/sources/source_readers.py"
    ],
@@ -534,6 +531,9 @@
    ],
    "reference_kind": [
     "execution/outputs/write_projection.py"
+   ],
+   "request_budgets": [
+    "execution/operator_bindings/request_budgets.py"
    ],
    "request_policy_ref": [
     "execution/contracts/request_shares.py",
@@ -604,7 +604,6 @@
     "execution/action_driver/dataflow.py",
     "execution/checkpoint/coordinator.py",
     "execution/outputs/checkpoint_evidence.py",
-    "execution/outputs/sinks.py",
     "execution/worker/dataflow_graph_runner.py",
     "execution/worker/snapshot.py",
     "planning/dataflow_training.py"
