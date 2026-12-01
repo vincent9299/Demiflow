@@ -375,6 +375,10 @@ def _run_case(fx,case,index,source):
     outcome={'name':case.name,'apis':case.apis,'kind':case.kind,'variants':case.variants,'run_directory':str(root/'run')}
     observed=None
     limits={'timeout_s':120,'max_input_rows':1000,'max_output_rows':4000,'checkpoint_rows':64}
+    if case.name in {'document-publication','document-fixed-publication'}:
+        # Same 256 MiB run budget; the actual finite content is explicitly
+        # declared rather than charging the unrelated global 16 MiB row bound.
+        limits.update(max_row_bytes=8192,max_batch_bytes=65536)
     if case.name == 'object-image':
         # The image actor reserves 256 MiB plus bounded input/output workspace.
         limits['memory_bytes']=1024**3
@@ -663,9 +667,10 @@ def _integration_cases(source):
         cases.append(Case(name,tuple(apis.split(',')),group,run,self_managed=managed))
     def neg(name,api,group,run,match):
         cases.append(Case(name,(api,),group,run,(ValueError,TypeError,DataflowError,RecoveryContractError),match,False,'negative'))
-    pos('document-register','Dataset.register_documents','documents',_register_document)
-    pos('document-register-batch','Dataset.register_documents','documents',_register_document_batch)
-    neg('register-invalid-library','Dataset.register_documents','documents',lambda r:_ds().register_documents(request='r',output='out',library=None),'DocumentLibrary')
+    pos('document-publication','Dataset.write,Dataset.map','documents',_register_document)
+    neg('document-default-wide-window','Dataset.write','documents',_register_document,'RESOURCE_INFEASIBLE')
+    pos('document-fixed-publication','Dataset.write,Dataset.map','documents',_register_document_batch)
+    neg('document-fixed-default-wide-window','Dataset.write','documents',_register_document_batch,'RESOURCE_INFEASIBLE')
     pos('document-read','Dataset.map','documents',_read_documents)
     neg('read-invalid-context','Dataset.map','documents',lambda r:_ds().map(ReadDocuments(request='r',output='out',context=None)),'PromptContext')
     pos('document-embeddings','Dataset.map_embeddings','documents',_document_embeddings)
@@ -699,7 +704,8 @@ def _register_document(root):
     request={'format':'text','text':'中文正文。\n\nSecond paragraph.',
         'source':{'url':'https://fixture.invalid/a','final_url':'https://fixture.invalid/a','title':'Owned','retrieved_at':''}}
     library=DocumentLibrary(index_path=root/'index.sqlite',object_directory=root/'objects')
-    out=data.from_items([{'request':request}]).register_documents(request='request',output='registration',library=library).take_all(max_rows=1_000_000, max_bytes=1024**3)
+    from _document_write_fixtures import document_rows
+    out=document_rows(data.from_items([{'request':request}]),library,output='registration').take_all(max_rows=1_000_000,max_bytes=1024**3)
     ref=out[0]['registration']['document_ref']
     assert out[0]['registration']['status']=='ok'
     assert library.lookup('https://fixture.invalid/a',max_bytes=1024,max_document_bytes=4096)['document_ref']==ref
@@ -822,8 +828,8 @@ def _register_document_batch(root):
     from demiflow.collect.document_library import DocumentLibrary
     from test_runtime_v3_document_batch import rows
     library=DocumentLibrary(index_path=root/'index.sqlite',object_directory=root/'objects')
-    output=data.from_items(rows()).register_documents(request='request',output='registration',
-        library=library,batch_size=2,concurrency=1,prepare_workers=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
+    from _document_write_fixtures import document_rows
+    output=document_rows(data.from_items(rows()),library,output='registration',batch_rows=2).take_all(max_rows=1_000_000,max_bytes=1024**3)
     assert len(output)==2 and all(r['registration']['status']=='ok' for r in output)
     for i,row in enumerate(output):
         assert library.lookup('https://fixture.invalid/'+str(i),max_bytes=1024,max_document_bytes=4096)['document_ref']==row['registration']['document_ref']

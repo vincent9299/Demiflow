@@ -132,8 +132,6 @@ _RECORDS = (
     _kind("RandomizeBlockOrderOp", TYPED, ("ordering", "keeps_layout", "global_ordering", "finite_complete"), (_COMPILE, _ORDER, ("main",)), ("none", "pure", "cpu", False)),
     _kind("VectorSearchOp", TYPED, ("model", "instance"), (_COMPILE, _UNARY, ("main",)), ("adapter", "journaled", "io", False)),
     _kind("SearchWebOp", TYPED, ("model", "instance"), (_COMPILE, _UNARY, ("main",)), ("adapter", "journaled", "remote_api", False)),
-    _kind("RegisterDocumentsOp", TYPED, ("model", "instance"), (_COMPILE, _UNARY, ("main",)), ("adapter", "journaled", "io", False)),
-    _kind("RegisterDocumentsBatchOp", TYPED, ("batch", "model", "instance", "batch_instance", "keeps_layout"), (_COMPILE, _BATCH, ("main",)), ("adapter", "journaled", "io", False)),
     _kind("AggregateOp", TYPED, ("aggregate", "finite_complete", "global_ordering"),
           ("demiflow.planning.dataflow_compile:compile_aggregate",
            "demiflow.execution.kernels.aggregate:finish_aggregate", ("main",)),
@@ -152,14 +150,11 @@ _RECORDS = (
     _kind("map_search_web", NATIVE, (), (_COMPILE, _UNARY, ("main",)), ("adapter", "journaled", "remote_api", False)),
     _kind("deduplicate", NATIVE, (), (_COMPILE, _UNARY, ("main",)), ("adapter", "journaled", "cpu", False)),
     _kind("group_batches", NATIVE, (), (_COMPILE, _BATCH, ("main",)), ("auto_json", "pure", "cpu", False)),
-    _kind("register_documents", NATIVE, (), (_COMPILE, _UNARY, ("main",)), ("adapter", "journaled", "io", False)),
-    _kind("register_documents_batch", NATIVE, (), (_COMPILE, _BATCH, ("main",)), ("adapter", "journaled", "io", False)),
     # -- kernel kinds that are not registered operators --------------------------
     # 'fetch' and 'document' are produced only by direct callers of the model
     # factory. The relational kinds are registered as sources and 'aggregate' as
     # a terminal; here they carry their kernel family.
     _kind("fetch", None, ("model", "instance"), None, None),
-    _kind("document", None, ("model", "instance"), None, None),
     _kind("join", None, ("relational",), None, None),
     _kind("exclude_keys", None, ("relational",), None, None),
     _kind("reduce", None, ("relational",), None, None),

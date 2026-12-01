@@ -80,19 +80,21 @@ def test_domain_rows_share_mapping_contract_without_starting_resources(tmp_path)
 
 
 def test_group_and_document_batch_use_common_format_without_opening_library(tmp_path):
+    from demiflow.collect import DocumentLibraryTarget
     from demiflow.collect.document_library import DocumentLibrary
-    from demiflow.data.plan import StreamGroupBatchesOp, RegisterDocumentsBatchOp
+    from demiflow.data.plan import StreamGroupBatchesOp, WriteOp
     from demiflow.execution.seal.plan_facts import operation_facts
+    from demiflow.execution.compiler_support.dataflow_native import graph_write_configuration
     source = data.from_items([{'key': 'a', 'request': {'text': 'one'}}])
     library = DocumentLibrary(index_path=tmp_path / 'index.sqlite', object_directory=tmp_path / 'objects')
-    plans = [source.group_batches('key', max_rows=3, flush_interval=.1),
-             source.register_documents(request='request', output='document', library=library, batch_size=3)]
-    assert [type(ds._plan.operations[-1]) for ds in plans] == [StreamGroupBatchesOp, RegisterDocumentsBatchOp]
-    for ds in plans:
-        operation = ds._plan.operations[-1]
-        assert isinstance(operation, MapBatchesOp) and operation.batch_size == 3
-        assert operation.batch_format == 'rows' and operation.batch_semantics == 'batch_dependent'
-        assert operation_facts(operation)['kind'] == 'map_batches'
+    group = source.group_batches('key', max_rows=3, flush_interval=.1)._plan.operations[-1]
+    assert type(group) is StreamGroupBatchesOp and isinstance(group, MapBatchesOp)
+    assert group.batch_size == 3 and group.batch_format == 'rows' and group.batch_semantics == 'batch_dependent'
+    assert operation_facts(group)['kind'] == 'map_batches'
+    written = source.write(DocumentLibraryTarget(library, 'request', batch_rows=3),
+                           mode='write', commit_scope='batch')._plan.operations[-1]
+    assert type(written) is WriteOp
+    assert graph_write_configuration(written)['fixed_input_batch_rows'] == 3
     assert not (tmp_path / 'index.sqlite').exists() and not (tmp_path / 'objects').exists()
 
 

@@ -435,7 +435,7 @@ def _effect(spec, operation, ordinary_fetch, verified_read=False):
         return spec.effect
     original_kind = type(operation).__name__
     if spec.kind == 'WriteOp' or original_kind in {
-            'DeduplicateOp', 'RegisterDocumentsOp', 'RegisterDocumentsBatchOp'}:
+            'DeduplicateOp'}:
         return 'committing'
     if spec.kind in {'prompt', 'embedding'} or original_kind in {
             'SearchWebOp', 'VectorSearchOp'}:

@@ -1,7 +1,8 @@
 """Configurable successful-document index, separate from execution journals.
 
-Dataset.fetch 后的独立文档处理 and Dataset.register_documents own the public entry
-points. This resource contains no source credibility or consumer field policy.
+Ordinary map callbacks prepare document values; DocumentLibraryTarget publishes
+through the common WriteOp. This resource owns only document validation and its
+business index, with no worker, checkpoint or execution journal.
 """
 from __future__ import annotations
 
@@ -337,106 +338,3 @@ class DocumentLibrary:
                 ((url,item['target'],encoded) for url in item['urls']))
             saved=db.execute('SELECT receipt FROM redirects WHERE url=?',(receipt['url'],)).fetchone()
         return json.loads(saved[0])
-
-
-class RegisterDocuments:
-    """Native Dataset actor; one existing document per input row."""
-    def __init__(self, request, output, library, when, max_bytes, max_document_bytes):
-        self.request, self.output, self.library, self.when = request, output, library, when
-        self.max_bytes, self.max_document_bytes = max_bytes, max_document_bytes
-
-    async def __call__(self, row):
-        if self.when is not None and not self.when(row):
-            return row
-        # Publication is one bounded synchronous operation. Drain it on cancel,
-        # so no detached worker can publish after the Dataset action has closed.
-        task = asyncio.create_task(asyncio.to_thread(self.library.register, row[self.request],
-            max_bytes=self.max_bytes, max_document_bytes=self.max_document_bytes))
-        try:
-            result = await asyncio.shield(task)
-        except asyncio.CancelledError:
-            await task
-            raise
-        except DocumentError as exc:
-            result = {'status':'invalid_document', 'reason':str(exc), 'attempts':[]}
-        return {**row, self.output:result}
-
-
-def _prepare_import(library,request,max_bytes,max_document_bytes):
-    try:return library.prepare(request,max_bytes=max_bytes,max_document_bytes=max_document_bytes)
-    except DocumentError as exc:
-        return {'kind':'failure','receipt':{'status':'invalid_document','reason':str(exc),'attempts':[]}}
-
-
-class BatchRegisterDocuments(RegisterDocuments):
-    """Bounded source preparation in workers, then a short atomic index commit."""
-    def __init__(self,*args,prepare_workers=4,index_cache_mb=64,publish_pause_s=0.,**kwargs):
-        super().__init__(*args,**kwargs)
-        self.prepare_workers=prepare_workers;self.pool=None;self.publish_lock=None
-        self.publisher_pool=None;self.index_connection=None
-        self.index_cache_mb=index_cache_mb
-        self.publish_pause_s=publish_pause_s
-
-    def _publish(self,prepared):
-        # Only the dedicated publisher thread touches this connection. Reusing
-        # its bounded page cache avoids rereading index pages for every batch;
-        # every publish still commits its own FULL-synchronous transaction.
-        if self.index_connection is None:
-            self.index_connection=self.library._db()
-            self.index_connection.execute(f'PRAGMA cache_size=-{self.index_cache_mb*1024}')
-        return self.library.publish(prepared,_connection=self.index_connection)
-
-    def _close_index(self):
-        if self.index_connection is not None:
-            self.index_connection.close();self.index_connection=None
-
-    async def aclose(self):
-        if self.pool is not None:
-            await asyncio.to_thread(self.pool.shutdown,wait=True,cancel_futures=True)
-            self.pool=None
-        if self.publisher_pool is not None:
-            await asyncio.get_running_loop().run_in_executor(self.publisher_pool,self._close_index)
-            await asyncio.to_thread(self.publisher_pool.shutdown,wait=True,cancel_futures=True)
-            self.publisher_pool=None
-        self.publish_lock=None
-
-    async def __call__(self,rows):
-        selected=[(i,row) for i,row in enumerate(rows) if self.when is None or self.when(row)]
-        if not selected:return rows
-        if self.pool is None and any(not isinstance(row[self.request],dict) or row[self.request].get('format')!='redirect' for _,row in selected):
-            from concurrent.futures import ProcessPoolExecutor
-            import multiprocessing
-            self.pool=ProcessPoolExecutor(max_workers=self.prepare_workers,
-                                          mp_context=multiprocessing.get_context('spawn'))
-        loop=asyncio.get_running_loop()
-        async def prepare(row):
-            request=row[self.request]
-            if isinstance(request,dict) and request.get('format')=='redirect':
-                return _prepare_import(self.library,request,self.max_bytes,self.max_document_bytes)
-            return await loop.run_in_executor(self.pool,_prepare_import,self.library,request,
-                                             self.max_bytes,self.max_document_bytes)
-        futures=[prepare(row) for _,row in selected]
-        pending=asyncio.gather(*futures)
-        try:prepared=await asyncio.shield(pending)
-        except asyncio.CancelledError:
-            await pending
-            raise
-        # Preparation stays concurrent; one actor admits one SQLite publisher
-        # at a time. Competing worker threads only lengthen lock holds/waits on
-        # the single-writer index and can starve unrelated shared consumers.
-        if self.publish_lock is None:self.publish_lock=asyncio.Lock()
-        async with self.publish_lock:
-            if self.publisher_pool is None:
-                from concurrent.futures import ThreadPoolExecutor
-                self.publisher_pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='document-index')
-            task=loop.run_in_executor(self.publisher_pool,self._publish,prepared)
-            try:receipts=await asyncio.shield(task)
-            except asyncio.CancelledError:
-                await task
-                raise
-            # The transaction has committed. Keep our actor's next publisher
-            # queued while other processes can acquire SQLite's writer lock.
-            if self.publish_pause_s:await asyncio.sleep(self.publish_pause_s)
-        output=list(rows)
-        for (i,row),receipt in zip(selected,receipts):output[i]={**row,self.output:receipt}
-        return output

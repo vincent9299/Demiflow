@@ -536,49 +536,6 @@ class Dataset:
                         concurrency_group=concurrency_group)
 
 
-    def register_documents(self, *, request, output, library, max_bytes=2*1024*1024,
-                           max_document_bytes=8*1024*1024, concurrency=4, queue_depth=None,
-                           when=None, label='register_documents', batch_size=1, prepare_workers=4, index_cache_mb=64,
-                           publish_pause_s=0.):
-        """Register local source documents or exact redirects, without source HTTP.
-
-        Each row supplies document_ref, format='wikitext_sections' with source
-        and sections, or format='redirect' with url/target_url. Exact aliases,
-        source_id and revision are optional. Verify/copy objects before indexing.
-        batch_size>1 prepares sources in prepare_workers processes and publishes
-        each batch in one transaction. Output is a technical receipt, not a
-        credibility decision. concurrency controls batches in that mode.
-        index_cache_mb sets the batch publisher's SQLite page-cache target in MiB,
-        not a hard bound on total process memory. publish_pause_s leaves a gap
-        without an index transaction between batch commits for shared consumers.
-        """
-        from ..collect.document_library import DocumentLibrary, RegisterDocuments, BatchRegisterDocuments
-        from .plan import RegisterDocumentsOp, RegisterDocumentsBatchOp
-        import math
-        self._validate_web_node(request, output, when, max_bytes, max_document_bytes,batch_size,prepare_workers,index_cache_mb)
-        if type(publish_pause_s) not in (int,float) or not math.isfinite(publish_pause_s) or publish_pause_s<0:
-            raise ValueError('publish_pause_s must be finite and nonnegative')
-        if publish_pause_s and batch_size==1:
-            raise ValueError('publish_pause_s requires batch_size > 1')
-        if not isinstance(library, DocumentLibrary):
-            raise TypeError('register_documents requires a DocumentLibrary declaration')
-        from ..planning.dataflow_declaration import validate_native_operation
-        validate_native_operation("register_documents",
-            configuration={"request": request, "output": output, "batch_size": batch_size,
-                           "max_bytes": max_bytes, "concurrency": concurrency, "label": label},
-            bindings={"request": request})
-        if batch_size>1:
-            actor=BatchRegisterDocuments(request,output,library,when,max_bytes,max_document_bytes,
-                                         prepare_workers=prepare_workers,index_cache_mb=index_cache_mb,publish_pause_s=publish_pause_s)
-            declared=self.map_batches(actor.__call__,batch_size=batch_size,batch_format='rows',concurrency=concurrency,
-                                    queue_depth=queue_depth,label=label)
-            operation=declared._plan.operations[-1]
-            return Dataset(self._source,self._plan.append(RegisterDocumentsBatchOp(
-                **vars(operation),request=request,output=output)),self._executor,declared._stages)
-        actor = RegisterDocuments(request, output, library, when, max_bytes, max_document_bytes)
-        return self._native_web_node(actor, RegisterDocumentsOp, dict(request=request,output=output),
-                                     concurrency, queue_depth, label)
-
     @staticmethod
     def _validate_web_node(request, output, when, *limits):
         if any(not isinstance(v,str) or not v for v in (request,output)) or request == output:

@@ -160,10 +160,9 @@ def invocation_output_bound(spec: KernelSpec, *, bounds, input_rows=1):
         # substitute for the max_row_bytes actually enforced on that Record.
         return (1, bounds.max_row_bytes) if input_rows == 1 else None
     unary = kind in ('FlatMapOp', 'MapOp', 'BoundMapOp', 'DeduplicateOp',
-        'AgentMapOp', 'prompt', 'agent', 'fetch', 'document',
-        'VectorSearchOp', 'SearchWebOp', 'RegisterDocumentsOp')
-    batch = kind in ('MapBatchesOp', 'embedding', 'EmbeddingMapOp',
-                     'RegisterDocumentsBatchOp')
+        'AgentMapOp', 'prompt', 'agent', 'fetch',
+        'VectorSearchOp', 'SearchWebOp')
+    batch = kind in ('MapBatchesOp', 'embedding', 'EmbeddingMapOp')
     if not (batch or unary and input_rows == 1):
         return None
     rows, size = bounds.max_output_rows, spec.output_bound_bytes
@@ -368,8 +367,7 @@ def invoke_unary(
             if close is not None:
                 close()
     elif kind in ("MapOp", "BoundMapOp", "DeduplicateOp", "AgentMapOp",
-                  "prompt", "agent", "fetch", "document", "VectorSearchOp", "SearchWebOp",
-                  "RegisterDocumentsOp"):
+                  "prompt", "agent", "fetch", "VectorSearchOp", "SearchWebOp"):
         one_row = cfg.get('row_result') == 'mapping'
         try:
             result = _observed_call(_invoke_scoped, instance, row, (record,), spec, observe=observe)
@@ -658,7 +656,7 @@ def invoke_batch(
         if result is _MISSING:
             return
         out_rows = iter(()) if result is None else _batch_to_rows(result, batch_format, on_schema=output_schema)
-    elif kind in ("embedding", "EmbeddingMapOp", "RegisterDocumentsBatchOp"):
+    elif kind in ("embedding", "EmbeddingMapOp"):
         if input_bytes > services.bounds.max_batch_bytes:
             raise _err("BUDGET_EXCEEDED", "batch exceeds max_batch_bytes", bytes=input_bytes)
         try:

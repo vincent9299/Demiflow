@@ -21,21 +21,6 @@ from .dataset import Dataset, MaterializedDataset
 
 
 
-def read_document_receipts(path: str, *, sha256: str, max_journal_bytes: int = 8*1024**3,
-                           max_receipt_bytes: int = 8*1024**2, max_rows: int = 2_000_000) -> Dataset:
-    """Read native fetch receipts from a closed SQLite backup pinned by SHA256.
-
-    Emits receipt_id/receipt (DOCUMENT_RESULT), including failed fetches. Reads
-    one JSON value at a time; bounds file/value/row growth and SQLite cache.
-    It neither fetches nor edits the original journal. Materialize to a fixed
-    Lance source before business joins. Limits are not a whole-process RSS cap.
-    """
-    from ..collect.receipt_source import document_receipt_factory
-    factory = document_receipt_factory(path,sha256=sha256,max_journal_bytes=max_journal_bytes,
-        max_receipt_bytes=max_receipt_bytes,max_rows=max_rows)
-    return DataAPI(_current_executor.get()).from_iter(factory)
-
-
 @_flow_api('from_items', execution='bridge', role='bridge')
 def from_items(items: list[Any]) -> MaterializedDataset:
     """Create a materialized Dataset from a bounded Driver list.

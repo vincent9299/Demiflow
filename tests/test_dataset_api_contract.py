@@ -25,7 +25,7 @@ DATA_EXPORTS = {
     'read_records', 'range', 'from_arrow', 'from_numpy', 'from_pandas',
     'read_parquet', 'read_json', 'read_csv', 'read_text', 'read_binary_files',
     'read_images', 'read_sql', 'read_datasource', 'read_lance',
-    'read_document_receipts', 'Dataset',
+    'Dataset',
     'MaterializedDataset', 'BlockMetadata', 'Datasource', 'ReadTask', 'Datasink', 'FileWriteTarget',
     'WriteResult', 'AbsMax', 'AggregateFnV2', 'Count', 'Max', 'Mean', 'Min',
     'Std', 'Sum', 'require', 'schema',

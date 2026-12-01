@@ -100,7 +100,7 @@ def bind_model_services(instance: CallableInstance, spec: KernelSpec, *, service
             journal.bind_embedding_adapter(instance, services=services, node_id=node_id)
     elif kind == 'agent':
         journal.bind_agent_adapter(instance, services=services, node_id=node_id)
-    elif kind in ('fetch', 'document'):
+    elif kind == 'fetch':
         instance._effect_transport = make_effect_transport(services.journal, actor_id=node_id, bounds=services.bounds)
     else:
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Unknown model kernel kind: ' + str(kind))

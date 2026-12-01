@@ -537,12 +537,16 @@ def test_u026(tmp_path):
 # ---------------------------------------------------------------------------
 def test_u027(tmp_path):
     _bind()
+    from demiflow.collect import DocumentLibraryTarget
+    from demiflow.data.plan import WriteOp
     lib = DocumentLibrary(index_path=str(tmp_path / "idx"), object_directory=str(tmp_path / "objs"))
-    result = _ds([{"request": "r"}]).register_documents(request="request", output="o", library=lib)
-    assert isinstance(result, Dataset)
-    assert RECORD.native_kinds() == ["register_documents"]
+    result = _ds([{"request": "r"}]).write(DocumentLibraryTarget(lib, 'request'),
+        mode='write', commit_scope='batch', output_ref='o')
+    assert isinstance(result, Dataset) and type(result._plan.operations[-1]) is WriteOp
+    assert RECORD.native_kinds() == []
     with pytest.raises(TypeError, match="DocumentLibrary"):
-        _ds().register_documents(request="request", output="o", library=object())
+        DocumentLibraryTarget(object(), 'request')
+    assert not hasattr(Dataset, 'register_documents')
 
 
 # ---------------------------------------------------------------------------
