@@ -50,9 +50,9 @@ _RECORD_CALL_KINDS = record_call_kinds()
 
 
 def _pure_image_spec(spec):
-    """Sealed ownership/batch facts, never a kind-name or user-code guess."""
+    """Sealed ownership/batch facts for kernels without semantic port state."""
     facts, config = spec.configuration.get('execution_contract'), spec.configuration
-    return (spec.state == 'none' and spec.effect == 'pure' and isinstance(facts, Mapping)
+    return (spec.kind != 'union' and spec.state == 'none' and spec.effect == 'pure' and isinstance(facts, Mapping)
         and facts.get('state_ownership') == 'none' and facts.get('snapshot_mode') == 'none'
         and facts.get('batch_membership') == 'row' and facts.get('instance_scope') == 'work'
         and len(spec.inputs) == 1 and spec.inputs[0].requirement == 'incremental'
@@ -90,6 +90,11 @@ def _fixed_batch_image_template():
 
 def kernel_image_bound(spec: KernelSpec, *, bounds, buffered_record_bytes=None) -> int:
     """The actual format limit, without constructing or inspecting a callable."""
+    if spec.kind == 'union':
+        image = _fixed_batch_image_template()
+        image['ports'] = {port.name: dict(refs=[], pending=[], eoi=False, count=0, bytes=0)
+                          for port in spec.inputs}
+        return len(state_codec.dumps(image, max_bytes=bounds.max_control_bytes))
     if _pure_image_spec(spec):
         return min(_PURE_IMAGE_BOUND, bounds.max_state_bytes)
     if buffered_record_bytes is not None and pure_fixed_batch_image(spec):
@@ -1018,7 +1023,7 @@ class OperatorKernel:
     def cooperative_finish(self):
         from demiflow.execution.kernels.recovery_rows import hook_owner
         return (self._recovery_rows is not None or hook_owner(self) is not None
-                or bool(self._ports) and self._spec.kind != 'StreamPrependOp')
+                or bool(self._ports) and self._spec.kind not in {'union', 'StreamPrependOp'})
 
     @property
     def recovery_waits_for_live_drain(self):
@@ -1132,7 +1137,7 @@ class OperatorKernel:
             check_stop=self._finite_services.check_stop)
 
     def accepts_finite_reference(self, port):
-        return (self._spec.kind != 'StreamPrependOp' and port in self._ports
+        return (self._spec.kind not in {'union', 'StreamPrependOp'} and port in self._ports
                 and any(p.name == port and p.requirement == 'finite_complete' for p in self._spec.inputs))
 
     def adopt_finite_reference(self, port, entry):
@@ -1142,11 +1147,28 @@ class OperatorKernel:
             raise _err('INVALID_CONTRACT', 'input port cannot borrow finite producer records')
         self._ports[port].adopt(entry)
 
+    def input_ready(self, port):
+        """Whether this original port may enter its next business callback.
+
+        Ordered union advances only on actual preceding port EOI. The Worker
+        retains future rows under the existing exchange/gap ownership.
+        """
+        if self._spec.kind != 'union' or not self._spec.configuration.get('ordered', False):
+            return True
+        return next((name for name in self._port_order if not self._ports[name].eoi), None) == port
+
     # -- K018 push ----------------------------------------------------------
     def push(self, port: str, record: Record) -> Iterator[Record]:
         self._require_started()
         _check_stop(self._services)
         kind = self._spec.kind
+        if kind == 'union':
+            if port not in self._ports or not self.input_ready(port) or self._ports[port].eoi:
+                raise _err('INVALID_CONTRACT', 'Union input crossed its original port admission')
+            from demiflow.execution.kernels.relational import union_inputs
+            yield from self._emit(preserve_block(
+                union_inputs((iter((record,)),), spec=self._spec, services=self._services), None))
+            return
         if kind == 'StreamPrependOp':
             if port == 'prefix':
                 if self._ports[port].count >= self._spec.configuration['max_rows']:
@@ -1400,6 +1422,11 @@ class OperatorKernel:
         self._require_started()
         _check_stop(self._services)
         kind = self._spec.kind
+        if kind == 'union':
+            if port not in self._ports:
+                raise _err('INVALID_CONTRACT', 'Union finish names an unknown input port')
+            self._ports[port].finish()
+            return
         if kind == 'StreamPrependOp':
             if port == 'prefix':
                 if self._ports[port].eoi:
@@ -1498,11 +1525,6 @@ class OperatorKernel:
             from demiflow.execution.kernels.relational import emit_groups
 
             yield from self._emit(emit_groups(self._ports[self._port_order[0]].records(), spec=self._spec, services=services))
-        elif kind == "union":
-            from demiflow.execution.kernels.relational import union_inputs
-
-            inputs = tuple(self._ports[name].records() for name in self._port_order)
-            yield from self._emit(preserve_block(union_inputs(inputs, spec=self._spec, services=services), None))
         elif kind in _ORDERING_KINDS:
             from demiflow.execution.kernels.ordering import build_sort_runs, merge_sort_runs
             from demiflow.execution.kernels.block_partition import partition_records
@@ -1715,7 +1737,8 @@ class OperatorKernel:
             retained = self._task_state_bytes() + metadata_bytes(image)
             def admit(workspace):
                 self._admit_task_workspace(retained + workspace)
-        return state_codec.dumps(image, max_bytes=self._services.bounds.max_state_bytes,
+        return state_codec.dumps(image, max_bytes=min(self._services.bounds.max_state_bytes,
+            kernel_image_bound(self._spec, bounds=self._services.bounds)),
                                  occurrence=self._occurrence, admit=admit)
 
     def _state_owner(self, instance=None, *, retain_partial=False):
@@ -1855,6 +1878,12 @@ class OperatorKernel:
                 raise _err('CORRUPT_ARTIFACT', 'invalid logical task frontier')
             self._task_frontier = frontier
             self._task_ordinal = ordinal
+        if self._spec.kind == 'union':
+            if (set(image['ports']) != set(self._ports) or any(
+                    set(value) != {'refs', 'pending', 'eoi', 'count', 'bytes'}
+                    or value['refs'] or value['pending'] or value['count'] or value['bytes']
+                    or type(value['eoi']) is not bool for value in image['ports'].values())):
+                raise _err('INCOMPATIBLE_HISTORY', 'Union image differs from its original empty port state')
         for name, snap in image["ports"].items():
             if name in self._ports:
                 self._ports[name].restore(snap)

@@ -111,7 +111,7 @@ def capture_predict(capture, operation, holdout, path):
     if len(branches) == 1:
         return branches[0]
     ports = tuple(InputPort(str(i), "finite_complete", "none", None) for i in range(len(branches)))
-    semantic = {"kind": "union", "inputs": len(branches)}
+    semantic = {"kind": "union", "inputs": len(branches), "ordered": False}
     union = KernelSpec("union", None, semantic, ports, "none", "pure", "cpu",
                        default_profile(None, bounds=capture.bounds), capture.bounds.max_row_bytes, False)
     index = capture._add_node("relational", union, semantic, {}, {}, None)

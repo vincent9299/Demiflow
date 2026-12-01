@@ -64,7 +64,7 @@ def source_facts(source):
         return {'kind': 'reduce', 'arguments': {'on': list(source.on), 'initial': source.initial,
                 'chunk_bytes': source.chunk_bytes, 'fn_kwargs': dict(source.reducer_kwargs or {})}, 'inputs': 1}
     if type(source) is UnionSource:
-        return {'kind': 'union', 'arguments': {}, 'inputs': len(source.inputs)}
+        return {'kind': 'union', 'arguments': {'ordered': source.ordered}, 'inputs': len(source.inputs)}
     if type(source) is MaterializedSource:
         return {'kind': 'materialize', 'arguments': {}, 'inputs': 0}
     raise RuntimeContractError('Unknown actual source contract: ' + type(source).__name__)

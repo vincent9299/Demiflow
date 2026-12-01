@@ -41,7 +41,7 @@ def test_union_preserves_child_order_with_keyed_and_lance_children(tmp_path, mod
         keyed = data.read_lance(uri, version=1).reduce_by_key('key',lambda s,r:r).map(lambda r:{**r,'kind':'keyed'})
         # Also exercise a keyed child without a map that would clear its sorted flag.
         bare = data.read_lance(uri, version=1).reduce_by_key('key',lambda s,r:r)
-        actual = raw.union(keyed).union(bare).take_all(max_rows=1_000_000, max_bytes=1024**3)
+        actual = raw.union(keyed, ordered=True).union(bare, ordered=True).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert [(r['key'],r.get('kind')) for r in actual] == [
         ('c','raw'),('b','raw'),('a','raw'),('a','keyed'),('b','keyed'),('c','keyed'),
         ('a',None),('b',None),('c',None)]
@@ -81,8 +81,7 @@ def test_union_accepts_shuffle_and_keeps_each_independent_source(tmp_path):
         right = data.from_iter(source).random_shuffle(seed=7)
         assert not (tmp_path/'source-opened').exists()
         rows = left.union(right).take_all(max_rows=1_000_000, max_bytes=1024**3)
-    assert rows[:4] == [{'key': i} for i in range(4)]
-    assert sorted(rows[4:], key=lambda row: row['key']) == rows[:4]
+    assert sorted(rows, key=lambda row: row['key']) == [{'key': i} for i in range(4) for _ in range(2)]
     assert (tmp_path/'source-opened').read_text().splitlines() == ['opened', 'opened']
 
 
@@ -119,5 +118,5 @@ def test_union_flatten_keeps_intervening_transform_scope():
         a = data.from_items([{'key':'a','n':1}])
         b = data.from_items([{'key':'b','n':2}])
         c = data.from_items([{'key':'c','n':3}])
-        combined = a.union(b).map(lambda r:{**r,'n':r['n']*10}).union(c)
+        combined = a.union(b, ordered=True).map(lambda r:{**r,'n':r['n']*10}).union(c, ordered=True)
         assert combined.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'key':'a','n':10},{'key':'b','n':20},{'key':'c','n':3}]

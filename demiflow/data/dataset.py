@@ -259,22 +259,28 @@ class Dataset:
                         concurrency=concurrency, queue_depth=queue_depth, label='lookup', node_concurrency=node_concurrency, concurrency_group=concurrency_group)
 
     @_flow_api("union", datasets=("self", "others"))
-    def union(self, *others):
-        """Concatenate datasets lazily, retaining this Dataset's execution context.
+    def union(self, *others: Dataset, ordered: bool = False) -> Dataset:
+        """Combine rows without deduplication or schema coercion.
 
-        The unified engine uses native read tasks on either host; does not
-        materialize rows. The terminal's executor hosts the whole unified graph;
-        upstream operator declarations and fixed source identities are retained.
-        No schema coercion.
+        All inputs must share this Dataset's execution scope. ``ordered=False``
+        permits interleaving; ``ordered=True`` emits each complete input before
+        the next, in declaration order. Original source and callable owners are
+        retained. Declaration creates no reader, callable instance or action.
         """
         if not all(isinstance(ds, Dataset) for ds in others):
             raise TypeError('union requires Datasets')
+        if type(ordered) is not bool:
+            raise TypeError('union ordered must be a bool')
+        inputs = (self, *others)
+        if any(not _actions.same_declaration_scope(self._executor, ds._executor) for ds in inputs):
+            raise ValueError('union requires Datasets from the same execution scope')
         from ..data.sources import PlanInput
         from .relational_declaration import compose_union_sources
         source = compose_union_sources(tuple(
-            PlanInput(ds._source, ds._plan) for ds in (self, *others)
-        ))
-        return Dataset(source, LogicalPlan(), self._executor)
+            PlanInput(ds._source, ds._plan, ds._executor) for ds in inputs
+        ), ordered=ordered)
+        owners = tuple({id(owner): owner for ds in inputs for owner in ds._stages}.values())
+        return Dataset(source, LogicalPlan(), self._executor, owners)
 
 
     @_flow_api("map", datasets=("self",), callable="fn")

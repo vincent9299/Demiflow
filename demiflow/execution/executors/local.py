@@ -85,6 +85,7 @@ class LocalDatasetExecutor(DatasetExecutor):
         candidate_execution=None,
         local_kernel=None,
     ) -> None:
+        super().__init__()
         self._workers = max(1, int(workers))
         from ...planning.policy import parse_platform_planning_policy
         self._planning_policy = planning_policy or parse_platform_planning_policy(None)

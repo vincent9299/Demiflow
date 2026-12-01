@@ -154,7 +154,9 @@ class WorkerGraphRunner:
             exchanges=physical.exchanges, splits=physical.splits, policy=physical.policy, bounds=self.bounds)
             if physical.checkpoint_storage_bytes is not None else None)
         if windows is not None and work.stage_id in windows and work.partition_id in cohort:
-            self._checkpoint_window = CheckpointWindow(windows[work.stage_id], wake=self.wake)
+            self._checkpoint_window = CheckpointWindow(windows[work.stage_id], wake=self.wake,
+                restore_cut_id=self._restore_contribution.cut_id if boundary is not None else None,
+                max_row_bytes=self.bounds.max_row_bytes)
         from demiflow.planning.dataflow_place import batch_carrier
         carrier = batch_carrier(executor._graph, physical)
         for reader in executor._readers.values():
@@ -610,9 +612,41 @@ class WorkerGraphRunner:
             self._wake_generation += 1
             self._condition.notify_all()
 
+    def input_ready(self, occurrence, port):
+        """Read the original kernel's port admission without consuming a row."""
+        if occurrence in self._finished:
+            return True  # Retire already published inputs after actual satisfaction.
+        kernel = self.e._kernels.get((occurrence, self.partition))
+        return kernel is None or kernel.input_ready(port)
+
+    def _input_command_ready(self, command):
+        if command['kind'] not in {'data', 'edge_eoi', 'input_drained'}:
+            return True
+        edge = next(edge for edge in self.e._graph.edges if edge.edge_id == command['edge_id'])
+        replay = getattr(self, '_checkpoint_replay', None)
+        if replay is not None and replay.blocks_stream(edge.edge_id, command['producer_partition']):
+            return False
+        return command['kind'] != 'data' or self.input_ready(edge.consumer, edge.input_port)
+
+    def _next_input_command(self):
+        # Preserve FIFO within every original stream. An unrelated future
+        # union port cannot hide the current port or its actual EOI.
+        blocked = set()
+        for command in self._queue:
+            stream = (command.get('edge_id'), command.get('producer_partition'))
+            if stream in blocked:
+                continue
+            if self._input_command_ready(command):
+                return command
+            blocked.add(stream)
+        return None
+
     def try_receive_direct(self, payload, block):
         # The same lock excludes the original business step. Only the producer
         # business thread may call this registered entry, never an IO callback.
+        edge = next(edge for edge in self.e._graph.edges if edge.edge_id == payload['edge_id'])
+        if not self.input_ready(edge.consumer, edge.input_port):
+            return False
         if self._checkpoint_window is not None:
             # The existing local channel keeps an unadmitted input in the
             # original receiver queue until its whole output reservation fits.
@@ -877,6 +911,7 @@ class WorkerGraphRunner:
                 self._checkpoint_wait_requested = True
                 self._idle_sent = False
             elif kind == 'resume':
+                self._restore_output_holds(command)
                 self._source_checkpoint_paused = False
                 if 'durable_peers_live' in command:
                     live = command['durable_peers_live']
@@ -1333,10 +1368,10 @@ class WorkerGraphRunner:
             processed += self._stage_checkpoint_ingress()
         reservation = None
         with self._condition:
-            head = self._queue[0] if self._queue else None
+            head = self._next_input_command()
             reserve_data = (self._checkpoint_window is not None and head is not None
                 and head['kind'] == 'data' and not self._cut_controls
-                and self._sealed_cut is None and not self._replaying_checkpoint)
+                and self._sealed_cut is None)
         head_blocked = False
         if reserve_data:
             edge = next(edge for edge in self.e._graph.edges if edge.edge_id == head['edge_id'])
@@ -1345,9 +1380,9 @@ class WorkerGraphRunner:
             head_blocked = reservation is None
         with self._condition:
             command = (self._cut_controls.popleft() if self._cut_controls else
-                       self._queue.popleft() if not head_blocked and self._sealed_cut is None and self._queue
-                       and (not self._replaying_checkpoint or self._queue[0]['kind'] in
-                            ('cut', 'receipt', 'satisfy', 'close_output')) else None)
+                       head if not head_blocked and self._sealed_cut is None else None)
+            if command is head and command is not None:
+                self._queue.remove(command)
             if command is not None:
                 # receive() may enqueue while the previous step is publishing
                 # its idle notification. Consuming new work invalidates that
@@ -1392,6 +1427,7 @@ class WorkerGraphRunner:
                 if 'capture_id' in command:
                     self.install_checkpoint_prefix(command['next_prefix'])
                     if self._checkpoint_window is not None:
+                        self._restore_output_holds(command)
                         self._checkpoint_window.acknowledge(command['cut_id'])
                 self.e.accept_receipt(command['commit_id'], cut_id=command['cut_id'])
                 confirmed = self._cut_credit.pop(command['cut_id'], None)
@@ -1403,8 +1439,9 @@ class WorkerGraphRunner:
             processed += 1
         replayed = False
         if self._sealed_cut is None and not self._paused and not self._cut and self._replaying_checkpoint:
-            processed += self._checkpoint_replay.step(self)
-            replayed = True
+            count = self._checkpoint_replay.step(self)
+            processed += count
+            replayed = bool(count)
         if self._sealed_cut is None and not self._paused and not self._cut and not replayed:
             if self._fixed_key_exclusion is not None:
                 processed += self._fixed_key_exclusion.step(self)
@@ -1478,7 +1515,6 @@ class WorkerGraphRunner:
                 if node.kind == 'source' and not any(s.source_id == occ for s in self._source_splits):
                     self._finish_node(occ)
         if (self._sealed_cut is None and not (self._paused and self._idle_sent)
-                and not self._replaying_checkpoint
                 and (command is None or command['kind'] not in ('cut', 'receipt'))):
             if self._fixed_key_exclusion is None:
                 processed += self._advance_input_completions(max_records=max_records, deadline_ms=deadline_ms)
@@ -1667,7 +1703,9 @@ class WorkerGraphRunner:
                 replay_bytes -= replay.reader_bytes  # This reader's actual codec hook includes its own buffer.
             if replay is not None and any(value is replay._yielded_record for value in args):
                 replay_bytes -= replay._yielded_bytes  # The codec already measures its actual Record argument.
-            retained = (peer_bytes + kernel_bytes + reader_bytes + source_bytes + _frame_retained
+            restored_bytes = (self._checkpoint_window.restored_metadata_bytes
+                              if self._checkpoint_window is not None else 0)
+            retained = (restored_bytes + peer_bytes + kernel_bytes + reader_bytes + source_bytes + _frame_retained
                         + self._checkpoint_metadata_bytes + replay_bytes)
             from demiflow.execution.contracts.record_codec import metadata_bytes
             with self._condition:
@@ -1906,6 +1944,20 @@ class WorkerGraphRunner:
             return self._receive_delivery(command)
         finally:
             self._leave_node(previous)
+
+    def _restore_output_holds(self, command):
+        value = command.get('restored_output_holds')
+        window = self._checkpoint_window
+        if value is None:
+            if window is not None and window._restore_cut_id is not None:
+                raise DataflowError('FENCED', 'Recovered work lacks its original output occupancy')
+            return
+        from demiflow.execution.contracts.checkpoint_control import decode_restored_output_holds
+        value = decode_restored_output_holds(value, bounds=self.bounds)
+        work, epoch = self._work_binding
+        if (window is None or (command.get('work_id'), command.get('assignment_epoch')) != (work.work_id, epoch)):
+            raise DataflowError('FENCED', 'Output occupancy differs from its current work binding')
+        window.restore_outputs(value)
 
     def _reserve_checkpoint_entry(self, entry, *, finishing=False):
         window = getattr(self, '_checkpoint_window', None)
@@ -2541,6 +2593,9 @@ class WorkerGraphRunner:
                     producers = (self._exchange[edge.edge_id].producer_partitions
                                  if edge.edge_id in self._exchange else (self.partition,))
                     if not all((edge.edge_id, p) in self._finished_inputs for p in producers):
+                        continue
+                    replay = getattr(self, '_checkpoint_replay', None)
+                    if replay is not None and any(replay.blocks_stream(edge.edge_id, p) for p in producers):
                         continue
                     if kernel is not None and getattr(kernel, 'recovery_waits_for_live_drain', False):
                         members = kernel._shared_actor.live_members

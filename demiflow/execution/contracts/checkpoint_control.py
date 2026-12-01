@@ -145,6 +145,26 @@ def decode_checkpoint_completed(event, *, bounds):
     return ref
 
 
+def decode_restored_output_holds(value, *, bounds):
+    """Bounded old-material occupancy, never a new output or resource grant."""
+    value = _Budget(bounds, durable=False).copy(value)
+    _fields(value, {'restore_cut_id', 'sequence', 'outputs'})
+    _digest(value['restore_cut_id'])
+    _uint(value['sequence'])
+    if not isinstance(value['outputs'], Mapping) or len(value['outputs']) > bounds.max_edges:
+        raise DataflowError('INVALID_CONTRACT', 'Restored output occupancy exceeds its sealed edge set')
+    for edge, counts in value['outputs'].items():
+        _digest(edge)
+        _fields(counts, {'rows', 'deliveries'})
+        _uint(counts['rows'])
+        _uint(counts['deliveries'])
+        if counts['rows'] < counts['deliveries']:
+            raise DataflowError('INVALID_CONTRACT', 'Saved output occupancy cannot omit delivery rows')
+    from .recovery_contract import document
+    document(value, bounds.max_control_bytes)
+    return _freeze(value)
+
+
 def decode_checkpoint_receipt(value, *, bounds):
     """Closed original ACK command with the exact proved next prefix.
 
@@ -153,7 +173,9 @@ def decode_checkpoint_receipt(value, *, bounds):
     """
     from .local_boundary import decode_checkpoint_prefix
     _fields(value, {'kind', 'cut_id', 'capture_id', 'work_id', 'assignment_epoch',
-                    'commit_id', 'next_prefix'})
+                    'commit_id', 'next_prefix'} | ({'restored_output_holds'} if 'restored_output_holds' in value else set()))
+    if 'restored_output_holds' in value:
+        decode_restored_output_holds(value['restored_output_holds'], bounds=bounds)
     if value['kind'] != 'receipt':
         raise DataflowError('INVALID_CONTRACT', 'Checkpoint ACK requires the original receipt command')
     for name in ('cut_id', 'capture_id', 'work_id', 'commit_id'):

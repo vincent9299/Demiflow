@@ -32,6 +32,7 @@ class RayDatasetExecutor(DatasetExecutor):
         resource_root=None, planning_policy=None, candidate_execution=None,
         workers: int | None = None, native_resources=None,
     ) -> None:
+        super().__init__()
         if workers is not None and (type(workers) is not int or workers < 1):
             raise ValueError('workers must be a positive integer or None')
         from demiflow.planning.dataflow_policy import parse_native_resources

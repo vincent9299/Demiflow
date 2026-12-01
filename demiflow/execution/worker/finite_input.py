@@ -182,9 +182,14 @@ class FiniteInputDrain:
     def _next_member(self):
         if self._active_entry is not None:
             edge_id, entry = self._active_entry
-            if (edge_id, entry['producer']) not in self.runner._finished_inputs:
+            edge, _ = self._edge(edge_id)
+            if ((edge_id, entry['producer']) not in self.runner._finished_inputs
+                    and self.runner.input_ready(edge.consumer, edge.input_port)):
                 return self._active_entry
         for edge_id, entries in self._entries.items():
+            edge, _ = self._edge(edge_id)
+            if not self.runner.input_ready(edge.consumer, edge.input_port):
+                continue
             for entry in entries:
                 if (edge_id, entry['producer']) not in self.runner._finished_inputs:
                     return edge_id, entry

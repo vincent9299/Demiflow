@@ -87,6 +87,8 @@ def fuse_thread_suffix(graph, stages, *, policy, bounds, hosts):
         while pending:
             current = pending.pop()
             inputs = incoming.get(current, ())
+            if nodes[current].kernel.kind == 'union' and nodes[current].kernel.configuration.get('ordered'):
+                continue
             if not bounded_suffix and len(inputs) != 1:
                 continue
             for edge in inputs:

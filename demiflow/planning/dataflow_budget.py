@@ -291,6 +291,16 @@ def terminal_budget(request, nodes, producer, *, bounds, semantic):
         configuration['terminal_memory'] = {'schema': TERMINAL_WORKSPACE, 'resident_bytes': preferred}
         profile = replace(profile, requests={**profile.requests, 'memory_bytes': preferred})
         bounded_workspace = True
+    if (not native_publication and not compact and not bounded_workspace
+            and configuration.get('input_carrier') is None):
+        # Same admitted total, existing measured owner: binary forest roots
+        # coexist with codec/flush across arbitrary cuts. A fixed tiny index
+        # partition must not reject that coexistence while this grant fits it.
+        from demiflow.execution.contracts.dataflow import TERMINAL_WORKSPACE
+        total = payload + metadata
+        if total >= MIN_TERMINAL_WORKSPACE:
+            configuration['terminal_memory'] = {'schema': TERMINAL_WORKSPACE, 'resident_bytes': total}
+            bounded_workspace = True
     publication_window = None
     if native_publication:
         publication_window = (publication_min if bounded_workspace else

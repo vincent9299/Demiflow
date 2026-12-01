@@ -1,0 +1,321 @@
+"""Public union preserves declaration order with original bounded input owners."""
+import pytest
+
+from demiflow import data
+from demiflow.data.dataset import Dataset
+from demiflow.data.plan import LogicalPlan
+from demiflow.data.sources import UnionSource
+from demiflow.execution.action_driver.dataflow import DataflowExecution
+from demiflow.execution.pipeline.run_context import RunContext
+from test_checkpoint_automatic_capture import LIMITS
+
+
+def identity(row):
+    return row
+
+
+def test_union_declaration_keeps_all_owners_scope_and_only_compatible_flattening():
+    left = data.from_items([{'id': 1}])
+    right = Dataset(data.from_items([{'id': 2}])._source, LogicalPlan(), left._executor)
+    a, b = object(), object()
+    left._stages, right._stages = (a,), (b, a)
+    value = left.union(right, ordered=True)
+    assert value._stages == (a, b)
+    assert all(item.executor is left._executor for item in value._source.inputs)
+    assert len(value.union(left, ordered=True)._source.inputs) == 3
+    mixed = value.union(left, ordered=False)
+    assert len(mixed._source.inputs) == 2
+    assert isinstance(mixed._source.inputs[0].source, UnionSource)
+    foreign = Dataset(right._source, LogicalPlan(), object())
+    with pytest.raises(ValueError, match='scope'):
+        left.union(foreign)
+    with pytest.raises(TypeError, match='bool'):
+        left.union(right, ordered=1)
+
+
+@pytest.mark.parametrize('ordered', [False, True])
+def test_public_union_reads_each_input_and_keeps_duplicates(tmp_path, ordered):
+    with RunContext.start(tmp_path / 'run', limits=LIMITS), data.local_execution(
+            workers=4, partitions=1, worker_mode='thread'):
+        rows = data.from_items([{'id': 1}, {'id': 1}]).union(
+            data.from_items([{'id': 2}, {'id': 3}]), ordered=ordered).take_all(max_rows=4, max_bytes=65536)
+    assert (rows if ordered else sorted(rows, key=lambda row: row['id'])) == [
+        {'id': 1}, {'id': 1}, {'id': 2}, {'id': 3}]
+
+
+def test_default_small_mapped_inputs_use_original_finite_fallback_when_capture_is_unproved(tmp_path, monkeypatch):
+    prepared = []
+    prepare = DataflowExecution.prepare
+    def observed(execution, *args, **kwargs):
+        result = prepare(execution, *args, **kwargs)
+        prepared.append(execution._physical)
+        return result
+    monkeypatch.setattr(DataflowExecution, 'prepare', observed)
+    with RunContext.start(tmp_path / 'run'), data.local_execution(
+            workers=4, partitions=1, worker_mode='thread'):
+        rows = data.range(3).map(identity).union(
+            data.from_items([{'id': 7}, {'id': 8}]).map(identity), ordered=True).take_all(max_rows=5, max_bytes=65536)
+    assert rows == [{'id': i} for i in (0, 1, 2, 7, 8)]
+    assert any('ordered_port_requires_finite_material' in edge.reason
+               for physical in prepared for edge in physical.exchanges)
+
+
+def _ordered_ranges():
+    return data.range(24).union(data.range(13), ordered=True)
+
+
+@pytest.mark.parametrize('worker_mode', ['thread', 'process'])
+def test_multiport_original_capture_and_cold_resume_keep_order_and_exact_rows(tmp_path, monkeypatch, worker_mode):
+    from test_checkpoint_window_sdk import separated
+    from test_whole_work_sdk_recovery import InterruptedAfterAcknowledgement
+    separated(monkeypatch, 'ephemeral')
+    finish, observed = DataflowExecution._finish_publication, []
+    def interrupt(execution, image):
+        if any(value.local_boundary_ref is not None for value in image.contributions):
+            assert execution._physical.checkpoint_storage_bytes is not None
+            assert all(edge.mode == 'memory_incremental' for edge in execution._physical.exchanges)
+            if not image.cut.final:
+                observed.append(image)
+                if len(observed) == 2:
+                    raise InterruptedAfterAcknowledgement()
+        return finish(execution, image)
+    with pytest.raises(InterruptedAfterAcknowledgement):
+        with RunContext.start(tmp_path / 'run', limits=LIMITS) as run, data.local_execution(
+                workers=4, partitions=1, worker_mode=worker_mode):
+            ref = run.ref
+            with monkeypatch.context() as patch:
+                patch.setattr(DataflowExecution, '_finish_publication', interrupt)
+                _ordered_ranges().take_all(max_rows=37, max_bytes=65536)
+    assert len(observed) == 2
+    with RunContext.resume(ref) as run, data.local_execution(workers=4, partitions=1, worker_mode=worker_mode):
+        before = run.journal.execution_commits('action-1')
+        assert _ordered_ranges().take_all(max_rows=37, max_bytes=65536) == [
+            {'id': i} for i in (*range(24), *range(13))]
+        assert run.journal.execution_commits('action-1')[:len(before)] == before
+
+
+def test_original_multiport_window_advances_during_slow_save_without_growing_future_port(tmp_path, monkeypatch):
+    import threading
+    from test_checkpoint_window_sdk import separated
+    from demiflow.execution.storage.objects import RunArtifactStore
+    from demiflow.execution.storage.staging import CheckpointArtifactPort
+    from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
+    separated(monkeypatch, 'ephemeral')
+    entered, unblock, returned = threading.Event(), threading.Event(), threading.Event()
+    import time
+    from demiflow.execution.sources.source_readers import RangeReader
+    advance = RangeReader._advance
+    def delayed_first_source(reader):
+        if reader._end == 24:
+            time.sleep(.02)
+        return advance(reader)
+    monkeypatch.setattr(RangeReader, '_advance', delayed_first_source)
+    put, handle, init = RunArtifactStore.put, DataflowExecution._handle_event, WorkerGraphRunner.__init__
+    runners, after, pressures, events = [], [], [], []
+    def initialize(runner, *args, **kwargs):
+        init(runner, *args, **kwargs)
+        assert runner._checkpoint_window is not None
+        runners.append(runner)
+    def slow_save(store, chunks, **kwargs):
+        if isinstance(store._journal, CheckpointArtifactPort) and not entered.is_set():
+            entered.set()
+            assert unblock.wait(4), 'Current union input did not progress beside its original saver'
+            value = put(store, chunks, **kwargs)
+            returned.set()
+            return value
+        return put(store, chunks, **kwargs)
+    def observe(execution, event):
+        value = handle(execution, event)
+        events.append(event.kind)
+        if event.kind == 'terminal' and entered.is_set() and not returned.is_set():
+            after.append(event.payload['block']['row_count'])
+        if event.kind == 'checkpoint_pressure':
+            pressures.append(event)
+        if entered.is_set() and sum(after) >= 2:
+            for runner in runners:
+                window = runner._checkpoint_window
+                with window._lock:
+                    assert window._next - window._confirmed <= window.spec.admission_units
+                    assert all(all(held[i] <= window._output_limits[edge][i] for i in range(3))
+                               for edge, held in window._output_held.items())
+            unblock.set()
+        return value
+    monkeypatch.setattr(WorkerGraphRunner, '__init__', initialize)
+    monkeypatch.setattr(RunArtifactStore, 'put', slow_save)
+    monkeypatch.setattr(DataflowExecution, '_handle_event', observe)
+    try:
+        with RunContext.start(tmp_path / 'run', limits=LIMITS), data.local_execution(
+                workers=4, partitions=1, worker_mode='thread'):
+            assert _ordered_ranges().take_all(max_rows=37, max_bytes=65536) == [
+                {'id': i} for i in (*range(24), *range(13))]
+        assert entered.is_set() and returned.is_set() and sum(after) >= 2
+    except BaseException as error:
+        error.add_note('Union capture events: ' + repr(events))
+        error.add_note('Post-capture terminal rows: ' + repr(after))
+        raise
+    finally:
+        unblock.set()
+
+
+def test_shared_source_is_not_reexecuted_and_empty_inputs_do_not_block_order(tmp_path):
+    seen = tmp_path / 'source-calls.txt'
+    def note(row):
+        with open(seen, 'a') as output:
+            output.write(str(row['id']) + '\n')
+        return row
+    with RunContext.start(tmp_path / 'run', limits=LIMITS), data.local_execution(
+            workers=4, partitions=1, worker_mode='thread'):
+        shared = data.range(5).map(note)
+        empty = data.range(0)
+        rows = empty.union(shared, empty, shared, ordered=True).take_all(max_rows=10, max_bytes=65536)
+    assert rows == [{'id': i} for i in (*range(5), *range(5))]
+    assert seen.read_text().splitlines() == [str(i) for i in range(5)]
+
+
+@pytest.mark.parametrize('ordered', [False, True])
+def test_single_input_union_and_early_close_use_actual_input_lifecycle(tmp_path, ordered):
+    with RunContext.start(tmp_path / 'run', limits=LIMITS), data.local_execution(
+            workers=4, partitions=1, worker_mode='thread'):
+        assert data.range(9).union(ordered=ordered).take(3) == [{'id': i} for i in range(3)]
+
+
+def test_early_take_closes_unread_ordered_input_without_reordering_it(tmp_path, monkeypatch):
+    from test_checkpoint_window_sdk import separated
+    separated(monkeypatch, 'ephemeral')
+    with RunContext.start(tmp_path / 'run', limits=LIMITS), data.local_execution(
+            workers=4, partitions=1, worker_mode='thread'):
+        assert data.range(100).union(data.range(75), ordered=True).take(3) == [{'id': i} for i in range(3)]
+
+
+def test_original_source_cursor_metadata_counts_actual_owner_and_rejects_foreign_objects():
+    import sys
+    from dataclasses import dataclass
+    from demiflow.execution.contracts.dataflow import SourceCursor
+    from demiflow.execution.contracts.record_codec import metadata_bytes
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    cursor = SourceCursor('a' * 64, {'next': 3}, 3, False, None, ())
+    actual = sys.getsizeof(cursor) + metadata_bytes(vars(cursor))
+    assert metadata_bytes(cursor) == actual
+    pair = [cursor, cursor]
+    assert metadata_bytes(pair) == sys.getsizeof(pair) + actual
+    @dataclass
+    class Foreign:
+        next: int = 3
+    class CursorSubclass(SourceCursor):
+        pass
+    for value in (Foreign(), CursorSubclass('a' * 64, {'next': 3}, 3, False, None, ())):
+        with pytest.raises(DataflowError, match='closed platform data'):
+            metadata_bytes(value)
+
+
+def test_unbound_public_readers_compose_lazily_but_bound_runs_do_not_mix(tmp_path):
+    from demiflow.execution.pipeline.execution_config import ExecutionConfig
+    left, right = data.range(2), data.range(3)
+    assert left._executor is not right._executor
+    combined = left.union(right, ordered=True)
+    assert [item.executor for item in combined._source.inputs] == [left._executor, right._executor]
+    assert combined.take_all(max_rows=5, max_bytes=65536) == [{'id': i} for i in (0, 1, 0, 1, 2)]
+    # Last result metadata must not silently turn an unbound declaration into
+    # a binding to that auto-created action's run.
+    assert combined.union(data.range(0), ordered=True)._source.inputs
+    for options in ({}, {'execution': ExecutionConfig(resource_root=str(tmp_path / 'resources'))}):
+        first = tmp_path / ('first-explicit' if options else 'first')
+        second = tmp_path / ('second-explicit' if options else 'second')
+        with RunContext.start(first, **options):
+            a, same = data.range(1), data.range(2)
+            assert a.union(same)._source.inputs
+        with RunContext.start(second, **options):
+            b = data.range(1)
+            with pytest.raises(ValueError, match='scope'):
+                a.union(b)
+
+
+def test_repeated_cold_restore_does_not_grow_unread_future_port(tmp_path, monkeypatch):
+    from test_checkpoint_window_sdk import separated
+    from test_whole_work_sdk_recovery import InterruptedAfterAcknowledgement
+    from demiflow.execution.contracts.local_boundary import decode_local_boundary
+    from demiflow.execution.worker.checkpoint_budget import checkpoint_work_windows
+    separated(monkeypatch, 'ephemeral')
+    from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
+    runners = []
+    initialize = WorkerGraphRunner.__init__
+    def remember(runner, executor):
+        initialize(runner, executor)
+        runners.append(runner)
+    monkeypatch.setattr(WorkerGraphRunner, '__init__', remember)
+    seen = []
+    def interrupt(execution, image):
+        assert not image.cut.final
+        assert all(edge.mode == 'memory_incremental' for edge in execution._physical.exchanges)
+        windows = checkpoint_work_windows(execution._graph, execution._physical.stages,
+            exchanges=execution._physical.exchanges, splits=execution._physical.splits,
+            policy=execution._policy, bounds=execution._bounds)
+        gap_rows = {}
+        for contribution in image.contributions:
+            if contribution.local_boundary_ref is None:
+                continue
+            boundary = decode_local_boundary(b''.join(execution._store.read(
+                contribution.local_boundary_ref, max_bytes=execution._bounds.max_control_bytes)),
+                bounds=execution._bounds)
+            for gap in boundary['gaps']:
+                stream, coverage = gap['stream'], gap['coverage']
+                if coverage['kind'] != 'edge':
+                    continue
+                edge_id = stream['edge_id']
+                gap_rows[edge_id] = gap_rows.get(edge_id, 0) + sum(
+                    end-start for block in coverage['blocks'] for start,end in block['rows'])
+        seen.append(gap_rows)
+        limits = {edge_id: ingress.rows for window in windows.values()
+                  for edge_id, ingress in window.ingress.items()}
+        assert all(count <= limits[edge_id] for edge_id,count in gap_rows.items()), repr(seen)
+        raise InterruptedAfterAcknowledgement()
+    # Six physical starts and their real closure inspections share this one
+    # birth deadline. Ordinary existing 20-second recovery cases stay unchanged.
+    ref = original_deadline = None
+    for generation in range(5):
+        with pytest.raises(InterruptedAfterAcknowledgement):
+            context = RunContext.start(tmp_path / 'run', limits={**LIMITS, 'timeout_s': 60}) if ref is None else RunContext.resume(ref)
+            with context as run, data.local_execution(workers=4, partitions=1, worker_mode='thread'):
+                ref = run.ref
+                if original_deadline is None:
+                    original_deadline = run.deadline
+                assert run.deadline == original_deadline
+                with monkeypatch.context() as patch:
+                    patch.setattr(DataflowExecution, '_finish_publication', interrupt)
+                    _ordered_ranges().take_all(max_rows=37, max_bytes=65536)
+    assert len(seen) == 5
+    try:
+        with RunContext.resume(ref) as run, data.local_execution(workers=4, partitions=1, worker_mode='thread'):
+            assert run.deadline == original_deadline
+            assert _ordered_ranges().take_all(max_rows=37, max_bytes=65536) == [
+                {'id': i} for i in (*range(24), *range(13))]
+    except BaseException as error:
+        states = []
+        for runner in runners[-4:]:
+            window = runner._checkpoint_window
+            states.append(dict(nodes=[n.kernel.kind for n in runner.e._node_specs.values()],
+                metrics=runner._metrics, paused=runner._paused, source=runner._unconfirmed_rows,
+                window=(window._next, window._confirmed, window._active), held=window._output_held,
+                restored=window._restored_outputs,
+                queue=[(item['kind'], item.get('edge_id'), item.get('first_route_sequence'))
+                       for item in runner._queue],
+                ports=runner._finished_ports, finished=runner._finished,
+                replay=runner._checkpoint_replay.remaining() if runner._checkpoint_replay else None))
+        error.add_note('Final union owner states: ' + repr(states))
+        raise
+
+
+def test_cold_resume_does_not_extend_original_run_deadline(tmp_path, monkeypatch):
+    from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+    from demiflow.execution.pipeline import run_context
+    from test_whole_work_sdk_recovery import InterruptedAfterAcknowledgement
+    with pytest.raises(InterruptedAfterAcknowledgement):
+        with RunContext.start(tmp_path / 'run', limits=LIMITS) as run:
+            ref, deadline = run.ref, run.deadline
+            raise InterruptedAfterAcknowledgement()
+    with RunContext.resume(ref) as run:
+        assert run.deadline == deadline
+        with monkeypatch.context() as patch:
+            patch.setattr(run_context.time, 'time', lambda: deadline + 1)
+            with pytest.raises(RecoveryContractError, match='time budget exhausted'):
+                run.check_stop()

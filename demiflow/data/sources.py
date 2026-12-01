@@ -23,8 +23,13 @@ class PlanInput:
 
 @dataclass(frozen=True)
 class UnionSource(SourcePlan):
-    """Concatenation within one local task engine; never nested Dataset actions."""
+    """Original input plans/owners and their declared concatenation order.
+
+    ``ordered=False`` permits interleaving. ``ordered=True`` emits one complete
+    input before the next. No nested Dataset action or live reader is stored.
+    """
     inputs: tuple[PlanInput, ...]
+    ordered: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)

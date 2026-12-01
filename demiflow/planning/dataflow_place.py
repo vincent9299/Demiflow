@@ -1408,10 +1408,49 @@ def _select_physical_dataflow(
     return physical
 
 
+def _ordered_union_material_edges(graph, snapshots, *, all_ordered=False):
+    """Original finite input material required for a non-progressing fan-in.
+
+    A shared ancestor cannot advance its first port while its later port is
+    backpressured forever. Without a local capture proof, ordinary cuts also
+    cannot drain a blocked future port. Finite source snapshots permit the
+    original bounded whole-material route; no source or callback is executed.
+    """
+    nodes = {node.occurrence_id: node for node in graph.nodes}
+    incoming = {}
+    for edge in graph.edges:
+        incoming.setdefault(edge.consumer, []).append(edge)
+    memo = {}
+    def ancestors(occurrence):
+        if occurrence not in memo:
+            values = {occurrence}
+            for edge in incoming.get(occurrence, ()):
+                values.update(ancestors(edge.producer))
+            memo[occurrence] = values
+        return memo[occurrence]
+    finite = {snapshot.source_id for snapshot in snapshots if snapshot.finite}
+    selected = set()
+    for node in graph.nodes:
+        if node.kernel.kind != 'union' or not node.kernel.configuration.get('ordered'):
+            continue
+        edges = incoming.get(node.occurrence_id, ())
+        branches = [ancestors(edge.producer) for edge in edges]
+        shared = any(left & right for i, left in enumerate(branches) for right in branches[i + 1:])
+        if not (all_ordered or shared):
+            continue
+        sources = {occ for branch in branches for occ in branch if nodes[occ].kind == 'source'}
+        if not sources <= finite:
+            raise _error('RESOURCE_INFEASIBLE',
+                'Ordered fan-in needs a bounded local capture or finite original input material',
+                occurrence_id=node.occurrence_id)
+        selected.update(edge.edge_id for edge in edges)
+    return selected
+
+
 def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, constants_ref,
                       finite_spool_bound=None,
                       _allow_specialized_relations=True, _measured_relational=False,
-                      _source_width=None) -> PhysicalDataflow:
+                      _source_width=None, _ordered_finite=False) -> PhysicalDataflow:
     _check_bounds(bounds)
     snapshot_ids = {snapshot.source_id for snapshot in snapshots}
     if snapshot_ids != set(graph.sources):
@@ -1465,6 +1504,11 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
         stages = place_typed_join(graph, snapshots, splits, stages, policy=policy, bounds=bounds, hosts=hosts)
     jobs, values = physical_values(graph, stages)
     exchanges = plan_exchanges(graph, stages, policy=policy, bounds=bounds)
+    ordered_material = _ordered_union_material_edges(graph, snapshots, all_ordered=_ordered_finite)
+    exchanges = tuple(replace(edge, mode='finite_sealed', scope_id='scope-' + edge.edge_id,
+        storage_bytes=bounds.max_spill_bytes,
+        reason='ordered_port_requires_finite_material;' + edge.reason)
+        if edge.edge_id in ordered_material and edge.mode != 'finite_sealed' else edge for edge in exchanges)
     exchanges = specialize_graph_exchanges(graph, stages, exchanges, bounds=bounds)
     exchanges = _share_exchange_storage(exchanges, bounds)
     graph_requested_exchanges = exchanges
@@ -1485,7 +1529,8 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
         return _compile_physical(graph, snapshots, splits, policy=policy, hosts=hosts, bounds=bounds,
                                  constants_ref=constants_ref, finite_spool_bound=finite_spool_bound,
                                  _allow_specialized_relations=False,
-                                 _measured_relational=_measured_relational, _source_width=_source_width)
+                                 _measured_relational=_measured_relational, _source_width=_source_width,
+                                 _ordered_finite=_ordered_finite)
     from .dataflow_graph_adapter import pack_graph_residency
     exchanges, residency = pack_graph_residency(graph, stages, exchanges, residency,
         requested=graph_requested_exchanges, hosts=hosts, bounds=bounds, policy=policy)
@@ -1558,6 +1603,16 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
         # cross-work capture has no enforced memory window yet. Never seal P
         # as permission to start an unproven background saver.
         checkpoint_bytes = None
+    if checkpoint_bytes is None and not _ordered_finite:
+        ordered = {node.occurrence_id for node in graph.nodes
+                   if node.kernel.kind == 'union' and node.kernel.configuration.get('ordered')}
+        ordered_edges = {edge.edge_id for edge in graph.edges if edge.consumer in ordered}
+        if any(edge.edge_id in ordered_edges and edge.mode != 'finite_sealed' for edge in exchanges):
+            return _compile_physical(declared_graph, snapshots, splits, policy=policy, hosts=hosts,
+                bounds=bounds, constants_ref=constants_ref, finite_spool_bound=finite_spool_bound,
+                _allow_specialized_relations=_allow_specialized_relations,
+                _measured_relational=_measured_relational, _source_width=_source_width,
+                _ordered_finite=True)
     stages, reserved = allocate_workspace_slack(declared_graph, graph, stages, residency,
                                                 hosts=hosts, bounds=bounds)
     # Validate the exact grants and the original (not floor) publication contract.

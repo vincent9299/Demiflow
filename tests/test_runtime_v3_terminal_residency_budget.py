@@ -25,7 +25,8 @@ def test_terminal_metadata_uses_only_room_after_control_and_payload(tmp_path):
         sealed = observed['plans'][0]
         terminal = next(node for node in sealed['graph']['nodes'] if node['kind'] == 'terminal')
         window = terminal['kernel']['configuration']['terminal_memory']
-        assert window == {'payload_bytes': 24 * 1024, 'metadata_bytes': 11 * 1024}
+        from demiflow.execution.contracts.dataflow import TERMINAL_WORKSPACE
+        assert window == {'schema': TERMINAL_WORKSPACE, 'resident_bytes': 35 * 1024}
         assert sealed['physical']['residency']['control_reserved_bytes'] == 5 * 1024
         assert terminal['kernel']['profile']['requests']['memory_bytes'] == 35 * 1024
         assert observed['charged_peak']['memory_bytes'] == 35 * 1024

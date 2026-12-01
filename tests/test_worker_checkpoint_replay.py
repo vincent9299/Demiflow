@@ -28,6 +28,8 @@ def _case(store):
         frame_end=2, delivery_id=block['delivery_id'], block_id=block['block_id'], block_row_start=1)]
     runner = WorkerGraphRunner.__new__(WorkerGraphRunner)
     runner.partition, runner.bounds = 'c', bounds
+    runner.e = SimpleNamespace(_kernels={})
+    runner._finished = set()
     runner.services = SimpleNamespace(store=store)
     runner._checkpoint_input_blocks = {(block_stream['edge_id'], 'p'): {
         block['delivery_id']: boundary['inputs'][0]['coverage']['blocks'][0]}

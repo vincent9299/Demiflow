@@ -167,6 +167,7 @@ COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     _key('occurrence_id', 'capture', _text, 'the occurrence this kernel was captured as; equals the node identity'),
     _key('execution_contract', 'lowering', _mapping, 'sealed operator execution capabilities'),
     _key('ordered_output', 'lowering', _flag, 'original output ordering commitment'),
+    _key('ordered', 'capture', _flag, 'declared union input concatenation order'),
     _key('binding_adapter', 'lowering', _mapping, 'trusted operator adapter identity and version'),
     _key('program', 'capture', _text, 'the occurrence whose sealed program this transform runs; equals the node identity'),
     _key('reducer_program', 'capture', _text, 'the occurrence whose sealed reducer a reduce node folds with'),
@@ -238,7 +239,7 @@ SOURCE_KEYS: Mapping[str, frozenset] = {
     'exclude_keys': _KEYED | {'lance_key_source', 'payload_columns', 'bulk_key_hydration'},
     'reduce': _KEYED | {'reducer_program', 'reducer_memory_v1'},
     'groups': _KEYED,
-    'union': frozenset({'kind', 'inputs'}),
+    'union': frozenset({'kind', 'inputs', 'ordered'}),
 }
 _JOURNAL = frozenset({'private_journal', 'collect_journal_totals'})
 MODEL_KEYS: Mapping[str, frozenset] = {

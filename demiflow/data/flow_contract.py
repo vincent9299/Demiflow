@@ -219,6 +219,10 @@ def normalize_arguments(kind, execution, arguments):
                 or len(set(names)) != len(names) or type(result['exact']) is not bool):
             raise ValueError('Column prerequisite requires bounded unique names and an exact flag')
         result['columns'] = list(names)
+    if kind == 'union':
+        result.setdefault('ordered', False)
+        if type(result['ordered']) is not bool:
+            raise TypeError('union ordered must be a bool')
     if kind == 'take_all':
         from .execution_contract import validate_take_all
         validate_take_all(result['max_rows'], result['max_bytes'])
@@ -378,7 +382,8 @@ def analyze_fields(kind, execution, arguments, *, inputs, callables, resources):
         "fields": schema,
         "cardinality": ("zero_or_more" if kind in {"join", "flat_map", "batch_map"} or kind == "map" and execution == "stream"
                         else "zero_or_one_per_group" if kind == 'reduce' else "zero_or_one" if kind in {"filter", "limit"} else "one"),
-        "order": "unspecified" if stream or kind in {"join", "union", "reduce"} else "preserved",
+        "order": ("preserved" if kind == "union" and arguments.get("ordered") else
+                  "unspecified" if stream or kind in {"join", "union", "reduce"} else "preserved"),
         "driver": "stream" if stream else "pull",
         "input_driver": 'stream' if kind == 'run_stream' else 'either',
         "callable_form": "awaitable" if callables and callables[0].get("async") else "sync" if callables else None,

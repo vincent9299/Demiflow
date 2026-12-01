@@ -72,7 +72,7 @@ class WorkCheckpointWindow:
     ingress: object
 
 
-_SCALAR_KINDS = frozenset({'MapOp', 'BoundMapOp', 'FlatMapOp', 'FilterOp', 'SelectColumnsOp',
+_SCALAR_KINDS = frozenset({'union', 'MapOp', 'BoundMapOp', 'FlatMapOp', 'FilterOp', 'SelectColumnsOp',
                          'DropColumnsOp', 'RenameColumnsOp', 'AddColumnOp', 'RandomSampleOp'})
 
 
@@ -326,7 +326,7 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
             if spec.kind not in {'range', 'items'}:
                 return None
         elif node.kind == 'terminal':
-            if spec.kind not in {'take_all', 'count', 'materialize', 'iter_rows', 'iter_batches', 'run'}:
+            if spec.kind not in {'take', 'take_all', 'count', 'materialize', 'iter_rows', 'iter_batches', 'run'}:
                 return None
         elif spec.kind == 'RepartitionOp':
             # Only the existing single-block, no-sort partition layout is
@@ -750,7 +750,9 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds, ch
                 for edge in incoming if specs[edge.edge_id].mode != 'finite_sealed') * bounds.max_control_bytes
             encoding = checkpoint_kernel_capture_workspace(graph, stage, exchanges=exchanges,
                 policy=policy, bounds=bounds)
-            captured = (images + frontier_wire + forest + source_bytes + local_memory
+            restored_metadata = metadata_bytes(('f' * 64, maximum,
+                {edge.edge_id: [maximum, maximum, maximum] for edge in outgoing}))
+            captured = (restored_metadata + images + frontier_wire + forest + source_bytes + local_memory
                         + channel_memory + ingress_memory + gap_metadata + encoding)
             index_bytes = min(bounds.max_control_bytes,
                 forest_seal_storage_bound(bounds=replace(bounds, max_partitions=1)))

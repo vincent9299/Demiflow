@@ -164,3 +164,43 @@ def test_physical_result_callback_does_not_retain_original_work_runner():
     gc.collect()
     assert owner() is None
     release()
+
+
+def test_original_restored_output_occupancy_is_initialized_once_and_only_retires():
+    original = window(size=2)
+    w = CheckpointWindow(original.spec, wake=lambda: None, restore_cut_id='a'*64, max_row_bytes=64)
+    assert w.reserve(('source', None)) is None
+    def projection(rows, sequence=1, generation='a'*64):
+        return {'restore_cut_id': generation, 'sequence': sequence,
+                'outputs': {'edge': {'rows': rows, 'deliveries': rows}}}
+    w.restore_outputs(projection(8))
+    assert w.reserve(('source', None)) is None
+    for value in (projection(7, generation='b'*64), projection(7, sequence=0), projection(7)):
+        with pytest.raises(DataflowError, match='generation|rewind'):
+            w.restore_outputs(value)
+    w.restore_outputs(projection(6, sequence=2))
+    call = w.reserve(('source', None))
+    assert call is not None and w.reserve(('source', None)) is None
+    released = call.output('edge', 32)
+    call.release()
+    with pytest.raises(DataflowError, match='increase'):
+        w.restore_outputs(projection(8, sequence=3))
+    w.restore_outputs(projection(0, sequence=3))
+    assert w._output_held['edge'] == [1, 32, 1]
+    released()
+    assert w._output_held['edge'] == [0, 0, 0]
+    w.restore_outputs(projection(0, sequence=3))
+    with pytest.raises(DataflowError, match='rewind'):
+        w.restore_outputs(projection(6, sequence=2))
+
+
+def test_restored_output_control_rejects_unknown_fields_and_bad_counts():
+    from demiflow.execution.contracts.checkpoint_control import decode_restored_output_holds
+    from test_runtime_v3_c import bounds
+    value = {'restore_cut_id': 'a'*64, 'sequence': 1,
+             'outputs': {'b'*64: {'rows': 2, 'deliveries': 2}}}
+    assert decode_restored_output_holds(value, bounds=bounds())['outputs']['b'*64]['rows'] == 2
+    for changed in ({**value, 'extra': 1}, {**value, 'sequence': True},
+            {**value, 'outputs': {'b'*64: {'rows': 1, 'deliveries': 2}}}):
+        with pytest.raises(DataflowError):
+            decode_restored_output_holds(changed, bounds=bounds())

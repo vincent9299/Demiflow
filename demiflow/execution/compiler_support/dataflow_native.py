@@ -364,7 +364,7 @@ def _cardinality(spec, ordinary_fetch):
     if spec.kind == 'MapOp' and spec.configuration.get('streaming_map'):
         return 'at_most_one'
     if ordinary_fetch or spec.kind in {'MapOp', 'SelectColumnsOp', 'DropColumnsOp', 'RenameColumnsOp',
-                                      'AddColumnOp', 'WriteOp'}:
+                                      'AddColumnOp', 'WriteOp', 'union'}:
         return 'one'
     if spec.kind in {'FilterOp', 'RandomSampleOp', 'LimitOp', 'exclude_keys'}:
         return 'at_most_one'
@@ -407,7 +407,7 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
         input_distribution=_distribution(spec), field_lineage=_field_lineage(spec),
         output_cardinality='one' if resident_prompt else _cardinality(spec, fetch), snapshot_mode=snapshot,
         replay_equivalence='exact' if field_only else 'unproven')
-    ordered = kind in {'SortOp', 'WriteOp'}
+    ordered = kind in {'SortOp', 'WriteOp'} or kind == 'union' and spec.configuration.get('ordered', False)
     return dict(execution_contract=contract, ordered_output=ordered, binding_adapter=adapter), effect
 
 

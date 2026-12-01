@@ -56,12 +56,13 @@ def compose_keyed_source(
     return source
 
 
-def compose_union_sources(inputs: Sequence[PlanInput]) -> UnionSource:
+def compose_union_sources(inputs: Sequence[PlanInput], *, ordered=False) -> UnionSource:
     """Flatten only an untransformed union, preserving input order and identity."""
     flattened = []
     for item in inputs:
-        if isinstance(item.source, UnionSource) and not item.plan.operations:
+        if (type(item.source) is UnionSource and not item.plan.operations
+                and item.source.ordered == ordered):
             flattened.extend(item.source.inputs)
         else:
             flattened.append(item)
-    return UnionSource(tuple(flattened))
+    return UnionSource(tuple(flattened), ordered=ordered)

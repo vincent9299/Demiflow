@@ -47,11 +47,7 @@ def _schema(value, name):
     return result
 
 
-def _same_scope(left, right):
-    if left is right:
-        return True
-    left_scope = getattr(left, "declaration_scope", None)
-    return left_scope is not None and left_scope == getattr(right, "declaration_scope", None)
+from .execution_contract import same_declaration_scope as _same_scope
 
 
 def training_steps(values):

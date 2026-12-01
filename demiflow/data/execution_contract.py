@@ -126,6 +126,10 @@ ActionResult: TypeAlias = "list[object] | Iterator[object] | MaterializedHandle 
 
 class ExecutionPort(Protocol):
     """Only the host capabilities actually consumed by SDK assembly."""
+    @property
+    def declaration_scope(self) -> object:
+        """Passive composition identity owned by the original host/run binding."""
+        ...
     @overload
     def execute(self, request: Run) -> RunResult: ...
     @overload
@@ -165,6 +169,14 @@ def _use_executor(executor: ExecutionPort):
         yield
     finally:
         _current_executor.reset(token)
+
+
+def same_declaration_scope(left, right) -> bool:
+    """Compare original port identities without selecting or starting a host."""
+    if left is right:
+        return True
+    scope = getattr(left, 'declaration_scope', None)
+    return scope is not None and scope == getattr(right, 'declaration_scope', None)
 
 
 def normalize_batch_format(value: str | None) -> str:

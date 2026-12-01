@@ -94,8 +94,12 @@ class GrowthReservation:
 
 class CheckpointWindow:
     """Consume the passive work window without depending on live resource grants."""
-    def __init__(self, spec, *, wake):
+    def __init__(self, spec, *, wake, restore_cut_id=None, max_row_bytes=None):
         self.spec = spec
+        self._restore_cut_id = restore_cut_id
+        self._restore_sequence = None
+        self._restored_outputs = {}
+        self._max_row_bytes = max_row_bytes
         # A physical output may outlive the work runner. Its small budget
         # callback must not retain that runner's inputs, kernels or services.
         if getattr(wake, '__self__', None) is not None:
@@ -124,12 +128,60 @@ class CheckpointWindow:
                     limit[index] = max(limit[index], value * 2 * spec.admission_units)
         self._output_held = {edge: [0, 0, 0] for edge in self._output_limits}
 
+    def restore_outputs(self, value):
+        """Occupy the same window until a later original ACK proves consumption.
+
+        Live body callbacks never return this saved-material occupancy. Its
+        generation is fixed by the original restore contribution; old receipts
+        cannot replenish it or return any newly published physical output.
+        """
+        with self._lock:
+            if self._restore_cut_id is None or value['restore_cut_id'] != self._restore_cut_id:
+                raise DataflowError('FENCED', 'Output occupancy differs from the original recovery generation')
+            projected = {}
+            for edge, counts in value['outputs'].items():
+                limit = self._output_limits.get(edge)
+                rows, deliveries = counts['rows'], counts['deliveries']
+                if limit is None or rows > limit[0] or deliveries > limit[2]:
+                    raise DataflowError('INVALID_CONTRACT', 'Saved output exceeds its original sealed window')
+                # Both are independent original upper bounds: each Record
+                # obeys R and this complete saved subset obeyed the same
+                # aggregate physical output window before the crash.
+                projected[edge] = [rows, min(rows * self._max_row_bytes, limit[1]), deliveries]
+            if sum(v[2] for v in projected.values()) > self._delivery_limit:
+                raise DataflowError('INVALID_CONTRACT', 'Saved deliveries exceed the original complete vector')
+            sequence = value['sequence']
+            if self._restore_sequence is not None:
+                if (sequence < self._restore_sequence
+                        or set(projected) != set(self._restored_outputs)
+                        or any(projected[edge][i] > previous[i]
+                               for edge, previous in self._restored_outputs.items() for i in range(3))
+                        or sequence == self._restore_sequence and projected != self._restored_outputs):
+                    raise DataflowError('FENCED', 'Restored output occupancy cannot increase or rewind')
+            elif self._next or self._active:
+                raise DataflowError('FENCED', 'Recovery occupancy must precede new business admission')
+            for edge in projected:
+                previous = self._restored_outputs.get(edge, [0, 0, 0])
+                held = self._output_held[edge]
+                for i in range(3):
+                    held[i] += projected[edge][i] - previous[i]
+                    if not 0 <= held[i] <= self._output_limits[edge][i]:
+                        raise DataflowError('INVALID_CONTRACT', 'Restored and live output exceed one original window')
+            self._restored_outputs, self._restore_sequence = projected, sequence
+        self._wake()
+
     def _return_output(self, edge, values):
         held = self._output_held[edge]
         if any(value > held[index] for index, value in enumerate(values)):
             raise DataflowError('INVALID_CONTRACT', 'Original physical output returned more than it owns')
         for index, value in enumerate(values):
             held[index] -= value
+
+    @property
+    def restored_metadata_bytes(self):
+        from ..contracts.record_codec import metadata_bytes
+        with self._lock:
+            return metadata_bytes((self._restore_cut_id, self._restore_sequence, self._restored_outputs))
 
     @property
     def active(self):
@@ -144,6 +196,8 @@ class CheckpointWindow:
         original caller after the complete invocation has actually returned.
         """
         with self._lock:
+            if self._restore_cut_id is not None and self._restore_sequence is None:
+                return None
             bound = self.spec.entries.get(entry)
             if (bound is None or bound.input_rows != 1 or type(finishing) is not bool
                     or finishing and bound.entry[1] is None):

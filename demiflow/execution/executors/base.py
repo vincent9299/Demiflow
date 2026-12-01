@@ -18,10 +18,30 @@ if TYPE_CHECKING:
 class DatasetExecutor:
     NAME = ""
 
+    def __init__(self):
+        """Observe an already active run for passive declaration composition."""
+        from demiflow.execution.pipeline.run_context import current_run
+        run = current_run()
+        self._declaration_run = run.ref if run is not None else None
+
+    def bind_declaration_scope(self, reference):
+        """Bind this original host port to its owner's already admitted run.
+
+        Composition reads this identity only. It grants no action permission,
+        does not start a run, and cannot rebind a port to another run.
+        """
+        from demiflow.execution.contracts.recovery_contract import RunRef
+        if type(reference) is not RunRef:
+            raise TypeError('Declaration scope needs its original RunRef')
+        previous = getattr(self, '_declaration_run', None)
+        if previous is not None and previous != reference:
+            raise ValueError('Dataset executor is already bound to another declaration scope')
+        self._declaration_run = reference
+
     @property
     def declaration_scope(self):
-        """Immutable composition identity shared by independently created public readers."""
-        return (self.NAME, self.resource_root)
+        """Passive scope identity shared by independently created public readers."""
+        return (self.NAME, self.resource_root, getattr(self, '_declaration_run', None))
 
     def execute(self, request: ActionSpec):
         """Run one SDK action through the execution-owned lifecycle."""

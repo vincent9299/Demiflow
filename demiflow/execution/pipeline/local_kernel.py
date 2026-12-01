@@ -65,6 +65,10 @@ def current_dataset_executor():
 def dataset_executor_scope(executor):
     from demiflow.data.execution_contract import _use_executor
 
+    from demiflow.execution.pipeline.run_context import current_run
+    run = current_run()
+    if run is not None:
+        executor.bind_declaration_scope(run.ref)
     return _use_executor(executor)
 
 

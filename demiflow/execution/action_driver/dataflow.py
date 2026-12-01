@@ -181,6 +181,7 @@ class DataflowExecution:
         self._phase_work_assignments = {}
         self._phase_capture_cohort = ()
         self._work_restore_refs = {}
+        self._restored_window_frontiers = {}
         self._started_works = set()
         self._pending_completions = {}
         self._last_released_work = {}
@@ -567,6 +568,9 @@ class DataflowExecution:
             contribution = self._recovery_contribution(stage, work.partition_id)
             restore_ref = None
             if contribution is not None:
+                if contribution.local_boundary_ref is not None and self._physical.checkpoint_storage_bytes is not None:
+                    prefix = self._checkpoint.confirmed_prefix(self._restore_image, work.work_id)
+                    self._restored_window_frontiers[work.work_id] = (contribution.cut_id, prefix['outputs'])
                 raw = encode_wire(contribution, type_name='CutContribution', bounds=self._bounds)
                 # The existing driver writer protects this launch carrier.
                 # Its dependencies remain held by the original ACKed image.
@@ -1102,7 +1106,12 @@ class DataflowExecution:
         else:
             # A prepend cannot consume its live input until its finite prefix
             # has reached EOI. Admit that prefix's existing finite phase first.
+            finite_consumers = {edge.consumer for edge in self._graph.edges
+                if any(spec.edge_id == edge.edge_id and spec.mode == 'finite_sealed'
+                       for spec in self._physical.exchanges)}
             needs_prefix = any(n.kernel.kind == 'StreamPrependOp'
+                or n.kernel.kind == 'union' and n.kernel.configuration.get('ordered')
+                   and n.occurrence_id in finite_consumers
                 or n.kernel.configuration.get('completion_barrier') == 'authenticated_finite_input'
                 for n in self._graph.nodes)
             self._phases = ((tuple(s.stage_id for s in stages),) if fits and prior is None and not needs_prefix and self._fit is None
@@ -1297,6 +1306,7 @@ class DataflowExecution:
                 del self._pending_completions[work_id]
         self._phase_work_assignments.clear()
         self._work_restore_refs.clear()
+        self._restored_window_frontiers.clear()
         self._started_works.clear()
         self._last_released_work = {key: value for key, value in self._last_released_work.items() if key in keep}
         self._by_partition.clear()
@@ -2463,7 +2473,8 @@ class DataflowExecution:
                              if self._capture_round is not None else {})
                     endpoint.send_business({"kind": "receipt", "cut_id": contribution.cut_id,
                         "commit_id": image.commit_id, 'work_id': contribution.work_id,
-                        'assignment_epoch': contribution.assignment_epoch, **extra})
+                        'assignment_epoch': contribution.assignment_epoch,
+                        **self._restored_output_occupancy(contribution.work_id, image), **extra})
                 except Exception:
                     if not self._publication_stopping:
                         raise
@@ -2579,6 +2590,25 @@ class DataflowExecution:
             self._storage_pause_round.dispatch_pause()
         return False
 
+    def _restored_output_occupancy(self, work_id, image):
+        """Project only this attempt's old blocks from the sole confirmed proof."""
+        original = self._restored_window_frontiers.get(work_id)
+        if original is None:
+            return {}
+        from ..contracts.local_boundary import checkpoint_stream_id
+        generation, frontiers = original
+        opened = self._checkpoint.confirmed_open_blocks(image)
+        outputs = {}
+        for frontier in frontiers:
+            stream = frontier['stream']
+            counts = outputs.setdefault(stream['edge_id'], {'rows': 0, 'deliveries': 0})
+            for block in opened.get(checkpoint_stream_id(stream), {}).values():
+                if block['last_route_sequence'] < frontier['through_route']:
+                    counts['rows'] += block['row_count']
+                    counts['deliveries'] += 1
+        return {'restored_output_holds': {'restore_cut_id': generation,
+            'sequence': image.cut.sequence, 'outputs': outputs}}
+
     def _resume_workers(self, *, publishing=False):
         if not publishing and not self._ensure_checkpoint_capacity():
             self._resume_after_storage = True
@@ -2623,6 +2653,7 @@ class DataflowExecution:
                 continue
             endpoint.send_business({'kind': 'resume', 'publishing': publishing,
                 'observation_rows': getattr(self._action, '_observation_rows', 0),
+                **self._restored_output_occupancy(endpoint._work_binding[0], self._restore_image),
                 **({'durable_peers_live': True} if getattr(self, '_durable_peers_live', False) else {}),
                 'source_credit': shares.get(key, {'rows': 0, 'bytes': 0})})
 

@@ -188,7 +188,7 @@ def _source_semantic_facts(source: SourcePlan) -> Mapping[str, Any]:
                 "chunk_bytes": source.chunk_bytes, "max_rows": source.max_rows,
                 "output": source.output}
     if isinstance(source, UnionSource):
-        return {"kind": "union", "inputs": len(source.inputs)}
+        return {"kind": "union", "inputs": len(source.inputs), "ordered": source.ordered}
     if type(source) is _LiteralEmptySource:
         return {"kind": "literal_empty"}
     raise _error("INVALID_CONTRACT", "unknown source plan: " + type(source).__name__)

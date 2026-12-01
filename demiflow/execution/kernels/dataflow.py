@@ -150,7 +150,7 @@ def invocation_output_bound(spec: KernelSpec, *, bounds, input_rows=1):
     kind, cfg = spec.kind, spec.configuration
     if cfg.get('completion_barrier') == 'ordered_fixed_write':
         return input_rows, input_rows * bounds.max_row_bytes
-    scalar = kind in ('FilterOp', 'LimitOp', 'RandomSampleOp', 'SelectColumnsOp',
+    scalar = kind in ('union', 'FilterOp', 'LimitOp', 'RandomSampleOp', 'SelectColumnsOp',
                       'DropColumnsOp', 'RenameColumnsOp', 'AddColumnOp')
     scalar = scalar or kind in ('MapOp', 'BoundMapOp') and (
         not cfg.get('streaming_map') or cfg.get('row_result') == 'mapping')

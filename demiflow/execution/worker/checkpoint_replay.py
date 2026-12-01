@@ -118,10 +118,26 @@ class CheckpointInputReplay:
                 gaps.append(item)
         return tuple(pending), tuple(gaps)
 
+    def blocks_stream(self, edge_id, producer_partition):
+        """Whether confirmed original material precedes a live stream input."""
+        return any(entry['value']['stream']['edge_id'] == edge_id
+                   and entry['value']['stream']['producer_partition'] == producer_partition
+                   and any(block['rows'] for block in entry['blocks'].values())
+                   for entry in self._entries)
+
     def step(self, runner):
         """Push at most one actual original row, then acknowledge its index."""
         from demiflow.execution.exchange.material_replay import iter_material_records
         while self.pending:
+            selected = next((index for index in range(self._position, len(self._tasks))
+                if runner.input_ready(self._tasks[index][0]['edge'].consumer,
+                                      self._tasks[index][0]['edge'].input_port)), None)
+            if selected is None:
+                return 0
+            if selected != self._position:
+                self.suspend_storage()
+                task = self._tasks.pop(selected)
+                self._tasks.insert(self._position, task)
             entry, material, block = self._tasks[self._position]
             from demiflow.execution.worker.checkpoint_window import growth_scope
             window = getattr(runner, '_checkpoint_window', None)

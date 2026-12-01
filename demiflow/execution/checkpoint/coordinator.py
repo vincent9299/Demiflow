@@ -333,6 +333,17 @@ class DataflowCheckpointCoordinator:
                 raise DataflowError('FENCED', 'Checkpoint prefix has no original confirmed boundary')
             return proof.next_prefixes[work_id]
 
+    def confirmed_open_blocks(self, image):
+        """Read the original ACK's unconsumed whole-block custody certificate."""
+        with self._lock:
+            self._check_open()
+            proof = self._last_boundary_proof
+            if (image is not self._last_image or proof is None
+                    or (proof.cut_id, proof.action_id, proof.sequence)
+                    != (image.cut.cut_id, self._action.action_id, image.cut.sequence)):
+                raise DataflowError('FENCED', 'Open blocks lack their original confirmed boundary')
+            return proof.open_blocks
+
     def update_residency(self, cut: CutRequest, residency) -> None:
         import copy
         with self._lock:

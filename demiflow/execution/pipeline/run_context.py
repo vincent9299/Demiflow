@@ -466,6 +466,7 @@ class RunContext:
             workers=execution.workers or min(4, planning.max_parallelism), block_size=execution.block_size,
             resource_root=execution.resource_root, diagnostics_root=execution.diagnostics_root,
             planning_policy=planning)
+        self.default_executor.bind_declaration_scope(self.ref)
         self._journal_connections.callback(self.default_executor.close)
         scope = dataset_executor_scope(self.default_executor)
         scope.__enter__()

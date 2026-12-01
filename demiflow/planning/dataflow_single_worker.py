@@ -10,6 +10,9 @@ from ..resources.contracts import ResourceProfile
 def fuse_single_worker_dag(graph, stages, *, policy, bounds, hosts):
     if not policy.fusion or policy.max_active_workers != 1 or len(stages) < 2:
         return stages
+    if any(node.kernel.kind == 'union' and node.kernel.configuration.get('ordered')
+           for node in graph.nodes):
+        return stages
     if any('graph_route' in node.kernel.configuration for node in graph.nodes):
         return stages  # Declared reader partitions have independent identities.
     concurrent = any(node.kernel.kind in {'AsyncMapOp','BatchMapOp','StreamGroupBatchesOp'}
