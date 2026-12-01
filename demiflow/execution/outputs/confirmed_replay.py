@@ -61,7 +61,7 @@ def prepare(subscription, publication, facts, *, store):
             raise DataflowError('FENCED', 'Confirmed work changed its cumulative output partition')
         previous = {key: value[key] for key in ('work_id', 'stage_id', 'chunk')}
         entry = dict(work_id=work.work_id, manifest=value, total=value['rows'], read=0, consumed=0,
-                     eof=False, range_start=0, complete=completion is not None)
+                     eof=False, range_start=value['rows'], complete=completion is not None)
         from .drained import admit
         admit(subscription, (*entries, entry))
         entries.append(entry)

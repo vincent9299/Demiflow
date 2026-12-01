@@ -285,13 +285,13 @@ def project_candidate(coordinator, pending, *, store):
         MappingProxyType(dict(pending.local_boundaries)), cut, contributions)
 
 
-def make_image(projection, *, commit_id, source_vector, confirmed, model_bindings, bounds):
+def make_image(projection, *, commit_id, source_vector, confirmed, model_bindings, bounds, drained_outputs=()):
     """The one finalized image carries both original provenance and reliable roots."""
     from demiflow.execution.contracts.chunk_checkpoint import IMAGE_SCHEMA, material_dependencies
     from demiflow.execution.contracts.dataflow import RecoveryImage, recovery_material_lower_bound
     from demiflow.execution.contracts.local_boundary import local_boundary_roots
     cut, values = projection.request, projection.contributions
-    roots, completions = material_dependencies(cut, cut.chunk_frontiers, ())
+    roots, completions = material_dependencies(cut, cut.chunk_frontiers, drained_outputs)
     roots.update(completions.values())
     roots.update(recovery_material_lower_bound(cut, values, source_vector, confirmed))
     for value in projection.boundaries.values():
@@ -301,7 +301,7 @@ def make_image(projection, *, commit_id, source_vector, confirmed, model_binding
     return RecoveryImage(commit_id, cut, values, confirmed, source_vector, model_bindings,
         schema=IMAGE_SCHEMA, completed_work=whole, chunk_frontiers=cut.chunk_frontiers,
         resume_work_ids=tuple(sorted(value.work_id for value in values if value.completion_ref is None)),
-        material_roots=tuple(roots), evidence_refs=(), drained_outputs=())
+        material_roots=tuple(roots), evidence_refs=(), drained_outputs=drained_outputs)
 
 
 def verify_ranges(image, *, boundaries, completions, physical, store, bounds):
@@ -469,6 +469,9 @@ def verify_confirmed_image(coordinator, image):
     validate_roles(image.cut, completed)
     verify_ranges(image, boundaries=boundaries, completions=completed,
         physical=coordinator._physical, store=coordinator._store, bounds=bounds)
+    from .drained import validate
+    for output in image.drained_outputs:
+        validate(coordinator, output, image.cut, completed, store=coordinator._store, confirmed=True)
     projection = ChunkProjection(image.cut, image.contributions, completed, boundaries, image.cut, image.contributions)
     return boundary_proof_for(projection, physical=coordinator._physical,
                               action_id=coordinator._action.action_id, digests=digests)

@@ -122,6 +122,11 @@ def checkpoint_storage_bound(graph, stages, *, bounds, exchanges=(), residency=N
             if states + local + chunk.local_bytes + chunk.frontier_bytes > bounds.max_state_bytes:
                 return None
             total += chunk.material_bytes + 2 * (chunk.frontier_bytes + chunk.local_bytes)
+            if chunk_policy.handoff_mode == 'memory_incremental':
+                # Drained adds one original range forest/manifest before the
+                # ordinary combine. The same 12 writer-format query bounds it;
+                # payload still belongs to the worker/run, never this P reserve.
+                total += publication
             if total >= 2**63 or total > bounds.max_spill_bytes:
                 return None
         return total
@@ -185,7 +190,7 @@ def _validate_ref(ref, *, what: str) -> None:
 class _PendingCut:
     __slots__ = ("request", "contributions", "digests", "boots", "aborted", "residency", "inherited",
                  "completion_contributions", "owned_refs", "storage_key", "logical_units", "captures", "initial_request",
-                 "saved_captures", "publication_store", "captured_events", "local_boundaries", "boundary_digests", "chunk_projection")
+                 "saved_captures", "publication_store", "captured_events", "local_boundaries", "boundary_digests", "chunk_projection", "drained_outputs")
 
     def __init__(self, request: CutRequest):
         self.request = request
@@ -207,6 +212,7 @@ class _PendingCut:
         self.local_boundaries = {}
         self.boundary_digests = {}
         self.chunk_projection = None
+        self.drained_outputs = ()
 
 
 @dataclass(frozen=True)
@@ -339,6 +345,38 @@ class DataflowCheckpointCoordinator:
                 remaining -= ref.size_bytes
             validate_roles(image.cut, result)
             return result
+
+    def drained_plans(self, cut_id):
+        """Select only complete actual memory windows within this registered cut."""
+        from .chunk_projection import project_candidate
+        from .drained import members, confirmed_work
+        with self._lock:
+            pending = self._pending[cut_id]
+            if pending.request.schema != 'demiflow.dataflow_cut_request.v5':
+                return ()
+            if set(pending.contributions) != set(pending.request.participants):
+                raise DataflowError('FENCED', 'Drained preparation precedes the original complete capture')
+            if pending.publication_store is None:
+                pending.publication_store = self._store.for_checkpoint(pending.storage_key)
+            if pending.chunk_projection is None:
+                pending.chunk_projection = project_candidate(self, pending, store=pending.publication_store)
+            projection, result = pending.chunk_projection, []
+            for domain, frontier in projection.request.chunk_frontiers.items():
+                if (self._physical.chunk_policies[domain].handoff_mode != 'memory_incremental'
+                        or frontier.ready_work or frontier.completed or frontier.building_chunks
+                        or not frontier.retained_deliveries):
+                    continue
+                if any(work.chunk is not None and work.chunk.domain_id == domain and key not in projection.completions
+                       for key, work in projection.request.work_specs.items()):
+                    continue
+                sinks = {sink for key in frontier.retained_deliveries
+                         for sink in projection.completions[key].sinks}
+                for sink in sorted(sinks):
+                    facts, starts, ends = members(self, projection.request, projection.completions, domain, sink)
+                    result.append(dict(domain_id=domain, sink_id=sink, start_cursors=starts, end_cursors=ends,
+                        completion='source_exhausted' if frontier.finished else 'prefix', cut_id=cut_id,
+                        confirmed_work=confirmed_work(self, {work.work_id for work, _ in facts}, sink)))
+            return tuple(result)
 
     def confirmed_terminal_work(self, image, sink_id):
         """Return only this exact ACK's unconsumed current terminal window.
@@ -931,6 +969,13 @@ class DataflowCheckpointCoordinator:
 
     # -- D003 -------------------------------------------------------------
     def contribute(self, contribution: CutContribution) -> None:
+        from demiflow.execution.contracts.dataflow import DrainedDomainOutput
+        if type(contribution) is DrainedDomainOutput:
+            from .drained import contribute
+            with self._lock:
+                self._check_open()
+                contribute(self, contribution)
+            return
         if isinstance(contribution, CutContribution) and contribution.local_boundary_ref is not None:
             raise DataflowError('FENCED', 'Local boundary requires the authenticated saved capture path')
         self._contribute(contribution)
@@ -1191,7 +1236,8 @@ class DataflowCheckpointCoordinator:
             source_vector = self._merge_source_vector(contributions)
             if chunk_cut:
                 image = make_image(projection, commit_id='0' * 64, source_vector=source_vector,
-                    confirmed={}, model_bindings=model_bindings, bounds=self._physical.bounds)
+                    confirmed={}, model_bindings=model_bindings, bounds=self._physical.bounds,
+                    drained_outputs=pending.drained_outputs)
                 verify_ranges(image, boundaries=projection.boundaries, completions=projection.completions,
                     physical=self._physical, store=self._store, bounds=self._physical.bounds)
             else:
@@ -1235,19 +1281,31 @@ class DataflowCheckpointCoordinator:
                 work = publication_work[contribution.work_id]
                 if set(contribution.sinks) != stage_sinks[work.stage_id]:
                     raise DataflowError('FENCED', 'Output contribution omits or adds a sealed terminal, including empty output')
+            drained_members = {}
+            if pending.drained_outputs:
+                from .drained import validate
+                for output in pending.drained_outputs:
+                    covered = validate(self, output, request, projection.completions, store=publication_store)
+                    prior = drained_members.get(output.sink_id, frozenset())
+                    if prior & covered:
+                        raise DataflowError('FENCED', 'Drained domains overlap the same original terminal work')
+                    drained_members[output.sink_id] = prior | covered
             for sink_id, sink in sinks.items():
+                covered = drained_members.get(sink_id, frozenset())
                 members = tuple(c for c in sink_contributions
-                    if sink_id in stage_sinks[publication_work[c.work_id].stage_id])
+                    if sink_id in stage_sinks[publication_work[c.work_id].stage_id] and c.work_id not in covered)
                 expected_work = {key: work for key, work in publication_work.items()
-                                 if sink_id in stage_sinks[work.stage_id]}
+                                 if sink_id in stage_sinks[work.stage_id] and key not in covered}
                 refs = tuple(c.sinks[sink_id] for c in members)
                 prefix = None if self._last_image is None else self._last_image.confirmed_sinks.get(sink_id)
-                if not expected_work and prefix is None:
+                drained = tuple(output for output in pending.drained_outputs if output.sink_id == sink_id)
+                if not expected_work and prefix is None and not drained:
                     # Earlier residency phases have real recovery state but no
                     # terminal work yet. They cannot invent an empty output.
                     continue
                 manifest = combine_prepared_sinks(refs, sink_id=sink_id, store=publication_store,
-                    bounds=self._physical.bounds, expected_work=expected_work, confirmed_prefix=prefix)
+                    bounds=self._physical.bounds, expected_work=expected_work, confirmed_prefix=prefix,
+                    drained_outputs=drained)
                 outputs[sink_id] = (sink, {**manifest, "final": request.final})
             prepared_sinks = {key: value[0] for key, value in outputs.items()}
             finalize_states = None
@@ -1258,7 +1316,8 @@ class DataflowCheckpointCoordinator:
                 def finalize_states(context, prepared):
                     confirmed = self._confirmed_sinks(thaw_json(prepared), prepared_sinks)
                     image = (make_image(projection, commit_id=context.commit_id, source_vector=source_vector,
-                        confirmed=confirmed, model_bindings=model_bindings, bounds=self._physical.bounds)
+                        confirmed=confirmed, model_bindings=model_bindings, bounds=self._physical.bounds,
+                        drained_outputs=pending.drained_outputs)
                         if chunk_cut else self._project_whole_image(context.commit_id, request, contributions,
                             source_vector, confirmed, model_bindings, pending.residency))
                     self._validate_whole_residency(image, pending.residency, recovering=False)
