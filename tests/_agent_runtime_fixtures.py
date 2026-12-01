@@ -49,19 +49,12 @@ def resume_collect(dataset, reference):
         return dataset.take_all(max_rows=1_000_000, max_bytes=1024**3)
 
 
-def call_metrics(row):
-    """Aggregate returned worker trace, never the unexecuted driver declaration."""
-    from demiflow.execution.journal.run_telemetry import CallMetrics
+def call_attempts(row):
+    """Read explicitly requested business traces without default telemetry objects."""
     call = row.get('call') or row['error']['call']
-    metrics = CallMetrics()
     turns = call.get('environment', {}).get('turns')
-    if turns is None:
-        metrics.observe(call)
-    else:
-        for turn in turns:
-            for attempt in turn.get('attempts') or [turn]:
-                metrics.observe(attempt)
-    return metrics.summary()
+    return [attempt for turn in (turns if turns is not None else [call])
+            for attempt in turn.get('attempts') or [turn]]
 
 
 def collect_actor_component(declaration):

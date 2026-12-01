@@ -13,7 +13,7 @@ from demiflow.environment import OperatorEnvironment
 from demiflow.operator_llm.parser import parse_prompt_pack
 from demiflow.operator_llm.tokens import CharacterBudget
 from test_map_prompt_async import PACK, server
-from _agent_runtime_fixtures import collect_before_commit, resume_collect, call_metrics, collect_actor_component
+from _agent_runtime_fixtures import collect_before_commit, resume_collect, call_attempts, collect_actor_component
 
 
 @pytest.fixture
@@ -180,9 +180,10 @@ def test_two_turn_native_read_and_replay(server, resource, tmp_path, monkeypatch
         assert 'error' not in row, row.get('error')
         assert row['answer'] == 'based on full context'
         assert row['call']['reused'] is replay
-        metrics = call_metrics(row)
-        assert metrics['call_records'] == 2 and metrics['reused'] == (2 if replay else 0)
-        assert metrics['input_tokens'] == (0 if replay else 20)
+        attempts = call_attempts(row)
+        assert len(attempts) == 2 and all(item['reused'] is replay for item in attempts)
+        # Saved provider usage remains true on replay; no new charge is inferred.
+        assert [item['usage']['prompt_tokens'] for item in attempts] == [10, 10]
         trace = row['call']['environment']
         assert len(trace['turns']) == 2 and len(trace['observations']) == 1
         assert any(m['text'] == 'Full qualifying context.' for m in trace['observations'][0]['result']['materials'])
@@ -376,10 +377,12 @@ def test_invalid_response_repair_uses_turn_budget_and_replays(server, tmp_path, 
         assert len(trace['turns']) == 2 and len(trace['observations']) == 1
         assert trace['observations'][0]['result']['code'] == code
         assert row['call']['reused'] is replay
-        metrics = call_metrics(row)
-        assert metrics['call_records'] == 2
-        assert metrics['input_tokens'] == (0 if replay else 20)
+        attempts = call_attempts(row)
+        assert len(attempts) == 2 and all(item['reused'] is replay for item in attempts)
+        assert [item['usage']['prompt_tokens'] for item in attempts] == [10, 10]
     assert len(server['requests']) == 2
+    from demiflow.execution.journal.run_journal import RunJournal
+    assert RunJournal(reference.directory).budget_consumed('requests') == 2
 
 
 @pytest.mark.parametrize('invalid', [
@@ -475,12 +478,18 @@ def test_offline_repair_read_final_with_images_and_output_mapping(server, resour
     picture = 'data:image/png;base64,aGVsbG8='
     pack = PACK.replace('{{ payload | json }}', '{{ payload | json }}\n      {{ pictures | numbered_image }}')
     ctx = DataAPI()
+    from demiflow.execution import RunContext
+    attempts = []
     def run():
-        return collect(ctx.from_items([{'item': 'question', 'resources': {'D1': resource}, 'pixels': [picture]}])
+        with RunContext.start(tmp_path / ('offline-run-' + str(len(attempts)))) as context:
+            attempts.append(context)
+            result = collect(ctx.from_items([{'item': 'question', 'resources': {'D1': resource}, 'pixels': [picture]}])
             .map_agent('enrich', config=configured_agent(pack, OperatorEnvironment(resources='resources')),
                 inputs={'payload': 'item', 'pictures': 'pixels'}, outputs={'result': 'verdict'},
                 call_output='call', error_output='error', max_requests=0,
                 options={'offline_store': {'path': str(tmp_path / 'calls.sqlite')}}))[0]
+        assert context.journal.budget_consumed('requests') == 0
+        return result
     responses = [malformed, {'api_calls': [api_call(resource)], 'response': None},
                  {'api_calls': [], 'response': {'result': 'verified'}}]
     for index, response in enumerate(responses):
@@ -501,7 +510,7 @@ def test_offline_repair_read_final_with_images_and_output_mapping(server, resour
         row = run()
         assert row['verdict'] == 'verified' and 'error' not in row
         assert len(row['call']['environment']['turns']) == 3
-    assert not server['requests'] and ctx.prompt_usage()['provider_requests_started'] == 0
+    assert not server['requests'] and len(attempts) == 5
 
 
 

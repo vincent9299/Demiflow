@@ -15,7 +15,7 @@ from demiflow.operator_llm.parser import parse_prompt_pack
 from demiflow.operator_llm.sqlite_journal import SQLitePromptJournal
 from test_agentmap_async import resource, collect, configured_agent
 from test_map_prompt_async import PACK
-from _agent_runtime_fixtures import collect_before_commit, resume_collect, call_metrics, collect_actor_component
+from _agent_runtime_fixtures import collect_before_commit, resume_collect, call_attempts, collect_actor_component
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.journal.run_journal import RunJournal
 from demiflow.operator_llm.journal import UncertainPromptCall
@@ -234,7 +234,8 @@ def test_read_callback_same_native_operator_and_replay(app_server, resource, tmp
         assert row['answer'] == 'done' and row['call']['reused'] is replay
         assert row['call']['budget_unit'] == 'codex_session'
         assert len(row['call']['environment']['observations']) == 1
-        assert call_metrics(row)['input_tokens'] == (0 if replay else 12)
+        attempt, = call_attempts(row)
+        assert attempt['reused'] is replay and attempt['usage']['input_tokens'] == 12
     assert RunJournal(ref.directory).budget_consumed('requests') == 1
     assert len([e for e in events(app_server) if e.get('received', {}).get('method') == 'turn/start']) == 1
     assert_stopped(app_server)
