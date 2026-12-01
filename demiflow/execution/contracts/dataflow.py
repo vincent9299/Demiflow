@@ -826,6 +826,37 @@ class SourcePoll:
 
 
 @dataclass(frozen=True)
+class Distribution:
+    schema: str
+    kind: str
+    partitions: tuple[str, ...]
+    keys: tuple[str, ...] = ()
+    key_encoding_version: str | None = None
+    partition_function: str | None = None
+    order: str = 'none'
+    boundaries_ref: ArtifactRef | None = None
+
+    def __post_init__(self):
+        from .distribution import validate_layout, KINDS, ORDERS, SCHEMA
+        _enum(self.schema, 'Distribution.schema', {SCHEMA})
+        _enum(self.kind, 'Distribution.kind', KINDS)
+        _enum(self.order, 'Distribution.order', ORDERS)
+        object.__setattr__(self, 'partitions', _str_tuple(self.partitions, 'Distribution.partitions'))
+        if not isinstance(self.keys, (list, tuple)):
+            raise _err('Distribution.keys must be a bounded column sequence')
+        keys = tuple(_text(key, 'Distribution.keys') for key in self.keys)
+        object.__setattr__(self, 'keys', keys)
+        _opt_text(self.key_encoding_version, 'Distribution.key_encoding_version')
+        _opt_text(self.partition_function, 'Distribution.partition_function')
+        if self.boundaries_ref is not None:
+            _ref(self.boundaries_ref, 'Distribution.boundaries_ref')
+        validate_layout(schema=self.schema, kind=self.kind, partitions=self.partitions,
+            keys=keys, key_encoding_version=self.key_encoding_version,
+            partition_function=self.partition_function, order=self.order,
+            boundaries_ref=self.boundaries_ref)
+
+
+@dataclass(frozen=True)
 class StageSpec:
     stage_id: str
     occurrences: tuple[str, ...]

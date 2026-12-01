@@ -66,6 +66,12 @@ def aref(key: str | None = None) -> d.ArtifactRef:
 
 
 _WIRE_OVERRIDE = {
+    'PhysicalDataflow': {'schema': 'demiflow.physical_dataflow.v5'},
+    'ChunkPolicy': {'occurrences': (sha('node'),), 'source_split_ids': (sha('split'),),
+                    'handoff_mode': 'memory_incremental'},
+    'Distribution': {'kind': 'unknown', 'partitions': ('p0',), 'keys': (),
+                     'key_encoding_version': None, 'partition_function': None,
+                     'order': 'none', 'boundaries_ref': None},
     "TerminalResult": {"write_receipts": {}},
     "TransportEndpoint": {"allocation_id": "allocation", "carriers": ("tcp",),
                           "formats": ("record_frames",)},
@@ -83,6 +89,12 @@ _WIRE_OVERRIDE = {
 
 def _min(spec):
     kind = spec[0]
+    if kind == 'union':
+        return make(spec[1][0])
+    if kind in ('unionmap', 'dtomap'):
+        return {}
+    if kind == 'position':
+        return (0, 0)
     if kind == "runref":
         from demiflow.execution.contracts.recovery_contract import RunRef
         return RunRef("/tmp/demiflow-contract-run", "run-1")
@@ -167,6 +179,9 @@ def make(type_name, **overrides):
     else:
         kwargs = _nonwire(type_name)
     kwargs.update(overrides)
+    if type_name == 'WorkChunk' and not overrides:
+        kwargs['end_cursor'] = dataclasses.replace(kwargs['start_cursor'], end_of_input=True)
+        kwargs['last_in_split'] = True
     if type_name == 'WorkCompletion':
         if 'work_id' not in overrides:
             kwargs['work_id'] = c.compute_whole_work_id(

@@ -151,7 +151,16 @@ def _dtos(name):
     return ("dtos", name)
 
 
+from .dataflow import Distribution
+from .distribution import SCHEMA as DISTRIBUTION_SCHEMA, KINDS as DISTRIBUTION_KINDS, ORDERS as DISTRIBUTION_ORDERS
+
+
 _WIRE_TYPES = {
+    'Distribution': (Distribution, (
+        ('schema', ('lit', DISTRIBUTION_SCHEMA)), ('kind', _e(DISTRIBUTION_KINDS)),
+        ('partitions', _STRS), ('keys', ('texts', 256)), ('key_encoding_version', _ot()),
+        ('partition_function', _ot()), ('order', _e(DISTRIBUTION_ORDERS)), ('boundaries_ref', _OR),
+    )),
     "WorkChunk": (WorkChunk, (
         ('schema', ('lit', 'demiflow.work_chunk.v1')), ('domain_id', _S),
         ('split_ordinal', _i()), ('chunk_ordinal', _i()),
@@ -757,6 +766,8 @@ def _wire_fields(type_name, payload, *, wire_schema=None):
 
 
 def _frame_schema(type_name, payload):
+    if type_name == 'Distribution':
+        return 'demiflow.runtime_wire.v6'
     if (type_name == 'PhysicalDataflow' and payload.get('schema') == 'demiflow.physical_dataflow.v7'
             or type_name == 'HostDescriptor' and ('source_domains' in payload or 'online_reclamation_domains' in payload)
             or type_name == 'ExchangeSpec' and 'chunk_domain_id' in payload
@@ -994,6 +1005,11 @@ def _cross_stagespec(p):
         raise _err("StageSpec replicas must satisfy min<=target<=max")
 
 
+def _cross_distribution(payload):
+    from .distribution import validate_layout
+    validate_layout(**payload)
+
+
 def _cross_finitescope(p):
     if len(p["membership"]) != len(set(p["membership"])):
         raise _err("FiniteScope.membership must be unique")
@@ -1025,6 +1041,7 @@ def _cross_recoveryimage(payload):
 
 
 _CROSS_VALIDATORS = {
+    'Distribution': _cross_distribution,
     "TerminalResult": _cross_terminalresult,
     "RunResult": _cross_runresult,
     "WorkerAssignment": _cross_transport_assignment,
