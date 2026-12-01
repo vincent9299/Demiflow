@@ -27,11 +27,17 @@ def typed_source(tmp_path, kind):
 
 @pytest.mark.parametrize('kind', ['arrow', 'pandas', 'lance'])
 @pytest.mark.parametrize('action', ['schema', 'take_batch', 'materialize'])
-def test_empty_typed_public_result_keeps_exact_schema(tmp_path, kind, action):
+def test_empty_typed_public_result_keeps_exact_schema(tmp_path, kind, action, monkeypatch):
     build, expected = typed_source(tmp_path, kind)
     with data.local_execution():
         ds = build()
         if action == 'schema':
+            if kind == 'lance':
+                # The URI/version declaration contains no Arrow schema. The
+                # passive query must not open even this locally empty table.
+                monkeypatch.setattr(lance, 'dataset', lambda *a, **kw: pytest.fail('passive schema opened source'))
+                assert ds.schema() is None
+                return
             actual = ds.schema()
         elif action == 'take_batch':
             batch = ds.take(3, format='pyarrow')
