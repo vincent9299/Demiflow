@@ -107,6 +107,29 @@ def source_chunk_metadata_bounds(snapshot: SourceSnapshot, split: SourceSplit,
     return sizes
 
 
+def source_control_memory_bound(snapshot: SourceSnapshot, split: SourceSplit,
+                                *, bounds: Bounds) -> int | None:
+    """Return this source owner's closed cursor resident bound, without I/O.
+
+    Driver control admission consumes the same grammar as source checkpoint
+    admission. It must not derive a resident allowance from average JSON size,
+    inspect business rows, or reinterpret a source kind itself. The bound
+    counts every leaf independently, including maximum legal reference fields.
+    """
+    templates = _source_templates(snapshot, split)
+    if templates is None:
+        return None
+    from demiflow.execution.contracts.record_codec import metadata_structure_bound, _json_shape
+    try:
+        _json_shape(templates[0], min(bounds.max_control_bytes, bounds.max_state_bytes))
+    except DataflowError as exc:
+        if exc.code == 'BUDGET_EXCEEDED':
+            return None
+        raise
+    size = metadata_structure_bound(templates[0])
+    return size if size <= bounds.max_resident_bytes else None
+
+
 def validate_source_chunk_metadata(snapshot, split, cursor, record, *, bounds):
     """Verify an actual source value against the same closed proof before framing.
 

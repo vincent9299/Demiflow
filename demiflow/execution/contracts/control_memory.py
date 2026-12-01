@@ -13,6 +13,23 @@ from .dataflow import WorkerEvent
 from .dataflow_errors import DataflowError
 
 
+def control_frame_memory(raw):
+    """Bound parse plus frozen DTO coexistence using the original codec scan.
+
+    The reader already owns its fixed raw/read-ahead window. This charge is
+    acquired before json.loads and remains attached to the returned event until
+    its actual receiver transfers or releases it. Two original parse workspaces
+    cover the mutable wire object and its immutable platform reconstruction.
+    """
+    if type(raw) not in (bytes, bytearray):
+        raise DataflowError('INVALID_CONTRACT', 'Control frame memory needs original encoded bytes')
+    from .recovery_contract import MAX_DOCUMENT_BYTES
+    if len(raw) > MAX_DOCUMENT_BYTES:
+        raise DataflowError('BUDGET_EXCEEDED', 'Control frame exceeds its original envelope')
+    from .record_codec import raw_workspace
+    return 4096 + 2 * raw_workspace(raw, typed=False)
+
+
 def json_memory(value, *, maximum):
     """Bound retained strict JSON before thawing or encoding another copy.
 

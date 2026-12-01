@@ -89,7 +89,14 @@ class ControlFrameReader:
         self._partial_at = None
         self._eof = False
 
-    def read_ready(self, *, max_messages):
+    def read_ready(self, *, max_messages, admission=None):
+        """Decode only an admitted frame; byte backpressure leaves it here.
+
+        An optional trusted driver admission uses acquire(raw)/accept(value,
+        hold). It borrows the original control account, not a new transport
+        authority. No admission object means the existing Worker/read path.
+        The original finite raw window pays its temporary undecoded slice.
+        """
         import select
         if type(max_messages) is not int or max_messages < 1:
             raise RecoveryContractError('Control read needs a positive event budget')
@@ -103,7 +110,17 @@ class ControlFrameReader:
             if frame_bytes is not None and len(self._buffer) >= frame_bytes:
                 if messages and decoded_bytes + frame_bytes > _MAX_CONTROL_BYTES:
                     break
-                if len(self._buffer) == frame_bytes:
+                hold = None
+                if admission is not None:
+                    # This finite raw slice is covered by the reader's raw
+                    # workspace. No JSON tree exists until acquire succeeds.
+                    raw = self._buffer[4:frame_bytes]
+                    hold = admission.acquire(raw)
+                    if hold is None:
+                        del raw
+                        break
+                    del self._buffer[:frame_bytes]
+                elif len(self._buffer) == frame_bytes:
                     raw, self._buffer = self._buffer, bytearray()
                     del raw[:4]
                 else:
@@ -111,7 +128,15 @@ class ControlFrameReader:
                     # and the remaining input together remain bounded.
                     raw = self._buffer[4:frame_bytes]
                     del self._buffer[:frame_bytes]
-                messages.append(json.loads(raw))
+                try:
+                    value = json.loads(raw)
+                    if admission is not None:
+                        admission.accept(value, hold)
+                    messages.append(value)
+                except BaseException:
+                    if hold is not None:
+                        hold.release()
+                    raise
                 del raw
                 decoded_bytes += frame_bytes
                 self._partial_at = None

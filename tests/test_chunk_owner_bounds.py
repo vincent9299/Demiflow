@@ -10,7 +10,9 @@ from demiflow.execution.contracts.dataflow import ArtifactRef, Record, SourceCur
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.execution.sources.source_readers import source_chunk_metadata_bounds
-from demiflow.execution.sources.chunk_metadata import validate_source_chunk_metadata, validate_source_control
+from demiflow.execution.sources.chunk_metadata import (
+    validate_source_chunk_metadata, validate_source_control, source_control_memory_bound,
+)
 from demiflow.execution.storage.segments import chunk_storage_bound, SegmentForest, RECORDS_MEDIA
 from demiflow.execution.storage.staging import staging_reservation_bound, grow_staging
 from test_runtime_v3_x import make_bounds
@@ -41,6 +43,11 @@ def test_source_closed_maxima_cover_actual_cursor_and_record_without_reading(kin
     validate_source_chunk_metadata(snapshot, split, cursor, record, bounds=bounds)
     assert 0 < cursor_limit < bounds.max_control_bytes
     assert 0 < record_limit < bounds.max_control_bytes
+    from demiflow.execution.contracts.record_codec import metadata_structure_bound
+    from demiflow.execution.contracts.dataflow_codec import encode_wire
+    memory = source_control_memory_bound(snapshot, split, bounds=bounds)
+    actual = json.loads(encode_wire(cursor, type_name='SourceCursor', bounds=bounds))['payload']
+    assert metadata_structure_bound(actual) < memory <= bounds.max_resident_bytes
     with pytest.raises(DataflowError, match='undeclared'):
         validate_source_chunk_metadata(snapshot, split, replace(cursor, offset=dict(offset, extra=1)),
                                        record, bounds=bounds)
@@ -51,6 +58,10 @@ def test_unknown_source_width_has_no_small_sample_fallback():
     assert source_chunk_metadata_bounds(replace(snapshot, kind='sql'), split, bounds=make_bounds()) is None
     assert source_chunk_metadata_bounds(replace(snapshot, kind='lance'), split, bounds=make_bounds()) is None
     assert source_chunk_metadata_bounds(snapshot, split, bounds=make_bounds(max_control_bytes=128)) is None
+    assert source_control_memory_bound(replace(snapshot, kind='sql'), split, bounds=make_bounds()) is None
+    assert source_control_memory_bound(replace(snapshot, kind='lance'), split, bounds=make_bounds()) is None
+    assert source_control_memory_bound(snapshot, split, bounds=make_bounds(max_control_bytes=128)) is None
+    assert source_control_memory_bound(snapshot, split, bounds=make_bounds(max_resident_bytes=128)) is None
     with pytest.raises(DataflowError, match='identity'):
         source_chunk_metadata_bounds(snapshot, replace(split, source_id='b' * 64), bounds=make_bounds())
 
