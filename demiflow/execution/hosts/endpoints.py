@@ -757,11 +757,13 @@ class _EndpointBase:
         control = self._services.journal_service
         if control.control_account_bound():
             from demiflow.execution.contracts.dataflow import JOURNAL_EVENT_KINDS
+            from demiflow.execution.contracts.dataflow_kinds import EXECUTION_SHARE_EVENTS
             # Reuse the original retained endpoint queue. Do not consume K3
             # replies or business events, and allow returns behind a full lane.
             for _ in range(len(self._events)):
                 event = self._events.popleft()
-                if event.kind not in JOURNAL_EVENT_KINDS or not control.submit(event):
+                if (event.kind in EXECUTION_SHARE_EVENTS or event.kind not in JOURNAL_EVENT_KINDS
+                        or not control.submit(event)):
                     self._events.append(event)
         for completed in control.poll_worker_replies(
                 max_replies=self._services.bounds.max_pending_events,

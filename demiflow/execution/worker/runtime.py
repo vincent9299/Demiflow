@@ -823,7 +823,9 @@ class WorkerJournalClient:
         if kind == 'execution_share_request':
             return decode_execution_share_reply(reply, bounds=self._bounds)
         if reply is not None:
-            raise DataflowError('INVALID_CONTRACT', 'Execution control expects an empty success')
+            raise DataflowError('INVALID_CONTRACT', 'Execution control expects an empty success: '
+                + kind + ' returned ' + type(reply).__name__ + ' '
+                + repr(tuple(reply)[:8] if isinstance(reply, Mapping) else None))
         return None
 
     def request_share_sender(self):

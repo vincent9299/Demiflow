@@ -790,6 +790,8 @@ class DriverJournalService:
     def submit(self, event: WorkerEvent) -> bool:
         if self._closed:
             return False
+        if event.kind in EXECUTION_SHARE_EVENTS:
+            raise DataflowError('INVALID_CONTRACT', 'Execution shares require the original scheduler control route')
         _lease_matches(self._action, event)
         if event.kind not in JOURNAL_EVENT_KINDS:
             raise DataflowError("INVALID_CONTRACT", "event kind is not a journal command")
@@ -1145,6 +1147,8 @@ class DriverJournalService:
                                 payload_ref=None, error_code=getattr(error, 'code', 'UNKNOWN_EFFECT'))
 
     def dispatch(self, event: WorkerEvent) -> ControlReply:
+        if event.kind in EXECUTION_SHARE_EVENTS:
+            raise DataflowError('INVALID_CONTRACT', 'Execution shares require the original scheduler control route')
         if self._closed:
             raise DataflowError('FENCED', 'Journal service is closed')
         _lease_matches(self._action, event)
