@@ -51,6 +51,7 @@ GUARDS = (
     'tests/test_search_ordinary_kernel.py',
     'tests/test_operator_metrics.py',
     'tests/test_graph_custom_write.py',
+    'tests/test_forge_explicit_write_submission.py',
     'tests/test_write_selection_projection.py',
     'tests/test_forge_release_boundaries.py',
     'tests/test_release_gate.py',

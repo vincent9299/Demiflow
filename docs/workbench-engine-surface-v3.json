@@ -67,10 +67,6 @@
         "demiflow.execution.hosts.execution_recovery",
         "retained_process_units"
       ],
-      "stream_limits": [
-        "demiflow.execution.compiler_support.payload_limits",
-        "stream_limits"
-      ],
       "training_deployment_reference": [
         "demiflow.execution.pipeline.training_deployment",
         "training_deployment_reference"
@@ -96,10 +92,6 @@
       "RunReadError": [
         "demiflow.execution.journal.run_reader",
         "RunReadError"
-      ],
-      "VERSION": [
-        "demiflow.execution.compiler_support.capabilities",
-        "VERSION"
       ],
       "action_recovery_facts": [
         "demiflow.execution.journal.run_reader",
@@ -184,10 +176,6 @@
       "series": [
         "demiflow.execution.journal.run_telemetry",
         "series"
-      ],
-      "stream_residency": [
-        "demiflow.planning.dataflow_policy",
-        "stream_residency"
       ],
       "verify_graph_write_no_effect": [
         "demiflow.execution.journal.graph_publications",

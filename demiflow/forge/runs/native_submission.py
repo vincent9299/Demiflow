@@ -22,6 +22,21 @@ class _Discard:
         return None
 
 
+def _match_declared_targets(outputs, targets):
+    """An explicit output grant must match exactly one compiled Lance WriteOp."""
+    if not targets:
+        return
+    actual={output['uri']:output for output in outputs}
+    if len(actual)!=len(outputs) or set(actual)!=set(targets):
+        raise ForgeError('Every declared output must match one compiled WriteOp target')
+    for uri,declared in targets.items():
+        output=actual[uri]
+        if (output['target_kind'] not in {'lance_batch','lance_whole','lance_schema_merge'}
+                or output['mode']!=declared['mode']
+                or output['expected_version']!=declared['expected_version']):
+            raise ForgeError('Compiled WriteOp differs from explicit output mode or CAS permission')
+
+
 def inspect_submission(root, *, table_resolver, entry, parameters, limits, explicit_limits=None, source_modules=None, dependencies=None):
     """Fixed disposable worker: original code construction is read-only."""
     from contextlib import redirect_stdout
@@ -35,8 +50,6 @@ def inspect_submission(root, *, table_resolver, entry, parameters, limits, expli
     sources = PythonSources(root, shared_imports=shared.importer)
     module = sources.entry_module(target)
     arguments, tables, targets, _ = resolve_arguments(root, control, parameters, table_resolver=table_resolver)
-    if targets:
-        raise ForgeError('Native admission cannot mix implicit and explicit output grants')
     reads = set()
     managed_paths = set(shared.paths.values())
     tracking = [False]
@@ -80,6 +93,7 @@ def inspect_submission(root, *, table_resolver, entry, parameters, limits, expli
     finally:
         tracking[0] = False
     sources.verify()
+    _match_declared_targets(captured.submission['outputs'], targets)
     resources = {}
     for path in sorted(reads):
         name = path.relative_to(root).as_posix()
@@ -111,34 +125,55 @@ def inspect_submission(root, *, table_resolver, entry, parameters, limits, expli
     return result
 
 
-def prepare(root, entry, *, parameters, limits, metadata, explicit_limits=None, source_modules=None, dependencies=None, inspector_op=None):
+def prepare(root, entry, *, parameters, limits, metadata, declared_outputs=None, explicit_limits=None, source_modules=None, dependencies=None, inspector_op=None):
     if inspector_op is None:
         from demiflow.forge.runs.inspector import operation as inspector_op
     report = inspector_op('native_submission_inspect', root, entry=entry, parameters=parameters,
                           limits=limits, explicit_limits=explicit_limits, _source_modules=source_modules, _dependencies=dependencies)
+    if sum(table['row_count'] for table in report['binding']['tables'].values()) > limits['max_input_rows']:
+        raise ForgeError('Input row admission budget exceeded')
+    declared_outputs = {} if declared_outputs is None else declared_outputs
+    if len(declared_outputs)>32 or declared_outputs and metadata.keys()-declared_outputs.keys():
+        raise ForgeError('Run requires at most 32 declared outputs with matching metadata')
+    declared_by_uri={value['uri']:(name,value) for name,value in declared_outputs.items()}
+    if len(declared_by_uri)!=len(declared_outputs):
+        raise ForgeError('Each output target must have one declaration')
+    _match_declared_targets(report['native_contract']['outputs'],
+        {uri:value for uri,(_,value) in declared_by_uri.items()})
     outputs = {}
     for index, output in enumerate(report['native_contract']['outputs']):
         uri = ws.no_symlinks(Path(output['uri']))
         from demiflow.execution.host.inspection import prepare_write_target
         grant = prepare_write_target(output)
-        # Every output uses its actual compiled target, never guessed argument
-        # names or rewritten business parameters. History stores that exact URI.
-        name = output.get('stage', 'result')
-        if name in outputs:
-            name = name + '_' + str(index)
+        # The compiled occurrence owns the target and grant. Explicit names,
+        # catalog metadata and allowed location remain the host's presentation.
+        declared=declared_by_uri.get(str(uri))
+        if declared is not None:
+            name,spec=declared
+            info={key:spec[key] for key in ('dataset_id','schema_name','schema_version')}
+            location_root=spec.get('location_root')
+            if location_root is None:
+                _,control,_=ws.load_workspace(root)
+                location_root=str(ws.location_root(root,control['locations'][spec['location_id']]))
+            location=dict(location_id=spec['location_id'],location_root=location_root,
+                relative_uri=spec['relative_uri'])
+        else:
+            name = output.get('stage', 'result')
+            if name in outputs:
+                name = name + '_' + str(index)
+            info = dict(dataset_id=name, schema_name=name, schema_version='1')
+            location=dict(relative_uri=uri.name, location_id='native_'+str(index),
+                location_root=str(uri.parent))
         ws.identifier(name)
-        info = dict(dataset_id=name, schema_name=name, schema_version='1')
         supplied = metadata.get(name, {})
         if type(supplied) is not dict or supplied.keys() - info.keys():
             raise ForgeError('Invalid native output metadata')
         info.update(supplied)
-        if any(type(v) is not str or not v or len(v) > 128 for v in info.values()):
+        if any(type(v) is not str or not v or v!=v.strip() or len(v)>128 for v in info.values()):
             raise ForgeError('Invalid native output metadata')
-        outputs[name] = {**info, **output, 'action_id': output['node_id'],
-                         'relative_uri': uri.name, 'location_id': 'native_' + str(index),
-                         'location_root': str(uri.parent),
-                         'allocation_root': str(uri if uri.parent.exists() else uri.parent)}
-        outputs[name]['publication'] = 'graph_write_v1'
+        outputs[name] = {**info, **output, **location, 'action_id': output['node_id'],
+            'allocation_root': str(uri if uri.parent.exists() else uri.parent),
+            'publication': 'graph_write_v1'}
         report['binding']['targets'][str(uri)] = grant
     if metadata.keys() - outputs.keys():
         raise ForgeError('Unknown native output metadata')

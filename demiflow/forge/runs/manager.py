@@ -328,8 +328,8 @@ def prepare(root, entry, *, params, outputs=None, new_outputs=True, limits=None,
 
 
 def _fact_actions(report, outputs):
-    # Checkpoint sink commits/results use the save_lance node identity, which
-    # is distinct from its enclosing run_stream action. Reserve both upfront.
+    # WriteOp publications keep their compiled node identity, distinct from
+    # the enclosing consumer action. Reserve both original identities upfront.
     return list(dict.fromkeys([*report['actions'],*(o['action_id'] for o in outputs.values())]))
 
 
@@ -362,7 +362,6 @@ def _prepare(root, entry, *, params, outputs=None, new_outputs=True, limits=None
     requested_limits = limits
     limits, parameter_path = admit_inputs(root, workspace, entry, params, limits)
     explicit_limits = sorted(set(requested_limits or ()) | set(workspace.get('budgets') or ()))
-    payload_defaults = {'max_row_bytes', 'max_batch_bytes'} - set(explicit_limits)
     if type(new_outputs) is not bool:
         raise ForgeError('new_outputs must be boolean')
     original = ws.read_control(parameter_path) if parameter_path else copy.deepcopy(params)
@@ -417,6 +416,8 @@ def _prepare(root, entry, *, params, outputs=None, new_outputs=True, limits=None
                 if not isinstance(item, str) or not item or item != item.strip() or len(item) > 128:
                     raise ForgeError('Output metadata requires normalized text of at most 128 characters')
             mode, expected_version = value.get('mode', 'create'), value.get('expected_version')
+            if mode == 'checkpoint':
+                raise ForgeError('Explicit checkpoint output ownership is retired')
             if 'uri' in value and 'location_id' not in value:
                 if new_outputs and mode in {'create', 'checkpoint'}:
                     base_prefix = f'data/{output_prefix}/' if output_prefix else 'data/'
@@ -466,109 +467,14 @@ def _prepare(root, entry, *, params, outputs=None, new_outputs=True, limits=None
 
     visit(eff_args)
     from demiflow.forge.runs import native_submission
-    native_flow = not output_specs
-    if native_flow:
-        report, output_specs = native_submission.prepare(root, entry, parameters=effective, limits=limits,
-                                                         metadata=metadata, explicit_limits=explicit_limits, source_modules=source_modules,
-                                                         dependencies=dependencies, inspector_op=authority.inspector_operation)
-        ledgers, budgets, credentials = [], {}, set(report['native_contract']['credential_names'])
-        observation_instances = report['observation_instances']
-    else:
-        if not output_specs or len(output_specs) > 32 or set(metadata) - set(output_specs):
-            raise ForgeError('Run requires 1..32 declared outputs with matching metadata')
-        shared = None
-        if dependencies is not None:
-            from demiflow.forge.runtime.env import SharedSources
-            shared = SharedSources(root, source_modules or {}, dependencies=dependencies).binding()
-        report = ws.inspect_flow(root, entry, params=effective, save=True, table_resolver=_table_resolver(),
-                                  shared_sources=shared, dependencies=dependencies)
-        if report.get('status') != 'checked':
-            raise ForgeError('Flow is not checked: ' + json.dumps(report.get('diagnostics', []), ensure_ascii=False)[:4096])
-        if not 1 <= len(report['actions']) <= 32:
-            raise ForgeError('Run action budget exceeded')
-        from demiflow.execution.host.inspection import VERSION as capability_version
-        from demiflow.execution.host.inspection import stream_residency
-        by_id = {node['id']: node for node in report['nodes']}
-        parents = {identity: [] for identity in by_id}
-        for edge in sorted(report['edges'], key=lambda value: value['port']):
-            parents[edge['to']].append(edge['from'])
-        for node in report['nodes']:
-            capability = node.get('capability', {})
-            if capability.get('version') != capability_version or not capability.get('supported') or capability.get('backend') != 'local':
-                raise ForgeError('Run requires current supported local native capabilities')
-            if node['kind'] == 'write_table' and node['parameters']['mode'] not in {'create', 'overwrite'}:
-                raise ForgeError('This action requires create or fixed-baseline overwrite')
-            if node['role'] in {'action', 'bridge'} and capability['driver'] == 'stream':
-                facts = []
-                current = parents[node['id']][0]
-                while by_id[current]['role'] == 'transform' and by_id[current]['kind'] not in {'join', 'union'}:
-                    upstream = by_id[current]
-                    facts.append({**upstream['capability_fact'],
-                                  'native': upstream['analysis'].get('native', {}),
-                                  'arguments': upstream['analysis'].get('stream_arguments', upstream['normalized_parameters']),
-                                  'reserved_bytes': upstream['analysis'].get('reserved_bytes', 0)})
-                    current = parents[current][0]
-                try:
-                    if payload_defaults:
-                        from demiflow.execution.host.control import stream_limits
-                        # Seal the admitted defaults into the original manifest; every
-                        # reader, checked call and physical worker receives these caps.
-                        limits = stream_limits(facts, limits, adjustable_fields=payload_defaults)
-                    else:
-                        stream_residency(facts, limits)
-                except ValueError as exc:
-                    raise ForgeError(str(exc)) from exc
-        for operator in report['operators']:
-            if set(operator['hooks']) - {'astart', 'astop', 'aclose'}:
-                raise ForgeError('Actor resource lifecycle must use the native astart/astop/aclose protocol')
-        ledgers = [r for r in report['binding'].get('resources', {}).values() if r['kind'] == 'ledger']
-        if sum(r['max_bytes'] for r in ledgers) > limits['max_evidence_bytes']:
-            raise ForgeError('Persistent evidence reservation exceeds run budget')
-        if sum(n['parameters']['max_index_bytes'] for n in report['nodes'] if n['kind'] == 'save_lance') > limits['max_scratch_bytes']:
-            raise ForgeError('Stream key index reservation exceeds scratch budget')
-        budgets, credentials = {}, set()
-        distributions = {d['name'] for d in platform['environment']['dependencies'] if d['status'] == 'installed'}
-        for node in report['nodes']:
-            missing = set(node['analysis'].get('required_distributions', ())) - distributions
-            if missing:
-                raise ForgeError('Native dependencies are outside the platform snapshot; bind the corresponding extras: ' + ', '.join(sorted(missing)))
-            drain = node['analysis'].get('drain_timeout_s', 0)
-            if drain and limits['cancel_grace_s'] < drain + 2:
-                raise ForgeError('Declared native drain exceeds cancel_grace_s')
-            budget = node['analysis'].get('request_budget')
-            if budget:
-                key = budget.get('path', node['id'])
-                if key in budgets and budgets[key] != budget:
-                    raise ForgeError('Shared durable request ledger has conflicting budgets')
-                budgets[key] = budget if 'path' in budget else {**budget, 'node': node['id']}
-            credentials.update(r['name'] for r in node['analysis'].get('resources', []) if r['kind'] == 'credential' and r['name'])
-        if len(credentials) > 16:
-            raise ForgeError('Credential name budget exceeded')
-        depths = {}
-        for node in report['nodes']:
-            depths[node['id']] = 1 + max((depths[parent] for parent in parents[node['id']]), default=0)
-        if max(depths.values(), default=0) > 128:
-            raise ForgeError('Run native plan depth exceeds 128')
-        from demiflow.execution.host.inspection import execution_instances
-        from demiflow.execution.host.inspection import OBSERVATION_COUNT
-        try:
-            observation_instances = execution_instances(report['nodes'], report['edges'], report['actions'],
-                    maximum=OBSERVATION_COUNT, value_edges=report.get('value_edges', ()))
-        except ValueError as exc:
-            raise ForgeError(str(exc)) from exc
-        actual_outputs = {n['parameters']['uri']: n['id'] for n in report['nodes'] if n['kind'] in {'write_table', 'save_lance'}}
-        if set(actual_outputs) != {o['uri'] for o in output_specs.values()}:
-            raise ForgeError('Every declared output must have one checked write action')
-        for output in output_specs.values():
-            output['action_id'] = actual_outputs[output['uri']]
-            sink = by_id[output['action_id']]
-            if sink['kind'] == 'save_lance' and output['mode'] != 'checkpoint':
-                output.update(publication='native_stage_v3', stage=sink['parameters']['stage'],
-                              schema_identity=sink['normalized_parameters']['schema']['identity'])
-            if output['mode'] == 'checkpoint':
-                raise ForgeError('Explicit checkpoint output ownership is retired')
-        if sum(t['row_count'] for t in report['binding']['tables'].values()) > limits['max_input_rows']:
-            raise ForgeError('Input row admission budget exceeded')
+    # Output parameters declare permissions and presentation, not an execution
+    # backend. All new flows are captured by the same ordinary WriteOp compiler.
+    report, output_specs = native_submission.prepare(root, entry, parameters=effective, limits=limits,
+        metadata=metadata, declared_outputs=output_specs, explicit_limits=explicit_limits,
+        source_modules=source_modules, dependencies=dependencies,
+        inspector_op=authority.inspector_operation)
+    ledgers, budgets, credentials = [], {}, set(report['native_contract']['credential_names'])
+    observation_instances = report['observation_instances']
     from demiflow.forge.runs.domain import MANAGEMENT_RESERVE, SEALED_BYTES
     from demiflow.forge.runs import native_resources
     from demiflow.execution.host.control import training_deployment_reference
@@ -642,7 +548,7 @@ def _prepare(root, entry, *, params, outputs=None, new_outputs=True, limits=None
             if change_scope is not None:
                 ws.write_control(target / 'change-baseline.json', ws.scope_baseline(root, workspace), create=True)
             manifest = dict(format=FORMAT, run_id=run_id, root=str(root), entry=entry,
-                runtime_contract='demiflow_forge_runtime_v1', native_submission=native_flow, prepare_request_id=prepare_request_id, telemetry_enabled=telemetry,
+                runtime_contract='demiflow_forge_runtime_v1', native_submission=True, prepare_request_id=prepare_request_id, telemetry_enabled=telemetry,
                 change_scope=change_scope,
                 journal_version=2,
                 created_at=time.time(), report_digest=report['digest'], original_parameters=original,
@@ -675,11 +581,7 @@ def _prepare(root, entry, *, params, outputs=None, new_outputs=True, limits=None
                 )
                 if current_dependencies is None or current_dependencies['digest'] != dependencies['digest']:
                     raise ForgeError('Project dependencies changed during preparation', code='conflict')
-            if native_flow:
-                native_submission.verify_basis(root, manifest, report)
-            else:
-                verify_run_basis(root, manifest)
-                native_submission.verify_shared_sources(report['binding'])
+            native_submission.verify_basis(root, manifest, report)
             durable_tree(target)
             with authority.guard(root, 'run_submit'):
                 _verify_dependency_commit(root, manifest, authority)
