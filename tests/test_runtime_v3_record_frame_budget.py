@@ -97,6 +97,8 @@ def test_decoder_separates_document_and_actual_payload_and_admits_before_parse(m
 def test_real_nonfinal_ack_resume_and_stored_handle_keep_wide_typed_rows(tmp_path, monkeypatch):
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     from demiflow.execution.storage.state_artifacts import StateArtifacts
+    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    from demiflow.execution.contracts.dataflow_codec import decode_wire_document
     import json
     import time
     rows = [{**_rows()[0], 'k':i} for i in range(4)]
@@ -127,11 +129,17 @@ def test_real_nonfinal_ack_resume_and_stored_handle_keep_wide_typed_rows(tmp_pat
     with RunContext.resume(reference) as run, _local_execution(workers=2):
         before = run.journal.execution_commits('action-1')
         assert before and all(c['status']=='acked' for c in before)
-        assert not StateArtifacts(run).read(before[-1]['prepared']['state']['dataflow-cut-v3'])['cut']['final']
+        physical = load_sealed_plan(run.directory, 'action-1')['physical']
+        def image(fact):
+            carrier = StateArtifacts(run).read(fact['prepared']['state']['dataflow-cut-v3'])
+            saved = decode_wire_document(carrier['image'], type_name='RecoveryImage', bounds=physical.bounds)
+            assert saved.commit_id == fact['commit_id']
+            return saved
+        assert not image(before[-1]).cut.final
         assert flow().take_all(max_rows=1_000_000, max_bytes=1024**3) == rows
         after = run.journal.execution_commits('action-1')
         assert after[:len(before)] == before
-        assert StateArtifacts(run).read(after[-1]['prepared']['state']['dataflow-cut-v3'])['cut']['final']
+        assert image(after[-1]).cut.final
     with RunContext.start(tmp_path/'stored', limits=limits), _local_execution(workers=2):
         saved = data.from_items(rows).materialize()
         try: assert saved.take_all(max_rows=1_000_000, max_bytes=1024**3) == rows
@@ -287,7 +295,7 @@ def test_kernel_retained_credit_cannot_be_waited_away(tmp_path):
         assert list(kernel.push('main', row)) == []
         kernel_bytes = kernel.retained_resident_bytes
         assert kernel_bytes > 0
-        peer, receiver = pair(runtime.bounds)
+        peer, receiver = pair(runtime.bounds, shared=True)
         locator = peer.put((row,), format='records', row_count=1, encoded_bytes=row.encoded_bytes,
                            carriers=('local_channel',), deadline_ms=1000)
         released = []
