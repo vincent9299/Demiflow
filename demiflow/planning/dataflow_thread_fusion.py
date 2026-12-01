@@ -7,7 +7,7 @@ from dataclasses import replace
 from ..resources.contracts import ResourceProfile
 
 _TERMINALS = frozenset({'take', 'take_all', 'iter_rows', 'iter_batches',
-    'count', 'columns', 'schema', 'size_bytes', 'materialize', 'run_stream',
+    'count', 'columns', 'schema', 'size_bytes', 'materialize', 'run_stream', 'run',
     'write_lance', 'write_file'})
 
 

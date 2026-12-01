@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 _ACTION_KINDS = frozenset({
     "take", "take_all", "iter_rows", "iter_batches", "count",
     "aggregate", "schema", "columns", "size_bytes", "materialize",
-    "write_datasink", "write_lance", "write_file", "run_stream",
+    "write_datasink", "write_lance", "write_file", "run_stream", "run",
 })
 _PROVIDER = {"local": "local", "ray": "ray_core"}
 

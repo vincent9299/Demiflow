@@ -12,6 +12,8 @@ from demiflow.observability import observe_action, observe_batches, observe_rows
 
 def execute_action(executor: actions.ExecutionPort, request: actions.ActionSpec) -> actions.ActionResult:
     """Interpret the closed SDK request without retaining additional state."""
+    if isinstance(request, actions.Run):
+        return _run(executor, request)
     if isinstance(request, actions.Count):
         return _count(executor, request)
     if isinstance(request, actions.Materialize):
@@ -277,6 +279,26 @@ def _write_file(executor: actions.ExecutionPort, spec: actions.WriteFile):
         )
 
 
+def _run(executor: actions.ExecutionPort, spec: actions.Run):
+    from demiflow.execution.pipeline.checked import action
+    from demiflow.execution.executors.dataflow_api import make_action_request
+    from demiflow.execution.action_driver.stream import run_stream_action
+    from demiflow.execution.outputs.terminals import run_result
+
+    arguments = dict(log_every=spec.log_every, stall_timeout=spec.stall_timeout,
+                     stop_file=str(spec.stop_file) if spec.stop_file is not None else None)
+    with action("run", spec.source, spec.plan, arguments=arguments) as checked:
+        request = make_action_request(executor, checked.source, checked.plan,
+                                      kind="run", arguments=arguments)
+        terminal = run_stream_action(request, on_progress=spec.on_progress,
+            on_drain=spec.on_drain, log_every=spec.log_every, cancellation=spec.cancellation,
+            stall_timeout=spec.stall_timeout, stop_file=spec.stop_file)
+        result = run_result(terminal, run_ref=request.action.context.ref,
+                            action_id=request.action.action_id)
+        checked.ran(result)
+        return result
+
+
 def _run_stream(executor: actions.ExecutionPort, spec: actions.RunStream):
     on_progress, on_drain = spec.on_progress, spec.on_drain
     log_every, cancellation = spec.log_every, spec.cancellation
@@ -291,8 +313,13 @@ def _run_stream(executor: actions.ExecutionPort, spec: actions.RunStream):
     with action("run_stream", spec.source, spec.plan, arguments=arguments) as checked:
         request = make_action_request(executor, checked.source, checked.plan,
                                       kind="run_stream", arguments=arguments)
-        stats = run_stream_action(request, on_progress=on_progress, on_drain=on_drain,
+        observed = []
+        def drained(stats):
+            observed.append(stats)
+            return on_drain(stats) if on_drain is not None else None
+        run_stream_action(request, on_progress=on_progress, on_drain=drained,
             log_every=log_every, cancellation=cancellation, stall_timeout=stall_timeout, stop_file=stop_file)
+        stats, = observed
         checked.streamed(stats)
         return stats
 

@@ -80,6 +80,7 @@ class TerminalResult:
     write_result: object
     complete: bool
     completion: str
+    write_receipts: dict
 
 
 @dataclass(frozen=True)
@@ -260,7 +261,7 @@ class FakeExecution:
         if self._result is not None:
             return self._result
         kind = self.request.kind if self.request is not None else "take"
-        return TerminalResult(kind=kind, rows=len(self._records), scalar=None, result_ref=None,
+        return TerminalResult(write_receipts={}, kind=kind, rows=len(self._records), scalar=None, result_ref=None,
                               write_result=None, complete=True, completion="source_exhausted")
 
     def cancel(self, reason):
@@ -369,7 +370,7 @@ def build_materialized(store, rows, *, columns=None, num_blocks=1, owner_rows=No
         manifest["columns"] = columns
     raw = json.dumps(manifest).encode()
     manifest_ref = store.put(iter([raw]), max_bytes=len(raw) + 1, media_type="application/json")
-    result = TerminalResult(kind="materialize", rows=len(rows), scalar=None,
+    result = TerminalResult(write_receipts={}, kind="materialize", rows=len(rows), scalar=None,
                             result_ref=manifest_ref, write_result=None, complete=True,
                             completion="source_exhausted")
     return result, manifest_ref, block_refs
@@ -521,12 +522,12 @@ def test_t005():
 # --- T006 write_result -----------------------------------------------------
 def test_t006():
     wr = WriteResult(written_rows=3, failed_rows=0, blocks_written=1, target="t")
-    ok = TerminalResult(kind="write_datasink", rows=3, scalar=None, result_ref=None, write_result=wr,
+    ok = TerminalResult(write_receipts={}, kind="write_datasink", rows=3, scalar=None, result_ref=None, write_result=wr,
                         complete=True, completion="source_exhausted")
     assert terminals.write_result(ok, kind="write_datasink") is wr
 
     # commit failure with non-zero written_rows is never a success
-    bad = TerminalResult(kind="write_datasink", rows=3, scalar=None, result_ref=None, write_result=wr,
+    bad = TerminalResult(write_receipts={}, kind="write_datasink", rows=3, scalar=None, result_ref=None, write_result=wr,
                          complete=False, completion="incomplete")
     with pytest.raises(DataflowError) as ei:
         terminals.write_result(bad, kind="write_datasink")
@@ -540,7 +541,7 @@ def test_t006():
 # --- T007 inspect_result ---------------------------------------------------
 def test_t007():
     schema = {"columns": [{"name": "a"}, {"name": "b"}]}
-    res = TerminalResult(kind="schema", rows=None, scalar=schema, result_ref=None,
+    res = TerminalResult(write_receipts={}, kind="schema", rows=None, scalar=schema, result_ref=None,
                          write_result=None, complete=True, completion="source_exhausted")
     ex = make_execution(result=res, kind="schema", arguments={"fetch_if_missing": False})
     handle = open_handle(ex)
@@ -549,7 +550,7 @@ def test_t007():
     handle.close()
 
     # unknown schema with fetch_if_missing=False is not guessed as an empty table
-    unknown = TerminalResult(kind="schema", rows=None, scalar=None, result_ref=None,
+    unknown = TerminalResult(write_receipts={}, kind="schema", rows=None, scalar=None, result_ref=None,
                              write_result=None, complete=True, completion="source_exhausted")
     exu = make_execution(result=unknown, kind="schema", arguments={"fetch_if_missing": False})
     hu = open_handle(exu)
@@ -558,7 +559,7 @@ def test_t007():
 
     # unexecuted stats are explicit, not a silent empty success (stats is an
     # inspect kind; the producing terminal is aggregate)
-    exs = make_execution(result=TerminalResult(kind="aggregate", rows=None, scalar=None,
+    exs = make_execution(result=TerminalResult(write_receipts={}, kind="aggregate", rows=None, scalar=None,
                          result_ref=None, write_result=None, complete=True,
                          completion="source_exhausted"), kind="aggregate")
     hs = open_handle(exs)
@@ -601,7 +602,7 @@ def test_t009():
 
 # --- T010 RuntimeActionHandle.result ---------------------------------------
 def test_t010():
-    res = TerminalResult(kind="count", rows=None, scalar=7, result_ref=None, write_result=None,
+    res = TerminalResult(write_receipts={}, kind="count", rows=None, scalar=7, result_ref=None, write_result=None,
                          complete=True, completion="source_exhausted")
     ex = make_execution(result=res, kind="count")
     handle = handles.RuntimeActionHandle(ex, bounds=make_bounds())
@@ -626,7 +627,7 @@ def test_t010():
     with pytest.raises(DataflowError):
         hc.close()
 
-    incomplete = TerminalResult(kind="count", rows=None, scalar=None, result_ref=None,
+    incomplete = TerminalResult(write_receipts={}, kind="count", rows=None, scalar=None, result_ref=None,
                                 write_result=None, complete=False, completion="incomplete")
     exi = make_execution(result=incomplete, kind="count")
     hi = handles.RuntimeActionHandle(exi, bounds=make_bounds())
@@ -672,7 +673,7 @@ def test_t012():
     store2 = FakeStore()
     bad_raw = b"not json"
     bad_ref = store2.put(iter([bad_raw]), max_bytes=len(bad_raw) + 1, media_type="application/json")
-    bad_result = TerminalResult(kind="materialize", rows=0, scalar=None, result_ref=bad_ref,
+    bad_result = TerminalResult(write_receipts={}, kind="materialize", rows=0, scalar=None, result_ref=bad_ref,
                                 write_result=None, complete=True, completion="source_exhausted")
     with pytest.raises(DataflowError) as ei:
         handles.StoredMaterializedHandle(bad_result, store=store2, owner="owner-b", bounds=make_bounds())

@@ -40,6 +40,8 @@ from demiflow.resources.contracts import ResourceProfile
 
 from .dataflow import thaw_json as _thaw_json, AggregateState, ArtifactCommand, ArtifactRef, ArtifactReply, Bounds, CapabilityReport, CompletedControl, ControlReply, CreditLease, CutContribution, CutRequest, DataLocation, DataflowGraph, FitJobNode, FitJobStage, ValueEdge, DomainProof, EffectCommand, EffectReply, ExchangeSpec, ExecutionStatus, FiniteScope, GraphEdge, GraphNode, HistoricalBinding, HostDescriptor, InputPort, KernelSpec, NativeJournalCommand, NativeJournalReply, NodeObservation, OperatorDefinition, PhysicalDataflow, ProducerCompletion, ReadyWork, Record, BlockPartition, RecoveryImage, ResidencyPlan, RoutedRecord, RuntimePolicy, ScheduleChoice, SealedExecution, SourceCursor, SourceDefinition, SourcePoll, SourceSnapshot, SourceSplit, StageSpec, TerminalDefinition, TerminalResult, WorkerAssignment, WorkerEvent, WorkerLease, WorkerStep, _artifact_key
 from .dataflow import JOURNAL_EVENT_KINDS, NATIVE_JOURNAL_OPERATIONS, WORKER_PROVIDERS, PartitionWork, RECOVERY_IMAGE_SCHEMA, WorkCompletion, canonical_recovery_roots
+from .dataflow import RunResult, _validate_result_write_receipts
+from .recovery_contract import RunRef
 from .dataflow_errors import DATAFLOW_ERROR_CODES, DataflowError
 from .dataflow_kinds import REQUEST_SHARE_EVENTS, EXECUTION_SHARE_EVENTS
 from .transport import TransportEndpoint, TransferBlock
@@ -310,6 +312,11 @@ _WIRE_TYPES = {
         ("kind", _I), ("rows", _oi()), ("scalar", _J), ("result_ref", _OR),
         ("write_result", ("opt_writeresult",)), ("complete", _B), ("completion", _e(_COMPLETIONS)),
     )),
+    "RunResult": (RunResult, (
+        ("schema", ("lit", "demiflow.run_result.v1")), ("run_ref", ("runref",)),
+        ("action_id", _I), ("completion", _e(_COMPLETIONS)),
+        ("committed_output_rows", _oi()), ("write_receipts", _JMM),
+    )),
     "CapabilityReport": (CapabilityReport, (
         ("supported", _B), ("reasons", ("texts", 1024)), ("recovery", _e(_RECOVERIES)),
         ("required_domains", _STRS), ("required_profiles", _PS),
@@ -506,6 +513,11 @@ def _validate_field(value, spec, label):
         _validate_map(value, label, lambda v, l: _validate_payload(v, "ArtifactRef"))
     elif kind == "jmapmap":
         _validate_map(value, label, _validate_jmap)
+    elif kind == "runref":
+        if type(value) is not dict or set(value) != {"directory", "run_id"}:
+            raise _err(label + " must contain only directory and run_id")
+        _check_text(value["directory"], label + ".directory", 4096)
+        _check_ident(value["run_id"], label + ".run_id")
     elif kind == "profile":
         _validate_profile(value, label)
     elif kind == "profiles":
@@ -600,6 +612,8 @@ _V4_FIELDS = {
 
 def _wire_fields(type_name, payload):
     original = _WIRE_TYPES[type_name][1]
+    if type_name == "TerminalResult" and "write_receipts" in payload:
+        return (*original, ("write_receipts", _JMM))
     if type_name == 'WorkerAssignment' and payload.get('schema') == 'demiflow.dataflow_assignment.v5':
         return (('schema', ('lit', 'demiflow.dataflow_assignment.v5')), *original[1:],
                 ('model_bindings', _OJM), ('exchange_shared_min_bytes', _i(1)), ('chunk_policies', _OJM))
@@ -644,6 +658,8 @@ def _wire_fields(type_name, payload):
 
 
 def _frame_schema(type_name, payload):
+    if type_name == "RunResult" or type_name == "TerminalResult" and "write_receipts" in payload:
+        return "demiflow.runtime_wire.v5"
     if type_name in {'TransportEndpoint', 'TransferBlock'} or (type_name == 'WorkerAssignment'
             and payload.get('schema') == 'demiflow.dataflow_assignment.v5'):
         return 'demiflow.runtime_wire.v5'
@@ -698,6 +714,22 @@ def _validate_payload(payload, type_name):
     cross = _CROSS_VALIDATORS.get(type_name)
     if cross is not None:
         cross(payload)
+
+
+def _cross_terminalresult(p):
+    if p["complete"] != (p["completion"] in {"source_exhausted", "terminal_satisfied"}):
+        raise _err("TerminalResult completion and complete disagree")
+    if p["kind"] in {"take", "take_all", "iter_rows", "iter_batches", "materialize", "run"}:
+        if p["scalar"] is not None or p["write_result"] is not None:
+            raise _err("Consumer actions do not return legacy scalar or write results")
+    if "write_receipts" in p:
+        _validate_result_write_receipts(p["write_receipts"])
+
+
+def _cross_runresult(p):
+    if p["committed_output_rows"] is not None and p["committed_output_rows"] > 2**63 - 1:
+        raise _err("RunResult committed_output_rows exceeds the control integer bound")
+    _validate_result_write_receipts(p["write_receipts"])
 
 
 def _cross_record(p):
@@ -854,6 +886,8 @@ def _cross_recoveryimage(payload):
 
 
 _CROSS_VALIDATORS = {
+    "TerminalResult": _cross_terminalresult,
+    "RunResult": _cross_runresult,
     "WorkerAssignment": _cross_transport_assignment,
     "TransportEndpoint": _cross_transportendpoint,
     "TransferBlock": _cross_transferblock,
@@ -874,6 +908,8 @@ _CROSS_VALIDATORS = {
 
 def _construct_field(value, spec, label):
     kind = spec[0]
+    if kind == "runref":
+        return RunRef(**value)
     if kind == 'dtomap':
         return {key: _construct_payload(item, spec[1]) for key, item in value.items()}
     if kind in ("ref",):
@@ -922,11 +958,16 @@ def _construct_payload(payload, type_name):
         optional = (type_name, name) in {("StageSpec", "kernel_memory_bytes"), ("Record", "schema_ref"), ("Record", "block_partition"), ("RuntimePolicy", "max_active_workers"), ("RuntimePolicy", "native_limits"), ("RuntimePolicy", "worker_mode"), ("WorkerAssignment", "native_limits")}
         value = payload.get(name) if optional else payload[name]
         kwargs[name] = _construct_field(value, spec, type_name + "." + name)
+    if type_name == "TerminalResult" and "write_receipts" not in kwargs:
+        # Original v3 result frames remain readable; new v5 frames require it.
+        kwargs["write_receipts"] = {}
     return cls(**kwargs)
 
 
 def _project_field(value, spec):
     kind = spec[0]
+    if kind == "runref":
+        return {"directory": value.directory, "run_id": value.run_id}
     if kind == 'dtomap':
         return {key: _project_payload(item, spec[1]) for key, item in value.items()}
     if kind in ("json", "jmap", "opt_jmap", "opt_row"):
@@ -1081,6 +1122,8 @@ def validate_dataflow_record(value, *, type_name: str, bounds: Bounds) -> None:
         payload = _project_payload(value, type_name)
     elif type(value) is dict:
         payload = value
+        if type_name == "TerminalResult" and "write_receipts" not in payload:
+            raise _err("New TerminalResult payload requires write_receipts")
     else:
         raise _err(type_name + " must be a frozen DTO or a closed payload object")
     state = _walk_budget(payload, bounds.max_depth)

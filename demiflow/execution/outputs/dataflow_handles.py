@@ -366,7 +366,7 @@ class RuntimeActionHandle:
             self._failure = failure
             raise failure
         result = self._execution.finish()
-        if not result.complete:
+        if not result.complete and self._execution.request.kind != 'run':
             with self._lock:
                 self._finished = True
             if result.completion == "cancelled":

@@ -141,3 +141,93 @@ def stream_scope(journal, action_id, key):
     if row is None:return None
     if row[0]!=action_id:raise DataflowError('FENCED','Stream scope belongs to another action')
     return json.loads(row[1])
+
+
+def iter_graph_write_facts(journal, action_id, occurrences, *, bounds):
+    """Yield bounded original scope facts, checking each ordered ACKed prefix.
+
+    Occurrences maps sealed write nodes to batch/whole. Pending scopes are also
+    yielded, with their original status (None before an intent exists), so resume
+    admission can distinguish a confirmed prefix from unresolved later effects.
+    This read performs no target inspection, reconciliation or journal writes.
+    """
+
+    if len(occurrences) > bounds.max_nodes:
+        raise DataflowError('BUDGET_EXCEEDED', 'Write receipt occurrences exceed graph bounds')
+    maximum = min(16384, (journal.recovery_identity() or {}).get('limits', {}).get('max_commits', 16384))
+    declaration_bytes = min(65536, bounds.max_control_bytes)
+    with journal._connection() as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_commit_scopes'").fetchone():
+            return
+        db.execute('BEGIN')
+        for occurrence, scope_kind in occurrences.items():
+            previous = None
+            work = partition = None
+            finished = False
+            next_ordinal = 0
+            rows = db.execute(
+                "SELECT s.scope_id,substr(CAST(s.declaration AS BLOB),1,?),c.commit_id,c.sequence,c.status "
+                "FROM runtime_commit_scopes s LEFT JOIN runtime_commits c ON c.action_id=s.scope_id "
+                "WHERE s.parent_action_id=? AND json_extract(s.declaration,'$.schema')='demiflow.write.v1' "
+                "AND json_extract(s.declaration,'$.node_id')=? "
+                "ORDER BY CAST(json_extract(s.declaration,'$.request.ordinal') AS INTEGER),s.scope_id,c.sequence",
+                (declaration_bytes + 1, action_id, occurrence))
+            count = 0
+            for scope_id, raw, commit_id, sequence, status in rows:
+                count += 1
+                if count > maximum or len(raw) > declaration_bytes:
+                    raise DataflowError('BUDGET_EXCEEDED', 'Write scope facts exceed original metadata bounds')
+                declaration = json.loads(raw)
+                body = declaration.get('request', {})
+                ordinal = body.get('ordinal')
+                if (body.get('scope') != scope_kind or type(ordinal) is not int or ordinal < 0
+                        or scope_kind not in {'whole', 'batch'}):
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Write scope differs from its sealed occurrence')
+                if status != 'acked':
+                    yield dict(occurrence_id=occurrence, scope_id=scope_id, declaration=declaration,
+                               commit_id=commit_id, status=status, receipt=None)
+                    continue
+                if sequence != 1 or ordinal != next_ordinal or finished:
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Write receipts lack one ordered ACKed prefix')
+                if previous is None:
+                    work, partition = body.get('work_id'), body.get('partition')
+                if body.get('work_id') != work or body.get('partition') != partition:
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Write receipt prefix changed its original work')
+                if scope_kind == 'whole':
+                    if ordinal != 0:
+                        raise DataflowError('CORRUPT_ARTIFACT', 'Whole write has more than one scope')
+                    finished = True
+                else:
+                    if (declaration.get('previous_scope') != previous
+                            or type(declaration.get('batch', {}).get('finish')) is not bool):
+                        raise DataflowError('CORRUPT_ARTIFACT', 'Batch receipt lacks its original predecessor')
+                    finished = declaration['batch']['finish']
+                receipts = db.execute(
+                    'SELECT sink_id,substr(CAST(document AS BLOB),1,?) FROM runtime_receipts WHERE commit_id=? LIMIT 2',
+                    (bounds.max_control_bytes + 1, commit_id)).fetchall()
+                if len(receipts) != 1 or len(receipts[0][1]) > bounds.max_control_bytes:
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Write ACK lacks its one bounded target receipt')
+                sink_id, receipt_raw = receipts[0]
+                receipt = json.loads(receipt_raw)
+                if receipt.get('commit_id') != commit_id or receipt.get('sink_id') != sink_id:
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Write receipt identity differs from its ACK')
+                previous = [scope_id, commit_id]
+                next_ordinal += 1
+                yield dict(occurrence_id=occurrence, scope_id=scope_id, declaration=declaration,
+                           commit_id=commit_id, status=status, receipt=receipt)
+
+
+def confirmed_write_receipts(journal, action_id, occurrences, *, bounds):
+    """Project one last ACK per write node; full batch history stays in the run."""
+    from demiflow.execution.contracts.recovery_contract import document
+
+    result = {}
+    entries = iter_graph_write_facts(journal, action_id, occurrences, bounds=bounds)
+    try:
+        for entry in entries:
+            if entry['status'] == 'acked':
+                result[entry['occurrence_id']] = entry['receipt']
+                document(result, bounds.max_control_bytes)
+    finally:
+        entries.close()
+    return result

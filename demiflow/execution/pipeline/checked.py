@@ -475,7 +475,7 @@ class CheckedExecution:
         if arguments is not None:
             from demiflow.execution.pipeline.values import resolve
             expected_arguments = resolve(node['normalized_parameters'], self.values)
-            if kind == 'run_stream':
+            if kind in {'run_stream', 'run'}:
                 # The native action records executable parameters; unused
                 # optional callback/retired-resource defaults are declaration
                 # facts only. Never discard a non-null declared value.
@@ -607,6 +607,16 @@ class CheckedAction:
         if self.owner is not None:
             self.owner.record(self.identity, 'consumed', {'rows': stats.emitted})
             self.owner.progress((self.identity, self.identity, 0), calls=1, rows_output=stats.emitted)
+        self.completed = True
+
+    def ran(self, result):
+        """Record original run completion without inventing an unknown row count."""
+        if self.owner is not None:
+            rows = result.committed_output_rows
+            self.owner.record(self.identity, 'consumed',
+                {'rows': rows, 'completion': result.completion})
+            counters = {} if rows is None else {'rows_output': rows}
+            self.owner.progress((self.identity, self.identity, 0), calls=1, **counters)
         self.completed = True
 
 

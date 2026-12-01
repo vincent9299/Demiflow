@@ -115,7 +115,7 @@ _EXECUTION_STATES = frozenset({"preparing", "running", "draining", "succeeded", 
 _ACTION_KINDS = frozenset({
     "take", "take_all", "iter_rows", "iter_batches", "count", "aggregate",
     "schema", "columns", "size_bytes", "materialize", "write_datasink", "write_lance",
-    "write_file", "run_stream",
+    "write_file", "run_stream", "run",
 })
 
 
@@ -1702,6 +1702,11 @@ class WorkerEvent:
 
 @dataclass(frozen=True)
 class TerminalResult:
+    """Confirmed terminal facts, including the last receipt of each write node.
+
+    Rows may be unknown. Complete agrees with completion; receipts preserve
+    backend status/data and do not themselves authorize publication.
+    """
     kind: str
     rows: int | None
     scalar: Json
@@ -1709,6 +1714,7 @@ class TerminalResult:
     write_result: WriteResult | None
     complete: bool
     completion: Literal["source_exhausted", "terminal_satisfied", "cancelled", "incomplete"]
+    write_receipts: Mapping[str, Mapping[str, Json]]
 
     def __post_init__(self):
         _ident(self.kind, "TerminalResult.kind")
@@ -1719,6 +1725,63 @@ class TerminalResult:
         _write_result(self.write_result, "TerminalResult.write_result")
         _bool(self.complete, "TerminalResult.complete")
         _enum(self.completion, "TerminalResult.completion", _COMPLETIONS)
+        if self.complete != (self.completion in {"source_exhausted", "terminal_satisfied"}):
+            raise _err("TerminalResult completion and complete disagree")
+        if self.kind in {"take", "take_all", "iter_rows", "iter_batches", "materialize", "run"}:
+            if self.scalar is not None or self.write_result is not None:
+                raise _err("Consumer actions do not return legacy scalar or write results")
+        object.__setattr__(self, "write_receipts", _result_write_receipts(self.write_receipts))
+
+
+def _validate_result_write_receipts(value):
+    if not isinstance(value, _RuntimeMapping) or len(value) > _JSON_MAX_NODES:
+        raise _err("write_receipts must be a bounded mapping")
+    for occurrence, receipt in value.items():
+        _ident(occurrence, "write_receipts occurrence")
+        if not isinstance(receipt, _RuntimeMapping) or set(receipt) != {"commit_id", "sink_id", "status", "data"}:
+            raise _err("write receipt must contain only commit_id, sink_id, status and data")
+        _ident(receipt["commit_id"], "write receipt commit_id")
+        _ident(receipt["sink_id"], "write receipt sink_id")
+        _text(receipt["status"], "write receipt status")
+        if not isinstance(receipt["data"], _RuntimeMapping):
+            raise _err("write receipt data must be a Json mapping")
+
+
+def _result_write_receipts(value):
+    _validate_result_write_receipts(value)
+    return _json_map(thaw_json(value), "write_receipts")
+
+
+@dataclass(frozen=True)
+class RunResult:
+    """Result of one Dataset run without collecting its business rows.
+
+    Run_ref and action_id identify the original execution. Completion and the
+    optional committed row count preserve its confirmed terminal facts.
+    Write_receipts contains each write occurrence's last ACKed receipt,
+    including unchanged backend status/data; full batch history stays in the run.
+    """
+
+    schema: Literal["demiflow.run_result.v1"]
+    run_ref: "RunRef"
+    action_id: str
+    completion: Literal["source_exhausted", "terminal_satisfied", "cancelled", "incomplete"]
+    committed_output_rows: int | None
+    write_receipts: Mapping[str, Mapping[str, Json]]
+
+    def __post_init__(self):
+        from .recovery_contract import RunRef
+
+        _enum(self.schema, "RunResult.schema", {"demiflow.run_result.v1"})
+        if type(self.run_ref) is not RunRef:
+            raise _err("RunResult.run_ref must be the original RunRef")
+        _text(self.run_ref.directory, "RunResult.run_ref.directory", max_len=4096)
+        _ident(self.run_ref.run_id, "RunResult.run_ref.run_id")
+        _ident(self.action_id, "RunResult.action_id")
+        _enum(self.completion, "RunResult.completion", _COMPLETIONS)
+        if self.committed_output_rows is not None:
+            _int(self.committed_output_rows, "RunResult.committed_output_rows", maximum=2**63 - 1)
+        object.__setattr__(self, "write_receipts", _result_write_receipts(self.write_receipts))
 
 
 @dataclass(frozen=True)

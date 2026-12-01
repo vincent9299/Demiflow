@@ -977,6 +977,20 @@ class Dataset:
             self._executor, self._stages)
 
 
+    @_flow_api("run", datasets=("self",), execution="action")
+    def run(self, *, on_progress=None, on_drain=None, log_every: int = 0,
+            cancellation=None, stall_timeout: float | None = None, stop_file=None):
+        """Consume this Dataset and return its confirmed RunResult.
+
+        Callbacks observe StreamStats on the driver; they do not supply commit
+        facts. Cancellation requests a safe prefix stop, and stall_timeout is an
+        optional finite positive number of seconds without observed progress.
+        The result identifies this run/action and each write node's last ACK.
+        """
+        return self._executor.execute(_actions.Run(
+            self._source, self._plan, on_progress, on_drain, log_every,
+            cancellation, stall_timeout, stop_file))
+
     @_flow_api("run_stream", datasets=("self",), execution="action")
     def run_stream(
         self,

@@ -217,7 +217,7 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds)
             if spec.kind not in {'range', 'items'}:
                 return None
         elif node.kind == 'terminal':
-            if spec.kind not in {'take_all', 'count', 'materialize', 'iter_rows', 'iter_batches'}:
+            if spec.kind not in {'take_all', 'count', 'materialize', 'iter_rows', 'iter_batches', 'run'}:
                 return None
         elif spec.kind == 'RepartitionOp':
             # Only the existing single-block, no-sort partition layout is

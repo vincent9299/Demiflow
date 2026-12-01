@@ -14,7 +14,7 @@ from demiflow.execution.journal.stream import StreamStats
 
 def run_stream_action(request, *, on_progress=None, on_drain=None, log_every=0,
                       cancellation=None, stall_timeout=None, stop_file=None):
-    """Callbacks stay on the driver; business operators only run in workers."""
+    """Return original TerminalResult; callbacks retain driver-only StreamStats."""
     if type(log_every) is not int or log_every < 0:
         raise ValueError('log_every must be a nonnegative integer')
     if stall_timeout is not None and (type(stall_timeout) not in (int, float) or stall_timeout <= 0):
@@ -73,7 +73,7 @@ def run_stream_action(request, *, on_progress=None, on_drain=None, log_every=0,
             if stop_file is not None and Path(stop_file).exists():
                 raise ServiceStopped('operator_stop_file')
             if cancellation is not None and cancellation.requested:
-                execution.satisfy_terminal()
+                execution.satisfy_terminal(completion='cancelled' if request.kind == 'run' else 'terminal_satisfied')
             status = execution.pump(deadline_ms=50)
             total = observe()
             if total != previous:
@@ -92,7 +92,7 @@ def run_stream_action(request, *, on_progress=None, on_drain=None, log_every=0,
         # an earlier attempt's prefix; no counter is inferred from the plan.
         stats._committed_output = result.rows or 0
         stats.metrics['committed_output'] = {'rows': result.rows or 0}
-        return stats
+        return result
     except BaseException as exc:
         body_failed = True
         failure = exc

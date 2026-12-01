@@ -9,7 +9,7 @@ import threading
 import time
 
 
-_DELIVERY = frozenset({'take', 'take_all', 'iter_rows', 'iter_batches', 'run_stream'})
+_DELIVERY = frozenset({'take', 'take_all', 'iter_rows', 'iter_batches', 'run_stream', 'run'})
 
 
 _OPERATIONS = frozenset({'lookup', 'reserve', 'response', 'failed', 'references'})

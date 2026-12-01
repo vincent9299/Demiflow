@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from .plan import LogicalPlan
     from .sources import SourcePlan
     from ..lance.model import LanceWriteSpec, LanceWriteReceipt
-    from ..execution.contracts.dataflow import MaterializedHandle
+    from ..execution.contracts.dataflow import MaterializedHandle, RunResult
     from demiflow.execution.journal.stream import StreamStats
     from .stats import ExecutionMetadata
 
@@ -151,20 +151,49 @@ class RunStream(_DatasetAction):
     source_batch_size: int | None
 
 
+@dataclass(frozen=True)
+class Run(_DatasetAction):
+    """Consume the declared Dataset once, returning its confirmed RunResult.
+
+    Progress/drain callbacks and cancellation remain driver-local. Batch sizing
+    belongs to ExecutionConfig and is not an override on this request.
+    """
+    on_progress: Callable[..., Any] | None
+    on_drain: Callable[..., Any] | None
+    log_every: int
+    cancellation: Any
+    stall_timeout: float | None
+    stop_file: Any
+
+    def __post_init__(self):
+        import math
+        if type(self.log_every) is not int or self.log_every < 0:
+            raise ValueError("log_every must be a nonnegative integer")
+        if self.stall_timeout is not None and (
+                type(self.stall_timeout) not in (int, float)
+                or not math.isfinite(self.stall_timeout) or self.stall_timeout <= 0):
+            raise ValueError("stall_timeout must be finite and positive")
+        for hook in (self.on_progress, self.on_drain):
+            if hook is not None and not callable(hook):
+                raise TypeError("run callbacks must be callable")
+
+
 ActionSpec = (
     Count | Materialize | Take | TakeAll | RequireColumns |
     Aggregate | IterRows | IterBatches | Schema | Columns |
-    SizeBytes | WriteDatasink | WriteLance | WriteFile | RunStream
+    SizeBytes | WriteDatasink | WriteLance | WriteFile | RunStream | Run
 )
 
 
 # Native schema, batch and aggregate values retain their backend-defined types.
 # The overloads retain precise returns for actions with a common value contract.
-ActionResult: TypeAlias = "int | list[object] | list[dict[str, Any]] | Iterator[object] | MaterializedHandle | LanceWriteReceipt | StreamStats | object | None"
+ActionResult: TypeAlias = "int | list[object] | list[dict[str, Any]] | Iterator[object] | MaterializedHandle | LanceWriteReceipt | StreamStats | RunResult | object | None"
 
 
 class ExecutionPort(Protocol):
     """Only the host capabilities actually consumed by SDK assembly."""
+    @overload
+    def execute(self, request: Run) -> RunResult: ...
     @overload
     def execute(self, request: Count | SizeBytes) -> int: ...
     @overload

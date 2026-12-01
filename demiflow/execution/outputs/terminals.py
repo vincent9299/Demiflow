@@ -695,7 +695,8 @@ def result_schema_ref(result, *, services):
     return ref
 
 
-def published_result(kind, publication, *, result_ref, source_exhausted, native_receipt):
+def published_result(kind, publication, *, result_ref, source_exhausted, native_receipt,
+                     write_receipts=None, completion=None):
     """Deliver the public result from an already confirmed original publication."""
     from demiflow.execution.contracts.dataflow import TerminalResult
     from demiflow.data.datasink import WriteResult
@@ -704,7 +705,20 @@ def published_result(kind, publication, *, result_ref, source_exhausted, native_
     if kind in ('write_lance', 'write_datasink', 'write_file'):
         write = WriteResult(written_rows=rows, blocks_written=len(publication['manifest']['partitions']),
             metadata={'native_receipt': native_receipt})
+    completion = completion or ('source_exhausted' if source_exhausted else 'terminal_satisfied')
     return TerminalResult(kind=kind, rows=rows,
         scalar=rows if kind == 'count' else publication['manifest']['partitions'][0].get('scalar'),
-        result_ref=result_ref, write_result=write, complete=True,
-        completion='source_exhausted' if source_exhausted else 'terminal_satisfied')
+        result_ref=result_ref, write_result=write,
+        complete=completion in {'source_exhausted', 'terminal_satisfied'},
+        completion=completion, write_receipts=write_receipts if write_receipts is not None else {})
+
+
+def run_result(result, *, run_ref, action_id):
+    """Project original terminal facts into the public run value without I/O."""
+    from demiflow.execution.contracts.dataflow import RunResult, TerminalResult, thaw_json
+
+    if type(result) is not TerminalResult or result.kind != 'run':
+        raise _error('INVALID_CONTRACT', 'RunResult requires the original run terminal result')
+    return RunResult(schema='demiflow.run_result.v1', run_ref=run_ref, action_id=action_id,
+        completion=result.completion, committed_output_rows=result.rows,
+        write_receipts=thaw_json(result.write_receipts))

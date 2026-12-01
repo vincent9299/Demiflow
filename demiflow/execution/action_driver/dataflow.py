@@ -263,9 +263,12 @@ class DataflowExecution:
     def subscribe_terminal(self):
         return self._terminal
 
-    def satisfy_terminal(self):
+    def satisfy_terminal(self, *, completion="terminal_satisfied"):
         if self._stopping or self._state == "succeeded":
             return
+        if completion not in {"terminal_satisfied", "cancelled"}:
+            raise DataflowError('INVALID_CONTRACT', 'Invalid terminal stop reason')
+        self._terminal_completion = completion
         self._stopping = True
         self._terminal_stop_deadline = (time.monotonic() +
             self._action.context.limits['cancel_grace_s'])
@@ -617,7 +620,7 @@ class DataflowExecution:
             self._action.complete(receipt)
         self._started = True
         self._confirmed_rows = rows
-        self._terminal_result = TerminalResult(kind="count", rows=rows, scalar=rows, result_ref=None,
+        self._terminal_result = TerminalResult(write_receipts={}, kind="count", rows=rows, scalar=rows, result_ref=None,
             write_result=None, complete=True, completion="source_exhausted")
         self._state = "succeeded"
         return True
@@ -2746,9 +2749,14 @@ class DataflowExecution:
             if self._fit and self._request.kind == 'write_lance' and receipt:
                 self._fit.retain_table(receipt['data']['uri'], receipt=receipt)
         from demiflow.execution.outputs.terminals import published_result
+        from demiflow.execution.journal.dataflow_stage_facts import confirmed_write_receipts
+        write_receipts = confirmed_write_receipts(self._action.context.journal,
+            self._action.action_id, {node.occurrence_id: node.kernel.configuration['commit_scope']
+                for node in self._graph.nodes if node.kernel.kind == 'WriteOp'}, bounds=self._bounds)
         self._terminal_result = published_result(self._request.kind, publication,
             result_ref=image.confirmed_sinks[self._request.kind], source_exhausted=self._source_exhausted,
-            native_receipt=receipt)
+            native_receipt=receipt, write_receipts=write_receipts,
+            completion='cancelled' if getattr(self, '_terminal_completion', None) == 'cancelled' else None)
         self._state = "succeeded"
 
     # -- E006 finish ------------------------------------------------------

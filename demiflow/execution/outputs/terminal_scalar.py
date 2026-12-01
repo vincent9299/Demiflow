@@ -97,7 +97,7 @@ def finalize_aggregate(state: AggregateState, *, spec: KernelSpec) -> TerminalRe
     result = finalize_aggregate_values(state, aggregates, store=services.store,
                                       max_state=services.bounds.max_state_bytes)
     if state.count == 0:
-        return TerminalResult(
+        return TerminalResult(write_receipts={},
             kind="aggregate", rows=0, scalar=None, result_ref=None,
             write_result=None, complete=True, completion="source_exhausted",
         )
@@ -110,7 +110,7 @@ def finalize_aggregate(state: AggregateState, *, spec: KernelSpec) -> TerminalRe
         scalar = result
     except (ValueError, TypeError):
         scalar = None
-    return TerminalResult(
+    return TerminalResult(write_receipts={},
         kind="aggregate", rows=state.count, scalar=scalar, result_ref=result_ref,
         write_result=None, complete=True, completion="source_exhausted",
     )

@@ -62,6 +62,7 @@ _TERMINALS_TABLE: tuple[tuple[str, str, str], ...] = (
     ("write_lance", _TERMINALS + "write_result", "write_result"),
     ("write_file", _TERMINALS + "write_result", "write_result"),
     ("run_stream", _TERMINALS + "iterate_rows", "row_iterator"),
+    ("run", _TERMINALS + "run_result", "run_result"),
 )
 
 

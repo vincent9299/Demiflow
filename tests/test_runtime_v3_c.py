@@ -66,6 +66,7 @@ def aref(key: str | None = None) -> d.ArtifactRef:
 
 
 _WIRE_OVERRIDE = {
+    "TerminalResult": {"write_receipts": {}},
     "TransportEndpoint": {"allocation_id": "allocation", "carriers": ("tcp",),
                           "formats": ("record_frames",)},
     "TransferBlock": {"artifact": aref()},
@@ -82,6 +83,9 @@ _WIRE_OVERRIDE = {
 
 def _min(spec):
     kind = spec[0]
+    if kind == "runref":
+        from demiflow.execution.contracts.recovery_contract import RunRef
+        return RunRef("/tmp/demiflow-contract-run", "run-1")
     if kind == "dto":
         return make(spec[1])
     if kind == "sha256":
