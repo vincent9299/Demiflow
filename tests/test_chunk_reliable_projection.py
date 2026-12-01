@@ -235,3 +235,108 @@ def test_original_driver_captures_one_bundle_per_unit_and_receipts_every_real_me
         assert ex._checkpoint.recover(sinks=ex._sinks) == image
         assert state['released_position'] == (0, 0)
         assert not ex._exchange.can_cut(domain_id=cp.domain_id, position=(0, 0))
+
+
+def test_source_ready_after_begin_is_saved_before_its_real_read_cursor_can_commit(tmp_path, monkeypatch):
+    from threading import Event
+    from demiflow.execution.sources.chunk_reader import SourceChunkReader
+    allow_read = Event()
+    next_chunk = SourceChunkReader.next_chunk
+    def held_source(reader, *args, **kwargs):
+        if not allow_read.is_set():
+            return 'pending', None, 0
+        return next_chunk(reader, *args, **kwargs)
+    monkeypatch.setattr(SourceChunkReader, 'next_chunk', held_source)
+    candidate_compile(monkeypatch)
+    with prepared(tmp_path, data.range(256).select_columns(['id']),
+            limits={**LIMITS, 'checkpoint_rows': 1000, 'checkpoint_interval_ms': 60000},
+            options={'max_active_workers': 3, 'default_partitions': 1, 'worker_mode': 'thread'}) as ex:
+        cp, = ex._physical.chunk_policies.values()
+        ex.start()
+        source = next(work for work in ex._works.values() if work.source_split_ids)
+        endpoint = ex._endpoints[ex._phase_work_assignments[source.work_id][0]]
+        send = endpoint.request_capture
+        waiting, observed = [], []
+        def delayed_capture(command):
+            waiting.append(command)
+            allow_read.set()  # Only after 13 froze the original logical cut.
+        monkeypatch.setattr(endpoint, 'request_capture', delayed_capture)
+        handle = ex._handle_event
+        def ready(event):
+            result = handle(event)
+            if event.kind == 'chunk_ready':
+                observed.append(event)
+                state = ex._chunk_domains[cp.domain_id]
+                assert not any(entry['source_accepted'] for entry in state['ready'].values())
+                if len(observed) == cp.max_pending_chunks:
+                    send(waiting.pop())
+            return result
+        monkeypatch.setattr(ex, '_handle_event', ready)
+        ex.request_checkpoint()
+        deadline = time.monotonic() + 12
+        while (ex._restore_image is None or ex._capture_round is not None) and time.monotonic() < deadline:
+            ex.pump(deadline_ms=10)
+        image = ex._restore_image
+        assert image is not None and ex._capture_round is None and len(observed) == cp.max_pending_chunks
+        assert set(image.cut.work_specs) == {source.work_id} and not image.confirmed_sinks
+        frontier = image.chunk_frontiers[cp.domain_id]
+        assert len(frontier.ready_work) == cp.max_pending_chunks
+        assert image.source_vector[0].next_sequence == sum(work.chunk.row_count for work in frontier.ready_work)
+        assert all(type(work.chunk.input_ref) is ArtifactRef and work.input_refs == (work.chunk.input_ref,)
+                   for work in frontier.ready_work)
+        assert ex._checkpoint.recover(sinks=ex._sinks) == image
+        assert set(ex._started_works) == {source.work_id}
+
+
+def test_partial_source_tail_gets_a_real_saved_root_before_cursor_publication(tmp_path, monkeypatch):
+    from threading import Event
+    from demiflow.execution.sources.chunk_reader import SourceChunkReader
+    allow, read_one = Event(), Event()
+    original = SourceChunkReader.next_chunk
+    def paced(reader, *args, **kwargs):
+        if not allow.is_set() or read_one.is_set():
+            return 'pending', None, 0
+        result = original(reader, *args, **dict(kwargs, max_records=1))
+        if reader.reader._next_sequence:
+            read_one.set()
+        return result
+    monkeypatch.setattr(SourceChunkReader, 'next_chunk', paced)
+    candidate_compile(monkeypatch)
+    with prepared(tmp_path, data.range(256).select_columns(['id']),
+            limits={**LIMITS, 'checkpoint_rows': 1000, 'checkpoint_interval_ms': 60000},
+            options={'max_active_workers': 3, 'default_partitions': 1, 'worker_mode': 'thread'}) as ex:
+        cp, = ex._physical.chunk_policies.values()
+        ex.start()
+        source = next(work for work in ex._works.values() if work.source_split_ids)
+        endpoint = ex._endpoints[ex._phase_work_assignments[source.work_id][0]]
+        send, waiting = endpoint.request_capture, []
+        def delayed(command):
+            waiting.append(command)
+            allow.set()
+        monkeypatch.setattr(endpoint, 'request_capture', delayed)
+        ex.request_checkpoint()
+        deadline = time.monotonic() + 12
+        while (ex._restore_image is None or ex._capture_round is not None) and time.monotonic() < deadline:
+            ex.pump(deadline_ms=10)
+            if waiting and read_one.is_set():
+                send(waiting.pop())
+        image = ex._restore_image
+        assert image is not None and read_one.is_set()
+        frontier = image.chunk_frontiers[cp.domain_id]
+        building, = frontier.building_chunks
+        assert building.row_count == image.source_vector[0].next_sequence == 1
+        assert building.row_count < cp.max_rows and not building.last_in_split
+        assert type(building.input_ref) is ArtifactRef and not frontier.ready_work
+        assert not image.confirmed_sinks and set(image.resume_work_ids) == {source.work_id}
+        assert ex._checkpoint.recover(sinks=ex._sinks) == image
+        # Actual saved bytes cannot be dropped while keeping their read cursor.
+        from demiflow.execution.contracts.local_boundary import decode_local_boundary
+        from demiflow.execution.checkpoint.chunk_projection import verify_ranges
+        value, = image.contributions
+        boundary = decode_local_boundary(b''.join(ex._store.read(value.local_boundary_ref,
+            max_bytes=ex._bounds.max_control_bytes)), bounds=ex._bounds)
+        changed = {cp.domain_id: replace(frontier, building_chunks=())}
+        bad = replace(image, cut=replace(image.cut, chunk_frontiers=changed), chunk_frontiers=changed)
+        with pytest.raises(DataflowError, match='no active, ready, completed or building role'):
+            verify_ranges(bad, boundaries={source.work_id: boundary}, completions={},
+                physical=ex._physical, store=ex._store, bounds=ex._bounds)
