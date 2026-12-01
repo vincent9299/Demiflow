@@ -240,7 +240,8 @@ def test_original_thread_control_loop_drops_consumed_future_before_next_command(
     monkeypatch.setattr(dataflow_worker_host, 'HostedDataflowWorker', Shell)
     unit = _ThreadUnit({'boot_id':'boot','dataflow_v3':{'bounds':{'max_pending_events':2}}},
         spec_hash='0'*64, envelope={'allocation_id':'allocation','spec_hash':'0'*64,
-            'cpu_millis':1000,'memory_bytes':1024,'resource_directory':str(tmp_path)})
+            'cpu_millis':1000,'memory_bytes':1024,'resource_directory':str(tmp_path),
+            'schema':'demiflow.allocation_envelope.v2','scratch_bytes':0,'control_reserved':None})
     try:
         future = unit.submit('work')
         payload = future.result(timeout=2)

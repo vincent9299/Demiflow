@@ -1870,7 +1870,6 @@ class DataflowExecution:
         # Business-record thawing intentionally preserves tuples and is wrong
         # here (e.g. bounded dead-batch diagnostics are Json arrays).
         from ..contracts.dataflow_codec import _thaw_json
-        payload = _thaw_json(event.payload) if event.payload is not None else {}
         endpoint = self._endpoints[event.allocation_id]
         lease = self._scheduler.leases[event.allocation_id]
         from ..contracts.checkpoint_kinds import CHECKPOINT_EVENTS
@@ -1895,6 +1894,7 @@ class DataflowExecution:
         if event.kind == 'work_released':
             self._accept_work_released(event)
             return
+        payload = _thaw_json(event.payload) if event.payload is not None else {}
         if event.kind in ('ready', 'work_started'):
             if set(payload) != {'worker_process_id', 'runner_thread_id'} or any(
                     type(value) is not int or not 0 < value < 2**63 for value in payload.values()):

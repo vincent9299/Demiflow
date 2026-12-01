@@ -61,7 +61,14 @@ class DriverControlResidency:
         key = id(event)
         if key in self._events:
             return True
-        size = 5 * owned_control_memory(event, maximum=self.budget.capacity_bytes) + _reply_workspace(event.kind)
+        # The thread carrier transfers this already frozen DTO by reference.
+        # Charge its actual retained graph once, including the bounded identity
+        # walk, then keep the original four independent processing-copy bounds.
+        # Treating this same existing DTO as another fully expanded copy would
+        # double-count aliases and reject otherwise admitted snapshots.
+        retained = owned_control_memory(event, maximum=self.budget.capacity_bytes, unique=True)
+        size = (retained + 4 * owned_control_memory(event, maximum=self.budget.capacity_bytes)
+                + _reply_workspace(event.kind))
         lane = 'completion' if control_completion(event.kind, event.payload) else 'ingress'
         hold = self.acquire(size, lane=lane)
         if hold is None:
