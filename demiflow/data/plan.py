@@ -578,7 +578,7 @@ class BoundCallable:
         result = self._fn(*args, **kwargs)
         options = self._operation.stream_options
         if options is not None and inspect.isawaitable(result):
-            if options.row_result == 'mapping' and options.execution != 'thread':
+            if options.row_result == 'mapping':
                 async def project_completed():
                     return self._project(row, await result)
 

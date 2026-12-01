@@ -914,9 +914,12 @@ class OperatorKernel:
         import inspect
         owner = self._state_owner(instance)
         lifecycle = None  # Lifecycle control stays in AsyncInstance, not diagnostics.
-        await_calls = (self._spec.configuration.get('execution') != 'thread'
-                       and (self._spec.kind not in {'MapOp', 'BoundMapOp'}
-                            or self._spec.configuration.get('row_result') == 'mapping'))
+        # A unified row map may return an awaitable dynamically even when its
+        # synchronous entry runs in the original bounded thread pool. Resolve
+        # that value on this instance's existing loop under the same call hold.
+        await_calls = (self._spec.configuration.get('row_result') == 'mapping'
+                       if self._spec.kind in {'MapOp', 'BoundMapOp'} else
+                       self._spec.configuration.get('execution') != 'thread')
         if self._shared_actor is not None:
             state_adapter = self._shared_actor.state_adapter
             if state_adapter is not None:
