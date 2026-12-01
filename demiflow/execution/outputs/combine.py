@@ -114,6 +114,20 @@ def combine_prepared_sinks(refs, *, sink_id, store, bounds, expected_work,
         frontier = _frontier(value)
         confirmed = None
         entries = value['partitions']
+        if value['chunk'] is not None and any(part['frontier'] == frontier for part in parts.values()):
+            ref = confirmed_work_outputs.get(work_id)
+            if ref is None:
+                _fail('Output chunk is overlapping without its original confirmed work manifest')
+            # Only 13 supplies this original ACK-qualified root. Cumulative
+            # rows/delta roots cannot locate a work spanning partial ACKs.
+            confirmed = read_sink_json(store, ref, max_bytes=bounds.max_control_bytes,
+                                       media_type=MANIFEST_MEDIA)
+            validate_work_manifest(confirmed, action_id=action_id, sink_id=sink_id,
+                                   expected_work=expected_work[work_id], bounds=bounds)
+            format_of(confirmed)
+            if not {part['partition_id'] for part in confirmed['partitions']} <= {
+                    part['partition_id'] for part in entries}:
+                _fail('Confirmed chunk snapshot omitted an original logical partition')
         if all(part['block_partition'] is not None for part in entries):
             entries = sorted(entries, key=lambda part: part['block_partition']['index'])
         for item in entries:
@@ -137,18 +151,6 @@ def combine_prepared_sinks(refs, *, sink_id, store, bounds, expected_work,
                 start = 0
                 if old is not None:
                     if old['frontier'] == frontier:
-                        if confirmed is None:
-                            ref = confirmed_work_outputs.get(work_id)
-                            if ref is None:
-                                _fail('Output chunk is overlapping without its original confirmed work manifest')
-                            # Only 13 supplies this original ACK-qualified root.
-                            # Cumulative rows/delta roots cannot identify the
-                            # beginning of a work that spans several partial ACKs.
-                            confirmed = read_sink_json(store, ref, max_bytes=bounds.max_control_bytes,
-                                                       media_type=MANIFEST_MEDIA)
-                            validate_work_manifest(confirmed, action_id=action_id, sink_id=sink_id,
-                                                   expected_work=expected_work[work_id], bounds=bounds)
-                            format_of(confirmed)
                         original = next((part for part in confirmed['partitions']
                                          if part['partition_id'] == pid), None)
                         if original is None or original['rows'] > old['rows']:

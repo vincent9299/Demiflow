@@ -104,3 +104,31 @@ def test_unchanged_authenticated_chunk_yields_only_a_real_empty_delta(tmp_path, 
             assert current['partitions'][0]['frontier'] == previous['partitions'][0]['frontier']
             assert current['final'] is False
             previous = current
+
+
+@pytest.mark.parametrize('replace_all', [False, True])
+def test_active_snapshot_cannot_omit_an_already_confirmed_logical_partition(tmp_path, replace_all):
+    from demiflow.execution.outputs.manifests import build_work_manifest, MANIFEST_MEDIA
+    from demiflow.execution.contracts.recovery_contract import document
+    with store_fixture(tmp_path) as (_, store, port):
+        bounds = port._bounds
+        active = work(chunk())
+        writers = [blocks(store, bounds, pid) for pid in ('result-0', 'result-1')]
+        try:
+            add(writers[0], [0], bounds)
+            add(writers[1], [1], bounds)
+            parts = [writer.manifest_partitions()[0] for writer in writers]
+            def manifest(selected):
+                value = build_work_manifest(action_id='action-1', sink_id='sink', work=active,
+                    partitions=selected, columns=['id'], schema_ref=None, non_mapping_values=False, bounds=bounds)
+                raw = document(value, bounds.max_control_bytes)
+                return store.put(iter((raw,)), max_bytes=len(raw), media_type=MANIFEST_MEDIA)
+            original = manifest(parts)
+            first = combine([original], [active], store, bounds)
+            current = manifest([dict(parts[0], partition_id='replacement')] if replace_all else parts[:1])
+            with pytest.raises(DataflowError, match='partition'):
+                continued(store, bounds, active, current, publication(first, store, bounds),
+                          {active.work_id: original})
+        finally:
+            for writer in writers:
+                writer.close()
