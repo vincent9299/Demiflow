@@ -84,7 +84,7 @@ def test_native_save_prepare_execute_and_fixed_result(root, monkeypatch):
     assert spec_from_identity(first['target']).mode=='create'  # native absence-CAS, not unchecked overwrite
     from demiflow.execution.seal.sealed_plans import load_sealed_plan
     bundle=load_sealed_plan(runs.directory(root,result['run_id']),commit['parent_action_id'])
-    assert bundle['physical'].policy.max_active_workers==4
+    assert bundle['physical']['policy']['max_active_workers']==4
     assert bundle['physical'].bounds.max_resident_bytes <= prepared['limits']['memory_bytes']
     assert bundle['physical'].bounds.max_spill_bytes <= prepared['limits']['max_scratch_bytes']
     versions=lance.dataset(stage['uri']).versions()
@@ -308,7 +308,7 @@ def test_single_worker_native_adapter_recovery_preserves_microbatch_identity(tmp
     with journal._connection() as db:
         action=db.execute('SELECT action_id FROM runtime_actions').fetchone()[0]
     physical=load_sealed_plan(root/'run',action)['physical']
-    assert physical.policy.max_active_workers==1
+    assert physical['policy']['max_active_workers']==1
     assert any(e.mode=='durable_incremental' for e in physical.exchanges)
 
 
