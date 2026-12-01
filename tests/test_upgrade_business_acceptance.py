@@ -478,7 +478,7 @@ def test_workbench_normal_flow_real_worker(tmp_path, pidfds):
     assert observed['sealed']
     journal=RunJournal(observed['target'])
     for action_id,sealed in observed['sealed'].items():
-        assert sealed['graph'].nodes and sealed['physical'].plan_id
+        assert sealed['graph'].nodes and sealed['physical']['plan_id']
         assert journal.source_binding(action_id+'-dataflow-sealed') is not None
         commits=journal.execution_commits(action_id)
         assert commits and all(item['status']=='acked' for item in commits)
