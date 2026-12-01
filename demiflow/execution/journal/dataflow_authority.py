@@ -245,6 +245,15 @@ class DriverJournalService:
         fallback = 'UNKNOWN_EFFECT' if failure_code(error) == 'UNKNOWN_EFFECT' else 'BUDGET_EXCEEDED'
         if budget is not None and 'failure' in budget.capacities and hold is not None:
             size = failure_memory_bound(error)
+            from demiflow.execution.contracts.control_memory import SMALL_REPLY_BYTES, owned_control_memory
+            # The original request already reserves a small reply workspace.
+            # Success and failure are alternatives, so use that same room for
+            # the failure, keeping the closed no-body UNKNOWN reply separately:
+            # close may deliver it while this actual formatter is still alive.
+            unknown = ControlReply(operation_id=event.operation_id, status='error', payload=None,
+                                   payload_ref=None, error_code='UNKNOWN_EFFECT')
+            closing = 5 * owned_control_memory(unknown, maximum=budget.capacity_bytes)
+            size = max(1, size - max(0, SMALL_REPLY_BYTES - closing))
             if hold.lane == 'completion' or event.operation_id in self._control_inline_executing:
                 # The actual K3 path uses submit. Preserve the old direct port
                 # for trusted callers without ever blocking their driver pump.

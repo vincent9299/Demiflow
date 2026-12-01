@@ -152,3 +152,63 @@ def test_raw_and_decode_together_over_lane_refuse_before_json(monkeypatch):
         reader._buffer.clear()
         receiver.close();sender.close();owner.close()
     assert not any(budget.usage().values())
+
+
+def test_small_socket_reply_progresses_while_original_failed_consumer_still_owns_its_frame():
+    run=SimpleNamespace(_object_resource_lock=Lock(),_driver_control_budget=None)
+    budget=bind_run_control(run,capacity_bytes=1<<20,raw_window_bytes=65536)
+    execution=SimpleNamespace(_action=SimpleNamespace(action_id='a'),_polled_events=deque(),**{field:{} for field in _RETAINED_FIELDS})
+    owner=DriverControlResidency(execution,budget)
+    original=owner.acquire(208642)
+    receiver,sender=socket.socketpair()
+    reader=ControlFrameReader(receiver,timeout_s=2)
+    value={'receipt':{'state':'Drained'}}
+    try:
+        send_message(sender,value)
+        frames=reader.read_ready(max_messages=1,admission=owner.frame_admission(receiver))
+        assert frames==(value,) and not original.released
+        owner.finish_frame(frames[0])
+        assert budget.usage()['ingress']==original.size
+    finally:
+        reader._buffer.clear()
+        receiver.close();sender.close();original.release();owner.close()
+    assert not any(budget.usage().values())
+
+
+def test_one_mib_failure_uses_original_reply_room_and_keeps_live_formatter_through_close(tmp_path, monkeypatch):
+    from threading import Event
+    import time
+    from test_runtime_v3_journal_wakeup import service_env,event
+    from demiflow.execution.contracts import dataflow_failures
+    entered,release=Event(),Event()
+    original=dataflow_failures.failure_payload
+    def blocked(error):
+        result=original(error)
+        entered.set()
+        assert release.wait(3)
+        return result
+    monkeypatch.setattr(dataflow_failures,'failure_payload',blocked)
+    with service_env(tmp_path) as env:
+        budget=bind_run_control(env.run,capacity_bytes=1<<20,raw_window_bytes=65536)
+        env.service.bind_control_budget(budget)
+        def failure(*args,**kwargs):
+            raise ValueError('Journal lookup exceeds max_bytes before JSON decoding')
+        monkeypatch.setattr(env.service,'reserve',failure)
+        request=event(env,1)
+        try:
+            assert env.service.submit(request) and entered.wait(2)
+            held=env.service._control_holds[request.operation_id]
+            workspace=env.service._control_failures[request.operation_id]
+            assert workspace.size+65536>=dataflow_failures.failure_memory_bound(ValueError())
+            env.service.close(deadline_ms=0)
+            reply,=env.service.poll_replies(max_replies=4)
+            assert reply.reply.error_code=='UNKNOWN_EFFECT'
+            env.service.acknowledge_reply(reply)
+            assert not held.released and not workspace.released
+            assert not env.service.physically_stopped()
+        finally:
+            release.set()
+        until=time.monotonic()+2
+        while not env.service.physically_stopped() and time.monotonic()<until:time.sleep(.01)
+        assert env.service.physically_stopped() and held.released and workspace.released
+        assert not any(budget.usage().values())

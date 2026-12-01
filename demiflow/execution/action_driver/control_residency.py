@@ -260,6 +260,15 @@ class _FrameAdmission:
             return False
         return True
 
+    def read_room(self, current, requested):
+        """Bound a reversible socket read by the original lane's actual room."""
+        old = self.owner._raw.get(id(self.endpoint))
+        capacity = self.owner.budget.available('ingress') + (0 if old is None else old.size)
+        room = (capacity - 4096) // 3 - current
+        if room <= 0 and self.owner.budget.usage()['ingress'] == (0 if old is None else old.size):
+            raise DataflowError('BUDGET_EXCEEDED', 'Original raw control frame cannot fit its resident lane')
+        return max(0, min(requested, room))
+
     def reserve_pull(self, maximum):
         """Before an irreversible Native/Ray read, retain its bounded raw result."""
         return self.before_read(0, maximum)

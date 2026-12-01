@@ -164,6 +164,11 @@ class ControlFrameReader:
             needed = (_CONTROL_READ_CHUNK if frame_bytes is None
                       else min(_CONTROL_READ_CHUNK, frame_bytes - len(self._buffer)))
             needed = min(needed, _MAX_CONTROL_BYTES - read_bytes)
+            read_room = getattr(admission, 'read_room', None)
+            if read_room is not None:
+                needed = read_room(sys.getsizeof(self._buffer), needed)
+                if not needed:
+                    break
             before_read = getattr(admission, 'before_read', None)
             if before_read is not None and not before_read(sys.getsizeof(self._buffer), needed):
                 break
