@@ -200,6 +200,12 @@ def owned_control_memory(value, *, maximum, unique=False):
         nodes += 1
         if nodes > 65536 or depth > 48:
             raise DataflowError('BUDGET_EXCEEDED', 'Control metadata exceeds its closed structural budget')
+        kind = type(item)
+        # Inspect exact closed types before sizeof: an unknown object's
+        # __sizeof__ is a business callback, not a memory proof.
+        if kind not in (str, bytes, int, bool, type(None), float, dict, MappingProxyType,
+                        tuple, list, set, frozenset) and kind not in allowed:
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Control owner has no closed resident shape')
         if seen is not None:
             if id(item) in seen:
                 return 0
@@ -208,7 +214,6 @@ def owned_control_memory(value, *, maximum, unique=False):
             if 256 + 128 * (len(seen) + 1) > maximum:
                 raise DataflowError('BUDGET_EXCEEDED', 'Control identity walk exceeds original resident room')
             seen[id(item)] = None
-        kind = type(item)
         size = sys.getsizeof(item) + 128 if seen is not None else 256
         if kind is str:
             if seen is None:

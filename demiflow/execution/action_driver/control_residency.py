@@ -159,7 +159,7 @@ class DriverControlResidency:
         self._finished_frames.remove(key)
         self._received_values.pop(id(hold), None)
 
-    def claim_event(self, event, *, size, lane):
+    def claim_event(self, event, *, size, lane, coexisting=()):
         hold = self._events.get(id(event))
         if hold is None:
             return None
@@ -170,7 +170,8 @@ class DriverControlResidency:
             hold.shrink_to(size)
         # A permanently oversized object is an explicit budget error. Only
         # temporary occupancy leaves the original received request deferred.
-        if not self.budget.transfer(hold, lane=lane, size=size):
+        if not self.budget.transfer(hold, lane=lane, size=size,
+                                    coexisting=(self._retained, *coexisting)):
             return False
         del self._events[id(event)]
         self._received_values.pop(id(hold), None)
@@ -197,7 +198,7 @@ class DriverControlResidency:
                 + 8192 + _reply_workspace(event.kind))
         if size < hold.size:
             hold.shrink_to(size)
-        return self.budget.transfer(hold, lane=lane, size=size)
+        return self.budget.transfer(hold, lane=lane, size=size, coexisting=(self._retained,))
 
     def reserve_retained(self, value, *, copies=1):
         """Before creating new dispatch/restore maps, keep their actual shape."""

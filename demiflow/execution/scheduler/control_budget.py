@@ -97,7 +97,7 @@ class ControlBudget:
             self._used[lane] += size
             return hold
 
-    def transfer(self, hold, *, lane, size):
+    def transfer(self, hold, *, lane, size, coexisting=()):
         """Move an existing receive hold to its actual retained consumer."""
         if (type(hold) is not ControlHold or hold._budget is not self
                 or lane not in self.capacities or type(size) is not int or size <= 0):
@@ -108,6 +108,19 @@ class ControlBudget:
             size = max(size, hold.size)
             if size > self.capacities[lane]:
                 raise DataflowError('BUDGET_EXCEEDED', 'Control transfer exceeds original resident room')
+            if type(coexisting) is not tuple or any(
+                    type(other) is not ControlHold or other._budget is not self
+                    or other._released or self._holds.get(other.key) is not other
+                    or other is hold for other in coexisting):
+                raise DataflowError('FENCED', 'Control coexistence requires live original owners')
+            # These original owners cannot exit before this consumer: current
+            # FIFO state and the service's sealed declarations. All other holds
+            # remain ordinary temporary pressure, including unacknowledged work.
+            floor = sum(other.size for other in dict.fromkeys(coexisting) if other.lane == lane)
+            if size + floor > self.capacities[lane]:
+                raise DataflowError('BUDGET_EXCEEDED',
+                    f'Control consumer and retained owners require {size + floor} bytes '
+                    f'in original {lane} lane of {self.capacities[lane]} bytes')
             retained = self._used[lane] - (hold.size if lane == hold.lane else 0)
             if lane in {'failure', 'operation'} and retained or retained + size > self.capacities[lane]:
                 return False

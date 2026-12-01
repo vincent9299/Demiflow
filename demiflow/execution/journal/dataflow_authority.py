@@ -212,7 +212,11 @@ class DriverJournalService:
         # A rejected admission still lives in the endpoint/driver queue.
         if not demand.completion and len(self._pending_payloads) >= self._bounds.max_pending_events - 1:
             return False
-        hold = (self._control_ingress.claim_event(event, size=demand.peak_bytes, lane=lane)
+        coexisting = (() if self._request_budget_hold is None else (self._request_budget_hold,))
+        if demand.peak_bytes + sum(held.size for held in coexisting if held.lane == lane) > self._control_budget.capacities[lane]:
+            raise DataflowError('BUDGET_EXCEEDED', 'Control request cannot coexist with its original service declarations')
+        hold = (self._control_ingress.claim_event(event, size=demand.peak_bytes, lane=lane,
+                                                coexisting=coexisting)
                 if self._control_ingress is not None else None)
         if hold is False:
             return False
