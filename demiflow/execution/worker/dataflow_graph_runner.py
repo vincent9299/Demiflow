@@ -534,7 +534,9 @@ class WorkerGraphRunner:
                         or any(type(seq) is not int or seq < 0 for seq in values.values())):
                     raise DataflowError('FENCED', 'Transport output frontier differs from assigned channel')
                 self._transport_tails.update(((edge_id, target), seq) for target, seq in values.items())
-            self._credit_payloads = dict(frontier.get('durable_deliveries', {}))
+            projected = getattr(self.e, '_restored_checkpoint_deliveries', frozenset())
+            self._credit_payloads = {key: value for key, value in frontier.get('durable_deliveries', {}).items()
+                                     if key not in projected}
             leases = {lease.operation_id: lease for lease in self.e._channels.outstanding_leases()}
             if not set(self._credit_payloads) <= set(leases):
                 raise DataflowError('CORRUPT_ARTIFACT', 'parked producer delivery lacks original credit')
@@ -1533,6 +1535,10 @@ class WorkerGraphRunner:
                 and set(self.e._node_specs) == self._finished
                 and set(self.e._readers) == self._finished_splits
                 and not self._queue and not self._cut_controls and self._cut is None
+                # A fixed local capture can finish after the last business
+                # row. Its real receipt must install that original prefix
+                # before natural completion freezes the final certificate.
+                and not getattr(self, '_cut_credit', {})
                 and self._closed_inputs_drained()
                 and (self.e._checkpoint_command is None or self.e._checkpoint_handle is not None)
                 and not self._active_finishes and self._read_batch is None and not self._replaying_checkpoint
@@ -1952,8 +1958,14 @@ class WorkerGraphRunner:
             if key not in ('kind', 'work_id', 'assignment_epoch', 'activity_generation')}
         block = validate_transfer_payload(payload)
         spec = self._exchange.get(payload['edge_id'])
+        edge = next((value for value in self.e._graph.edges if value.edge_id == payload['edge_id']), None)
         limit = self._checkpoint_window.spec.ingress.get(payload['edge_id'])
-        if (spec is None or limit is None or block.row_count != 1
+        work, epoch = self._work_binding
+        if (spec is None or edge is None or edge.consumer not in self.e._node_specs
+                or limit is None or block.row_count != 1
+                or (command.get('work_id'), command.get('assignment_epoch')) != (work.work_id, epoch)
+                or type(command.get('assignment_epoch')) is not int
+                or self.partition not in spec.consumer_partitions
                 or payload['producer_partition'] not in spec.producer_partitions
                 or payload['target_partition'] != self.partition
                 or payload['route_epoch'] != spec.route_epoch):
@@ -1974,7 +1986,6 @@ class WorkerGraphRunner:
                 or sum(item['wire_bytes'] for item in originals) + wire > limit.frame_bytes
                 or sum(item['body_bytes'] for item in originals) + limit.body_bytes // limit.rows > limit.body_bytes):
             return 0
-        work, epoch = self._work_binding
         release = self.e._transport.consumer(command, owner=(work.work_id, epoch), rows=block.row_count)
         delivery = payload['delivery_id']
         def physical_release():
@@ -2014,8 +2025,6 @@ class WorkerGraphRunner:
                     metadata_bytes=metadata, wire_bytes=wire)
             borrowed = None  # Same queue item now owns the original physical root.
             release.admit(0)
-            if block.artifact is not None:
-                release.release()  # Immutable bytes remain in the original store.
             return 1
         finally:
             if records is not None:
@@ -2086,7 +2095,8 @@ class WorkerGraphRunner:
                     self._frame_call(read_document, block.artifact, self.services.store,
                         self.bounds, _maximum=self.bounds.max_batch_bytes))
                 records = self._transfer_records(raw, 'record_frames')
-                release.release()
+                if staged is None:
+                    release.release()
             else:
                 records = self._transfer_records(borrowed.body, borrowed.format)
             self.e._capture_delivery_gap(payload, borrowed)
@@ -2116,7 +2126,10 @@ class WorkerGraphRunner:
                     staged['borrowed'] = None
                 borrowed.close()
             elif staged is not None:
+                staged['raw'] = None
+                raw = None
                 self._checkpoint_ingress.pop(command['delivery_id'], None)
+                release.release()
 
     def _remember_checkpoint_block(self, payload, *, output):
         """Keep exact original block ranges until their checkpoint proof exists.

@@ -130,6 +130,7 @@ class DataflowWorkerExecutor:
         self._sealed = None
         self._restore_contribution = None
         self._restored_boundary = None
+        self._restored_checkpoint_deliveries = frozenset()
         self._restored_cursors: dict = {}
         self._restored_states: dict = {}
         self._pending_cuts: deque = deque()
@@ -523,6 +524,11 @@ class DataflowWorkerExecutor:
             worker_frontier_roots(frontier, bounds=services.bounds)
         validate_restored_transport_frontier(frontier, outputs=self._output_specs,
             partition=work.partition_id, routing=self._channels.routing.values())
+        if self._restored_boundary is not None:
+            from demiflow.execution.exchange.checkpoint_restore import restore_confirmed_output_credit
+            self._restored_checkpoint_deliveries = restore_confirmed_output_credit(self._channels,
+                contribution=contribution, boundary=self._restored_boundary, work=work,
+                outputs=self._output_specs, frontier=frontier)
         self._restore_contribution = contribution
 
     # ---- B004 start ----
@@ -1316,6 +1322,7 @@ class DataflowWorkerExecutor:
             self._restored_states.clear()
             self._restore_contribution = None
             self._restored_boundary = None
+            self._restored_checkpoint_deliveries = frozenset()
             self._work_source_splits = ()
             self._work_restore_ref = None
             self._work_started_event = None
