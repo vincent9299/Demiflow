@@ -187,7 +187,7 @@ def test_reader_passive_identity_excludes_current_work_services():
         assert describe(ReadDocumentReceipt(**options)) != before
 
 
-def test_explicit_original_runref_reads_only_its_confirmed_material_without_mutation(tmp_path):
+def test_explicit_original_runref_reads_only_its_confirmed_material_without_mutation(tmp_path, monkeypatch):
     import hashlib
     from demiflow.execution.contracts.recovery_contract import RunRef
     from demiflow.execution.journal.run_reader import read_confirmed_write_material, RunReadError
@@ -209,9 +209,31 @@ def test_explicit_original_runref_reads_only_its_confirmed_material_without_muta
                                           memory_admission=holds.append)
     def refuse(amount):
         raise DataflowError('BUDGET_EXCEEDED', 'original read grant refused')
+    from demiflow.execution.journal import run_reader
+    opened, statements = [], []
+    original_open = run_reader.open_journal
+    def observed_open(*args, **kwargs):
+        opened.append(True)
+        assert kwargs['cached_statements'] == 0
+        db = original_open(*args, **kwargs)
+        db.set_trace_callback(statements.append)
+        return db
+    monkeypatch.setattr(run_reader, 'open_journal', observed_open)
     with pytest.raises(DataflowError, match='original read grant refused'):
         read_confirmed_write_material(producer, row['receipt_ref'], max_bytes=1024**2,
                                       memory_admission=refuse)
+    assert not opened  # Even the original page cache needs current grant.
+    requests = []
+    def refuse_raw(amount):
+        requests.append(amount)
+        if len(requests) == 2:
+            raise DataflowError('BUDGET_EXCEEDED', 'raw read grant refused')
+    with pytest.raises(DataflowError, match='raw read grant refused'):
+        read_confirmed_write_material(producer, row['receipt_ref'], max_bytes=1024**2,
+                                      memory_admission=refuse_raw)
+    assert opened == [True] and requests[1] - requests[0] == 2 * (1024**2 + 1)
+    assert not any(query.lstrip().upper().startswith('SELECT') for query in statements)
+
 
 
 def test_present_material_without_original_ack_cannot_be_read_with_runref(tmp_path, monkeypatch):

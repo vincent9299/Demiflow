@@ -113,7 +113,7 @@ def open_journal(directory, *, timeout=1.0, max_bytes=JOURNAL_BYTES, cached_stat
 
 
 @contextmanager
-def read_run(directory, *, timeout=1.0, deadline=None, transaction=True):
+def read_run(directory, *, timeout=1.0, deadline=None, transaction=True, cached_statements=None):
     """One short read transaction over a journal, as a :class:`RunReader`.
 
     ``deadline`` (``time.monotonic()`` value) interrupts a long statement.
@@ -125,7 +125,7 @@ def read_run(directory, *, timeout=1.0, deadline=None, transaction=True):
         identity = path.stat(follow_symlinks=False)
     except OSError as exc:
         raise RunReadError('Run journal unavailable') from exc
-    with closing(open_journal(directory, timeout=timeout)) as db:
+    with closing(open_journal(directory, timeout=timeout, cached_statements=cached_statements)) as db:
         opened = path.stat(follow_symlinks=False)
         if (opened.st_dev, opened.st_ino) != (identity.st_dev, identity.st_ino):
             raise RunReadError('Run journal identity changed while opening')
@@ -1730,7 +1730,7 @@ def read_confirmed_write_material(run_ref, reference, *, max_bytes, memory_admis
     """
     from demiflow.execution.contracts.recovery_contract import RunRef, identifier
     from demiflow.execution.contracts.write_material import MATERIAL_SCHEMA, material_reference
-    from demiflow.execution.contracts.record_codec import raw_workspace
+    from demiflow.execution.contracts.record_codec import metadata_bytes, raw_workspace
     if (type(run_ref) is not RunRef or type(max_bytes) is not int or not 0 < max_bytes <= MAX_DOCUMENT_BYTES
             or not callable(memory_admission)):
         raise RunReadError('Invalid original material read contract', code='invalid_request')
@@ -1740,13 +1740,21 @@ def read_confirmed_write_material(run_ref, reference, *, max_bytes, memory_admis
         raise RunReadError('Material belongs to a different producer run', code='invalid_request')
     expected = {key: value for key, value in reference.items() if key != 'index'}
     expected['schema'] = MATERIAL_SCHEMA
-    with read_run(run_ref.directory, deadline=deadline) as reader:
+    # The original reader uses a 2 MiB page cache. Disable statement caching;
+    # its one connection/query frame and the bounded reference metadata remain
+    # charged alongside each raw/decode workspace in the caller's same grant.
+    retained = 2 * 1024**2 + 65536 + 2 * metadata_bytes(reference)
+    memory_admission(retained)
+    with read_run(run_ref.directory, deadline=deadline, cached_statements=0) as reader:
         def one(sql, args=()):
+            # SQLite's returned BLOB and Python bytes can coexist. This check
+            # precedes execute/fetch; actual decode admission follows below.
+            memory_admission(retained + 2 * (max_bytes + 1))
             row = reader.db.execute(sql, (max_bytes + 1, *args)).fetchone()
             if row is None or type(row[0]) is not bytes or len(row[0]) > max_bytes:
                 raise RunReadError('Original material confirmation is absent or exceeds its byte bound')
             raw = row[0]
-            memory_admission(raw_workspace(raw, typed=False))
+            memory_admission(retained + raw_workspace(raw, typed=False))
             return _bounded_object(raw)
         configuration = one('SELECT ' + _TEXT_BYTES + ' FROM runtime_identity WHERE singleton=1')
         if configuration.get('run_id') != run_ref.run_id:
