@@ -249,8 +249,8 @@ def test_concurrent_business_failure_keeps_cause_when_iterator_close_also_fails(
         def close(self): raise RuntimeError('concurrent iterator close failed')
     calls = ConcurrentCalls(1, check_stop=lambda: None)
     try:
-        list(calls.submit(lambda slot: Broken(), scope=lambda slot: 'scope'))
         with pytest.raises(ValueError) as caught:
+            list(calls.submit(lambda slot: Broken(), scope=lambda slot: 'scope'))
             while calls.pending:
                 list(calls.poll(wait_for=True))
         assert caught.value is failure
