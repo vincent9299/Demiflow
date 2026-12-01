@@ -51,7 +51,7 @@ def node_for(declaration, bounds):
 @contextmanager
 def image_fixture(tmp_path, *, grant='exact'):
     with RunContext.start(tmp_path / 'run') as run:
-        with run.action({'kind': 'image-domain-fixture'}) as action:
+        with run.action({'kind': 'materialize', 'source': {'fixture': 'image-domain'}}) as action:
             policy, bounds = resolve_runtime_policy({}, run.limits, provider='local')
             port = DriverArtifactPort(action, bounds=bounds)
             store = RunArtifactStore(root=run.directory / '.dataflow-store',
@@ -245,7 +245,7 @@ def test_unsealed_or_unbound_requests_do_not_touch_artifacts(tmp_path, fault):
 
 def test_generic_objects_have_no_implicit_image_budget_and_history_is_readonly(tmp_path):
     with RunContext.start(tmp_path / 'run') as run:
-        with run.action({'kind': 'object-watermark-fixture'}) as action:
+        with run.action({'kind': 'materialize', 'source': {'fixture': 'object-watermark'}}) as action:
             sink = ObjectSink(action, max_object_bytes=4096)
             sink.stage(picture())
             original = run.journal.budget_consumed
@@ -259,7 +259,7 @@ def test_generic_objects_have_no_implicit_image_budget_and_history_is_readonly(t
 
 def test_effect_watermark_is_sealed_at_original_detach_and_prepare_points(tmp_path):
     with RunContext.start(tmp_path / 'run') as run:
-        with run.action({'kind': 'object-watermark-fixture'}) as action:
+        with run.action({'kind': 'materialize', 'source': {'fixture': 'object-watermark'}}) as action:
             values = iter((2, 5))
             sink = ObjectSink(action, max_object_bytes=4096, effect_watermark=lambda: next(values))
             sink.stage(picture())
@@ -267,3 +267,45 @@ def test_effect_watermark_is_sealed_at_original_detach_and_prepare_points(tmp_pa
             assert detached.prepare(None, context(run, action, 'first'))['image_requests'] == 2
             assert sink.prepare(None, context(run, action, 'next'))['image_requests'] == 5
             action.complete({'fixture': True})
+
+
+def test_owned_material_hold_releases_only_after_original_last_owner(tmp_path):
+    from demiflow.execution.contracts.dataflow import ArtifactRef
+    from demiflow.execution.storage.gc import material_closure_members
+    from demiflow.execution.contracts.recovery_contract import identity
+    with image_fixture(tmp_path) as f:
+        reply = f['handler'](f['command'], f['request'])
+        ref = ArtifactRef(**dict(reply.value['material_ref']))
+        value = ObjectRef(**reply.value['value'])
+        members = material_closure_members(f['run'], f['bounds'], (ref,))
+        assert members == (ref,)
+        journal, run = f['run'].journal, f['run']
+        journal.retain_artifact_closure(run.fence, ref, owner='content-consumer',
+            operation_id=identity('content-consumer-retain'), members=members)
+        journal.clean_orphans(run.fence)
+        assert value.read(max_bytes=4096) == f['raw']
+        journal.release_artifact_closure(run.fence, ref, owner='content-consumer',
+            operation_id=identity('content-consumer-release'))
+        journal.clean_orphans(run.fence)
+        with pytest.raises((FileNotFoundError, ValueError, OSError)):
+            value.read(max_bytes=4096)
+
+
+@pytest.mark.parametrize('damage', ['missing', 'bytes', 'unregistered'])
+def test_owned_material_closure_refuses_unproved_content(tmp_path, damage):
+    from demiflow.execution.contracts.dataflow import ArtifactRef
+    from demiflow.execution.storage.gc import material_closure_members
+    from demiflow.objects import _local_path
+    with image_fixture(tmp_path) as f:
+        reply = f['handler'](f['command'], f['request'])
+        ref = ArtifactRef(**dict(reply.value['material_ref']))
+        path = _local_path(reply.value['value']['uri'])
+        if damage == 'missing':
+            path.unlink()
+        elif damage == 'bytes':
+            path.write_bytes(b'x' * len(f['raw']))
+        else:
+            with f['run'].journal.execution_guard(f['run'].fence) as db:
+                db.execute('UPDATE runtime_artifacts SET material_digest=NULL WHERE material_digest=?', (ref.digest,))
+        with pytest.raises(DataflowError, match='material|content|closure|checksum'):
+            material_closure_members(f['run'], f['bounds'], (ref,))
