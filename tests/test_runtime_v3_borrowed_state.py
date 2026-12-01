@@ -16,13 +16,13 @@ def _counting_flow(state):
 
 @pytest.mark.parametrize('mode', ['thread', 'process'])
 def test_real_host_mode_controls_borrowed_state_admission(tmp_path, mode):
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
     state = [0]
     with RunContext.start(tmp_path/'run') as run, _local_execution(
             workers=2, worker_mode=mode):
         assert _counting_flow(state).take_all(max_rows=1_000_000, max_bytes=1024**3) == [
             {'i': i, 'count': i + 1} for i in range(4)]
-        bundle = load_sealed_plan(run.ref.directory, 'action-1')
+        bundle = load_execution_plan(run.ref.directory, 'action-1')
         node = next(n for n in bundle['graph'].nodes if n.kernel.kind == 'MapOp')
         stage = next(s for s in bundle['physical'].stages if node.occurrence_id in s.occurrences)
         assert bool(node.kernel.configuration.get('thread_attempt')) == (mode == 'thread')

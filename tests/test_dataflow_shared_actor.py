@@ -318,7 +318,7 @@ def test_mandatory_shared_placement_is_acyclic_and_preserves_requests(shape):
         profile=ResourceProfile(requests={'cpu_millis': 1000, 'memory_bytes': 100}),
         replica_min=1, replica_target=1, replica_max=1, resident_bytes=80,
         output_bytes=10, state_bytes=20, kernel_refs=()) for n in names)
-    hosts = (NS(logical_resources={'cpu_millis': 8000, 'memory_bytes': 10000}),)
+    hosts = (NS(logical_resources={'cpu_millis': 8000, 'memory_bytes': 10000}, source_domains=()),)
     result = colocate_shared_actors(graph, stages,
         bounds=NS(max_resident_bytes=10000, max_control_bytes=1000), hosts=hosts)
     assert len(result) == 1  # Middle path and crossed owners cannot be left outside.
