@@ -1456,7 +1456,12 @@ class DataflowExecution:
             if allocation_id in keep:
                 continue
             try:
-                endpoint.drain(deadline_ms=self._policy.control_timeout_ms)
+                # Phase parking uses the same real cleanup pump as final exit.
+                # Late idle/return messages received by K3 still own ingress
+                # holds until the driver consumes them; dropping the retired
+                # endpoint cannot transfer that room to the next phase.
+                endpoint.drain(deadline_ms=self._policy.control_timeout_ms,
+                               progress=self._progress_cleanup_controls)
             except BaseException as error:
                 try:
                     self._drain_worker_observations(endpoint)
