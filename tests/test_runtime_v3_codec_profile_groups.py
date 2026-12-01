@@ -98,9 +98,11 @@ def test_optional_codec_slack_preserves_placeable_multi_host_group():
         'max_row_bytes': 8192, 'max_batch_bytes': 24576}, provider='local')
     graph = lower_action(request(data.from_items([{'n': 1}]).map(lambda row: row)), bounds=bounds).graph
     snapshots = tuple(SourceSnapshot(occ, 'items', {}, True, 'seek', None) for occ in graph.sources)
-    # One host fits one actual current kernel; neither fits the complete group.
-    # The old 64KiB fixture is below the current terminal's declared minimum.
-    per_host = max(node.kernel.profile.requests['memory_bytes'] for node in graph.nodes)
+    # Codec targets are elastic. Give a host room for two ordinary working
+    # windows, not the terminal's preferred target, so this still requires
+    # placement across both real hosts after terminal slack is shared.
+    from demiflow.execution.contracts.dataflow import MIN_TERMINAL_WORKSPACE
+    per_host = 2 * (bounds.max_row_bytes + bounds.max_batch_bytes) + MIN_TERMINAL_WORKSPACE
     hosts = tuple(replace(_host(name), logical_resources={'cpu_millis': 16000,
         'memory_bytes': per_host, 'gpu': 0}) for name in ('first', 'second'))
     selected = compile_physical_dataflow(graph, snapshots, (), policy=policy, bounds=bounds,

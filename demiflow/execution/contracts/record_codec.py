@@ -2233,11 +2233,15 @@ def iter_record_frames(chunks, bounds, *, max_bytes, max_rows, resident_bytes=No
                     line = bytes(pending)
                     pending.clear()
                     raw, metadata = call(decode_frame, line, bounds, retained=len(chunk))
+                    # The decoded document owns its bytes. Release the outer
+                    # JSONL carrier before allocating its typed row; the next
+                    # source chunk is still physically held and remains charged.
+                    del line
                     record = call(decode_document, raw, record_id=metadata['record_id'],
                         sequence=metadata['sequence'], bounds=bounds,
-                        retained=len(chunk) + len(line))
+                        retained=len(chunk))
                     rows += 1
-                    del line, raw, metadata
+                    del raw, metadata
                     yield record
                     del record
         if pending:
