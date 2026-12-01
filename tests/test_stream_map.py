@@ -7,6 +7,8 @@ from collections import Counter
 from functools import partial
 
 import pyarrow as pa
+from demiflow.lance.model import LanceWriteSpec
+from demiflow.execution.contracts.dataflow_errors import DataflowError
 import pytest
 
 from demiflow.data.api import DataAPI
@@ -63,19 +65,18 @@ def test_thread_map_allows_async_consumer_to_release_other_workers(data):
 
     stats = (data.from_items([{'i': i} for i in range(3)])
              .map(prepare, execution='thread', concurrency=3, queue_depth=1)
-             .map_async(consume).run_stream())
-    assert stats.emitted == 3
+             .map_async(consume).run())
+    assert stats.committed_output_rows == 3
 
 
-def test_default_map_remains_lazy_and_single_inline_stream_stage(data, tmp_path):
+def test_default_map_remains_lazy_and_single_inline_stream_stage(data, tmp_path, monkeypatch):
     def transform(row, *, value):
         return {'i': row['i'] + value}
 
     source = data.from_items([{'i': i} for i in range(4)])
     assert sorted(source.map(transform, fn_kwargs={'value': 2}).take_all(max_rows=1_000_000, max_bytes=1024**3), key=lambda r: r['i']) == [
         {'i': i + 2} for i in range(4)]
-    with pytest.raises(ValueError, match='explicit map'):
-        source.map(transform, fn_kwargs={'value': 2}).run_stream()
+    assert source.map(transform, fn_kwargs={'value': 2}).run().committed_output_rows==4
     from _worker_event_fixtures import emit, events
     path = str(tmp_path / 'inline-calls.jsonl')
     def record(row):
@@ -83,15 +84,25 @@ def test_default_map_remains_lazy_and_single_inline_stream_stage(data, tmp_path)
         return row
     pipeline = source.map_async(lambda row: row).map(record)
     assert events(path) == []
-    stats = pipeline.run_stream()
+    from demiflow.execution.journal import run_telemetry
+    original_record=run_telemetry.record_execution_metadata
+    workers=[]
+    def capture_workers(request, execution):
+        workers.extend(execution._observed_workers.values())
+        return original_record(request, execution)
+    monkeypatch.setattr(run_telemetry,'record_execution_metadata',capture_workers)
+    observations=[]
+    result = pipeline.run(on_drain=observations.append)
+    assert result.committed_output_rows==4
+    stats=observations[0]
     observed = events(path)
     assert [event['i'] for event in observed] == list(range(4))
     assert len({(event['pid'], event['tid']) for event in observed}) == 1
     # Inline means the actual owning runner, not the process which declared it.
-    facts = pipeline.execution_metadata().diagnostics
     assert {(event['pid'], event['tid']) for event in observed} <= {
-        (worker['worker_process_id'], worker['runner_thread_id']) for worker in facts['workers']}
-    assert next(q for q in stats.metrics['queues'] if q['stage'] == 'record')['capacity'] == 1
+        (worker['worker_process_id'], worker['runner_thread_id']) for worker in workers}
+    # D13 retires default queue/latency reporting. The actual callback events
+    # above still prove lazy construction and one owning inline runner.
 
 
 @pytest.mark.parametrize('scope,instances', [('stage', 1), ('worker', 3)])
@@ -148,8 +159,8 @@ def test_empty_and_filtered_inputs_do_not_construct_worker_classes(data):
     for rows in ([], [{'i': 1}]):
         stats = (data.from_items(rows).filter(lambda row: False)
                  .map(MustNotConstruct, concurrency=3, callable_scope='worker', execution='thread')
-                 .run_stream())
-        assert stats.emitted == 0
+                 .run())
+        assert stats.committed_output_rows == 0
 
 
 @pytest.mark.parametrize('execution', ['inline', 'thread'])
@@ -162,24 +173,34 @@ def test_partial_bound_inputs_and_outputs_keep_original_fields(data, execution):
     assert result == [{'x': 3, 'keep': 'yes', 'answer': 7}]
 
 
-def test_explicit_catch_and_drop_preserve_metrics_and_do_not_catch_timeouts(data):
+def test_explicit_filter_and_catch_preserve_results_and_do_not_catch_timeouts(data):
+    calls=[]
     def transform(row):
+        calls.append(row['i'])
         if row['i'] == 0:
             raise LookupError('expected absence')
-        return row if row['i'] % 2 else None
-    stats = (data.from_items([{'i': i} for i in range(6)])
+        return row
+    observations=[]
+    result = (data.from_items([{'i': i} for i in range(6)])
+             .filter(lambda row:row['i']==0 or row['i']%2==1)
              .map(transform, execution='thread', concurrency=2, catch=(LookupError,), label='prepare')
-             .run_stream())
-    assert stats.emitted == 3
-    assert stats.miss == {'prepare:LookupError': 1, 'prepare:drop': 2}
-    assert stats.metrics['stage_processing_latency']['prepare']['count'] == 6
+             .run(on_drain=observations.append))
+    stats=observations[0]
+    assert result.committed_output_rows == 3
+    assert sorted(calls)==[0,1,3,5]
+    # Catch is business behavior; D13 does not synthesize default diagnostics.
+    assert stats.miss=={} and stats.timings=={}
+    # Standard map cannot hide a dropped row behind an implicit None result.
+    with pytest.raises(DataflowError,match='mapping row'):
+        data.from_items([{'i':1}]).map(lambda row:None).run()
     def timeout(row):
         raise TimeoutError('callback deadline')
     for execution in ['inline', 'thread']:
         with pytest.raises(TimeoutError, match='callback deadline'):
-            data.from_items([{'i': 1}]).map(timeout, execution=execution).run_stream()
-        caught = data.from_items([{'i': 1}]).map(timeout, execution=execution, catch=(TimeoutError,)).run_stream()
-        assert caught.miss == {'timeout:TimeoutError': 1}
+            data.from_items([{'i': 1}]).map(timeout, execution=execution).run()
+        observed=[]
+        caught = data.from_items([{'i': 1}]).map(timeout, execution=execution, catch=(TimeoutError,)).run(on_drain=observed.append)
+        assert caught.committed_output_rows==0 and observed[0].miss=={}
 
 
 @pytest.mark.parametrize('failure', ['construct', 'start', 'call'])
@@ -204,7 +225,7 @@ def test_worker_failures_cleanup_even_partial_start(data, failure):
     caught = (Exception,) if failure != 'call' else ()
     with pytest.raises(ValueError, match=failure + ' failed'):
         (data.from_items([{'i': 1}]).map(Fail, execution='thread', callable_scope='worker', catch=caught)
-         .run_stream())
+         .run())
     assert events == (['construct'] if failure == 'construct' else ['construct', 'start', 'stop', 'close'])
 
 
@@ -247,7 +268,7 @@ def test_stop_file_waits_for_thread_before_cleanup(data, tmp_path):
     from demiflow.services.request_limits import ServiceStopped
     async def run():
         stop = tmp_path / 'STOP'
-        task = asyncio.create_task(asyncio.to_thread(plan.run_stream, stop_file=stop))
+        task = asyncio.create_task(asyncio.to_thread(plan.run, stop_file=stop))
         try:
             assert await asyncio.to_thread(entered.wait, 5)
             stop.touch()
@@ -261,7 +282,7 @@ def test_stop_file_waits_for_thread_before_cleanup(data, tmp_path):
     assert closed == [True]
 
 
-def test_slow_consumer_bounds_wide_rows_and_inflight_calls(data):
+def test_slow_consumer_bounds_wide_rows_and_inflight_calls(data, tmp_path):
     lock = threading.Lock()
     produced = active = peak = 0
     pause_snapshot = []
@@ -287,12 +308,18 @@ def test_slow_consumer_bounds_wide_rows_and_inflight_calls(data):
             await asyncio.sleep(.1)
             pause_snapshot.append(produced)
         return row
-    stats = (data.from_iter(source).map(work, execution='thread', concurrency=3, queue_depth=2)
-             .map_async(consume, concurrency=1, queue_depth=1).run_stream(source_batch_size=1))
+    from demiflow.execution.pipeline.run_context import RunContext
+    from demiflow.execution.pipeline.execution_config import ExecutionConfig
+    observed=[]
+    with RunContext.start(tmp_path/'run', execution=ExecutionConfig(batch_rows=1)):
+        result = (data.from_iter(source).map(work, execution='thread', concurrency=3, queue_depth=2)
+            .map_async(consume, concurrency=1, queue_depth=1).run(on_drain=observed.append))
+    stats=observed[0]
     # Consumer (1) + its queue (1) + workers (3) + input queue (2) + feeder (1).
     assert pause_snapshot[0] <= 8
-    assert 1 < peak <= 3 and active == 0 and stats.emitted == 32
-    assert all(q['peak'] <= q['capacity'] for q in stats.metrics['queues'])
+    assert 1 < peak <= 3 and active == 0 and result.committed_output_rows == 32
+    # Real source/consumer counters above prove the bound; retired diagnostic
+    # queue snapshots are not evidence of business memory or physical release.
 
 
 @pytest.mark.parametrize('options', [
@@ -302,27 +329,31 @@ def test_slow_consumer_bounds_wide_rows_and_inflight_calls(data):
     {'label': ''}, {'label': 2}, {'callable_scope': 'thread'}, {'callable_scope': 'worker'},
 ])
 def test_invalid_policy_is_rejected_without_running_user_code(data, options):
-    with pytest.raises((TypeError, ValueError)):
+    with pytest.raises((TypeError, ValueError, DataflowError)):
         data.from_items([]).map(lambda row: row, **options)
 
 
-def test_async_functions_and_hidden_awaitables_are_rejected(data):
+def test_async_functions_use_the_same_map_contract(data):
     async def async_fn(row):
         return row
     class AsyncActor:
         async def __call__(self, row):
             return row
     for fn in (async_fn, partial(async_fn), AsyncActor, AsyncActor()):
-        with pytest.raises(TypeError, match='synchronous'):
-            data.from_items([]).map(fn, execution='inline')
-    for execution in ['inline', 'thread']:
-        for bindings in ({}, {'inputs': {'value': 'i'}, 'output': 'answer'}):
-            with pytest.raises(TypeError, match='awaitable'):
-                (data.from_items([{'i': 1}]).map(lambda value: async_fn(value),
-                     execution=execution, **bindings).run_stream())
-    for unsupported in ({'hard_timeout': 1}, {'checkpoint': 'unused'}):
-        with pytest.raises(TypeError):
-            data.from_items([]).map(lambda row: row, execution='thread', **unsupported)
+        assert data.from_items([{'i':1}]).map(fn, execution='inline').take_all(max_rows=1,max_bytes=65536)==[{'i':1}]
+    with pytest.raises(TypeError):
+        data.from_items([]).map(lambda row:row, checkpoint='unused')
+
+
+@pytest.mark.parametrize('execution',['inline','thread'])
+@pytest.mark.parametrize('bound',[False,True])
+def test_hidden_awaitables_use_the_same_map_contract(data,execution,bound):
+    async def async_fn(value):
+        return value
+    bindings={'inputs':{'value':'i'},'output':'answer'} if bound else {}
+    rows=(data.from_items([{'i':1}]).map(lambda value:async_fn(value),
+        execution=execution,**bindings).take_all(max_rows=1,max_bytes=65536))
+    assert rows==[{'i':1,'answer':1} if bound else {'i':1}]
 
 
 @pytest.mark.parametrize('options', [{'concurrency': 1}, {'queue_depth': 1},
@@ -342,12 +373,12 @@ def test_every_explicit_option_supports_lazy_actions_without_eager_reads(data, o
     elif action == 'take_zero':
         assert plan.take(0) == []
     elif action == 'write_lance':
-        plan.write_lance(str(tmp_path / 'out.lance'), schema=pa.schema([('i', pa.int64())]))
+        plan.write(LanceWriteSpec(str(tmp_path / 'out.lance'), schema=pa.schema([('i', pa.int64())]),mode='create'),mode='create').run()
         assert lance.dataset(str(tmp_path / 'out.lance')).to_table().to_pylist() == [{'i': 1}]
     elif action == 'take_all':
         assert plan.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'i': 1}]
     else:
-        assert plan.count() == 1
+        assert plan.count().take_all(max_rows=1,max_bytes=65536) == [{'count':1}]
     assert [event['event'] for event in events(path)] == ([] if action == 'take_zero' else ['read'])
     assert (tmp_path / 'out.lance').exists() == (action == 'write_lance')
 
@@ -364,7 +395,7 @@ def test_ray_explain_accepts_stream_options_and_rejects_legacy_tuning_before_io(
     try:
         api = DataAPI(executor)
         plan = api.from_iter(forbidden).map(lambda row: row, execution='thread')
-        for action in ('take_all', 'run_stream', 'materialize'):
+        for action in ('take_all', 'run', 'materialize'):
             report = executor.plan(plan._source, plan._plan, action)
             assert report.supported
         with pytest.raises(ValueError, match='unsupported'):
@@ -379,8 +410,8 @@ def test_prepend_rejects_configured_maps_but_accepts_plain_map(data):
     live = source.map(lambda row: row, execution='thread')
     with pytest.raises(ValueError, match='synchronous Dataset'):
         live.prepend(live, max_rows=1)
-    stats = live.prepend(source.map(lambda row: row), max_rows=1).run_stream()
-    assert stats.emitted == 2
+    stats = live.prepend(source.map(lambda row: row), max_rows=1).run()
+    assert stats.committed_output_rows == 2
 
 
 @pytest.mark.parametrize('kind', ['json', 'lance'])
@@ -394,7 +425,7 @@ def test_retired_checkpoint_is_rejected_and_native_run_replays_without_calls(dat
         emit(path, 'call', i=row['i'])
         return row
     source = data.from_items([{'i': 1}, {'i': 2}]).map(transform, execution='thread', concurrency=2)
-    with pytest.raises(RecoveryContractError, match='retired'):
+    with pytest.raises(AttributeError):
         if kind == 'json':
             source.checkpoint(tmp_path / 'checkpoint.jsonl', version='v1')
         else:
@@ -407,7 +438,7 @@ def test_retired_checkpoint_is_rejected_and_native_run_replays_without_calls(dat
     def save():
         if kind == 'json':
             return source.take_all(max_rows=1_000_000, max_bytes=1024**3)
-        source.write_lance(str(tmp_path / 'native.lance'), mode='create', schema=pa.schema([('i', pa.int64())]))
+        source.write(LanceWriteSpec(str(tmp_path / 'native.lance'),mode='create', schema=pa.schema([('i', pa.int64())])),mode='create').run()
         return lance.dataset(str(tmp_path / 'native.lance')).to_table().to_pylist()
     with pytest.raises(RuntimeError, match='after confirmed result'):
         with RunContext.start(tmp_path / 'run') as run:
@@ -426,7 +457,9 @@ def test_retired_checkpoint_is_rejected_and_native_run_replays_without_calls(dat
         assert lance.dataset(str(tmp_path / 'native.lance')).version == 1
 
 
-def test_stream_native_recovery_preserves_sealed_policy_and_new_run_can_append(data, tmp_path):
+def test_stream_native_recovery_preserves_sealed_policy_and_new_run_can_append(tmp_path):
+    from demiflow import data
+    from demiflow.execution.pipeline.execution_config import ExecutionConfig
     from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.execution.contracts.recovery_contract import RecoveryContractError
     from _worker_event_fixtures import emit, events
@@ -439,24 +472,30 @@ def test_stream_native_recovery_preserves_sealed_policy_and_new_run_can_append(d
     def transform(row):
         emit(path, 'call', i=row['i'])
         return row
-    def build(rows, concurrency):
+    def build(rows, concurrency, *, mode='create', version=None):
         return (data.from_items(rows).map(transform, execution='thread', concurrency=concurrency)
-                .save_lance(str(tmp_path / 'out.lance'), schema=schema, key='i', stage='out', mode='append'))
-    with pytest.raises(RecoveryContractError, match='retired'):
-        build([{'i': 1}], 1).run_stream(checkpoint=object())
+                .write(LanceWriteSpec(str(tmp_path/'out.lance'),schema=schema,
+                    mode=mode,expected_version=version),mode=mode,commit_scope='batch'))
+    with pytest.raises(TypeError):
+        build([{'i': 1}], 1).run(checkpoint=object())
     assert events(path) == [] and not (tmp_path / 'out.lance').exists()
+    def reference(result):
+        receipt,=result.write_receipts.values()
+        return dict(receipt['data']['reference'])
     with pytest.raises(RuntimeError, match='after confirmed result'):
-        with RunContext.start(tmp_path / 'first') as run:
-            first = build([{'i': 1}], 1).run_stream().outputs['out']
+        with RunContext.start(tmp_path / 'first',execution=ExecutionConfig(workers=4,worker_mode='thread'),
+                limits={'max_row_bytes':262144,'max_batch_bytes':524288}) as run:
+            first = reference(build([{'i': 1}], 1).run())
             ref = run.ref
             raise RuntimeError('after confirmed result')
     original = events(path)
     with RunContext.resume(ref):
-        assert build([{'i': 1}], 1).run_stream().outputs['out'] == first
+        assert reference(build([{'i': 1}], 1).run()) == first
     assert events(path) == original
-    # A new action may choose another concurrency; historical policy is not rewritten.
-    with RunContext.start(tmp_path / 'next'):
-        last = build([{'i': 2}], 2).run_stream().outputs['out']
+    # A distinct new run may append under its own explicit current-version CAS.
+    with RunContext.start(tmp_path / 'next',execution=ExecutionConfig(workers=4,worker_mode='thread'),
+            limits={'max_row_bytes':262144,'max_batch_bytes':524288}):
+        last = reference(build([{'i': 2}], 2, mode='append', version=first['version']).run())
     assert sorted(lance.dataset(**last).to_table().to_pylist(), key=lambda r: r['i']) == [{'i': 1}, {'i': 2}]
     assert sorted(event['i'] for event in events(path)) == [1, 2]
 
@@ -482,7 +521,7 @@ def test_nested_relations_support_stream_options_without_eager_source_access(tmp
         for plan, rows in zip(plans, expected):
             assert plan.take_all(max_rows=1_000_000, max_bytes=1024**3) == rows
         assert streaming.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'i': 1}]
-        assert streaming.count() == 1
+        assert streaming.count().take_all(max_rows=1,max_bytes=65536) == [{'count':1}]
     # Reusing the same source in two ports does not execute a second scan.
     assert len(events(path)) == 8
 
@@ -502,16 +541,15 @@ def test_whole_graph_preflight_precedes_construction_and_source_access(data, tmp
     native = {'ray': {'compute': {'kind': 'task_pool', 'size': 2}}}
     with pytest.raises(ValueError, match='backend_options'):
         plain.map(Actor, concurrency=2, backend_options=native)
-    invalid = (plain.map(Actor).map(lambda row: row, backend_options=native)
-               .map(lambda row: row, execution='thread'))
     with pytest.raises((ValueError, UnsupportedExecutionOptionError), match='backend_options|Ray Data|native option'):
-        invalid.run_stream()
+        (plain.map(Actor).map(lambda row: row, backend_options=native)
+         .map(lambda row: row, execution='thread').run())
     assert events(path) == []
     # Limit is now supported; it cannot remain an old 'unsupported operation'
     # negative. Its true source and constructor laziness is checked here.
     valid = plain.map(Actor, execution='thread').limit(1)
     assert events(path) == []
-    assert valid.run_stream().emitted == 1
+    assert valid.run().committed_output_rows == 1
     assert Counter(event['event'] for event in events(path)) == {'construct': 1, 'read': 1}
 
 
@@ -521,7 +559,10 @@ def test_policy_metrics_and_plan_summary_keep_duplicate_nodes_distinct(data):
     pipeline = (data.from_items([{'i': 1}])
                 .map(lambda row: row, concurrency=3, execution='thread', catch=(LookupError,), label='prepare')
                 .map(lambda row: row, concurrency=1, queue_depth=2, label='prepare'))
-    policies = pipeline.run_stream().metrics['stage_policies']
+    observations=[]
+    result=pipeline.run(on_drain=observations.append)
+    assert result.committed_output_rows==1
+    policies = observations[0].metrics['stage_policies']
     assert policies == {
         'prepare': dict(concurrency=3, queue_depth=3, execution='thread', callable_scope='stage',
                         catch=['builtins.LookupError']),
@@ -578,8 +619,8 @@ def test_concurrent_map_emits_fast_row_before_blocked_predecessor(data):
         fast_consumed.set()
         return row
     stats = (data.from_items([{'i': 0}, {'i': 1}]).map(work, concurrency=2, execution='thread')
-             .map_async(consume, concurrency=1).run_stream())
-    assert seen == [1, 0] and stats.emitted == 2
+             .map_async(consume, concurrency=1).run())
+    assert seen == [1, 0] and stats.committed_output_rows == 2
 
 
 @pytest.mark.parametrize('hook', ['astop', 'aclose'])
@@ -680,14 +721,14 @@ def test_native_lance_writer_failure_joins_stream_and_closes_workers(data, tmp_p
     class Work:
         def __call__(self, row):
             time.sleep(.001)
-            return {'i': row['i'], 'extra': True} if failure == 'schema' else row
+            return {'i': str(row['i'])} if failure == 'schema' else row
         async def aclose(self):
             emit(path, 'close')
     plan = (data.from_iter(lambda: ({'i': i} for i in range(400)))
             .map(Work, concurrency=2, execution='thread', callable_scope='worker'))
     uri = tmp_path / 'failed.lance'
     # Retired checkpoint remains an explicit negative before any user work.
-    with pytest.raises(RecoveryContractError, match='retired'):
+    with pytest.raises(AttributeError):
         plan.checkpoint_lance(str(uri), schema=pa.schema([('i', pa.int64())]),
                               fingerprint='failure', max_rows_per_batch=1)
     assert events(path) == [] and not uri.exists()
@@ -705,10 +746,10 @@ def test_native_lance_writer_failure_joins_stream_and_closes_workers(data, tmp_p
             # storage failure interrupts it. Original coordinator owns abort.
             return original(sink, fail_after_original_batch(), context)
         monkeypatch.setattr(LanceSink, 'prepare', failing_prepare)
-    with pytest.raises(ValueError if failure == 'schema' else OSError,
-                       match='undeclared fields: extra' if failure == 'schema' else 'storage fixture full'):
+    with pytest.raises((ValueError, DataflowError) if failure == 'schema' else OSError,
+                       match='Overwrite changes existing field type: i' if failure == 'schema' else 'storage fixture full'):
         with RunContext.start(tmp_path / 'run'):
-            plan.write_lance(str(uri), schema=pa.schema([('i', pa.int64())]), mode='overwrite')
+            plan.write(LanceWriteSpec(str(uri),schema=pa.schema([('i',pa.int64())]),mode='overwrite',expected_version=1),mode='overwrite').run()
     assert events(path) and len(events(path)) <= 2
     assert all(event['event'] == 'close' for event in events(path))
     if failure == 'writer':
@@ -722,6 +763,6 @@ def test_native_lance_writer_failure_joins_stream_and_closes_workers(data, tmp_p
             "SELECT prepared FROM runtime_commits WHERE status='acked'")]
         # Intermediate cuts may persist worker output, but none may publish a
         # native table version after this failure.
-        assert all(item['sinks']['write_lance'].get('native') is None for item in acked)
+        assert all(item['sinks'].get('lance') is None for item in acked)
     assert not any(t.name == 'demiflow-lance-checkpoint-bridge' or t.name.startswith('demiflow-stream-')
                    for t in threading.enumerate())
