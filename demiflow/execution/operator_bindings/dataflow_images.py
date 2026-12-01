@@ -17,4 +17,8 @@ class RemoteImageStore(BoundImageWriter):
             raise ValueError('Image exceeds max_image_bytes')
         ref = self.store.put(iter((raw,)), max_bytes=self.maximum, media_type='application/octet-stream')
         request = {'image_ref': asdict(ref)}
-        return self.journal._rpc(self.journal._command('stage_image', request))
+        result = self.journal._rpc(self.journal._command('stage_image', request))
+        from demiflow.execution.contracts.dataflow_codec import artifact_reference_from_fields
+        from .material_result import add_material
+        add_material(artifact_reference_from_fields(result['material_ref']))
+        return result['value']

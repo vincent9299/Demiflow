@@ -535,6 +535,8 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
         contract['pending_image'] = pending
     ordered = kind in {'SortOp', 'WriteOp'} or kind == 'union' and spec.configuration.get('ordered', False)
     fields = dict(execution_contract=contract, ordered_output=ordered, binding_adapter=adapter)
+    if kind == 'prompt' and spec.configuration.get('response_format') == 'image':
+        fields['material_output'] = True
     if facts.get('driver_workspace_bytes'):
         fields['driver_workspace_bytes'] = facts['driver_workspace_bytes']
     if facts.get('request_budgets') is not None:

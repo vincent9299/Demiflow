@@ -289,17 +289,21 @@ def test_failed_downstream_preserves_other_confirmed_outputs_without_promising_u
             reference=run.ref
             native_dataset(root,fixture_http,1).map(fail).write(LanceWriteSpec(str(tmp_path/'failed.lance'), mode='create'), mode='create').run()
     assert ObjectRef(**old['image']).read(max_bytes=4096)==old['pixels']
-    assert not [p for p in failed_namespace.rglob('*') if p.is_file() and len(p.name)==64]
+    # These phase ACKs contain the image reference even though its final
+    # downstream write failed. Their exact typed dependencies remain owned.
+    cuts = run.journal.execution_commits('action-1')
+    assert cuts and all(cut['status'] == 'acked' for cut in cuts)
+    retained = [p for p in failed_namespace.rglob('*') if p.is_file() and len(p.name)==64]
+    assert len(retained) == 1 and retained[0].read_bytes() == fixture_http['raw']
     assert run.journal.budget_consumed('requests') == 1
     count=len(fixture_http['requests'])
     monkeypatch.delenv('NATIVE_IMAGE_DOWNSTREAM_FAILURE')
-    from demiflow.execution.contracts.dataflow_errors import DataflowError
-    with pytest.raises(DataflowError, match='No committed cut with journal proof'):
-        with RunContext.resume(reference):
-            native_dataset(root,fixture_http,1).map(fail).write(LanceWriteSpec(str(tmp_path/'failed.lance'),mode='create'),mode='create').run()
+    with RunContext.resume(reference):
+        native_dataset(root,fixture_http,1).map(fail).write(LanceWriteSpec(str(tmp_path/'failed.lance'),mode='create'),mode='create').run()
     assert len(fixture_http['requests'])==count
     assert run.journal.budget_consumed('requests') == 1
-    assert not (tmp_path/'failed.lance').exists()
+    row, = lance.dataset(str(tmp_path/'failed.lance')).to_table().to_pylist()
+    assert ObjectRef(**row['image']).read(max_bytes=4096) == row['pixels'] == fixture_http['raw']
     assert ObjectRef(**old['image']).read(max_bytes=4096)==old['pixels']
 
 

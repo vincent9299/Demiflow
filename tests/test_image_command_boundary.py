@@ -97,7 +97,7 @@ def image_fixture(tmp_path, *, grant='exact'):
 
                 sinks = {'output': BlockSink(action, 'rows')}
                 def bind(specs, watermark):
-                    outputs = bind_object_outputs(action, sinks, specs, watermark)
+                    outputs = bind_object_outputs(action, sinks, specs, watermark, store=store)
                     def writer(publish):
                         def received(value):
                             assert active
@@ -173,7 +173,7 @@ def test_real_bytes_decoder_and_publication_stay_inside_operation_hold(tmp_path,
             return original(*args, **kwargs)
         monkeypatch.setattr(decoder, 'decode_image', observed)
         reply = f['handler'](f['command'], f['request'])
-        assert ObjectRef(**reply.value).read(max_bytes=4096) == f['raw']
+        assert ObjectRef(**reply.value['value']).read(max_bytes=4096) == f['raw']
         assert f['handler'](f['command'], f['request']) == reply
         assert len(decoded) == 1  # Proof saves decode only, never the hold/read/publication.
         assert [event[0] for event in f['events']] == [
@@ -217,7 +217,7 @@ def test_stop_after_receipt_still_persists_with_the_same_physical_workspace(tmp_
         f['handler']._read_artifact = received
         try:
             reply = f['handler'](f['command'], f['request'])
-            assert ObjectRef(**reply.value).read(max_bytes=4096) == f['raw']
+            assert ObjectRef(**reply.value['value']).read(max_bytes=4096) == f['raw']
             assert [event[0] for event in f['events']] == ['grant', 'read', 'scratch', 'publish', 'release']
         finally:
             f['run'].check_stop_callback = None

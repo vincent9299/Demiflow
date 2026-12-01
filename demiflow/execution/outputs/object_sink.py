@@ -65,6 +65,17 @@ class ObjectSink(Datasink):
         self._record_object(fact['sha256'], fact)
         return reference.to_dict()
 
+    def stage_material(self, raw, *, store):
+        """Return original business reference and its typed material dependency."""
+        from dataclasses import asdict
+        from demiflow.execution.storage.owned_content import bind_owned_content
+        value = self.stage(raw, admitted=True)
+        sha = value['sha256']
+        fact = dict(path=object_name(self.resource, self.root / sha[:2] / sha),
+                    bytes=len(raw), sha256=sha)
+        ref = bind_owned_content(self.run, store, fact=fact)
+        return {'value': value, 'material_ref': asdict(ref)}
+
     def reference_name(self, path, sha, *, register=False):
         """Verify an owned output reference and optionally adopt its receipt."""
         if path != self.root / sha[:2] / sha:
@@ -584,7 +595,7 @@ def _block_object_references(block, bounds):
             yield from walk(column[index], 0, remaining)
 
 
-def bind_object_outputs(action, sinks, passive_specs, effect_watermark):
+def bind_object_outputs(action, sinks, passive_specs, effect_watermark, *, store):
     """Bind finite object destinations before the original row participant.
 
     Trusted assembly binds ``action`` and ``sinks``. The domain sees only a
@@ -606,7 +617,7 @@ def bind_object_outputs(action, sinks, passive_specs, effect_watermark):
     owner.sink_id = key
     sinks[key] = owner
     action.object_sinks = owner.object_sinks
-    return {root: partial(sink.stage, admitted=True)
+    return {root: partial(sink.stage_material, store=store)
             for root, sink in owner.object_sinks.items()}
 
 

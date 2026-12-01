@@ -655,7 +655,11 @@ class _Trace:
             from demiflow.execution.contracts.local_boundary import (
                 LOCAL_BOUNDARY_MEDIA, LOCAL_BOUNDARY_MEDIA_V2, LOCAL_BOUNDARY_MEDIA_V3, local_boundary_roots)
             from demiflow.execution.storage.streams import iter_kernel_images
-            if media == WORK_CHUNK_MEDIA:
+            from .owned_content import MEDIA as OWNED_CONTENT_MEDIA, inspect_owned_content
+            if media == OWNED_CONTENT_MEDIA:
+                inspect_owned_content(self.journal, ref,
+                    self.decode(self.read_control_material(store, ref)), check=self.check)
+            elif media == WORK_CHUNK_MEDIA:
                 from ..contracts.dataflow_codec import decode_wire
                 raw = self.read_control_material(store, ref)
                 self._admit_decode(raw)

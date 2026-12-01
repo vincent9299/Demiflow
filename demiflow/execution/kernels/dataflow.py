@@ -222,6 +222,9 @@ def _invoke_scoped(instance, value, records, spec):
     materials = tuple(dict.fromkeys(ref for record in records for ref in record.material_refs))
     set_row_scope(RowScope(occurrence, material_refs=materials))
     try:
+        if spec.configuration.get('material_output'):
+            from demiflow.execution.operator_bindings.material_result import invoke_material_result
+            return invoke_material_result(invoke_callback, instance, value)
         return invoke_callback(instance, value)
     finally:
         set_row_scope(previous)

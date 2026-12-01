@@ -293,7 +293,8 @@ class RunJournal:
         # Additive ownership metadata; historical execution identity is unchanged.
         columns = {r[1] for r in db.execute('PRAGMA table_info(runtime_artifacts)')}
         for name, definition in (('protected', 'INTEGER NOT NULL DEFAULT 0'), ('bytes', 'INTEGER NOT NULL DEFAULT 0'),
-                                 ('reference_commit_id', 'TEXT'), ('checkpoint_cut_key', 'TEXT')):
+                                 ('reference_commit_id', 'TEXT'), ('checkpoint_cut_key', 'TEXT'),
+                                 ('material_store_id', 'TEXT'), ('material_digest', 'TEXT')):
             if name not in columns:
                 db.execute('ALTER TABLE runtime_artifacts ADD COLUMN ' + name + ' ' + definition)
         from demiflow.execution.journal.recovery_generations import migrate
@@ -2920,6 +2921,54 @@ class RunJournal:
             return Path(row[1]).joinpath(*relative.parts[2:])
         return self.directory/relative
 
+    def _owned_content_fact(self, ref, fact):
+        from demiflow.execution.contracts.dataflow import ArtifactRef
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        from demiflow.execution.contracts.recovery_contract import document
+        from demiflow.execution.storage.owned_content import MEDIA, MAX_BYTES
+        import hashlib
+        if (type(ref) is not ArtifactRef or ref.key != ref.digest or ref.media_type != MEDIA
+                or type(fact) is not dict or set(fact) != {'path', 'bytes', 'sha256'}
+                or type(fact['path']) is not str or len(fact['path']) > 8192
+                or not fact['path'].startswith('materializations/@objects-')
+                or type(fact['bytes']) is not int or not 0 <= fact['bytes'] <= 64 * 1024**2
+                or type(fact['sha256']) is not str or len(fact['sha256']) != 64
+                or any(c not in '0123456789abcdef' for c in fact['sha256'])):
+            raise DataflowError('INVALID_CONTRACT', 'Owned material requires its original bounded registration')
+        raw = document(dict(schema='demiflow.owned-content.v1',
+            run_id=self.recovery_identity()['run_id'], **fact), MAX_BYTES)
+        if ref.size_bytes != len(raw) or ref.digest != hashlib.sha256(raw).hexdigest():
+            raise DataflowError('CORRUPT_ARTIFACT', 'Owned material receipt differs from its content')
+        return fact['path']
+
+    def bind_owned_content(self, fence, ref, *, fact):
+        """Associate an existing file with a real descriptor, without retaining it."""
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        name = self._owned_content_fact(ref, fact)
+        with self.execution_guard(fence) as db:
+            self._artifact_path(db, name)
+            row = db.execute('SELECT bytes,material_store_id,material_digest FROM runtime_artifacts WHERE path=?',
+                             (name,)).fetchone()
+            if row is None or row[0] != fact['bytes'] or row[1:] not in (
+                    (None, None), (ref.store_id, ref.digest)):
+                raise DataflowError('FENCED', 'Owned material lacks its original file registration')
+            self._require_artifact_not_reclaiming(db, ref.store_id, ref.digest)
+            if db.execute('SELECT bytes FROM runtime_dataflow_objects WHERE store_id=? AND digest=?',
+                          (ref.store_id, ref.digest)).fetchone() != (ref.size_bytes,):
+                raise DataflowError('FENCED', 'Owned material descriptor has no original storage charge')
+            db.execute('UPDATE runtime_artifacts SET material_store_id=?,material_digest=? WHERE path=?',
+                       (ref.store_id, ref.digest, name))
+
+    def inspect_owned_content(self, ref, *, fact):
+        """Resolve only the authenticated registration; this grants no retention."""
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        name = self._owned_content_fact(ref, fact)
+        with self._connection() as db:
+            if db.execute('SELECT bytes,material_store_id,material_digest FROM runtime_artifacts WHERE path=?',
+                          (name,)).fetchone() != (fact['bytes'], ref.store_id, ref.digest):
+                raise DataflowError('CORRUPT_ARTIFACT', 'Owned material lost its original file registration')
+            return self._artifact_path(db, name)
+
     def clean_orphans(self, fence):
         """Bounded ownership-index audit; file I/O never holds the control lock.
 
@@ -2932,7 +2981,7 @@ class RunJournal:
         while True:
             self._check_maintenance_deadline()
             with self._connection() as db:
-                rows = db.execute("SELECT path FROM runtime_artifacts AS a WHERE protected=0 AND path>? AND NOT EXISTS (SELECT 1 FROM runtime_commits AS c WHERE c.commit_id=a.commit_id AND c.prepared IS NOT NULL) ORDER BY path LIMIT 64", (after,)).fetchall()
+                rows = db.execute("SELECT path FROM runtime_artifacts AS a WHERE protected=0 AND path>? AND NOT EXISTS (SELECT 1 FROM runtime_commits AS c WHERE c.commit_id=a.commit_id AND c.prepared IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM artifact_owner o WHERE o.store_id=a.material_store_id AND o.digest=a.material_digest) ORDER BY path LIMIT 64", (after,)).fetchall()
                 paths = [(name, self._artifact_path(db, name)) for (name,) in rows]
             if not paths:
                 self._check_maintenance_deadline()

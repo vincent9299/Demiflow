@@ -992,7 +992,7 @@ class DataflowExecution:
             read_artifact=self._store.read,
             temporary_bytes=partial(owned_temporary_bytes, self._action.context),
             persist_received=self._action.context.persist_admitted_effect,
-            bind_object_outputs=partial(bind_object_outputs, self._action, self._sinks),
+            bind_object_outputs=partial(bind_object_outputs, self._action, self._sinks, store=self._store),
             reserve_storage=partial(reserve_received_storage, self._action),
             effect_watermark=partial(self._action.context.journal.budget_consumed,
                                      image_request_budget(self._action.action_id)),
