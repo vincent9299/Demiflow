@@ -1,0 +1,100 @@
+{
+  "baseline_commit": "ef5876a75bf648e3c7e23e6c89b49a1a6a7881ce",
+  "baseline_tree": "f5503dad330393732803655fb70fe31da168743b",
+  "fixture_sha256": "3ee83e978614c9bf400c5c5f6c70bedbc402be7947eed6bb595ffd0cad5de933",
+  "package_path": "/yzp/zhaozy/yangzepeng/0905/_demiflow/worktrees/gpt/engine/relay-c-source-facts-20261201/demiflow/__init__.py",
+  "values": {
+    "scan-default": {
+      "canonical": "{\"arguments\":{\"batch_readahead\":null,\"batch_size\":null,\"columns\":[],\"filter\":null,\"fragment_readahead\":null,\"limit\":null,\"projection\":{},\"uri\":\"/tmp/demiflow-relay-c-declaration-only.lance\",\"version\":null},\"inputs\":0,\"kind\":\"read_table\"}",
+      "sha256": "ae8a651977f7bc87f6696970731b1c4b356a4d599ab8b56ab4b35333f0d7dfd5"
+    },
+    "scan-pinned-all-parameters": {
+      "canonical": "{\"arguments\":{\"batch_readahead\":4,\"batch_size\":3,\"columns\":[\"b\",\"a\"],\"filter\":\"a >= 2\",\"fragment_readahead\":5,\"limit\":9,\"projection\":{},\"uri\":\"/tmp/demiflow-relay-c-declaration-only.lance\",\"version\":7},\"inputs\":0,\"kind\":\"read_table\"}",
+      "sha256": "c50a1c4994f72705d49dba04418feeaa034afc20718ca0e1c4f785b202fdba92"
+    },
+    "scan-projection-order": {
+      "canonical": "{\"arguments\":{\"batch_readahead\":null,\"batch_size\":null,\"columns\":[],\"filter\":null,\"fragment_readahead\":null,\"limit\":null,\"projection\":{\"a\":\"b\",\"z\":\"a+1\"},\"uri\":\"/tmp/demiflow-relay-c-declaration-only.lance\",\"version\":null},\"inputs\":0,\"kind\":\"read_table\"}",
+      "sha256": "2e994eb2e1fec7b1a8768701491c6d177c5faecddc6ddfc51aa1ca299085b28f"
+    },
+    "scan-request-policy": {
+      "canonical": "{\"arguments\":{\"batch_readahead\":null,\"batch_size\":null,\"columns\":[],\"filter\":null,\"fragment_readahead\":null,\"limit\":null,\"projection\":{},\"uri\":\"/tmp/demiflow-relay-c-declaration-only.lance\",\"version\":null},\"inputs\":0,\"kind\":\"read_table\"}",
+      "sha256": "ae8a651977f7bc87f6696970731b1c4b356a4d599ab8b56ab4b35333f0d7dfd5"
+    },
+    "scan-empty-storage-options": {
+      "canonical": "{\"arguments\":{\"batch_readahead\":null,\"batch_size\":null,\"columns\":[],\"filter\":null,\"fragment_readahead\":null,\"limit\":null,\"projection\":{},\"uri\":\"/tmp/demiflow-relay-c-declaration-only.lance\",\"version\":null},\"inputs\":0,\"kind\":\"read_table\"}",
+      "sha256": "ae8a651977f7bc87f6696970731b1c4b356a4d599ab8b56ab4b35333f0d7dfd5"
+    },
+    "reject-storage-options": {
+      "error": "demiflow.data.runtime_contract.RuntimeContractError",
+      "message": "External storage options have no managed binding"
+    },
+    "reject-native-options": {
+      "error": "demiflow.data.runtime_contract.RuntimeContractError",
+      "message": "Unknown native scan contract"
+    },
+    "reject-query-subclass": {
+      "error": "demiflow.data.runtime_contract.RuntimeContractError",
+      "message": "Unknown native scan contract"
+    },
+    "reject-source-subclass": {
+      "error": "demiflow.data.runtime_contract.RuntimeContractError",
+      "message": "Unknown actual source contract: SourceSubclass"
+    },
+    "reject-vector-query": {
+      "error": "demiflow.data.runtime_contract.RuntimeContractError",
+      "message": "Unknown native scan contract"
+    },
+    "reject-unknown-source": {
+      "error": "demiflow.data.runtime_contract.RuntimeContractError",
+      "message": "Unknown actual source contract: ItemsSource"
+    },
+    "reject-version-zero": {
+      "error": "demiflow.errors.InvalidLanceRequest",
+      "message": "version must be a positive integer"
+    },
+    "reject-limit-zero": {
+      "error": "demiflow.errors.InvalidLanceRequest",
+      "message": "limit must be a positive integer"
+    },
+    "reject-batch-size-zero": {
+      "error": "demiflow.errors.InvalidLanceRequest",
+      "message": "batch_size must be a positive integer"
+    },
+    "reject-batch-readahead-zero": {
+      "error": "demiflow.errors.InvalidLanceRequest",
+      "message": "batch_readahead must be a positive integer"
+    },
+    "reject-fragment-readahead-zero": {
+      "error": "demiflow.errors.InvalidLanceRequest",
+      "message": "fragment_readahead must be a positive integer"
+    },
+    "reject-projection-columns": {
+      "error": "demiflow.errors.InvalidLanceRequest",
+      "message": "columns and projection are mutually exclusive"
+    },
+    "join": {
+      "canonical": "{\"arguments\":{\"chunk_bytes\":4096,\"how\":\"left\",\"on\":[\"id\"],\"right_on\":[\"key\"],\"suffix\":\"_r\"},\"inputs\":2,\"kind\":\"join\"}",
+      "sha256": "956b45ca92b4ac20986bc6f932be4a997249dcd656993ef8ab24fb16394971a1"
+    },
+    "groups": {
+      "canonical": "{\"arguments\":{\"chunk_bytes\":4096,\"max_rows\":3,\"on\":[\"id\"],\"output\":\"arrow\"},\"inputs\":1,\"kind\":\"group_batches\"}",
+      "sha256": "eb2f054e1bd1c30e7cecff008121da71385c8535228ca59e8e03d73dbaf8b58a"
+    },
+    "reduce": {
+      "canonical": "{\"arguments\":{\"chunk_bytes\":4096,\"fn_kwargs\":{\"scale\":2},\"initial\":{\"sum\":0},\"on\":[\"id\"]},\"inputs\":1,\"kind\":\"reduce\"}",
+      "sha256": "be8e87d5a1e196051399220ffbdef3136b850a7c1cb4b7e5e524e6773150e666"
+    },
+    "union": {
+      "canonical": "{\"arguments\":{\"ordered\":true},\"inputs\":2,\"kind\":\"union\"}",
+      "sha256": "5796bd57fd51424ee5bf80863258c652df206f0e86c026e45232330a86dd1e05"
+    },
+    "materialized": {
+      "canonical": "{\"arguments\":{},\"inputs\":0,\"kind\":\"materialize\"}",
+      "sha256": "d887b50381e70689246ba0c4ed36f2b586eddf44a25fa5198b463abab7638197"
+    },
+    "reject-unknown-keyed-kind": {
+      "error": "demiflow.data.runtime_contract.RuntimeContractError",
+      "message": "Unknown actual source contract: KeyedSource"
+    }
+  }
+}

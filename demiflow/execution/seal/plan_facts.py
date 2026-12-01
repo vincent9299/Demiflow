@@ -3,9 +3,6 @@
 No expected report, candidate callback, property or repr participates in these
 descriptions. Unknown operation subclasses do not inherit checked authority.
 """
-from demiflow.data.runtime_contract import RuntimeContractError
-
-
 def execution_instances(nodes, edges, actions, *, maximum=1024, value_edges=()):
     """Bounded preorder occurrences, retaining repeated inputs and action reuse."""
     by_id = {node['id']: node for node in nodes}
@@ -35,19 +32,9 @@ def execution_instances(nodes, edges, actions, *, maximum=1024, value_edges=()):
 
 
 def source_facts(source):
-    from demiflow.data.sources import DatasourceSource, KeyedSource, LanceSource, MaterializedSource, UnionSource
-    from demiflow.lance.model import LanceScanSpec
+    from demiflow.data.sources import KeyedSource, MaterializedSource, UnionSource
+    from demiflow.execution.sources.declarations import describe_source_declaration
 
-    if type(source) is LanceSource:
-        query = source.query
-        if type(query) is not LanceScanSpec or source.native_options is not None:
-            raise RuntimeContractError('Unknown native scan contract')
-        if query.storage_options:
-            raise RuntimeContractError('External storage options have no managed binding')
-        names = ('uri', 'version', 'filter', 'limit', 'batch_size', 'batch_readahead', 'fragment_readahead')
-        arguments = {name: getattr(query, name) for name in names}
-        arguments.update(columns=list(query.columns), projection=dict(query.projection))
-        return {'kind': 'read_table', 'arguments': arguments, 'inputs': 0}
     if type(source) is KeyedSource and source.kind == 'join':
         arguments = {name: getattr(source, name) for name in ('how', 'suffix', 'chunk_bytes')}
         arguments.update(on=list(source.on), right_on=list(source.right_on))
@@ -62,7 +49,7 @@ def source_facts(source):
         return {'kind': 'union', 'arguments': {'ordered': source.ordered}, 'inputs': len(source.inputs)}
     if type(source) is MaterializedSource:
         return {'kind': 'materialize', 'arguments': {}, 'inputs': 0}
-    raise RuntimeContractError('Unknown actual source contract: ' + type(source).__name__)
+    return describe_source_declaration(source)
 
 
 def operation_capability(operation):
