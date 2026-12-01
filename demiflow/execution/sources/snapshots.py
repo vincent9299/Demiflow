@@ -415,6 +415,14 @@ def snapshot_source(
     else:
         raise DataflowError("INVALID_CONTRACT", f"unsupported source plan: {type(source).__name__}")
 
+    # These exact platform readers consume already fixed values. A generic
+    # finite/seek connector may still wait for a downstream callback, so those
+    # two declarations alone cannot authorize completing it before consumers.
+    from demiflow.execution.sources.materialized_input import InputMaterializedHandle
+    if (type(source) in (ItemsSource, RangeSource)
+            or type(source) is MaterializedSource and type(source.handle) is InputMaterializedHandle):
+        immutable = {**immutable, 'independent_completion': True}
+
     return SourceSnapshot(
         source_id=source_id, kind=_canonical_kind(kind), immutable_identity=immutable,
         finite=finite, replay=replay, manifest_ref=manifest_ref,

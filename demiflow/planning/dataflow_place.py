@@ -1063,13 +1063,13 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
         owners = _partition_owner(stages)
         candidates = [e for e in exchanges if e.mode == _MEMORY_MODE
                       and owners[e.producer_partitions[0]].stage_id != owners[e.consumer_partitions[0]].stage_id]
-        if (not eligible and bounds.max_spill_bytes > 0
-                and any('ordered_port_requires_finite_material;' in edge.reason for edge in exchanges)):
+        if not eligible and bounds.max_spill_bytes > 0:
             # Finish a real finite source before starting its downstream
             # resident cohort. This does not park or restore any callback:
             # a nonrecoverable downstream owner still runs one whole lifetime.
             nodes = _node_map(graph)
-            finite_sources = {source.source_id for source in snapshots if source.finite}
+            finite_sources = {source.source_id for source in snapshots if source.finite
+                              and source.immutable_identity.get('independent_completion') is True}
             source_stages = {stage.stage_id for stage in stages if all(
                 occurrence in finite_sources and nodes[occurrence].kind == 'source'
                 and nodes[occurrence].kernel.effect == 'pure'
@@ -1080,7 +1080,7 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
                 proposal = _share_exchange_storage(tuple(replace(edge,
                     mode='finite_sealed', scope_id='scope-' + edge.edge_id,
                     storage_bytes=bounds.max_spill_bytes,
-                    reason='ordered_finite_source_completion;' + edge.reason)
+                    reason='independent_source_completion;' + edge.reason)
                     if edge.edge_id in material else edge for edge in exchanges), bounds)
                 try:
                     selected = solve_residency(stages, proposal, hosts=hosts, bounds=bounds,
