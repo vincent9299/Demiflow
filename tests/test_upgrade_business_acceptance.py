@@ -28,8 +28,6 @@ import demiflow.data as data
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.journal.run_journal import RunJournal
 from demiflow.operator_llm.journal import UncertainPromptCall
-from demiflow.operator_llm.stream_recovery import CALL_RESERVATION
-from demiflow.execution.journal.prompt import RunPromptJournal
 from demiflow.workbench.graph import model as graph_model
 from demiflow.workbench import project_operations as project_ops
 from demiflow.forge.runs import manager as runs
@@ -373,48 +371,15 @@ def _chain_recovery(fixture, *, fault):
                 refused=refused, reference=reference)
 
 
-class _SimulatedPromptLoss(Exception):
-    """First-attempt transport/process loss after the effect was reserved."""
-
-
 def _prompt_journal_recovery(fixture, *, fault):
-    run_dir = fixture['root'] / 'run'
-    request = {'kind': 'effect', 'id': fault, 'native_response_bytes': 1024}
+    from driver_operator_test_support import private_history_recovery
+    root = fixture['root']
     started = time.monotonic()
-    # The first attempt reserves the effect then loses the transport, leaving the
-    # run failed (resumable) — never cleanly succeeded, which cannot be resumed.
-    with pytest.raises(_SimulatedPromptLoss):
-        with RunContext.start(run_dir) as run:
-            reference = run.ref
-            journal = run._native_prompt_journal = RunPromptJournal(run)
-            CALL_RESERVATION.set(('attempt-one', {'requests': (1, 10)}))
-            assert journal.reserve(request) is True
-            if fault == 'known_completed':
-                journal.response(request, {'ok': True})
-            elif fault == 'confirmed_unsent':
-                error = RuntimeError('cancelled in transport batch queue')
-                error.call = {'request_sent': False, 'batch_cancelled_before_dispatch': True}
-                journal.failed(request, error, .01)
-            journal.close()  # flush the batched native journal before the loss
-            raise _SimulatedPromptLoss('transport loss after effect reservation')
-    before = _resource_evidence(run_dir, started=started)
-
-    reused, raised = None, False
-    with RunContext.resume(reference) as run2:
-        journal2 = run2._native_prompt_journal = RunPromptJournal(run2)
-        if fault == 'unknown':
-            with pytest.raises(UncertainPromptCall, match='automatic regeneration is forbidden'):
-                journal2.check_recovery()
-            raised = True
-        else:
-            journal2.check_recovery()
-            CALL_RESERVATION.set(('attempt-two', {'requests': (1, 10)}))
-            reused = journal2.reserve(request)
-        budget = run2.journal.budget_consumed('requests')
-        journal2.close()
-    after = _resource_evidence(run_dir, started=started)
-    return dict(before=before, after=after, reused=reused, refused=raised,
-                requests_budget=budget, reference=reference)
+    observed = private_history_recovery(root, fault)
+    return dict(before=_resource_evidence(root/'run', started=started),
+        after=_resource_evidence(root/'new-run', started=started), reused=observed['reused'],
+        refused=observed['refused'], requests_budget=observed['requests_budget'],
+        reference=observed['first'].ref)
 
 
 def _keyed_recovery(fixture, *, fault):

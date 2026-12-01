@@ -54,7 +54,7 @@ def test_first_batch_reaches_downstream_before_slow_source_eoi(tmp_path,kind,mon
             else:
                 from demiflow.embeddings import EmbeddingModel
                 ds=ds.map_embeddings(model=EmbeddingModel('fixture','v1',3,url+'/v1'),inputs={'text':'text'},
-                    batch_size=8,concurrency=1,flush_interval=.04,max_requests=2)
+                    batch_size=8,concurrency=1,flush_interval=.04,max_requests=3)
             rows=ds.map(Observe,concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert [row['id'] for row in rows]==['a','b']
         assert json.loads(seen.read_text())=={'source_eoi':False}
@@ -137,21 +137,21 @@ if mode=='crash':
             os._exit(77)
         commit.fault_point=fault
     else:
-        from demiflow.execution.journal.prompt import RunPromptJournal
-        original=RunPromptJournal.response
-        def response(journal,*args,**kwargs):
-            result=original(journal,*args,**kwargs)
+        from demiflow.embeddings.runtime import EmbeddingActor
+        original=EmbeddingActor._exchange
+        async def response(actor,*args,**kwargs):
+            result=await original(actor,*args,**kwargs)
             run=run_holder[0]
             (root/'boundary.json').write_text(json.dumps({'native':_native_calls(run.journal),'fence':run.fence}))
             os._exit(77)
-        RunPromptJournal.response=response
+        EmbeddingActor._exchange=response
 directory=root/'run'
 prior=RunJournal(directory).recovery_identity() if directory.exists() else None
 context=RunContext.resume(RunRef(str(directory),prior['run_id'])) if prior else RunContext.start(directory,
-    limits={'timeout_s':60,'max_row_bytes':262144,'max_batch_bytes':524288,'max_requests':2,'checkpoint_rows':1 if kind=='timer' else 64},
+    limits={'timeout_s':60,'max_row_bytes':262144,'max_batch_bytes':524288,'max_requests':3,'checkpoint_rows':1 if kind=='timer' else 64},
     execution=ExecutionConfig(batch_rows=1) if kind=='write' else None)
 with context as run,_local_execution(workers=8,**({'worker_mode':os.environ['DF_BATCH_TIMER_WORKER']}
-        if 'DF_BATCH_TIMER_WORKER' in os.environ else {})):
+        if 'DF_BATCH_TIMER_WORKER' in os.environ else {'worker_mode':'thread'} if kind=='embedding' else {})):
     run_holder.append(run)
     ds=data.from_items([{'id':'a','value':1,'text':'one'},{'id':'b','value':2,'text':'two'}]).map(Slow,concurrency=1)
     if kind=='write':
@@ -162,7 +162,7 @@ with context as run,_local_execution(workers=8,**({'worker_mode':os.environ['DF_
     else:
         from demiflow.embeddings import EmbeddingModel
         ds=ds.map_embeddings(model=EmbeddingModel('fixture','v1',3,sys.argv[4]),inputs={'text':'text'},
-            batch_size=8,concurrency=1,flush_interval=.04,max_requests=2)
+            batch_size=8,concurrency=1,flush_interval=.04,max_requests=3)
     rows=ds.map(Observe,concurrency=1).take_all(max_rows=128, max_bytes=65536)
     result={'rows':rows,'attempt':run.attempt,'fence':run.fence,'native':_native_calls(run.journal)}
     with run.journal._connection() as db:
@@ -188,7 +188,7 @@ def test_native_confirm_before_parent_cut_recovers_original_batch_membership(tmp
         if kind=='write':assert before['record_count']==1
         else:
             assert len(requests)==1 and len(requests[0]['body']['input'])==1
-            assert before['native']['confirmed']==before['native']['requests_consumed']==1
+            assert before['native']['confirmed']==0 and before['native']['requests_consumed']==1
         second=child('resume',url+'/v1')
         assert second.returncode==0,second.stderr
         result=json.loads((tmp_path/'result.json').read_text())
@@ -198,8 +198,8 @@ def test_native_confirm_before_parent_cut_recovers_original_batch_membership(tmp
         assert result['budgets']['native_batch_count']==2
         if kind=='write':assert [row['ref']['version'] for row in result['rows']]==[1,2]
         else:
-            assert len(requests)==2 and [len(item['body']['input']) for item in requests]==[1,1]
-            assert result['native']['confirmed']==result['native']['requests_consumed']==2
+            assert len(requests)==3 and [len(item['body']['input']) for item in requests]==[1,1,1]
+            assert result['native']['confirmed']==0 and result['native']['requests_consumed']==3
             assert all(row['embedding']==[1.,0.,0.] for row in result['rows'])
 
 

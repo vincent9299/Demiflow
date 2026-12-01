@@ -481,12 +481,12 @@ def test_native_inflight_cut_allows_free_slots_past_slow_call(tmp_path, monkeypa
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     from demiflow.execution.contracts import state_codec
     from demiflow.execution.kernels.operator import IMAGE_MEDIA_TYPE
-    from demiflow.execution.journal.prompt import RunPromptJournal
+    from demiflow.operator_llm.client import AsyncOperatorLLMClient
     monkeypatch.setenv('DEMIFLOW_NATIVE_SLOW_TEST_KEY', 'fixture-only')
     original_commit = DataflowCheckpointCoordinator.commit
     original_pump, original_start = DataflowExecution.pump, DataflowExecution.start
-    original_response = RunPromptJournal.response
-    observed, interrupted, restored = [], [], []
+    original_response = AsyncOperatorLLMClient.decode
+    observed, interrupted, restored, received = [], [], [], []
     class Interrupted(Exception):
         pass
 
@@ -495,8 +495,7 @@ def test_native_inflight_cut_allows_free_slots_past_slow_call(tmp_path, monkeypa
         def pipeline():
             return data.from_items([{'id': i} for i in range(12)]).map_prompt(
                 'answer', config=config, inputs={'item': 'id'}, output='answer',
-                concurrency=3, max_requests=12,
-                request_policy={'initial_concurrency': 3, 'max_concurrency': 3},
+                concurrency=3, max_requests=24,
                 options={'trust_env': False, 'timeout_s': 25, 'max_request_bytes': 8192,
                          'max_response_bytes': 8192, 'max_event_bytes': 8192})
 
@@ -514,10 +513,9 @@ def test_native_inflight_cut_allows_free_slots_past_slow_call(tmp_path, monkeypa
 
         def committed(coordinator, *args, **kwargs):
             image = original_commit(coordinator, *args, **kwargs)
-            if coordinator._action.action_id == 'action-1' and not observed:
+            pending = pending_ids(image, coordinator._store, coordinator._physical.bounds)
+            if coordinator._action.action_id == 'action-1' and not observed and 0 in pending:
                 assert not image.cut.final
-                pending = pending_ids(image, coordinator._store, coordinator._physical.bounds)
-                assert 0 in pending, 'first cut drained or lost the real slow invocation'
                 fact = coordinator._action.context.journal.execution_commit(image.commit_id)
                 assert fact['status'] == 'acked'
                 assert sum(value['data']['rows'] for value in fact['receipts'].values()) < 2
@@ -527,12 +525,12 @@ def test_native_inflight_cut_allows_free_slots_past_slow_call(tmp_path, monkeypa
                 fixture.first_cut.set()
             return image
 
-        def persisted_response(journal, request, *args, **kwargs):
-            result = original_response(journal, request, *args, **kwargs)
-            if int(request['payload']['messages'][-1]['content']) == 0 and not interrupted:
-                # Delay only delivery of a real, already durable journal reply.
-                # This exposes a pending invocation with a known response, the
-                # recoverable crash window; no result or receipt is invented.
+        def received_response(client, request, *args, **kwargs):
+            result = original_response(client, request, *args, **kwargs)
+            received.append(result.content['answer'])
+            if result.content['answer'] == 0 and not interrupted:
+                # HTTP returned, but the pending cut still has no result proof.
+                # Hold actual decode delivery to expose that precise gap.
                 fixture.zero_saved.set()
                 assert fixture.reply_release.wait(25), 'driver did not reach recovery boundary'
             return result
@@ -542,8 +540,7 @@ def test_native_inflight_cut_allows_free_slots_past_slow_call(tmp_path, monkeypa
             if (not interrupted and fixture.zero_saved.is_set()
                     and execution._services.action.action_id == 'action-1'):
                 journal = execution._services.action.context.journal
-                with journal._connection() as db:
-                    complete = db.execute('SELECT count(*) FROM calls WHERE response_json IS NOT NULL').fetchone()[0]
+                complete = len(received)
                 image = execution._restore_image
                 if (complete == 12 and image is not None and not image.cut.final
                         and execution._publication_future is None):
@@ -565,13 +562,13 @@ def test_native_inflight_cut_allows_free_slots_past_slow_call(tmp_path, monkeypa
             return result
 
         monkeypatch.setattr(DataflowCheckpointCoordinator, 'commit', committed)
-        monkeypatch.setattr(RunPromptJournal, 'response', persisted_response)
+        monkeypatch.setattr(AsyncOperatorLLMClient, 'decode', received_response)
         monkeypatch.setattr(DataflowExecution, 'pump', pump)
         monkeypatch.setattr(DataflowExecution, 'start', start)
         try:
             with pytest.raises(Interrupted, match='original pending cut'):
                 with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 2,
-                        'checkpoint_interval_ms': 60000, 'max_requests': 12, 'timeout_s': 60}) as run, _local_execution(workers=4, worker_mode='thread'):
+                        'checkpoint_interval_ms': 100, 'max_requests': 24, 'timeout_s': 60}) as run, _local_execution(workers=4, worker_mode='thread'):
                     reference = run.ref
                     pipeline().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert observed and len(interrupted) == 1
@@ -579,13 +576,15 @@ def test_native_inflight_cut_allows_free_slots_past_slow_call(tmp_path, monkeypa
             with RunContext.resume(reference) as resumed, _local_execution(workers=4, worker_mode='thread'):
                 result = pipeline().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
                 assert resumed.journal.execution_commit(interrupted[0]) == before
-                assert resumed.journal.budget_consumed('requests') == 12
+                assert resumed.journal.budget_consumed('requests') == len(fixture.requests)
                 with resumed.journal._connection() as db:
-                    assert db.execute('SELECT count(*) FROM calls').fetchone()[0] == 12
-                    assert db.execute('SELECT count(*) FROM calls WHERE response_json IS NOT NULL').fetchone()[0] == 12
+                    assert db.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone() is None
             assert restored == interrupted
             assert sorted(result, key=lambda row: row['id']) == [{'id': i, 'answer': i} for i in range(12)]
-            assert sorted(fixture.requests) == list(range(12)) and not fixture.errors
+            # Only pending/unconfirmed invocations may repeat. The original
+            # immutable checkpoint and cumulative costs are never rewritten.
+            assert 12 < len(fixture.requests) <= 24 and not fixture.errors
+            assert set(fixture.requests) == set(range(12))
         finally:
             fixture.reply_release.set()
 

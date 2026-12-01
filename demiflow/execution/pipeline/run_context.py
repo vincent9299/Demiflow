@@ -712,9 +712,6 @@ class RunContext:
                 try:
                     for worker in workers:
                         worker.join()
-                    native_journal = getattr(self, '_native_prompt_journal', None)
-                    if native_journal is not None:
-                        native_journal.close()
                     from demiflow.execution.storage.gc import finish_run_gc
                     finish_run_gc(self)
                     self.journal.clean_orphans(self.fence)
@@ -741,9 +738,6 @@ class RunContext:
             return False
         try:
             if self.active:
-                native_journal = getattr(self, '_native_prompt_journal', None)
-                if native_journal is not None:
-                    native_journal.close()
                 from demiflow.execution.storage.gc import finish_run_gc
                 finish_run_gc(self)
                 self.journal.clean_orphans(self.fence)

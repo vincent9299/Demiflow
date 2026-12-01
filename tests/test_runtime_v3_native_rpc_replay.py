@@ -13,9 +13,9 @@ from demiflow.execution.storage.staging import DriverArtifactPort
 from demiflow.execution.journal.dataflow_authority import DriverJournalService
 from demiflow.execution.contracts.dataflow_codec import encode_artifact_reference as _ref_to_json
 from demiflow.execution.storage.objects import RunArtifactStore
-from demiflow.execution.contracts.recovery_contract import identity
+from demiflow.execution.contracts.recovery_contract import identity, RecoveryContractError
 from demiflow.execution.pipeline.run_context import RunContext, RunAction
-from demiflow.operator_llm.journal import RequestRecord, UncertainPromptCall
+from demiflow.operator_llm.journal import RequestRecord
 
 
 class IntentionalInterruption(Exception):
@@ -87,24 +87,26 @@ def altered(original, **changes):
 
 
 def test_native_reserve_retry_is_same_receipt_and_single_charge(tmp_path, monkeypatch):
-    with interrupted_run(tmp_path/'run') as run, service(run) as (authority, store, lease):
-        request = altered(event(run, store), options={'marker': True, 'sign': -0.0})
+    from test_native_request_budget import _command, _declarations
+    from test_release_work_authority import _bound_worker
+    with _bound_worker(tmp_path, configure=_declarations) as (_, authority, lease, _, client, _):
+        command = _command(authority)
+        requests = []
+        transport = client._root._transport
+        original = transport.request
+        def observe(event, *, deadline_ms):
+            requests.append(event)
+            return original(event, deadline_ms=deadline_ms)
+        monkeypatch.setattr(transport, 'request', observe)
         with ThreadPoolExecutor(max_workers=2) as pool:
-            first, retry = list(pool.map(authority.dispatch, (request, request)))
-        assert first == retry and first.status == 'ok' and first.payload['value'] is True
-        assert charged(run) == (1, 1)
-        changed = authority.dispatch(altered(request, options={'other': True}))
-        assert changed.status == 'error' and changed.error_code == 'INVALID_CONTRACT'
-        for options in ({'marker': 1, 'sign': -0.0}, {'marker': True, 'sign': 0.0}):
-            assert authority.dispatch(altered(request, options=options)).error_code == 'INVALID_CONTRACT'
-        assert charged(run) == (1, 1)
-        different_id = altered(request, operation_id=identity(['different-rpc']))
-        with pytest.raises(UncertainPromptCall, match='active writer'):
-            authority.dispatch(different_id)
-        assert different_id.operation_id not in authority._native_reserve_replies
-        assert charged(run) == (1, 1)
-        # Original registration is immutable; expiry follows the original clock,
-        # rather than a second register call replacing a live physical lease.
+            first, retry = list(pool.map(client.native_request, (command, command)))
+        request = requests[0]
+        assert first == retry and first.value is True
+        assert authority._journal.budget_consumed('requests') == 1
+        changed = _command(authority, key=identity('different-body'))
+        with pytest.raises((DataflowError, RecoveryContractError), match='identity|binding|reservation'):
+            client.native_request(changed)
+        assert authority._journal.budget_consumed('requests') == 1
         from demiflow.execution.journal import dataflow_authority
         with monkeypatch.context() as clock:
             clock.setattr(dataflow_authority, '_now_ms', lambda: lease.expires_at_ms + 1)
@@ -115,34 +117,35 @@ def test_native_reserve_retry_is_same_receipt_and_single_charge(tmp_path, monkey
         assert not authority._native_reserve_replies
 
 
-def test_native_reserve_reply_window_is_bounded_and_eviction_fails_closed(tmp_path):
-    with interrupted_run(tmp_path/'run') as run, service(run, pending=1) as (authority, store, _):
-        first = event(run, store, 'a')
-        second = event(run, store, 'b')
-        assert authority.dispatch(first).status == authority.dispatch(second).status == 'ok'
+def test_native_reserve_reply_eviction_preserves_original_budget_receipt(tmp_path):
+    from test_native_request_budget import _command, _declarations
+    from test_release_work_authority import _bound_worker
+    with _bound_worker(tmp_path, configure=_declarations) as (_, authority, _, _, client, _):
+        first, second = _command(authority), _command(authority, 'second-call')
+        for command in (first, second, first):
+            assert client.native_request(command).value is True
         assert len(authority._native_reserve_replies) == 1
-        with pytest.raises(UncertainPromptCall, match='active writer'):
-            authority.dispatch(first)
-        assert charged(run) == (2, 2)
+        assert authority._journal.budget_consumed('requests') == 2
+        with authority._journal._connection() as db:
+            assert db.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone() is None
 
 
-def test_new_driver_fence_never_reuses_old_reserve_lease(tmp_path):
-    with interrupted_run(tmp_path/'run') as run:
-        ref = run.ref
-        with service(run) as (authority, store, _):
-            old = event(run, store)
-            assert authority.dispatch(old).status == 'ok'
-            assert charged(run) == (1, 1)
-    with interrupted_run(ref, resume=True) as resumed, service(resumed) as (replacement, _, new_lease):
-        with pytest.raises(DataflowError, match='FENCED'):
-            replacement.dispatch(old)
-        with pytest.raises(DataflowError, match='original worker birth'):
-            replacement.register_worker(replace(new_lease,
-                allocation_id=old.allocation_id, boot_id=old.boot_id), ('node-1',))
-        from demiflow.execution.contracts.dataflow_codec import _thaw_json
-        current = replace(old, attempt=resumed.attempt, fence=resumed.fence,
-            allocation_id=new_lease.allocation_id, boot_id=new_lease.boot_id, payload=_thaw_json(old.payload))
-        with pytest.raises(UncertainPromptCall, match='automatic regeneration is forbidden'):
-            replacement.dispatch(current)
-        assert not replacement._native_reserve_replies
-        assert charged(resumed) == (1, 1)
+def test_new_worker_birth_cannot_claim_old_reservation_and_new_call_is_charged(tmp_path):
+    from demiflow.execution.worker.runtime import WorkerJournalClient
+    from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+    from test_native_request_budget import _command, _declarations
+    from test_release_work_authority import _bound_worker
+    with _bound_worker(tmp_path, configure=_declarations) as (_, authority, lease, work, client, _):
+        command = _command(authority)
+        assert client.native_request(command).value is True
+        next_lease = replace(lease, allocation_id='replacement', boot_id='replacement-boot')
+        authority.register_worker(next_lease, ('occurrence',), work=work, assignment_epoch=4)
+        root = WorkerJournalClient(transport=client._root._transport, lease=next_lease,
+            bounds=authority._bounds, action_id=authority._action.action_id)
+        root._grant_doc = dict(client._root._grant_doc)
+        replacement = root.bind_work(work, assignment_epoch=4)
+        with pytest.raises((DataflowError, RecoveryContractError)):
+            replacement.native_request(command)
+        assert authority._journal.budget_consumed('requests') == 1
+        assert replacement.native_request(_command(authority, 'replacement-actual-call')).value is True
+        assert authority._journal.budget_consumed('requests') == 2

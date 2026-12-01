@@ -331,12 +331,12 @@ def _model_pipeline(kind, *, remote=False):
         ds = ds.map(_probe_worker)
     if kind == 'prompt':
         return ds.map_prompt('enrich', config=parse_prompt_pack(PACK),
-            inputs={'payload': 'item'}, output='answer', concurrency=1, max_requests=1,
+            inputs={'payload': 'item'}, output='answer', concurrency=1, max_requests=3,
             options={'max_response_bytes': 65536, 'max_event_bytes': 65536})
     if kind == 'embedding':
         from demiflow.embeddings import EmbeddingModel
         model = EmbeddingModel('fixture', 'v1', 3, os.environ['DF_V3_NATIVE_TEST_URL'])
-        return ds.map_embeddings(model=model, inputs={'text': 'item'}, batch_size=1, concurrency=1, max_requests=1)
+        return ds.map_embeddings(model=model, inputs={'text': 'item'}, batch_size=1, concurrency=1, max_requests=3)
     if kind == 'agent':
         from demiflow.agent import AgentConfig
         from demiflow.environment import OperatorEnvironment
@@ -358,7 +358,6 @@ def _native_calls(journal):
 def _run_model_child(config):
     import demiflow
     assert Path(demiflow.__file__).resolve().is_relative_to(WORKTREE)
-    from demiflow.execution.journal.prompt import RunPromptJournal
     from runtime_v3_support import _ExecuteActionRecorder, _RayDataBlocker
     root, mode, fault = Path(config['root']), config['mode'], config['fault']
     directory = root / 'run'
@@ -371,37 +370,42 @@ def _run_model_child(config):
             'ray_data_import_attempts': list(blocker.attempts)})
         os.kill(os.getpid(), signal.SIGKILL)
     if mode == 'crash' and fault == 'before_send':
-        original = RunPromptJournal.reserve
-        def before_reserve(journal, *args, **kwargs):
-            stop('native_reserve_before_send')
-            return original(journal, *args, **kwargs)
-        RunPromptJournal.reserve = before_reserve
+        from demiflow.execution.journal import request_budget
+        original = request_budget.reserve
+        def before_reserve(service, command, **kwargs):
+            stop('original_request_budget_before_send')
+            return original(service, command, **kwargs)
+        request_budget.reserve = before_reserve
     elif mode == 'crash' and fault == 'after_confirm':
-        original = RunPromptJournal.response
-        def after_response(journal, *args, **kwargs):
-            answer = original(journal, *args, **kwargs)
-            stop('native_response_confirmed_before_worker_reply')
-            return answer
-        RunPromptJournal.response = after_response
+        from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
+        original = DataflowCheckpointCoordinator.commit
+        def after_confirm(coordinator, *args, **kwargs):
+            image = original(coordinator, *args, **kwargs)
+            if image.cut.final:
+                assert coordinator._action.context.journal.execution_commit(image.commit_id)['status'] == 'acked'
+                stop('original_final_ack_before_delivery')
+            return image
+        DataflowCheckpointCoordinator.commit = after_confirm
     rows, error = None, None
     try:
         with _scope(directory) as run, _provider(config['provider']), recorder, _RayDataBlocker() as blocker:
             run_holder.append(run)
             rows = _model_pipeline(config['model'], remote=config['task'] == 'remote_journal').take_all(max_rows=1_000_000, max_bytes=1024**3)
     except Exception as exc:
-        if fault != 'after_send':
+        if fault not in {'before_send', 'after_send'} or mode != 'resume' and fault != 'after_send':
             raise
         error = {'type': type(exc).__name__, 'message': str(exc)}
-        if mode == 'resume':
-            assert type(exc).__name__ == 'UncertainPromptCall' and 'automatic regeneration is forbidden' in str(exc)
     run = run_holder[0]
     result = {'rows': rows, 'error': error, 'attempt': run.attempt, 'fence': run.fence, 'pid': os.getpid(),
               'native': _native_calls(run.journal), 'facts': _facts(run.journal),
               'execute_action_calls': recorder.calls, 'ray_data_import_attempts': list(blocker.attempts)}
-    if fault == 'after_send':
-        assert error is not None and result['native']['unresolved'] == 1
+    if fault in {'before_send', 'after_send'}:
+        assert error is not None and result['native']['unresolved'] == 0
+        if fault == 'before_send':
+            assert result['native']['requests_consumed'] == 0
+            assert 'No committed cut with journal proof' in error['message']
     else:
-        assert error is None and result['native']['confirmed'] == 1
+        assert error is None and result['native']['confirmed'] == 0
         assert result['native']['requests_consumed'] == 1
         assert len(rows) == 1 and 'error' not in rows[0]
         if config['model'] == 'embedding':
@@ -431,21 +435,29 @@ def model_effect_recovery(fx, fault):
                 observed_before = len(requests) - start
                 assert observed_before == (0 if window == 'before_send' else 1)
                 if window == 'after_confirm':
-                    assert before['native']['confirmed'] == 1
+                    assert before['native']['confirmed'] == 0
+                    assert before['facts']['commits'][-1]['status'] == 'acked'
                 second = _child(fx, root, task='model_effect_recovery', mode='resume', fault=window,
                                 extra={'model': model, 'env': env})
                 assert second['returncode'] == 0, second
                 resumed = _read(root / 'resume-result.json')
-                assert len(requests) - start == 1
-                assert resumed['native']['requests_consumed'] == 1
+                observed_total = len(requests) - start
+                assert resumed['native']['requests_consumed'] == observed_total
                 assert resumed['fence'] != before['fence'] and resumed['attempt'] == before['attempt'] + 1
                 if window != 'before_send':
                     assert resumed['native']['keys'] == before['native']['keys']
                 if window == 'after_send':
-                    assert resumed['native']['unresolved'] == 1 and resumed['error']['type'] == 'UncertainPromptCall'
-                    assert resumed['facts']['commits'] == []
+                    assert resumed['native']['unresolved'] == 0 and resumed['error'] is not None
+                    if before['facts']['commits']:
+                        assert observed_total == 2
+                    else:
+                        assert observed_total == 1 and 'No committed cut with journal proof' in resumed['error']['message']
+                elif window == 'before_send':
+                    assert observed_total == 0 and resumed['native']['requests_consumed'] == 0
+                    assert 'No committed cut with journal proof' in resumed['error']['message']
                 else:
-                    assert resumed['native']['confirmed'] == 1 and resumed['rows']
+                    assert observed_total == 1
+                    assert resumed['native']['confirmed'] == 0 and resumed['rows']
                     assert resumed['facts']['commits'][-1]['status'] == 'acked'
                 execute_calls.extend(before['execute_action_calls'] + resumed['execute_action_calls'])
                 attempted.extend(before['ray_data_import_attempts'] + resumed['ray_data_import_attempts'])
@@ -530,7 +542,8 @@ def remote_journal(fx, fault):
         retries = [r for r in records if r['kind'] == 'lost_reply_retried']
         assert any(r['command'] == 'native_request' for r in retries)
         assert any(r['command'] == 'artifact' for r in retries)
-        assert len(requests) == result['native']['confirmed'] == result['native']['requests_consumed'] == 1
+        assert len(requests) == result['native']['requests_consumed'] == 1
+        assert result['native']['confirmed'] == 0 and result['native']['keys'] == []
         assert list(root.glob('**/*.sqlite')) == [root / 'run' / 'run.sqlite']
         assert result['facts']['commits'][-1]['status'] == 'acked'
         assert result['ray_data_import_attempts'] == []

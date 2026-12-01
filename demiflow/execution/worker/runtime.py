@@ -1105,16 +1105,11 @@ class WorkerAuthority:
     def __exit__(self, exc_type, exc, tb):
         self.active = False
         try:
-            native_journal = getattr(self, "_native_prompt_journal", None)
-            if native_journal is not None:
-                native_journal.close()
+            if self._connections is not None:
+                self._connections.__exit__(exc_type, exc, tb)
         finally:
-            try:
-                if self._connections is not None:
-                    self._connections.__exit__(exc_type, exc, tb)
-            finally:
-                if self._run_scope is not None:
-                    self._run_scope.__exit__(exc_type, exc, tb)
+            if self._run_scope is not None:
+                self._run_scope.__exit__(exc_type, exc, tb)
         return False
 
     @property

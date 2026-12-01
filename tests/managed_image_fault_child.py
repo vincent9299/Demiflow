@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 
 from demiflow import data
+from demiflow.lance.model import LanceWriteSpec
 from demiflow.collect import FetchPolicy, LocalSource
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.journal.run_journal import RunJournal
@@ -43,4 +44,4 @@ with scope:
             'response_workers':1,'limits':{'max_images':2,'max_image_bytes':4096,'max_text_bytes':1024,
                 'max_pixels':64,'max_total_pixels':128,'max_request_bytes':8192,'max_response_bytes':8192}})
     result=result.map_fetch(request='image', output='__local_fetch', policy=FetchPolicy(local=LocalSource(str(root/'assets'), path_layout='sha256_prefix2')), layout='bytes', concurrency=1, max_bytes=4096).map(fetched_body, fn_kwargs={'output': 'pixels'})
-    result.materialize().select_columns(['image','pixels']).write_lance(str(root/'out.lance'),mode='create')
+    result.materialize().select_columns(['image','pixels']).write(LanceWriteSpec(str(root/'out.lance'),mode='create'),mode='create').run()

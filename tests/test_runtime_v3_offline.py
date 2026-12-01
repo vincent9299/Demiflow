@@ -44,29 +44,25 @@ def test_offline_worker_uses_driver_store_and_never_reserves_provider(tmp_path, 
     assert first['answer'] == replay['answer'] == 'offline'
     assert first['call']['request_sha256'] == replay['call']['request_sha256']
     assert first['call']['provider_called'] is replay['call']['provider_called'] is False
-    usage = ctx.prompt_usage()
-    assert usage['prompt_calls_attempted'] == 3
-    assert usage['provider_requests_started'] == usage['provider_requests_reserved'] == 0
-    assert usage['input_tokens'] == usage['output_tokens'] == 0
+    # No SDK-global accounting: each actual run above proves zero original quota.
+    assert not hasattr(ctx, 'prompt_usage')
     if storage == 'offline_store':
         assert any('external.sqlite' in name for name in opened)
 
 
-def test_public_usage_reads_actual_worker_and_is_cumulative(tmp_path, native_server):
+def test_actual_worker_call_output_and_original_run_quota(tmp_path, native_server):
     ctx = DataAPI()
-    assert ctx.prompt_usage()['provider_requests_started'] == 0
     for index in range(2):
-        with RunContext.start(tmp_path / f'run-{index}'):
+        with RunContext.start(tmp_path / f'run-{index}') as scope:
             rows = ctx.from_items([{'item': str(index)}]).map_prompt(
                 'enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'item'},
-                output='answer', max_requests=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
+                output='answer', call_output='call', max_requests=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
+            assert scope.journal.budget_consumed('requests') == 1
+            with scope.journal._connection() as db:
+                assert db.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone() is None
         assert rows[0]['answer'] == 'ok'
-        usage = ctx.prompt_usage()
-        assert usage['provider_requests_started'] == index + 1
-        assert usage['provider_requests_completed'] == index + 1
-        assert usage['input_tokens'] == 3 * (index + 1)
-        assert usage['output_tokens'] == index + 1
-        assert usage['provider_requests_failed'] == 0
+        assert rows[0]['call']['reused'] is False
+        assert rows[0]['call']['usage'] == {'prompt_tokens': 3, 'completion_tokens': 1}
     assert len(native_server) == 2
 
 
@@ -90,7 +86,7 @@ def test_offline_response_is_bounded_before_reading_into_python(tmp_path, storag
         else:
             from demiflow.operator_llm.sqlite_offline import submit_response
             submit_response(None, trace['request_ref'], 'x' * 4096, model=model.name)
-        with pytest.raises(ValueError, match='byte budget'):
+        with pytest.raises(ValueError, match='byte budget' if storage == 'offline_dir' else 'max_bytes before JSON decoding'):
             client.lookup_record(record, max_bytes=1024)
     finally:
         import asyncio
@@ -103,23 +99,15 @@ def test_offline_worker_cannot_supply_an_unverified_port():
         RemoteOfflinePromptClient(None, {'offline_dir': '/unused'}, object())
 
 
-def test_prompt_observation_replay_and_new_boot_do_not_duplicate_accounting():
-    from types import SimpleNamespace
-    from demiflow.execution.executors.observations import record_prompt_usage
-    from demiflow.execution.journal.dataflow_usage import empty_usage, observe_prompt_usage, prompt_usage_delta
-    from demiflow.execution.contracts.dataflow_errors import DataflowError
-    execution, executor = SimpleNamespace(), SimpleNamespace()
-    counts = {**empty_usage(), 'provider_requests_started': 2}
-    payload = {'occurrence_id': 'model', 'partition_id': 'p', 'prompt_usage': counts}
-    first = SimpleNamespace(boot_id='first')
-    for _ in range(2):
-        observe_prompt_usage(execution, first, payload)
-        record_prompt_usage(executor, prompt_usage_delta(execution))
-    assert executor._dataflow_prompt_usage['provider_requests_started'] == 2
-    payload['prompt_usage'] = {**counts, 'provider_requests_started': 1}
-    with pytest.raises(DataflowError, match='backwards'):
-        observe_prompt_usage(execution, first, payload)
-    observe_prompt_usage(execution, SimpleNamespace(boot_id='second'), payload)
-    record_prompt_usage(executor, prompt_usage_delta(execution))
-    assert executor._dataflow_prompt_usage['provider_requests_started'] == 3
-    assert len(execution._prompt_usage_slots) == 1
+def test_actual_reservation_replay_does_not_duplicate_accounting(tmp_path):
+    from test_release_work_authority import _bound_worker
+    from test_native_request_budget import _declarations, _command
+    with _bound_worker(tmp_path, configure=_declarations) as (_, service, _, _, client, _):
+        original = _command(service)
+        assert client.native_request(original).value
+        service._native_reserve_replies.clear()
+        service._native_reserve_owners.clear()
+        assert client.native_request(original).value
+        assert service._journal.budget_consumed('requests') == 1
+        assert client.native_request(_command(service, 'new-attempt')).value
+        assert service._journal.budget_consumed('requests') == 2

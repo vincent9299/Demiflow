@@ -1035,22 +1035,9 @@ def defer_run_gc(run, bounds):
 
 
 def finish_run_gc(run):
-    """Only called after RunContext's original native journal.close returned."""
+    """Finish deferred collection after the original run resource owners exit."""
     bounds = getattr(run, '_published_gc_pending', None)
     run._published_gc_pending = None
-    native = getattr(run, '_native_prompt_journal', None)
-    thread = getattr(native, '_batch_thread', None)
-    if thread is not None and thread.is_alive():
-        run._published_gc_result = {'removed':0,'bytes':0,'blocked':'Original owner exit remains unconfirmed'}
-        return
-    lease = getattr(native, '_dataflow_object_lease', None)
-    if lease is not None:
-        try:
-            lease.close()
-        except Exception as exc:
-            run._published_gc_result = {'removed':0,'bytes':0,'blocked':str(exc)}
-            return
-        native._dataflow_object_lease = None
     if getattr(run,'_published_gc_guard_failed',False):
         run._published_gc_result = {'removed':0,'bytes':0,'blocked':'Original owner exit remains unconfirmed'}
         return

@@ -5,14 +5,14 @@ import pytest
 
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError
-from demiflow.execution.operator_bindings.dataflow_model_journal import NativeEmbeddingRecovery
+from driver_operator_test_support import remote_embedding
 from demiflow.execution.operator_bindings.dataflow_model_journal import _BorrowedJournal
 
 
 def _setup(run, *, max_response_bytes=4096, journal=None):
     actor = SimpleNamespace(_journal=journal, options={'max_response_bytes': max_response_bytes})
     action = SimpleNamespace(context=run, action_id='act-1', object_sinks={})
-    return actor, NativeEmbeddingRecovery(actor, action, 'node')
+    return actor, remote_embedding(actor, action, 'node')
 
 
 def test_bind_installs_borrowed_journal_and_bound(tmp_path):
@@ -41,7 +41,9 @@ def test_bind_rejects_coexisting_private_journal(tmp_path):
         assert not isinstance(actor._journal, _BorrowedJournal)
 
 
-def test_bind_rejects_response_ceiling_over_record_budget(tmp_path):
+def test_response_ceiling_does_not_require_optional_record_store(tmp_path):
     with RunContext.start(tmp_path / 'run', limits={'max_requests': 5}) as run:
-        with pytest.raises(RecoveryContractError, match='record budget'):
-            _setup(run, max_response_bytes=64 * 1024 ** 2)
+        actor, rec = _setup(run, max_response_bytes=64 * 1024 ** 2)
+        rec.bind_actor()
+        assert rec._response_bound == 64 * 1024 ** 2 + 65536
+        assert rec.journal.records_enabled is False

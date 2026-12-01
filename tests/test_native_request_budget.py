@@ -47,7 +47,7 @@ def test_actual_worker_port_budget_has_no_body_or_record_store_and_replays_after
         def forbidden(*args, **kwargs):
             pytest.fail('Necessary request budget touched optional record storage')
         monkeypatch.setattr(service, '_native_request', forbidden)
-        monkeypatch.setattr(service, '_native_journal', forbidden)
+        assert not hasattr(service, '_native_journal')
         first, second = _command(service), _command(service, 'actual-call-2')
         for command in (first, second, first):
             assert client.native_request(command).value is True

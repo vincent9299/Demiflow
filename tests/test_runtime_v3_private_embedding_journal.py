@@ -12,7 +12,7 @@ import pytest
 
 from demiflow import data
 from demiflow.execution.contracts.dataflow_codec import _thaw_json
-from demiflow.execution.journal.dataflow_embedding_journal import bind_private_embedding_contracts
+from driver_operator_test_support import private_service
 from demiflow.execution.operator_bindings.dataflow_model_journal import _rpc_operation_id
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError
 from demiflow.execution.pipeline.run_context import RunContext
@@ -131,11 +131,11 @@ def test_materialize_private_still_rejected_before_http(tmp_path, server):
 
 def test_managed_private_still_rejected_before_database(tmp_path, monkeypatch):
     from demiflow.execution.pipeline import checked
-    with interrupted_run(tmp_path / 'run') as run, service(run) as (authority, store, _):
-        authority._action.declaration['kind'] = 'take_all'
-        monkeypatch.setattr(checked, 'current', lambda: object())
+    monkeypatch.setattr(checked, 'current', lambda: object())
+    with interrupted_run(tmp_path / 'run') as run:
         with pytest.raises(RecoveryContractError, match='Managed execution'):
-            bind_private_embedding_contracts(authority, private_graph(tmp_path / 'private.sqlite'))
+            with private_service(run, private_graph(tmp_path / 'private.sqlite')):
+                pytest.fail('Managed private cache was admitted')
     assert not (tmp_path / 'private.sqlite').exists()
 
 
@@ -162,12 +162,8 @@ def private_event(run, store, seed='a', *, scope='first', part=0, operation='res
 
 @pytest.mark.parametrize('new_scope,new_part', [('second', 0), ('first', 1)])
 def test_original_requeue_needs_new_embedding_batch_part_admission(tmp_path, new_scope, new_part):
-    from demiflow.execution.journal.dataflow_authority import bind_private_storage
     path = tmp_path/'private.sqlite'
-    with interrupted_run(tmp_path/'run') as run, service(run) as (authority, store, _):
-        authority._action.declaration['kind'] = 'take_all'
-        bind_private_embedding_contracts(authority, private_graph(path))
-        bind_private_storage(authority)
+    with interrupted_run(tmp_path/'run') as run, private_service(run, private_graph(path)) as (authority, store, _):
         first = private_event(run, store)
         assert authority.dispatch(first).payload['value'] is True
         # A distinct invocation cannot reuse a live send permission.
@@ -194,13 +190,9 @@ def test_original_requeue_needs_new_embedding_batch_part_admission(tmp_path, new
 
 
 def test_private_embedding_part_outside_sealed_batch_has_no_intent(tmp_path):
-    from demiflow.execution.journal.dataflow_authority import bind_private_storage
-    with interrupted_run(tmp_path/'run') as run, service(run) as (authority, store, _):
-        authority._action.declaration['kind'] = 'take_all'
-        graph = private_graph(tmp_path/'private.sqlite')
-        graph.nodes[0].kernel.configuration['max_batch'] = 2
-        bind_private_embedding_contracts(authority, graph)
-        bind_private_storage(authority)
+    graph = private_graph(tmp_path/'private.sqlite')
+    graph.nodes[0].kernel.configuration['max_batch'] = 2
+    with interrupted_run(tmp_path/'run') as run, private_service(run, graph) as (authority, store, _):
         reply = authority.dispatch(private_event(run, store, part=2))
         assert reply.status == 'error' and reply.error_code == 'INVALID_CONTRACT'
         assert charged(run) == 0 and not (tmp_path/'private.sqlite').exists()
@@ -209,13 +201,13 @@ def test_private_embedding_part_outside_sealed_batch_has_no_intent(tmp_path):
 @pytest.mark.parametrize('provider', ['local', 'ray'])
 def test_real_embedding_packing_preserves_original_batch_and_part_scopes(tmp_path, server, monkeypatch, provider):
     from runtime_v3_residency_scenarios import _provider
-    from demiflow.execution.journal import dataflow_embedding_journal as module
+    from demiflow.execution.operator_bindings import driver_model_records as module
     if provider == 'ray':
         pytest.importorskip('ray')
     observed = []
     request = module.private_embedding_request
-    def capture(authority, command, record):
-        result = request(authority, command, record)
+    def capture(authority, command, record, value):
+        result = request(authority, command, record, value)
         if command.operation == 'reserve' and result.value:
             observed.append((command.options['row_scope'], command.options['request_part'], command.request_key))
         return result
@@ -245,12 +237,8 @@ def test_real_embedding_packing_preserves_original_batch_and_part_scopes(tmp_pat
 
 def test_duplicate_reserve_rpc_one_original_admission_and_private_intent(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
-    from demiflow.execution.journal.dataflow_authority import bind_private_storage
     path = tmp_path / 'private.sqlite'
-    with interrupted_run(tmp_path / 'run') as run, service(run, pending=1) as (authority, store, lease):
-        authority._action.declaration['kind'] = 'take_all'
-        bind_private_embedding_contracts(authority, private_graph(path))
-        bind_private_storage(authority)
+    with interrupted_run(tmp_path / 'run') as run, private_service(run, private_graph(path), pending=1) as (authority, store, lease):
         request = private_event(run, store)
         with ThreadPoolExecutor(max_workers=2) as pool:
             first, second = list(pool.map(authority.dispatch, (request, request)))
@@ -290,11 +278,11 @@ def test_bounded_sqlite_read_counts_utf8_and_preserves_original_bytes(tmp_path, 
         journal.response(request, {'status_code': 200, 'body': 'ok', 'computed_at': 'fixed', 'elapsed_s': 1})
         # <1024 codepoints but >1024 UTF-8 bytes, admitted by the old path.
         large = json.dumps({'detail': '界' * 600}, ensure_ascii=False)
-        with journal._connect() as db:
+        with sqlite3.connect(tmp_path / 'cache.sqlite') as db:
             db.execute('UPDATE calls SET ' + column + '=? WHERE request_key=?', (large, request.request_key))
         with pytest.raises(ValueError, match='before JSON decoding'):
             journal.lookup_bounded(request, max_bytes=1024)
-        with journal._connect() as db:
+        with sqlite3.connect(tmp_path / 'cache.sqlite') as db:
             assert db.execute('SELECT ' + column + ' FROM calls WHERE request_key=?',
                               (request.request_key,)).fetchone()[0] == large
         if column == 'response_json':
@@ -362,8 +350,8 @@ def test_private_embedding_cannot_claim_reliable_write_recovery(tmp_path, server
 
 
 def test_retired_stream_terminal_cannot_bind_private_delivery(tmp_path):
-    with interrupted_run(tmp_path / 'run') as run, service(run) as (authority, _, _):
-        authority._action.declaration['kind'] = 'run_stream'
-        with pytest.raises(RecoveryContractError, match='delivery-only terminal'):
-            bind_private_embedding_contracts(authority, private_graph(tmp_path / 'private.sqlite'))
+    with interrupted_run(tmp_path / 'run') as run:
+        with pytest.raises(RecoveryContractError, match='delivery-only'):
+            with private_service(run, private_graph(tmp_path / 'private.sqlite'), kind='run_stream'):
+                pytest.fail('Retired stream terminal was admitted')
     assert not (tmp_path / 'private.sqlite').exists()

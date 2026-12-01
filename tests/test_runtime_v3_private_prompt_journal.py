@@ -201,10 +201,10 @@ def test_private_prompt_process_workers_never_open_cache(tmp_path, native_server
 
 
 def test_private_prompt_cannot_change_sealed_route_over_rpc(tmp_path, native_server, monkeypatch):
-    from demiflow.execution.journal import dataflow_prompt_journal as module
+    from demiflow.execution.operator_bindings import driver_model_records as module
     original = module.private_prompt_request
-    def attack(service, command, request):
-        return original(service, replace(command, options={**dict(command.options), 'prompt_route': 'undeclared'}), request)
+    def attack(owner, command, request, value):
+        return original(owner, replace(command, options={**dict(command.options), 'prompt_route': 'undeclared'}), request, value)
     monkeypatch.setattr(module, 'private_prompt_request', attack)
     path = tmp_path/'private.sqlite'
     with RunContext.start(tmp_path/'run'), _local_execution():
@@ -271,14 +271,10 @@ def _private_event(run, store, seed='a', *, scope='first', operation='reserve', 
 
 def test_duplicate_private_prompt_rpc_is_not_a_new_logical_invocation(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
-    from demiflow.execution.journal.dataflow_prompt_journal import bind_private_prompt_contracts
-    from demiflow.execution.journal.dataflow_authority import bind_private_storage
-    from test_runtime_v3_native_rpc_replay import interrupted_run, service
+    from test_runtime_v3_native_rpc_replay import interrupted_run
+    from driver_operator_test_support import private_service
     path = tmp_path/'private.sqlite'
-    with interrupted_run(tmp_path/'run') as run, service(run) as (authority, store, lease):
-        authority._action.declaration['kind'] = 'take_all'
-        bind_private_prompt_contracts(authority, _private_graph(path))
-        bind_private_storage(authority)
+    with interrupted_run(tmp_path/'run') as run, private_service(run, _private_graph(path)) as (authority, store, lease):
         request = _private_event(run, store)
         with ThreadPoolExecutor(max_workers=2) as pool:
             first, retry = list(pool.map(authority.dispatch, (request, request)))
@@ -296,15 +292,11 @@ def test_duplicate_private_prompt_rpc_is_not_a_new_logical_invocation(tmp_path):
 
 
 def test_private_prompt_stop_keeps_receipt_and_response_but_refuses_new_reserve(tmp_path):
-    from demiflow.execution.journal.dataflow_prompt_journal import bind_private_prompt_contracts
-    from demiflow.execution.journal.dataflow_authority import bind_private_storage
     from demiflow.services.request_limits import COOPERATIVE_STOP_REASON, ServiceStopped
-    from test_runtime_v3_native_rpc_replay import interrupted_run, service
+    from test_runtime_v3_native_rpc_replay import interrupted_run
+    from driver_operator_test_support import private_service
     path = tmp_path/'private.sqlite'
-    with interrupted_run(tmp_path/'run') as run, service(run) as (authority, store, lease):
-        authority._action.declaration['kind'] = 'take_all'
-        bind_private_prompt_contracts(authority, _private_graph(path))
-        bind_private_storage(authority)
+    with interrupted_run(tmp_path/'run') as run, private_service(run, _private_graph(path)) as (authority, store, lease):
         request = _private_event(run, store)
         admitted = authority.dispatch(request)
         authority.stop_model_admission(COOPERATIVE_STOP_REASON)
@@ -319,14 +311,10 @@ def test_private_prompt_stop_keeps_receipt_and_response_but_refuses_new_reserve(
 
 
 def test_private_prompt_rpc_cannot_invent_http_retry_policy(tmp_path):
-    from demiflow.execution.journal.dataflow_prompt_journal import bind_private_prompt_contracts
-    from demiflow.execution.journal.dataflow_authority import bind_private_storage
-    from test_runtime_v3_native_rpc_replay import interrupted_run, service
+    from test_runtime_v3_native_rpc_replay import interrupted_run
+    from driver_operator_test_support import private_service
     path = tmp_path/'private.sqlite'
-    with interrupted_run(tmp_path/'run') as run, service(run) as (authority, store, lease):
-        authority._action.declaration['kind'] = 'take_all'
-        bind_private_prompt_contracts(authority, _private_graph(path))
-        bind_private_storage(authority)
+    with interrupted_run(tmp_path/'run') as run, private_service(run, _private_graph(path)) as (authority, store, lease):
         forged = _private_event(run, store, operation='reserve_http_retry', options={
             'expected_attempt': 1, 'expected_status': 401, 'max_attempts': 3})
         reply = authority.dispatch(forged)
@@ -335,15 +323,11 @@ def test_private_prompt_rpc_cannot_invent_http_retry_policy(tmp_path):
 
 
 def test_old_classic_requeue_cannot_remove_active_private_driver_intent(tmp_path):
-    from demiflow.execution.journal.dataflow_prompt_journal import bind_private_prompt_contracts
-    from demiflow.execution.journal.dataflow_authority import bind_private_storage
     from demiflow.operator_llm.sqlite_journal import SQLitePromptJournal
-    from test_runtime_v3_native_rpc_replay import interrupted_run, service
+    from test_runtime_v3_native_rpc_replay import interrupted_run
+    from driver_operator_test_support import private_service
     path = tmp_path/'private.sqlite'
-    with interrupted_run(tmp_path/'run') as run, service(run) as (authority, store, lease):
-        authority._action.declaration['kind'] = 'take_all'
-        bind_private_prompt_contracts(authority, _private_graph(path))
-        bind_private_storage(authority)
+    with interrupted_run(tmp_path/'run') as run, private_service(run, _private_graph(path)) as (authority, store, lease):
         assert authority.dispatch(_private_event(run, store)).payload['value'] is True
         before = _rows(path)
         classic = SQLitePromptJournal(path)
@@ -356,15 +340,11 @@ def test_old_classic_requeue_cannot_remove_active_private_driver_intent(tmp_path
 
 
 def test_explicit_original_requeue_requires_fresh_admission_for_a_new_row(tmp_path):
-    from demiflow.execution.journal.dataflow_prompt_journal import bind_private_prompt_contracts
-    from demiflow.execution.journal.dataflow_authority import bind_private_storage
     from demiflow.operator_llm.sqlite_journal import SQLitePromptJournal
-    from test_runtime_v3_native_rpc_replay import interrupted_run, service
+    from test_runtime_v3_native_rpc_replay import interrupted_run
+    from driver_operator_test_support import private_service
     path = tmp_path/'private.sqlite'
-    with interrupted_run(tmp_path/'run') as run, service(run) as (authority, store, lease):
-        authority._action.declaration['kind'] = 'take_all'
-        bind_private_prompt_contracts(authority, _private_graph(path))
-        bind_private_storage(authority)
+    with interrupted_run(tmp_path/'run') as run, private_service(run, _private_graph(path)) as (authority, store, lease):
         first = _private_event(run, store)
         assert authority.dispatch(first).payload['value'] is True
         error = b'{"type":"InterruptedError","detail":"explicitly reviewed unanswered request"}'

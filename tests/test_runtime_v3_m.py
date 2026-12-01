@@ -421,8 +421,7 @@ from demiflow.execution.operator_bindings import dataflow_model_journal as journ
 from demiflow.execution.contracts.recovery_contract import identity, RecoveryContractError
 from demiflow.operator_llm.journal import RequestRecord, request_key, canonical
 from demiflow.operator_llm.stream_recovery import CALL_RESERVATION, native_request_budget
-from demiflow.execution.operator_bindings.dataflow_model_journal import NativePromptRecovery, _BorrowedJournal
-from demiflow.execution.operator_bindings.dataflow_model_journal import NativeEmbeddingRecovery
+from demiflow.execution.operator_bindings.dataflow_model_journal import _BorrowedJournal
 from demiflow.operator_llm.runtime import (
     PromptActor, InProcessOperatorLLMCoordinator, AsyncOperatorLLMRuntime,
 )
@@ -430,7 +429,7 @@ from demiflow.operator_llm.client import AsyncOperatorLLMClient, create_async_op
 from demiflow.operator_llm.parser import parse_prompt_pack
 from demiflow.data.plan import (
     EmbeddingMapOp, AgentMapOp, SearchWebOp, VectorSearchOp,
-    ReadDocumentsOp, MapOp, CallableSpec,
+    MapOp, CallableSpec, MapStreamOptions,
 )
 from demiflow.operator_llm.declaration import PromptCallSpec
 from demiflow.embeddings import EmbeddingModel
@@ -577,18 +576,14 @@ class FakeDriverJournal:
         if op == 'reserve_http_retry':
             if command.reservation is None:
                 raise DataflowError('INVALID_CONTRACT', 'HTTP retry requires a budget')
-            entry = self.requests.get(key)
-            opts = command.options
-            # a complete saved HTTP error response (not an uncertain call) is retryable
-            if (entry is None or entry['status'] != 'confirmed'
-                    or entry['response'] is None
-                    or entry['response'].get('status_code') != opts['expected_status']
-                    or entry['attempt'] != opts['expected_attempt']):
-                raise DataflowError('UNKNOWN_EFFECT', 'HTTP retry no longer matches the saved complete error')
-            if entry['attempt'] >= opts['max_attempts']:
-                raise DataflowError('BUDGET_EXCEEDED', 'per-request HTTP attempt limit exhausted')
-            entry['attempt'] += 1
-            entry.update(status='reserved', response=None, error=None)
+            rid, charges = command.reservation
+            if rid not in self.reservations:
+                for name, (amount, ceiling) in charges.items():
+                    if self.budgets.get(name, 0) + amount > ceiling:
+                        raise DataflowError('BUDGET_EXCEEDED', 'request budget exhausted: ' + name)
+                for name, (amount, ceiling) in charges.items():
+                    self.budgets[name] = self.budgets.get(name, 0) + amount
+                self.reservations[rid] = charges
             return NativeJournalReply(command.operation_id, True, None)
         if op == 'response':
             record = self._read(command.value_ref)
@@ -801,14 +796,13 @@ def test_m001():
                             inputs={'text': 'text'}, model_contract={'name': 'm'})
     assert model_plan.build_model_factory(emb_op, program_ref=None, bounds=bounds).kind == 'embedding'
     agent_op = AgentMapOp(callable=CallableSpec.create(lambda row: row),
-                          environment=OperatorEnvironment(runtime='codex', operators=()))
+                          environment=OperatorEnvironment(runtime='codex', operators=()),
+                          stream_options=MapStreamOptions(concurrency=1))
     agent_spec = model_plan.build_model_factory(agent_op, program_ref=None, bounds=bounds)
     assert agent_spec.kind == 'agent' and agent_spec.effect == 'unknown_replay_forbidden'
     assert agent_spec.state == 'nonrecoverable'
-    search_op = SearchWebOp(callable=CallableSpec.create(lambda row: row), output='hits')
+    search_op = SearchWebOp(callable=CallableSpec.create(lambda row: row), output='hits', stream_options=MapStreamOptions(concurrency=1))
     assert model_plan.build_model_factory(search_op, program_ref=None, bounds=bounds).kind == 'fetch'
-    doc_op = ReadDocumentsOp(callable=CallableSpec.create(lambda row: row), request='docs', output='out')
-    assert model_plan.build_model_factory(doc_op, program_ref=None, bounds=bounds).kind == 'document'
 
     with pytest.raises(DataflowError) as unsupported:
         model_plan.build_model_factory(MapOp(callable=CallableSpec.create(lambda row: row)),
@@ -1047,20 +1041,14 @@ def test_m009():
     services, store, port = make_services()
     remote, action = make_journal(services)
     request = req()
-    assert remote.lookup(request) is None  # absent
+    assert remote.lookup(request) is None
     with native_request_budget(action.context, node_id='node-1', max_requests=None):
         assert remote.reserve(request) is True
-    # pending (reserved, no response) must NOT be treated as a cache miss
-    with pytest.raises(DataflowError) as pending:
-        remote.lookup(request)
-    assert pending.value.code == 'UNKNOWN_EFFECT'
-    record = {'status_code': 200, 'body': {'choices': [{'message': {'content': 'x'}}]}, 'elapsed_s': 0.1}
-    remote.response(request, record)
-    assert remote.lookup(request) == record  # confirmed result reused
-    saved, refs = remote.lookup_with_references(request)
-    assert saved == record and refs['response_ref']['kind'] == 'response'
-    # the original request_key travels to the driver unchanged
+    assert remote.lookup(request) is None
+    assert remote.lookup_with_references(request) == (None, None)
+    assert [c.operation for c in port.commands] == ['reserve']
     assert port.commands[0].request_key == request.request_key
+    assert port.commands[0].request_ref is None
 
 
 # --- M010 RemotePromptJournal.reserve ---------------------------------------
@@ -1113,84 +1101,38 @@ def test_m011():
         assert remote.reserve_http_retry(request, expected_attempt=1, expected_status=500,
                                          max_attempts=3) is True
     assert port.commands[-1].operation == 'reserve_http_retry'
-    # an uncertain (timeout) call is never retryable
-    uncertain = req({'x': 5})
-    with native_request_budget(action.context, node_id='node-1', max_requests=None):
-        remote.reserve(uncertain)
-    timeout = TimeoutError('read timed out')
-    timeout.call = {'http_status': None}
-    remote.failed(uncertain, timeout, 0.3)
-    with native_request_budget(action.context, node_id='node-1', max_requests=None):
-        with pytest.raises(DataflowError) as not_retryable:
-            remote.reserve_http_retry(uncertain, expected_attempt=1, expected_status=500, max_attempts=3)
-    assert not_retryable.value.code == 'UNKNOWN_EFFECT'
+    # Retry eligibility is the sender's live complete-error proof, tested with
+    # real HTTP in test_native_budget_without_records; no response log is read.
+    assert 'response' not in [command.operation for command in port.commands]
 
 
 # --- M012 RemotePromptJournal.response --------------------------------------
 def test_m012():
     services, store, port = make_services()
     remote, action = make_journal(services)
-    request = req()
-    with native_request_budget(action.context, node_id='node-1', max_requests=None):
-        remote.reserve(request)
-    record = {'status_code': 200, 'body': {'choices': [{'message': {'content': 'saved'}}]},
-              'elapsed_s': 0.1, 'image': {'uri': 'file:///img', 'sha256': identity(['img'])}}
-    refs = remote.response(request, record)
-    assert refs['response_ref']['kind'] == 'response'
-    # the bounded result was staged to an artifact before the response commit
-    response_cmd = [c for c in port.commands if c.operation == 'response'][-1]
-    assert response_cmd.value_ref is not None
-    assert json.loads(b''.join(store.read(response_cmd.value_ref, max_bytes=16 * 1024**2))) == record
-    # after saving, a disconnect reuses the same key without a second network request
-    assert remote.lookup(request) == record
-    assert port.requests[request.request_key]['status'] == 'confirmed'
+    before = dict(store._data)
+    assert remote.response(req(), {'status_code':200,'body':'known'}) is None
+    assert port.commands == [] and store._data == before
+    assert remote.lookup(req()) is None
 
 
-# --- M013 RemotePromptJournal.failed ----------------------------------------
 @pytest.mark.parametrize('elapsed', [0.5, None])
 def test_m013(elapsed):
     services, store, port = make_services()
     remote, action = make_journal(services)
-    request = req()
-    with native_request_budget(action.context, node_id='node-1', max_requests=None):
-        remote.reserve(request)
-    for bad_elapsed in (-1.0, float('inf'), float('nan'), '0.1', True):
-        with pytest.raises(DataflowError) as invalid:
-            remote.failed(request, RuntimeError('x'), bad_elapsed)
-        assert invalid.value.code == 'INVALID_CONTRACT'
-    # a timeout is NOT automatically definite-unsent
+    before = dict(store._data)
     timeout = TimeoutError('read timed out')
-    timeout.call = {'http_status': None, 'timeout_phase': 'read_idle'}
-    remote.failed(request, timeout, elapsed)
-    assert port.requests[request.request_key]['status'] == 'unknown'
-    # only the existing error contract travels (type/detail/elapsed/call), no pickle
-    failed_cmd = [c for c in port.commands if c.operation == 'failed'][-1]
-    payload = json.loads(b''.join(store.read(failed_cmd.value_ref, max_bytes=16 * 1024**2)))
-    assert payload['type'] == 'TimeoutError'
-    assert (payload.get('elapsed_s') == elapsed
-            and ('elapsed_s' in payload) == (elapsed is not None))
-    assert payload['call']['timeout_phase'] == 'read_idle'
-    # definite-unsent evidence is preserved
-    unsent = RuntimeError('cancelled before dispatch')
-    unsent.call = {'request_sent': False, 'batch_cancelled_before_dispatch': True}
-    remote.failed(req({'x': 9}), unsent, 0.1)
-    assert port.requests[request_key(req({'x': 9}))]['status'] == 'unsent'
+    timeout.call = {'http_status':None, 'timeout_phase':'read_idle'}
+    remote.failed(req(), timeout, elapsed)
+    assert port.commands == [] and store._data == before
+    assert timeout.call == {'http_status':None, 'timeout_phase':'read_idle'}
 
 
-# --- M014 RemotePromptJournal.references ------------------------------------
 def test_m014():
     services, store, port = make_services()
     remote, action = make_journal(services)
-    request = req()
-    with native_request_budget(action.context, node_id='node-1', max_requests=None):
-        remote.reserve(request)
-    remote.response(request, {'status_code': 200, 'body': {}, 'elapsed_s': 0.1})
-    refs = remote.references(request)
-    assert refs['request_id'] == request.request_key
-    assert refs['response_ref']['kind'] == 'response'
-    # references are opaque driver tokens, not worker-readable local absolute paths
-    assert refs['journal_path'] == 'driver-native-journal'
-    assert not Path(refs['journal_path']).is_absolute()
+    assert remote.references(req()) == {}
+    assert not port.commands
     assert not hasattr(remote, 'read_reference') and not hasattr(remote, 'paths')
 
 
@@ -1227,10 +1169,11 @@ def test_m016():
     # one actor ending does not affect another node's confirming request
     record = {'status_code': 200, 'body': {}, 'elapsed_s': 0.1}
     second.response(req({'x': 1}), record)
-    assert second.lookup(req({'x': 1})) == record
+    assert second.lookup(req({'x': 1})) is None
     assert port.closed is False
     with pytest.raises(DataflowError) as closed:
-        first.lookup(req())
+        with native_request_budget(action2.context, node_id='node-1', max_requests=None):
+            first.reserve(req())
     assert closed.value.code == 'CANCELLED'
 
 
@@ -1253,11 +1196,10 @@ def test_m017(prompt_server):
     assert row['answer'] == 'ok'
     assert len(prompt_server['requests']) == 1
     ops = [c.operation for c in port.commands]
-    assert 'reserve' in ops and 'response' in ops
+    assert 'reserve' in ops and 'response' not in ops
     # the original record/prepare semantics produced the native request_key
     reserved = [c for c in port.commands if c.operation == 'reserve'][0]
-    assert reserved.request_key == request_key(
-        RequestRecord({**json.loads(b''.join(store.read(reserved.request_ref, max_bytes=16 * 1024**2)))}))
+    assert reserved.request_ref is None and len(reserved.request_key) == 64
     asyncio.run(actor.aclose())
 
 
@@ -1327,8 +1269,8 @@ def test_m020():
     assert isinstance(recovery, RemotePromptRecovery)
     coordinator = actor._runtime.coordinator
     assert coordinator._native_group_journal is True
-    # request_gate rebuilt from the declarative policy
-    assert isinstance(actor._runtime.request_gate, AdaptiveRequestGate)
+    # Actual named sender admission binds separately after passive model binding.
+    assert actor._runtime.request_gate is None
     # CALL_RESERVATION survives a real BlockingIOPool thread hop
     reservation = coordinator.reserve()
     seen = {}
@@ -1401,7 +1343,7 @@ def test_m021():
         rows = asyncio.run(drive())
         assert len(rows) == 2 and all('embedding' in r for r in rows)
         ops = [c.operation for c in port.commands]
-        assert 'bind_membership' in ops and 'reserve' in ops and 'response' in ops
+        assert 'bind_membership' in ops and 'reserve' in ops and 'response' not in ops
         # run budget and node budget are charged in the same reserve RPC
         reserve_cmd = [c for c in port.commands if c.operation == 'reserve'][0]
         charges = reserve_cmd.reservation[1]
@@ -1521,7 +1463,7 @@ def test_m025(prompt_server):
     assert row['answer'] == 'ok'
     assert len(prompt_server['requests']) == 2  # one 500, one retried 200
     ops = [c.operation for c in port.commands]
-    assert 'reserve_http_retry' in ops and 'response' in ops
+    assert 'reserve_http_retry' in ops and 'response' not in ops
     # an unknown effect is never made retryable by the injection
     assert ERRORS.DataflowError('UNKNOWN_EFFECT', 'x').retryable is False
     with pytest.raises(ValueError):
@@ -1586,7 +1528,7 @@ def test_m027(prompt_server):
     assert client.journal.journal is recovery.journal
     assert len(prompt_server['requests']) == 2
     ops = [c.operation for c in port.commands]
-    assert 'reserve' in ops and 'reserve_http_retry' in ops and 'response' in ops
+    assert 'reserve' in ops and 'reserve_http_retry' in ops and 'response' not in ops
     # request_policy is not bypassed: a declared gate still governs admission
     assert trace['attempts']
     asyncio.run(actor.aclose())

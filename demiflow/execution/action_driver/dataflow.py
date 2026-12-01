@@ -3462,13 +3462,10 @@ class DataflowExecution:
                 except Exception as exc:
                     cleanup_error = cleanup_error or exc
             self._store.close()
-            from ..storage.gc import collect_published_orphans, defer_run_gc
+            from ..storage.gc import collect_published_orphans
             if self._physical is None and self._state == 'succeeded':
                 # A direct metadata read published no artifacts to collect.
                 pass
-            elif getattr(self._action.context, '_native_prompt_journal', None) is not None:
-                defer_run_gc(self._action.context, self._bounds)
-                self._published_gc = {'removed':0,'bytes':0,'blocked':'Deferred until original native journal closes'}
             else:
                 self._published_gc = collect_published_orphans(self._action, bounds=self._bounds)
         else:

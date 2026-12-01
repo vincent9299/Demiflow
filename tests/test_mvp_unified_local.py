@@ -159,30 +159,10 @@ def test_workbench_unified_chain_kill_recovers_acked_prefix_exactly_once(tmp_pat
 
 
 def test_paid_call_with_unknown_effect_refuses_new_dispatch_after_restart(tmp_path):
-    from demiflow.operator_llm.journal import UncertainPromptCall
-    from demiflow.operator_llm.sqlite_journal import _SQLiteJournalShard
-    from demiflow.execution.journal.prompt import RunPromptJournal
-
-    def bind_gate(run):
-        # Mirrors bind_stages' native_stream_recovery rebind: bind the run-level durable
-        # journal once, then run the production check_recovery gate before any dispatch.
-        path = run.directory / "native-effects.sqlite"
-        journal = getattr(run, "_native_prompt_journal", None)
-        if journal is None:
-            journal = run._native_prompt_journal = _SQLiteJournalShard(
-                path, max_requests=run.limits["max_requests"])
-            RunPromptJournal.check_recovery(journal)
-        return journal
-
-    with pytest.raises(RuntimeError, match="fault after unknown effect"):
-        with RunContext.start(tmp_path / "run", limits=LIMITS) as run:
-            reference = run.ref
-            journal = bind_gate(run)
-            assert journal.reserve({"kind": "mvp-effect", "x": 0})   # unknown: no response
-            raise RuntimeError("fault after unknown effect")
-    with RunContext.resume(reference) as run2:
-        with pytest.raises(UncertainPromptCall, match="automatic regeneration is forbidden"):
-            bind_gate(run2)                          # resume rebind fail-closes; never replayed
+    from driver_operator_test_support import private_history_recovery
+    observed = private_history_recovery(tmp_path, 'unknown')
+    assert observed['refused'] and observed['reused'] is None
+    assert observed['requests_budget'] == 1
 
 
 def test_public_default_runs_in_managed_workers(tmp_path):

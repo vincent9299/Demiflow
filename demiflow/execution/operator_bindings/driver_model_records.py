@@ -50,8 +50,11 @@ class DriverModelRecords:
             elif config.get('private_journal') is not None:
                 self.prompt_nodes[(node.occurrence_id, None)] = config
         delivery = {'take', 'take_all', 'iter_rows', 'iter_batches', 'run'}
-        if self.embedding_nodes and (action_kind not in delivery or managed):
-            raise RecoveryContractError('Private embedding journals require unmanaged delivery-only terminals')
+        if self.embedding_nodes and action_kind not in delivery:
+            raise RecoveryContractError('Native embedding recovery cannot coexist with a private SQLite journal; '
+                                        'explicit private journals require a delivery-only terminal')
+        if self.embedding_nodes and managed:
+            raise RecoveryContractError('Managed execution requires the native embedding journal')
         materialize = action_kind == 'materialize' and all(route is None for _, route in self.prompt_nodes)
         if self.prompt_nodes and (managed or action_kind not in delivery | {'run_stream'} and not materialize):
             raise RecoveryContractError('Private Prompt SQLite requires unmanaged delivery or ordinary current-attempt materialization; managed writes/recovery cannot coexist')

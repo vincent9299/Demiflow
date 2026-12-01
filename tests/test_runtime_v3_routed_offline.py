@@ -90,15 +90,15 @@ def test_routed_offline_same_model_request_uses_each_sealed_store(tmp_path, stor
 
 @pytest.mark.parametrize('injected', [{'route': 'absent'}, {'route': None}, {'path': '/tmp/not-the-sealed-store'}])
 def test_routed_offline_rejects_rpc_store_or_route_override(tmp_path, monkeypatch, injected):
-    from demiflow.execution.journal import dataflow_offline
-    original = dataflow_offline.offline_lookup
+    from demiflow.execution.operator_bindings.driver_model_records import DriverModelRecords
+    original = DriverModelRecords.offline_lookup
     seen = []
     def inject(service, command, record):
         # Adversarial wire options at the real driver boundary; the original
         # store authorization and worker/commit path are still executed.
         seen.append(command.options)
         return original(service, replace(command, options=injected), record)
-    monkeypatch.setattr(dataflow_offline, 'offline_lookup', inject)
+    monkeypatch.setattr(DriverModelRecords, 'offline_lookup', inject)
     with RunContext.start(tmp_path/'run'), _local_execution():
         rows = _pipeline(_routes(tmp_path, 'offline_dir')).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(seen) == 2

@@ -19,10 +19,14 @@ def _no_records(run, count):
 
 
 def _reject_record_store(monkeypatch):
-    from demiflow.execution.journal.prompt import RunPromptJournal
-    def forbidden(*args, **kwargs):
-        raise AssertionError('Default request must not open the optional record store')
-    monkeypatch.setattr(RunPromptJournal, '__init__', forbidden)
+    from pathlib import Path
+    from demiflow.execution.journal.request_history import RequestHistoryShard
+    original = RequestHistoryShard.__init__
+    def forbid_run_records(self, path, *args, **kwargs):
+        if Path(path).name == 'run.sqlite':
+            raise AssertionError('Default request must not open the optional record store')
+        return original(self, path, *args, **kwargs)
+    monkeypatch.setattr(RequestHistoryShard, '__init__', forbid_run_records)
 
 
 @pytest.mark.parametrize('mode', ['thread', 'process'])

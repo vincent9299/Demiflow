@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.embeddings.runtime import EmbeddingActor
 from demiflow.embeddings.model import EmbeddingModel
-from demiflow.execution.operator_bindings.dataflow_model_journal import NativeEmbeddingRecovery
+from driver_operator_test_support import remote_embedding
 
 
 def _actor(**options):
@@ -35,7 +35,7 @@ def test_cancel_drain_timeout_private_journal_formula():
 def test_cancel_drain_timeout_native_is_finite(tmp_path):
     with RunContext.start(tmp_path / 'run', limits={'max_requests': 5}) as run:
         actor = _actor()
-        actor._native_recovery = NativeEmbeddingRecovery(actor, _action(run), 'node')
+        actor._native_recovery = remote_embedding(actor, _action(run), 'node')
         # sqlite_journal is None yet a native journal exists: must not return 0.
         assert actor.options['sqlite_journal'] is None
         assert actor.cancel_drain_timeout_s == 30 + 3 * actor._native_recovery.journal.timeout_s + 1
