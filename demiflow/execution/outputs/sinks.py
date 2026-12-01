@@ -285,7 +285,7 @@ def make_sink_adapter(spec: KernelSpec, *, services: DriverServices) -> Datasink
                                  configuration=pure)
 
 class _DataflowArtifactSink(Datasink):
-    """The default v3 durable terminal sink: confirmed output is a store artifact.
+    """The current durable terminal sink: confirmed v4 output is a store artifact.
 
     Publication state uses the native run-directory receipt marker pattern (a
     deterministic ``commit_id`` file), so inspect can distinguish prepared from
@@ -303,7 +303,8 @@ class _DataflowArtifactSink(Datasink):
         self._root = action.context.directory / "materializations" / "dataflow-sinks" / sink_id
 
     def recovery_identity(self):
-        return {"format": _PUBLICATION_SCHEMA, "sink_id": self._sink_id,
+        from .manifests import PUBLICATION_SCHEMA
+        return {"format": PUBLICATION_SCHEMA, "sink_id": self._sink_id,
                 "configuration": self._configuration}
 
     def with_checkpoint_store(self, store):
@@ -322,11 +323,16 @@ class _DataflowArtifactSink(Datasink):
 
     def _publication_bytes(self, manifest, context):
         from .manifests import COMBINED_SCHEMA, PUBLICATION_SCHEMA, validate_combined_manifest
-        schema = _PUBLICATION_SCHEMA
         if type(manifest) is dict and manifest.get('schema') == COMBINED_SCHEMA:
             validate_combined_manifest(manifest, action_id=context.action_id, sink_id=self._sink_id,
                                        bounds=self._bounds, kind='cumulative')
             schema = PUBLICATION_SCHEMA
+        elif type(manifest) is dict and manifest.get('schema') == _COMBINED_SCHEMA:
+            # Only inspection reconstructs an already recorded v3 digest.
+            # Current prepare rejects this input before creating any artifact.
+            schema = _PUBLICATION_SCHEMA
+        else:
+            raise DataflowError('INVALID_CONTRACT', 'Unknown sink publication manifest')
         return document({"schema": schema, "sink_id": self._sink_id,
                          "commit_id": context.commit_id, "manifest": manifest},
                         self._bounds.max_control_bytes)
@@ -348,34 +354,18 @@ class _DataflowArtifactSink(Datasink):
 
     def prepare(self, blocks, context: WriteContext):
         from .manifests import COMBINED_SCHEMA, PUBLICATION_MEDIA as V4_PUBLICATION_MEDIA
-        if type(blocks) is not dict or blocks.get("schema") not in (_COMBINED_SCHEMA, COMBINED_SCHEMA):
-            raise DataflowError("INVALID_CONTRACT", "Sink prepare requires a combined manifest")
+        if type(blocks) is not dict or blocks.get("schema") != COMBINED_SCHEMA:
+            raise DataflowError("INVALID_CONTRACT", "Current sink prepare requires a v4 combined manifest")
         if blocks.get("sink_id") != self._sink_id:
             raise DataflowError("INVALID_CONTRACT", "Combined manifest sink id differs")
         raw = self._publication_bytes(blocks, context)
-        current = blocks['schema'] == COMBINED_SCHEMA
         pub_ref = self._store.put(iter([raw]), max_bytes=len(raw),
-                                  media_type=V4_PUBLICATION_MEDIA if current else PUBLICATION_MEDIA)
-        witness = self._store.object_signature(pub_ref)
-        from demiflow.execution.storage.gc import validate_material_closure
-        from demiflow.execution.storage.segments import MATERIAL_RECORDS_MEDIA, segment_refs
-
-        def material_roots():
-            if current:
-                # One original root protects cumulative output, delta and all
-                # schema/material dependencies through the typed closure.
-                yield pub_ref
-                return
-            for partition in blocks["partitions"]:
-                data_ref = _artifact_from_json(partition["data_ref"])
-                for ref in segment_refs(self._store, data_ref, self._bounds):
-                    if ref.media_type == MATERIAL_RECORDS_MEDIA:
-                        yield ref
-                    elif not self._leaf_present(ref, witness):
-                        raise DataflowError('UNKNOWN_EFFECT', 'Cannot pin an absent artifact')
-
-        validate_material_closure(self._action.context, self._bounds, material_roots())
-        self._store.retain(pub_ref, owner=context.commit_id)
+                                  media_type=V4_PUBLICATION_MEDIA)
+        # The original driver store transfers this exact typed membership to
+        # the commit owner. A root pin alone cannot prove complete adoption.
+        reply = self._store.retain_closure(pub_ref, owner=context.commit_id)
+        if reply.present is not True or reply.charged_bytes != 0:
+            raise DataflowError('UNKNOWN_EFFECT', 'Publication material closure is not fully held')
         prepared = {"ref": _artifact_json(pub_ref), "sink_id": self._sink_id,
                 "rows": blocks["total_rows"], "bytes": blocks["total_bytes"],
                 "manifest": blocks}
@@ -436,11 +426,9 @@ class _DataflowArtifactSink(Datasink):
         if self.inspect(prepared, context) is not None:
             return  # never undo committed data
         pub_ref = _artifact_from_json(prepared["ref"])
-        self._store.release(pub_ref, owner=context.commit_id)
-        for partition in prepared.get("manifest", {}).get("partitions", ()):
-            from demiflow.execution.storage.segments import tree_refs
-            for ref in tree_refs(self._store, _artifact_from_json(partition["data_ref"]), self._bounds):
-                self._store.release(ref, owner=context.commit_id)
+        reply = self._store.release_closure(pub_ref, owner=context.commit_id)
+        if reply.present is not None or reply.charged_bytes != 0:
+            raise DataflowError('UNKNOWN_EFFECT', 'Publication material release is not confirmed')
 
 def _partition_id(spec: KernelSpec, services: RuntimeServices) -> str:
     lease = services.assignment.lease
@@ -1007,6 +995,11 @@ class NativeTerminalSink(_DataflowArtifactSink):
 
     def abort(self, prepared, context):
         if prepared['native'] is not None:
+            # Native publication may precede the artifact marker. Preserve its
+            # original material even when the composite receipt is unfinished.
+            # A failed or unavailable lookup remains unknown and also retains it.
+            if self.native.inspect(prepared['native'], context) is not None:
+                return
             self.native.abort(prepared['native'], context)
         super().abort(prepared, context)
 
