@@ -119,8 +119,8 @@ def prepare(root, entry, *, parameters, limits, metadata, explicit_limits=None, 
     outputs = {}
     for index, output in enumerate(report['native_contract']['outputs']):
         uri = ws.no_symlinks(Path(output['uri']))
-        if uri.exists():
-            raise ForgeError('Create target already exists: ' + str(uri))
+        from demiflow.execution.host.inspection import prepare_write_target
+        grant = prepare_write_target(output)
         # Every output uses its actual compiled target, never guessed argument
         # names or rewritten business parameters. History stores that exact URI.
         name = output.get('stage', 'result')
@@ -138,9 +138,8 @@ def prepare(root, entry, *, parameters, limits, metadata, explicit_limits=None, 
                          'relative_uri': uri.name, 'location_id': 'native_' + str(index),
                          'location_root': str(uri.parent),
                          'allocation_root': str(uri if uri.parent.exists() else uri.parent)}
-        if 'stage' in output:
-            outputs[name]['publication'] = 'native_stage_v3'
-        report['binding']['targets'][str(uri)] = dict(mode='create', expected_version=None)
+        outputs[name]['publication'] = 'graph_write_v1'
+        report['binding']['targets'][str(uri)] = grant
     if metadata.keys() - outputs.keys():
         raise ForgeError('Unknown native output metadata')
     if sum(o.get('max_index_bytes', 0) for o in outputs.values()) > limits['max_scratch_bytes']:

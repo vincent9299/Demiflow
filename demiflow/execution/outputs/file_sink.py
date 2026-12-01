@@ -42,6 +42,24 @@ def _digest(path):
     return result.hexdigest()
 
 
+def inspect_prepared_file(target, prepared, context):
+    """Read a published inode with its original proof, without creating a sink."""
+    target = FileWriteTarget.from_arguments(target)
+    path = Path(target.path)
+    if prepared['target'] != str(path) or any(p.is_symlink() for p in (path, *path.parents)):
+        raise RecoveryContractError('File publication target differs')
+    info = _info(path)
+    if info is not None and (info['device'], info['inode']) == (prepared['device'], prepared['inode']):
+        if info['bytes'] != prepared['bytes'] or _digest(path) != prepared['sha256']:
+            raise UnresolvedCommit('Published file changed after this commit')
+        return {'commit_id': context.commit_id, 'sink_id': 'file', 'status': 'committed',
+                'data': dict(path=str(path), format=target.format, rows=prepared['rows'],
+                             bytes=prepared['bytes'], sha256=prepared['sha256'])}
+    if info == prepared['baseline']:
+        return None
+    raise UnresolvedCommit('File output has an unknown or concurrent publication')
+
+
 class _BudgetFile:
     """Reserve the exact next encoded extent before the native writer writes."""
     def __init__(self, stream, run, path):

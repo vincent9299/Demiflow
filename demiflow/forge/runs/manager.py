@@ -760,6 +760,13 @@ def _describe(run_id, value):
         if status == 'unknown' and state['status'] in ACTIVE and not facts['failed']:
             status = 'writing'
         result = facts['result']
+        if spec.get('publication') == 'graph_write_v1' and (result is None
+                or facts['retained_from_attempt'] is not None and state['status'] in ACTIVE):
+            verified = _verified_output(directory(m['root'], run_id), m, spec,
+                attempt=state.get('attempt'), deadline=operation_budget.current_deadline())
+            if verified is not None:
+                result = _graph_result(spec, verified)
+                status = 'committed'
         outputs.append(dict(name=name, **spec, status=status,
             receipt=facts.get('receipt'), commit=facts.get('commit'),
             retained_from_attempt=facts['retained_from_attempt'], result=result,
@@ -1148,6 +1155,11 @@ def _output_metadata(uri, version):
 def _verified_output(target, manifest, output, *, attempt, recover=False,
                      require_current_head=False, deadline=None):
     from demiflow.execution.host.inspection import verify_write_receipt, verify_published_output
+    if output.get('publication') == 'graph_write_v1':
+        from demiflow.execution.host.inspection import verify_graph_write_output
+        return verify_graph_write_output(target, output, report_digest=manifest['report_digest'],
+            attempt=attempt, recover=recover, require_current_head=require_current_head,
+            deadline=deadline, metadata_reader=_output_metadata)
     options = dict(expected_uri=output['uri'], attempt=attempt, recover=recover,
                    require_current_head=require_current_head, deadline=deadline,
                    metadata_reader=_output_metadata)
@@ -1171,6 +1183,14 @@ def validate_output_targets(value, *, deadline=None):
     for output in details['outputs']:
         operation_budget.check(deadline)
         ws.no_symlinks(Path(output['uri']))
+        if output.get('publication') == 'graph_write_v1':
+            from demiflow.execution.host.inspection import admit_graph_write_target, prepare_write_target
+            if not admit_graph_write_target(target, output, report_digest=manifest['report_digest'],
+                    attempt=value['state'].get('attempt'), deadline=deadline, metadata_reader=_output_metadata):
+                grant = _report(target, manifest)['binding']['targets'][output['uri']]
+                if prepare_write_target(grant['output']) != grant:
+                    raise ForgeError('Write target changed since host preparation')
+            continue
         if output.get('publication') == 'native_stage_v3':
             from .native_stages import admit_prepared
             owned = admit_prepared(target, RunJournal(target), manifest, output)
@@ -1401,6 +1421,8 @@ def result_table(root, run_id, name, *, attempt=None):
     item = next((o for o in _describe(run_id, value)['outputs'] if o['name'] == name), None)
     if item is None or item['result'] is None:
         raise ForgeError('This output has no verified fixed table reference')
+    if item['result']['ref'].get('format') == 'demiflow.file_result.v1':
+        raise ForgeError('This output is a verified file, not a Lance table')
     from demiflow.lance.refs import DatasetRef
     ref = DatasetRef.from_dict(item['result']['ref'])
     verified = _verified_output(target, value['manifest'], item,
@@ -1433,6 +1455,13 @@ def run_artifacts(root, run_id, *, attempt=None):
     for item in described['outputs']:
         if item.get('status') != 'committed' or item.get('result') is None:
             continue
+        if item['result']['ref'].get('format') == 'demiflow.file_result.v1':
+            verified = _verified_output(target, value['manifest'], item, attempt=selected_attempt,
+                deadline=operation_budget.current_deadline())
+            if verified is None or verified['reference'] != item['result']['ref']:
+                raise ForgeError('File output differs from its verified native publication')
+            outputs[item['name']] = dict(verified['reference'])
+            continue
         _, ref, uri = result_table(root, run_id, item['name'], attempt=selected_attempt)
         outputs[item['name']] = {
             'uri': str(uri),
@@ -1464,6 +1493,17 @@ def run_artifacts(root, run_id, *, attempt=None):
     }
 
 
+def _graph_result(output, verified):
+    if verified['kind'] == 'file':
+        ref = verified['reference']
+    else:
+        from demiflow.lance.refs import DatasetRef
+        ref = DatasetRef(output['dataset_id'], output['relative_uri'], verified['version'],
+            output['schema_name'], output['schema_version'], verified['schema_hash'],
+            verified['row_count'], store_id=output['location_id']).to_dict()
+    return dict(ref=ref, location_id=output['location_id'], write_fact=verified['write_fact'])
+
+
 def register_results(root, run_id, *, recover=False, attempt=None, maintenance_deadline=None):
     from demiflow.lance.refs import DatasetRef
     from demiflow.execution.host.inspection import action_recovery_facts
@@ -1479,6 +1519,15 @@ def register_results(root, run_id, *, recover=False, attempt=None, maintenance_d
     for name, output in value['manifest']['outputs'].items():
         projection = value['output_projections'][output['action_id']]
         evidence = projection['evidence']
+        if output.get('publication') == 'graph_write_v1':
+            try:
+                verified = _verified_output(target, value['manifest'], output,
+                    attempt=selected, recover=recover, deadline=deadline)
+                if verified is not None:
+                    run.action_event(output['action_id'], 'result', _graph_result(output, verified))
+            except Exception as exc:
+                errors.append(name + ': ' + str(exc)[:512])
+            continue
         if projection['result'] and (output.get('mode') != 'checkpoint'
                 and output.get('publication') != 'native_stage_v3' or evidence is not None
                 and projection['result_ref']['lance_version'] == evidence['version']):

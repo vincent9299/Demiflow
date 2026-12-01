@@ -337,7 +337,7 @@ def _supervise(root, run_id, lease, attempt=None, *, run):
     def sample_output():
         nonlocal accounting_valid
         try:
-            return output_watch.poll()
+            return output_watch.poll() if output_watch is not None else 0
         except BaseException:
             accounting_valid = False
             raise
@@ -359,8 +359,10 @@ def _supervise(root, run_id, lease, attempt=None, *, run):
         # A new native output directory may also contain business delivery
         # files (for example image archives). Account the admitted directory,
         # while published table identities remain the exact compiled URIs.
-        output_watch = OutputWatch(list(dict.fromkeys(
-            output.get('allocation_root', output['uri']) for output in manifest['outputs'].values())))
+        output_roots = list(dict.fromkeys(
+            output.get('allocation_root', output['uri']) for output in manifest['outputs'].values()))
+        if output_roots:
+            output_watch = OutputWatch(output_roots)
         env = runs.worker_environment(target, limits, manifest.get('credential_names', []),
                                       native_execution=manifest.get('native_execution'),
                                       training_deployment=manifest.get('training_deployment'),

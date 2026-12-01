@@ -51,7 +51,12 @@ def submission_contract(request, compiled, *, bounds):
                for node in graph.nodes if node.kernel.kind == 'WriteOp']
     if len(outputs) > 32 or len({o['uri'] for o in outputs}) != len(outputs):
         raise DataflowError('INVALID_CONTRACT', 'Managed native outputs must be unique and bounded to 32')
-    object_roots, credentials = set(), set()
+    # A file's atomic publication stages in the original run-owned namespace
+    # on that target filesystem. Seal this root before any worker starts so
+    # host scratch accounting can include the exact owned namespace.
+    object_roots = {str(Path(output['uri']).parent) for output in outputs
+                    if output['target_kind'] == 'file'}
+    credentials = set()
     for node in graph.nodes:
         if node.kernel.kind not in {'prompt', 'agent', 'embedding'}:
             continue

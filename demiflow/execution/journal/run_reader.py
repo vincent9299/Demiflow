@@ -621,11 +621,11 @@ class RunReader:
             candidates.setdefault(event['attempt'], {})[event['kind']] = event['value']
         current = candidates.get(selected_attempt, {})
         selected, retained = current, None
-        if not any(k in current for k in ('receipt', 'recovered', 'stage_commit', 'stage_recovered')):
+        if not any(k in current for k in ('receipt', 'recovered', 'stage_commit', 'stage_recovered')) and not (current.get('result') or {}).get('write_fact'):
             for a in sorted(candidates, reverse=True):
                 old = candidates[a]
                 receipt = old.get('recovered') or old.get('receipt')
-                if a < selected_attempt and (old.get('stage_recovered') or old.get('stage_commit') or receipt and receipt.get('status') == 'committed'):
+                if a < selected_attempt and (old.get('stage_recovered') or old.get('stage_commit') or receipt and receipt.get('status') == 'committed' or (old.get('result') or {}).get('write_fact')):
                     selected, retained = old, a
                     break
         return current, selected, retained
@@ -665,6 +665,22 @@ class RunReader:
         result = selected.get('recovered_result') or selected.get('result')
         if result is not None and (type(result) is not dict or type(result.get('ref')) is not dict):
             raise RunReadError('Invalid recorded result reference')
+        if result is not None and result.get('write_fact') is not None:
+            pointer = result['write_fact']
+            if (type(pointer) is not dict or set(pointer) != {'parent_action_id', 'occurrence_id', 'scope_id', 'commit_id', 'ordinal'}
+                    or pointer['occurrence_id'] != action_id):
+                raise RunReadError('Invalid original graph-write result pointer')
+            fact = _ReadonlyJournal._commit(self.db, pointer['commit_id'])
+            row = self.db.execute('SELECT parent_action_id,substr(CAST(declaration AS BLOB),1,65537) '
+                'FROM runtime_commit_scopes WHERE scope_id=?', (pointer['scope_id'],)).fetchone()
+            if row is None or row[0] != pointer['parent_action_id'] or len(row[1]) > 65536:
+                raise RunReadError('Graph-write result differs from its original parent')
+            scope = _bounded_object(row[1])
+            if (fact is None or fact['status'] != 'acked' or fact['action_id'] != pointer['scope_id']
+                    or scope is None or scope.get('schema') != 'demiflow.write.v1'
+                    or scope.get('node_id') != action_id or scope['request']['ordinal'] != pointer['ordinal']):
+                raise RunReadError('Graph-write result has no matching original ACK')
+            evidence = dict(kind='graph_write', attempt=retained or selected_attempt, **pointer)
         current_state = self.document('execution_state', _STATE_BYTES) or {}
         value = dict(action_id=action_id, attempt=selected_attempt, current_attempt=current_attempt,
                      revision=current_state.get('revision', 0), action_sequence=self.action_sequence(selected_attempt),

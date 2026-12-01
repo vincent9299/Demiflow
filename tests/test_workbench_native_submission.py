@@ -10,20 +10,41 @@ from demiflow.workbench.projects import workspace as ws
 from demiflow.forge.runs import manager as runs
 
 from demiflow.workbench import project_operations as project_ops
-from test_forge_runs import base, root, execute
+from test_forge_runs import execute as _execute
 from test_forge_resume import stopped
 from test_forge_runs import wait
+
+
+def execute(root, value):
+    result = _execute(root, value)
+    if result['status'] != 'succeeded':
+        pytest.fail(json.dumps(result['state'], ensure_ascii=False, indent=2) + '\n' +
+                    runs.logs(root, value['run_id'])['text'])
+    return result
+
+
+@pytest.fixture
+def root(tmp_path, monkeypatch):
+    # Exercise native admission independently of the retired terminal-write demo.
+    from demiflow.forge.project import initialize_project
+    monkeypatch.setenv('DEMIFLOW_FORGE_DOMAIN', str(tmp_path / 'runtime-domain'))
+    root = tmp_path / 'workspace'
+    initialize_project(root, name='native-write-contract')
+    for name in ('flows', 'operators', 'tables', 'data'):
+        (root / name).mkdir()
+    return root
 
 
 def native_flow(root, imports='', value='1', transform='', *, limits=None, python=None):
     (root / 'flows/native.py').write_text('''from demiflow import data
 import pyarrow as pa
+from demiflow.lance.model import LanceWriteSpec
 ''' + imports + f'''
 def run(*, target, stage):
     schema = pa.schema([('x', pa.int64())])
-    return data.from_items([{{'x': {value}}}, {{'x': 2}}]){transform}.save_lance(stage, schema=schema,
-        key='x', stage='rows', mode='append', max_rows=2, max_index_bytes=8388608
-    ).write_lance(target, schema=schema, mode='create', return_receipt=True)
+    return data.from_items([{{'x': {value}}}, {{'x': 2}}]){transform}.write(
+        LanceWriteSpec(stage, schema=schema, mode='create'), mode='create', commit_scope='batch'
+    ).write(LanceWriteSpec(target, schema=schema, mode='create'), mode='create').run()
 ''')
     arguments = dict(target=str(root / 'native-output.lance'), stage=str(root / 'native-stage.lance'))
     (root / 'flows/native.json').write_text(json.dumps(dict(format='demiflow_forge_flow_parameters_v1', arguments=arguments)))
@@ -182,21 +203,23 @@ def test_native_stop_resume_keeps_original_run_and_stage_receipts(root, tmp_path
         extra = '    from native_dep_recovery.nested.settings import STEP\n    return {"x": row["x"] + STEP}\n'
     (root / 'flows/native_stop.py').write_text('''from demiflow import data
 import pyarrow as pa
+from demiflow.lance.model import LanceWriteSpec
 import time
 def slow(row):
     time.sleep(2)
 ''' + (extra or '    return row\n') + '''def run(*, directory):
     schema = pa.schema([('x', pa.int64())])
     rows = data.from_items([{'x': i} for i in range(8)])
-    rows = rows.save_lance(directory+'/stage.lance', schema=schema, key='x', stage='rows',
-        mode='append', max_rows=8, max_batch=1, max_index_bytes=8388608)
-    return rows.map(slow).write_lance(directory+'/final.lance', schema=schema, mode='create', return_receipt=True)
+    rows = rows.write(LanceWriteSpec(directory+'/stage.lance', schema=schema, mode='create'),
+        mode='create', commit_scope='batch')
+    return rows.map(slow).write(LanceWriteSpec(directory+'/final.lance', schema=schema, mode='create'),
+        mode='create').run()
 ''')
     params = dict(format='demiflow_forge_flow_parameters_v1', arguments={'directory': str(root / 'stop-output')})
     (root / 'flows/native_stop.json').write_text(json.dumps(params))
     declare_existing_flow(root, 'flows/native_stop.py:run', params='flows/native_stop.json')
     prepared = runs.prepare(root, 'flows/native_stop.py:run', params='flows/native_stop.json',
-                            limits={'cancel_grace_s': 1, 'timeout_s': 180}, python=prepare_python)
+                            limits={'cancel_grace_s': 1, 'timeout_s': 180, 'batch_rows': 1}, python=prepare_python)
     identity = prepared['run_id']
     runs.start(root, identity, expected=prepared['digest'], expected_attempt=1)
     try:
@@ -222,7 +245,7 @@ def slow(row):
             path.write_text('STEP = 100\n')
         runs.resume(root, identity, expected=prepared['digest'], expected_attempt=1)
         after = wait(root, identity)
-        assert after['status'] == 'succeeded', (after, runs.logs(root, identity))
+        assert after['status'] == 'succeeded', json.dumps(after['state'], indent=2) + '\n' + runs.logs(root, identity)['text']
         assert after['attempt'] == 2 and runs.list_runs(root)['total'] == 1
         assert runs.show(root, identity, attempt=1) == before
         assert all(o['result']['ref']['row_count'] == 8 for o in after['outputs'])
@@ -302,11 +325,12 @@ def test_project_dependency_preview_and_native_run_use_the_locked_package(root, 
     selector = f"run:{outcome['run_id']}:{upstream['name']}:1"
     (root / 'flows/continued.py').write_text('''from demiflow import data
 import pyarrow as pa
+from demiflow.lance.model import LanceWriteSpec
 
 def run(*, source, target):
     schema = pa.schema([('x', pa.int64())])
-    return data.read_lance(source['uri'], version=source['version']).write_lance(
-        target, schema=schema, mode='create', return_receipt=True)
+    return data.read_lance(source['uri'], version=source['version']).write(
+        LanceWriteSpec(target, schema=schema, mode='create'), mode='create').run()
 ''')
     params = 'flows/continued.json'
     (root / params).write_text(json.dumps(dict(format='demiflow_forge_flow_parameters_v1', arguments={
@@ -356,3 +380,63 @@ def test_project_dependency_bootstrap_reaches_real_local_stage_process(tmp_path,
     finally:
         for name in modules:
             sys.modules.pop(name, None)
+
+
+def prepare_native_program(root, code, arguments):
+    (root / 'flows/target.py').write_text(code)
+    (root / 'flows/target.json').write_text(json.dumps(dict(
+        format='demiflow_forge_flow_parameters_v1', arguments=arguments)))
+    declare_existing_flow(root, 'flows/target.py:run', params='flows/target.json')
+    return runs.prepare(root, 'flows/target.py:run', params='flows/target.json')
+
+
+def test_native_file_is_verified_as_a_file_and_no_output_run_is_valid(root):
+    prepared = prepare_native_program(root, """from demiflow import data
+
+def run(*, target):
+    return data.range(3).write(data.FileWriteTarget('json', target), mode='create').run()
+""", {'target': str(root / 'rows.jsonl')})
+    result = execute(root, prepared)
+    assert result['status'] == 'succeeded', (result, runs.logs(root, result['run_id']))
+    output, = result['outputs']
+    assert output['result']['ref']['format'] == 'demiflow.file_result.v1'
+    assert output['result']['ref']['rows'] == 3
+    assert runs.run_artifacts(root, result['run_id'])['outputs'][output['name']]['sha256']
+    with pytest.raises(ValueError, match='not a Lance table'):
+        runs.result_table(root, result['run_id'], output['name'])
+    stopped(root, result['run_id'])
+    prepared = prepare_native_program(root, """from demiflow import data
+
+def run():
+    return data.range(3).run()
+""", {})
+    result = execute(root, prepared)
+    assert result['status'] == 'succeeded' and result['outputs'] == []
+
+
+@pytest.mark.parametrize('mode,expected', [('append', 3), ('overwrite', 1)])
+def test_native_existing_table_grant_and_total_rows(root, mode, expected):
+    import lance
+    import pyarrow as pa
+    uri = str(root / 'existing.lance')
+    lance.write_dataset(pa.table({'id': [8, 9]}), uri)
+    prepared = prepare_native_program(root, """from demiflow import data
+from demiflow.lance.model import LanceWriteSpec
+
+def run(*, target, mode):
+    return data.range(1).write(LanceWriteSpec(target, mode=mode), mode=mode).run()
+""", {'target': uri, 'mode': mode})
+    result = execute(root, prepared)
+    assert result['status'] == 'succeeded', (result, runs.logs(root, result['run_id']))
+    output, = result['outputs']
+    assert output['result']['ref']['row_count'] == expected
+    assert output['result']['ref']['lance_version'] == 2
+    stopped(root, result['run_id'])
+    target, value = runs._load(root, result['run_id'])
+    raw = (target / 'run.sqlite').read_bytes()
+    verified = runs._verified_output(target, value['manifest'], output, attempt=1)
+    assert verified['row_count'] == expected and (target / 'run.sqlite').read_bytes() == raw
+    wrong = {**output, 'uri': str(root / 'other.lance')}
+    from demiflow.execution.host.inspection import PublicationMismatch
+    with pytest.raises(PublicationMismatch, match='target grant'):
+        runs._verified_output(target, value['manifest'], wrong, attempt=1)

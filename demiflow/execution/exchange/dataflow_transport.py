@@ -444,7 +444,11 @@ class PeerBuffers:
         except BaseException:
             listener.close(); grant.__exit__(None, None, None)
             raise
-        self._directory = tempfile.TemporaryDirectory(prefix='demiflow-peer-')
+        # AF_UNIX names have a small kernel limit. A managed run may supply a
+        # deeply nested TMPDIR for business scratch; only this private socket
+        # rendezvous uses the short OS directory. Payload ownership stays with
+        # the original store and peer buffers. TemporaryDirectory is mode 0700.
+        self._directory = tempfile.TemporaryDirectory(prefix='demiflow-peer-', dir='/tmp')
         self._unix = os.path.join(self._directory.name, 'peer.sock')
         grant = self._new_grant()
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

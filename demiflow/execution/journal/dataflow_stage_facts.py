@@ -159,7 +159,8 @@ def iter_graph_write_facts(journal, action_id, occurrences, *, bounds):
     with journal._connection() as db:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_commit_scopes'").fetchone():
             return
-        db.execute('BEGIN')
+        if not db.in_transaction:
+            db.execute('BEGIN')
         for occurrence, scope_kind in occurrences.items():
             previous = None
             work = partition = None

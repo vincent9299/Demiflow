@@ -62,7 +62,9 @@ def prepare_write_target(output):
 def bind_write_grants(action, outputs, targets):
     """Keep prepared host grants in the original action's source-binding ledger."""
     if targets is None:
-        targets = {output['uri']: prepare_write_target(output) for output in outputs}
+        prior = action.context.journal.source_binding(action.action_id + '-write-target-grants')
+        targets = ({grant['output']['uri']: grant for grant in prior.values()} if prior is not None
+                   else {output['uri']: prepare_write_target(output) for output in outputs})
     if set(targets) != {output['uri'] for output in outputs}:
         raise DataflowError('FENCED', 'Host target grants differ from the sealed write occurrences')
     grants = {}
@@ -84,3 +86,66 @@ def check_write_grant(run, action_id, occurrence, binding, *, kind):
     baseline = binding['baseline'] if kind == 'file' else binding['base_version']
     if grant is None or baseline != grant['baseline']:
         raise DataflowError('SOURCE_CHANGED', 'Write target changed since host preparation')
+
+
+def inspect_write_fact(action, output, entry, fact):
+    """Inspect only the original prepared adapter; never prepare or commit."""
+    from demiflow.execution.checkpoint.commit import commit_write_context
+    from demiflow.execution.contracts.errors import PublicationMismatch
+    declaration = entry['declaration']
+    if (declaration['node_id'] != output['occurrence_id']
+            or declaration['request']['scope'] != output['commit_scope']):
+        raise PublicationMismatch('Write scope differs from the target occurrence')
+    context = commit_write_context(action, fact['commit_id'])
+    prepared = fact['prepared']['sinks']
+    if output['commit_scope'] == 'batch':
+        from .lance_sink import _BatchSink
+        return _BatchSink(action, declaration).inspect(prepared[output['occurrence_id']], context)
+    if declaration['target'] != output['target'] or declaration['options']['mode'] != output['mode']:
+        raise PublicationMismatch('Whole write differs from its sealed target')
+    if output['target_kind'] == 'file':
+        from .file_sink import inspect_prepared_file
+        return inspect_prepared_file(output['target'], prepared['file'], context)
+    from .lance_sink import LanceSink, spec_from_identity
+    return LanceSink(action, spec_from_identity(declaration['target'])).inspect(prepared['lance'], context)
+
+
+def verify_write_fact(action, output, entry, fact, *, require_current_head, deadline, metadata_reader, check_deadline):
+    """Verify a fixed original receipt against native target evidence."""
+    from demiflow.execution.contracts.errors import PublicationMismatch
+    from .lance_sink import _validate_metadata
+    from demiflow.lance.preview import snapshot_metadata
+    from demiflow.lance.model import LanceWriteReceipt
+    from demiflow.lance.storage import inspect_lance
+    check_deadline(deadline)
+    receipt = entry['receipt']
+    if (receipt is None or receipt['status'] != 'committed'
+            or receipt['commit_id'] != fact['commit_id']):
+        raise PublicationMismatch('Graph write has no original committed receipt')
+    original = inspect_write_fact(action, output, entry, fact)
+    if original != receipt:
+        raise PublicationMismatch('Graph write receipt differs from original prepared evidence')
+    if output['target_kind'] == 'file':
+        data = receipt['data']
+        return dict(kind='file', uri=data['path'], row_count=data['rows'],
+                    reference=dict(format='demiflow.file_result.v1', file_format=data['format'],
+                                   **{k: v for k, v in data.items() if k != 'format'}))
+    native = receipt['data'].get('native') if output['commit_scope'] == 'batch' else receipt
+    reference = receipt['data'].get('reference') if output['commit_scope'] == 'batch' else None
+    parsed = LanceWriteReceipt.from_dict(native['data']) if native is not None else None
+    uri = parsed.uri if parsed is not None else reference['uri']
+    version = parsed.committed_version if parsed is not None else reference['version']
+    if uri != output['uri']:
+        raise PublicationMismatch('Graph write receipt changed its original target')
+    actual = (metadata_reader or snapshot_metadata)(uri, version)
+    _validate_metadata(actual, version)
+    if parsed is not None and actual['schema_hash'] != parsed.schema_hash:
+        raise PublicationMismatch('Graph write schema differs from the original receipt')
+    # input_rows/written_rows are this invocation's contribution, not the total
+    # size of an appended/merged table. Its fixed-version metadata owns that size.
+    if require_current_head and inspect_lance(uri).resolved_version != version:
+        raise PublicationMismatch('Output head differs from its original owned version')
+    check_deadline(deadline)
+    return dict(kind='lance', uri=uri, version=version, schema_hash=actual['schema_hash'],
+                schema_identity=actual['schema_identity'], row_count=actual['row_count'],
+                reference=dict(uri=uri, version=version))
