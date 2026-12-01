@@ -54,10 +54,23 @@ class StorageUnavailable(ForgeError):
     """Control persistence failed, distinct from request/identity rejection."""
 
 
+def _live_only(kind, data):
+    """Thinking and summary text and review progress only animate a running turn.
+
+    Replays of a finished turn show a block's message.completed instead of its
+    deltas, and no review progress. Native DeepSeek and Codex store every block
+    whole in its message.completed; ACP thought chunks have none, so their text
+    dropped at the reserve is missing from the replay.
+    """
+    return kind == 'review.progress' or (
+        kind == 'message.delta' and type(data) is dict and data.get('channel') in ('process', 'summary'))
+
+
 class Store:
     def __init__(self, root, limits, *, initialize=False):
         self.root, self.limits = Path(root), limits
         self.path = self.root / 'chat.sqlite3'
+        self._truncated = set()  # turns whose live-only events reached the reserve
         if initialize:
             self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
             if self.root.is_symlink() or self.root.stat().st_mode & 0o077:
@@ -890,6 +903,13 @@ class Store:
         seq = db.execute('SELECT sequence FROM sessions WHERE id=?', (sid,)).fetchone()[0] + 1
         value = dict(session_id=sid, turn_id=tid, sequence=seq, provider_epoch=epoch, type=kind, observed_at=time.time(), data=data)
         raw = wire(value, self.limits.event_bytes)
+        if not control and _live_only(kind, data) and self._reserved(turn, len(raw)):
+            # Dropped, never a failed turn: one marker records where the live stream stopped.
+            if tid not in self._truncated and turn['events'] < self.limits.events_per_turn + 32:
+                self._truncated.add(tid)
+                self._event(db, sid, tid, epoch, 'stream.truncated',
+                            dict(reason='turn_event_reserve', events=turn['events'], bytes=turn['bytes']), control=True)
+            return None
         if not control and (turn['bytes'] + len(raw) > self.limits.output_bytes or turn['events'] >= self.limits.events_per_turn):
             reject('Turn event budget exceeded', 'resource_limit')
         if control and (len(raw) > 16384 or turn['events'] >= self.limits.events_per_turn + 32):
@@ -898,6 +918,11 @@ class Store:
         db.execute('UPDATE sessions SET sequence=?,bytes=bytes+? WHERE id=?', (seq, len(raw), sid))
         db.execute('UPDATE turns SET bytes=bytes+?,events=events+1 WHERE id=?', (len(raw), tid))
         return value
+
+    def _reserved(self, turn, size):
+        """The last tenth of a turn's event and byte budget is kept for events that are kept."""
+        events, output = self.limits.events_per_turn, self.limits.output_bytes
+        return turn['events'] >= events - events // 10 or turn['bytes'] + size > output - output // 10
 
     def event(self, tid, kind, data, *, control=False):
         with self.connect(write=True) as db:

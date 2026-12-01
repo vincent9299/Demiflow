@@ -127,6 +127,16 @@ for line in sys.stdin:
             event('item/completed',dict(threadId=thread,turnId=turn,item=dict(id='answer',type='agentMessage',text=answer)))
             event('turn/completed',dict(threadId=thread,turn=dict(id=turn,status='completed')))
             continue
+        if message.startswith('thinking flood'):
+            # Two interleaved summary parts: no two consecutive deltas belong to one block.
+            parts = {0: '', 1: ''}
+            for index in range(300):
+                for part, letter in ((0, 'a'), (1, 'b')):
+                    parts[part] += f'{letter}{index};'
+                    event('item/reasoning/summaryTextDelta', dict(threadId=thread, turnId=turn, itemId='reason',
+                                                                  summaryIndex=part, delta=f'{letter}{index};'))
+            event('item/completed', dict(threadId=thread, turnId=turn,
+                                         item=dict(id='reason', type='reasoning', summary=[parts[0], parts[1]])))
         if message.startswith('flood'):
             for _ in range(100): event('item/agentMessage/delta',{'threadId':thread,'turnId':turn,'itemId':'answer','delta':'x'*16000})
         event('item/agentMessage/delta',{'threadId':thread,'turnId':turn,'itemId':'answer','delta':'fixture answer <script>unsafe</script>'})

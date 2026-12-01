@@ -44,6 +44,7 @@ from demiflow.forge.wire import digest, wire
 from demiflow.workbench.conversations.existing_http import ExistingHTTP, FORMAT as EXISTING_HTTP_FORMAT
 from demiflow.workbench.conversations.policy import Deployment, POLICY_BYTES, turn_deadline
 from demiflow.workbench.conversations.store import StorageUnavailable, Store, finished
+from demiflow.workbench.conversations.turn_events import TurnEvents
 from demiflow.workbench.conversations.warm_pool import (
     WARM_SANDBOX_SECONDS,
     WarmEntry,
@@ -914,55 +915,9 @@ class Service:
         if delivery_review is not None:
             bridge_handlers['forge/review'] = delivery_review.request
 
-        pending_events: list[tuple[str, dict[str, Any], bool]] = []
-        pending_bytes = 0
-        last_flush = time.monotonic()
-
-        def flush_events() -> None:
-            nonlocal pending_bytes, last_flush
-            if not pending_events:
-                return
-            batch = list(pending_events)
-            pending_events.clear()
-            pending_bytes = 0
-            last_flush = time.monotonic()
-            self.store.events_batch(tid, batch)
-            self.notify()
-
-        def emit_event(kind: str, data: dict[str, Any]) -> None:
-            nonlocal pending_bytes
-            if kind in {'message.delta', 'message.completed', 'output.delta'}:
-                content = data.get('text', '')
-                encoded_len = len(content.encode())
-                if encoded_len > 32768:
-                    if kind == 'message.completed':
-                        pending_events.append(('message.completed', dict(data, text='', paged=True), False))
-                        kind = 'output.delta'
-                    for offset in range(0, len(content), 8000):
-                        part = content[offset:offset + 8000]
-                        pending_events.append((kind, dict(data, text=part), False))
-                        pending_bytes += len(part.encode())
-                    flush_events()
-                    return
-                if kind in {'message.delta', 'output.delta'} and pending_events:
-                    prev_kind, prev_data, _ = pending_events[-1]
-                    if prev_kind == kind and {k: v for k, v in prev_data.items() if k != 'text'} == {k: v for k, v in data.items() if k != 'text'}:
-                        prev_text = prev_data.get('text', '')
-                        if len(prev_text.encode()) + encoded_len <= 16384:
-                            pending_events[-1] = (prev_kind, dict(prev_data, text=prev_text + content), False)
-                            pending_bytes += encoded_len
-                            if pending_bytes >= 4096 or time.monotonic() - last_flush >= 0.016:
-                                flush_events()
-                            return
-                pending_events.append((kind, data, False))
-                pending_bytes += encoded_len
-                if kind == 'message.completed' or pending_bytes >= 4096 or time.monotonic() - last_flush >= 0.016:
-                    flush_events()
-                return
-            pending_events.append((kind, data, False))
-            pending_bytes += 256
-            if kind != 'usage.observed' or len(pending_events) >= 16 or time.monotonic() - last_flush >= 0.016:
-                flush_events()
+        events = TurnEvents(self.store, tid, self.notify)
+        flush_events = events.flush
+        emit_event = events.emit
 
         def check_cancel_and_budgets() -> None:
             nonlocal last_sample
@@ -994,6 +949,7 @@ class Service:
                 if used > limits.provider_bytes:
                     reject('Provider private directory exceeded sampled budget', 'resource_limit')
             self._deliver_pending_steers(ctrl)
+            events.due()
 
         warm_entry: WarmEntry | None = None
         managed_session: ManagedSession | None = None
@@ -1258,10 +1214,7 @@ class Service:
                 if selection_override is None and forge_opts.get('purpose') == 'review':
                     selection_override = {}
 
-                def _on_progress(progress_payload: dict[str, Any]) -> None:
-                    flush_events()
-                    self.store.event(tid, 'review.progress', progress_payload)
-                    self.notify()
+                _on_progress = events.progress
 
                 review_agent = next((n for n in policy.providers if n != session_row['provider']), session_row['provider'])
                 # The review runs inside this turn's unit: the turn is released only after it stopped.

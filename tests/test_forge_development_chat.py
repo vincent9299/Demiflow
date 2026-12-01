@@ -243,6 +243,27 @@ def test_flood_and_connection_loss_leave_truthful_results(tmp_path):
         service.close()
 
 
+def test_thinking_beyond_the_turn_event_budget_completes_with_whole_blocks(tmp_path):
+    root, path, _ = configuration(tmp_path)
+    service = Service(path)
+    try:
+        sid = service.create('wfixture', root, 'c', 'codex')['id']
+        tid = service.start('wfixture', root, sid, 's', 0, 'thinking flood')['id']
+        result = wait_turn(service, tid)
+        assert result['state'] == 'completed', result
+        with service.store.connect() as db:
+            events = [json.loads(body) for (body,) in db.execute(
+                'SELECT body FROM events WHERE turn=? ORDER BY sequence', (tid,))]
+        kinds = [event['type'] for event in events]
+        assert kinds.count('stream.truncated') == 1 and result['events'] == len(events) <= 100 + 32
+        completed = {event['data']['item_id']: event['data']['text'] for event in events if event['type'] == 'message.completed'}
+        assert completed['reason:summary:0'] == ''.join(f'a{index};' for index in range(300))
+        assert completed['reason:summary:1'] == ''.join(f'b{index};' for index in range(300))
+        assert completed['answer'] == 'fixture answer <script>unsafe</script>'
+    finally:
+        service.close()
+
+
 def test_json_depth_duplicate_and_capacity(tmp_path):
     for raw in [b'{"x":1,"x":2}', b'{"x":' + b'[' * 65 + b'0' + b']' * 65 + b'}']:
         with pytest.raises(ValueError):
