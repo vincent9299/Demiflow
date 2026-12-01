@@ -36,3 +36,30 @@ def test_ordinary_journal_never_acknowledges_an_unexecuted_scheduler_command(kin
     journal._closed = False
     with pytest.raises(DataflowError, match='original scheduler control route'):
         getattr(journal, entry)(SimpleNamespace(kind=kind))
+
+
+@pytest.mark.parametrize('kind', ['execution_demand', 'execution_share_return', 'execution_share_request'])
+def test_settled_scheduler_event_retires_only_after_its_actual_handler(kind):
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
+    event = SimpleNamespace(kind=kind)
+    calls = []
+    execution = SimpleNamespace(_polled_events=deque((event,)),
+        _validate_event=lambda value: None,
+        _handle_execution_control=lambda value: calls.append(('handled', value)),
+        _control_residency=SimpleNamespace(finish_event=lambda value: calls.append(('finished', value))))
+    assert DataflowExecution._settle_polled_controls(execution) is None
+    assert calls == [('handled', event), ('finished', event)]
+
+
+def test_failed_scheduler_handler_keeps_its_original_event_hold():
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
+    event = SimpleNamespace(kind='execution_demand')
+    failure = DataflowError('FENCED', 'original owner changed')
+    def failed(value):
+        raise failure
+    retired = []
+    execution = SimpleNamespace(_polled_events=deque((event,)),
+        _validate_event=lambda value: None, _handle_execution_control=failed,
+        _control_residency=SimpleNamespace(finish_event=retired.append))
+    assert DataflowExecution._settle_polled_controls(execution) is failure
+    assert not retired

@@ -1542,7 +1542,8 @@ class DataflowExecution:
                             continue
                     else:
                         self._handle_event(event)
-                    if self._control_residency is not None and event.kind not in JOURNAL_EVENT_KINDS:
+                    if (self._control_residency is not None
+                        and (event.kind in EXECUTION_SHARE_EVENTS or event.kind not in JOURNAL_EVENT_KINDS)):
                         self._control_residency.finish_event(event)
                 except DataflowError as exc:
                     if event.kind in {'data', 'terminal', 'chunk_ready', 'work_finished', 'work_released'} and exc.code == 'CAPACITY_PENDING' and exc.retryable:
@@ -1643,7 +1644,8 @@ class DataflowExecution:
                       or event.kind == 'ack' and event.payload.get('phase') in ('consumer', 'producer_released')
                       or (event.kind == 'eoi' and event.payload.get('scope') == 'worker')):
                     self._handle_event(event)
-                if self._control_residency is not None and event.kind not in JOURNAL_EVENT_KINDS:
+                if (self._control_residency is not None
+                        and (event.kind in EXECUTION_SHARE_EVENTS or event.kind not in JOURNAL_EVENT_KINDS)):
                     self._control_residency.finish_event(event)
             except Exception as error:
                 if (event.kind == 'work_released' and isinstance(error, DataflowError)
