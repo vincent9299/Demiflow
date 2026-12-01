@@ -110,6 +110,7 @@ def test_completed_retained_walk_drops_identity_workspace_without_cycle_gc():
 import gc, tracemalloc
 from demiflow.execution.contracts.control_memory import owned_control_memory
 values = [str(index) * 20 for index in range(2000)]
+owned_control_memory(values, maximum=1 << 20, unique=True)  # Load the closed platform types first.
 gc.disable()
 tracemalloc.start()
 for _ in range(12):
