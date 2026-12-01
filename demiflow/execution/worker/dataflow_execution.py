@@ -112,6 +112,7 @@ class DataflowWorkerExecutor:
         self._peer = None
         self._transport = None
         self._transport_routes = {}
+        self._transport_inputs = {}
         self._terminal_transport = None
         self._pool_close_failure = None
         self._mailbox = mailbox
@@ -1340,6 +1341,8 @@ class DataflowWorkerExecutor:
             self._last_delivery_acks = runner._settled_delivery_acks
             self._transport_routes = {key: value for key, value in self._transport_routes.items()
                                       if key[:2] != (work_id, assignment_epoch)}
+            self._transport_inputs = {key: value for key, value in self._transport_inputs.items()
+                                      if key[:2] != (work_id, assignment_epoch)}
             self._snapshot_contributions.clear()
             self._pending_cuts.clear()
             self._receipts.clear()
@@ -1550,6 +1553,7 @@ class DataflowWorkerExecutor:
             work, epoch = self._work_binding or (None, None)
             current = (work.work_id, epoch) if work is not None else (None, None)
             additions = {}
+            inputs = {}
             for route in routes:
                 prefix = 'producer' if is_producer else 'receiver'
                 if (route[prefix + '_work_id'], route[prefix + '_assignment_epoch']) != current:
@@ -1563,6 +1567,16 @@ class DataflowWorkerExecutor:
                     raise _dataflow_error('FENCED', 'Transport route exceeds its sealed physical edge')
                 from demiflow.execution.contracts.transport_requirements import validate_transport_pair
                 validate_transport_pair(spec.transport_requirement, producer, receiver, shared_allowed=shared_allowed)
+                if 'producer_partition' in route:
+                    if (route['producer_partition'] not in spec.producer_partitions
+                            or is_producer and route['producer_partition'] != work.partition_id):
+                        raise _dataflow_error('FENCED', 'Transport producer partition differs from its original work')
+                    if is_receiver:
+                        key = (work.work_id, epoch, route['edge_id'], producer.identity)
+                        value = (route, producer, shared_allowed)
+                        if key in self._transport_inputs and self._transport_inputs[key] != value:
+                            raise _dataflow_error('FENCED', 'Transport input changed its original producer')
+                        inputs[key] = value
                 if is_producer:
                     key = (route['producer_work_id'], route['producer_assignment_epoch'],
                            route['edge_id'], route['target_partition'], route['route_epoch'])
@@ -1570,12 +1584,14 @@ class DataflowWorkerExecutor:
                     if key in self._transport_routes and self._transport_routes[key] != value:
                         raise _dataflow_error('FENCED', 'Transport route changed its original receiver')
                     additions[key] = value
-            if len(set(self._transport_routes) | set(additions)) > self._max_pending:
+            if (len(set(self._transport_routes) | set(additions))
+                    + len(set(self._transport_inputs) | set(inputs)) > self._max_pending):
                 raise _dataflow_error('BUDGET_EXCEEDED', 'Transport routes exceed physical control bound')
             self._peer.bind_peer(receiver if is_producer else producer, shared_allowed=shared_allowed)
             if terminal_reader:
                 self._terminal_transport = (receiver, shared_allowed)
             self._transport_routes.update(additions)
+            self._transport_inputs.update(inputs)
 
     def _transport_instance_command(self, command):
         from demiflow.execution.contracts.transport import decode_transport_instance_command

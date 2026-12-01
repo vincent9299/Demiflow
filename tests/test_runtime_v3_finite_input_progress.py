@@ -22,7 +22,8 @@ def reader(services, spec):
         _finished_inputs=set(), _finished=set(), _closed_inputs=set(), _paused=False, _cut=None,
         _park_requested=False, _park_mode=False, _park_finish_pending=False,
         _condition=threading.Condition(), _wake_generation=0,
-        _checkpoint_metadata_bytes=0, _peer=PeerBuffers(bounds=services.bounds, serve=False))
+        _checkpoint_metadata_bytes=0, _checkpoint_window=None,
+        _peer=PeerBuffers(bounds=services.bounds, serve=False))
     runner.e._frame_workspace = FrameWorkspace(services.bounds.max_resident_bytes, lambda _: None)
     runner.input_ready = WorkerGraphRunner.input_ready.__get__(runner)
     runner._edge_eoi = lambda edge, producer: runner._finished_inputs.add((edge, producer))

@@ -239,8 +239,13 @@ class _EndpointBase:
         self.flush_business()
         return self._transport_rpc(command, deadline=deadline)
 
-    def bind_transport(self, producer, receiver, *, shared_allowed, routes=(), deadline_ms):
-        """Install one observed endpoint/pair and return only after actual acceptance."""
+    def bind_transport(self, producer, receiver, *, shared_allowed, routes=(), deadline_ms,
+                       binding_schema=None):
+        """Install one observed pair and wait for actual acceptance.
+
+        binding_schema explicitly selects v2 producer-partition routes; its
+        omission preserves the original closed binding document.
+        """
         from demiflow.execution.contracts.transport import endpoint_document
         from demiflow.execution.contracts.recovery_contract import identity
         from demiflow.execution.contracts.dataflow import thaw_json
@@ -250,6 +255,8 @@ class _EndpointBase:
         body = {'producer': endpoint_document(producer),
                 'receiver': endpoint_document(receiver) if receiver is not None else None,
                 'shared_allowed': shared_allowed, 'routes': [thaw_json(route) for route in routes]}
+        if binding_schema is not None:
+            body['schema'] = binding_schema
         operation = identity(['transport-bind-v1', self._assignment.attempt,
                               self._allocation_id, self._boot_id, body])
         self._transport_command({'kind': 'bind_transport', 'operation_id': operation, **body},

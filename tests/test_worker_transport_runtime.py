@@ -476,7 +476,12 @@ def test_direct_receiver_uses_its_original_context_and_cannot_overlap_business_s
     runner._wake_generation = 0
     observed = []
     runner._receive_delivery = lambda payload, prefetched: observed.append((marker.get(), threading.get_ident()))
-    payload = {'work_id': work.work_id, 'assignment_epoch': 2}
+    runner.partition = 'receiver-partition'
+    runner._finished = set()
+    runner.e._kernels = {}
+    runner.e._graph = SimpleNamespace(edges=(SimpleNamespace(
+        edge_id='c'*64, consumer='consumer', input_port='input'),))
+    payload = {'work_id': work.work_id, 'assignment_epoch': 2, 'edge_id': 'c'*64}
     with runner._step_lock:
         assert runner.try_receive_direct(payload, object()) is False
     assert observed == []

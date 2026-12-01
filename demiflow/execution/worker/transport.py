@@ -79,11 +79,16 @@ class _ConsumerRelease:
         self._lock = threading.Lock()
 
     def admit(self, consumed):
+        self.progress(consumed, admitted=True)
+
+    def progress(self, consumed, *, admitted=False):
+        """Report a real prefix; only complete adoption relinquishes credit."""
         with self._lock:
-            if type(consumed) is not int or not self.consumed <= consumed <= self.rows:
+            if (type(consumed) is not int or not self.consumed <= consumed <= self.rows
+                    or type(admitted) is not bool or self.admitted and not admitted):
                 raise DataflowError('INVALID_CONTRACT', 'Invalid block consumption prefix')
             self.consumed = consumed
-            self.admitted = True
+            self.admitted = admitted
             payload = self._payload()
         self._send(payload)
 
@@ -99,7 +104,7 @@ class _ConsumerRelease:
         return {'phase': 'consumer', 'delivery_id': self.delivery,
                 'producer_partition': self.producer_partition,
                 'consumed_rows': self.consumed, 'admitted': self.admitted,
-                'released': self.released}
+                'released': self.released and self.admitted}
 
     def _send(self, payload):
         manager = self._manager()

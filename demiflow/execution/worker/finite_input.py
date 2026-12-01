@@ -48,14 +48,45 @@ class FiniteInputDrain:
         self._scanned = 0
         self._index_bytes = 0
         self._metadata_bytes = 0
+        self._chunk = None
 
     @property
     def buffered_bytes(self):
+        if self._chunk is not None:
+            return self._chunk.buffered_bytes
         return self._stream.buffered_bytes if self._stream is not None else 0
 
     @property
     def retained_bytes(self):
+        if self._chunk is not None:
+            return self._chunk.retained_bytes
         return self.buffered_bytes + self._index_bytes + self._metadata_bytes
+
+    def adopt_chunk(self, work, *, restored_member=0, restored_position=0):
+        """Register this work's actual roots without a whole finite seal/EOI.
+
+        Adoption is an intent. Original transport admission and physical
+        release occur only when the existing step reader acquires the body.
+        """
+        if self._states:
+            raise DataflowError('FENCED', 'Chunk input cannot replace an original whole finite reader')
+        if self._chunk is not None:
+            if (self._chunk.work != work
+                    or self._chunk.origin != (restored_member, restored_position)):
+                raise DataflowError('FENCED', 'Chunk input changed after original adoption')
+            return
+        from .chunk_input import ChunkInput
+        self._chunk = ChunkInput(self, work, restored_member=restored_member,
+                                 restored_position=restored_position)
+
+    @property
+    def chunk_eof(self):
+        """Only this actual work input ended, never its logical partition."""
+        return self._chunk is not None and self._chunk.eof
+
+    def chunk_snapshot(self):
+        """Expose the original member/row cursor for the same chunk cut."""
+        return None if self._chunk is None else self._chunk.snapshot()
 
     def _retain_index(self, size):
         self._index_bytes = size
@@ -76,6 +107,8 @@ class FiniteInputDrain:
         return edge, spec
 
     def adopt(self, edge_id, seal_ref, *, restored=None):
+        if self._chunk is not None:
+            raise DataflowError('FENCED', 'Whole finite input cannot replace an original chunk reader')
         runner = self.runner
         _, spec = self._edge(edge_id)
         old = self._states.get(edge_id)
@@ -133,6 +166,8 @@ class FiniteInputDrain:
             self.adopt(edge_id, ref, restored=state['positions'])
 
     def snapshot(self):
+        if self._chunk is not None:
+            raise DataflowError('INVALID_CONTRACT', 'Chunk cursor requires its explicitly versioned checkpoint projection')
         return {edge: {'seal_ref': dict(state['seal_ref']), 'positions': dict(state['positions'])}
                 for edge, state in self._states.items()}
 
@@ -196,6 +231,8 @@ class FiniteInputDrain:
         return None
 
     def step(self, *, max_records, deadline_ms):
+        if self._chunk is not None:
+            return self._chunk.step(max_records=max_records, deadline_ms=deadline_ms)
         runner = self.runner
         deadline = time.monotonic() + deadline_ms / 1000
         processed = 0
@@ -293,6 +330,8 @@ class FiniteInputDrain:
                     window.undo_empty(reservation)
 
     def close(self):
+        if self._chunk is not None:
+            self._chunk.close()
         if self._stream is not None:
             self._stream.close()
         self._stream = self._active = None

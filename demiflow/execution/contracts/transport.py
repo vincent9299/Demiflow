@@ -230,6 +230,11 @@ def decode_transport_binding(command):
     """Validate an authenticated bind command; it does not grant that binding."""
     from .dataflow import _ident, _sha256, _json_map, thaw_json
     fields = {'kind', 'operation_id', 'producer', 'receiver', 'shared_allowed', 'routes'}
+    versioned = isinstance(command, Mapping) and 'schema' in command
+    if versioned:
+        fields.add('schema')
+        if command['schema'] != 'demiflow.transport_binding.v2':
+            _fail('unsupported transport binding schema')
     if not isinstance(command, Mapping) or set(command) != fields or command['kind'] != 'bind_transport':
         _fail('bind_transport command has unexpected fields')
     _sha256(command['operation_id'], 'transport binding operation')
@@ -244,6 +249,8 @@ def decode_transport_binding(command):
     routes, seen = [], set()
     route_fields = {'edge_id', 'route_epoch', 'target_partition', 'producer_work_id',
         'producer_assignment_epoch', 'receiver_work_id', 'receiver_assignment_epoch'}
+    if versioned:
+        route_fields.add('producer_partition')
     for route in command['routes']:
         if not isinstance(route, Mapping) or set(route) != route_fields:
             _fail('transport route has unexpected fields')
@@ -253,6 +260,8 @@ def decode_transport_binding(command):
             _integer(route[field], 'transport route.' + field, minimum=1)
         _integer(route['route_epoch'], 'transport route epoch')
         _ident(route['target_partition'], 'transport target partition')
+        if versioned:
+            _ident(route['producer_partition'], 'transport producer partition')
         key = tuple(route[field] for field in ('producer_work_id', 'producer_assignment_epoch',
                     'edge_id', 'target_partition', 'route_epoch'))
         if key in seen:
