@@ -15,7 +15,7 @@ from .manifests import (
     WORK_SCHEMA, COMBINED_SCHEMA, MANIFEST_MEDIA, PUBLICATION_MEDIA,
     validate_work_manifest, validate_combined_manifest, validate_publication, _bounded,
 )
-from .ranges import append_range, range_part, verify_prefix
+from .ranges import append_range, range_part, verify_prefix, verify_range
 
 
 def _fail(message):
@@ -39,7 +39,7 @@ def _successor(previous, current):
 
 
 def combine_prepared_sinks(refs, *, sink_id, store, bounds, expected_work,
-                           confirmed_prefix, drained_outputs=()):
+                           confirmed_prefix, drained_outputs=(), confirmed_work_outputs=None):
     if not isinstance(expected_work, Mapping) or any(type(work) is not PartitionWork
             or key != work.work_id for key, work in expected_work.items()):
         _fail('Output combination requires the original authenticated work mapping')
@@ -49,8 +49,15 @@ def combine_prepared_sinks(refs, *, sink_id, store, bounds, expected_work,
         _fail('Output preparation must be an original ArtifactRef')
     if len(expected_work) > bounds.max_pending_events:
         raise DataflowError('BUDGET_EXCEEDED', 'Output work set exceeds its original pending window')
+    confirmed_work_outputs = {} if confirmed_work_outputs is None else confirmed_work_outputs
+    if (not isinstance(confirmed_work_outputs, Mapping)
+            or len(confirmed_work_outputs) > bounds.max_pending_events
+            or any(key not in expected_work or type(ref) is not ArtifactRef
+                   or ref.media_type != MANIFEST_MEDIA
+                   for key, ref in confirmed_work_outputs.items())):
+        _fail('Confirmed work outputs require the original finite work-to-manifest mapping')
     _bounded([asdict(ref) for ref in refs], bounds)
-    if sum(ref.size_bytes for ref in set(refs)) > bounds.max_control_bytes:
+    if sum(ref.size_bytes for ref in set(refs) | set(confirmed_work_outputs.values())) > bounds.max_control_bytes:
         raise DataflowError('BUDGET_EXCEEDED', 'Current output work manifests exceed their control carrier')
     selected, action_id = {}, None
     drained, domains = [], set()
@@ -105,6 +112,7 @@ def combine_prepared_sinks(refs, *, sink_id, store, bounds, expected_work,
         value = selected[work_id][1]
         format_of(value)
         frontier = _frontier(value)
+        confirmed = None
         entries = value['partitions']
         if all(part['block_partition'] is not None for part in entries):
             entries = sorted(entries, key=lambda part: part['block_partition']['index'])
@@ -126,8 +134,37 @@ def combine_prepared_sinks(refs, *, sink_id, store, bounds, expected_work,
                 parts[pid] = dict(item, frontier=frontier)
                 deltas[pid] = dict(delta, frontier=frontier)
             else:
+                start = 0
                 if old is not None:
-                    if old['frontier']['work_id'] is not None:
+                    if old['frontier'] == frontier:
+                        if confirmed is None:
+                            ref = confirmed_work_outputs.get(work_id)
+                            if ref is None:
+                                _fail('Output chunk is overlapping without its original confirmed work manifest')
+                            # Only 13 supplies this original ACK-qualified root.
+                            # Cumulative rows/delta roots cannot identify the
+                            # beginning of a work that spans several partial ACKs.
+                            confirmed = read_sink_json(store, ref, max_bytes=bounds.max_control_bytes,
+                                                       media_type=MANIFEST_MEDIA)
+                            validate_work_manifest(confirmed, action_id=action_id, sink_id=sink_id,
+                                                   expected_work=expected_work[work_id], bounds=bounds)
+                            format_of(confirmed)
+                        original = next((part for part in confirmed['partitions']
+                                         if part['partition_id'] == pid), None)
+                        if original is None or original['rows'] > old['rows']:
+                            _fail('Confirmed work has no original range in the cumulative tail')
+                        if original['rows'] > item['rows']:
+                            _fail('Confirmed chunk continuation cannot shrink its original prefix')
+                        from demiflow.execution.contracts.record_codec import metadata_bytes
+                        retained = metadata_bytes((previous, selected, confirmed, parts, deltas))
+                        verify_range(old, original, start=old['rows'] - original['rows'],
+                                     store=store, bounds=bounds, schema_ref=value['schema_ref'], retained=retained)
+                        verify_range(item, original, start=0, store=store, bounds=bounds,
+                                     schema_ref=value['schema_ref'], retained=retained)
+                        # An unchanged authenticated snapshot contributes an
+                        # empty delta; completion remains solely a 13 fact.
+                        start = original['rows']
+                    elif old['frontier']['work_id'] is not None:
                         _successor(old['frontier'], frontier)
                     # A compressed prefix carries no made-up last work.
                     # 13 already authenticated its source range and successor.
@@ -142,11 +179,11 @@ def combine_prepared_sinks(refs, *, sink_id, store, bounds, expected_work,
                 # Verify and append current leaves once. The second forest
                 # receives their original data refs, not a new payload copy.
                 start_rows = cumulative.rows
-                append_range(cumulative, item, start=0, end=item['rows'], store=store,
+                append_range(cumulative, item, start=start, end=item['rows'], store=store,
                              bounds=bounds, schema_ref=value['schema_ref'])
-                if cumulative.rows - start_rows != item['rows']:
+                if cumulative.rows - start_rows != item['rows'] - start:
                     _fail('Chunk did not append its actual output range')
-                append_range(delta, item, start=0, end=item['rows'], store=store,
+                append_range(delta, item, start=start, end=item['rows'], store=store,
                              bounds=bounds, schema_ref=value['schema_ref'])
                 parts[pid] = dict(item, frontier=frontier, rows=cumulative.rows, bytes=cumulative.bytes)
                 deltas[pid] = dict(item, frontier=frontier, rows=delta.rows, bytes=delta.bytes)
