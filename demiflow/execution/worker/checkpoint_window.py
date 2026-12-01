@@ -136,10 +136,17 @@ class CheckpointWindow:
         with self._lock:
             return self._active
 
-    def reserve(self, entry):
+    def reserve(self, entry, *, finishing=False):
+        """Admit one original input or its actual final partial-batch invocation.
+
+        A finishing unit bounds output metadata identically. It never advances
+        a source, processed row, finite cursor or EOI fact; those stay with the
+        original caller after the complete invocation has actually returned.
+        """
         with self._lock:
             bound = self.spec.entries.get(entry)
-            if bound is None or bound.input_rows != 1:
+            if (bound is None or bound.input_rows != 1 or type(finishing) is not bool
+                    or finishing and bound.entry[1] is None):
                 raise DataflowError('INVALID_CONTRACT', 'Input lacks its sealed whole invocation proof')
             if self._next - self._confirmed >= self.spec.admission_units:
                 return None

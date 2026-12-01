@@ -165,10 +165,24 @@ def _capture_snapshot(runner, command, *, deadline, captures):
     finite = tuple(finite)
     # These hard bounds are admitted before running any user state hook. The
     # same retained capture is added to ordinary business codec admission.
-    maximum = sum(kernel_image_bound(kernel.spec, bounds=bounds) for kernel in e._kernels.values())
+    image_bounds = {key[0]: kernel_image_bound(kernel.spec, bounds=bounds)
+                    for key, kernel in e._kernels.items()}
+    encoding_workspace = 0
+    if window is not None:
+        from demiflow.execution.worker.checkpoint_budget import (
+            checkpoint_kernel_image_bounds, checkpoint_kernel_capture_workspace)
+        physical = e._physical
+        stage = next(value for value in physical.stages if value.stage_id == work.stage_id)
+        image_bounds = checkpoint_kernel_image_bounds(e._graph, stage, exchanges=physical.exchanges,
+            policy=physical.policy, bounds=bounds)
+        encoding_workspace = checkpoint_kernel_capture_workspace(e._graph, stage,
+            exchanges=physical.exchanges, policy=physical.policy, bounds=bounds)
+    maximum = sum(image_bounds.values()) + encoding_workspace
     maximum += terminal.retained_bytes + sum(value.retained_bytes for _, value in finite)
     runner._frame_call(admit_workspace, maximum, bounds)
     images = {key[0]: kernel.snapshot() for key, kernel in e._kernels.items()}
+    if any(len(image) > image_bounds[occurrence] for occurrence, image in images.items()):
+        raise DataflowError('INVALID_CONTRACT', 'Kernel image exceeds its original passive format proof')
     for reader in e._readers.values():
         # The step lock proves the last source output has already crossed its
         # operator boundary; this acknowledges it without reading or writing.

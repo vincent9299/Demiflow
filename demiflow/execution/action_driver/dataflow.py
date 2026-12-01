@@ -2791,7 +2791,9 @@ class DataflowExecution:
         self._drain_publication()
         # Close reconciles the unpublished cut after its actual saves have
         # stopped. Cancellation alone gives no permission to drop a hold.
-        for endpoint in self._endpoints.values():
+        # K3 Cancel itself closes that endpoint, so it needs the same actual
+        # reader-before-writer order as Drain, including partial batch roots.
+        for endpoint in self._endpoint_drain_order():
             endpoint.cancel(reason, deadline_ms=self._cleanup_grace_ms())
         if pending_error is not None:
             raise pending_error

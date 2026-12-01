@@ -104,3 +104,26 @@ def test_passive_metadata_template_never_discounts_repeated_leaf_identity():
     assert codec.metadata_bytes(template) < codec.metadata_bytes(decoded)
     assert codec.metadata_bytes(decoded) <= bound
     assert codec.metadata_bytes(frozen) <= bound
+
+
+def test_partial_record_image_workspace_covers_real_escaped_arrays_and_encoding_peak():
+    import numpy as np
+    from demiflow.execution.contracts import state_codec
+    from demiflow.execution.worker.checkpoint_budget import _closed_row_sizes
+    policy, original = resolve_runtime_policy({}, {}, provider='local')
+    b = bounds()
+    frame, body, temporary, _ = _closed_row_sizes(bounds=b, policy=policy)
+    records = []
+    for index, value in enumerate([{'text': '\\"\n\U0010ffff' * 300},
+                                  {'array': np.arange(4096, dtype=np.int16)[::16]},
+                                  {'bytes': b'x' * 4096}]):
+        payload = len(codec._encode_payload(value, max_bytes=b.max_row_bytes))
+        records.append(Record('a' * 64, {'index': index}, None, value, payload, index))
+    template = {'batch': [], 'ordinal': 2**63 - 1}
+    limit = state_codec.embedded_records_workspace_bound(template, max_bytes=b.max_state_bytes,
+        record_count=len(records), record_bytes=frame, record_memory_bytes=body + temporary)
+    value = {**template, 'batch': records}
+    _, actual = state_codec.measure(value, max_bytes=b.max_state_bytes, workspace_bytes=limit)
+    admitted = []
+    state_codec.dumps(value, max_bytes=b.max_state_bytes, admit=admitted.append)
+    assert actual <= limit and admitted and max(admitted) <= limit

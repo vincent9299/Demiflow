@@ -1953,11 +1953,11 @@ class WorkerGraphRunner:
         finally:
             self._leave_node(previous)
 
-    def _reserve_checkpoint_entry(self, entry):
+    def _reserve_checkpoint_entry(self, entry, *, finishing=False):
         window = getattr(self, '_checkpoint_window', None)
         if window is None:
             return None
-        reservation = window.reserve(entry)
+        reservation = window.reserve(entry, finishing=finishing)
         if reservation is None:
             notice = window.pressure(self.partition)
             if notice is not None:
@@ -2626,13 +2626,24 @@ class WorkerGraphRunner:
                                 return processed
                             continue
                     elif kernel is not None:
+                        reservation = None
+                        from demiflow.execution.kernels.operator import pure_fixed_batch_image
+                        if (self._checkpoint_window is not None and kernel._batch
+                                and pure_fixed_batch_image(kernel.spec)):
+                            reservation = self._reserve_checkpoint_entry((occurrence, edge.input_port), finishing=True)
+                            if reservation is None:
+                                continue
+                        from demiflow.execution.worker.checkpoint_window import growth_scope
                         previous = self._enter_node(occurrence)
                         try:
-                            for out in self._model_results(occurrence, kernel,
-                                    kernel.finish(edge.input_port, wait_for_calls=False)):
-                                self._output(occurrence, out)
+                            with growth_scope(reservation):
+                                for out in self._model_results(occurrence, kernel,
+                                        kernel.finish(edge.input_port, wait_for_calls=False)):
+                                    self._output(occurrence, out)
                         finally:
                             self._leave_node(previous)
+                            if reservation is not None:
+                                reservation.release()
                     self._finished_ports.add(edge.edge_id)
                     processed += 1
                     advanced = True

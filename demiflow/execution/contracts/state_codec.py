@@ -160,6 +160,24 @@ def measure(value, *, max_bytes, workspace_bytes):
     return native, peak()
 
 
+def embedded_records_workspace_bound(template, *, max_bytes, record_count,
+                                     record_bytes, record_memory_bytes):
+    """Passive peak for an empty original list plus bounded Record fragments.
+
+    The caller proves each complete escaped fragment and its native/codec
+    memory. The encoding is unchanged: measure counts the original native
+    list slot (8), packed list slot (16), escaped document (4*fragment+256),
+    and JSON chunks/text/UTF-8 (10*wire). Its Record preflight can additionally
+    hold 1024 bytes beyond the final peak. No sampled payload is inspected.
+    """
+    if (type(record_count) is not int or record_count < 0
+            or type(record_bytes) is not int or record_bytes <= 0
+            or type(record_memory_bytes) is not int or record_memory_bytes <= 0):
+        raise DataflowError('INVALID_CONTRACT', 'Embedded records need complete positive format bounds')
+    _, fixed = measure(template, max_bytes=max_bytes, workspace_bytes=2**63 - 1)
+    return fixed + record_count * (record_memory_bytes + 14 * record_bytes + 8 + 16 + 256 + 10 + 1024)
+
+
 def dumps(value, *, max_bytes, occurrence=None, admit=None):
     def document(array, literal):
         def pair(tag, item):

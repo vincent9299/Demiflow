@@ -60,9 +60,60 @@ def _pure_image_spec(spec):
         and config.get('callable_scope') != 'worker')
 
 
-def kernel_image_bound(spec: KernelSpec, *, bounds) -> int:
+def pure_fixed_batch_image(spec):
+    """Original untimed business batch, with no semantic state hook or replay reorder."""
+    facts, config = spec.configuration.get('execution_contract'), spec.configuration
+    return (spec.kind == 'MapBatchesOp' and spec.state == 'none' and spec.effect == 'pure'
+        and isinstance(facts, Mapping) and facts.get('state_ownership') == 'none'
+        and facts.get('snapshot_mode') == 'none' and facts.get('batch_membership') == 'fixed'
+        and facts.get('instance_scope') == 'work'
+        and len(spec.inputs) == 1 and spec.inputs[0].requirement == 'incremental'
+        and type(config.get('batch_size')) is int and config['batch_size'] > 0
+        and (config.get('concurrency') is None or type(config.get('concurrency')) is int and config['concurrency'] == 1)
+        and not config.get('flush_interval')
+        and config.get('callable_scope') != 'worker' and not config.get('task_batch_rows'))
+
+
+def _fixed_batch_image_template():
+    maximum, text = 2**63 - 1, '\U0010ffff' * 256
+    # This is the existing general v3 image, including all partial Records
+    # and bounded callback diagnostics. No payload, function or live kernel
+    # is encoded by this passive query. Empty batch framing is counted here;
+    # each Record fragment and its separator is added below.
+    image = dict(schema_version=IMAGE_VERSION, kind=text, occurrence_id=text,
+        partition_id=text, config_digest='f' * 64, state=None, ports={}, batch=[],
+        batch_ordinal=maximum, batch_remaining_ms=None, groups={}, group_base={},
+        timer_deadline=None, output_cursor=maximum, call_ordinal=maximum,
+        worker_states=None, worker_calls=None, call_slots=[0], inflight_calls=[], aggregate_state=None,
+        callback_observations=dict(count=maximum, total_ns=maximum, min_ns=maximum, max_ns=maximum,
+            miss={str(index) + '\U0010ffff' * 128: maximum for index in range(33)},
+            dead_batches=[dict(reason='\U0010ffff' * 128, row_count=maximum, payload='f' * 1024)
+                          for _ in range(32)], dead_batches_dropped=maximum))
+    return image
+
+
+def kernel_image_bound(spec: KernelSpec, *, bounds, buffered_record_bytes=None) -> int:
     """The actual format limit, without constructing or inspecting a callable."""
-    return min(_PURE_IMAGE_BOUND, bounds.max_state_bytes) if _pure_image_spec(spec) else bounds.max_state_bytes
+    if _pure_image_spec(spec):
+        return min(_PURE_IMAGE_BOUND, bounds.max_state_bytes)
+    if buffered_record_bytes is not None and pure_fixed_batch_image(spec):
+        if type(buffered_record_bytes) is not int or buffered_record_bytes <= 0:
+            raise _err('INVALID_CONTRACT', 'Batch image needs its complete original Record fragment bound')
+        image = _fixed_batch_image_template()
+        fixed = len(state_codec.dumps(image, max_bytes=262144))
+        # Do not clip a complete partial-batch proof to the state budget. The
+        # original planner must then decline optional capture if it cannot fit.
+        return fixed + spec.configuration['batch_size'] * (buffered_record_bytes + 1)
+    return bounds.max_state_bytes
+
+
+def kernel_capture_workspace_bound(spec, *, bounds, buffered_record_bytes, buffered_record_memory_bytes):
+    """Original partial-batch v3 encoding peak, including the complete input owners."""
+    if not pure_fixed_batch_image(spec):
+        return 0
+    return state_codec.embedded_records_workspace_bound(_fixed_batch_image_template(),
+        max_bytes=262144, record_count=spec.configuration['batch_size'],
+        record_bytes=buffered_record_bytes, record_memory_bytes=buffered_record_memory_bytes)
 
 
 def _segment_rows(services: RuntimeServices) -> int:
@@ -1398,7 +1449,11 @@ class OperatorKernel:
         measured under the original grant. This is not a budget authority or
         checkpoint field; the frame codec adds it to its own output allocation.
         """
-        return (self._reducer_retained_bytes + self._order_retained_bytes
+        batch_bytes = 0
+        if self._batch and pure_fixed_batch_image(self._spec):
+            from demiflow.execution.contracts.record_codec import retained_record_bytes
+            batch_bytes = sum(retained_record_bytes(record, self._services.bounds) for record in self._batch)
+        return (self._reducer_retained_bytes + self._order_retained_bytes + batch_bytes
                 + (self._task_state_bytes() if self._measured_task else 0))
 
     def retain_reducer_peers(self, size: int) -> None:
@@ -1951,6 +2006,13 @@ class OperatorKernel:
             errors.append(exc)
         self._instances.clear()
         self._instance = None
+        # These are this kernel's uninvoked original members, not an EOI tail.
+        # Real calls have exited above; their own input/child holds remain
+        # independent if closing an instance reported an error. Dropping this
+        # buffer releases only its actual roots and never executes a callback.
+        self._batch.clear()
+        self._batch_deadline = None
+        self._image = None
         if self._recovery_rows is not None:
             try:
                 self._recovery_rows.close()
