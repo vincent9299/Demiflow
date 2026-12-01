@@ -55,15 +55,14 @@ if mode=='crash':
                 json.dump({'name':name,'commit_id':commit_id},stream);stream.flush();os.fsync(stream.fileno())
             os._exit(79)
     commit.fault_point=at
-else:
-    original_inspect=KVDatasink.inspect
-    def inspect(self, prepared, context):
-        try:
-            return original_inspect(self, prepared, context)
-        except UnresolvedCommit as error:
-            (root/'inspection-error').write_text(str(error))
-            raise
-    KVDatasink.inspect=inspect
+original_inspect=KVDatasink.inspect
+def inspect(self, prepared, context):
+    try:
+        return original_inspect(self, prepared, context)
+    except UnresolvedCommit as error:
+        (root/'inspection-error').write_text(str(error))
+        raise
+KVDatasink.inspect=inspect
 store=SQLiteKV(root/'index.sqlite','test',missing='empty')
 with _scope(root/'run') as run, data.local_execution(workers=1):
     sink=store.datasink(batch_rows=1,batch_bytes=32)
