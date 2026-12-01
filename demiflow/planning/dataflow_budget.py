@@ -11,8 +11,7 @@ decides the sizes:
 
 * ``payload_workspace`` / ``default_profile``  the default working set of a node;
 * ``relational_profile``                       join copy and reducer working sets;
-* ``terminal_budget``                          the terminal index, payload, native
-                                               publication and carrier windows;
+* ``terminal_budget``                          the generic terminal payload and index windows;
 * ``codec_window`` / ``declare_codec_windows``     the proven working range of a kernel;
 * ``allocate_workspace_slack``                    grants within each selected physical group.
 """
@@ -22,7 +21,7 @@ from dataclasses import replace
 from typing import Mapping, NamedTuple
 
 from ..data.plan import LogicalOp
-from ..execution.contracts.dataflow import FIXED_SCAN_BATCHES, Bounds
+from ..execution.contracts.dataflow import Bounds
 from ..execution.contracts.dataflow_errors import DataflowError
 from ..resources.contracts import ResourceProfile
 
@@ -143,40 +142,9 @@ def relational_profile(kind, source, bounds):
     return profile, reducer_memory
 
 
-def _lance_input_carrier(request):
-    from ..data.plan import MapBatchesOp
-    from ..data.sources import LanceSource
-    from ..lance.model import LanceScanSpec, LanceWriteSpec
-    source, operations = request.source, request.plan.operations
-    sink = next((p.value for p in request.programs if p.name == 'write_lance'), None)
-    if (type(source) is not LanceSource or type(source.query) is not LanceScanSpec
-            or source.native_options is not None or type(sink) is not LanceWriteSpec):
-        return None
-    query = source.query
-    if (not operations and sink.mode == 'merge' and query.version is not None
-            and not query.filter and not query.projection and query.limit is None):
-        return FIXED_SCAN_BATCHES
-    if len(operations) == 1 and sink.schema is not None:
-        operation = operations[0]
-        if (type(operation) is MapBatchesOp and operation.batch_format == 'pyarrow'
-                and operation.native_options is None):
-            return 'mapped_arrow.v1'
-    return None
-
-
 def terminal_budget(request, nodes, producer, *, bounds, semantic):
-    """Memory contract of the terminal that consumes ``nodes[producer]``.
-
-    Returns the terminal configuration and profile, whether its input is finite and
-    phased, and the two optional windows the fitter may shrink. When the compact
-    reference carrier is selected the producer node in ``nodes`` is rewritten in place.
-    """
-    from .dataflow_compile import _plain
+    """Generic consuming-terminal workspace; explicit writes are ordinary kernels."""
     from demiflow.execution.contracts.dataflow import MIN_TERMINAL_INDEX, MIN_TERMINAL_WORKSPACE
-    native_publication = request.kind in {'write_lance', 'write_file', 'write_datasink'}
-    if native_publication:
-        from demiflow.execution.compiler_support.dataflow_native import validate_terminal_write_declaration
-        validate_terminal_write_declaration(request)
     # The first terminal block and its first forest root occupy 3 KiB
     # while the input/output payload is still resident. Seal both windows
     # into the original profile; do not borrow half of that payload grant.
@@ -199,86 +167,8 @@ def terminal_budget(request, nodes, producer, *, bounds, semantic):
     profile = default_profile(None, bounds=bounds)
     profile = replace(profile, requests={**profile.requests, "memory_bytes": payload + metadata})
     configuration = {**semantic, "terminal_memory": {"payload_bytes": payload, "metadata_bytes": metadata}}
-    if request.kind == 'write_datasink':
-        from demiflow.execution.compiler_support.dataflow_native import publishes_natively
-        # Queue tasks were settled by their original authority already;
-        # this terminal only publishes the result manifest, without Arrow.
-        native_publication = publishes_natively(request.sink)
-    if request.kind == 'write_lance':
-        carrier = _lance_input_carrier(request)
-        if carrier is not None:
-            configuration['input_carrier'] = carrier
-    if native_publication:
-        from demiflow.execution.scheduler.dataflow_publication_budget import FIELD, SCHEMA
-        # A native consumer can still hold its previous yielded Arrow
-        # batch when asking this generator to decode the next record.
-        configuration[FIELD] = {'schema': SCHEMA,
-            'resident_bytes': payload_workspace(bounds) + bounds.max_batch_bytes}
-    finite_producer = nodes[producer].kernel
-    phased_publication = (native_publication and finite_producer.effect == 'pure'
-        and bool(finite_producer.inputs)
-        and all(p.requirement == 'finite_complete' for p in finite_producer.inputs))
-    if phased_publication:
-        from demiflow.execution.scheduler.dataflow_publication_budget import PHASE_SCHEMA
-        configuration[FIELD]['schema'] = PHASE_SCHEMA
-    # A pure completed join can publish immutable typed row artifacts.
-    # Its terminal handles only the original bounded Record references;
-    # native hydration occurs later, under the single driver reservation.
-    # No user UDF/queue callback is placed across this carrier boundary.
-    compact = (request.kind == 'write_lance'
-        and nodes[producer].kernel.kind == 'join'
-        # A fused multi-join/reducer region owns a different output
-        # iterator. It retains its current carrier/profile until that
-        # producer explicitly implements this sealed representation.
-        and sum(n.kind == 'relational' for n in nodes) == 1
-        and nodes[producer].kernel.profile.requests['memory_bytes']
-            + bounds.max_batch_bytes + bounds.max_row_bytes + control
-            > bounds.max_resident_bytes
-        and all(n.kernel.kind in {'items', 'range', 'materialized'}
-                for n in nodes if n.kind == 'source'))
-    if compact:
-        from demiflow.execution.scheduler.dataflow_publication_budget import PHASE_SCHEMA
-        from demiflow.execution.contracts.dataflow import REF_CARRIER
-        metadata = min(bounds.max_state_bytes, max(MIN_TERMINAL_INDEX, bounds.max_resident_bytes // 128))
-        payload = min(128 * 1024, max(4096, bounds.max_resident_bytes // 64))
-        configuration['terminal_memory'] = {'payload_bytes': payload, 'metadata_bytes': metadata,
-                                             'carrier': REF_CARRIER}
-        configuration['input_carrier'] = REF_CARRIER
-        configuration[FIELD]['schema'] = PHASE_SCHEMA
-        profile = replace(profile, requests={**profile.requests, 'memory_bytes': payload + metadata})
-        source_node = nodes[producer]
-        source_kernel = source_node.kernel
-        memory = min(source_kernel.profile.requests['memory_bytes'], bounds.max_resident_bytes - control)
-        nodes[producer] = replace(source_node, kernel=replace(source_kernel,
-            configuration={**_plain(source_kernel.configuration), 'output_carrier': REF_CARRIER},
-            profile=replace(source_kernel.profile, requests={**source_kernel.profile.requests,
-                'memory_bytes': memory})))
-    # A small native terminal can stream ordinary Records with a smaller
-    # resident codec window than the *business* R/B ceilings. This versioned
-    # window accounts actual codec, index and flush peaks before allocation;
-    # it does not promise every R-sized object fits an arbitrarily small M.
-    # The existing durable residency protocol parks the upstream worker,
-    # while the native reservation remains beside the live terminal.
     bounded_workspace = False
-    if native_publication and not compact:
-        # Default working sets are separate from the public R/B ceilings.
-        # In a constrained run leave two shares for worker codec/index and
-        # three for native input/array/writer copies. Both original runtime
-        # peak guards still reject an indivisible row that cannot fit.
-        publication_min = min(bounds.max_batch_bytes + bounds.max_row_bytes,
-                              (bounds.max_resident_bytes - control) * 3 // 5)
-        terminal_space = bounds.max_resident_bytes - control - publication_min
-        legacy_floor = 2 * (bounds.max_batch_bytes + bounds.max_row_bytes) + metadata
-        if (legacy_floor > bounds.max_resident_bytes - control
-                and MIN_TERMINAL_WORKSPACE <= terminal_space < profile.requests['memory_bytes']):
-            from demiflow.execution.scheduler.dataflow_publication_budget import PHASE_SCHEMA
-            from demiflow.execution.contracts.dataflow import TERMINAL_WORKSPACE
-            bounded_workspace = True
-            configuration[FIELD]['schema'] = PHASE_SCHEMA
-            configuration['terminal_memory'] = {'schema': TERMINAL_WORKSPACE,
-                                                   'resident_bytes': terminal_space}
-            profile = replace(profile, requests={**profile.requests, 'memory_bytes': terminal_space})
-    elif not native_publication and payload + metadata > bounds.max_resident_bytes - control:
+    if payload + metadata > bounds.max_resident_bytes - control:
         # Keep the original row contract. The terminal already measures codec,
         # index and flush peaks against one worker grant on each real append.
         from demiflow.execution.contracts.dataflow import TERMINAL_WORKSPACE
@@ -291,8 +181,7 @@ def terminal_budget(request, nodes, producer, *, bounds, semantic):
         configuration['terminal_memory'] = {'schema': TERMINAL_WORKSPACE, 'resident_bytes': preferred}
         profile = replace(profile, requests={**profile.requests, 'memory_bytes': preferred})
         bounded_workspace = True
-    if (not native_publication and not compact and not bounded_workspace
-            and configuration.get('input_carrier') is None):
+    if not bounded_workspace:
         # Same admitted total, existing measured owner: binary forest roots
         # coexist with codec/flush across arbitrary cuts. A fixed tiny index
         # partition must not reject that coexistence while this grant fits it.
@@ -301,21 +190,15 @@ def terminal_budget(request, nodes, producer, *, bounds, semantic):
         if total >= MIN_TERMINAL_WORKSPACE:
             configuration['terminal_memory'] = {'schema': TERMINAL_WORKSPACE, 'resident_bytes': total}
             bounded_workspace = True
-    publication_window = None
-    if native_publication:
-        publication_window = (publication_min if bounded_workspace else
-            bounds.max_batch_bytes + bounds.max_row_bytes,
-            payload_workspace(bounds) + bounds.max_batch_bytes)
-    minimum = (payload if compact else bounds.max_batch_bytes + bounds.max_row_bytes) + metadata
+    minimum = bounds.max_batch_bytes + bounds.max_row_bytes + metadata
     codec = (CodecWindow(minimum, payload + metadata)
              if not bounded_workspace and payload + metadata > minimum else None)
-    if not native_publication:
-        # Both existing contracts are feasible alternatives: fixed payload/index
-        # windows can themselves be smaller than the measured codec's minimum.
-        floor = MIN_TERMINAL_WORKSPACE if bounded_workspace else min(minimum, MIN_TERMINAL_WORKSPACE)
-        if profile.requests['memory_bytes'] > floor:
-            codec = CodecWindow(floor, profile.requests['memory_bytes'])
-    return TerminalBudget(configuration, profile, phased_publication, publication_window, codec)
+    # Both existing contracts remain feasible alternatives. The fixed index
+    # can be smaller than the measured codec minimum under the same grant.
+    floor = MIN_TERMINAL_WORKSPACE if bounded_workspace else min(minimum, MIN_TERMINAL_WORKSPACE)
+    if profile.requests['memory_bytes'] > floor:
+        codec = CodecWindow(floor, profile.requests['memory_bytes'])
+    return TerminalBudget(configuration, profile, False, None, codec)
 
 
 def codec_window(kernel, operation, bounds, *, explicit_limits=frozenset()):

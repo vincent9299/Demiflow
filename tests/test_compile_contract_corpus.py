@@ -85,7 +85,7 @@ def test_coverage_is_stated_not_assumed(result):
     assert set(tables['registry.sources']) == kinds('source') | kinds('relational')
     assert kinds('terminal') == set(tables['registry.terminals'])
     # Transform kernels carry either a typed operation name or one of three model kinds; the other
-    # eighteen registered native names are never a kernel kind (see the inventory's differences).
+    # registered native aliases are never a kernel kind (see the inventory's differences).
     assert kinds('transform') - typed == {'prompt', 'embedding', 'agent'}
     assert all('native_operation' not in node and 'native_key' not in node['configuration'] for node in nodes)
     retired = {name: item for name, item in result['cases'].items() if name.startswith('retired_native/')}
@@ -94,10 +94,12 @@ def test_coverage_is_stated_not_assumed(result):
     keys = {key for node in nodes for key in node['configuration']}
     for branch in ('default_batch_size', 'task_group', 'task_origin', 'task_batch_rows', 'streaming_map',
                    'shuffle_order_version', 'resource_budget', 'material_output', 'lance_key_source', 'reducer_program', 'reducer_memory_v1',
-                   'publication_workspace', 'input_carrier', 'output_carrier', 'terminal_memory',
+                   'publication_workspace', 'execution_contract', 'binding_adapter', 'terminal_memory',
                    'graph_route', 'graph_reader', 'graph_observe', 'graph_private_tag', 'graph_result',
                    'graph_literal_prefix', 'managed_http_service_digest'):
         assert branch in keys, branch
+    # Retired terminal-write carriers are not selectable by a new Dataset graph.
+    assert not {'input_carrier', 'output_carrier'} & keys
     states = {node['state'] for node in nodes}
     assert states == {'none', 'auto_json', 'adapter', 'nonrecoverable'}, states
     assert any(node['resource_role'] == 'gpu' for node in nodes)

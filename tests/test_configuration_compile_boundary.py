@@ -104,10 +104,11 @@ def test_unqualified_shapes_unknown_and_task_semantics_still_report(monkeypatch)
         original = compiler._Capture.capture_terminal
         def omit(capture, producer):
             result = original(capture, producer)
-            capture.nodes[:] = [replace(n, kernel=replace(n.kernel, configuration={k:v for k,v in compiler._plain(n.kernel.configuration).items() if k!='task_group'})) if n.kernel.kind=='MapOp' else n for n in capture.nodes]
+            capture.nodes[:] = [replace(n, kernel=replace(n.kernel, configuration={k:v for k,v in compiler._plain(n.kernel.configuration).items() if k!='task_group'})) if n.kernel.kind=='FilterOp' else n for n in capture.nodes]
             return result
         patch.setattr(compiler._Capture, 'capture_terminal', omit)
-        result = compiler.lower_action(request(), bounds=corpus.bounds())
+        task_request = replace(request(), plan=data.from_items([{'id': 1}]).filter(lambda row: True)._plan)
+        result = compiler.lower_action(task_request, bounds=corpus.bounds())
         assert any(f.code=='task_complete' for f in schema._graph_findings(result.graph))
 
 
@@ -164,6 +165,7 @@ def test_checker_error_alone_does_not_add_a_production_refusal(monkeypatch):
 def test_actual_new_execution_rejects_before_staging_source_seal_worker_or_sink(tmp_path, monkeypatch):
     from demiflow.execution.action_driver import dataflow as engine
     import pyarrow as pa
+    from demiflow.lance.model import LanceWriteSpec
     touched=[]
     def forbidden(name):
         def call(*args,**kwargs):
@@ -180,7 +182,9 @@ def test_actual_new_execution_rejects_before_staging_source_seal_worker_or_sink(
     target=tmp_path/'never.lance'
     with pytest.raises(DataflowError,match='task_origin'):
         with RunContext.start(tmp_path/'run', limits={'max_row_bytes':1024**2,'max_batch_bytes':1024**2,'max_state_bytes':1024**2}) as run, data.local_execution(worker_mode='thread',workers=2):
-            data.from_iter(source).map(identity).write_lance(str(target),schema=pa.schema([('id',pa.int64())]))
+            data.from_iter(source).map(identity).write(
+                LanceWriteSpec(
+                    str(target), mode='create', schema=pa.schema([('id', pa.int64())])), mode='create').run()
     assert touched==[] and not target.exists()
     assert not run.journal.execution_commits('action-1')
 

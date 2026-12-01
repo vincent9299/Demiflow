@@ -194,7 +194,7 @@ PREDICATES = (
      lambda t, kind: kind in t['runtime.layout_preserving_kinds']),
     ('task_scoped', COMPILER, "if kernel.kind in TASK_KINDS and not kernel.configuration.get('streaming_map'):",
      lambda t, kind: kind in t['runtime.task_kinds']),
-    ('input_finite_complete', COMPILER, 'finite = kind in _FINITE_COMPLETE_KINDS or name in {"left", "right", "prefix"}',
+    ('input_finite_complete', COMPILER, 'finite = kind in _FINITE_COMPLETE_KINDS or name in {"left", "right"}',
      lambda t, kind: kind in t['compiler.finite_complete_kinds']),
     ('input_global_ordering', COMPILER, 'ordering = "global" if kind in _ORDERING_KINDS else "none"',
      lambda t, kind: kind in t['compiler.ordering_kinds']),
