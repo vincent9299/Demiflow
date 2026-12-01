@@ -2200,15 +2200,8 @@ class DriverServices:
     exchange_shared_min_bytes: int = 1 << 20
     diagnostics: tuple[tuple[str, float], ...] = ()
     diagnostic_buffer_bytes: int = 0
-    capture_cohort: tuple[str, ...] = ()
 
     def __post_init__(self):
-        cohort = _str_tuple(self.capture_cohort, "WorkerAssignment.capture_cohort")
-        if cohort != tuple(sorted(set(cohort))) or len(cohort) > self.bounds.max_partitions:
-            raise _err("capture cohort must be bounded unique canonical partitions")
-        if cohort and self.schema != "demiflow.dataflow_assignment.v7":
-            raise _err("capture cohort requires assignment v7")
-        object.__setattr__(self, "capture_cohort", cohort)
         from .diagnostics import diagnostic_selection
         object.__setattr__(self, 'diagnostics', diagnostic_selection(self.diagnostics, self.diagnostic_buffer_bytes))
         _int(self.exchange_shared_min_bytes, 'DriverServices.exchange_shared_min_bytes', minimum=1, maximum=2**63 - 1)
