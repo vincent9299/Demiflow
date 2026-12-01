@@ -100,3 +100,12 @@ class PromptJournal:
     def response(self,request,record):immutable(self.paths(request)['response'],record)
     def failed(self,request,error,elapsed):
         immutable(self.paths(request)['transport_error'], _failure_record(error, elapsed))
+
+
+def records_enabled(journal):
+    """Whether the chosen explicit journal promises durable request records.
+
+    The native budget-only adapter deliberately has no record writer. Existing
+    caller-selected journals retain their original synchronous delivery promise.
+    """
+    return journal is not None and getattr(journal, 'records_enabled', True)

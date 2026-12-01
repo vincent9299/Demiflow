@@ -18,6 +18,8 @@ from demiflow.execution.contracts.dataflow import PrivatePromptJournalPort
 
 
 class RemotePrivatePromptJournal(RemotePromptJournal, PrivatePromptJournalPort):
+    records_enabled = True
+
     def __init__(self, *, services, action, node_id, declaration, route, maximum):
         super().__init__(port=services.journal, action=action, bounds=services.bounds)
         self._bind(node_id, services.store)
@@ -41,9 +43,14 @@ class RemotePrivatePromptJournal(RemotePromptJournal, PrivatePromptJournalPort):
             raise DataflowError('INVALID_CONTRACT', 'Private Prompt RPC lost its original row scope')
         if reservation is not None or operation not in _OPERATIONS:
             raise DataflowError('INVALID_CONTRACT', 'Private Prompt cannot send native HTTP recovery commands')
-        command = super()._command(operation, request, value_ref=value_ref, options={
-            **(options or {}), 'prompt_route': self.route, 'row_scope': scope.occurrence})
-        return replace(command, operation_id=_rpc_id(command, scope.occurrence, self.route))
+        from types import SimpleNamespace
+        from demiflow.execution.contracts.dataflow import NativeJournalCommand
+        from demiflow.operator_llm.journal import request_key
+        fields = dict(operation=operation, action_id=self._action.action_id,
+            node_id=self._node_id, request_key=request_key(request),
+            options={**(options or {}), 'prompt_route': self.route, 'row_scope': scope.occurrence})
+        return NativeJournalCommand(operation_id=_rpc_id(SimpleNamespace(**fields), scope.occurrence, self.route),
+            request_ref=self._stage(request), value_ref=value_ref, reservation=None, **fields)
 
     def reserve(self, request):
         return bool(self._rpc(self._command('reserve', request)))

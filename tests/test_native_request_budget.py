@@ -267,3 +267,65 @@ def test_corrupt_extra_components_cannot_be_loaded_or_completed_as_one_request(t
         journal.reserve_budgets_in_transaction(db, 'corrupt-call', {'requests': (1, 10)}, request_binding=identity('owner'))
     assert journal.budget_consumed('requests') == 0
     assert len(_rows(journal)) == 6
+
+
+def test_declaration_memory_stays_on_original_account_until_actual_service_exit(tmp_path):
+    import threading
+    from demiflow.execution.scheduler.control_budget import ControlBudget
+    entered, finish = threading.Event(), threading.Event()
+    budget = ControlBudget(capacity_bytes=1024**2, completion_bytes=65536)
+    def configure(service):
+        service.bind_control_budget(budget)
+        with service.request_declaration_workspace(128 * 1024) as token:
+            assert token is None
+            _declarations(service)
+    with _bound_worker(tmp_path, configure=configure) as (_, service, _, _, _, _):
+        hold = service._request_budget_hold
+        assert hold is not None and hold.size > 0 and not hold.released
+        # Actual retained service consumer: close may signal, never pretend exit.
+        def consume():
+            original = service._request_budget_declarations
+            entered.set()
+            finish.wait(5)
+            assert original
+        worker = threading.Thread(target=consume)
+        service._workers.append(worker)
+        worker.start()
+        assert entered.wait(1)
+        try:
+            service.close(deadline_ms=0)
+            assert not service.physically_stopped()
+            assert not hold.released and service._request_budget_declarations
+        finally:
+            finish.set();worker.join(2)
+        assert service.physically_stopped()
+        assert hold.released and not service._request_budget_declarations
+
+
+def test_declaration_memory_cannot_borrow_completion_room(tmp_path):
+    from demiflow.execution.scheduler.control_budget import ControlBudget
+    def configure(service):
+        service.bind_control_budget(ControlBudget(capacity_bytes=65536, completion_bytes=65000))
+        with pytest.raises(DataflowError, match='resident|control'):
+            with service.request_declaration_workspace(128 * 1024):
+                _declarations(service)
+        assert service._request_budget_scope is None and service._request_budget_hold is None
+    with _bound_worker(tmp_path, configure=configure):
+        pass
+
+
+def test_failed_declaration_conversion_returns_only_its_actual_workspace(tmp_path):
+    from demiflow.execution.scheduler.control_budget import ControlBudget
+    budget = ControlBudget(capacity_bytes=1024**2, completion_bytes=65536)
+    def configure(service):
+        service.bind_control_budget(budget)
+        with pytest.raises(ValueError, match='conversion'):
+            with service.request_declaration_workspace(65536) as token:
+                assert token is None
+                hold = service._request_budget_workspace
+                assert not hold.released
+                raise ValueError('conversion failed before binding')
+        assert hold.released and service._request_budget_workspace is None
+        assert not service._request_budget_declarations
+    with _bound_worker(tmp_path, configure=configure):
+        pass

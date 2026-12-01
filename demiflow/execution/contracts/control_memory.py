@@ -185,7 +185,8 @@ def owned_control_memory(value, *, maximum):
     from dataclasses import fields
     from .dataflow_codec import _WIRE_TYPES
     from demiflow.resources.contracts import ResourceProfile
-    allowed = {entry[0] for entry in _WIRE_TYPES.values()} | {ResourceProfile}
+    from .request_budget import RequestBudgetDeclaration
+    allowed = {entry[0] for entry in _WIRE_TYPES.values()} | {ResourceProfile, RequestBudgetDeclaration}
     nodes = 0
 
     def visit(item, depth):

@@ -23,6 +23,7 @@ import json
 from demiflow.execution.storage.staging import apply_artifact_command
 from demiflow.execution.contracts.dataflow_codec import artifact_reference_from_fields, decode_artifact_reference as _ref_from_json, encode_artifact_reference as _ref_to_json, validate_control_payload as _payload_bytes, decode_effect_command as _effect_command, decode_artifact_command as _artifact_command, decode_native_command as _native_command
 from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 import queue
 import socket
@@ -109,6 +110,8 @@ class DriverJournalService:
         self._resource_budget = None
         self._request_budget_scope = None
         self._request_budget_declarations = {}
+        self._request_budget_hold = None
+        self._request_budget_workspace = None
         self._leases = {}
         self._worker_occurrences = {}
         # Transport receipts only: the native journal remains the sole effect
@@ -340,6 +343,29 @@ class DriverJournalService:
                 self._action.action_id + '-native-model-journal') is not None:
             self._native_journal().check_recovery()
 
+    @contextmanager
+    def request_declaration_workspace(self, size):
+        """Pre-admit one passive conversion on the same original account.
+
+        The operator receives no budget/hold object. bind_request_budget_declarations
+        adopts this exact reservation; failed conversion returns it here.
+        """
+        with self._lock:
+            if (self._closed or self._leases or self._request_budget_scope is not None
+                    or self._request_budget_workspace is not None or self._control_budget is None):
+                raise DataflowError('FENCED', 'Request conversion needs the original unbound control owner')
+            hold = self._control_budget.acquire(('request-declarations', self._action.action_id), size)
+            if hold is None:
+                raise DataflowError('RESOURCE_INFEASIBLE', 'Request conversion exceeds original control residency')
+            self._request_budget_workspace = hold
+        try:
+            yield None
+        finally:
+            with self._lock:
+                if self._request_budget_workspace is hold:
+                    self._request_budget_workspace = None
+                    hold.release()
+
     def bind_request_budget_declarations(self, declarations, *, scope_id, plan_revision):
         """Bind passive component ceilings before admitting any worker.
 
@@ -364,14 +390,31 @@ class DriverJournalService:
                     or any(item.components['requests'] != self._action.context.limits['max_requests'] for item in variants)):
                 raise DataflowError('FENCED', 'Request components must be unique and preserve the run ceiling')
             bound[occurrence] = variants
-        document({node: [dict(declaration=item.declaration_digest, components=dict(item.components),
-            retry_statuses=list(item.retry_statuses), max_attempts=item.max_attempts) for item in variants]
-            for node, variants in bound.items()}, self._bounds.max_control_bytes)
         with self._lock:
             if self._closed or self._leases or self._request_budget_scope is not None:
                 raise DataflowError('FENCED', 'Request declarations must precede original worker admission')
+            hold = None
+            if self._control_budget is not None:
+                from demiflow.execution.contracts.control_memory import owned_control_memory
+                # The input DTOs, owned index and validation encoding coexist.
+                # One same-account peak remains held until actual consumers exit.
+                size = 3 * owned_control_memory((scope_id, plan_revision, bound),
+                                                maximum=self._control_budget.capacity_bytes)
+                hold = self._request_budget_workspace
+                if hold is None or hold.released or size > hold.size:
+                    raise DataflowError('BUDGET_EXCEEDED', 'Request conversion exceeded its admitted workspace')
+            try:
+                document({node: [dict(declaration=item.declaration_digest, components=dict(item.components),
+                    retry_statuses=list(item.retry_statuses), max_attempts=item.max_attempts) for item in variants]
+                    for node, variants in bound.items()}, self._bounds.max_control_bytes)
+            except BaseException:
+                if hold is not None:
+                    hold.release()
+                raise
             self._request_budget_scope = (scope_id, plan_revision)
             self._request_budget_declarations = bound
+            self._request_budget_hold = hold
+            self._request_budget_workspace = None
 
     def bind_recovery_policy(self, policy):
         """Bind the authenticated physical policy before any worker can call."""
@@ -956,13 +999,24 @@ class DriverJournalService:
                 self._native_reserve_lock.release()
         from demiflow.execution.journal.dataflow_embedding_journal import close_private_embedding_journals
         close_private_embedding_journals(self, deadline=deadline)
+        self.physically_stopped()
 
     def physically_stopped(self):
         """A stop request or empty inflight dictionary is not thread exit proof."""
-        return (self._closed and all(not worker.is_alive() for worker in self._workers)
+        stopped = (self._closed and all(not worker.is_alive() for worker in self._workers)
                 and not (getattr(self, '_private_close_thread', None) is not None
                          and self._private_close_thread.is_alive())
                 and getattr(self, '_private_close_error', None) is None)
+        if stopped:
+            with self._lock:
+                if self._control_inline_executing or self._request_budget_workspace is not None:
+                    return False
+                self._request_budget_declarations.clear()
+                self._request_budget_scope = None
+                hold, self._request_budget_hold = self._request_budget_hold, None
+                if hold is not None:
+                    hold.release()
+        return stopped
 
     def _serve(self, worker_index=0) -> None:
         while not self._stop.is_set():
@@ -1419,6 +1473,8 @@ class DriverJournalService:
         from demiflow.execution.journal.dataflow_prompt_journal import is_private_prompt_request, private_prompt_request
         if is_private_prompt_request(self, command, request):
             return private_prompt_request(self, command, request)
+        if command.operation == 'bind_membership':
+            return _native_bind_membership(self, None, command, request)
         journal = self._native_journal()
         self._journal.bind_source(self._fence, self._action.action_id + '-native-model-journal',
                                   {'schema': 'demiflow.native_model_journal.v1',

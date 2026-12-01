@@ -70,7 +70,7 @@ class InProcessOperatorLLMCoordinator:
                 context, name = self._execution_binding
                 artifact_budget=getattr(self,'_artifact_request_budget',None)
                 charges = {'requests': (1, context.limits['max_requests']),
-                           name: (1, self._max_requests or context.limits['max_requests'])}
+                           name: (1, context.limits['max_requests'] if self._max_requests is None else self._max_requests)}
                 if artifact_budget is not None:
                     charges[artifact_budget] = (1, context.limits['max_requests'])
                 context.check_stop()
@@ -97,6 +97,10 @@ class InProcessOperatorLLMCoordinator:
         with self._lock:
             self._require(value)
             self._reservations.remove(value)
+            from .stream_recovery import CALL_RESERVATION
+            current = CALL_RESERVATION.get()
+            if current is not None and current[0] == value:
+                CALL_RESERVATION.set(None)
 
     def _require(self, value: str) -> None:
         if value not in self._reservations:

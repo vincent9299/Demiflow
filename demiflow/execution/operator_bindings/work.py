@@ -111,3 +111,18 @@ def bind_work(instance, spec: KernelSpec, *, occurrence: str, services: RuntimeS
 
         bind_cached_model_services(instance.fn, services=services, node_id=occurrence)
     return instance
+
+
+def bind_driver_services(nodes, *, action_id, limits, bind_request_budgets, request_workspace):
+    """Bind operator-owned driver declarations through prebound narrow ports.
+
+    Only the original sealed nodes, finite read-only limits, and capability
+    callback cross this boundary; no RunContext, journal, database or service.
+    """
+    from .request_budgets import bind_request_budgets as bind, request_workspace_bound
+    size = request_workspace_bound(nodes)
+    if size:
+        # This narrow context returns no account/hold/authority to the operator.
+        # The fixed binder transfers that same hold to the actual 15 owner.
+        with request_workspace(size):
+            bind(nodes, action_id=action_id, limits=limits, bind=bind_request_budgets)

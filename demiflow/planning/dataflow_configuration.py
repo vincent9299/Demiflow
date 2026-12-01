@@ -186,6 +186,7 @@ COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     _key('default_batch_size', 'capture', _count, 'map_batches batch size taken from the executor when none is declared; rows'),
     _key('batch_size', 'capture', _count, 'fixed write batch size taken from the executor; rows'),
     _key('local_read_roots', 'lowering', _local_read_roots, 'sealed local filesystem reads requiring actual deployment access proof'),
+    _key('request_budgets', 'lowering', _sequence, 'sealed passive model quota alternatives; no request bodies or runtime clients'),
     _key('instance_resident_bytes', 'lowering', lambda value: type(value) is int and value >= 0, 'proven fixed instance bytes within the original worker memory grant'),
     _key('task_load_bytes', 'seal', _count, 'peak input buffer bytes for private task program loading'),
     _key('task_batch_rows', 'capture', _count, 'rows per task of a task-scoped kernel; from the executor, else 8192'),
@@ -322,7 +323,7 @@ def _admitted(node) -> frozenset | None:
     kind = node.kernel.kind
     if node.kind == 'terminal':
         return TERMINAL_KEYS | {'occurrence_id', 'codec_min_bytes', 'publication_min_bytes'} | ({'sink_id'} if kind == 'fixed_dataset' else set())
-    contract = {'execution_contract', 'ordered_output', 'binding_adapter', 'instance_resident_bytes', 'local_read_roots'}
+    contract = {'execution_contract', 'ordered_output', 'binding_adapter', 'instance_resident_bytes', 'local_read_roots', 'request_budgets'}
     if node.kind in ('source', 'relational'):
         keys = SOURCE_KEYS.get(kind)
         return None if keys is None else (keys | {'occurrence_id', SCHEMA_KEY, 'graph_observe', 'codec_min_bytes'}

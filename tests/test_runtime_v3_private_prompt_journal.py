@@ -46,7 +46,7 @@ def test_original_private_prompt_keys_and_rows_survive_native_delivery(tmp_path,
     path = tmp_path/'original.sqlite'
     # Fill history using the actual original independent PromptActor/client,
     # before any unified worker or execution-native request namespace exists.
-    actor = _pipeline(path)._plan.operations[-1].callable.target.__self__
+    actor = _pipeline(path)._plan.operations[-1].callable.target
     async def original():
         await actor.astart()
         try:

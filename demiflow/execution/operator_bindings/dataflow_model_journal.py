@@ -1,12 +1,8 @@
-"""Worker-side native model journal adaptation (lane M, C09).
+"""Worker model adapters over the original narrow request-control port.
 
-The driver owns the single native prompt journal/database. A worker holds only
-a bounded port plus sealed read-only constraint values; every model request,
-response and failure travels as a typed ``NativeJournalCommand`` RPC. The remote
-wrappers reuse the original business recovery methods (record/execute/decode for
-Prompt, scope_request/bind_actor/drain for Embedding) and never open SQLite or a
-second ledger. CALL_RESERVATION is carried explicitly into the reserve command so
-the driver applies budget and request intent in one native savepoint.
+Default calls reserve quota without persisting request or response bodies.
+Explicit private/offline delivery retains its original record protocol. Neither
+path opens a worker database or owns a second quota/commit authority.
 """
 from __future__ import annotations
 from demiflow.execution.contracts.dataflow_codec import private_embedding_rpc_id as _private_embedding_rpc_id
@@ -66,6 +62,8 @@ class RemotePromptJournal(PromptJournalPort):
     no ``__getattr__`` forwarding to arbitrary driver methods.
     """
 
+    records_enabled = False
+
     def __init__(self, *, port: WorkerJournalPort, action: NativeActionView, bounds: Bounds) -> None:
         if not isinstance(action, NativeActionView):
             raise DataflowError('INVALID_CONTRACT', 'RemotePromptJournal requires a NativeActionView')
@@ -124,7 +122,7 @@ class RemotePromptJournal(PromptJournalPort):
             action_id=self._action.action_id,
             node_id=self._node_id,
             request_key=key,
-            request_ref=self._stage(request),
+            request_ref=None if reservation is not None else self._stage(request),
             value_ref=value_ref,
             reservation=reservation,
             options=options or {})
@@ -155,10 +153,14 @@ class RemotePromptJournal(PromptJournalPort):
 
     # -- the nine narrow methods ----------------------------------------------
     def lookup(self, request: Mapping) -> Mapping | None:
-        # confirmed results reuse; pending/unknown raise (never a cache miss).
+        if not self.records_enabled:
+            return None
+        # Explicit confirmed results reuse; pending/unknown never become cache misses.
         return self._rpc(self._command('lookup', request))
 
     def lookup_with_references(self, request: Mapping):
+        if not self.records_enabled:
+            return None, None
         value = self._rpc(self._command('lookup', request, options={'with_references': True}))
         if value is None:
             return None, None
@@ -168,10 +170,9 @@ class RemotePromptJournal(PromptJournalPort):
         reservation = CALL_RESERVATION.get()
         if reservation is None:
             raise DataflowError('INVALID_CONTRACT', 'Native reserve requires a CALL_RESERVATION budget')
-        # reservation == (reservation_id, charges); charges keep (amount, ceiling)
-        # so an explicit 0 ceiling is not collapsed to None. One RPC carries both
-        # budget and intent; no separate generic effect.reserve is issued.
-        return bool(self._rpc(self._command('reserve', request, reservation=reservation)))
+        # reservation == (reservation_id, charges). The original transaction
+        # binds quota and neutral request identity, with no body or result log.
+        return self._reserve_budget(self._command('reserve', request, reservation=reservation))
 
     def reserve_http_retry(self, request: Mapping, **kwargs) -> bool:
         allowed = {'expected_attempt', 'expected_status', 'max_attempts'}
@@ -189,16 +190,30 @@ class RemotePromptJournal(PromptJournalPort):
             raise DataflowError('INVALID_CONTRACT', 'Native HTTP retry requires a CALL_RESERVATION budget')
         options = {'expected_attempt': expected_attempt, 'expected_status': expected_status,
                    'max_attempts': max_attempts}
-        return bool(self._rpc(self._command('reserve_http_retry', request,
-                                            reservation=reservation, options=options)))
+        return self._reserve_budget(self._command('reserve_http_retry', request,
+                                            reservation=reservation, options=options))
 
-    def response(self, request: Mapping, record: Mapping) -> Mapping:
+    def _reserve_budget(self, command):
+        from demiflow.execution.contracts.errors import ExecutionBudgetExceeded
+        try:
+            return bool(self._rpc(command))
+        except ExecutionBudgetExceeded as error:
+            if error.budget != 'requests' and not error.budget.startswith('requests-'):
+                raise
+            from demiflow.operator_llm.errors import PromptBudgetExceededError
+            raise PromptBudgetExceededError('Operator LLM request budget exhausted') from error
+
+    def response(self, request: Mapping, record: Mapping) -> Mapping | None:
+        if not self.records_enabled:
+            return None
         # Bounded result is staged to an artifact first, then the original
         # response is committed; the driver returns the original references.
         value_ref = self._stage(record)
         return self._rpc(self._command('response', request, value_ref=value_ref))
 
     def failed(self, request: Mapping, error: BaseException, elapsed: float | None) -> None:
+        if not self.records_enabled:
+            return
         if elapsed is not None and (type(elapsed) not in (int, float) or not math.isfinite(elapsed) or elapsed < 0):
             raise DataflowError('INVALID_CONTRACT', 'Native failure elapsed must be finite and non-negative')
         # Only the existing error contract travels (type/detail/elapsed/call);
@@ -210,6 +225,8 @@ class RemotePromptJournal(PromptJournalPort):
         self._rpc(self._command('failed', request, value_ref=value_ref))
 
     def references(self, request: Mapping) -> Mapping:
+        if not self.records_enabled:
+            return {}
         return self._rpc(self._command('references', request))
 
     def media_references(self, record: Mapping, *, register: bool = False) -> Mapping:
@@ -230,6 +247,8 @@ class RemotePromptJournal(PromptJournalPort):
 
 class RemotePrivateEmbeddingJournal(RemotePromptJournal):
     """Explicit delivery cache; the driver owns the original private database."""
+    records_enabled = True
+
     def __init__(self, *, services, action, node_id, declaration):
         super().__init__(port=services.journal, action=action, bounds=services.bounds)
         self._bind(node_id, services.store)
@@ -327,8 +346,6 @@ class NativePromptRecovery:
         self.actor._runtime.coordinator._native_group_journal = True
         from demiflow.operator_llm.http_options import response_record_bytes
         bound = 128 * 1024 if client.model.provider else response_record_bytes(client.options)
-        if bound > self.journal.max_record_bytes:
-            raise RecoveryContractError('Native response ceiling exceeds the admitted journal record budget')
         record = client.record
         from demiflow.operator_llm.client import _PreparedCall
         def scoped(request):
@@ -391,8 +408,6 @@ class NativeEmbeddingRecovery:
         if self.actor._journal is not None:
             raise RecoveryContractError('Native embedding recovery cannot coexist with a private SQLite journal')
         bound = self.actor.options['max_response_bytes'] + 64 * 1024
-        if bound > self.journal.max_record_bytes:
-            raise RecoveryContractError('Native response ceiling exceeds the admitted journal record budget')
         self._response_bound = bound
         self.actor._journal = _BorrowedJournal(self.journal)
 
@@ -483,8 +498,6 @@ class RemoteEmbeddingRecovery(NativeEmbeddingRecovery):
         journal = RemotePromptJournal(port=services.journal, action=action, bounds=services.bounds)
         journal._bind(node_id, services.store)
         bound = actor.options['max_response_bytes'] + 64 * 1024
-        if bound > journal.max_record_bytes:
-            raise RecoveryContractError('Native response ceiling exceeds the admitted journal record budget')
         self.journal = journal
         self.semantic_owners = ()
         self.row_local = True

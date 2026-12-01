@@ -43,7 +43,21 @@ def test_original_fixed_identity_and_kernel_bytes(name, cold):
     def kernel():
         spec = compile_kernel_spec(operation, program_ref=None, bounds=PREFLIGHT_BOUNDS)
         return json.loads(encode_wire(spec, type_name='KernelSpec', bounds=PREFLIGHT_BOUNDS))
-    assert _record(kernel) == before['kernel']
+    actual = _record(kernel)
+    native = json.loads(before['identity']['ok']['canonical']).get('native')
+    if name in {'map_prompt:0', 'map_prompt_async_options:0', 'agentmap_async:0',
+                'map_embeddings:0', 'map_embeddings_options:0'}:
+        # D15 adds passive quota facts to the physical plan, never to business
+        # identity. Compare its exact new field against the OLD fixed identity;
+        # all other kernel bytes must remain the original snapshot.
+        declaration = (json.loads(before['nested']['ok']['canonical'])['native_prompt']
+                       if name == 'agentmap_async:0' else native.get('arguments', native))
+        expected = [dict(route=None, group_max_requests=None,
+            max_requests=declaration['max_requests'], http_error_retry=None, image=False)]
+        encoded = json.loads(actual['ok']['canonical'])
+        assert encoded['payload']['configuration'].pop('request_budgets') == expected
+        actual = _record(lambda: encoded)
+    assert actual == before['kernel']
     if 'nested' in before:
         assert _record(lambda: describe(actor(operation))) == before['nested']
 

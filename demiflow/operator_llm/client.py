@@ -36,6 +36,9 @@ async def _journal_io(fn, *args):
             raise
 
 
+from .journal import records_enabled
+
+
 @dataclass(frozen=True)
 class _PreparedCall:
     source: dict
@@ -465,7 +468,7 @@ class AsyncOperatorLLMClient:
         """Hash/prepare, durable lookup and response interpretation use separate pools."""
         prepared = await self._prepare_pool.run(self.prepare, request)
         response = None
-        if self.journal:
+        if records_enabled(self.journal):
             saved, refs = await self._journal_pool.run(self._lookup_record, prepared)
             if saved is not None:
                 response = await self._response_pool.run(self.decode, prepared, saved, True, refs)
@@ -509,12 +512,12 @@ class AsyncOperatorLLMClient:
         code = error.get('code') if isinstance(error, dict) else None
         if record['status_code'] != 200 and type(code) in (str, int) and 1 <= len(str(code)) <= 128:
             metadata['provider_error_code'] = str(code)
-        if self.journal and hasattr(self.journal, 'references'):
+        if records_enabled(self.journal) and hasattr(self.journal, 'references'):
             metadata.pop('request_path', None); metadata.pop('response_path', None)
             metadata.update(refs if refs is not None else self.journal.references(source))
             metadata.update(record.get('_journal_refs', {}))
         try:
-            if record['status_code']!=200:raise PromptResponseContractError(f'HTTP {record["status_code"]}; full response saved')
+            if record['status_code']!=200:raise PromptResponseContractError(f'HTTP {record["status_code"]}')
             if self.model.transport == 'systemone':
                 from .systemone import response_result
                 return OperatorLLMResponse(response_result(request, body),
@@ -585,7 +588,7 @@ class AsyncOperatorLLMClient:
         source = (request.source if isinstance(request, _PreparedCall)
                   else await self._prepare_pool.run(self.record, request))
         use_batch = bool(self.options.get('systemone_batch')) and retry is None
-        if self.journal and retry is None:
+        if records_enabled(self.journal) and retry is None:
             saved, refs = await self._journal_pool.run(self._lookup_record, _PreparedCall(source))
             if saved is not None:
                 return await self._response_pool.run(self.decode, request, saved, True, refs)
@@ -693,13 +696,13 @@ class AsyncOperatorLLMClient:
             metadata.update(model=self.model.name, reused=False)
             if elapsed is not None:
                 metadata['elapsed_s'] = elapsed
-            if self.journal and hasattr(self.journal, 'references'):
+            if records_enabled(self.journal) and hasattr(self.journal, 'references'):
                 from .call_ref import PromptRecordRef
                 metadata.update(await self._journal_pool.run(self.journal.references, source))
                 metadata['error_ref'] = {**metadata['request_ref'], 'kind':'error'}
             exc.call = metadata
             exc.http_status = metadata.get('http_status')
-            if self.journal:await self._journal_pool.run(self.journal.failed,source,exc,elapsed)
+            if records_enabled(self.journal):await self._journal_pool.run(self.journal.failed,source,exc,elapsed)
             if self.journal:
                 # Large failure evidence lives in the native journal, not in every Dataset row.
                 exc.call = {key: value for key, value in metadata.items()
@@ -707,7 +710,7 @@ class AsyncOperatorLLMClient:
             raise
         # A cancellation during this shielded commit must not overwrite a saved
         # response with an uncertain error or attempt a second journal commit.
-        refs = await self._journal_pool.run(self.journal.response,source,record) if self.journal else None
+        refs = await self._journal_pool.run(self.journal.response,source,record) if records_enabled(self.journal) else None
         # Without a journal preserve the public HTTP error type/catch contract.
         if not self.journal:
             try:response.raise_for_status()
@@ -717,7 +720,16 @@ class AsyncOperatorLLMClient:
                     exc.call['elapsed_s'] = record['elapsed_s']
                 exc.http_status = response.status_code
                 raise
-        return await self._response_pool.run(self.decode, request, record, False, refs)
+        try:
+            return await self._response_pool.run(self.decode, request, record, False, refs)
+        except Exception as error:
+            if self.journal is not None and not records_enabled(self.journal):
+                # Only this completed HTTP exchange, after actual stream close,
+                # grants a live retry. Timeout/partial-body paths never reach here.
+                from .http_retry import bind_completed_http_error
+                bind_completed_http_error(error, request, record['status_code'],
+                    1 if retry is None else retry.expected_attempt + 1)
+            raise
 
     async def _exchange_batch(self, source):
         from .systemone_batch import BatchTransport, BatchCallContext, encode_payload
@@ -765,12 +777,12 @@ class AsyncOperatorLLMClient:
                 elapsed = time.monotonic() - started if started is not None else None
                 if elapsed is not None:
                     metadata['elapsed_s'] = elapsed
-                if self.journal and hasattr(self.journal, 'references'):
+                if records_enabled(self.journal) and hasattr(self.journal, 'references'):
                     metadata.update(await self._journal_pool.run(self.journal.references, source))
                     metadata['error_ref'] = {**metadata['request_ref'], 'kind': 'error'}
                 error.call = metadata
                 error.http_status = metadata.get('http_status')
-                if self.journal:
+                if records_enabled(self.journal):
                     await self._journal_pool.run(self.journal.failed, source, error, elapsed)
                 raise error
             response, body, metadata = result
@@ -778,7 +790,7 @@ class AsyncOperatorLLMClient:
                       'transport_metadata': {**metadata, 'request_sent': True}}
             if started is not None:
                 record['elapsed_s'] = time.monotonic() - started
-            refs = await self._journal_pool.run(self.journal.response, source, record) if self.journal else None
+            refs = await self._journal_pool.run(self.journal.response, source, record) if records_enabled(self.journal) else None
             if not self.journal:
                 response.raise_for_status()
             return record, refs

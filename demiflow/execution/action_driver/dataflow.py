@@ -994,6 +994,14 @@ class DataflowExecution:
                     expected_pin=expected_pin,
                     declaration=declarations.get(node.occurrence_id), store=self._store, bounds=self._bounds)
             self._verified_completed_image = image
+        from functools import partial
+        from types import MappingProxyType
+        from demiflow.execution.operator_bindings.work import bind_driver_services
+        bind_driver_services(graph.nodes, action_id=self._action.action_id,
+            limits=MappingProxyType({'max_requests': self._action.context.limits['max_requests']}),
+            bind_request_budgets=partial(self._services.journal_service.bind_request_budget_declarations,
+                scope_id=self._scheduler.scope_id, plan_revision=physical.plan_revision),
+            request_workspace=self._services.journal_service.request_declaration_workspace)
         from demiflow.execution.journal.dataflow_authority import bind_batch_contracts as bind_contracts
         bind_contracts(self._services.journal_service, graph, physical)
         from demiflow.execution.journal.dataflow_embedding_journal import bind_private_embedding_contracts
@@ -1048,7 +1056,6 @@ class DataflowExecution:
             resource_scope_binding(self._services.resources, self._policy, attempt=self._attempt()),
             self._fence(), budget))
         self._scope_open = True
-        self._services.journal_service.check_model_recovery()
         self._restore_image = self._verified_completed_image or (self._checkpoint.recover(sinks=self._sinks,
                 initial_write_replay=(lambda: self._graph_write.verify_recovery(None))
                     if self._graph_write is not None else None)

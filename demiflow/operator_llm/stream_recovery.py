@@ -12,8 +12,8 @@ CALL_RESERVATION = ContextVar('native_prompt_budget_reservation', default=None)
 
 @contextlib.contextmanager
 def native_request_budget(run, *, node_id, max_requests):
-    # The reservation is only staged here; RunPromptJournal applies it in the
-    # same savepoint as the request intent. None inherits the run ceiling while
+    # The reservation is only staged here; the original run quota transaction
+    # binds its complete work/identity/charges before the actual send. None inherits the run ceiling while
     # an explicit 0 forbids fresh dispatch, so the two must not collapse.
     if max_requests is not None and (type(max_requests) is not int or max_requests < 0):
         raise RecoveryContractError('Native request budget ceiling must be a non-negative integer or None')

@@ -31,7 +31,7 @@ def test_native_codex_response_and_replay_have_one_budget_authority(tmp_path, fa
             assert rows[0]['answer'] == 7 and rows[0].get('error') is None
             assert rows[0]['call']['transport'] == 'codex_exec'
             with run.journal._connection() as db:
-                assert db.execute('SELECT count(*) FROM calls WHERE response_json IS NOT NULL').fetchone()[0] == 1
+                assert db.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone() is None
                 assert db.execute("SELECT consumed FROM runtime_budgets WHERE name='requests'").fetchone()[0] == 1
             raise Interrupted()
     with RunContext.resume(ref) as run, data.local_execution(workers=8):
