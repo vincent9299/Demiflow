@@ -5,6 +5,8 @@ Only the selected executor interprets them and owns an action's lifetime.
 """
 from __future__ import annotations
 
+from ..execution.contracts.dataflow import TAKE_FORMATS, validate_take, validate_take_all
+
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -56,23 +58,6 @@ class TakeAll(_DatasetAction):
 
     def __post_init__(self):
         validate_take_all(self.max_rows, self.max_bytes)
-
-
-TAKE_FORMATS = ("rows", "default", "numpy", "pandas", "pyarrow")
-
-
-def validate_take(limit, format):
-    if type(limit) is not int or limit < 0:
-        raise ValueError("Dataset.take n must be a non-negative integer")
-    if type(format) is not str or format not in TAKE_FORMATS:
-        raise ValueError("Dataset.take format must be rows, default, numpy, pandas or pyarrow")
-
-
-def validate_take_all(max_rows, max_bytes):
-    if type(max_rows) is not int or max_rows < 0:
-        raise ValueError("Dataset.take_all max_rows must be a non-negative integer")
-    if type(max_bytes) is not int or max_bytes <= 0:
-        raise ValueError("Dataset.take_all max_bytes must be a positive integer")
 
 
 @dataclass(frozen=True)

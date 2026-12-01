@@ -3101,6 +3101,25 @@ class ActionExecutionInputs:
             raise _err("ActionExecutionInputs.explicit_limits must be a frozen set of limit names")
 
 
+TAKE_FORMATS = ("rows", "default", "numpy", "pandas", "pyarrow")
+
+
+def validate_take(limit, format):
+    """Check bounded consumption parameters shared by SDK and driver requests."""
+    if type(limit) is not int or limit < 0:
+        raise ValueError("Dataset.take n must be a non-negative integer")
+    if type(format) is not str or format not in TAKE_FORMATS:
+        raise ValueError("Dataset.take format must be rows, default, numpy, pandas or pyarrow")
+
+
+def validate_take_all(max_rows, max_bytes):
+    """Check explicit row and byte bounds without allocating or consuming rows."""
+    if type(max_rows) is not int or max_rows < 0:
+        raise ValueError("Dataset.take_all max_rows must be a non-negative integer")
+    if type(max_bytes) is not int or max_bytes <= 0:
+        raise ValueError("Dataset.take_all max_bytes must be a positive integer")
+
+
 @dataclass(frozen=True)
 class ActionRequest:
     """Driver-local action declaration, execution inputs and observation endpoint."""
@@ -3121,10 +3140,8 @@ class ActionRequest:
         arguments = self.arguments
         try:
             if self.kind == "take":
-                from ...data.execution_contract import validate_take
                 validate_take(arguments.get("limit", 20), arguments.get("format", "rows"))
             elif self.kind == "take_all":
-                from ...data.execution_contract import validate_take_all
                 validate_take_all(arguments.get("max_rows"), arguments.get("max_bytes"))
         except ValueError as exc:
             raise _err(str(exc)) from exc
@@ -3142,11 +3159,6 @@ def _is_action_program(value, label):
     if not isinstance(value, ActionProgram):
         raise _err(label + " must be an ActionProgram")
     return value
-
-
-# One declaration type is shared by public API, compiler and runtime. Two
-# structurally identical dataclasses still fail isinstance and split identity.
-from ...data.dataflow_operation import NativeOperation
 
 
 @dataclass(frozen=True)

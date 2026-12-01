@@ -143,8 +143,6 @@ def _nonwire(name):
     if name == "EncodedRecord":
         return dict(record_id=sha("encoded"), encoding="json", data=b"x", ref=None,
                     encoded_bytes=1, decoded_upper_bytes=1, sequence=0)
-    if name == "NativeOperation":
-        return dict(kind="sql", configuration={}, bindings={}, factory=object())
     if name == "NativeRunView":
         return dict(limits={}, fence="f0", check_stop=lambda: None)
     if name == "NativeActionView":

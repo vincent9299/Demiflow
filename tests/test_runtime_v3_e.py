@@ -368,7 +368,8 @@ def test_e016(tmp_path, monkeypatch):
 
 def test_e017():
     op = API.make_native_operation('embedding', {'model':'m'}, bindings={'port':'p'})
-    assert isinstance(op, dto.NativeOperation) and op.configuration == {'model':'m'}
+    from demiflow.data.dataflow_operation import NativeOperation
+    assert type(op) is NativeOperation and op.configuration == {'model':'m'}
     assert callable(op.factory.target)
     with pytest.raises(DataflowError): op.factory.target()  # never construct runtime on driver
     for kind, config in (('not-a-native-op', {}), ('', {}), ('embedding', {'x':float('nan')}),

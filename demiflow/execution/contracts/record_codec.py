@@ -5,7 +5,7 @@ import hashlib
 from typing import Any
 
 import io
-from demiflow.data.runtime_contract import check_size
+from .scalar_values import check_size
 
 import struct
 from dataclasses import dataclass

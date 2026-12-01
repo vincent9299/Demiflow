@@ -101,7 +101,7 @@ def test_a_native_declaration_is_refused_by_name_not_by_accident(tmp_path):
         assert 'native declaration cannot be lowered directly: ' + name + ';' in str(refused.value), name
     # A name that is not registered at all keeps its own refusal.
     from demiflow.data.plan import CallableSpec
-    from demiflow.execution.contracts.dataflow import NativeOperation
+    from demiflow.data.dataflow_operation import NativeOperation
     from demiflow.planning.dataflow_compile import compile_kernel_spec
     with pytest.raises(DataflowError, match='operator kind is not registered: not_registered_kind'):
         compile_kernel_spec(NativeOperation(kind='not_registered_kind', configuration={}, bindings={},

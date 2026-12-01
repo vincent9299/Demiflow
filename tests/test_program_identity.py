@@ -84,3 +84,24 @@ def test_current_sdk_nested_closure_roundtrips_with_its_real_identity(tmp_path):
     assert describe(original)['source_hash'] == sha256(_source(original)).hexdigest()
     assert describe(cloudpickle.loads(cloudpickle.dumps(original))) == describe(original)
     assert describe(different) != describe(original)
+
+
+def test_original_native_declaration_keeps_its_factory_alias_in_seal_admission():
+    from types import SimpleNamespace
+    from demiflow.data.dataflow_operation import NativeOperation
+    from demiflow.data.plan import CallableSpec, LogicalPlan
+    from demiflow.data.sources import ItemsSource
+    from demiflow.planning.dataflow_policy import resolve_runtime_policy
+    from demiflow.execution.seal.program_identity import _recipe_actor_relation
+    class OriginalOwner:
+        def __call__(self):
+            raise AssertionError('passive identity must not invoke its factory')
+    factory = CallableSpec.create(OriginalOwner())
+    operations = tuple(NativeOperation(kind='prompt', configuration={}, bindings={}, factory=factory)
+                       for _ in range(2))
+    request = SimpleNamespace(kind='run', source=ItemsSource(items=()), plan=LogicalPlan(operations=operations),
+                              action=SimpleNamespace(action_id='original-native-declaration'))
+    _, bounds = resolve_runtime_policy({}, {}, provider="local")
+    relation = _recipe_actor_relation(request, bounds=bounds)
+    assert len(relation) == 2
+    assert all(members == frozenset(relation) for members in relation.values())

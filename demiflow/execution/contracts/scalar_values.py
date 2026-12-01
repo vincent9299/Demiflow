@@ -8,6 +8,8 @@ from decimal import Decimal, InvalidOperation
 import sys
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .control_errors import RuntimeContractError
+
 SCALAR_TAGS = frozenset({'date', 'datetime', 'time', 'timedelta', 'decimal'})
 _TYPES = frozenset({date, datetime, time, timedelta, Decimal})
 
@@ -125,3 +127,45 @@ def decode_scalar(node):
     if micros != expected_offset:
         raise ValueError('named timezone offset changed since encoding')
     return value
+
+
+def check_size(value, maximum=8 * 1024**2):
+    """Return visited Python bytes for a bounded closed record/scalar value.
+
+    Charge original containers and typed scalar descriptors together; reject
+    excessive bytes, depth, item count or unknown objects before callers copy.
+    This is value residency accounting, not a process RSS guarantee.
+    """
+    remaining = maximum
+    count = 0
+
+    def visit(item, depth):
+        nonlocal remaining, count
+        count += 1
+        if depth > 16 or count > 100000:
+            raise RuntimeContractError('Value nesting/item budget exceeded')
+        remaining -= sys.getsizeof(item)
+        if remaining < 0:
+            raise RuntimeContractError(f'Value byte budget exceeded (visited_python_bytes={maximum - remaining})')
+        if type(item) is dict:
+            for key, child in item.items():
+                visit(key, depth + 1)
+                visit(child, depth + 1)
+        elif type(item) in (list, tuple, set, frozenset):
+            for child in item:
+                visit(child, depth + 1)
+        elif item is not None and type(item) not in (str, bytes, int, float, bool):
+            try:
+                node = scalar_node(item, max_bytes=maximum)
+            except OverflowError as exc:
+                raise RuntimeContractError('Value byte budget exceeded') from exc
+            except ValueError as exc:
+                raise RuntimeContractError('Unsupported runtime value type: ' + str(exc)) from exc
+            if node is None:
+                raise RuntimeContractError('Unsupported runtime value type: ' + type(item).__name__)
+            # Account for timezone names/Decimal coefficients as well as their
+            # native scalar storage before the input deep copy is admitted.
+            visit(node, depth + 1)
+
+    visit(value, 0)
+    return maximum - remaining

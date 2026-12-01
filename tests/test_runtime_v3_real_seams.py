@@ -285,8 +285,13 @@ def test_source_resume_replays_pending_record_with_original_provenance(tmp_path)
 
 def test_native_operation_has_one_type_authority():
     from demiflow.data.dataflow_operation import NativeOperation as public
-    from demiflow.execution.contracts.dataflow import NativeOperation as contract
-    assert public is contract
+    from demiflow.execution.contracts import dataflow
+    from demiflow.execution.executors import dataflow_api
+    from demiflow.planning import dataflow_compile
+    assert public is dataflow_api.NativeOperation is dataflow_compile.NativeOperation
+    assert public.__module__ == "demiflow.data.dataflow_operation"
+    assert public.__qualname__ == "NativeOperation"
+    assert not hasattr(dataflow, "NativeOperation"), "02 declaration is not a 16 wire DTO"
 
 
 @pytest.mark.parametrize("override", [None, 0, -1, 1, 2, 4, 12])

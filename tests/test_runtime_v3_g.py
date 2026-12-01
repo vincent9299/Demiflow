@@ -389,10 +389,10 @@ def test_g011():
     with pytest.raises(ValueError):
         execution_instances(nodes, edges, actions)  # 1025 enumeration budget preserved
 
-    native = NativeOperation(kind="raw_fetch", configuration={"url": "u", "nested": {"a": [1, 2]}},
+    native = NativeOperation(kind="prompt", configuration={"url": "u", "nested": {"a": [1, 2]}},
                              bindings={"out": "o"}, factory=CallableSpec.create(_fn))
     facts = operation_facts(native)
-    assert facts["kind"] == "raw_fetch"
+    assert facts["kind"] == "prompt"
     assert facts["native"] is True
     assert facts["arguments"]["configuration"] == {"url": "u", "nested": {"a": [1, 2]}}
     assert type(facts["arguments"]["configuration"]["nested"]) is dict  # deep-thawed, not proxy
