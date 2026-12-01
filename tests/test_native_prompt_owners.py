@@ -134,9 +134,9 @@ def test_native_pending_input_precedes_mutating_predicate(tmp_path, fixture_http
     monkeypatch.setattr(protocol, 'fault_point', lambda *args: None)
     before = len(fixture_http['requests'])
     assert 0 < before <= 12
-    from demiflow.execution.journal.run_journal import ExecutionBudgetExceeded
+    from demiflow.operator_llm.errors import PromptBudgetExceededError
     from contextlib import nullcontext
-    with (pytest.raises(ExecutionBudgetExceeded) if request_budget == 12 else nullcontext()):
+    with (pytest.raises(PromptBudgetExceededError, match='request budget exhausted') if request_budget == 12 else nullcontext()):
         with RunContext.resume(reference, execution=ExecutionConfig(worker_mode='thread')) as resumed:
             rows = graph().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert resumed.journal.budget_consumed('requests') == len(fixture_http['requests'])
