@@ -14,6 +14,8 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.dataflow import clone_record
 from demiflow.execution.pipeline.run_context import RunContext
 from _worker_event_fixtures import emit, events
+from demiflow.lance import LanceWriteSpec
+from record_consumer_fixtures import compiled_kernel
 
 
 def record(position):
@@ -79,7 +81,7 @@ def test_actual_task_block_batch_sink_and_same_run_recovery(tmp_path):
     with pytest.raises(Interrupted):
         with RunContext.start(tmp_path / 'run') as run, _local_execution(batch_rows=3):
             ref = run.ref
-            build().write_lance(str(output), schema=schema, mode='create')
+            build().write(LanceWriteSpec(str(output), schema=schema, mode='create'), mode='create').run()
             commits = run.journal.execution_commits('action-1')
             assert commits[-1]['status'] == 'acked'
             raise Interrupted()
@@ -87,7 +89,7 @@ def test_actual_task_block_batch_sink_and_same_run_recovery(tmp_path):
     assert sorted(event['row'] for event in before_events if event['event'] == 'before') == list(range(7))
     assert sorted(event['row'] for event in before_events if event['event'] == 'after') == list(range(7))
     with RunContext.resume(ref) as run, _local_execution(batch_rows=3):
-        build().write_lance(str(output), schema=schema, mode='create')
+        build().write(LanceWriteSpec(str(output), schema=schema, mode='create'), mode='create').run()
         assert run.journal.execution_commits('action-1') == commits
     assert events(path) == before_events
     dataset = lance.dataset(str(output))
@@ -96,19 +98,40 @@ def test_actual_task_block_batch_sink_and_same_run_recovery(tmp_path):
         {'id': i, 'value': i + 10} for i in range(7)]
 
 
-def test_native_cached_forwarding_keeps_provenance_but_clears_changed_row_schema():
-    # Native forwarding component, not a simulated public execution result.
-    from demiflow.execution.kernels.model_state import _CachedMapKernel
+def test_native_cached_forwarding_keeps_provenance_but_clears_changed_row_schema(tmp_path):
+    import time
     from demiflow.execution.contracts.dataflow import ArtifactRef
+    from demiflow.execution.operator_bindings.dataflow_model_factory import CacheFactory
+    from demiflow.data.result_cache import CachedMap
+    calls = tmp_path / 'calls'
+    def compute(row):
+        with calls.open('a') as stream:
+            stream.write('computed\n')
+        return {'answer': 7, 'nested': [1, 2]}
+    dataset = data.from_items([]).map(compute, execution='inline',
+        cache={'cache_dir':tmp_path/'cache', 'version':'original-v1'})
     original = record({'coordinates': [1, 2], 'dataflow_task': {'group': 'g', 'ordinal': 3}})
     block = BlockPartition(hashlib.sha256(b'block').hexdigest(), 0, 2)
     original = clone_record(original, block_partition=block,
         schema_ref=ArtifactRef('a' * 64, 1, 'test-store', 'a' * 64, 'application/x-arrow'))
-    kernel = _CachedMapKernel.__new__(_CachedMapKernel)
-    kernel._async = False
-    kernel._cached = lambda row: {'answer': 7}
-    output = list(kernel.push('input', original))[0]
-    assert output.source_position == original.source_position
-    assert output.block_partition == original.block_partition
-    assert output.record_id == original.record_id and output.sequence == original.sequence
-    assert output.schema_ref is None and thaw_record_value(output.inline) == {'answer': 7}
+    with compiled_kernel(tmp_path, dataset) as (kernel, runtime, node):
+        assert runtime.programs[node.occurrence_id].value.target is CacheFactory
+        def invoke(record):
+            output = list(kernel.push('main', record))
+            deadline = time.monotonic() + 5
+            while not output and time.monotonic() < deadline:
+                output.extend(kernel.poll())
+                time.sleep(.001)
+            assert len(output) == 1
+            return output[0]
+        first = invoke(original)
+        for output in (first, invoke(original)):
+            assert output.source_position == original.source_position
+            assert output.block_partition == original.block_partition
+            assert output.record_id == original.record_id and output.sequence == original.sequence
+            assert output.schema_ref is None
+            assert thaw_record_value(output.inline) == {'answer': 7, 'nested': [1, 2]}
+        # Detached consumer values cannot mutate the stored raw cached answer.
+        thaw_record_value(first.inline)['nested'].append(99)
+        assert thaw_record_value(invoke(original).inline)['nested'] == [1, 2]
+    assert calls.read_text().splitlines() == ['computed']

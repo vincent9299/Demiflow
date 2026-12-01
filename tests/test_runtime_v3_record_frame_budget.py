@@ -16,6 +16,7 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import identity, document
 from demiflow.execution.contracts import record_codec as frames
 from test_runtime_v3_c import bounds
+from record_consumer_fixtures import record_limits, compiled_kernel
 
 
 def _record(row, position=None):
@@ -30,9 +31,7 @@ def _rows():
 def test_real_small_budget_typed_rows_keep_payload_bound(tmp_path):
     rows = _rows()
     assert all(3000 < len(_encode_payload(row, max_bytes=4096)) < 4096 for row in rows)
-    limits = {'memory_bytes': 1024 * 1024, 'max_row_bytes': 4096,
-              'max_batch_bytes': 8192, 'max_state_bytes': 32768,
-              'checkpoint_rows': 1, 'checkpoint_interval_ms': 60000}
+    limits = record_limits(rows)
     with RunContext.start(tmp_path / 'run', limits=limits) as run:
         with _local_execution(workers=2):
             actual = data.from_items(rows).map(lambda row: row).take_all(max_rows=1_000_000, max_bytes=1024**3)
@@ -105,8 +104,7 @@ def test_real_nonfinal_ack_resume_and_stored_handle_keep_wide_typed_rows(tmp_pat
         time.sleep(.02)
         return row
     def flow(): return data.from_items(rows).map(business)
-    limits = {'memory_bytes':1024*1024, 'max_row_bytes':4096, 'max_batch_bytes':8192,
-              'max_state_bytes':32768, 'checkpoint_rows':1, 'checkpoint_interval_ms':60000}
+    limits = record_limits(rows)
     original = DataflowCheckpointCoordinator.commit
     prefixes = []
     class Interrupted(Exception): pass
@@ -157,13 +155,32 @@ def test_codec_credit_retry_does_not_advance_route_or_identity():
     assert actual == expected and counters.values() == {spec.channel_id:1}
 
 
+def test_original_one_mib_control_refusal_precedes_worker_start(tmp_path, monkeypatch):
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
+    started = []
+    def forbidden(execution):
+        started.append(execution)
+        pytest.fail('insufficient original control grant started workers')
+    monkeypatch.setattr(DataflowExecution, 'start', forbidden)
+    with pytest.raises(DataflowError, match='Original control reservation') as error:
+        with RunContext.start(tmp_path/'rejected', limits={'memory_bytes':1024*1024,
+                'max_row_bytes':4096, 'max_batch_bytes':8192, 'max_state_bytes':32768}), _local_execution(workers=2):
+            data.from_items(_rows()).map(lambda row: row).take_all(max_rows=3, max_bytes=16384)
+    assert error.value.code == 'RESOURCE_INFEASIBLE' and started == []
+
+
 def test_real_near_row_limit_scalar_uses_bounded_old_frame(tmp_path):
     row = {'value':'"\\' * 1000}
     encoded = _encode_payload(row, max_bytes=4096)
     assert 4000 <= len(encoded) <= 4096
-    with RunContext.start(tmp_path/'run', limits={'memory_bytes':1024*1024,
-            'max_row_bytes':4096,'max_batch_bytes':8192,'max_state_bytes':32768}), _local_execution(workers=2):
-        assert data.from_items([row]).size_bytes() == len(encoded)
+    with RunContext.start(tmp_path/'run', limits=record_limits([row])) as run, _local_execution(workers=2):
+        saved = data.from_items([row]).materialize()
+        try:
+            actual = saved.take_all(max_rows=1, max_bytes=4096)
+            assert actual == [row] and _encode_payload(actual[0], max_bytes=4096) == encoded
+            assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
+        finally:
+            saved.release()
 
 
 def test_source_pending_keeps_old_bytes_and_restores_actual_near_limit_payload(tmp_path):
@@ -258,20 +275,52 @@ def test_binary_codec_workspace_covers_decode_and_canonical_copies(monkeypatch):
                 frames.decode_document(raw, record_id=record.record_id, sequence=0,bounds=b)
 
 
-def test_kernel_retained_credit_cannot_be_waited_away():
+def test_kernel_retained_credit_cannot_be_waited_away(tmp_path):
     import threading
     from types import SimpleNamespace
     from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
-    runner = SimpleNamespace(bounds=bounds(timeout_ms=1), services=SimpleNamespace(check_stop=lambda:None),
-        _condition=threading.Condition(), _wake_generation=0, _peer=SimpleNamespace(_bytes=100),
-        e=SimpleNamespace(_kernels={'one':SimpleNamespace(retained_resident_bytes=200)}))
-    observed=[]
-    def blocked(*,resident_bytes,retained):
-        observed.append(retained)
-        frames._admit(retained+100,250)
-    with pytest.raises(DataflowError, match='workspace'):
-        WorkerGraphRunner._frame_call(runner, blocked)
-    assert observed == [300]  # Even all 100 peer bytes freed leaves 300 > 250.
+    from demiflow.execution.worker.frame_workspace import FrameWorkspace
+    from demiflow.execution.exchange.dataflow_transport import PeerBuffers
+    from test_d11_transports import endpoint
+    dataset = data.from_items([]).map_batches(lambda rows: rows, batch_size=2)
+    with compiled_kernel(tmp_path, dataset) as (kernel, runtime, node):
+        row = _record({'value':'held batch row'})
+        assert list(kernel.push('main', row)) == []
+        kernel_bytes = kernel.retained_resident_bytes
+        assert kernel_bytes > 0
+        peer = PeerBuffers(bounds=runtime.bounds, endpoint=endpoint('frame-held'), serve=False)
+        locator = peer.put((row,), format='records', row_count=1, encoded_bytes=row.encoded_bytes,
+                           carriers=('local_ref',), deadline_ms=1000)
+        held = peer.retained_bytes
+        assert held > 0
+        # Even after every peer byte really exits, the actual kernel batch
+        # plus this 100-byte codec cannot fit. Waiting may not erase the batch.
+        limit = kernel_bytes + 99
+        runner = SimpleNamespace(bounds=replace(runtime.bounds, timeout_ms=1, max_resident_bytes=limit),
+            services=SimpleNamespace(check_stop=lambda:None, assignment=None),
+            _condition=threading.Condition(), _wake_generation=0, _peer=peer,
+            _checkpoint_window=None, _checkpoint_metadata_bytes=0,
+            e=SimpleNamespace(_kernels={'one':kernel}, _frame_workspace=FrameWorkspace(limit, lambda reason:None)))
+        observed=[]
+        def blocked(*, resident_bytes, retained):
+            observed.append(retained)
+            frames.admit_workspace(100, runner.bounds, resident_bytes=resident_bytes, retained=retained)
+        try:
+            with pytest.raises(DataflowError, match='workspace'):
+                WorkerGraphRunner._frame_call(runner, blocked)
+            assert observed == [held + kernel_bytes]
+            assert peer.retained_bytes == held and kernel.retained_resident_bytes == kernel_bytes
+            peer.release(locator['key'])
+            assert peer.retained_bytes == 0
+            with pytest.raises(DataflowError, match='workspace'):
+                WorkerGraphRunner._frame_call(runner, blocked)
+            assert observed[-1] == kernel_bytes
+            list(kernel.finish('main'))
+            assert kernel.retained_resident_bytes == 0
+            WorkerGraphRunner._frame_call(runner, blocked)
+            assert observed[-1] == 0
+        finally:
+            peer.close()
 
 
 def test_binary_preparse_charge_survives_noncanonical_field_order_and_tag_escapes():
