@@ -89,7 +89,7 @@ def test_coverage_is_stated_not_assumed(result):
     assert kinds('transform') - typed == {'prompt', 'embedding', 'agent'}
     assert all('native_operation' not in node and 'native_key' not in node['configuration'] for node in nodes)
     retired = {name: item for name, item in result['cases'].items() if name.startswith('retired_native/')}
-    assert len(retired) == 8 and all(not item['ok'] and item['error'].startswith(
+    assert len(retired) == 10 and all(not item['ok'] and item['error'].startswith(
         'DataflowError:UNSUPPORTED_CAPABILITY') for item in retired.values())
     keys = {key for node in nodes for key in node['configuration']}
     for branch in ('default_batch_size', 'task_group', 'task_origin', 'task_batch_rows', 'streaming_map',

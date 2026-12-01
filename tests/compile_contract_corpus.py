@@ -39,7 +39,7 @@ from demiflow.collect.documents import DecodeDocument
 from demiflow.collect.image_resize import EncodeImage
 from demiflow.collect.wiki_syntax import ParseWikitext
 from demiflow.collect.reading import ReadDocuments
-from demiflow.collect import FetchPolicy, LocalSource
+from demiflow.collect import FetchPolicy, LocalSource, DocumentLibraryTarget, ReadDocumentReceipt
 from demiflow.operator_llm.packing import PackPromptInputs
 from demiflow.operator_llm import load_prompt_pack
 
@@ -463,10 +463,16 @@ CASES = {
     'admit_rows': lambda c: case(c.rows().admit_rows(path=c.path('admit'), key='k')),
     'deduplicate': lambda c: case(c.rows().deduplicate('k', path=c.path('dedup'), key='k')),
     'prepend': lambda c: case(c.rows([{'x': 0}]).union(c.rows(), ordered=True)),
-    'register_documents': lambda c: case(c.rows([{'request': 'r'}]).register_documents(
-        request='request', output='o', library=c.library())),
-    'register_documents_batch': lambda c: case(c.rows([{'request': 'r'}]).register_documents(
-        request='request', output='o', library=c.library(), batch_size=4)),
+    'document_write': lambda c: case(c.rows([{'request': 'r'}]).write(
+        DocumentLibraryTarget(c.library(), 'request', batch_rows=1, max_bytes=4096,
+            max_document_bytes=4096, max_receipt_bytes=2048, index_cache_mb=1),
+        mode='write', commit_scope='batch', output_ref='receipt_ref').map(
+            ReadDocumentReceipt(column='receipt_ref', output='o', max_receipt_bytes=2048))),
+    'document_write_batch': lambda c: case(c.rows([{'request': 'r'}]).write(
+        DocumentLibraryTarget(c.library(), 'request', batch_rows=4, max_bytes=4096,
+            max_document_bytes=4096, max_receipt_bytes=2048, index_cache_mb=1),
+        mode='write', commit_scope='batch', output_ref='receipt_ref').map(
+            ReadDocumentReceipt(column='receipt_ref', output='o', max_receipt_bytes=2048))),
     'read_documents': lambda c: case(c.rows([{'request': 'r'}]).map(ReadDocuments(
         request='request', output='o', context=c.reading()))),
     'read_object': lambda c: case(c.rows().map_fetch(request='ref', output='o',
@@ -543,13 +549,14 @@ def _direct_native(c, name):
 
 NATIVE_NAMES = ('prompt', 'embedding', 'agent', 'lance_lookup',
                 'search_vectors', 'map_search_web', 'deduplicate', 'group_batches', 'stream_prepend',
-                'register_documents', 'register_documents_batch', 'read_documents', 'pack_prompt_inputs',
+                'read_documents', 'pack_prompt_inputs',
                 'read_local_object', 'decode_document', 'encode_image', 'parse_wikitext')
 for _name in NATIVE_NAMES:
     CASES['native/' + _name] = lambda c, name=_name: _direct_native(c, name)
 
 # D15 names remain explicit refusal cases; they must never regain a factory.
-for _name in ('fetch', 'raw_fetch', 'enqueue', 'queue_produce', 'ack_queue', 'queue_ack', 'save_lance', 'search_web'):
+for _name in ('fetch', 'raw_fetch', 'enqueue', 'queue_produce', 'ack_queue', 'queue_ack', 'save_lance', 'search_web',
+              'register_documents', 'register_documents_batch'):
     CASES['retired_native/' + _name] = lambda c, name=_name: _direct_native(c, name)
 
 # Executor defaults: the same plans with and without each stand-in executor.
