@@ -69,6 +69,11 @@ def _source_schema_reader():
     return literal_schema
 
 
+def _source_fixed_dataset_reader():
+    from demiflow.execution.sources.snapshots import declared_fixed_dataset_source
+    return declared_fixed_dataset_source
+
+
 @dataclass(frozen=True)
 class CompileInputs:
     defaults: CompileDefaults = CompileDefaults()
@@ -80,6 +85,7 @@ class CompileInputs:
     control_declarations: Mapping[str, str] = field(default_factory=dict)
     control_replay: tuple[tuple[int, str, ExecutionLimits], ...] | None = None
     node_groups: Mapping[str, int] = field(default_factory=dict)
+    source_fixed_dataset: Callable = field(default_factory=_source_fixed_dataset_reader)
 
     def __post_init__(self):
         object.__setattr__(self, 'control_declarations', freeze_control_bindings(self.control_declarations))

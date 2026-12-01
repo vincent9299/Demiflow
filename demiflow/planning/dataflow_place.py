@@ -934,6 +934,8 @@ def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow)
         raise _error("INVALID_CONTRACT", "duplicate source snapshot")
     if snapshot_ids != set(graph.sources):
         raise _error("SOURCE_CHANGED", "source snapshots drift from the graph sources")
+    from .dataflow_training import validate_fixed_dataset_sources
+    validate_fixed_dataset_sources(graph, physical.sources)
     split_ids: set[str] = set()
     for split in physical.splits:
         if split.source_id not in snapshot_ids:
@@ -1612,6 +1614,8 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
     snapshot_ids = {snapshot.source_id for snapshot in snapshots}
     if snapshot_ids != set(graph.sources):
         raise _error("SOURCE_CHANGED", "snapshots must cover exactly the graph sources")
+    from .dataflow_training import validate_fixed_dataset_sources
+    validate_fixed_dataset_sources(graph, snapshots)
     for split in splits:
         if split.source_id not in snapshot_ids:
             raise _error("SOURCE_CHANGED", "split references an unknown source", split_id=split.split_id)

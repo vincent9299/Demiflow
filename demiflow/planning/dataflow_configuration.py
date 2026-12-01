@@ -52,7 +52,7 @@ STAGES = ('capture', 'graph', 'budget', 'final')
 # or future 'invariant' category. The shape predicates remain in COMPILER_KEYS.
 _REJECT_BINDINGS = frozenset({'occurrence_binding', 'program_binding', 'terminal_kind'})
 _REJECT_SHAPES = frozenset({'actor_binding_version', 'occurrence_id', 'program',
-    'local_read_roots', 'publication_workspace', 'row_result', 'task_batch_rows', 'task_group', 'task_origin', 'terminal_memory'})
+    'fixed_dataset_source', 'local_read_roots', 'publication_workspace', 'row_result', 'task_batch_rows', 'task_group', 'task_origin', 'terminal_memory'})
 _NEW = object()
 _HISTORY_REVALIDATION = object()
 _SCHEMA_ONLY = object()
@@ -96,6 +96,15 @@ def _flag(value) -> bool:
 
 def _true(value) -> bool:
     return value is True
+
+
+def fixed_dataset_source(value) -> bool:
+    """The closed passive reference shape admitted by source capture."""
+    return (isinstance(value, Mapping) and len(value) == 2
+            and set(value) == {'schema', 'reference_kind'}
+            and type(value['schema']) is str and type(value['reference_kind']) is str
+            and value['schema'] == 'demiflow.fixed_dataset_source.v1'
+            and value['reference_kind'] == 'lance')
 
 
 def _terminal_memory(value) -> bool:
@@ -165,6 +174,8 @@ def _local_read_roots(value):
 
 
 COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
+    _key('fixed_dataset_source', 'capture', fixed_dataset_source,
+         'passive complete source reference capability; snapshot/version proof is separate'),
     _key('control_declaration_id', 'shared', _text, 'canonical shared execution declaration bound after graph adaptation'),
     _key('node_concurrency', 'capture', lambda value: value is None or _count(value), 'run-wide node call limit'),
     _key('concurrency_group', 'capture', lambda value: value is None or _text(value), 'reference to the frozen run execution group'),
@@ -328,6 +339,7 @@ def _admitted(node) -> frozenset | None:
     if node.kind in ('source', 'relational'):
         keys = SOURCE_KEYS.get(kind)
         return None if keys is None else (keys | {'occurrence_id', SCHEMA_KEY, 'graph_observe', 'codec_min_bytes'}
+                                         | ({'fixed_dataset_source'} if node.kind == 'source' else set())
                                          | (contract if node.kind == 'relational' else set()))
     common = {'occurrence_id', 'program', 'codec_min_bytes', 'call_input_min_bytes', 'call_output_min_bytes'} | GRAPH_MARKS | SHARED_KEYS
     common |= contract

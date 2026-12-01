@@ -3,11 +3,10 @@ from dataclasses import replace
 
 from ..data.native_options import parse_native_options
 from ..data.plan import CallableSpec, MapBatchesOp
-from ..data.sources import LanceSource
 from ..execution.contracts.dataflow import FitJobNode, FitJobStage, InputPort, KernelSpec, ProgramDeclaration, ValueEdge
 from ..execution.contracts.dataflow_errors import DataflowError
-from ..lance.model import LanceScanSpec
 from .dataflow_budget import default_profile
+from .dataflow_configuration import fixed_dataset_source
 
 
 FIT_CONFIGURATION_FIELDS = frozenset({'semantics', 'train_schema', 'monitor_schemas', 'media_fields',
@@ -16,8 +15,9 @@ FIT_CONFIGURATION_FIELDS = frozenset({'semantics', 'train_schema', 'monitor_sche
 
 def _fixed_input(capture, source, plan, path):
     child = capture.capture_chain(source, plan, path)
-    if (not plan.operations and isinstance(source, LanceSource) and isinstance(source.query, LanceScanSpec)
-            and not (source.query.columns or source.query.projection or source.query.filter or source.query.limit)):
+    node = capture.nodes[child]
+    if (not plan.operations and node.kind == 'source'
+            and fixed_dataset_source(node.kernel.configuration.get('fixed_dataset_source'))):
         return capture.nodes[child].occurrence_id
     if child not in capture.fixed_inputs:
         kernel = KernelSpec("fixed_dataset", None, {"kind": "fixed_dataset"}, (InputPort("main", "incremental", "none", None),),
@@ -141,7 +141,8 @@ def validate_values(graph, nodes):
         connected[target] = edge
         if edge.kind == "fixed_dataset":
             node = nodes.get(edge.producer)
-            fixed = node and (node.kind == "source" and node.kernel.kind == "lance" or
+            fixed = node and (node.kind == "source"
+                               and fixed_dataset_source(node.kernel.configuration.get('fixed_dataset_source')) or
                                node.kind == "terminal" and node.kernel.kind == "fixed_dataset"
                                and node.kernel.configuration.get("sink_id") == node.occurrence_id)
             if not fixed or edge.consumer not in jobs:
@@ -169,7 +170,7 @@ def validate_values(graph, nodes):
 
 
 def reference_only_sources(graph):
-    """Such Lance sources supply a version, and own zero row participants."""
+    """Declared direct sources supply a fixed reference, with zero row participants."""
     fixed = {edge.producer for edge in graph.value_edges if edge.kind == "fixed_dataset"}
     row_sources = {edge.producer for edge in graph.edges}
     return (fixed & set(graph.sources)) - row_sources
@@ -223,3 +224,24 @@ def validate_training_inputs(graph, physical, *, bounds):
                 raise DataflowError("UNSUPPORTED_CAPABILITY", "training inputs require a fixed finite dataset",
                                     context={"source_id": key})
             roots.update(inputs.get(key, ()))
+
+
+def validate_fixed_dataset_sources(graph, snapshots):
+    """Bind passive source capabilities to the original fixed physical facts."""
+    by_id = {snapshot.source_id: snapshot for snapshot in snapshots}
+    for node in graph.nodes:
+        if node.kind != 'source':
+            continue
+        snapshot = by_id[node.occurrence_id]
+        declared = node.kernel.configuration.get('fixed_dataset_source')
+        actual = snapshot.immutable_identity.get('fixed_dataset_source')
+        if ('fixed_dataset_source' not in node.kernel.configuration
+                and 'fixed_dataset_source' not in snapshot.immutable_identity):
+            continue
+        if not fixed_dataset_source(declared) or not fixed_dataset_source(actual):
+            raise DataflowError('INVALID_CONTRACT', 'Fixed dataset source declaration or snapshot is invalid')
+        version = snapshot.immutable_identity.get('version')
+        if (declared != actual or snapshot.kind != declared['reference_kind']
+                or snapshot.finite is not True or snapshot.replay != 'seek'
+                or type(version) is not int or version < 1):
+            raise DataflowError('SOURCE_CHANGED', 'Fixed dataset source differs from its sealed capability')

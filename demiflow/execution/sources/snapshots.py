@@ -16,6 +16,7 @@ import os
 import pickle
 import tempfile
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Mapping
 
 from demiflow.data.datasource import Datasource
@@ -32,6 +33,58 @@ _REPLAY_KINDS = ("seek", "durable_spool", "attempt_only")
 _SOURCE_KINDS = {"ItemsSource": "items", "RangeSource": "range", "FileSource": "file",
                  "SqlSource": "sql", "LanceSource": "lance", "MaterializedSource": "materialized",
                  "IterableSource": "iterable", "task": "datasource"}
+_FIXED_DATASET_SOURCE = MappingProxyType({
+    'schema': 'demiflow.fixed_dataset_source.v1', 'reference_kind': 'lance'})
+
+
+def declared_fixed_dataset_source(source: SourcePlan, *, bounds: Bounds) -> Mapping | None:
+    """Describe a complete, directly provable connector without opening its data.
+
+    Only the exact ordinary Lance scan has this capability today. Transformed
+    scans, search and unknown reader subclasses require ordinary materialization.
+    The descriptor proves no data/version; snapshotting pins that separately.
+    """
+    if not isinstance(source, SourcePlan) or type(bounds) is not Bounds:
+        raise DataflowError('INVALID_CONTRACT', 'Fixed dataset declaration requires a source and Bounds')
+    if type(source) is not LanceSource:
+        return None
+    from demiflow.lance.model import LanceVectorSearchSpec
+    query = source.query
+    if not isinstance(query, (LanceScanSpec, LanceVectorSearchSpec)):
+        raise DataflowError('INVALID_CONTRACT', 'Fixed dataset source has an invalid query declaration')
+    if type(query) is not LanceScanSpec:
+        return None
+    if query.columns or query.projection or query.filter is not None or query.limit is not None:
+        return None
+    if query.version is not None and (type(query.version) is not int or query.version < 1):
+        raise DataflowError('INVALID_CONTRACT', 'Fixed dataset source has an invalid version')
+    if len(document(dict(_FIXED_DATASET_SOURCE))) > bounds.max_control_bytes:
+        raise DataflowError('BUDGET_EXCEEDED', 'Fixed dataset declaration exceeds the control bound')
+    return _FIXED_DATASET_SOURCE
+
+
+def validate_fixed_dataset_snapshot(snapshot: SourceSnapshot, *, declaration) -> None:
+    """Check the original complete connector/version facts before direct consumption."""
+    fixed = snapshot.immutable_identity
+    if (not isinstance(declaration, Mapping) or declaration != _FIXED_DATASET_SOURCE
+            or fixed.get('fixed_dataset_source') != declaration
+            or snapshot.kind not in ('lance', 'LanceSource')
+            or snapshot.finite is not True or snapshot.replay != 'seek'
+            or fixed.get('kind') != 'LanceSource'
+            or type(fixed.get('version')) is not int or fixed['version'] < 1):
+        raise DataflowError('INVALID_CONTRACT', 'Fixed dataset source lacks its original complete version proof')
+    query = fixed.get('query')
+    required = {'kind', 'uri', 'version', 'columns', 'filter', 'limit', 'storage_options'}
+    if (not isinstance(query, Mapping) or query.get('kind') != 'scan'
+            or not required <= query.keys()
+            or query.keys() - required - {'projection', 'batch_size', 'batch_readahead', 'fragment_readahead'}
+            or query.get('columns') not in ((), []) or query.get('projection')
+            or query.get('filter') is not None or query.get('limit') is not None
+            or query.get('version') is not None and (type(query['version']) is not int
+                                                     or query['version'] != fixed['version'])
+            or not isinstance(query.get('storage_options'), Mapping)
+            or not isinstance(query.get('uri'), str) or not query['uri']):
+        raise DataflowError('INVALID_CONTRACT', 'Fixed dataset source is not its original complete scan')
 
 
 def _canonical_kind(kind):
@@ -337,6 +390,7 @@ def snapshot_source(
     ordinal = _source_ordinal(source, action)
     source_id = source_id or identity(["dataflow-occurrence-v3", action_id, ordinal])
     facts = _source_facts(source)
+    fixed_dataset = declared_fixed_dataset_source(source, bounds=bounds)
     manifest_ref: ArtifactRef | None = None
 
     if isinstance(source, ItemsSource):
@@ -423,10 +477,15 @@ def snapshot_source(
             or type(source) is MaterializedSource and type(source.handle) is InputMaterializedHandle):
         immutable = {**immutable, 'independent_completion': True}
 
-    return SourceSnapshot(
+    if fixed_dataset is not None:
+        immutable = {**immutable, 'fixed_dataset_source': dict(fixed_dataset)}
+    snapshot = SourceSnapshot(
         source_id=source_id, kind=_canonical_kind(kind), immutable_identity=immutable,
         finite=finite, replay=replay, manifest_ref=manifest_ref,
     )
+    if fixed_dataset is not None:
+        validate_fixed_dataset_snapshot(snapshot, declaration=fixed_dataset)
+    return snapshot
 
 
 def _split(source_id: str, locator: Mapping[str, Any], start_cursor: Mapping[str, Any],
@@ -598,6 +657,9 @@ def verify_source_snapshot(snapshot: SourceSnapshot, *, store: Any, bounds: Boun
         raise DataflowError("INVALID_CONTRACT", f"unknown replay mode: {snapshot.replay}")
     if not isinstance(snapshot.immutable_identity, Mapping):
         raise DataflowError("INVALID_CONTRACT", "snapshot immutable_identity must be a mapping")
+    if 'fixed_dataset_source' in snapshot.immutable_identity:
+        validate_fixed_dataset_snapshot(snapshot,
+            declaration=snapshot.immutable_identity['fixed_dataset_source'])
     from demiflow.execution.compiler_support.capabilities import validate_source_request_policy
     validate_source_request_policy(snapshot.immutable_identity.get('request_policy'))
     kind = _canonical_kind(snapshot.kind)

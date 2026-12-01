@@ -100,12 +100,11 @@ def prove_lance(uri, version, columns, *, source_digest, bounds, check_stop, med
                            count, source_digest)
 
 
-def direct_training_input(source, columns, *, proof, bounds, check_stop, media, media_roots):
+def direct_training_input(source, columns, *, declaration, proof, bounds, check_stop, media, media_roots):
+    from .snapshots import validate_fixed_dataset_snapshot
+    validate_fixed_dataset_snapshot(source, declaration=declaration)
     fixed = source.immutable_identity
     query = fixed['query']
-    if (fixed['kind'] != 'LanceSource' or query['kind'] != 'scan' or query['columns']
-            or query['filter'] or query['limit'] is not None or query.get('projection')):
-        raise ValueError("Only a complete versioned Lance scan can supply a direct training input")
     return prove_lance(query['uri'], fixed['version'], columns, source_digest=proof,
                        bounds=bounds, check_stop=check_stop, media=media, media_roots=media_roots,
                        storage_options=tuple(query['storage_options'].items()))

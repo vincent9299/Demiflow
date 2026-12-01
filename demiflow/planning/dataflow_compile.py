@@ -495,6 +495,10 @@ def validate_graph(graph: DataflowGraph, *, bounds: Bounds) -> None:
     for node in graph.nodes:
         if node.kind == "source" and node.occurrence_id not in graph.sources:
             raise _error("INVALID_CONTRACT", "source node not declared as a source")
+        if 'fixed_dataset_source' in node.kernel.configuration:
+            from .dataflow_configuration import fixed_dataset_source
+            if node.kind != 'source' or not fixed_dataset_source(node.kernel.configuration['fixed_dataset_source']):
+                raise _error('INVALID_CONTRACT', 'Invalid fixed dataset source configuration')
     incoming: dict[str, list[GraphEdge]] = {nid: [] for nid in by_id}
     outgoing: dict[str, list[GraphEdge]] = {nid: [] for nid in by_id}
     seen_edges: set[tuple[str, str, str, str]] = set()
@@ -598,6 +602,9 @@ class _Capture:
         self.defaults = inputs.defaults
         self.report = inputs.report
         self.source_schema = inputs.source_schema
+        self.source_fixed_dataset = inputs.source_fixed_dataset
+        if not callable(self.source_fixed_dataset):
+            raise _error('INVALID_CONTRACT', 'source_fixed_dataset must be a passive capability callback')
         self.explicit_limits = inputs.explicit_limits
         self.control_declarations = inputs.control_declarations
         self.control_replay = inputs.control_replay
@@ -717,6 +724,12 @@ class _Capture:
         schema = self.source_schema(source, bounds=self.bounds)
         if schema is not None:
             semantic = {**semantic, KEY: encode(schema, bounds=self.bounds)}
+        fixed_dataset = self.source_fixed_dataset(source, bounds=self.bounds)
+        if fixed_dataset is not None:
+            from .dataflow_configuration import fixed_dataset_source
+            if not fixed_dataset_source(fixed_dataset):
+                raise _error('INVALID_CONTRACT', 'Invalid fixed dataset source descriptor')
+            semantic = {**semantic, 'fixed_dataset_source': _plain(fixed_dataset)}
         kernel = KernelSpec(
             kind=kind, implementation_ref=None, configuration=_plain(semantic), inputs=(),
             state="none", effect="pure", resource_role="io",

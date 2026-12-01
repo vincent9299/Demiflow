@@ -47,7 +47,11 @@ def place(graph):
     policy, bounds = resolve_runtime_policy({}, {}, provider="local")
     host = HostDescriptor("node", "local", "test", (policy.store_id,),
                           {"cpu": 64, "memory_bytes": 1 << 46}, ())
-    snapshots = tuple(SourceSnapshot(n, "source", {}, True, "seek", None) for n in graph.sources)
+    nodes = {node.occurrence_id: node for node in graph.nodes}
+    snapshots = tuple(SourceSnapshot(n, "lance", {
+        "version": 2, "fixed_dataset_source": nodes[n].kernel.configuration["fixed_dataset_source"],
+    }, True, "seek", None) if "fixed_dataset_source" in nodes[n].kernel.configuration
+        else SourceSnapshot(n, "source", {}, True, "seek", None) for n in graph.sources)
     ref = ArtifactRef("a" * 64, 1, "local", "a", "application/json")
     return compile_physical_dataflow(graph, snapshots, (), policy=policy,
                                      hosts=(host,), bounds=bounds, constants_ref=ref)

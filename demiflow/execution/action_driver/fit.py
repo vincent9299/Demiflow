@@ -171,7 +171,9 @@ def fix_input(occurrence, columns, *, graph, physical, action, image, services, 
     source = next((s for s in physical.sources if s.source_id == occurrence), None)
     proof = source_proof(graph, physical, occurrence)
     if source is not None:
-        return direct_training_input(source, columns, proof=proof, bounds=services.bounds,
+        node = next(node for node in graph.nodes if node.occurrence_id == occurrence)
+        return direct_training_input(source, columns,
+            declaration=node.kernel.configuration.get('fixed_dataset_source'), proof=proof, bounds=services.bounds,
             check_stop=check_stop, media=media, media_roots=media_roots)
     uri, version = publish_training_input(occurrence, proof, action=action, image=image,
         services=services, check_stop=check_stop)
