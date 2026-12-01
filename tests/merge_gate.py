@@ -73,6 +73,7 @@ GUARDS = (
     'tests/test_chunk_local_boundary.py',
     'tests/test_chunk_snapshot_material.py',
     'tests/test_whole_replica_targets.py',
+    'tests/test_replica_target_candidates.py',
     'tests/test_incremental_suffix_capabilities.py',
     'tests/test_incremental_single_worker_capabilities.py',
     'tests/test_collect_flow_contract.py',

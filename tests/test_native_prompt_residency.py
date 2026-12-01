@@ -284,7 +284,7 @@ def test_unproven_whole_residency_keeps_original_incremental_parking(tmp_path, n
     plans = []
 
     def stop_after_plan(*args, **kwargs):
-        edges, residency = select(*args, **kwargs)
+        _, edges, residency = select(*args, **kwargs)
         plans.append((edges, residency))
         assert not any('bounded_resident_whole;' in edge.reason for edge in edges)
         assert any(edge.mode == 'durable_incremental' for edge in edges)

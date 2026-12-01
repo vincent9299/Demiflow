@@ -96,8 +96,9 @@ def test_memory_connected_group_rejected_before_launch(tmp_path, monkeypatch):
     from demiflow.planning import dataflow_place
     # A fixed memory contract cannot be reinterpreted; ordinary new plans may
     # now choose durable boundaries automatically before sealing.
-    def fixed_memory(graph, snapshots, stages, exchanges, *, hosts, bounds, policy):
-        return exchanges, dataflow_place.solve_residency(stages, exchanges, hosts=hosts, bounds=bounds)
+    def fixed_memory(graph, snapshots, stages, exchanges, *, hosts, bounds, policy, **kwargs):
+        return stages, exchanges, dataflow_place.solve_residency(
+            stages, exchanges, hosts=hosts, bounds=bounds, source_domains=kwargs.get('source_domains'))
     monkeypatch.setattr(dataflow_place, '_select_budgeted_residency', fixed_memory)
     launched = []
     monkeypatch.setattr(DataflowExecution, '_prepare_launch', lambda *args: launched.append(args))

@@ -1075,9 +1075,10 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
                               finite_spool_bound=None, source_domains=None):
     """Choose new-plan transport; never reinterpret an already sealed exchange.
 
-    Memory connectivity is a placement preference for ordinary Dataset plans.
-    If it cannot fit, checkpointable boundaries may park a bounded durable
-    window. The fixed-plan solver remains strict about memory co-residency.
+    Return selected stages, exchanges and residency together. Smaller activity
+    targets retain every logical partition; only the original solver proves
+    they fit. If no such candidate fits, checkpointable boundaries may park a
+    bounded durable window. Whole memory cohorts retain their actual demand.
     """
     from demiflow.execution.contracts.dataflow import sealed_execution_ceilings
     ceilings = sealed_execution_ceilings(graph)
@@ -1087,13 +1088,36 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
     from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
     reservation = PublicationReservation(graph, stages, bounds)
     try:
-        return exchanges, solve_residency(stages, exchanges, hosts=hosts, bounds=bounds,
+        return stages, exchanges, solve_residency(stages, exchanges, hosts=hosts, bounds=bounds,
                                          max_active_workers=policy.max_active_workers,
                                          max_cpu_millis=cpu_ceiling, publication_workspace_bytes=publication,
                                          publication_reservation=reservation, source_domains=source_domains)
     except DataflowError as original:
         if original.code != "RESOURCE_INFEASIBLE":
             raise
+        # Target is simultaneous instance preference, not logical membership.
+        # Keep every original partition and route while trying each smaller
+        # preference in stable stage order. The same solver still counts real P
+        # for a whole memory cohort; lowering target cannot hide that demand.
+        while any(stage.replica_target > stage.replica_min for stage in stages):
+            for index, stage in enumerate(stages):
+                if stage.replica_target == stage.replica_min:
+                    continue
+                stages = (*stages[:index], replace(stage,
+                    replica_target=max(stage.replica_min, stage.replica_target // 2)),
+                    *stages[index + 1:])
+                reservation = PublicationReservation(graph, stages, bounds)
+                try:
+                    selected = solve_residency(stages, exchanges, hosts=hosts, bounds=bounds,
+                        max_active_workers=policy.max_active_workers, max_cpu_millis=cpu_ceiling,
+                        publication_workspace_bytes=publication, publication_reservation=reservation,
+                        source_domains=source_domains)
+                except DataflowError as failure:
+                    if failure.code != 'RESOURCE_INFEASIBLE':
+                        raise
+                    original = failure
+                else:
+                    return stages, exchanges, selected
         # Temporal scheduling cannot manufacture a missing device or make one
         # indivisible stage fit. Preserve that real admission error rather than
         # masking it with the disk cost of an irrelevant durable fallback.
@@ -1135,7 +1159,7 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
                     if failure.code != 'RESOURCE_INFEASIBLE':
                         raise
                 else:
-                    return proposal, selected
+                    return stages, proposal, selected
         if not eligible or not candidates or bounds.max_spill_bytes <= 0:
             raise _error("RESOURCE_INFEASIBLE",
                          "memory group cannot fit and its source/state cannot safely park", **original.context) from original
@@ -1206,7 +1230,7 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
                 if total <= bounds.max_spill_bytes:
                     selected = proposal
             try:
-                return selected, solve_residency(stages, selected, hosts=hosts, bounds=bounds,
+                return stages, selected, solve_residency(stages, selected, hosts=hosts, bounds=bounds,
                                                 max_active_workers=policy.max_active_workers,
                                                 max_cpu_millis=cpu_ceiling, publication_workspace_bytes=publication,
                                                 publication_reservation=reservation, source_domains=source_domains)
@@ -1644,7 +1668,7 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
         stages, exchanges = plan_exchanges(graph, stages, policy=policy, bounds=bounds, exchange_overrides=adapted)
     graph_requested_exchanges = exchanges
     try:
-        exchanges, residency = _select_budgeted_residency(
+        stages, exchanges, residency = _select_budgeted_residency(
             graph, snapshots, stages, exchanges, hosts=hosts, bounds=bounds, policy=policy,
             finite_spool_bound=finite_spool_bound, source_domains=source_domains)
     except DataflowError as exc:
