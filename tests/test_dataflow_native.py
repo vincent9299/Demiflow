@@ -60,71 +60,59 @@ def test_native_prompt_admission_uses_only_the_actual_actor_class():
     assert not is_native_prompt_actor(lambda row: row)
 
 
-def test_service_declarations_and_the_configuration_they_add():
-    from demiflow.execution.native_queue.dataflow_acquisition_call import AcquisitionCall
-    from demiflow.execution.native_queue.dataflow_acquisition_call import ProducerCall
-    from demiflow.execution.operator_bindings.dataflow_search import NativeSearchCall
-    from demiflow.execution.native_queue.dataflow_stream_lance import StreamLanceFactory
-    assert native.native_variant(None, None) is None
-    assert native.native_variant(None, _declare(AcquisitionCall, 'finalize', True)) == NativeVariant(
-        'acquisition', {'native_operation': 'finalize'})
-    assert native.native_variant(None, _declare(ProducerCall)) == NativeVariant(
-        'producer', {'native_operation': 'producer'})
-    found = native.native_variant(None, _declare(NativeSearchCall, 'declared-key'))
-    assert found == NativeVariant('search', {'native_operation': 'search', 'native_key': 'declared-key'})
-    assert list(found.configuration) == ['native_operation', 'native_key']   # insertion order is kept
-    assert native.native_variant(None, _declare(StreamLanceFactory, {}, None)).name == 'stream_write'
-    assert native.native_variant(None, _declare(StreamLanceFactory, {}, len)).name == 'stream_write_predicate'
-    assert native.native_variant(None, _declare(len)) is None
-    for cls in (AcquisitionCall, ProducerCall, NativeSearchCall, StreamLanceFactory):
-        assert native.native_variant(None, _declare(_subclass(cls), 'finalize', None)) is None
-        assert native.native_variant(None, _declare(_lookalike(cls), 'finalize', None)) is None
-
-
-def test_acquire_takes_its_key_from_the_declared_actor(tmp_path):
+def test_service_declarations_and_the_configuration_they_add(tmp_path):
     from demiflow import data
-    from demiflow.execution.native_queue.dataflow_fetch import fetch_declaration_key
+    from compile_contract_corpus import Context, bounds
+    from demiflow.execution.operator_bindings.dataflow_search import NativeSearchCall
     from demiflow.execution.operator_bindings.dataflow_model_factory import native_model_declaration
-    from demiflow.objects import LocalObjectStore
-    operation = data.from_items([{'request': 'r'}]).fetch(store=LocalObjectStore(str(tmp_path / 'objs')))._plan.operations[-1]
-    variant = native.native_variant(operation, native_model_declaration(operation))
-    actor = operation.callable.target.__self__
-    assert variant == NativeVariant('acquisition', {'native_operation': 'acquire', 'native_key': fetch_declaration_key(actor)})
+    assert native.native_variant(None, None) is None
+    operation=data.from_items([]).map_search_web(requests='queries',output='found',session=Context(tmp_path).web())._plan.operations[-1]
+    declaration=native_model_declaration(operation)
+    assert declaration.target is NativeSearchCall
+    found=native.native_variant(operation,declaration,bounds=bounds())
+    assert found.name=='resource_effect' and found.state=='none'
+    assert list(found.configuration)==['resource_budget']
+    assert found.configuration['resource_budget']['max_object_bytes']==0
+    assert found.configuration['resource_budget']['max_transfer_bytes']>0
+    assert native.native_variant(None,_declare(len)) is None
+    for cls in (_subclass(NativeSearchCall),_lookalike(NativeSearchCall)):
+        assert native.native_variant(None,_declare(cls,*declaration.constructor_args),bounds=bounds()) is None
 
 
-def test_trait_replacement_is_keyed_by_the_reported_names():
+
+def test_fetch_takes_budget_from_the_original_passive_declaration(tmp_path):
+    from demiflow import data
+    from compile_contract_corpus import bounds
+    from demiflow.execution.operator_bindings.dataflow_model_factory import native_model_declaration
+    operation=data.from_items([]).map_fetch(max_bytes=4096,concurrency=1)._plan.operations[-1]
+    variant=native.native_variant(operation,native_model_declaration(operation),bounds=bounds())
+    declaration=operation.callable.constructor_args[0]
+    assert variant==NativeVariant('resource_material_output',
+        {'resource_budget':declaration.budget_projection(bounds()),'material_output':True})
+
+
+
+def test_trait_replacement_is_keyed_by_generic_capability_names():
     from demiflow.planning.dataflow_compile import _VARIANT_TRAITS
-    names = {native.ACQUISITION, native.PRODUCER, native.SEARCH, native.STREAM_WRITE, native.STREAM_WRITE_PREDICATE}
-    assert set(_VARIANT_TRAITS) == {native.PRODUCER, native.SEARCH, native.STREAM_WRITE} < names
-    assert set(_VARIANT_TRAITS.values()) == {('adapter', 'journaled', 'io', False)}
-    # A user predicate has unproven state; acquisition keeps the traits of the operation that carries it.
-    assert native.STREAM_WRITE_PREDICATE not in _VARIANT_TRAITS and native.ACQUISITION not in _VARIANT_TRAITS
+    assert set(_VARIANT_TRAITS)=={'resource_effect','resource_material_output'}
+    assert set(_VARIANT_TRAITS.values())=={('none','journaled','io',False)}
 
 
-def test_datasource_kind_is_exact_type_not_subclass():
-    from demiflow.execution.sources.queue_history import QueueHistoryDatasource
-    from demiflow.execution.native_queue.queue_source import QueueDatasource
-    def instance(cls):
-        return object.__new__(cls)       # the check reads the type only; no queue is opened
-    assert native.datasource_kind(instance(QueueDatasource)) == 'queue'
-    assert native.datasource_kind(instance(QueueHistoryDatasource)) == 'queue_history'
-    assert native.datasource_kind(instance(_subclass(QueueDatasource))) == 'datasource'
-    assert native.datasource_kind(instance(_subclass(QueueHistoryDatasource))) == 'datasource'
-    assert native.datasource_kind(instance(_lookalike(QueueDatasource))) == 'datasource'
-    assert native.datasource_kind(object()) == 'datasource'
+
+def test_datasources_have_no_domain_dispatch():
+    class CustomSource: pass
+    assert native.datasource_kind(CustomSource())=='datasource'
+    assert native.datasource_kind(object())=='datasource'
 
 
-def test_key_only_and_native_publication_accept_subclasses_as_before():
+
+def test_key_only_source_and_common_publication_contract():
     from demiflow.execution.sources.lance_key_source import LanceKeySource
-    from demiflow.execution.native_queue.queue_sinks import QueueResultSink
-    def instance(cls):
-        return object.__new__(cls)
+    def instance(cls):return object.__new__(cls)
     assert native.is_key_only(instance(LanceKeySource)) and native.is_key_only(instance(_subclass(LanceKeySource)))
     assert not native.is_key_only(instance(_lookalike(LanceKeySource))) and not native.is_key_only(object())
-    assert not native.publishes_natively(instance(QueueResultSink))
-    assert not native.publishes_natively(instance(_subclass(QueueResultSink)))
-    assert native.publishes_natively(instance(_lookalike(QueueResultSink))) and native.publishes_natively(object())
-    assert native.publishes_natively(None)
+    assert native.publishes_natively(object()) and native.publishes_natively(None)
+
 
 
 def test_narrowing_builds_the_key_only_source(tmp_path):
@@ -189,7 +177,8 @@ def test_every_registered_lowering_symbol_resolves_to_a_function_with_the_agreed
     from demiflow.planning import dataflow_compile
     from demiflow.planning.dataflow_compile import _GENERIC_LOWERING, _lowering, compile_kernel_spec
     compiler_symbols = {record.operator[0] for record in kind_records().values() if record.operator is not None}
-    assert compiler_symbols == {_GENERIC_LOWERING, 'demiflow.planning.dataflow_models:build_model_factory'}
+    assert compiler_symbols == {_GENERIC_LOWERING, 'demiflow.planning.dataflow_models:build_model_factory',
+        'demiflow.planning.dataflow_compile:compile_aggregate', 'demiflow.planning.dataflow_compile:compile_write'}
     assert _lowering(_GENERIC_LOWERING) is compile_kernel_spec is dataflow_compile.compile_kernel_spec
     for symbol in compiler_symbols:                      # lower(operation, *, program_ref, bounds)
         parameters = inspect.signature(_lowering(symbol)).parameters
@@ -228,7 +217,7 @@ def test_kernel_symbols_name_real_functions_or_are_listed_as_not_resolvable():
             found = False
         if not found:
             missing.append(symbol)
-    assert len(symbols) == 5
+    assert len(symbols) == 7
     assert missing == KERNEL_SYMBOLS_WITHOUT_A_FUNCTION
 
 

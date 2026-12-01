@@ -94,7 +94,8 @@ def test_retired_lance_checkpoint_is_refused_before_it_reads_or_advances_a_stage
     assert (run.stages, run.reused, run.new, run.previous) == ({}, [], [], 'manifest-digest')
 
 
-def test_queue_module_no_longer_forwards_the_result_sink():
-    from demiflow.execution.native_queue import queue, queue_sinks
-    assert not hasattr(queue, 'QueueResultSink')
-    assert queue_sinks.QueueResultSink is not None
+def test_common_output_has_no_business_queue_special_case():
+    from demiflow.execution.compiler_support.dataflow_native import publishes_natively
+    from demiflow.data.dataset import Dataset
+    assert publishes_natively(object())
+    assert not hasattr(Dataset,'ack_queue') and not hasattr(data,'read_queue')
