@@ -12,7 +12,7 @@ Upstream lane symbols are imported lazily at call time against their frozen
 signatures; no ImportError fallback or stub is provided.
 """
 from __future__ import annotations
-from demiflow.execution.contracts.dataflow import stage_resident_bytes
+from demiflow.execution.contracts.dataflow import stage_resident_bytes, stage_work_buffer_bytes
 
 from contextlib import contextmanager
 from contextvars import copy_context
@@ -145,8 +145,8 @@ class DataflowWorkerExecutor:
         self._control_lock = threading.RLock()
         self._work_condition = threading.Condition(self._control_lock)
         from demiflow.execution.worker.frame_workspace import FrameWorkspace
-        from demiflow.execution.contracts.dataflow import stage_resident_bytes
-        resident = stage_resident_bytes(services.assignment)
+        from demiflow.execution.contracts.dataflow import stage_resident_bytes, stage_work_buffer_bytes
+        resident = stage_work_buffer_bytes(services.assignment)
         frame_bytes = min(services.bounds.max_resident_bytes,
                           services.bounds.max_resident_bytes if resident is None else resident)
         diagnostics = getattr(services, 'diagnostics', None)
@@ -316,7 +316,7 @@ class DataflowWorkerExecutor:
         from demiflow.resources.capacity import track_owned_thread
 
         bounds = self._instance_services.bounds
-        physical_bytes = stage_resident_bytes(assignment)
+        physical_bytes = stage_work_buffer_bytes(assignment)
         if physical_bytes is not None:
             bounds = replace(bounds, max_resident_bytes=min(bounds.max_resident_bytes, physical_bytes))
         peer = PeerBuffers(bounds=bounds,
@@ -482,7 +482,8 @@ class DataflowWorkerExecutor:
     @staticmethod
     def _measured_services(spec, services):
         from dataclasses import replace
-        working = spec.profile.requests['memory_bytes'] - spec.configuration.get('task_load_bytes', 0)
+        working = (spec.profile.requests['memory_bytes'] - spec.configuration.get('task_load_bytes', 0)
+                   - spec.configuration.get('instance_resident_bytes', 0))
         bounded = replace(services.bounds, max_resident_bytes=min(working, services.bounds.max_resident_bytes))
         return _KernelServices(services, services.check_stop, bounded)
 

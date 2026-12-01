@@ -149,7 +149,18 @@ def bind_layouts(graph, stages, exchanges, *, optimize=False):
         bound.append(replace(stage, resident_bytes=resident,
             instance_resident_bytes=fixed, work_buffer_bytes=resident - fixed,
             output_distributions={occ: outputs[occ] for occ in stage.occurrences}))
-    return tuple(bound), tuple(replace(edge, distribution=routed[edge.edge_id]) for edge in selected)
+    owners = {occ: stage for stage in bound for occ in stage.occurrences}
+    edges = {edge.edge_id: edge for edge in graph.edges}
+    # The channel window is part of each endpoint's same work grant. Seal
+    # this common ceiling, rather than letting each Worker clamp it differently
+    # and later compare its completion against a larger run-wide window.
+    channels = []
+    for edge in selected:
+        logical = edges[edge.edge_id]
+        window = min(edge.credit_bytes, owners[logical.producer].work_buffer_bytes,
+                     owners[logical.consumer].work_buffer_bytes)
+        channels.append(replace(edge, distribution=routed[edge.edge_id], credit_bytes=window))
+    return tuple(bound), tuple(channels)
 
 
 def validate_layouts(graph, physical):

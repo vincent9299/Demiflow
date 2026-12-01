@@ -99,6 +99,8 @@ def test_runtime_work_view_preserves_physical_services_and_sealed_limits(tmp_pat
         view = parent.with_work(current, assignment_epoch=assignment_epoch,
                                 journal=parent.journal, store=parent.store)
         assert parent.work is None and parent.assignment_epoch is None
+        stage = next(stage for stage in parent.assignment.stages if stage.stage_id == current.stage_id)
+        assert view.bounds.max_resident_bytes <= stage.work_buffer_bytes
         assert view.sealed_bounds is parent.sealed_bounds
         assert view.store is parent.store and view.journal is parent.journal
         assert view.constants is parent.constants and view.programs is parent.programs
@@ -110,6 +112,9 @@ def test_runtime_work_view_preserves_physical_services_and_sealed_limits(tmp_pat
                         {'bounds': replace(parent.bounds, max_open_files=parent.bounds.max_open_files+1)}):
             with pytest.raises(DataflowError):
                 replace(view, **changes)
+        if stage.work_buffer_bytes < parent.bounds.max_resident_bytes:
+            with pytest.raises(DataflowError, match='work buffer'):
+                replace(view, bounds=parent.bounds)
         seen.append(current.work_id)
         return original(endpoint, current, assignment_epoch=assignment_epoch, **kwargs)
 

@@ -2483,6 +2483,10 @@ class RuntimeServices:
                 raise _err('RuntimeServices.work must be a PartitionWork')
             _int(self.assignment_epoch, 'RuntimeServices.assignment_epoch', minimum=1, maximum=2**63-1)
             lease = self.assignment.lease
+            stage = next((value for value in self.assignment.stages if value.stage_id == self.work.stage_id), None)
+            if stage is None or (stage.work_buffer_bytes is not None
+                    and self.bounds.max_resident_bytes > stage.work_buffer_bytes):
+                raise _err('RuntimeServices work exceeds its sealed work buffer')
             if self.work.stage_id != lease.stage_id or self.work.partition_id not in lease.partition_ids:
                 raise _err('RuntimeServices.work is outside the physical service range')
             from .dataflow_codec import compute_whole_work_id
@@ -2499,10 +2503,15 @@ class RuntimeServices:
         """
         if self.work is not None or work is None:
             raise _err('A work view must be created from physical services')
+        stage = next((value for value in self.assignment.stages if value.stage_id == work.stage_id), None)
+        working = self.bounds if bounds is None else bounds
+        if stage is not None and stage.work_buffer_bytes is not None:
+            working = replace(working, max_resident_bytes=min(
+                working.max_resident_bytes, stage.work_buffer_bytes, stage_work_buffer_bytes(self.assignment)))
         bound = copy(self)
         for name, value in (('work', work), ('assignment_epoch', assignment_epoch),
                             ('journal', journal), ('store', store),
-                            ('bounds', self.bounds if bounds is None else bounds)):
+                            ('bounds', working)):
             object.__setattr__(bound, name, value)
         bound._validate_work_view()
         return bound
@@ -3203,6 +3212,14 @@ def stage_resident_bytes(assignment):
     """Project the immutable assignment's resident grant; no runtime capability."""
     stages = getattr(assignment, 'stages', ())
     return (sum(max(stage.resident_bytes, stage.profile.requests['memory_bytes'])
+                for stage in stages) if stages else None)
+
+
+def stage_work_buffer_bytes(assignment):
+    """Project work capacity from the original grant, excluding fixed owners once."""
+    stages = getattr(assignment, 'stages', ())
+    return (sum(stage.work_buffer_bytes if stage.work_buffer_bytes is not None else
+                max(stage.resident_bytes, stage.profile.requests['memory_bytes'])
                 for stage in stages) if stages else None)
 
 

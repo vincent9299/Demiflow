@@ -1662,7 +1662,7 @@ class WorkerGraphRunner:
                     encoded_bytes=_row_bytes(row, max_bytes=self.bounds.max_row_bytes))
             route_sequence = self.e._channels.routing.values().get(spec.channel_id, 0)
             routes, raw = self._frame_call(_route_record_document, routed_input, spec=spec,
-                state=self.e._channels.routing, bounds=self.bounds,
+                state=self.e._channels.routing, bounds=self.bounds, producer_partition=self.partition,
                 encode=spec.mode != 'memory_incremental')
             for routed in routes:
                 from demiflow.execution.contracts.recovery_contract import identity
