@@ -51,12 +51,17 @@ def owner(store, ref):
     contribution = NS(participant_id='worker', sinks={'write_lance':ref}, final=False)
     value.e = NS(_restore_image=NS(contributions=(contribution,)),
                  _participant_ids=lambda:('worker',), _kernels={}, _readers={})
+    value._restore_contribution = contribution
+    value._checkpoint_window = None
+    value._checkpoint_metadata_bytes = 0
+    from demiflow.execution.worker.frame_workspace import FrameWorkspace
+    value.e._frame_workspace = FrameWorkspace(value.bounds.max_resident_bytes, lambda _: None)
     value._terminal_spec = make('KernelSpec', kind='write_lance', configuration={})
     value._terminal_columns = value._terminal_schema_ref = None
     value._restored_terminal = False
     value._condition = threading.Condition()
     value._wake_generation = 0
-    value._peer = NS(_bytes=0)
+    value._peer = NS(retained_bytes=0)
     value._queue = deque()
     value._terminal_blocks = TerminalBlocks(value.services, 'worker',
         budget={'schema':TERMINAL_WORKSPACE, 'resident_bytes':14336}, frame_call=value._frame_call)
