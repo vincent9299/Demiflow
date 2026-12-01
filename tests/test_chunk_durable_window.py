@@ -1,5 +1,6 @@
 """Original durable ACKs return W only after real domain responsibility ends."""
 import time
+import pytest
 
 from test_checkpoint_work_window import prepared
 from test_chunk_driver_handoff import candidate_compile
@@ -20,12 +21,13 @@ def _read(ex, values, count, *, seconds=18):
     assert values == list(range(count))
 
 
-def test_durable_consumed_ACK_cold_continues_beyond_two_windows(tmp_path, monkeypatch):
+@pytest.mark.parametrize('mode', ['thread', 'process'])
+def test_durable_consumed_ACK_cold_continues_beyond_two_windows(tmp_path, monkeypatch, mode):
     candidate_compile(monkeypatch)
     with prepared(tmp_path, items(),
             limits={**LIMITS, 'checkpoint_rows': 1000, 'checkpoint_interval_ms': 60000,
                     'max_control_bytes': 8 * 1024**2},
-            options={'max_active_workers': 1, 'default_partitions': 1, 'worker_mode': 'thread'}) as ex:
+            options={'max_active_workers': 1, 'default_partitions': 1, 'worker_mode': mode}) as ex:
         reference = ex._action.context.ref
         policy, = ex._physical.chunk_policies.values()
         assert policy.handoff_mode == 'durable_incremental'
@@ -49,7 +51,7 @@ def test_durable_consumed_ACK_cold_continues_beyond_two_windows(tmp_path, monkey
         assert frontier.next_chunk_ordinal >= policy.max_pending_chunks
         first_commit = image.commit_id
         births = {endpoint._boot_id for endpoint in ex._endpoints.values()}
-    with resumed(reference, items(), 'thread', workers=1) as ex:
+    with resumed(reference, items(), mode, workers=1) as ex:
         ex.start()
         assert not births.intersection(endpoint._boot_id for endpoint in ex._endpoints.values())
         values = []  # The public confirmed prefix replays exactly once in this fresh birth.
