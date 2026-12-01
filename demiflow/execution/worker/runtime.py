@@ -18,7 +18,7 @@ from demiflow.execution.contracts.recovery_contract import RunRef
 import json
 import threading
 from typing import Mapping
-from demiflow.execution.contracts.dataflow import WorkerEvent, EffectCommand, EffectReply, ArtifactCommand, ArtifactReply, QueueCommand, QueueReply, NativeJournalCommand, NativeJournalReply
+from demiflow.execution.contracts.dataflow import WorkerEvent, EffectCommand, EffectReply, ArtifactCommand, ArtifactReply, NativeJournalCommand, NativeJournalReply
 from demiflow.execution.contracts.recovery_contract import identifier, identity
 from demiflow.execution.contracts.dataflow_codec import decode_artifact_reference as _ref_from_json, encode_artifact_reference as _ref_to_json
 
@@ -769,19 +769,6 @@ class WorkerJournalClient:
             return None
         grant = self._grant()
         return (grant["run_id"], self._action_id, self._lease.allocation_id, self._lease.boot_id)
-
-    def queue(self, command: QueueCommand) -> QueueReply:
-        from dataclasses import asdict
-        payload = {"operation_id": command.operation_id, "operation": command.operation,
-                   "binding": asdict(command.binding), "record_id": command.record_id,
-                   "delivery_ref": _ref_to_json(command.delivery_ref), "row_ref": _ref_to_json(command.row_ref),
-                   "node_id": command.node_id}
-        value = self._request("queue", command.operation_id, payload)
-        return QueueReply(operation_id=value["operation_id"], status=value["status"],
-                          delivery_ref=_ref_from_json(value.get("delivery_ref")),
-                          row_ref=_ref_from_json(value.get("row_ref")),
-                          native_fact_ref=_ref_from_json(value.get("native_fact_ref")),
-                          retry_after_ms=value.get("retry_after_ms", 0))
 
     def native_request(self, command: NativeJournalCommand) -> NativeJournalReply:
         from demiflow.execution.contracts.dataflow_codec import _thaw_json

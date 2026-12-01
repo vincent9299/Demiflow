@@ -21,7 +21,7 @@ from demiflow.execution.contracts.dataflow_kinds import (
 
 import json
 from demiflow.execution.storage.staging import apply_artifact_command
-from demiflow.execution.contracts.dataflow_codec import artifact_reference_from_fields, decode_artifact_reference as _ref_from_json, encode_artifact_reference as _ref_to_json, validate_control_payload as _payload_bytes, decode_effect_command as _effect_command, decode_artifact_command as _artifact_command, decode_queue_command as _queue_command, decode_native_command as _native_command
+from demiflow.execution.contracts.dataflow_codec import artifact_reference_from_fields, decode_artifact_reference as _ref_from_json, encode_artifact_reference as _ref_to_json, validate_control_payload as _payload_bytes, decode_effect_command as _effect_command, decode_artifact_command as _artifact_command, decode_native_command as _native_command
 from collections import OrderedDict
 from dataclasses import dataclass, replace
 import queue
@@ -31,7 +31,7 @@ import time
 
 from typing import TYPE_CHECKING, Mapping
 
-from demiflow.execution.contracts.dataflow import JOURNAL_EVENT_KINDS, ArtifactCommand, ArtifactReply, CompletedControl, ControlReply, EffectCommand, EffectReply, NativeJournalCommand, NativeJournalReply, QueueCommand, QueueReply, WorkerEvent
+from demiflow.execution.contracts.dataflow import JOURNAL_EVENT_KINDS, ArtifactCommand, ArtifactReply, CompletedControl, ControlReply, EffectCommand, EffectReply, NativeJournalCommand, NativeJournalReply, WorkerEvent
 from demiflow.execution.contracts.dataflow import NATIVE_JOURNAL_OPERATIONS
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, document, identifier, identity
@@ -43,7 +43,6 @@ if TYPE_CHECKING:
 
 _EFFECT_KINDS = frozenset({"lookup", "reserve", "mark_sent", "confirm", "unknown", "release_unsent"})
 
-_QUEUE_OPS = frozenset({"poll", "acquire", "finalize", "status", "search"})
 _MAX_SERVICE_WORKERS = 4
 
 
@@ -96,14 +95,11 @@ class DriverJournalService:
         self._pending_payloads: dict[str, WorkerEvent] = {}
         self._lock = threading.Lock()
         self._closed = False
-        self._native = None
         self._recovery_policy = None
-        self._stream_lance = None
         self._graph_write = None
         self._resource_budget = None
         self._leases = {}
         self._worker_occurrences = {}
-        self._native_action_id = None
         # Transport receipts only: the native journal remains the sole effect
         # authority. Keep at most one control-window of small reserve replies;
         # eviction/restart falls back to its conservative active/unknown checks.
@@ -192,13 +188,6 @@ class DriverJournalService:
             self._resource_budget = ResourceBudgetAuthority(
                 self._action, self._store, declarations, scope_id=scope_id, plan_revision=plan_revision)
 
-    def bind_stream_writer(self, writer) -> None:
-        if writer.action is not self._action:
-            raise DataflowError('FENCED', 'Stream writer belongs to another action')
-        if self._stream_lance is not None and self._stream_lance is not writer:
-            raise DataflowError('FENCED', 'Action already has a stream writer')
-        self._stream_lance = writer
-
     def check_model_recovery(self) -> None:
         if self._action.replaying and self._journal.source_binding(
                 self._action.action_id + '-native-model-journal') is not None:
@@ -273,8 +262,6 @@ class DriverJournalService:
                                (lease.allocation_id, revision, raw))
             self._leases[lease.allocation_id] = lease
             self._worker_occurrences[(lease.allocation_id, lease.boot_id)] = occurrences
-        if self._native is not None and hasattr(self._native, 'register_worker'):
-            self._native.register_worker(lease, occurrences)
 
     def release_work(self, lease, *, work_id, assignment_epoch, completion_ref) -> None:
         """Revoke one released logical work without retiring its physical worker."""
@@ -605,8 +592,6 @@ class DriverJournalService:
             scope = self._worker_request_scopes.get(owner)
             if scope is not None:
                 self._require_confirmed_worker_cleanup(lease.allocation_id, scope=scope)
-            if self._native is not None and hasattr(self._native, 'retire_worker'):
-                self._native.retire_worker(lease)
             del self._leases[lease.allocation_id]
             with self._journal.execution_guard(self._fence) as db:
                 db.execute('DELETE FROM runtime_worker_bindings WHERE allocation_id=?', (lease.allocation_id,))
@@ -725,36 +710,15 @@ class DriverJournalService:
                 self._native_reserve_owners.clear()
             finally:
                 self._native_reserve_lock.release()
-        if self._native is not None:
-            close = getattr(self._native, "close", None)
-            if callable(close):
-                close()
         from demiflow.execution.journal.dataflow_embedding_journal import close_private_embedding_journals
         close_private_embedding_journals(self, deadline=deadline)
 
     def physically_stopped(self):
         """A stop request or empty inflight dictionary is not thread exit proof."""
-        native = getattr(getattr(self, '_native', None), 'native_journal', None)
-        thread = getattr(native, '_batch_thread', None)
         return (self._closed and all(not worker.is_alive() for worker in self._workers)
-                and not (thread is not None and thread.is_alive())
                 and not (getattr(self, '_private_close_thread', None) is not None
                          and self._private_close_thread.is_alive())
                 and getattr(self, '_private_close_error', None) is None)
-
-    def bind_queue(self, service: object) -> None:
-        if self._closed:
-            raise DataflowError("CANCELLED", "service is closed")
-        action_id = getattr(service, "action_id", None)
-        if action_id != self._action.action_id:
-            raise DataflowError("INVALID_CONTRACT", "native service belongs to another action")
-        with self._lock:
-            if self._native is not None:
-                if self._native is service:
-                    return
-                raise DataflowError("INVALID_CONTRACT", "native service already bound")
-            self._native = service
-            self._native_action_id = action_id
 
     def _serve(self) -> None:
         while not self._stop.is_set():
@@ -929,14 +893,6 @@ class DriverJournalService:
                 command = _artifact_command(payload, work_wire=event.work_id is not None)
                 reply = self.artifact(command, lease=lease, binding=binding)
                 value = {"operation_id": reply.operation_id, "present": reply.present, "charged_bytes": reply.charged_bytes}
-            elif event.kind == "queue":
-                lease = self._leases.get(event.allocation_id)
-                if lease is None or lease.boot_id != event.boot_id:
-                    raise DataflowError('FENCED', 'Queue command has no current worker authority')
-                reply = self.queue(_queue_command(payload), lease=lease)
-                value = {"operation_id": reply.operation_id, "status": reply.status,
-                         "delivery_ref": _ref_to_json(reply.delivery_ref), "row_ref": _ref_to_json(reply.row_ref),
-                         "native_fact_ref": _ref_to_json(reply.native_fact_ref), "retry_after_ms": reply.retry_after_ms}
             elif event.kind == "native_request":
                 command = _native_command(payload)
                 if command.operation_id != inner_id:
@@ -1053,18 +1009,6 @@ class DriverJournalService:
             raise DataflowError('FENCED', 'Artifact command lacks its original worker binding')
         return apply_artifact_command(self._action, command, bounds=self._bounds, binding=binding)
 
-    # -- native queue (H056) ------------------------------------------------
-    def queue(self, command: QueueCommand, *, lease: "WorkerLease | None") -> QueueReply:
-        if command.operation not in _QUEUE_OPS:
-            raise DataflowError("INVALID_CONTRACT", "unknown queue operation")
-        identifier(command.operation_id)
-        if self._native is None:
-            raise DataflowError("INVALID_CONTRACT", "native acquisition service is not bound")
-        handler = getattr(self._native, command.operation, None)
-        if not callable(handler):
-            raise DataflowError("INVALID_CONTRACT", "native service does not support this operation")
-        return handler(command, lease=lease)
-
     def stop_model_admission(self, reason):
         # This gate belongs to the original driver reserve authority. A reserve
         # already past the gate may finish; no worker claim grants admission.
@@ -1146,11 +1090,6 @@ class DriverJournalService:
                 raise DataflowError('FENCED', 'Action declares no graph writer')
             return self._graph_write.request(command, request, lease=lease, partition_id=partition,
                 work_id=event.work_id if event is not None else None)
-        if command.operation == 'stream_lance':
-            service = self._stream_lance
-            if service is None:
-                raise DataflowError('FENCED', 'Action declares no streaming Lance writer')
-            return service.request(command, request)
         if command.operation == 'offline_lookup':
             from demiflow.execution.journal.dataflow_offline import offline_lookup
             return offline_lookup(self, command, request)
@@ -1167,8 +1106,6 @@ class DriverJournalService:
         return _NATIVE_HANDLERS[command.operation](self, journal, command, request)
 
     def _native_journal(self):
-        if self._native is not None and hasattr(self._native, "native_journal"):
-            return self._native.native_journal
         from demiflow.execution.journal.prompt import RunPromptJournal
         run = self._action.context
         with self._lock:
@@ -1242,10 +1179,6 @@ class DriverJournalService:
                         self._request_shares.bindings, scope.binding.policy_refs))
             if 'request_bindings' in result:
                 document(result, self._bounds.max_control_bytes)
-        if self._native is not None and hasattr(self._native, 'binding'):
-            from dataclasses import asdict
-            result['queue_binding'] = asdict(self._native.binding)
-            result['fetch_occurrences'] = list(getattr(self._native, '_fetches', {}))
         return result
 
     def _check_grant(self):

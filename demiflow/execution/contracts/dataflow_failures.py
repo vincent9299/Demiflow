@@ -28,9 +28,6 @@ except ImportError:
 else:
     _KNOWN.update({cls.__module__ + '.' + cls.__qualname__: cls
                    for cls in (JSONError, IncompleteJSONError)})
-from demiflow.execution.contracts.queue_contract import QueueIncomplete, QueueIdleTimeout, StaleQueueOwner, ArtifactDomainUnavailable, HistoryReadLimit
-_KNOWN.update({'demiflow.execution.queue_contract.' + cls.__qualname__: cls for cls in (
-    QueueIncomplete, QueueIdleTimeout, StaleQueueOwner, ArtifactDomainUnavailable)})
 _KNOWN[asyncio.CancelledError.__module__ + '.' + asyncio.CancelledError.__qualname__] = asyncio.CancelledError
 _RECOVERY_TYPE = DataflowRecoveryError.__module__ + '.' + DataflowRecoveryError.__qualname__
 _UNRESOLVED_TYPE = DataflowUnresolvedCommit.__module__ + '.' + DataflowUnresolvedCommit.__qualname__
@@ -207,11 +204,6 @@ def failure_payload(exc, *, builtin_base=False, _depth=0, _budget=None):
             payload.update(message='Worker exception group with HTTP status failure', traceback='')
         if len(children) != len(exc.exceptions):
             payload['message'] += ' [additional cleanup errors truncated by control budget]'
-    if type(exc) is HistoryReadLimit:
-        from demiflow.execution.contracts.recovery_contract import document
-        import json
-        payload['error_type'] = 'demiflow.execution.queue_contract.HistoryReadLimit'
-        payload['next_cursor'] = json.loads(document(exc.next_cursor, 4096))
     return payload
 
 
@@ -237,10 +229,6 @@ def restore_failure(payload, *, _depth=0, _budget=None):
         if _depth >= 4 or type(children) not in (list, tuple) or not 1 <= len(children) <= 16:
             raise DataflowError('INVALID_CONTRACT', 'invalid failure group depth/membership')
         error = BaseExceptionGroup(message, [restore_failure(child, _depth=_depth + 1, _budget=_budget) for child in children])
-    elif payload.get('error_type') == 'demiflow.execution.queue_contract.HistoryReadLimit':
-        from demiflow.execution.contracts.recovery_contract import document
-        import json
-        error = HistoryReadLimit(message, json.loads(document(payload['next_cursor'], 4096)))
     elif payload.get('error_type') == _RECOVERY_TYPE:
         error = DataflowRecoveryError(code if code in DATAFLOW_ERROR_CODES else 'UNKNOWN_EFFECT', message)
     elif payload.get('error_type') == _UNRESOLVED_TYPE:

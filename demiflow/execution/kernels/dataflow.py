@@ -163,7 +163,7 @@ def invocation_output_bound(spec: KernelSpec, *, bounds, input_rows=1):
         'AgentMapOp', 'OperatorLLMMapOp', 'prompt', 'agent', 'fetch', 'document',
         'VectorSearchOp', 'SearchWebOp', 'RegisterDocumentsOp', 'ReadDocumentsOp')
     batch = kind in ('MapBatchesOp', 'BatchMapOp', 'embedding', 'EmbeddingMapOp',
-                     'RegisterDocumentsBatchOp', 'SaveLanceOp')
+                     'RegisterDocumentsBatchOp')
     if not (batch or unary and input_rows == 1):
         return None
     rows, size = bounds.max_output_rows, spec.output_bound_bytes
@@ -201,11 +201,7 @@ def _invoke_scoped(instance, value, records, spec):
     from demiflow.execution.kernels.concurrent_calls import INVOCATION_SCOPE
     explicit = INVOCATION_SCOPE.get()
     scope = getattr(instance, 'native_scope', None)
-    if len(records) == 1 and records[0].source_position.get('queue_delivery_kind') == 'producer':
-        # Native producer progress survives into a new RunContext. A run-local
-        # call ordinal would replay the previous unit's receipt after seeking.
-        occurrence = _hash_id(['producer-call-v3', records[0].record_id, _occurrence(spec)])
-    elif explicit is not None:
+    if explicit is not None:
         occurrence = explicit
     elif scope is not None:
         # Source record identity is deliberately preserved by union. Native
@@ -217,13 +213,8 @@ def _invoke_scoped(instance, value, records, spec):
     else:
         occurrence = _hash_id(['dataflow-call-v3', _occurrence(spec),
                                [record.record_id for record in records]])
-    delivery = None
-    if len(records) == 1 and records[0].source_position.get('queue_delivery_ref'):
-        import json
-        from demiflow.execution.contracts.dataflow import ArtifactRef
-        delivery = ArtifactRef(**json.loads(records[0].source_position['queue_delivery_ref']))
     materials = tuple(dict.fromkeys(ref for record in records for ref in record.material_refs))
-    set_row_scope(RowScope(occurrence, delivery, materials))
+    set_row_scope(RowScope(occurrence, material_refs=materials))
     try:
         return invoke_callback(instance, value)
     finally:
@@ -312,10 +303,6 @@ def invoke_unary(
         finally:
             if observe is not None:
                 observe(time.perf_counter_ns() - started)
-        if not isinstance(result, Mapping):
-            if position.get('queue_delivery_ref'):
-                from demiflow.execution.contracts.recovery_contract import RecoveryContractError
-                raise RecoveryContractError('Task map must preserve exactly one row')
         from demiflow.operators.arrow_batches import map_row
         result = map_row(result)
         yield output_record(record.record_id, position, result, sequence, services)
@@ -375,10 +362,6 @@ def invoke_unary(
             result = result.value
         elif type(result) is MaterialOutput:
             raise _err('INVALID_CONTRACT', 'Ordinary callback cannot attach runtime materials')
-        if (position.get('queue_delivery_ref') and position.get('queue_delivery_kind') != 'producer'
-                and not isinstance(result, Mapping)):
-            from demiflow.execution.contracts.recovery_contract import RecoveryContractError
-            raise RecoveryContractError('Task map must preserve exactly one row')
         if one_row:
             from demiflow.operators.arrow_batches import map_row
 

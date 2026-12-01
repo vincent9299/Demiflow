@@ -44,16 +44,15 @@ GUARDS = (
     'tests/test_engine_known_state.py',
     'tests/test_merge_gate.py',
     'tests/test_architecture_boundaries.py',
+    'tests/test_native_queue_retirement.py',
+    'tests/test_retired_domain_contracts.py',
     'tests/test_forge_release_boundaries.py',
     'tests/test_release_gate.py',
 )
 
-# The seven files no change may touch without an explicit decision.
-FROZEN = {'demiflow/execution/native_queue/raw_fetch.py': '3f30b38de02350505786cc6656cda5d3434f3460459b0c0ce784009c945ba629',
- 'demiflow/execution/native_queue/queue_execution.py': 'f9cf112b9e5d77fe3bb6f00813ef200161ea5f8f99c8c8be257d05312fee4a56',
- 'demiflow/execution/native_queue/queue_sinks.py': '1ad7957a5ab8f7594ba00aa80614ab3a85a9d56457b8da666e5c5dcd2278a410',
- 'demiflow/execution/native_queue/queue_source.py': '90ca628be16d92d4fe8c43b80306975f7326929d85d349c8e0cb398abf843100',
- 'demiflow/execution/contracts/exchange.py': 'ef3eebd8df881b09f62e86002924fde991e276f499cd27e9b6bcf359ec0f84ce',
+# The remaining frozen owners. The four business queue implementations were
+# retired together with their SDK/driver/wire consumers by decision D15.
+FROZEN = {'demiflow/execution/contracts/exchange.py': 'ef3eebd8df881b09f62e86002924fde991e276f499cd27e9b6bcf359ec0f84ce',
  'demiflow/planning/dag.py': 'be22c2dc4914e24731cc68690949ddc07481f53112b500562c8946bb7ed65728',
  'demiflow/resources/contracts.py': '61ff1db526a0d7a669fb63f6fb72a8fe6243dadaa9be14671527203f146225ff'}
 

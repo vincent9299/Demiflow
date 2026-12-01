@@ -99,7 +99,10 @@ def test_a_glob_contributes_every_matching_file_once(tmp_path):
 
 def test_the_frozen_files_of_this_tree_are_the_recorded_ones():
     assert merge_gate.frozen_differences(ROOT) == []
-    assert len(merge_gate.FROZEN) == 7
+    assert set(merge_gate.FROZEN) == {
+        'demiflow/execution/contracts/exchange.py', 'demiflow/planning/dag.py',
+        'demiflow/resources/contracts.py'}
+    assert {'tests/test_native_queue_retirement.py', 'tests/test_retired_domain_contracts.py'} <= set(merge_gate.GUARDS)
 
 
 def test_the_real_guard_roster_includes_the_entire_cold_import_file():

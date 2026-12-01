@@ -598,12 +598,6 @@ def record_execution_metadata(request, execution):
             'max_output_rows': live_bounds.max_output_rows,
             'timeout_ms': live_bounds.timeout_ms,
             'max_active_workers': getattr(execution, '_active_worker_limit', physical.policy.max_active_workers)}
-    native = getattr(execution, '_native_summary', None)
-    if native is not None:
-        if execution._acquisition.binding.mode == 'native_search':
-            diagnostics.update(native)
-        else:
-            diagnostics['queue'] = dict(native)
     metadata = ExecutionMetadata(source_name=type(request.source).__name__,
         stages=stages, rows_output=execution._confirmed_rows, diagnostics=diagnostics,
         run_ref=request.action.context.ref)
@@ -614,8 +608,6 @@ def observe_stream_progress(execution, stats):
     """Project actual node observations and return their current progress total."""
     from demiflow.execution.journal.dataflow_operator_observations import stream_observations
     stream_observations(execution, stats)
-    if getattr(execution, '_stream_lance', None) is not None:
-        stats.outputs = execution._stream_lance.outputs
     total = 0
     for node in execution._graph.nodes:
         counters = [value for (occ, _), value in execution._node_metrics.items()
@@ -626,9 +618,3 @@ def observe_stream_progress(execution, stats):
         rows_out = sum(value['rows_output'] for value in counters)
         total += rows_in + rows_out
     return total
-
-
-def search_metrics(actors):
-    sessions = {id(actor.session): actor.session for actor in actors.values()}
-    return {'WebSession:' + str(index): session.snapshot_metrics()
-            for index, session in enumerate(sessions.values())}

@@ -208,9 +208,7 @@ class WorkerGraphRunner:
                                     if windows else physical.policy.checkpoint_rows)
         self._peer = executor._peer
         self._read_batch = None
-        self._queue_finalizer = None
         self._terminal_rows = 0
-        self._producer_expansion = {}
         self._terminal_bytes = 0
         self._terminal_columns = None
         self._terminal_schema_ref = None
@@ -1637,17 +1635,7 @@ class WorkerGraphRunner:
                 and record.sequence >= self._direct_collection[1]):
             maximum = self._direct_collection[1]
             raise ValueError(f'Dataset contains more than the take_all limit of {maximum} rows')
-        if record.source_position.get('queue_delivery_kind') == 'producer':
-            unit = record.source_position['producer_unit']
-            old_unit, count, size = self._producer_expansion.get(occurrence, (unit, 0, 0))
-            if old_unit != unit:
-                count, size = 0, 0
-            count += 1
-            size += record.encoded_bytes
-            if count > 1024 or size > 16 * 1024 ** 2:
-                from demiflow.execution.contracts.recovery_contract import RecoveryContractError
-                raise RecoveryContractError('Producer input expansion exceeds 1024 records or 16 MiB at a stage')
-            self._producer_expansion[occurrence] = (unit, count, size)
+
         self._metrics[occurrence]['rows_output'] += 1
         self._dirty_metrics.add(occurrence)
         for edge in self._outgoing.get(occurrence, ()):
@@ -2372,26 +2360,6 @@ class WorkerGraphRunner:
                 row = _materialize_row(record, store=self.services.store, bounds=self.services.bounds, assignment=getattr(self.services, 'assignment', None))
                 record = clone_record(record, inline=row, payload_ref=None,
                     encoded_bytes=_row_bytes(row, max_bytes=self.bounds.max_row_bytes))
-            if self._terminal_spec.kind == 'write_datasink':
-                from demiflow.execution.contracts.dataflow import thaw_record_value
-                facts = self.services.journal.read_configuration()
-                binding = facts.get('queue_binding')
-                if binding and binding['mode'] == 'sink':
-                    from demiflow.execution.native_queue.dataflow_acquisition_call import AcquisitionCall
-                    from demiflow.execution.worker.row_scope import RowScope, set_row_scope
-                    from demiflow.execution.contracts.dataflow import clone_record
-                    from demiflow.execution.contracts.record_codec import row_bytes as _row_bytes
-                    if self._queue_finalizer is None:
-                        self._queue_finalizer = AcquisitionCall('finalize')
-                        self._queue_finalizer.bind(self.services, occ)
-                    delivery = ArtifactRef(**json.loads(record.source_position['queue_delivery_ref']))
-                    set_row_scope(RowScope(record.record_id, delivery))
-                    try:
-                        row = self._queue_finalizer(thaw_record_value(record.inline))
-                    finally:
-                        set_row_scope(None)
-                    record = clone_record(record, inline=row, payload_ref=None,
-                        encoded_bytes=_row_bytes(row, max_bytes=self.bounds.max_row_bytes))
             if self._limit is not None and self._terminal_rows >= self._limit:
                 return
             if record.inline is not None and not isinstance(record.inline, Mapping):

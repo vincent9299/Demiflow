@@ -75,16 +75,10 @@ class CommitCoordinator:
                 state_refs = {key: artifacts.put(key, value) for key, value in final_states.items()}
             fault_point("after_prepare_before_record", context.commit_id)
             descriptor = dict(sinks=prepared, state=state_refs)
-            acquisitions = sorted(getattr(self.action, 'raw_acquisitions', ()))
-            if acquisitions:
-                descriptor['raw_acquisitions'] = acquisitions
             self.journal.prepare_commit(self.run.fence, context.commit_id, descriptor)
             fault_point("after_prepared", context.commit_id)
             fact = self.journal.execution_commit(context.commit_id)
         result = self._finish(fact, {key: value[0] for key, value in outputs.items()}, acknowledge)
-        pending = getattr(self.action, 'raw_acquisitions', None)
-        if pending is not None:
-            pending.difference_update(result['prepared'].get('raw_acquisitions', ()))
         return result
 
     @staticmethod
@@ -112,9 +106,8 @@ class CommitCoordinator:
         context = self._context(fact['commit_id'])
         if set(sinks) != set(fact['intent']['sinks']) or set(sinks) != set(fact['receipts']):
             raise RecoveryContractError('Completion sink set differs')
-        from demiflow.execution.native_queue.raw_objects import inspect_acquisition
-        for commit_id in fact['prepared'].get('raw_acquisitions', ()):
-            inspect_acquisition(self.run, commit_id)
+        if fact['prepared'].get('raw_acquisitions'):
+            raise RecoveryContractError('Retired queue acquisition history cannot be resumed')
         if inspect_state:
             refs = self._generation_state_refs(fact)
             for reference in (fact['prepared']['state'].values() if refs is None else refs):
@@ -127,8 +120,6 @@ class CommitCoordinator:
         return fact
 
     def _generation_state_refs(self, fact):
-        # Queue-native commit stores are not RunJournal recovery generations.
-        # Their existing complete state verification remains mandatory.
         reader = getattr(self.journal, 'recovery_state_refs', None)
         return reader(self.action.action_id, fact['commit_id']) if reader is not None else None
 
@@ -139,76 +130,35 @@ class CommitCoordinator:
         if bool(acknowledge is not None) != fact["intent"]["requires_ack"]:
             raise RecoveryContractError("Recovery source ACK contract differs")
         prepared = fact["prepared"]
-        from demiflow.execution.native_queue.raw_objects import inspect_acquisition
-        for commit_id in prepared.get('raw_acquisitions', ()):
-            inspect_acquisition(self.run, commit_id)
+        if prepared.get('raw_acquisitions'):
+            raise RecoveryContractError('Retired queue acquisition history cannot be resumed')
         refs = self._generation_state_refs(fact) if fact['status'] == 'acked' else None
         for reference in (prepared['state'].values() if refs is None else refs):
             self.artifacts.read(reference)
         # Even confirmed receipts are inspected, so corruption cannot turn into
         # a silently skipped source prefix.
-        from demiflow.execution.native_queue.raw_objects import RawObjectSink
-        from demiflow.execution.native_queue.queue_sinks import QueueResultSink, QueuePublishSink
         for sink_id, sink in sinks.items():
             self.run.check_stop()
-            if type(sink) is RawObjectSink:
-                from demiflow.execution.native_queue.raw_objects import ConcurrentRawPublication
-                for publication_try in range(3):
-                    try:
-                        # Hashing may take minutes; never hold the control DB lock.
-                        with sink.inspection(prepared['sinks'][sink_id]) as inspected:
-                            self.run.check_stop()
-                            with self.journal.execution_guard(self.run.fence) as db:
-                                receipt = sink.inspect_guarded(prepared['sinks'][sink_id], context, inspected)
-                                if receipt is None:
-                                    if sink_id in fact['receipts']:
-                                        raise RecoveryContractError('Previously committed sink data disappeared')
-                                    fault_point('before_sink_commit', context.commit_id)
-                                    receipt = sink.publish_guarded(prepared['sinks'][sink_id], context, inspected)
-                                    fault_point('after_sink_commit_before_receipt', context.commit_id)
-                                receipt = validate_receipt(receipt, context, sink_id)
-                                self.journal.publish_receipt(db, context.commit_id, sink_id, receipt)
-                        break
-                    except ConcurrentRawPublication:
-                        if publication_try == 2:
-                            raise
-                fault_point('after_sink_receipt', context.commit_id)
-            elif type(sink) in {QueueResultSink, QueuePublishSink}:
-                if type(sink) is QueueResultSink:
-                    sink.verify_acquisition(prepared['sinks'][sink_id])
-                self.run.check_stop()
-                with self.journal.execution_guard(self.run.fence) as db:
-                    receipt = sink.inspect_in_transaction(db, prepared['sinks'][sink_id], context)
-                    if receipt is None:
-                        if sink_id in fact['receipts']:
-                            raise RecoveryContractError('Previously committed task SQL data disappeared')
-                        fault_point('before_sink_commit',context.commit_id)
-                        receipt = sink.publish_in_transaction(db,prepared['sinks'][sink_id],context)
-                        fault_point('after_sink_commit_before_receipt',context.commit_id)
-                    receipt = validate_receipt(receipt,context,sink_id)
-                    self.journal.publish_receipt(db,context.commit_id,sink_id,receipt)
-                fault_point('after_sink_receipt',context.commit_id)
-            else:
-                guard = getattr(self.journal, 'publication_guard', self.journal.execution_guard)
-                with guard(self.run.fence) as publication_db:
-                    receipt = sink.inspect(prepared["sinks"][sink_id], context)
-                    if receipt is None:
-                        if sink_id in fact["receipts"]:
-                            raise RecoveryContractError("Previously committed sink data disappeared")
-                        fault_point("before_sink_commit", context.commit_id)
-                        receipt = sink.commit(prepared["sinks"][sink_id], context)
-                        fault_point("after_sink_commit_before_receipt", context.commit_id)
-                        verified = sink.inspect(prepared['sinks'][sink_id], context)
-                        if verified is None or verified != receipt:
-                            from demiflow.execution.contracts.recovery_contract import UnresolvedCommit
-                            raise UnresolvedCommit('Sink publication returned without matching inspect evidence')
-                    receipt = validate_receipt(receipt, context, sink_id)
-                    if publication_db is None:
-                        with self.journal.execution_guard(self.run.fence) as db:
-                            self.journal.publish_receipt(db, context.commit_id, sink_id, receipt)
-                    else:
-                        self.journal.publish_receipt(publication_db, context.commit_id, sink_id, receipt)
-                fault_point("after_sink_receipt", context.commit_id)
+            guard = getattr(self.journal, 'publication_guard', self.journal.execution_guard)
+            with guard(self.run.fence) as publication_db:
+                receipt = sink.inspect(prepared["sinks"][sink_id], context)
+                if receipt is None:
+                    if sink_id in fact["receipts"]:
+                        raise RecoveryContractError("Previously committed sink data disappeared")
+                    fault_point("before_sink_commit", context.commit_id)
+                    receipt = sink.commit(prepared["sinks"][sink_id], context)
+                    fault_point("after_sink_commit_before_receipt", context.commit_id)
+                    verified = sink.inspect(prepared['sinks'][sink_id], context)
+                    if verified is None or verified != receipt:
+                        from demiflow.execution.contracts.recovery_contract import UnresolvedCommit
+                        raise UnresolvedCommit('Sink publication returned without matching inspect evidence')
+                receipt = validate_receipt(receipt, context, sink_id)
+                if publication_db is None:
+                    with self.journal.execution_guard(self.run.fence) as db:
+                        self.journal.publish_receipt(db, context.commit_id, sink_id, receipt)
+                else:
+                    self.journal.publish_receipt(publication_db, context.commit_id, sink_id, receipt)
+            fault_point("after_sink_receipt", context.commit_id)
         # Every publication call has returned; only its removed private staging
         # registrations are eligible. Durable receipts and prepared data stay.
         from demiflow.execution.outputs.object_sink import ObjectRowsSink
@@ -226,12 +176,6 @@ class CommitCoordinator:
         self.journal.confirm_commit(self.run.fence, context.commit_id,
             expected="data_committed", status="checkpoint_committed")
         fault_point("after_checkpoint_committed", context.commit_id)
-        from demiflow.execution.native_queue.queue_commit import QueueCommitStore
-        if type(self.journal) is QueueCommitStore and self.journal.phase == 'final':
-            self.journal.finalize_source_commit(self.run.fence, context.commit_id)
-            fault_point('after_ack_before_record', context.commit_id)
-            fault_point('after_acked', context.commit_id)
-            return self.journal.execution_commit(context.commit_id)
         if fact["status"] != "acked":
             self.run.check_stop()
             if acknowledge is not None:

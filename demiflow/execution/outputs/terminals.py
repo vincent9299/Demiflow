@@ -695,7 +695,7 @@ def result_schema_ref(result, *, services):
     return ref
 
 
-def published_result(kind, publication, *, result_ref, source_exhausted, native_receipt, queue_settled):
+def published_result(kind, publication, *, result_ref, source_exhausted, native_receipt):
     """Deliver the public result from an already confirmed original publication."""
     from demiflow.execution.contracts.dataflow import TerminalResult
     from demiflow.data.datasink import WriteResult
@@ -703,7 +703,7 @@ def published_result(kind, publication, *, result_ref, source_exhausted, native_
     write = None
     if kind in ('write_lance', 'write_datasink', 'write_file'):
         write = WriteResult(written_rows=rows, blocks_written=len(publication['manifest']['partitions']),
-            metadata={'native_receipt': native_receipt, 'queue_settled': queue_settled})
+            metadata={'native_receipt': native_receipt})
     return TerminalResult(kind=kind, rows=rows,
         scalar=rows if kind == 'count' else publication['manifest']['partitions'][0].get('scalar'),
         result_ref=result_ref, write_result=write, complete=True,

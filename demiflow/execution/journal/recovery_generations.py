@@ -147,8 +147,15 @@ def _read_image(journal, action_id, commit_id, prepared):
         raise RecoveryContractError('Recovery state escapes its original native owner')
     carrier = read_plan_artifact(journal.directory, {k: ref[k] for k in ('path', 'bytes', 'sha256')},
                                  max_bytes=limits['max_state_bytes'])
-    if carrier.get('schema') != 'demiflow.dataflow_cut.v5':
+    if carrier.get('schema') not in ('demiflow.dataflow_cut.v5', 'demiflow.dataflow_cut.v6'):
         return None
+    expected = {'schema', 'run_id', 'action_id', 'attempt', 'fence', 'plan_id', 'image', 'residency'}
+    if carrier['schema'] == 'demiflow.dataflow_cut.v5':
+        expected.add('native_queue')
+        if carrier.get('native_queue') is not None:
+            raise RecoveryContractError('Retired queue state has no current recovery generation')
+    if set(carrier) != expected:
+        raise RecoveryContractError('Recovery carrier differs from its closed schema')
     sealed = load_sealed_plan(journal.directory, action_id, _max_carrier_bytes=limits['max_control_bytes'])
     physical = sealed['physical']
     frame = carrier['image']
@@ -156,8 +163,7 @@ def _read_image(journal, action_id, commit_id, prepared):
     original = journal.recovery_identity()
     fact = journal.execution_commit(commit_id)
     _, current_attempt, _ = journal.resource_owner()
-    if (set(carrier) != {'schema', 'run_id', 'action_id', 'attempt', 'fence', 'plan_id', 'image', 'residency', 'native_queue'}
-            or carrier['run_id'] != original['run_id'] or carrier['action_id'] != action_id
+    if (carrier['run_id'] != original['run_id'] or carrier['action_id'] != action_id
             or carrier['plan_id'] != physical.plan_id or image.commit_id != commit_id
             or image.schema != 'demiflow.dataflow_recovery_image.v5'
             or image.cut.plan_revision != physical.plan_revision or image.cut.sequence != fact['sequence']

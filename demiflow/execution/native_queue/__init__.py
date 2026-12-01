@@ -1,1 +1,0 @@
-"""Native queue implementation."""

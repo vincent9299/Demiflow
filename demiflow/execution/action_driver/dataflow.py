@@ -33,7 +33,6 @@ from ..seal.plan import (
     seal_dataflow, stage_dataflow_programs, resolve_execution_constants,
 )
 from demiflow.execution.sources.snapshots import snapshot_source, plan_source_splits
-from demiflow.execution.native_queue.dataflow_queue import NativeAcquisitionService
 from demiflow.execution.seal.runtime_bundle import stage_runtime_bundle
 from demiflow.execution.hosts.endpoints import make_host_endpoint
 from ..exchange.dataflow_channels import close_channels
@@ -58,8 +57,7 @@ def _check_request_transport(graph):
     """Reject a declared request policy before any unavailable sender can run."""
     for node in graph.nodes:
         kernel = node.kernel
-        if (kernel.resource_role == 'remote_api' or kernel.kind == 'embedding'
-                or kernel.configuration.get('native_operation') in ('search', 'acquire')):
+        if kernel.resource_role == 'remote_api' or kernel.kind == 'embedding':
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'The operator has no bound request control sender')
 
 
@@ -174,7 +172,6 @@ class DataflowExecution:
         self._checkpoint_source_rows_only = False
         self._scheduler: DataflowScheduler | None = None
         self._checkpoint: DataflowCheckpointCoordinator | None = None
-        self._acquisition: NativeAcquisitionService | None = None
         self._endpoints: dict[str, object] = {}
         self._works = {}
         self._phase_work_assignments = {}
@@ -666,24 +663,8 @@ class DataflowExecution:
         self._check_stop()
         normalize_native_options(self._request.arguments.get("native_options"),
                                  operation_kind=self._request.kind)
-        from demiflow.execution.native_queue.queue_producer import producer_actor
-        from demiflow.execution.native_queue.dataflow_queue import NativeProducerService
-        producer = producer_actor(self._request.plan)
         execution_config = getattr(self._action.context, 'execution', None)
         request_controls = execution_config is not None and execution_config.has_request_configuration
-        if producer is not None:
-            if request_controls:
-                raise DataflowError('UNSUPPORTED_CAPABILITY', 'The native queue has no bound request control sender')
-            if self._request.kind != 'run_stream':
-                raise DataflowError('INVALID_CONTRACT', 'enqueue requires its source-unit run_stream terminal')
-            if self._policy.default_partitions != 1:
-                raise DataflowError('UNSUPPORTED_CAPABILITY', 'Native producer has one ordered source owner')
-            from dataclasses import replace
-            self._policy = replace(self._policy, checkpoint_rows=1)
-            self._acquisition = NativeProducerService(self._action, services=self._services)
-            # Resolve native source/search ownership before staging passive
-            # worker declarations. No actor is started by configure.
-            producer[1].configure(self._action, self._request.source, self._request.plan)
         existing = self._action.context.journal.source_binding(self._action.action_id + "-dataflow-sealed")
         completed_live_nodes = []
         # A native caller may seal a fully validated plan before starting the
@@ -717,8 +698,6 @@ class DataflowExecution:
                 compiled = checked.admit_compiled(self._request, compiled, bounds=self._bounds)
             graph = stage_dataflow_programs(compiled, action=self._action, store=self._store,
                                             bounds=self._bounds, worker_mode=self._policy.worker_mode)
-            if producer is not None:
-                self._acquisition.configure(self._request.source, self._request.plan, None, graph=graph)
             snapshots, splits = [], []
             for declaration in compiled.declarations:
                 if declaration.source_spec is None:
@@ -726,11 +705,8 @@ class DataflowExecution:
                 snapshot = snapshot_source(declaration.source_spec, action=self._action,
                                            store=self._store, bounds=self._bounds,
                                            source_id=declaration.occurrence_id)
-                if producer is not None:
-                    snapshot, source_splits = self._acquisition.source_layout(snapshot)
-                else:
-                    source_splits = plan_source_splits(snapshot, declaration.source_spec,
-                        target_partitions=self._policy.default_partitions, bounds=self._bounds)
+                source_splits = plan_source_splits(snapshot, declaration.source_spec,
+                    target_partitions=self._policy.default_partitions, bounds=self._bounds)
                 snapshots.append(snapshot)
                 splits.extend(source_splits)
             pinned_batch = (len(splits) == 1 and self._policy.fusion and any(
@@ -907,17 +883,6 @@ class DataflowExecution:
                     expected_pin=expected_pin,
                     declaration=declarations.get(node.occurrence_id), store=self._store, bounds=self._bounds)
             self._verified_completed_image = image
-        if producer is not None:
-            if existing is not None:
-                self._acquisition.configure(self._request.source, self._request.plan, None, graph=graph)
-            self._services.journal_service.bind_queue(self._acquisition)
-        from demiflow.execution.native_queue.queue_execution import queue_source
-        requires_acquisition = queue_source(self._request.source) is not None or any(
-            node.kernel.configuration.get('native_operation') == 'acquire' for node in graph.nodes)
-        if requires_acquisition:
-            self._acquisition = NativeAcquisitionService(self._action, services=self._services)
-            self._acquisition.configure(self._request.source, self._request.plan, self._request.sink, graph=graph)
-            self._services.journal_service.bind_queue(self._acquisition)
         from demiflow.execution.journal.dataflow_authority import bind_batch_contracts as bind_contracts
         bind_contracts(self._services.journal_service, graph, physical)
         from demiflow.execution.journal.dataflow_embedding_journal import bind_private_embedding_contracts
@@ -926,11 +891,6 @@ class DataflowExecution:
         bind_private_prompt_contracts(self._services.journal_service, graph)
         from demiflow.execution.journal.dataflow_authority import bind_private_storage
         bind_private_storage(self._services.journal_service)
-        self._stream_lance = None
-        if any(node.kernel.kind == 'SaveLanceOp' for node in graph.nodes):
-            from demiflow.execution.native_queue.stream_lance import NativeStreamLanceService
-            self._stream_lance = NativeStreamLanceService(self)
-            self._services.journal_service.bind_stream_writer(self._stream_lance)
         self._prepared = True
         return sealed
 
@@ -978,13 +938,8 @@ class DataflowExecution:
             self._fence(), budget))
         self._scope_open = True
         self._services.journal_service.check_model_recovery()
-        queue_owned_recovery = (self._acquisition is not None and
-            self._acquisition.can_recover_without_dataflow_cut())
-        if self._stream_lance is not None:
-            self._stream_lance.start()
-            queue_owned_recovery = queue_owned_recovery or self._stream_lance.can_recover_without_cut()
         self._restore_image = self._verified_completed_image or (self._checkpoint.recover(sinks=self._sinks)
-            if self._action.replaying and not queue_owned_recovery else None)
+            if self._action.replaying else None)
         if self._restore_image is not None:
             from demiflow.execution.journal.dataflow_operator_observations import restore_operator_observations, restore_node_metrics
             restore_operator_observations(self, self._restore_image)
@@ -1076,14 +1031,10 @@ class DataflowExecution:
                                          "host_providers": sorted(providers)})
         # This runner keeps its participants alive through the same cut. Never
         # promise phased residency then leave an unstarted participant forever
-        # pending. Check before native acquisition or any business activation.
+        # pending. Check before any business activation.
         self._configure_phases()
         if self._durable_residency is None:
             self._restore_completed_channels()
-        if self._acquisition is not None:
-            self._acquisition.start(recovery_image=self._restore_image,
-                                    residency=self._checkpoint.residency,
-                                    queue_state=self._checkpoint.native_queue_state)
         self._launch_phase()
         self._started = True
         self._state = "running"
@@ -2305,9 +2256,7 @@ class DataflowExecution:
                 and not self._checkpoint_requested and not self._stopping):
             sources = {allocation_id for allocation_id, endpoint in workers.items()
                        if self._has_source_work(endpoint)}
-            queue_full = (durable is not None and self._acquisition is not None
-                          and self._acquisition.claim_window_full())
-            if (sources - self._done and (sources <= self._idle | self._done or queue_full)
+            if (sources - self._done and sources <= self._idle | self._done
                     and (self._checkpoint_progress() > 0 or self._source_credit_needs_rotation)):
                 # A source stopped on its original durable admission window.
                 # Its co-resident consumers must drain to the same real cut,
@@ -2382,15 +2331,6 @@ class DataflowExecution:
                 self._checkpoint.update_residency(self._cut,
                     durable.metadata(self._phase_work_assignments.keys() <= completed_ids,
                                      self._checkpoint.satisfied_splits()))
-            from demiflow.execution.native_queue.dataflow_queue import NativeProducerService
-            if isinstance(self._acquisition, NativeProducerService):
-                # A parked physical owner is not the end of the native input
-                # unit. All downstream/fanout deliveries retain that ownership
-                # until their actual consumer frontiers have drained them.
-                self._acquisition.before_cut(unit_drained=durable is None or
-                    self._exchange.parked_consumed())
-            if self._cut.final and self._acquisition is not None:
-                self._native_summary = self._acquisition.finish()
             self._start_publication()
 
     def _finish_publication(self, image):
@@ -2595,8 +2535,6 @@ class DataflowExecution:
             self._publication_resumed = True  # Business never stopped for local capture/save.
         self._source_credit_needs_rotation = False
         cut_id, context = self._cut.cut_id, copy_context()
-        native_queue_state = (self._acquisition.checkpoint_state()
-            if self._acquisition is not None and hasattr(self._acquisition, 'checkpoint_state') else None)
 
         options = {}
         if self._fit:
@@ -2612,8 +2550,7 @@ class DataflowExecution:
             # publisher measures that work where it happens (monotonic clock).
             started = time.monotonic()
             try:
-                image = context.run(self._checkpoint.commit, cut_id, sinks=self._sinks,
-                                    native_queue_state=native_queue_state, **options)
+                image = context.run(self._checkpoint.commit, cut_id, sinks=self._sinks, **options)
             except BaseException as exc:
                 future.set_exception(exc)
             else:
@@ -2754,8 +2691,7 @@ class DataflowExecution:
         from demiflow.execution.outputs.terminals import published_result
         self._terminal_result = published_result(self._request.kind, publication,
             result_ref=image.confirmed_sinks[self._request.kind], source_exhausted=self._source_exhausted,
-            native_receipt=receipt,
-            queue_settled=self._acquisition is not None and self._acquisition.binding.mode == "sink")
+            native_receipt=receipt)
         self._state = "succeeded"
 
     # -- E006 finish ------------------------------------------------------
@@ -2979,14 +2915,10 @@ class DataflowExecution:
             recover_staging(self._request.action, bounds=self._bounds)
         except Exception as exc:
             cleanup_error = cleanup_error or exc
-        if self._acquisition is not None:
-            self._acquisition.close()
         try:
             self._services.journal_service.close(deadline_ms=deadline_ms)
         except DataflowError:
             pass
-        if getattr(self, '_stream_lance', None) is not None:
-            self._stream_lance.close()
         physically_stopped = getattr(self._services.journal_service, 'physically_stopped', lambda: False)
         if wait_for_service:
             # The run lease remains owned by this quarantine thread until the

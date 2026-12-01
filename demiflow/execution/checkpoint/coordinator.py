@@ -46,7 +46,8 @@ from demiflow.execution.storage.state_artifacts import StateArtifacts
 SOURCE_VECTOR_KEY = "dataflow.sources.v3"
 _CUT_STATE_KEY = "dataflow-cut-v3"
 _CUT_STATE_SCHEMA = "demiflow.dataflow_cut.v3"
-_WHOLE_CUT_STATE_SCHEMA = "demiflow.dataflow_cut.v5"
+_WHOLE_CUT_STATE_SCHEMA = "demiflow.dataflow_cut.v6"
+_READABLE_WHOLE_CUT_SCHEMAS = (_WHOLE_CUT_STATE_SCHEMA, "demiflow.dataflow_cut.v5")
 _MAX_PENDING_CUTS = 8
 
 
@@ -192,7 +193,7 @@ class DataflowCheckpointCoordinator:
     __slots__ = ("_action", "_physical", "_store", "_commit", "_artifacts",
                  "_participants", "_route_epoch", "_lock", "_eoi_lock", "_sequence",
                  "_pending", "_last_acked_sequence", "_source_eoi", "_operator_complete", "_closed",
-                 "_fence", "_owner_key", "residency", "native_queue_state", "_last_image", "_last_boundary_proof", "__weakref__")
+                 "_fence", "_owner_key", "residency", "_last_image", "_last_boundary_proof", "__weakref__")
 
     def __init__(self, action: RunAction, physical: PhysicalDataflow, *, store) -> None:
         if not isinstance(action, RunAction):
@@ -238,7 +239,6 @@ class DataflowCheckpointCoordinator:
         self._closed = False
         self._fence = context.fence
         self.residency = None
-        self.native_queue_state = None
         self._last_image = None
         self._last_boundary_proof = None
 
@@ -978,7 +978,7 @@ class DataflowCheckpointCoordinator:
                     or expected != {'model_digest': digest}):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Cut model digest differs from original action binding')
 
-    def commit(self, cut_id: str, *, sinks, native_queue_state=None, model_bindings=None) -> RecoveryImage:
+    def commit(self, cut_id: str, *, sinks, model_bindings=None) -> RecoveryImage:
         from demiflow.execution.outputs.sinks import combine_prepared_sinks
         with self._lock:
             self._check_open()
@@ -1039,8 +1039,6 @@ class DataflowCheckpointCoordinator:
                     carrier["model_bindings"] = model_bindings
                 if pending.residency is not None:
                     carrier["residency"] = pending.residency
-                if native_queue_state is not None:
-                    carrier["native_queue"] = native_queue_state
                 states = {_CUT_STATE_KEY: carrier}
             outputs = {}
             publication_store, checkpoint = self._store, None
@@ -1086,7 +1084,7 @@ class DataflowCheckpointCoordinator:
                         'action_id': self._action.action_id,
                         'attempt': self._action.context.attempt, 'fence': self._fence,
                         'plan_id': self._physical.plan_id, 'image': frame,
-                        'residency': pending.residency, 'native_queue': native_queue_state,
+                        'residency': pending.residency,
                     }}
 
             try:
@@ -1103,7 +1101,7 @@ class DataflowCheckpointCoordinator:
             except RecoveryContractError as exc:
                 raise DataflowError("INVALID_CONTRACT", str(exc)) from exc
             if current_work:
-                image, _, _ = self._read_whole_image(fact, self._read_carrier(fact), sinks)
+                image, _ = self._read_whole_image(fact, self._read_carrier(fact), sinks)
                 if image.cut != request or image.contributions != contributions:
                     raise DataflowError('CORRUPT_ARTIFACT', 'ACKed recovery image differs from the original candidate')
             else:
@@ -1125,7 +1123,6 @@ class DataflowCheckpointCoordinator:
                 del self._pending[cut_id]
             self._last_acked_sequence = request.sequence
             self.residency = pending.residency
-            self.native_queue_state = native_queue_state
             self._last_image = image
             self._last_boundary_proof = boundary_proof
             return image
@@ -1193,9 +1190,13 @@ class DataflowCheckpointCoordinator:
 
     def _read_whole_image(self, fact, carrier, sinks):
         from demiflow.execution.contracts.dataflow_codec import decode_wire_document
-        expected = {'schema', 'run_id', 'action_id', 'attempt', 'fence', 'plan_id', 'image', 'residency', 'native_queue'}
+        expected = {'schema', 'run_id', 'action_id', 'attempt', 'fence', 'plan_id', 'image', 'residency'}
+        if type(carrier) is dict and carrier.get('schema') == 'demiflow.dataflow_cut.v5':
+            expected.add('native_queue')
+            if carrier.get('native_queue') is not None:
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'Retired queue state cannot resume; start a new run')
         context = self._action.context
-        if (type(carrier) is not dict or set(carrier) != expected or carrier['schema'] != _WHOLE_CUT_STATE_SCHEMA
+        if (type(carrier) is not dict or set(carrier) != expected or carrier['schema'] not in _READABLE_WHOLE_CUT_SCHEMAS
                 or carrier['run_id'] != context.ref.run_id
                 or carrier['action_id'] != self._action.action_id or carrier['plan_id'] != self._physical.plan_id
                 or type(carrier['attempt']) is not int or not 1 <= carrier['attempt'] <= context.attempt
@@ -1218,7 +1219,7 @@ class DataflowCheckpointCoordinator:
                 or image.confirmed_sinks != self._confirmed_sinks(fact['prepared']['sinks'], sinks)):
             raise DataflowError('CORRUPT_ARTIFACT', 'Recovery image identity or publication differs from its ACK')
         self._validate_work_membership(cut)
-        return image, carrier['residency'], carrier['native_queue']
+        return image, carrier['residency']
 
     def _verify_whole_material(self, image):
         from demiflow.execution.contracts.dataflow_codec import decode_wire, recovery_image_roots
@@ -1325,8 +1326,8 @@ class DataflowCheckpointCoordinator:
             carrier = self._read_carrier(fact)
             if type(carrier) is not dict:
                 raise DataflowError('CORRUPT_ARTIFACT', 'Committed cut carrier is not an object')
-            if carrier.get('schema') == _WHOLE_CUT_STATE_SCHEMA:
-                image, residency, native_state = self._read_whole_image(fact, carrier, sinks)
+            if carrier.get('schema') in _READABLE_WHOLE_CUT_SCHEMAS:
+                image, residency = self._read_whole_image(fact, carrier, sinks)
                 self._verify_whole_material(image)
                 boundary_proof = self._verify_confirmed_boundaries(image)
                 self._validate_whole_residency(image, residency, recovering=True)
@@ -1338,9 +1339,11 @@ class DataflowCheckpointCoordinator:
                 generation = journal.recovery_generation(self._action.action_id)
                 self._adopt_recovery_generation(image, generation['confirmed_commit_id'] if generation else None)
                 self._retire_recovered_candidate_holds(image, carrier)
-                return self._accept_recovered_image(image, residency, native_state, boundary_proof=boundary_proof)
+                return self._accept_recovered_image(image, residency, boundary_proof=boundary_proof)
             if carrier.get("schema") != _CUT_STATE_SCHEMA:
                 raise DataflowError("INCOMPATIBLE_HISTORY", "Unsupported cut state schema")
+            if carrier.get('native_queue') is not None:
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'Retired queue state cannot resume; start a new run')
             cut = _cut_from_json(carrier["cut"])
             if cut.work_specs is not None:
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'Logical work checkpoint has no authenticated recovery roles')
@@ -1368,7 +1371,7 @@ class DataflowCheckpointCoordinator:
                                   contributions=contributions, confirmed_sinks=confirmed,
                                   source_vector=vector, model_bindings=model_bindings)
             self._inspect_acked_sinks(fact, sinks)
-            return self._accept_recovered_image(image, residency, carrier.get('native_queue'))
+            return self._accept_recovered_image(image, residency)
 
     def _inspect_acked_sinks(self, fact, sinks):
         try:
@@ -1415,10 +1418,9 @@ class DataflowCheckpointCoordinator:
             if reply.present is not None or reply.charged_bytes != 0:
                 raise DataflowError('UNKNOWN_EFFECT', 'Original recovered cut hold cleanup is not confirmed')
 
-    def _accept_recovered_image(self, image, residency, native_state, *, boundary_proof=None):
+    def _accept_recovered_image(self, image, residency, *, boundary_proof=None):
         ack_source_claims(image, action=self._action)
         self.residency = residency
-        self.native_queue_state = native_state
         if residency is not None:
             self._operator_complete.update(residency.get('satisfied_source_splits', ()))
         self._record_eoi(image.contributions)
