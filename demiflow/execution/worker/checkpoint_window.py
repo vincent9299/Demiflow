@@ -36,14 +36,16 @@ class GrowthReservation:
     def __init__(self, window, sequence, entry):
         self.window, self.sequence, self.entry = window, sequence, entry
         self._holds = 1
+        self._unsafe_holds = 1
         self._outputs = _output_vector(entry)
         self._finished = False
 
-    def hold(self):
+    def hold(self, *, snapshot_safe=False):
         with self.window._lock:
             if self._finished:
                 raise DataflowError('FENCED', 'Finished invocation cannot acquire a new output owner')
             self._holds += 1
+            self._unsafe_holds += int(not snapshot_safe)
         released = False
         def release():
             nonlocal released
@@ -51,18 +53,20 @@ class GrowthReservation:
                 if released:
                     return
                 released = True
-            self.release()
+            self.release(snapshot_safe=snapshot_safe)
         return release
 
-    def release(self):
+    def release(self, *, snapshot_safe=False):
         with self.window._lock:
             if self._holds <= 0:
                 raise DataflowError('INVALID_CONTRACT', 'Growth reservation returned twice')
             self._holds -= 1
+            self._unsafe_holds -= int(not snapshot_safe)
             if self._holds:
                 return
             self._finished = True
             self.window._active -= 1
+            self.window._active_sequences.pop(self.sequence)
             # Only unused planned output retires with the invocation. Published
             # bodies keep their own original producer release callback below.
             for edge, remaining in self._outputs.items():
@@ -114,6 +118,8 @@ class CheckpointWindow:
         self._lock = threading.Lock()
         self._next = self._confirmed = self._active = 0
         self._captures = {}
+        self._active_sequences = {}
+        self._confirmed_pending = frozenset()
         self._pressure_sequence = 0
         self._pressure_sent = False
         self._output_limits = {}
@@ -206,7 +212,7 @@ class CheckpointWindow:
             if (bound is None or bound.input_rows != 1 or type(finishing) is not bool
                     or finishing and bound.entry[1] is None):
                 raise DataflowError('INVALID_CONTRACT', 'Input lacks its sealed whole invocation proof')
-            if self._next - self._confirmed >= self.spec.admission_units:
+            if self._next - self._confirmed + len(self._confirmed_pending) >= self.spec.admission_units:
                 return None
             vector = _output_vector(bound)
             if any(self._output_held[edge][index] + value > self._output_limits[edge][index]
@@ -223,7 +229,9 @@ class CheckpointWindow:
             for edge, values in vector.items():
                 for index, value in enumerate(values):
                     self._output_held[edge][index] += value
-            return GrowthReservation(self, self._next, bound)
+            value = GrowthReservation(self, self._next, bound)
+            self._active_sequences[self._next] = value
+            return value
 
     def undo_empty(self, reservation):
         """An original source returned EOI/pending without admitting any input."""
@@ -244,24 +252,32 @@ class CheckpointWindow:
             self._pressure_sent = True
             return dict(partition_id=partition_id, sequence=self._pressure_sequence)
 
-    def capture(self, cut_id):
+    @property
+    def snapshot_ready(self):
         with self._lock:
-            if self._active:
+            return not any(value._unsafe_holds for value in self._active_sequences.values())
+
+    def capture(self, cut_id, *, safe_pending=False):
+        with self._lock:
+            if self._active and (not safe_pending or any(value._unsafe_holds for value in self._active_sequences.values())):
                 raise DataflowError('CAPACITY_PENDING', 'Checkpoint awaits admitted invocation output owners')
+            boundary = self._next, frozenset(self._active_sequences)
             previous = self._captures.get(cut_id)
-            if previous is not None and previous != self._next:
+            if previous is not None and previous != boundary:
                 raise DataflowError('FENCED', 'Captured work admission boundary changed')
             if self._captures and cut_id not in self._captures:
                 raise DataflowError('FENCED', 'Another original work capture is still pending')
-            self._captures[cut_id] = self._next
+            self._captures[cut_id] = boundary
 
     def acknowledge(self, cut_id):
         with self._lock:
-            through = self._captures.pop(cut_id, None)
-            if through is None:
+            boundary = self._captures.pop(cut_id, None)
+            if boundary is None:
                 raise DataflowError('FENCED', 'Receipt lacks its original captured admission boundary')
+            through, pending = boundary
             if not self._confirmed <= through <= self._next:
                 raise DataflowError('FENCED', 'Receipt moved outside original admitted work')
             self._confirmed = through
+            self._confirmed_pending = pending
             self._pressure_sent = False
         self._wake()

@@ -1380,6 +1380,13 @@ class WorkerGraphRunner:
             drained = self._drain_storage_pause(max_records=max_records, deadline_ms=deadline_ms)
             return WorkerStep(processed + drained.processed, drained.blocked and not processed,
                               drained.end_of_input, drained.events)
+        for (occurrence, _), kernel in self.e._kernels.items():
+            calls = getattr(kernel, '_calls', None)
+            if calls is not None and calls._deferred_restore is not None:
+                reserve = (None if self._checkpoint_window is None else
+                    lambda occ=occurrence, port=kernel.spec.inputs[0].name:
+                        self._reserve_checkpoint_entry((occ, port)))
+                calls.activate_restored(reserve)
         processed += int(self.e._capture_checkpoint_at_boundary(self))
         # Once idle was reported, freeze the observed output frontier until
         # receipt/resume. Native futures may complete, but their input remains
@@ -2739,9 +2746,9 @@ class WorkerGraphRunner:
                             continue
                     elif kernel is not None:
                         reservation = None
-                        from demiflow.execution.kernels.operator import pure_fixed_batch_image
+                        from demiflow.execution.operator_bindings.checkpoint import checkpoint_batch_rows
                         if (self._checkpoint_window is not None and kernel._batch
-                                and pure_fixed_batch_image(kernel.spec)):
+                                and checkpoint_batch_rows(kernel.spec) is not None):
                             reservation = self._reserve_checkpoint_entry((occurrence, edge.input_port), finishing=True)
                             if reservation is None:
                                 continue

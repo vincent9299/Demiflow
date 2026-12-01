@@ -180,8 +180,10 @@ def _capture_snapshot(runner, command, *, deadline, captures):
     if any(not kernel.checkpoint_ready for kernel in e._kernels.values()):
         raise DataflowError('CAPACITY_PENDING', 'Capture awaits original kernel semantic safe point')
     window = getattr(runner, '_checkpoint_window', None)
-    if window is not None and window.active:
-        raise DataflowError('CAPACITY_PENDING', 'Capture awaits admitted invocation output owners')
+    if window is not None and not window.snapshot_ready:
+        raise DataflowError('CAPACITY_PENDING', 'Capture awaits original non-snapshot output owner')
+    if window is not None and window._restore_cut_id is not None and window._restore_sequence is None:
+        raise DataflowError('CAPACITY_PENDING', 'Capture awaits original restored output occupancy')
     if runner._checkpoint_finishes:
         raise DataflowError('CAPACITY_PENDING', 'Capture awaits original finite invocation safe point')
     terminal = capture_record_blocks(runner._terminal_blocks, bounds=bounds)

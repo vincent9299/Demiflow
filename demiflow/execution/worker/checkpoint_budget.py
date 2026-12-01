@@ -8,6 +8,8 @@ No live reader, kernel, writer, or resource authority is constructed here.
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 
+from demiflow.execution.operator_bindings.checkpoint import pending_image_capability, checkpoint_batch_rows
+
 from demiflow.execution.contracts.record_codec import metadata_structure_bound as metadata_bytes
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, document
 
@@ -197,7 +199,8 @@ def _row_shape_options(graph, exchanges):
     """Metadata preserved by the admitted source/scalar/material paths."""
     return dict(block_partition=any(node.kernel.kind == 'RepartitionOp' for node in graph.nodes),
         material_refs=max((node.kernel.configuration.get('record_material_refs_max', 0)
-                           for node in graph.nodes if node.kind == 'source'), default=0),
+            if node.kind == 'source' else (pending_image_capability(node.kernel) or {}).get('material_refs', 0)
+            for node in graph.nodes), default=0),
         finite_target=max((part for spec in exchanges if spec.mode == 'finite_sealed'
                            for part in spec.consumer_partitions), key=len, default=None))
 
@@ -351,6 +354,9 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
                     or spec.configuration.get('keys') or spec.configuration.get('sort')
                     or spec.configuration.get('shuffle')):
                 return None
+        elif pending_image_capability(spec) is not None:
+            if chunk_policy is not None:
+                return None  # Pending independent calls do not prove chunk replay independence.
         elif (spec.kind not in _SCALAR_KINDS and not pure_fixed_batch_image(spec)
               or spec.state != 'none' or spec.effect != 'pure'
               or (spec.configuration.get('streaming_map')
@@ -384,7 +390,7 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
         # its normal rows arrived through a fused upstream kernel. This is the
         # same business port and original invocation, not a second executor.
         roots.update((occ, nodes[occ].kernel.inputs[0].name) for occ in stage.occurrences
-                     if pure_fixed_batch_image(nodes[occ].kernel))
+                     if checkpoint_batch_rows(nodes[occ].kernel) is not None)
         values = {}
         for entry in sorted(roots, key=lambda value: (value[0], value[1] or '')):
             totals = {}
@@ -399,8 +405,7 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
                     return
                 bound = ((1, bounds.max_row_bytes) if node.kind == 'source'
                          else invocation_output_bound(node.kernel, bounds=bounds,
-                             input_rows=node.kernel.configuration['batch_size']
-                                 if pure_fixed_batch_image(node.kernel) else 1))
+                             input_rows=checkpoint_batch_rows(node.kernel) or 1))
                 if bound is None:
                     raise ValueError('whole callback output has no passive bound')
                 rows, payload = bound
@@ -499,8 +504,8 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
         # Partial batch membership may retain original peer roots. A batch
         # larger than the proved upstream body window needs ordinary execution;
         # a receipt cannot free those roots or grant extra publication space.
-        batches = [nodes[occ].kernel.configuration['batch_size'] for occ in stage.occurrences
-                   if pure_fixed_batch_image(nodes[occ].kernel)]
+        batches = [checkpoint_batch_rows(nodes[occ].kernel) for occ in stage.occurrences
+                   if checkpoint_batch_rows(nodes[occ].kernel) is not None]
         if batches and incoming and max(batches) > min(value.rows for value in incoming.values()):
             return None
     return MappingProxyType(result)

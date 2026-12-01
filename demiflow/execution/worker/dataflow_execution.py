@@ -1058,7 +1058,7 @@ class DataflowWorkerExecutor:
             runner._cut_credit[command.cut.cut_id] = (runner._unconfirmed_rows, runner._unconfirmed_bytes)
             window = getattr(runner, '_checkpoint_window', None)
             if window is not None:
-                window.capture(command.cut.cut_id)
+                window.capture(command.cut.cut_id, safe_pending=True)
         self._emit_checkpoint_captured_bundle(handle)
         self._checkpoint_submitted_generation = self._checkpoint_generation
         self._checkpoint_submitted_memory = self._checkpoint_memory_generation

@@ -524,6 +524,10 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
         input_distribution=_distribution(spec), field_lineage=_field_lineage(spec),
         output_cardinality='one' if resident_prompt else _cardinality(spec, fetch), snapshot_mode=snapshot,
         replay_equivalence='exact' if field_only else 'unproven')
+    from demiflow.execution.operator_bindings.checkpoint import pending_image_declaration
+    pending = pending_image_declaration(facts.get('declaration'), spec)
+    if pending is not None:
+        contract['pending_image'] = pending
     ordered = kind in {'SortOp', 'WriteOp'} or kind == 'union' and spec.configuration.get('ordered', False)
     fields = dict(execution_contract=contract, ordered_output=ordered, binding_adapter=adapter)
     if facts.get('driver_workspace_bytes'):

@@ -147,6 +147,12 @@ def invocation_output_bound(spec: KernelSpec, *, bounds, input_rows=1):
         raise _err('INVALID_CONTRACT', 'An invocation bound needs its complete positive input membership')
     if any(port.requirement != 'incremental' for port in spec.inputs):
         return None
+    from demiflow.execution.operator_bindings.checkpoint import pending_image_capability
+    pending = pending_image_capability(spec)
+    if pending is not None:
+        if input_rows > pending['input_rows']:
+            return None
+        return pending['output_rows'], pending['output_rows'] * bounds.max_row_bytes
     kind, cfg = spec.kind, spec.configuration
     if cfg.get('completion_barrier') == 'ordered_fixed_write':
         return input_rows, input_rows * bounds.max_row_bytes
