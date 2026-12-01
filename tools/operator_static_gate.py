@@ -24,12 +24,13 @@ sys.modules[_DIAG_SPEC.name] = diag
 _DIAG_SPEC.loader.exec_module(diag)
 
 POLICY_PATH = "operator-static-policy.json"
-POLICY_SCHEMA = "demiflow.operator-static-policy.v1"
+POLICY_SCHEMA = "demiflow.operator-static-policy.v2"
 EVIDENCE_SCHEMA = "demiflow.operator-static-evidence.v1"
 _ROLES = {"common", "operator", "contract", "assembly", "authority", "domain", "other"}
 _DIRECTORY_FILE = re.compile(r"demiflow/(?:[A-Za-z_][A-Za-z_0-9]*/)*[A-Za-z_][A-Za-z_0-9]*\.py\Z")
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z_0-9]*\Z")
 _REFERENCE = re.compile(r"demiflow(?:\.[A-Za-z_][A-Za-z_0-9]*)*(?::[A-Za-z_][A-Za-z_0-9.]*)?\Z")
+_DEFINITION = re.compile(r"demiflow(?:\.[A-Za-z_][A-Za-z_0-9]*)*:(?:<module>|[A-Za-z_][A-Za-z_0-9]*(?:\.[A-Za-z_][A-Za-z_0-9]*)*)\Z")
 _DYNAMIC = {"importlib:import_module", "builtins:__import__"}
 _MAX_TRACE = 32
 _MAX_EVIDENCE_ITEMS = 128
@@ -66,6 +67,17 @@ def _bounded_entries(value, patterns):
     return entries
 
 
+def _owner(value, *, default=False):
+    _fields(value, ("module_id", "role"), "Invalid definition ownership")
+    if (type(value["module_id"]) is not str or type(value["role"]) is not str
+            or value["module_id"] not in {f"{n:02}" for n in range(1, 17)}
+            or value["role"] not in _ROLES):
+        _policy_error("Unknown module or role in definition ownership")
+    if default and value["role"] == "assembly":
+        _policy_error("Assembly ownership requires an exact function definition")
+    return value
+
+
 def _metadata(repo, args, budget):
     with diag.GitReader(repo, args, budget) as reader:
         return reader.output(budget.limits.metadata_bytes)
@@ -93,19 +105,26 @@ def _protected_policy(repository, commit, budget, record):
         _policy_error("Protected static policy object differs")
     record.update(blob_sha=oid, sha256=hashlib.sha256(raw).hexdigest())
     policy = json.loads(raw, object_pairs_hook=_unique_object)
-    _fields(policy, ("schema", "owners", "allowed_edges", "identity_fields", "identity_symbols",
-                     "authority_fields", "operator_calls", "narrow_ports"), "Protected static policy has unexpected fields")
-    if policy["schema"] != POLICY_SCHEMA or type(policy["owners"]) is not dict:
+    if type(policy) is not dict or policy.get("schema") != POLICY_SCHEMA:
+        _policy_error("Static policy v2 is required; v1 is not function-level evidence")
+    _fields(policy, ("schema", "owners", "definitions", "allowed_edges", "identity_fields", "identity_symbols",
+                     "authority_fields", "operator_calls", "narrow_ports", "ports"), "Protected static policy has unexpected fields")
+    if type(policy["owners"]) is not dict:
         _policy_error("Unknown static policy schema or missing owner map")
     owners = policy["owners"]
     if not 0 < len(owners) <= budget.limits.modules or any(
-            not _DIRECTORY_FILE.fullmatch(path) or type(role) is not str or role not in _ROLES
-            for path, role in owners.items()):
+            not _DIRECTORY_FILE.fullmatch(path) for path in owners):
         _policy_error("Protected owners must identify exact source paths and known roles")
-    edges = _bounded_entries(policy["allowed_edges"], (_DIRECTORY_FILE, _REFERENCE))
-    if any(path not in owners for path, _ in edges):
-        _policy_error("An allowed edge source lacks an owner")
-    return {"owners": owners, "edges": edges,
+    owners = {path: _owner(value, default=True) for path, value in owners.items()}
+    definitions = policy["definitions"]
+    if (type(definitions) is not dict or len(definitions) > budget.limits.rows
+            or any(not _DEFINITION.fullmatch(key) for key in definitions)):
+        _policy_error("Invalid qualified definition ownership")
+    definitions = {key: _owner(value) for key, value in definitions.items()}
+    if policy["ports"] != []:
+        _policy_error("Port capability proofs are not implemented; no port exception is admitted")
+    edges = _bounded_entries(policy["allowed_edges"], (_DEFINITION, _REFERENCE))
+    return {"owners": owners, "definitions": definitions, "edges": edges,
             "identity_fields": {key for key, in _bounded_entries(policy["identity_fields"], (_IDENTIFIER,))},
             "identity_symbols": {key for key, in _bounded_entries(policy["identity_symbols"], (_REFERENCE,))},
             "authority_fields": {key for key, in _bounded_entries(policy["authority_fields"], (_IDENTIFIER,))},
@@ -388,6 +407,12 @@ class Scope:
     parent: Scope | None = None
     bindings: dict = field(default_factory=lambda: defaultdict(list))
     nodes: list = field(default_factory=list)
+    module: str = ""
+    qualified: str = ""
+
+    @property
+    def definition(self):
+        return self.module + ":" + (self.qualified or "<module>")
 
     def lookup(self, name):
         if name in self.bindings:
@@ -397,8 +422,8 @@ class Scope:
         return self, []
 
 
-def _scopes(tree, package, modules, budget):
-    root = Scope()
+def _scopes(tree, package, modules, budget, *, module):
+    root = Scope(module=module)
     scopes = [root]
     remaining = [(tree, root)]
     while remaining:
@@ -427,16 +452,19 @@ def _scopes(tree, package, modules, budget):
             for target in node.targets if isinstance(node, ast.Assign) else (node.target,):
                 bind(target, node.value)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+            name = getattr(node, "name", f"<lambda@{node.lineno}:{node.col_offset}>")
+            qualified = ".".join(filter(None, (scope.qualified, name)))
             if hasattr(node, "name"):
-                scope.bindings[node.name].append(None)
-            inner = Scope(scope)
+                scope.bindings[node.name].append(Ref(module, qualified))
+            inner = Scope(scope, module=module, qualified=qualified)
             scopes.append(inner)
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
                 arguments = node.args
                 for arg in (*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs,
                             arguments.vararg, arguments.kwarg):
                     if arg is not None:
-                        inner.bindings[arg.arg].append(arg.annotation)
+                        # A type annotation is not the runtime origin of a value.
+                        inner.bindings[arg.arg].append(None)
             body = node.body if isinstance(node.body, list) else [node.body]
             body_nodes = set(body)
             remaining.extend((child, inner) for child in reversed(body))
@@ -444,6 +472,39 @@ def _scopes(tree, package, modules, budget):
         else:
             remaining.extend((child, scope) for child in reversed(list(ast.iter_child_nodes(node))))
     return scopes
+
+
+def _index_definitions(tree, module, budget):
+    """Index actual lexical definitions, including class members, without execution."""
+    result = {"<module>": {"kind": "module", "line": 1}}
+    pending = [(tree, "")]
+    while pending:
+        node, parent = pending.pop()
+        budget.check()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            name = getattr(node, "name", f"<lambda@{node.lineno}:{node.col_offset}>")
+            qualified = ".".join(filter(None, (parent, name)))
+            if qualified in result:
+                raise diag.DiagnosticError("static_definition", "Ambiguous definition: " + module + ":" + qualified)
+            result[qualified] = {"kind": "class" if isinstance(node, ast.ClassDef) else "function", "line": node.lineno}
+            # Defaults/decorators execute in the enclosing scope, not the body.
+            body = node.body if isinstance(node.body, list) else [node.body]
+            pending.extend((child, qualified) for child in body)
+            pending.extend((child, parent) for child in ast.iter_child_nodes(node) if child not in body)
+            continue
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+            targets = node.targets if isinstance(node, ast.Assign) else (node.target,)
+            for target in targets:
+                for part in ast.walk(target):
+                    if isinstance(part, ast.Name) and isinstance(part.ctx, ast.Store):
+                        qualified = ".".join(filter(None, (parent, part.id)))
+                        previous = result.get(qualified)
+                        if previous and previous["kind"] != "value":
+                            raise diag.DiagnosticError("static_definition", "Shadowed definition: " + module + ":" + qualified)
+                        result[qualified] = {"kind": "value", "line": part.lineno}
+        pending.extend((child, parent) for child in ast.iter_child_nodes(node))
+        budget.admit("rows", len(result))
+    return result
 
 
 def _literal_import(node, package):
@@ -517,7 +578,10 @@ def _trace(ref, modules, exports, budget):
             continue
         aliases = known.get(symbol, ())
         if not aliases:
-            yield candidate, path
+            if not candidate.symbol or candidate.symbol in modules[candidate.module]["definitions"]:
+                yield candidate, path
+            else:
+                yield None, path
         else:
             for alias in reversed(aliases):
                 for attribute in remainder.split(".") if remainder else ():
@@ -530,12 +594,14 @@ class Findings:
         self.budget = budget
         self.items = {}
 
-    def add(self, rule, path, line, actual, expected, chain=()):
-        key = (rule, path, line, actual, tuple(chain))
+    def add(self, rule, path, line, actual, expected, chain=(), *, caller=""):
+        key = (rule, path, line, actual, tuple(chain), caller)
         if key not in self.items:
             self.budget.admit("rows", len(self.items) + 1)
             self.items[key] = {"rule": rule, "file": path, "line": line, "actual": actual,
                                "expected": expected, "chain": list(chain)}
+            if caller:
+                self.items[key]["caller"] = caller
 
     def ordered(self):
         selected = []
@@ -544,6 +610,8 @@ class Findings:
             row = self.items[key]
             bounded = {**row, "actual": _evidence_text(row["actual"]), "expected": _evidence_text(row["expected"]),
                        "chain": [_evidence_text(step) for step in row["chain"]]}
+            if "caller" in row:
+                bounded["caller"] = _evidence_text(row["caller"])
             size += len(json.dumps(bounded).encode("utf-8"))
             if size > self.budget.limits.report_bytes // 4:
                 break
@@ -558,29 +626,54 @@ def _evidence_text(value):
     return f"{value[:192]}… (sha256={digest})"
 
 
-def _check_edge(source, line, ref, modules, exports, policy, findings, budget):
+def _ownership(definition, path, policy):
+    module, _, name = definition.partition(":")
+    while name:
+        explicit = policy["definitions"].get(module + ":" + name)
+        if explicit and (name == definition.partition(":")[2] or explicit["role"] != "assembly"):
+            return explicit
+        name = name.rpartition(".")[0]
+    return policy["owners"].get(path)
+
+
+def _caller(meta, line):
+    return meta["callers"].get(line, meta["module"] + ":<module>")
+
+
+def _check_edge(source, line, ref, modules, exports, policy, findings, budget, *, caller):
     for target, trace in _trace(ref, modules, exports, budget):
         chain = tuple(item.text for item in trace)
         if target is None:
             findings.add("unresolved_export", source, line, ref.text,
-                         "resolvable original runtime definition", chain)
+                         "resolvable original runtime definition", chain, caller=caller)
             continue
         if not _internal(target.module):
             continue  # External package imports have their own build-dependency checks.
         destination = modules[target.module]["path"]
-        if destination == source:
+        if target.module + ":" + (target.symbol or "<module>") == caller:
             continue
-        caller = policy["owners"].get(source)
-        owner = policy["owners"].get(destination)
-        if caller == "common" and owner in ("operator", "domain"):
+        origin = _ownership(caller, source, policy)
+        owner = _ownership(target.module + ":" + (target.symbol or "<module>"), destination, policy)
+        if origin is None or owner is None:
+            continue  # The missing protected ownership is reported separately.
+        role, target_role = origin["role"], owner["role"]
+        common = origin["module_id"] in {"03", "04", "06", "07", "08", "09", "11", "13", "14", "15"}
+        domain = owner["module_id"] == "10" or target_role in {"operator", "domain"}
+        context = "caller=" + caller + "; "
+        if (origin["module_id"] == "16" or role == "contract") and (
+                owner["module_id"] != "16" or target_role != "contract"):
+            findings.add("contract_runtime_dependency", source, line, target.text,
+                         context + "neutral contracts cannot acquire runtime or domain implementations", chain, caller=caller)
+        elif (common or role in {"common", "authority", "assembly"}) and domain:
             findings.add("common_domain_dependency", source, line, target.text,
-                         "common runtime depends on contracts rather than a specific domain", chain)
-        elif caller == "operator" and owner == "authority":
+                         context + "an exact port proof is required; ordinary allow edges cannot authorize domain access", chain, caller=caller)
+        elif (origin["module_id"] == "10" or role in {"operator", "domain"}) and (
+                target_role == "authority" or owner["module_id"] in {"01", "03", "07", "08", "13", "14", "15"}):
             findings.add("operator_authority", source, line, target.text,
-                         "operator receives only its narrow capability port", chain)
-        elif (source, target.text) not in policy["edges"]:
+                         context + "operator receives only its narrow capability port", chain, caller=caller)
+        elif (caller, target.text) not in policy["edges"]:
             findings.add("edge_not_allowed", source, line, target.text,
-                         "exact source and original target in protected allowed edges", chain)
+                         context + "exact caller and original target in protected allowed edges", chain, caller=caller)
 
 
 def _provenance(expressions, scope, modules, package, field_names, budget, *, narrow_ports=None):
@@ -665,20 +758,22 @@ def _branch_inputs(node, called):
 
 def _behavior_facts(meta, node, scope, called, modules, package, policy, behavior, budget):
     path = meta["path"]
-    role = policy["owners"].get(path)
-    if role == "common":
+    owner = _ownership(scope.definition, path, policy)
+    role = owner["role"] if owner else None
+    common = owner and owner["module_id"] in {"03", "04", "06", "07", "08", "09", "11", "13", "14", "15"}
+    if common or role in ("common", "authority", "assembly"):
         parts = _branch_inputs(node, called)
         if parts:
             fields, refs = _provenance(parts, scope, modules, package, policy["identity_fields"], budget)
             if fields or refs:
-                behavior.append(("identity", path, node.lineno, fields, refs, ()))
-    if (role in ("common", "assembly") and policy["operator_calls"]
+                behavior.append(("identity", path, node.lineno, fields, refs, (), scope.definition))
+    if ((common or role in ("common", "authority", "assembly")) and policy["operator_calls"]
             and isinstance(node, ast.Call) and any(_internal(ref.module) for ref in called)):
         fields, refs = _provenance([*node.args, *(kw.value for kw in node.keywords)], scope,
                                    modules, package, policy["authority_fields"], budget,
                                    narrow_ports=policy["narrow_ports"])
         if fields or refs:
-            behavior.append(("authority", path, node.lineno, fields, refs, called))
+            behavior.append(("authority", path, node.lineno, fields, refs, called, scope.definition))
 
 
 def _definition_targets(refs, modules, exports, budget):
@@ -689,33 +784,42 @@ def _definition_targets(refs, modules, exports, budget):
 
 
 def _check_behavior(behavior, modules, exports, policy, findings, budget):
-    for kind, path, line, fields, refs, called in behavior:
+    for kind, path, line, fields, refs, called, caller in behavior:
         budget.check()
         if kind == "identity":
             expected = "generic control dispatches on common capabilities, not concrete domain identity"
             for name in sorted(fields):
-                findings.add("common_identity_dispatch", path, line, "field:" + name, expected)
+                findings.add("common_identity_dispatch", path, line, "field:" + name, expected, caller=caller)
             for target, chain in _definition_targets(refs, modules, exports, budget):
                 if target.text in policy["identity_symbols"]:
-                    findings.add("common_identity_dispatch", path, line, target.text, expected, chain)
+                    findings.add("common_identity_dispatch", path, line, target.text, expected, chain, caller=caller)
         elif any(target.text in policy["operator_calls"] for target, _ in
                  _definition_targets(called, modules, exports, budget)):
             expected = "operator call receives only its narrow capability port"
             for name in sorted(fields):
-                findings.add("operator_authority", path, line, "field:" + name, expected)
+                findings.add("operator_authority", path, line, "field:" + name, expected, caller=caller)
             for target, chain in _definition_targets(refs, modules, exports, budget):
-                if target.module in modules and policy["owners"].get(modules[target.module]["path"]) == "authority":
-                    findings.add("operator_authority", path, line, target.text, expected, chain)
+                owner = _ownership(target.module + ":" + (target.symbol or "<module>"),
+                                   modules[target.module]["path"], policy) if target.module in modules else None
+                if owner and owner["role"] == "authority":
+                    findings.add("operator_authority", path, line, target.text, expected, chain, caller=caller)
 
 
 def _collect_module(meta, tree, modules, budget, rows, exports, uses, behavior, policy, findings, load_literal):
     module = meta["module"]
     path = meta["path"]
     package = module if meta["is_package"] else module.rpartition(".")[0]
-    scopes = _scopes(tree, package, modules, budget)
+    scopes = _scopes(tree, package, modules, budget, module=module)
     root = scopes[0]
+    meta["definitions"] = _index_definitions(tree, module, budget)
+    meta["callers"] = {}
+    for scope in scopes:
+        for node in scope.nodes:
+            if hasattr(node, "lineno"):
+                meta["callers"][node.lineno] = scope.definition
     exports[module] = {name: sorted({origin for value in bindings for origin in
-                                    _expression(value, root, modules, package, budget)})
+                                    _expression(value, root, modules, package, budget)
+                                    if origin != Ref(module, name)})
                        for name, bindings in root.bindings.items()}
     lazy, proved = _proven_lazy_exports(meta, tree, budget)
     if not lazy:
@@ -724,17 +828,17 @@ def _collect_module(meta, tree, modules, budget, rows, exports, uses, behavior, 
     # eagerly bound implementation as a harmless lazy contract.
     for name, targets in lazy.items():
         exports[module].setdefault(name, targets)
-    uses.extend((path, 1, ref) for targets in lazy.values() for ref in targets)
+    uses.extend((path, 1, ref, root.definition) for targets in lazy.values() for ref in targets)
     prefixes = {node.value for scope in scopes for node in scope.nodes if isinstance(node, ast.Attribute)}
     for scope in scopes:
         for node in scope.nodes:
             budget.check()
             if isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names):
                 findings.add("unresolved_export", path, node.lineno, "*", "explicit runtime import identities")
-            if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load) and node not in prefixes:
+            if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load) and node not in prefixes:
                 for ref in _expression(node, scope, modules, package, budget):
                     if _internal(ref.module):
-                        uses.append((path, node.lineno, ref))
+                        uses.append((path, node.lineno, ref, scope.definition))
             called = ()
             if isinstance(node, ast.Call):
                 called = _expression(node.func, scope, modules, package, budget)
@@ -744,7 +848,7 @@ def _collect_module(meta, tree, modules, budget, rows, exports, uses, behavior, 
                         findings.add("unresolved_dynamic", path, node.lineno, "computed importer",
                                      "literal runtime import with a resolvable identity")
                     elif _internal(name):
-                        uses.append((path, node.lineno, Ref(name)))
+                        uses.append((path, node.lineno, Ref(name), scope.definition))
                 if node.lineno not in proved and Ref("builtins", "getattr") in called and node.args:
                     receiver = _expression(node.args[0], scope, modules, package, budget)
                     if any(_internal(ref.module) for ref in receiver):
@@ -753,16 +857,48 @@ def _collect_module(meta, tree, modules, budget, rows, exports, uses, behavior, 
                             findings.add("unresolved_dynamic", path, node.lineno, "computed internal attribute",
                                          "literal reference to an exact runtime definition")
                         else:
-                            uses.extend((path, node.lineno, ref) for ref in actual if _internal(ref.module))
+                            uses.extend((path, node.lineno, ref, scope.definition) for ref in actual if _internal(ref.module))
             _behavior_facts(meta, node, scope, called, modules, package, policy, behavior, budget)
             budget.admit("rows", len(uses) + len(behavior) + sum(map(len, rows.values())))
     return {(path, line) for line in proved}
+
+
+def _validate_policy_definitions(modules, exports, policy, findings, budget):
+    """Policy declarations are claims to verify, including unused port names."""
+    def declared(reference, *, assembly=False):
+        module, _, name = reference.partition(":")
+        meta = modules.get(module)
+        found = meta and meta["definitions"].get(name)
+        if not found or assembly and found["kind"] != "function":
+            findings.add("invalid_policy_definition", meta["path"] if meta else POLICY_PATH, 1,
+                         reference, "an existing original qualified function/definition in the fixed candidate")
+            return False
+        return True
+
+    for reference, owner in policy["definitions"].items():
+        declared(reference, assembly=owner["role"] == "assembly")
+    for caller, _ in policy["edges"]:
+        declared(caller)
+
+    def resolved(reference):
+        module, _, name = reference.partition(":")
+        targets = list(_trace(Ref(module, name), modules, exports, budget))
+        if len(targets) != 1 or targets[0][0] is None:
+            findings.add("invalid_policy_definition", POLICY_PATH, 1, reference,
+                         "one existing original runtime definition, including unused policy entries")
+            return reference
+        return targets[0][0].text
+
+    policy["edges"] = {(caller, resolved(target)) for caller, target in sorted(policy["edges"])}
+    for key in ("identity_symbols", "operator_calls", "narrow_ports"):
+        policy[key] = {resolved(reference) for reference in sorted(policy[key])}
 
 
 def _scan(repository, fixed, policy, findings, budget):
     modules, counts = diag.modules_at(repository, fixed, budget, include_vendor=True)
     rows = {kind: [] for kind in ("static", "literal_dynamic", "symbols", "unresolved_dynamic")}
     exports, uses, behavior, proved_lazy = {}, [], [], set()
+    definition_count = 0
     with diag.GitReader(repository, ["cat-file", "--batch"], budget) as reader:
         def load_literal(module, symbol):
             meta = modules.get(module)
@@ -790,6 +926,9 @@ def _scan(repository, fixed, policy, findings, budget):
             tree = diag.source_ast(meta, raw)
             diag.scan_source(meta, raw, modules, rows, budget, tree=tree, include_vendor=True)
             proved_lazy.update(_collect_module(meta, tree, modules, budget, rows, exports, uses, behavior, policy, findings, load_literal))
+            definition_count += len(meta["definitions"])
+            budget.admit("rows", definition_count)
+    _validate_policy_definitions(modules, exports, policy, findings, budget)
     for category in ("static", "literal_dynamic", "symbols", "unresolved_dynamic"):
         for row in rows[category]:
             # A guard spelled TYPE_CHECKING can be rebound by candidate source.
@@ -813,9 +952,10 @@ def _scan(repository, fixed, policy, findings, budget):
                     name = row["raw"] if _internal(row["raw"]) else row["dst"] or row["raw"]
                     symbol = next(iter(row.get("names", ())), "")
                 if _internal(name) and symbol != "*":
-                    _check_edge(row["path"], row["line"], Ref(name, symbol), modules, exports, policy, findings, budget)
-    for path, line, ref in uses:
-        _check_edge(path, line, ref, modules, exports, policy, findings, budget)
+                    _check_edge(row["path"], row["line"], Ref(name, symbol), modules, exports, policy, findings, budget,
+                                caller=_caller(modules[row["src"]], row["line"]))
+    for path, line, ref, caller in uses:
+        _check_edge(path, line, ref, modules, exports, policy, findings, budget, caller=caller)
     _check_behavior(behavior, modules, exports, policy, findings, budget)
     return {**counts, "modules": len(modules)}
 

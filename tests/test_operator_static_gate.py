@@ -29,6 +29,16 @@ CONTRACT = "demiflow/ports.py"
 AUTHORITY = "demiflow/authority.py"
 
 
+def caller(path, qualified="<module>"):
+    module = path[:-3].replace("/", ".").removesuffix(".__init__")
+    return module + ":" + qualified
+
+
+def owner(role):
+    return {"module_id": {"common": "09", "operator": "10", "domain": "10",
+                          "contract": "16", "authority": "15", "other": "02"}[role], "role": role}
+
+
 @pytest.fixture
 def repos(tmp_path):
     candidate = Repository(tmp_path / "candidate")
@@ -44,10 +54,11 @@ def repos(tmp_path):
     })
     rules = {
         "schema": gate.POLICY_SCHEMA,
-        "owners": {"demiflow/__init__.py": "other", COMMON: "common", FIRST: "assembly",
-                   SECOND: "assembly", OPERATOR: "operator", CONTRACT: "contract", AUTHORITY: "authority"},
-        "allowed_edges": [[COMMON, "demiflow.ports:Narrow"], [FIRST, "demiflow.feature:Nimbus"],
-                          [SECOND, "demiflow.feature:Nimbus"], [COMMON, "demiflow.relay_second"]],
+        "owners": {"demiflow/__init__.py": owner("other"), COMMON: owner("common"), FIRST: owner("other"),
+                   SECOND: owner("other"), OPERATOR: owner("operator"), CONTRACT: owner("contract"), AUTHORITY: owner("authority")},
+        "definitions": {}, "ports": [],
+        "allowed_edges": [[caller(COMMON), "demiflow.ports:Narrow"], [caller(FIRST), "demiflow.feature:Nimbus"],
+                          [caller(SECOND), "demiflow.feature:Nimbus"], [caller(COMMON), "demiflow.relay_second"]],
         "identity_fields": [], "identity_symbols": [], "authority_fields": [], "operator_calls": [],
         "narrow_ports": [],
     }
@@ -82,8 +93,8 @@ def with_facade(repos, source):
     candidate, policy, _, _, rules = repos
     path = 'demiflow/facade/__init__.py'
     changed = candidate.commit({path: source, COMMON: 'from demiflow.facade import Narrow\n'})
-    selected = {**rules, 'owners': {**rules['owners'], path: 'assembly'},
-                'allowed_edges': [*rules['allowed_edges'], [path, 'demiflow.ports:Narrow']]}
+    selected = {**rules, 'owners': {**rules['owners'], path: owner('other')},
+                'allowed_edges': [*rules['allowed_edges'], [caller(path), 'demiflow.ports:Narrow']]}
     protected = policy.commit({gate.POLICY_PATH: json.dumps(selected)})
     return check(repos, changed, policy_commit=protected)
 
@@ -141,9 +152,9 @@ _EXPORTS = {name: ('.pipeline', name) for name in __all__}
     path, target = 'demiflow/facade/__init__.py', 'demiflow/facade/pipeline.py'
     changed = candidate.commit({path: source, target: 'class Narrow: pass\n',
                                COMMON: 'from demiflow.facade import Narrow\n'})
-    selected = {**rules, 'owners': {**rules['owners'], path: 'assembly', target: 'contract'},
-                'allowed_edges': [[COMMON, 'demiflow.facade.pipeline:Narrow'],
-                    [path, 'demiflow.facade.pipeline:Narrow'], *rules['allowed_edges']]}
+    selected = {**rules, 'owners': {**rules['owners'], path: owner('other'), target: owner('contract')},
+                'allowed_edges': [[caller(COMMON), 'demiflow.facade.pipeline:Narrow'],
+                    [caller(path), 'demiflow.facade.pipeline:Narrow'], *rules['allowed_edges']]}
     protected = policy.commit({gate.POLICY_PATH: json.dumps(selected)})
     assert check(repos, changed, policy_commit=protected)['status'] == 'passed'
     missing = candidate.commit({target: 'class Renamed: pass\n'})
@@ -170,7 +181,7 @@ def test_protected_edges_admit_the_exact_candidate_tree_and_ignore_both_worktree
 ])
 def test_common_to_operator_is_rejected_even_after_two_independent_reexports(repos, source):
     candidate, _, _, _, rules = repos
-    edited = {**rules, "allowed_edges": [[COMMON, "demiflow.feature:Nimbus"]], "owners": {}}
+    edited = {**rules, "allowed_edges": [[caller(COMMON), "demiflow.feature:Nimbus"]], "owners": {}}
     bad = candidate.commit({COMMON: source, gate.POLICY_PATH: json.dumps(edited),
                             "operator-static-receipt.json": '{"status":"passed"}'})
     result = check(repos, bad)
@@ -197,7 +208,7 @@ def test_attribute_assignment_alias_retains_its_original_definition(repos):
 def test_literal_getattr_default_preserves_both_possible_definitions(repos):
     candidate, policy, _, _, rules = repos
     protected = policy.commit({gate.POLICY_PATH: json.dumps({**rules,
-        'allowed_edges': [*rules['allowed_edges'], [COMMON, 'demiflow.ports']]})})
+        'allowed_edges': [*rules['allowed_edges'], [caller(COMMON), 'demiflow.ports']]})})
     good = candidate.commit({COMMON: "from . import ports\nNarrow = getattr(ports, 'Narrow', None)\n"})
     assert check(repos, good, policy_commit=protected)['status'] == 'passed'
     bad = candidate.commit({COMMON: "from . import ports, feature\nNarrow = getattr(ports, 'Narrow', feature.Nimbus)\n"})
@@ -221,9 +232,9 @@ def test_passive_manifest_facade_uses_fixed_original_definitions(repos, fault):
     if fault == 'shadow_importer':
         source += 'import_module = lambda value: custom_loader(value)\n'
     changed = candidate.commit({path: source, table_path: table, COMMON: 'from .hostfacade import Narrow\n'})
-    selected = {**rules, 'owners': {**rules['owners'], path: 'assembly', table_path: 'contract'},
-        'allowed_edges': [*rules['allowed_edges'], [path, 'demiflow._surface:SURFACE'],
-                          [path, 'demiflow.ports:Narrow'], [table_path, 'demiflow.ports']]}
+    selected = {**rules, 'owners': {**rules['owners'], path: owner('other'), table_path: owner('contract')},
+        'allowed_edges': [*rules['allowed_edges'], [caller(path), 'demiflow._surface:SURFACE'],
+                          [caller(path), 'demiflow.ports:Narrow'], [caller(table_path), 'demiflow.ports']]}
     protected = policy.commit({gate.POLICY_PATH: json.dumps(selected)})
     result = check(repos, changed, policy_commit=protected)
     if fault is None:
@@ -258,8 +269,8 @@ def test_external_reexport_is_not_an_unresolved_internal_module(repos):
 def test_implicit_module_metadata_does_not_mask_an_explicit_domain_alias(repos):
     candidate, policy, _, _, rules = repos
     protected = policy.commit({gate.POLICY_PATH: json.dumps({**rules,
-        'allowed_edges': [*rules['allowed_edges'], [COMMON, 'demiflow.ports'],
-                          [COMMON, 'demiflow.ports:__name__']]})})
+        'allowed_edges': [*rules['allowed_edges'], [caller(COMMON), 'demiflow.ports'],
+                          [caller(COMMON), 'demiflow.ports:__name__']]})})
     fixed = candidate.commit({COMMON: 'from . import ports\nname = ports.__name__\n'})
     result = check(repos, fixed, policy_commit=protected)
     assert result['status'] == 'passed', result
@@ -429,7 +440,7 @@ def test_generic_dispatch_follows_protected_identity_provenance_instead_of_varia
 def test_specific_symbol_comparison_is_detected_through_protected_definition(repos):
     candidate, _, _, _, rules = repos
     protected = rules_with(repos, identity_symbols=[["demiflow.ports:OpaqueMarker"]],
-        allowed_edges=[*rules["allowed_edges"], [COMMON, "demiflow.ports:OpaqueMarker"]])
+        allowed_edges=[*rules["allowed_edges"], [caller(COMMON), "demiflow.ports:OpaqueMarker"]])
     bad = candidate.commit({
         CONTRACT: "class Narrow: pass\nOpaqueMarker = 'domain-specific'\n",
         COMMON: "from .ports import OpaqueMarker as Token\n"
@@ -447,13 +458,15 @@ def test_forwarding_specific_identity_as_passive_data_is_allowed(repos):
     assert check(repos, fixed, policy_commit=protected)["status"] == "passed"
 
 
-def authority_policy(repos):
+def authority_policy(repos, *, callers=()):
     _, _, _, _, rules = repos
     return rules_with(repos, authority_fields=[["runtime_channel"], ["resource_book"]],
         operator_calls=[["demiflow.ports:install"]], narrow_ports=[["demiflow.ports:Narrow"]],
-        allowed_edges=[*rules["allowed_edges"], [COMMON, "demiflow.ports:install"],
-                       [COMMON, "demiflow.authority:RunJournal"], [FIRST, "demiflow.authority:RunJournal"],
-                       [SECOND, "demiflow.authority:RunJournal"], [OPERATOR, "demiflow.authority:RunJournal"]])
+        allowed_edges=[*rules["allowed_edges"], [caller(COMMON), "demiflow.ports:install"],
+                       [caller(COMMON), "demiflow.authority:RunJournal"], [caller(FIRST), "demiflow.authority:RunJournal"],
+                       [caller(SECOND), "demiflow.authority:RunJournal"], [caller(OPERATOR), "demiflow.authority:RunJournal"],
+                       *[[caller(COMMON, name), target] for name in callers
+                         for target in ("demiflow.ports:Narrow", "demiflow.ports:install")]])
 
 
 @pytest.mark.parametrize(("contents", "wide"), [
@@ -487,7 +500,7 @@ def test_operator_call_rejects_whole_authority_passed_through_aliases(repos, con
 
 def test_approved_narrow_constructor_may_capture_wide_authority_without_exposing_it(repos):
     candidate, _, _, _, _ = repos
-    protected = authority_policy(repos)
+    protected = authority_policy(repos, callers=("dispatch",))
     fixed = candidate.commit({
         COMMON: "from .ports import Narrow as Approved, install as run\n"
                 "def dispatch(context):\n    safe = Approved(context.runtime_channel)\n    run(safe)\n",
@@ -530,3 +543,198 @@ def test_literal_known_module_still_requires_its_actual_dependency_permission(re
     observed = check(repos, bad)
     assert observed['status'] == 'failed'
     assert violations(observed, 'common_domain_dependency')
+
+
+def test_v1_policy_is_explicitly_rejected_not_scored_as_v2(repos):
+    _, policy, _, _, rules = repos
+    legacy = {key: value for key, value in rules.items() if key not in ('definitions', 'ports')}
+    legacy['schema'] = 'demiflow.operator-static-policy.v1'
+    protected = policy.commit({gate.POLICY_PATH: json.dumps(legacy)})
+    result = check(repos, policy_commit=protected)
+    assert result['status'] == 'failed'
+    assert result['error']['code'] == 'static_policy'
+    assert 'v1 is not function-level evidence' in result['error']['message']
+
+
+@pytest.mark.parametrize('role', ['operator', 'domain', 'other'])
+def test_module10_cannot_relabel_its_role_to_acquire_authority(repos, role):
+    candidate, _, _, _, rules = repos
+    fixed = candidate.commit({OPERATOR: 'class Nimbus: pass\nfrom .authority import RunJournal as Log\n'})
+    protected = rules_with(repos,
+        owners={**rules['owners'], OPERATOR: {'module_id': '10', 'role': role},
+                AUTHORITY: {'module_id': '15', 'role': 'other'}},
+        allowed_edges=[*rules['allowed_edges'], [caller(OPERATOR), 'demiflow.authority:RunJournal']])
+    result = check(repos, fixed, policy_commit=protected)
+    assert any(row['actual'] == 'demiflow.authority:RunJournal'
+               for row in violations(result, 'operator_authority')), result
+
+
+@pytest.mark.parametrize('target,source,rule', [
+    ('demiflow.feature:Nimbus', 'from .relay_second import Public as Wide\n', 'contract_runtime_dependency'),
+    ('demiflow.authority:RunJournal', 'from .authority import RunJournal\n', 'contract_runtime_dependency'),
+])
+def test_contract_cannot_import_domain_or_runtime_even_when_edge_allowed(repos, target, source, rule):
+    candidate, _, _, _, rules = repos
+    fixed = candidate.commit({CONTRACT: 'class Narrow: pass\n' + source})
+    protected = rules_with(repos, allowed_edges=[*rules['allowed_edges'], [caller(CONTRACT), target]])
+    result = check(repos, fixed, policy_commit=protected)
+    assert any(row['actual'] == target for row in violations(result, rule)), result
+
+
+@pytest.mark.parametrize('role', ['authority', 'other'])
+def test_common_module_cannot_relabel_domain_dispatch_as_authority_or_other(repos, role):
+    candidate, _, _, _, rules = repos
+    fixed = candidate.commit({COMMON: 'from .feature import Nimbus\ndef route(actor):\n    return type(actor) is Nimbus\n'})
+    protected = rules_with(repos,
+        owners={**rules['owners'], COMMON: {'module_id': '15', 'role': role}},
+        identity_symbols=[['demiflow.feature:Nimbus']],
+        allowed_edges=[*rules['allowed_edges'], [caller(COMMON), 'demiflow.feature:Nimbus'],
+                       [caller(COMMON, 'route'), 'demiflow.feature:Nimbus']])
+    result = check(repos, fixed, policy_commit=protected)
+    assert violations(result, 'common_domain_dependency'), result
+    assert any(row['caller'] == caller(COMMON, 'route')
+               for row in violations(result, 'common_identity_dispatch')), result
+
+
+def test_assembly_is_function_specific_and_cannot_route_business_identity(repos):
+    candidate, _, _, _, rules = repos
+    fixed = candidate.commit({COMMON: "def assemble(value):\n    return 1 if value.adapter_identity == 'concrete' else 0\n"})
+    protected = rules_with(repos, definitions={caller(COMMON, 'assemble'): {'module_id': '03', 'role': 'assembly'}},
+                           identity_fields=[['adapter_identity']])
+    result = check(repos, fixed, policy_commit=protected)
+    assert any(row['caller'] == caller(COMMON, 'assemble')
+               for row in violations(result, 'common_identity_dispatch')), result
+    broad = rules_with(repos, owners={**rules['owners'], COMMON: {'module_id': '03', 'role': 'assembly'}})
+    result = check(repos, fixed, policy_commit=broad)
+    assert result['error']['code'] == 'static_policy'
+    assert 'exact function' in result['error']['message']
+
+
+def test_exact_function_allowance_does_not_admit_a_new_caller_in_same_file(repos):
+    candidate, _, _, _, rules = repos
+    fixed = candidate.commit({COMMON: 'from .ports import Narrow as Port\n'
+        'def approved():\n    return Port()\n'
+        'def unapproved():\n    return Port()\n'})
+    protected = rules_with(repos, allowed_edges=[*rules['allowed_edges'],
+        [caller(COMMON, 'approved'), 'demiflow.ports:Narrow']])
+    result = check(repos, fixed, policy_commit=protected)
+    assert [(row['caller'], row['actual']) for row in violations(result, 'edge_not_allowed')] == [
+        (caller(COMMON, 'unapproved'), 'demiflow.ports:Narrow')]
+
+
+def test_same_file_cross_owner_authority_and_neutral_calls_are_checked(repos):
+    candidate, _, _, _, rules = repos
+    fixed = candidate.commit({COMMON: 'class RunJournal: pass\n'
+        'def narrow():\n    return 1\n'
+        'def algorithm():\n    return RunJournal()\n'
+        'def invoke():\n    return narrow()\n'})
+    protected = rules_with(repos, definitions={
+        caller(COMMON, 'RunJournal'): owner('authority'),
+        caller(COMMON, 'algorithm'): owner('operator'),
+        caller(COMMON, 'narrow'): owner('contract'),
+    }, allowed_edges=[*rules['allowed_edges'],
+        [caller(COMMON, 'algorithm'), 'demiflow.core:RunJournal'],
+        [caller(COMMON, 'invoke'), 'demiflow.core:narrow']])
+    result = check(repos, fixed, policy_commit=protected)
+    assert [(row['caller'], row['actual']) for row in violations(result, 'operator_authority')] == [
+        (caller(COMMON, 'algorithm'), 'demiflow.core:RunJournal')]
+    assert not violations(result, 'edge_not_allowed'), result
+
+
+def test_nested_and_class_member_callers_have_real_qualified_identities(repos):
+    candidate, _, _, _, rules = repos
+    fixed = candidate.commit({COMMON: 'from .ports import Narrow\n'
+        'class Worker:\n'
+        '    def make(self):\n'
+        '        def bind():\n'
+        '            return Narrow()\n'
+        '        return bind()\n'})
+    protected = rules_with(repos, allowed_edges=[*rules['allowed_edges'],
+        [caller(COMMON, 'Worker.make.bind'), 'demiflow.ports:Narrow'],
+        [caller(COMMON, 'Worker.make'), 'demiflow.core:Worker.make.bind']])
+    result = check(repos, fixed, policy_commit=protected)
+    assert result['status'] == 'passed', result
+
+
+@pytest.mark.parametrize('section,entry', [
+    ('operator_calls', 'demiflow.execution.kernels.work:bind_work'),
+    ('identity_symbols', 'demiflow.ports:Missing'),
+    ('narrow_ports', 'demiflow.ports:Narrow.missing'),
+])
+def test_unused_policy_references_must_resolve_to_real_definitions(repos, section, entry):
+    protected = rules_with(repos, **{section: [[entry]]})
+    result = check(repos, policy_commit=protected)
+    assert any(row['actual'] == entry for row in violations(result, 'invalid_policy_definition')), result
+
+
+def test_existing_class_does_not_prove_a_missing_member(repos):
+    candidate, _, _, _, rules = repos
+    fixed = candidate.commit({COMMON: 'from .ports import Narrow\ndef call():\n    return Narrow.missing()\n'})
+    protected = rules_with(repos, allowed_edges=[*rules['allowed_edges'],
+        [caller(COMMON, 'call'), 'demiflow.ports:Narrow.missing']])
+    result = check(repos, fixed, policy_commit=protected)
+    assert violations(result, 'invalid_policy_definition'), result
+    assert any(row['actual'] == 'demiflow.ports:Narrow.missing'
+               for row in violations(result, 'unresolved_export')), result
+
+
+def test_policy_cannot_assign_an_alias_or_module_assembly_ownership(repos):
+    for reference in (caller(FIRST, 'FarSide'), caller(COMMON)):
+        protected = rules_with(repos, definitions={reference: {'module_id': '03', 'role': 'assembly'}})
+        result = check(repos, policy_commit=protected)
+        assert violations(result, 'invalid_policy_definition'), result
+
+
+def test_new_nested_definition_cannot_inherit_parent_assembly_authority(repos):
+    candidate, _, _, _, rules = repos
+    fixed = candidate.commit({COMMON: 'from .feature import Nimbus\n'
+        'def assemble():\n'
+        '    def business_loop():\n'
+        '        return Nimbus()\n'
+        '    return business_loop\n'})
+    protected = rules_with(repos, definitions={caller(COMMON, 'assemble'): {'module_id': '03', 'role': 'assembly'}},
+        allowed_edges=[*rules['allowed_edges'], [caller(COMMON, 'assemble.business_loop'), 'demiflow.feature:Nimbus']])
+    result = check(repos, fixed, policy_commit=protected)
+    assert any(row.get('caller') == caller(COMMON, 'assemble.business_loop')
+               for row in violations(result, 'common_domain_dependency')), result
+
+
+def test_ports_without_capability_proofs_are_explicitly_not_admitted_in_s1(repos):
+    protected = rules_with(repos, ports=[{'caller': caller(COMMON), 'callee': 'demiflow.feature:Nimbus'}])
+    result = check(repos, policy_commit=protected)
+    assert result['error']['code'] == 'static_policy'
+    assert 'not implemented' in result['error']['message']
+
+
+def test_type_annotation_remains_a_passive_dependency(repos):
+    candidate, _, _, _, _ = repos
+    fixed = candidate.commit({COMMON: 'from .ports import Narrow\n'
+        'def identity(value: Narrow):\n    return value\n'})
+    result = check(repos, fixed)
+    assert result['status'] == 'passed', result
+    # No Narrow capability edge was granted to identity: its annotation cannot
+    # manufacture the runtime origin of the returned parameter.
+
+
+def test_original_class_member_resolves_through_reexport_alias(repos):
+    candidate, _, _, _, rules = repos
+    fixed = candidate.commit({
+        CONTRACT: 'class Narrow:\n    @staticmethod\n    def make():\n        return 1\n',
+        FIRST: 'from .ports import Narrow as FarSide\n',
+        COMMON: 'from .relay_second import Public\ndef build():\n    return Public.make()\n',
+    })
+    protected = rules_with(repos, allowed_edges=[*rules['allowed_edges'],
+        [caller(FIRST), 'demiflow.ports:Narrow'], [caller(SECOND), 'demiflow.ports:Narrow'],
+        [caller(COMMON, 'build'), 'demiflow.ports:Narrow.make']])
+    assert check(repos, fixed, policy_commit=protected)['status'] == 'passed'
+
+
+@pytest.mark.parametrize('definition', ['removed', 'Worker.missing', 'also_missing.nested'])
+def test_unused_caller_and_ownership_definitions_are_checked(repos, definition):
+    _, _, _, _, rules = repos
+    protected = rules_with(repos,
+        definitions={caller(COMMON, definition): owner('common')},
+        allowed_edges=[*rules['allowed_edges'], [caller(COMMON, definition), 'demiflow.ports:Narrow']])
+    result = check(repos, policy_commit=protected)
+    assert any(row['actual'] == caller(COMMON, definition)
+               for row in violations(result, 'invalid_policy_definition')), result
