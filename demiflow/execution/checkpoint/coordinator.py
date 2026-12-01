@@ -1117,18 +1117,21 @@ class DataflowCheckpointCoordinator:
                                  if sink_id in stage_sinks[work.stage_id]}
                 refs = tuple(c.sinks[sink_id] for c in members)
                 prefix = None if self._last_image is None else self._last_image.confirmed_sinks.get(sink_id)
+                if not expected_work and prefix is None:
+                    # Earlier residency phases have real recovery state but no
+                    # terminal work yet. They cannot invent an empty output.
+                    continue
                 manifest = combine_prepared_sinks(refs, sink_id=sink_id, store=publication_store,
                     bounds=self._physical.bounds, expected_work=expected_work, confirmed_prefix=prefix)
                 outputs[sink_id] = (sink, {**manifest, "final": request.final})
-            if not outputs:
-                raise DataflowError("INVALID_CONTRACT", "A commit requires at least one sink")
+            prepared_sinks = {key: value[0] for key, value in outputs.items()}
             finalize_states = None
             if current_work:
                 from demiflow.execution.contracts.dataflow_codec import encode_wire
                 import json
 
                 def finalize_states(context, prepared):
-                    confirmed = self._confirmed_sinks(thaw_json(prepared), sinks)
+                    confirmed = self._confirmed_sinks(thaw_json(prepared), prepared_sinks)
                     image = self._project_whole_image(context.commit_id, request, contributions,
                         source_vector, confirmed, model_bindings, pending.residency)
                     self._validate_whole_residency(image, pending.residency, recovering=False)
@@ -1168,7 +1171,7 @@ class DataflowCheckpointCoordinator:
                 if image.cut != request or image.contributions != contributions:
                     raise DataflowError('CORRUPT_ARTIFACT', 'ACKed recovery image differs from the original candidate')
             else:
-                confirmed = self._confirmed_sinks(fact['prepared']['sinks'], sinks)
+                confirmed = self._confirmed_sinks(fact['prepared']['sinks'], prepared_sinks)
                 image = RecoveryImage(commit_id=fact["commit_id"], cut=request,
                                       contributions=contributions, confirmed_sinks=confirmed,
                                       source_vector=source_vector, model_bindings=model_bindings)
@@ -1250,6 +1253,17 @@ class DataflowCheckpointCoordinator:
                 'Checkpoint is ACKed; recovery generation awaits reconciliation with its original material held') from exc
 
     @staticmethod
+    def _prepared_sinks(fact, sinks):
+        """Select only original phase participants; missing or foreign IDs fail."""
+        expected = fact['intent']['sinks']
+        if (type(expected) is not list or len(expected) != len(set(expected))
+                or not set(expected) <= set(sinks)
+                or set(fact['prepared']['sinks']) != set(expected)
+                or not set(fact['receipts']) <= set(expected)):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Checkpoint sink membership differs from its original intent')
+        return {key: sinks[key] for key in expected}
+
+    @staticmethod
     def _confirmed_sinks(prepared, sinks):
         from demiflow.execution.outputs.object_sink import row_preparation
         if set(prepared) != set(sinks):
@@ -1329,7 +1343,8 @@ class DataflowCheckpointCoordinator:
                 or cut.route_epoch != self._route_epoch
                 or cut.cut_id != _whole_cut_id(carrier['run_id'], carrier['action_id'],
                     carrier['attempt'], carrier['fence'], cut.plan_revision, cut.route_epoch, cut.sequence)
-                or image.confirmed_sinks != self._confirmed_sinks(fact['prepared']['sinks'], sinks)):
+                or image.confirmed_sinks != self._confirmed_sinks(
+                    fact['prepared']['sinks'], self._prepared_sinks(fact, sinks))):
             raise DataflowError('CORRUPT_ARTIFACT', 'Recovery image identity or publication differs from its ACK')
         self._validate_work_membership(cut)
         return image, carrier['residency']
@@ -1423,7 +1438,8 @@ class DataflowCheckpointCoordinator:
                                         "No committed cut with journal proof; cannot recover from files alone")
                 return self._recover_historical(sinks)
             try:
-                facts = self._commit.recover(sinks, acknowledge=None, skip_acked=True)
+                facts = self._commit.recover(sinks, acknowledge=None, skip_acked=True,
+                                            select_sinks=self._prepared_sinks)
             except UnresolvedCommit as exc:
                 from demiflow.execution.contracts.dataflow_errors import DataflowUnresolvedCommit
                 if isinstance(exc, DataflowUnresolvedCommit):
@@ -1484,7 +1500,7 @@ class DataflowCheckpointCoordinator:
             merged = self._merge_source_vector(contributions)
             if merged != vector:
                 raise DataflowError("SOURCE_CHANGED", "Recovered source vector disagrees with contributions")
-            confirmed = self._confirmed_sinks(fact['prepared']['sinks'], sinks)
+            confirmed = self._confirmed_sinks(fact['prepared']['sinks'], self._prepared_sinks(fact, sinks))
             image = RecoveryImage(commit_id=fact["commit_id"], cut=cut,
                                   contributions=contributions, confirmed_sinks=confirmed,
                                   source_vector=vector, model_bindings=model_bindings)
@@ -1493,7 +1509,7 @@ class DataflowCheckpointCoordinator:
 
     def _inspect_acked_sinks(self, fact, sinks):
         try:
-            self._commit.inspect_completed(fact, sinks, inspect_state=False)
+            self._commit.inspect_completed(fact, self._prepared_sinks(fact, sinks), inspect_state=False)
         except UnresolvedCommit as exc:
             from demiflow.execution.contracts.dataflow_errors import DataflowUnresolvedCommit
             if isinstance(exc, DataflowUnresolvedCommit):

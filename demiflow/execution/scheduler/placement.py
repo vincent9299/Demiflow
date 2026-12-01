@@ -795,11 +795,12 @@ class DataflowScheduler:
         del self._work_assignments[allocation]
         del self._allocation_by_work[work_id]
 
-    def complete_phase(self, *, receipt_ref: ArtifactRef, completed_work_ids) -> None:
+    def complete_phase(self, *, commit_id: str, completed_work_ids) -> None:
         """Compress released logical work covered by the original phase ACK."""
         members = tuple(completed_work_ids)
         maximum = self._bounds.max_pending_events if self._physical.chunk_policies else self._bounds.max_partitions
-        if (not isinstance(receipt_ref, ArtifactRef) or len(members) > maximum
+        if (type(commit_id) is not str or len(commit_id) != 64
+                or set(commit_id) - set('0123456789abcdef') or len(members) > maximum
                 or len(set(members)) != len(members) or self._allocation_by_work.keys() & set(members)):
             raise DataflowError('INVALID_CONTRACT', 'Phase ACK does not match released logical work')
         self._released_for_phase.difference_update(members)

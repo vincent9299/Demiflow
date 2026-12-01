@@ -30,6 +30,11 @@ def test_finite_producer_ordinary_partial_cut_restores_original_spool(tmp_path, 
         source = [cursor for item in image.contributions for cursor in item.sources]
         if any(0 < cursor.next_sequence < 16 for cursor in source):
             assert not image.cut.final
+            assert not image.confirmed_sinks
+            fact = execution._action.context.journal.execution_commit(image.commit_id)
+            assert fact['status'] == 'acked' and fact['intent']['sinks'] == []
+            assert fact['prepared']['sinks'] == fact['receipts'] == {}
+            assert fact['prepared']['state']
             assert all(item.local_boundary_ref is None for item in image.contributions)
             assert not execution._local_checkpoint_ready()
             assert all(spec.mode == 'finite_sealed' for spec in execution._physical.exchanges)

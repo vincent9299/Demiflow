@@ -406,17 +406,17 @@ def test_scheduler_place_reserves_the_whole_cohort_and_exit_retires_only_origina
     lease = scheduler.place(ready, prepare=resources.prepare)
     cohort = execution_cohort_id(('stage',))
     assert authority._reserved == {('action', cohort)}
-    scheduler.complete_phase(receipt_ref=make('ArtifactRef'), completed_work_ids=())
+    scheduler.complete_phase(commit_id='a' * 64, completed_work_ids=())
     assert authority._reserved == {('action', cohort)}  # No first D12 event yet is not completion.
     epoch = scheduler.assign_work(lease, work)
-    scheduler.complete_phase(receipt_ref=make('ArtifactRef'), completed_work_ids=())
+    scheduler.complete_phase(commit_id='a' * 64, completed_work_ids=())
     assert authority._reserved == {('action', cohort)}
     owner = WorkerBinding('run', 1, 'fence', 'action', lease.allocation_id, lease.boot_id, work.work_id, epoch,
                           tuple(node.occurrence_id for node in graph.nodes))
     grant = request(authority, owner, 1, 2, 'a')
     assert grant.slots == 1
     scheduler.complete(work.work_id, assignment_epoch=epoch, completion_ref=make('ArtifactRef'))
-    scheduler.complete_phase(receipt_ref=make('ArtifactRef'), completed_work_ids=(work.work_id,))
+    scheduler.complete_phase(commit_id='a' * 64, completed_work_ids=(work.work_id,))
     assert not authority._reserved
     assert authority._grants[grant.grant_id].remaining == 1
     resources.cleanup = 'PENDING'

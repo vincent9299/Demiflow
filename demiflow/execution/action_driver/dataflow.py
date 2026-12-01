@@ -1023,11 +1023,15 @@ class DataflowExecution:
             if self._action.replaying else None)
         if self._restore_image is not None:
             from demiflow.execution.journal.dataflow_operator_observations import restore_node_metrics
-            pub = self._publication(self._restore_image)
-            self._terminal_seen = pub["manifest"]["total_rows"]
-            self._terminal.restore(pub, store=self._store)
+            pub = (self._publication(self._restore_image)
+                   if self._request.kind in self._restore_image.confirmed_sinks else None)
+            if pub is not None:
+                self._terminal_seen = pub["manifest"]["total_rows"]
+                self._terminal.restore(pub, store=self._store)
+            elif self._restore_image.cut.final:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Final recovery lacks the actual terminal publication')
             if (self._restore_image.cut.final or
-                    self._limit is not None and self._limit > 0
+                    pub is not None and self._limit is not None and self._limit > 0
                     and pub["manifest"]["total_rows"] >= self._limit):
                 self._started = True
                 self._set_result(self._restore_image)
@@ -1301,8 +1305,7 @@ class DataflowExecution:
         phase_index = (self._durable_residency.active_index if self._durable_residency is not None else self._phase_index)
         # ACK is durable before any live participant disappears. The original
         # contribution keeps its original cut/boot in every subsequent carrier.
-        receipt = image.confirmed_sinks[self._request.kind]
-        self._scheduler.complete_phase(receipt_ref=receipt, completed_work_ids=tuple(image.completed_work))
+        self._scheduler.complete_phase(commit_id=image.commit_id, completed_work_ids=tuple(image.completed_work))
         if self._durable_residency is not None:
             self._durable_residency.committed(image, self._checkpoint.residency['phase_complete'],
                                               residency=self._checkpoint.residency)

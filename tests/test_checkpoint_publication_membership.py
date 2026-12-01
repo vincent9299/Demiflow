@@ -52,3 +52,53 @@ def test_real_empty_terminal_cannot_disappear_from_preparation_membership(tmp_pa
         with RunContext.start(tmp_path / 'run', limits=LIMITS), data.local_execution(
                 workers=1, partitions=1, worker_mode='thread'):
             data.range(0).take_all(max_rows=1, max_bytes=4096)
+
+
+def test_completely_empty_commit_does_not_begin_an_intent():
+    from demiflow.execution.checkpoint.commit import CommitCoordinator
+    from demiflow.execution.contracts.recovery_contract import RecoveryContractError, SourcePosition
+    run = NS(check_stop=lambda: None, journal=NS())
+    with pytest.raises(RecoveryContractError, match='real output or state'):
+        CommitCoordinator(NS(context=run)).commit(1, outputs={}, states={},
+            position=SourcePosition('source', 0))
+
+
+@pytest.mark.parametrize('recorded,prepared,receipts,available', [
+    (['missing'], {'missing': {}}, {}, {'terminal': object()}),
+    (['terminal'], {}, {}, {'terminal': object()}),
+    ([], {}, {'terminal': {}}, {'terminal': object()}),
+])
+def test_phase_sink_selection_rejects_missing_or_foreign_original_members(recorded, prepared, receipts, available):
+    fact = {'intent': {'sinks': recorded}, 'prepared': {'sinks': prepared}, 'receipts': receipts}
+    with pytest.raises(DataflowError, match='original intent'):
+        DataflowCheckpointCoordinator._prepared_sinks(fact, available)
+
+
+def test_checkpoint_only_prepared_state_recovers_without_inventing_output(tmp_path, monkeypatch):
+    from demiflow.execution.checkpoint import commit
+    from test_checkpoint_finite_sdk import separated, pipeline
+    from test_whole_work_sdk_recovery import InterruptedAfterAcknowledgement
+    separated(monkeypatch)
+    journal, saved = None, []
+    def interrupt(name, commit_id):
+        if name == 'after_prepared':
+            fact = journal.execution_commit(commit_id)
+            if fact['intent']['sinks'] == []:
+                assert fact['prepared']['sinks'] == {} and fact['prepared']['state']
+                assert fact['status'] == 'prepared' and fact['receipts'] == {}
+                saved.append(fact)
+                raise InterruptedAfterAcknowledgement()
+    with pytest.raises(InterruptedAfterAcknowledgement):
+        with RunContext.start(tmp_path / 'run', limits=LIMITS) as run, data.local_execution(
+                workers=1, partitions=1, worker_mode='thread'):
+            ref, journal = run.ref, run.journal
+            with monkeypatch.context() as patch:
+                patch.setattr(commit, 'fault_point', interrupt)
+                pipeline().take_all(max_rows=16, max_bytes=65536)
+    assert len(saved) == 1
+    with RunContext.resume(ref) as run, data.local_execution(workers=1, partitions=1, worker_mode='thread'):
+        assert pipeline().take_all(max_rows=16, max_bytes=65536) == [{'id': i} for i in range(16)]
+        recovered = run.journal.execution_commit(saved[0]['commit_id'])
+        assert recovered['status'] == 'acked'
+        assert recovered['prepared'] == saved[0]['prepared']
+        assert recovered['intent']['sinks'] == [] and recovered['receipts'] == {}

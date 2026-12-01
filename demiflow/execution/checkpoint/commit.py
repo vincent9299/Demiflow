@@ -38,11 +38,13 @@ class CommitCoordinator:
         self.run.check_stop()
         if not isinstance(position, SourcePosition):
             raise RecoveryContractError("A commit needs a fixed source position")
-        if type(outputs) is not dict or not 1 <= len(outputs) <= MAX_SINKS:
+        if type(outputs) is not dict or len(outputs) > MAX_SINKS:
             raise RecoveryContractError("Invalid bounded sink set")
         states = states or {}
         if type(states) is not dict or len(states) > MAX_STATES:
             raise RecoveryContractError("State participant count exceeds budget")
+        if not outputs and not states:
+            raise RecoveryContractError("A commit needs a real output or state participant")
         for sink_id, (sink, _) in outputs.items():
             identifier(sink_id)
             for method in ("prepare", "commit", "inspect", "abort"):
@@ -88,13 +90,19 @@ class CommitCoordinator:
         if sum(len(document(value, limit)) for value in states.values()) > limit:
             raise RecoveryContractError('Aggregate actor state exceeds byte budget')
 
-    def recover(self, sinks, *, acknowledge=None, skip_acked=False):
-        """Reconcile already prepared units before any source/actor resumes."""
+    def recover(self, sinks, *, acknowledge=None, skip_acked=False, select_sinks=None):
+        """Reconcile prepared units before any source/actor resumes.
+
+        The internal dataflow caller may project each original phase's sink
+        adapters from its recorded intent; `_finish` still checks exact identity.
+        Other callers retain the fixed sink set supplied for their native scope.
+        """
         facts = self.journal.execution_commits(self.action.action_id)
         for fact in facts:
             if fact["status"] == "pending" or (skip_acked and fact["status"] == "acked"):
                 continue
-            self._finish(fact, sinks, acknowledge)
+            selected = sinks if select_sinks is None else select_sinks(fact, sinks)
+            self._finish(fact, selected, acknowledge)
         return self.journal.execution_commits(self.action.action_id)
 
     def inspect_completed(self, fact, sinks, *, inspect_state=True):

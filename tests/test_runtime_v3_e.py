@@ -317,7 +317,7 @@ def test_e013():
         scheduler.complete(identity('unknown'), assignment_epoch=epoch, completion_ref=_ref())
     with pytest.raises(DataflowError):
         scheduler.complete(work.operation_id, assignment_epoch=epoch, completion_ref='not-a-ref')
-    scheduler.complete_phase(receipt_ref=_ref('phase'), completed_work_ids=(work.operation_id,))
+    scheduler.complete_phase(commit_id='a' * 64, completed_work_ids=(work.operation_id,))
     assert not scheduler._released_for_phase
     scheduler.drain('stage-0', deadline_ms=100)
     assert scheduler._resident_used == 0 and scheduler._cumulative_cost == 4
@@ -484,7 +484,7 @@ def test_two_live_leases_rotate_through_eight_sealed_work_bindings():
         for allocation_id in selected:
             work_id, epoch, saved = previous[allocation_id]
             scheduler.complete(work_id, assignment_epoch=epoch, completion_ref=saved)
-        scheduler.complete_phase(receipt_ref=_ref('phase'), completed_work_ids=tuple(w.operation_id for w in batch))
+        scheduler.complete_phase(commit_id='a' * 64, completed_work_ids=tuple(w.operation_id for w in batch))
 
     assert len(resources.boots) == 2 and scheduler._assignment_epoch == 8
     with pytest.raises(DataflowError, match='admission pending'):
