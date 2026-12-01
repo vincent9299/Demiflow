@@ -287,6 +287,10 @@ def begin(journal, db, context, *, allocation_scope_id, reservation_id, store_id
         from .chunk_recovery import adopt_resume
         adopt_resume(journal, db, context, scope_id=allocation_scope_id,
                      stage_id=stage.stage_id, origin=origin, owner=owner)
+    status = db.execute('SELECT status FROM runtime_artifact_scopes WHERE scope_id=?',
+                        (allocation_scope_id,)).fetchone()[0]
+    if status not in ('building', 'sealed') or (not source and status != 'sealed'):
+        raise DataflowError('FENCED', 'Chunk scope is not open to this original producer')
     if checkpoint is None:
         consume(db, allocation_scope_id, size)
     return document(context.proof, 65536).decode()
