@@ -198,6 +198,7 @@ class _FrameAdmission:
             if hold is None:
                 return False
             self.owner._raw[key] = hold
+            self.owner._received_values[id(hold)] = self.endpoint
         elif size > old.size and not old.grow(size - old.size):
             return False
         return True
@@ -246,6 +247,7 @@ class _FrameAdmission:
             self._host_holds.clear()
             hold = self.owner._raw.pop(id(self.endpoint), None)
             if hold is not None:
+                self.owner._received_values.pop(id(hold), None)
                 hold.release()
 
 

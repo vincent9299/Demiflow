@@ -135,3 +135,93 @@ def test_oversized_mailbox_reply_is_rejected_before_retention(endpoint):
     with pytest.raises(DataflowError, match='requested event credit'):
         endpoint.endpoint.poll(max_events=4, deadline_ms=100)
     assert not endpoint.endpoint._events
+
+
+def test_transport_refuses_before_remote_submission_when_original_receive_room_is_full(endpoint, tmp_path):
+    import time
+    from test_control_release_progress import owner_for
+    from test_runtime_v3_journal_wakeup import service_env
+    with service_env(tmp_path) as env:
+        owner,budget=owner_for(env)
+        endpoint.endpoint._control_residency=owner
+        calls=[]
+        method=NS(remote=lambda *args,**kwargs:calls.append((args,kwargs)))
+        blocker=budget.acquire(('held','raw'),budget.capacities['ingress'],lane='ingress')
+        try:
+            with pytest.raises(DataflowError,match='original receive room'):
+                endpoint.endpoint._transport_response(method,deadline=time.monotonic()+1)
+            assert calls==[] and budget.usage()['ingress']==blocker.size
+        finally:
+            blocker.release();owner.close()
+        assert not any(budget.usage().values())
+
+
+def test_transport_get_uses_bounded_original_response_and_retires_only_scalar_copy(endpoint, tmp_path, monkeypatch):
+    import time
+    from demiflow.execution.hosts.dataflow_worker_host import HostedDataflowWorker
+    from test_control_release_progress import owner_for
+    from test_runtime_v3_journal_wakeup import service_env
+    with service_env(tmp_path) as env:
+        owner,budget=owner_for(env)
+        ep=endpoint.endpoint
+        ep._control_residency=owner
+        calls=[]
+        host=HostedDataflowWorker.__new__(HostedDataflowWorker)
+        host._runtime=NS(receive=lambda command:calls.append(command))
+        def remote(command,**kwargs):
+            assert kwargs=={'encoded':True} and budget.usage()['ingress']>3*(1<<20)
+            return Ref(host.receive(command,**kwargs),True)
+        endpoint.actor.receive=NS(remote=remote)
+        def get(ref,timeout):
+            assert owner._raw and type(ref.value) is bytes
+            return endpoint.get(ref)
+        monkeypatch.setattr(hosts.ray,'get',get)
+        before=budget.usage()
+        assert ep._transport_rpc({'kind':'bind_transport'},deadline=time.monotonic()+1) is None
+        assert calls==[{'kind':'bind_transport'}] and budget.usage()==before
+        owner.close()
+
+
+def test_transport_failure_preserves_original_unknown_outcome_without_retry(endpoint, tmp_path, monkeypatch):
+    import time
+    from demiflow.execution.hosts.dataflow_worker_host import HostedDataflowWorker
+    from test_control_release_progress import owner_for
+    from test_runtime_v3_journal_wakeup import service_env
+    with service_env(tmp_path) as env:
+        owner,budget=owner_for(env)
+        ep=endpoint.endpoint
+        ep._control_residency=owner
+        calls=[]
+        host=HostedDataflowWorker.__new__(HostedDataflowWorker)
+        def fail(command):
+            calls.append(command)
+            raise DataflowError('UNKNOWN_EFFECT','Original operation has an unresolved physical outcome')
+        host._runtime=NS(receive=fail)
+        endpoint.actor.receive=NS(remote=lambda command,**kwargs:Ref(host.receive(command,**kwargs),True))
+        monkeypatch.setattr(hosts.ray,'get',lambda ref,timeout:endpoint.get(ref))
+        with pytest.raises(DataflowError,match='UNKNOWN_EFFECT.*unresolved physical outcome'):
+            ep._transport_rpc({'kind':'retire_transport_peer'},deadline=time.monotonic()+1)
+        assert len(calls)==1 and owner._frames and not owner._raw
+        owner.close()
+        assert not any(budget.usage().values())
+
+
+def test_transport_unknown_get_keeps_its_actual_raw_owner_until_original_cleanup(endpoint, tmp_path, monkeypatch):
+    import time
+    from test_control_release_progress import owner_for
+    from test_runtime_v3_journal_wakeup import service_env
+    with service_env(tmp_path) as env:
+        owner,budget=owner_for(env)
+        endpoint.endpoint._control_residency=owner
+        calls=[]
+        method=NS(remote=lambda **kwargs:calls.append(kwargs) or Ref())
+        def get(ref,timeout):
+            raise TimeoutError('original Ray response still unresolved')
+        monkeypatch.setattr(hosts.ray,'get',get)
+        with pytest.raises(DataflowError,match='UNKNOWN_EFFECT'):
+            endpoint.endpoint._transport_response(method,deadline=time.monotonic()+1)
+        assert calls==[{'encoded':True}] and len(owner._raw)==1
+        held=next(iter(owner._raw.values()))
+        assert not held.released and owner._received_values[id(held)] is not None
+        owner.close()
+        assert held.released and not any(budget.usage().values())

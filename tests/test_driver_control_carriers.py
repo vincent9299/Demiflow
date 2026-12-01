@@ -12,7 +12,7 @@ def test_real_ray_pull_and_k3_materialize_only_after_original_raw_admission(tmp_
     from runtime_v3_support import _RayDataBlocker
     from demiflow.execution.action_driver.control_residency import _FrameAdmission
     assert Path(ray.__file__).is_file() and not ray.is_initialized()
-    admitted = []
+    admitted, transport_responses = [], []
     reserve = _FrameAdmission.reserve_pull
     def record(port, maximum):
         result = reserve(port, maximum)
@@ -20,6 +20,15 @@ def test_real_ray_pull_and_k3_materialize_only_after_original_raw_admission(tmp_
             admitted.append((maximum, port.owner.budget.usage()['ingress']))
         return result
     monkeypatch.setattr(_FrameAdmission, 'reserve_pull', record)
+    decode = _FrameAdmission.decode_frame
+    def decoded(port, raw, decoder):
+        result = decode(port, raw, decoder)
+        if type(result) is dict and set(result) in ({'result'}, {'error'}):
+            assert id(port.endpoint) in port.owner._raw
+            assert id(result) in port.owner._frames
+            transport_responses.append(result)
+        return result
+    monkeypatch.setattr(_FrameAdmission, 'decode_frame', decoded)
     executor = RayDatasetExecutor(workers=1)
     api = DataAPI(executor=executor)
     with _RayDataBlocker() as blocked:
@@ -30,6 +39,9 @@ def test_real_ray_pull_and_k3_materialize_only_after_original_raw_admission(tmp_
                 assert api.range(3).run().committed_output_rows == 3
                 assert not any(run._driver_control_budget.usage().values())
             assert admitted and all(held >= 3*maximum for maximum, held in admitted)
+            assert any(type(reply.get('result')) is dict and 'facts' in reply['result']
+                       for reply in transport_responses)
+            assert any(reply.get('result', False) is None for reply in transport_responses)
         finally:
             executor.close()
             ray.shutdown()

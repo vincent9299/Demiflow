@@ -459,6 +459,40 @@ def validate_probe_descriptor(value):
     return producer, reader
 
 
+def validate_transport_result(kind, value):
+    """Validate the original instance command's closed, data-only result.
+
+    This describes replies, never execution or shared-reader permission.
+    The host checks before serializing and its caller checks after decoding.
+    """
+    if kind in {'bind_transport', 'finish_transport_probe'}:
+        if value is not None:
+            _fail('transport installation/finish must return no payload')
+    elif kind in {'check_transport_probe', 'retire_transport_peer'}:
+        if type(value) is not bool:
+            _fail('transport probe/retirement must return an actual boolean')
+    elif kind == 'prepare_transport_probe':
+        validate_probe_descriptor(value)
+    else:
+        _fail('unsupported transport result kind')
+    return value
+
+
+def validate_transport_birth_result(value):
+    """Check only the closed physical-birth representation, without observation."""
+    if type(value) is not dict or set(value) != {'allocation_id', 'boot_id', 'facts'}:
+        _fail('transport birth has unexpected fields')
+    facts = value['facts']
+    if type(facts) is not dict or set(facts) != {'process_key', 'sharing_domain', 'carriers', 'formats'}:
+        _fail('transport birth facts have unexpected fields')
+    for name in ('carriers', 'formats'):
+        if type(facts[name]) not in (tuple, list):
+            _fail('transport birth capabilities must be arrays')
+    TransportEndpoint(value['allocation_id'], None, value['boot_id'], 'observed',
+        facts['process_key'], facts['sharing_domain'], tuple(facts['carriers']), tuple(facts['formats']))
+    return value
+
+
 def decode_transport_instance_command(command):
     """Decode the four instance-only probe/retirement operations for 09/08."""
     from .dataflow import _sha256

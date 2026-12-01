@@ -52,6 +52,7 @@ GUARDS = (
     'tests/test_search_predicate_state.py',
     'tests/test_search_ordinary_kernel.py',
     'tests/test_operator_metrics.py',
+    'tests/test_runtime_v3_ray_polling.py',
     'tests/test_graph_custom_write.py',
     'tests/test_forge_explicit_write_submission.py',
     'tests/test_driver_control_budget.py',

@@ -99,8 +99,11 @@ class HostedDataflowWorker:
             result['accelerator_binding'] = worker_device_binding()
         return result
 
-    def transport_facts(self):
+    def transport_facts(self, *, encoded=False):
         """Observe this original actor process without exposing Ray handles to the Worker."""
+        if encoded:
+            from demiflow.execution.contracts.transport import validate_transport_birth_result
+            return self._encoded_transport_reply(lambda: validate_transport_birth_result(self.transport_facts()))
         import os
         from demiflow.execution.hosts.transport_identity import observed_transport_facts
         from demiflow.resources.process_unit import process_identity
@@ -195,12 +198,26 @@ class HostedDataflowWorker:
             raise DataflowError("FENCED", "cut requested before activation")
         self._runtime.request_cut(request)
 
-    def receive(self, command):
+    def receive(self, command, *, encoded=False):
+        if encoded:
+            from demiflow.execution.contracts.transport import validate_transport_result
+            return self._encoded_transport_reply(lambda: validate_transport_result(
+                command.get('kind'), self.receive(command)))
         if command.get('kind') == 'assign_work':
             with self._allocation_context():
                 return self._runtime.receive(command)
         else:
             return self._runtime.receive(command)
+
+    @staticmethod
+    def _encoded_transport_reply(call):
+        """Bound one original reply, including its original failure, before Ray gets it."""
+        from demiflow.execution.contracts.dataflow_failures import failure_payload
+        from demiflow.execution.contracts.recovery_contract import document
+        try:
+            return document({'result': call()})
+        except BaseException as error:
+            return document({'error': failure_payload(error)})
 
     def receive_many(self, commands):
         """One transport RPC; every original command retains its own receive."""

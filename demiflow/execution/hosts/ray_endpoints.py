@@ -116,19 +116,62 @@ class RayHostEndpoint(_EndpointBase):
         self._pull_started = 0.0
 
     def _transport_rpc(self, command, *, deadline):
-        pending = self._connector._actor(self._allocation_id).receive.remote(command)
+        from demiflow.execution.contracts.transport import validate_transport_result
+        actor = self._connector._actor(self._allocation_id)
+        result = self._transport_response(actor.receive, command, deadline=deadline)
+        return validate_transport_result(command['kind'], result)
+
+    def _transport_response(self, method, *args, deadline):
+        """Use the original raw/decode owner before remote materialization.
+
+        Scalars have no retained payload. A birth or probe description stays
+        with this original receive owner until physical control retirement;
+        its strings are still borrowed by the original endpoint/reader facts.
+        """
+        residency = getattr(self, '_control_residency', None)
+        if residency is None:
+            try:
+                return ray.get(method.remote(*args), timeout=max(.001, deadline - time.monotonic()))
+            except (RayActorError, GetTimeoutError) as error:
+                raise DataflowError('UNKNOWN_EFFECT', 'Ray transport response is not confirmed') from error
+        import json
+        from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES, document
+        from demiflow.execution.contracts.dataflow_failures import restore_failure
+        admission = residency.frame_admission(object())
+        if not admission.reserve_pull(MAX_DOCUMENT_BYTES):
+            raise DataflowError('BUDGET_EXCEEDED', 'Ray transport response lacks original receive room')
         try:
-            return ray.get(pending, timeout=max(.001, deadline - time.monotonic()))
+            pending = method.remote(*args, encoded=True)
+            raw = ray.get(pending, timeout=max(.001, deadline - time.monotonic()))
         except (RayActorError, GetTimeoutError) as error:
-            raise DataflowError('UNKNOWN_EFFECT', 'Ray transport installation is not confirmed') from error
+            # The submitted original operation may have taken effect. Keep
+            # its pending receive hold for actual control cleanup; never retry.
+            raise DataflowError('UNKNOWN_EFFECT', 'Ray transport response is not confirmed') from error
+        if type(raw) is not bytes or len(raw) > MAX_DOCUMENT_BYTES:
+            raise DataflowError('INVALID_CONTRACT', 'Ray transport response exceeded its original raw window')
+        response = admission.decode_frame(raw, json.loads)
+        if document(response) != raw or type(response) is not dict or set(response) not in (
+                {'result'}, {'error'}):
+            raise DataflowError('INVALID_CONTRACT', 'Ray transport response is not original canonical control data')
+        del raw
+        admission.drained(0)
+        if 'error' in response:
+            raise restore_failure(response['error'])
+        result = response['result']
+        if result is None or type(result) is bool:
+            residency.finish_frame(response)
+        else:
+            hold = residency._frames[id(response)]
+            if not residency.budget.transfer(hold, lane='control', size=hold.size):
+                raise DataflowError('UNKNOWN_EFFECT', 'Original transport result has no retained control room')
+        return result
 
     def _transport_birth(self, *, deadline):
         from demiflow.execution.hosts.transport_identity import validate_observed_transport_facts
-        try:
-            facts = ray.get(self._connector._actor(self._allocation_id).transport_facts.remote(),
-                            timeout=max(.001, deadline - time.monotonic()))
-        except (RayActorError, GetTimeoutError) as error:
-            raise DataflowError('UNKNOWN_EFFECT', 'Ray transport birth is not confirmed') from error
+        from demiflow.execution.contracts.transport import validate_transport_birth_result
+        facts = self._transport_response(self._connector._actor(self._allocation_id).transport_facts,
+                                         deadline=deadline)
+        validate_transport_birth_result(facts)
         if type(facts) is not dict or set(facts) != {'allocation_id', 'boot_id', 'facts'} or (
                 facts['allocation_id'], facts['boot_id']) != self.worker_identity:
             raise DataflowError('FENCED', 'Ray transport birth belongs to another original actor')
