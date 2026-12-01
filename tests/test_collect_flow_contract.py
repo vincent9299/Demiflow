@@ -12,12 +12,11 @@ from demiflow import data
 from demiflow.collect.documents import SCHEMA_VERSION
 from demiflow.collect.image_resize import resize_image
 from demiflow.collect.wiki_syntax import parse_wikitext
-from demiflow.execution.pipeline.checked import CheckedExecution
+from demiflow.execution.pipeline.managed_native import NativeExecution, capture_managed_pipeline
+from demiflow.execution.journal.dataflow_history import native_submission_view
+from demiflow.forge.runs.native_submission import _read_root_bindings
 from demiflow.execution.pipeline.local_kernel import local_execution
-from demiflow.forge.flow_check import FlowChecker
-from demiflow.forge.platform import inspect_modules, LIMITS
 from demiflow.forge.pipeline_policy import DEFAULT_LIMITS
-from demiflow.forge.project_bindings import resolve_flow_resources
 from demiflow.workbench.projects import workspace as ws
 from test_operator_foundation_models import load
 
@@ -76,32 +75,50 @@ def document():
         'blocks': [{'block_id': 'b0', 'position': 0, 'kind': 'paragraph', 'text': 'A {{lang|en|word}}', 'headings': []}]}
 
 
-def inspected(root, family):
+def inspected(root, family, monkeypatch):
     raw = picture() if family == 'image' else json.dumps(document()).encode()
     path = root / 'data/object'
     path.write_bytes(raw)
     ref = {'uri': path.as_uri(), 'sha256': hashlib.sha256(raw).hexdigest()}
     if family == 'wiki':
-        body = "data.from_items([{'text': 'A {{lang|en|word}} [[File:X|ignored]]'}]).parse_wikitext(column='text', output='syntax', max_chars=4096, max_bytes=65536)"
+        body = "data.from_items([{'text': 'A {{lang|en|word}} [[File:X|ignored]]'}]).map(ParseWikitext(column='text', output='syntax', max_chars=4096, max_bytes=65536), execution='thread')"
     else:
-        body = 'data.from_items(' + repr([{'ref': ref}]) + ").read_object(reference='ref', output='raw', root=" + repr(str(root / 'data')) + ', max_bytes=65536)'
+        body = 'data.from_items(' + repr([{'ref': ref}]) + ").map_fetch(request='ref', output='fetched', policy=FetchPolicy(local=LocalSource(" + repr(str(root / 'data')) + ")), layout='bytes', max_bytes=65536, concurrency=1).map(raw_payload)"
         if family == 'document':
-            body += ".decode_document(column='raw', output='document', max_bytes=65536)"
+            body += ".map(DecodeDocument(column='raw', output='document', max_bytes=65536), execution='thread')"
         elif family == 'image':
-            body += ".encode_image(column='raw', output='image', profile='oriented_white_bicubic_v1', max_bytes=65536, max_side=17, memory_bytes=268435456, timeout_s=5)"
-    (root / 'flows/collect.py').write_text('from demiflow import data\ndef run():\n    return ' + body + '.materialize()\n')
-    catalog = inspect_modules(['demiflow.data'], Path(data.__file__).resolve().parents[1], LIMITS)
-    report = FlowChecker(root, catalog, {}, [], resource_resolver=lambda tree, refs, bindings:
-        resolve_flow_resources(root, tree, refs, bindings)).inspect('flows/collect.py:run', {})
-    return report, raw
+            body += ".map(EncodeImage(column='raw', output='image', profile='oriented_white_bicubic_v1', max_bytes=65536, max_side=17, memory_bytes=268435456, timeout_s=5), execution='thread')"
+    source = ("from demiflow import data\n"
+        "from demiflow.collect import FetchPolicy, LocalSource\n"
+        "from demiflow.collect.documents import DecodeDocument\n"
+        "from demiflow.collect.image_resize import EncodeImage\n"
+        "from demiflow.collect.wiki_syntax import ParseWikitext\n"
+        "def raw_payload(row):\n"
+        "    value = row['fetched']\n"
+        "    if value is not None and value['status'] != 'ok':\n"
+        "        raise ValueError(value['detail'])\n"
+        "    return {**row, 'raw': None if value is None else value['body']}\n"
+        "def run():\n    return " + body + '.materialize()\n')
+    (root / 'flows/collect.py').write_text(source)
+    return capture_report(root, monkeypatch), raw
+
+
+def capture_report(root, monkeypatch):
+    flow = load(monkeypatch, 'flows.collect', root / 'flows/collect.py')
+    limits = {**DEFAULT_LIMITS, 'memory_bytes': 1024**3}
+    captured = capture_managed_pipeline(flow.run, {}, limits=limits)
+    _, control = load_project(root)
+    resources = _read_root_bindings(root, control, captured.submission)
+    return dict(status='compiled', native_contract=captured.submission,
+                resources=resources, **native_submission_view(captured))
 
 
 @pytest.mark.parametrize('family', ['object', 'document', 'image', 'wiki'])
 def test_checked_native_collect_calls_use_real_actors(root, monkeypatch, family):
-    report, raw = inspected(root, family)
-    assert report['status'] == 'checked', report['diagnostics']
+    report, raw = inspected(root, family, monkeypatch)
+    assert report['status'] == 'compiled'
     flow = load(monkeypatch, 'flows.collect', root / 'flows/collect.py')
-    context = CheckedExecution(nodes=report['nodes'], edges=report['edges'], actions=report['actions'],
+    context = NativeExecution(contract=report['native_contract'], nodes=report['nodes'], edges=report['edges'], actions=report['actions'],
         operators=report['operators'], source_root=root,
         limits={**DEFAULT_LIMITS, 'memory_bytes': 1024**3}, record=lambda *a: None, check_stop=lambda: None)
     from demiflow.execution import RunContext
@@ -122,16 +139,23 @@ def test_checked_native_collect_calls_use_real_actors(root, monkeypatch, family)
         assert {n['kind'] for n in row['syntax']['nodes']} >= {'Text', 'Template', 'Wikilink'}
 
 
-def test_object_locations_must_be_registered_and_cannot_drift(root):
-    report, _ = inspected(root, 'object')
-    assert report['status'] == 'checked'
+def test_object_locations_must_be_registered_and_cannot_drift(root, monkeypatch):
+    from demiflow.forge.schema import ForgeError
+    from demiflow.forge.runs.storage import object_locations
+    _, control = load_project(root)
+    expected = ws.content_digest(control)
+    control['locations']['local']['writable'] = False
+    save_project(root, control, expected=expected)
+    report, _ = inspected(root, 'object', monkeypatch)
+    assert report['status'] == 'compiled'
+    assert report['native_contract']['local_read_roots'] == [str(root / 'data')]
+    assert all(value['location_id'] == 'local' and value.get('access') != 'write'
+               for value in report['resources'].values())
+    assert object_locations(report={'binding': {'resources': report['resources']}}) == []
     source = root / 'flows/collect.py'
     source.write_text(source.read_text().replace(repr(str(root / 'data')), repr(str(root))))
-    catalog = inspect_modules(['demiflow.data'], Path(data.__file__).resolve().parents[1], LIMITS)
-    report = FlowChecker(root, catalog, {}, [], resource_resolver=lambda tree, refs, bindings:
-        resolve_flow_resources(root, tree, refs, bindings)).inspect('flows/collect.py:run', {})
-    assert report['status'] != 'checked'
-    assert any('registered' in d['detail'] for d in report['diagnostics'])
+    with pytest.raises(ForgeError, match='registered'):
+        capture_report(root, monkeypatch)
 
 
 def test_object_reader_relocation_error_retention_and_null_skip(tmp_path):
@@ -170,8 +194,8 @@ def test_image_fixed_residency_rejects_smaller_native_budget(root, monkeypatch):
     from demiflow.execution import RunContext, RecoveryContractError
     from demiflow.execution.journal.run_journal import RunJournal
 
-    report, _ = inspected(root, 'image')
-    assert report['status'] == 'checked', report['diagnostics']
+    report, _ = inspected(root, 'image', monkeypatch)
+    assert report['status'] == 'compiled'
     flow = load(monkeypatch, 'flows.collect', root / 'flows/collect.py')
     directory = root / 'low-budget-run'
     with pytest.raises(RecoveryContractError, match='Stream fixed residency exceeds'):

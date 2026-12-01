@@ -37,6 +37,25 @@ def _match_declared_targets(outputs, targets):
             raise ForgeError('Compiled WriteOp differs from explicit output mode or CAS permission')
 
 
+def _read_root_bindings(root, control, contract):
+    """Authorize sealed read-only paths through the original location policy."""
+    from demiflow.forge.project_bindings import resolve_flow_resources
+    paths = contract.get('local_read_roots', [])
+    if (type(paths) is not list or len(paths) > 32
+            or any(type(path) is not str for path in paths)
+            or paths != sorted(set(paths))):
+        raise ForgeError('Native read roots must be unique, sorted and bounded to 32')
+    bindings = {}
+    # Relocations are historical names, never extra directories to open. The
+    # compiled generic roots name only actual filesystem access. Read grants
+    # never enter owned-object scratch accounting or confer write permission.
+    references = [dict(kind='objects', parameter='read_root_' + str(index),
+                       root=path, relocations=[], layout='path')
+                  for index, path in enumerate(paths)]
+    resolve_flow_resources(root, None, references, bindings, control=control)
+    return bindings
+
+
 def inspect_submission(root, *, table_resolver, entry, parameters, limits, explicit_limits=None, source_modules=None, dependencies=None):
     """Fixed disposable worker: original code construction is read-only."""
     from contextlib import redirect_stdout
@@ -94,7 +113,7 @@ def inspect_submission(root, *, table_resolver, entry, parameters, limits, expli
         tracking[0] = False
     sources.verify()
     _match_declared_targets(captured.submission['outputs'], targets)
-    resources = {}
+    resources = _read_root_bindings(root, control, captured.submission)
     for path in sorted(reads):
         name = path.relative_to(root).as_posix()
         if name in sources.digests or not path.is_file():
@@ -204,6 +223,9 @@ def verify_basis(root, manifest, report, *, sealed_packages=()):
     if {k: v for k, v in workspace.items() if k != 'platform'} != {
             k: v for k, v in original.items() if k != 'platform'}:
         raise ForgeError('Native prepared project basis changed', code='conflict')
+    read_bindings = _read_root_bindings(root, workspace, report['native_contract'])
+    if any(binding['resources'].get(key) != value for key, value in read_bindings.items()):
+        raise ForgeError('Native prepared read locations changed', code='conflict')
     base = Path(binding['source_root'])
     for name, digest in binding['sources'].items():
         if source_digest(ws.relative_path(base, name)) != digest:

@@ -57,7 +57,14 @@ def submission_contract(request, compiled, *, bounds):
     object_roots = {str(Path(output['uri']).parent) for output in outputs
                     if output['target_kind'] == 'file'}
     credentials = set()
+    read_roots = set()
+    from demiflow.execution.contracts.filesystem_access import local_read_roots
     for node in graph.nodes:
+        paths = node.kernel.configuration.get('local_read_roots')
+        if paths is not None:
+            read_roots.update(local_read_roots(paths))
+            if len(read_roots) > 32:
+                raise DataflowError('INVALID_CONTRACT', 'Managed native read roots exceed 32')
         if node.kernel.kind not in {'prompt', 'agent', 'embedding'}:
             continue
         config = node.kernel.configuration
@@ -88,7 +95,8 @@ def submission_contract(request, compiled, *, bounds):
     wire = encode_wire(graph, type_name='DataflowGraph', bounds=bounds).decode()
     return dict(format=FORMAT, action_id=request.action.action_id, kind=request.kind,
                 graph=json.loads(wire), outputs=outputs, object_roots=sorted(object_roots),
-                credential_names=sorted(credentials))
+                credential_names=sorted(credentials),
+                **({'local_read_roots': sorted(read_roots)} if read_roots else {}))
 
 
 class _NativeCheckedAction(CheckedAction):

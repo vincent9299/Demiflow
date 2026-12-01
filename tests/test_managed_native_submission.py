@@ -60,7 +60,7 @@ def test_prepared_host_baseline_cannot_be_replaced_before_business(tmp_path, kin
     from demiflow.execution.host.inspection import prepare_write_target
     uri = str(tmp_path / 'output')
     if kind == 'file':
-        (tmp_path / 'output').write_text('original')
+        (tmp_path / 'output').write_text('{"x":9}\n')
         target = data.FileWriteTarget('json', uri)
     else:
         lance.write_dataset(pa.table({'x': [9]}), uri)
@@ -75,7 +75,7 @@ def test_prepared_host_baseline_cannot_be_replaced_before_business(tmp_path, kin
     output, = capture.submission['outputs']
     targets = {uri: prepare_write_target(output)}
     if kind == 'file':
-        (tmp_path / 'output').write_text('foreign')
+        (tmp_path / 'output').write_text('{"x":99}\n')
     else:
         lance.write_dataset(pa.table({'x': [99]}), uri, mode='overwrite')
     with pytest.raises(Exception, match='changed since host preparation'):
