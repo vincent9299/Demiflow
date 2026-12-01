@@ -190,9 +190,9 @@ class _EndpointBase:
         return bind_reader(self, reader, reader_endpoint=reader_endpoint,
                            reader_peer=reader_peer, deadline_ms=deadline_ms)
 
-    def retire_transport_readers(self, *, deadline_ms, readers=None):
+    def retire_transport_readers(self, *, deadline_ms, readers=None, exited_only=False):
         from .transport_control import retire_readers
-        return retire_readers(self, deadline_ms=deadline_ms, readers=readers)
+        return retire_readers(self, deadline_ms=deadline_ms, readers=readers, exited_only=exited_only)
 
     def _record_transport_close(self, receipt):
         if self._transport_endpoint is not None:

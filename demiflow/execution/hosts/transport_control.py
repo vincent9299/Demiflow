@@ -18,7 +18,7 @@ def _remaining(deadline):
     return remaining
 
 
-def _command(endpoint, kind, *, deadline, **fields):
+def _command(endpoint, kind, *, deadline, exited_only=False, **fields):
     original = endpoint._transport_endpoint
     operation = identity(['host-transport-v1', original.identity, kind, fields])
     if kind == 'retire_transport_peer' and getattr(endpoint, '_transport_close_receipt', None) is not None:
@@ -34,6 +34,8 @@ def _command(endpoint, kind, *, deadline, **fields):
                     or not found.get('evidence_ref')):
                 raise DataflowError('FENCED', 'Transport exit differs from its original physical birth')
             return True, identity([operation, 'original-unit-exited', physical, found['evidence_ref']])
+        if exited_only:
+            return False, operation
     command = {'kind': kind, 'operation_id': operation, **fields}
     if kind != 'retire_transport_peer':
         command['deadline_ms'] = _remaining(deadline)
@@ -103,7 +105,7 @@ def bind_reader(endpoint, reader, *, reader_endpoint=None, reader_peer=None, dea
     return accepted
 
 
-def retire_readers(endpoint, *, deadline_ms, readers=None):
+def retire_readers(endpoint, *, deadline_ms, readers=None, exited_only=False):
     """Forbid new borrows at both ends before closing original dependencies."""
     deadline = time.monotonic() + deadline_ms / 1000
     producer = endpoint._transport_endpoint
@@ -115,14 +117,17 @@ def retire_readers(endpoint, *, deadline_ms, readers=None):
             continue
         reader = state['reader']
         producer_closed, first = _command(endpoint, 'retire_transport_peer', deadline=deadline,
-                                          peer=endpoint_document(reader))
+                                          peer=endpoint_document(reader), exited_only=exited_only)
+        if exited_only and producer_closed is not True:
+            settled = False
+            continue
         remote = state['reader_endpoint']
         if remote is None:
             reader_closed = state['reader_peer'].retire_peer(producer.identity)
             second = identity(['controller-transport-retired-v1', producer.identity, reader.identity])
         else:
             reader_closed, second = _command(remote, 'retire_transport_peer', deadline=deadline,
-                                              peer=endpoint_document(producer))
+                                              peer=endpoint_document(producer), exited_only=exited_only)
         if producer_closed is not True or reader_closed is not True:
             settled = False
             continue

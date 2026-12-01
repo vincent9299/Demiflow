@@ -616,7 +616,7 @@ class DataflowScheduler:
         self._allocation_by_work[work.work_id] = lease.allocation_id
         return self._assignment_epoch
 
-    def close(self, *, deadline_ms: int) -> None:
+    def close(self, *, deadline_ms: int, cleanup_progress=None) -> None:
         if self._closed:
             return
         if self._execution_shares is not None:
@@ -634,7 +634,7 @@ class DataflowScheduler:
             # ResourceManager. This does not invent an exit proof or claim that
             # the scope closed; the original failure remains observable.
             try:
-                self._retire_after_close_failure(deadline_ms=deadline_ms)
+                self._retire_after_close_failure(deadline_ms=deadline_ms, cleanup_progress=cleanup_progress)
                 self._physical_exit_confirmed = True
                 self._confirm_execution_scope_exit()
             except Exception as cleanup:
@@ -647,6 +647,8 @@ class DataflowScheduler:
             # we can actually attempt; an unstarted leased sibling would wait
             # its claim TTL even after the held thread has really exited.
             self._resources.reconcile_once(fence, deadline, 1)
+            if cleanup_progress is not None:
+                cleanup_progress(deadline)
             snapshot = self._resources.get(self.scope_id)
             if not snapshot.get("cleanup_obligations") and all(a.get("cleanup") == "CONFIRMED" for a in snapshot["allocations"]):
                 self._work_assignments.clear()
@@ -659,7 +661,7 @@ class DataflowScheduler:
                 raise DataflowError("DEADLINE_EXCEEDED", "worker exit remains unconfirmed")
             time.sleep(min(0.01, max(0, deadline - time.monotonic())))
 
-    def _retire_after_close_failure(self, *, deadline_ms: int) -> None:
+    def _retire_after_close_failure(self, *, deadline_ms: int, cleanup_progress=None) -> None:
         allocations = tuple(self.leases)
         if self._pending_apply is not None:
             _, lease, _, _ = self._pending_apply
@@ -688,6 +690,8 @@ class DataflowScheduler:
             # we can actually attempt; an unstarted leased sibling would wait
             # its claim TTL even after the held thread has really exited.
             self._resources.reconcile_once(fence, deadline, 1)
+            if cleanup_progress is not None:
+                cleanup_progress(deadline)
             reader = getattr(self._resources.state, "read_allocation", None)
             if reader is not None:
                 observations = [reader(self.scope_id, allocation_id) for allocation_id in allocations]

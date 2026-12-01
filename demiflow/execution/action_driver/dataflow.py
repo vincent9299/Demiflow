@@ -2861,7 +2861,8 @@ class DataflowExecution:
                 cleanup_error = cleanup_error or exc
         if self._scope_open and self._scheduler is not None:
             try:
-                self._scheduler.close(deadline_ms=deadline_ms)
+                self._scheduler.close(deadline_ms=deadline_ms,
+                    cleanup_progress=self._retire_exited_transport_readers)
                 physical_closed = True
             except Exception as exc:
                 # Native retirement may confirm all physical exits even if the
@@ -2880,6 +2881,26 @@ class DataflowExecution:
             raise isolated
         self._close_owned_handles(physical_closed=physical_closed,
                                   cleanup_error=cleanup_error, deadline_ms=deadline_ms)
+
+    def _retire_exited_transport_readers(self, deadline):
+        """Recheck original pairs after the provider has observed physical exit.
+
+        An abrupt worker cannot acknowledge drain. Its original unit can prove
+        exit before capacity is refundable, while a still-live controller must
+        separately prove its actual borrows have gone. No new RPC goes to a live
+        worker here and the resource reconciliation deadline is never extended.
+        """
+        from demiflow.resources.contracts import ResourceError
+        for endpoint in self._endpoint_drain_order():
+            remaining = int((deadline - time.monotonic()) * 1000)
+            if remaining <= 0:
+                return
+            try:
+                endpoint.retire_transport_readers(deadline_ms=remaining, exited_only=True)
+            except (DataflowError, ResourceError, OSError):
+                # The original resource observation remains UNCONFIRMED and
+                # charged until this same proof can complete or time runs out.
+                pass
 
     def _endpoint_drain_order(self):
         """Original DAG readers release their real borrows before writers close.

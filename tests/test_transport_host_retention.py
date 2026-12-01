@@ -146,6 +146,8 @@ def test_killed_producer_still_requires_real_reader_drain(tmp_path):
             reader_peer=control, physical=physical, shared_allowed=True, closed=False)
         producer._transport_command = lambda *args, **kwargs: False
         assert not retire_readers(producer, deadline_ms=1000)
+        producer._transport_command = lambda *args, **kwargs: pytest.fail('Exit observation cannot issue live control')
+        assert not retire_readers(producer, deadline_ms=1000, exited_only=True)
         process.kill()
         process.wait(timeout=3)
         producer._transport_command = lambda *args, **kwargs: pytest.fail('Dead shell cannot supply an ACK')
