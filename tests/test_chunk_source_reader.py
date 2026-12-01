@@ -116,6 +116,28 @@ def test_scratch_settlement_waits_for_last_actual_prefix(reconcile, tmp_path):
         assert not list((store.root/store.store_id/'staging').glob('*.pending'))
 
 
+@pytest.mark.parametrize('reconcile', [False, True])
+def test_unflushed_blocks_keep_captured_prefix_until_actual_settlement(reconcile, tmp_path):
+    from demiflow.execution.storage.segments import RecordBlocks
+    from demiflow.execution.storage.block_capture import capture_record_blocks
+    from demiflow.execution.contracts.record_codec import encode_frame
+    from test_runtime_v3_record_materials import record
+    with store_fixture(tmp_path) as (run, store, port):
+        blocks = RecordBlocks(store, port._bounds, 'partition', check_stop=None,
+                              partitioned=False, reconcile_tail=reconcile)
+        row = record({'id': 1}, port._bounds)
+        raw = encode_frame(row, port._bounds)
+        blocks.append(row, raw)
+        capture = capture_record_blocks(blocks, bounds=port._bounds)
+        before = consumed(run)
+        blocks.close()
+        assert consumed(run) == before and before > 0
+        assert capture.tail.prefix.read() == raw
+        capture.close()
+        assert consumed(run) == (0 if reconcile else before)
+        assert not list((store.root / store.store_id / 'staging').glob('.pending-*-data'))
+
+
 @pytest.mark.parametrize('schema_on_open', [False, True])
 def test_durable_source_first_write_uses_original_scope_and_complete_ready(tmp_path, monkeypatch, schema_on_open):
     from test_chunk_scope_accounting import original_source, amounts
