@@ -56,6 +56,7 @@ GUARDS = (
     'tests/test_driver_control_budget.py',
     'tests/test_control_frame_admission.py',
     'tests/test_driver_diagnostics_owner.py',
+    'tests/test_artifact_object_leases.py',
     'tests/test_write_selection_projection.py',
     'tests/test_forge_release_boundaries.py',
     'tests/test_release_gate.py',

@@ -46,25 +46,39 @@ def _check_time(deadline):
         raise UnprovenGC('Optional collection time budget exhausted')
 
 
-def _verify_file(path, item, *, deadline=None):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+def _verify_file(path, item, *, deadline=None, object_lease=None):
+    """Verify bytes using the same actual descriptor an online collector owns."""
+    own = object_lease is None
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC) if own else object_lease.fd
     try:
+        if object_lease is not None:
+            from .lease import ObjectFileLease
+            if (type(object_lease) is not ObjectFileLease or not object_lease.exclusive
+                    or object_lease.content_digest != item['digest']
+                    or object_lease.object_version is None
+                    or item.get('physical_proof', {}).get('object_version') != object_lease.object_version):
+                raise UnprovenGC('GC object physical version changed')
+            object_lease.check(path=path)
         held, visible = os.fstat(fd), path.lstat()
         expected = (item['device'], item['inode'])
         if (not stat.S_ISREG(held.st_mode) or held.st_nlink != 1
-                or (held.st_dev, held.st_ino) != expected
-                or (visible.st_dev, visible.st_ino) != expected
+                or (own and (held.st_dev, held.st_ino) != expected)
+                or (visible.st_dev, visible.st_ino) != (held.st_dev, held.st_ino)
                 or held.st_size != item['bytes']):
             raise UnprovenGC('GC candidate physical identity changed')
         digest = hashlib.sha256()
+        os.lseek(fd, 0, os.SEEK_SET)
         with os.fdopen(fd, 'rb', closefd=False) as stream:
             for chunk in iter(lambda: stream.read(65536), b''):
                 _check_time(deadline)
                 digest.update(chunk)
         if digest.hexdigest() != item['digest']:
             raise UnprovenGC('GC candidate content changed')
+        if object_lease is not None:
+            object_lease.check(path=path)
     finally:
-        os.close(fd)
+        if own:
+            os.close(fd)
 
 
 def _reconcile(journal, fence, item, *, deadline=None):

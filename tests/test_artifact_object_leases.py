@@ -196,3 +196,34 @@ def test_versioned_ex_proof_uses_original_root_inode_and_actual_descriptor(tmp_p
                 expected_object_version=version, root_lease=root_lease)
             replay.close()
         assert consumed(run) == ref.size_bytes and _exclusive_probe(path)
+
+
+def test_gc_checksum_borrows_the_held_content_fd_and_never_reopens_the_path(tmp_path, monkeypatch):
+    from demiflow.execution.storage.lease import shared_access, held_object_exclusive
+    from demiflow.execution.storage.gc import _verify_file
+    import os
+    with store_fixture(tmp_path) as (run, store, port):
+        ref = put(store, b'same descriptor through checksum and deletion proof')
+        path = store._object_path(ref)
+        with shared_access(store.root, store._lease_identity) as root_lease:
+            lease = ObjectFileLease(path=path, expected_size=ref.size_bytes,
+                content_digest=ref.digest, exclusive=True, root_lease=root_lease)
+            try:
+                original = os.open
+                def open_path(location, *args, **kwargs):
+                    if str(location) == str(path):
+                        raise AssertionError('GC must keep its original object fd')
+                    return original(location, *args, **kwargs)
+                monkeypatch.setattr(os, 'open', open_path)
+                with held_object_exclusive(lease):
+                    # dev_t in an old cross-host intent is not a global ID.
+                    # The versioned object lease is this actual local witness.
+                    _verify_file(path, dict(device=-1, inode=-1, bytes=ref.size_bytes,
+                        digest=ref.digest, physical_proof={'object_version': lease.object_version}), object_lease=lease)
+                    from demiflow.execution.contracts.errors import UnprovenGC
+                    with pytest.raises(UnprovenGC, match='physical version changed'):
+                        _verify_file(path, dict(device=-1, inode=-1, bytes=ref.size_bytes,
+                            digest=ref.digest, physical_proof={'object_version': '0' * 64}), object_lease=lease)
+                    lease.check()
+            finally:
+                lease.close()
