@@ -20,6 +20,8 @@ LOCAL_BOUNDARY_SCHEMA = 'demiflow.local_boundary.v1'
 LOCAL_BOUNDARY_MEDIA = 'application/x-demiflow-local-boundary-v1'
 LOCAL_BOUNDARY_SCHEMA_V2 = 'demiflow.local_boundary.v2'
 LOCAL_BOUNDARY_MEDIA_V2 = 'application/x-demiflow-local-boundary-v2'
+LOCAL_BOUNDARY_SCHEMA_V3 = 'demiflow.local_boundary.v3'
+LOCAL_BOUNDARY_MEDIA_V3 = 'application/x-demiflow-local-boundary-v3'
 LOGICAL_FRONTIER_SCHEMA_V2 = 'demiflow.logical_output_frontier.v2'
 _MAX_INT = 2**63 - 1
 _REF_KEYS = {'store_id', 'key', 'digest', 'size_bytes', 'media_type'}
@@ -824,6 +826,16 @@ def _gap(value, budget):
 
 
 def _boundary(value, budget):
+    if value.get('schema') == LOCAL_BOUNDARY_SCHEMA_V3:
+        from .chunk_boundary import parse
+        _fields(value, _BOUNDARY_KEYS | {'prefix', 'chunk_state'})
+        chunk_state = parse(value['chunk_state'], budget, work_id=value['work_id'])
+        # The common input/output/state grammar stays exactly v2. Only this
+        # explicit new version admits the reliable chunk-local projection.
+        ordinary = {key: item for key, item in value.items() if key != 'chunk_state'}
+        ordinary['schema'] = LOCAL_BOUNDARY_SCHEMA_V2
+        parsed = _boundary(ordinary, budget)
+        return {**parsed, 'schema': LOCAL_BOUNDARY_SCHEMA_V3, 'chunk_state': chunk_state}
     versioned = value.get('schema') == LOCAL_BOUNDARY_SCHEMA_V2
     _fields(value, _BOUNDARY_KEYS | ({'prefix'} if versioned else set()))
     if value['schema'] not in (LOCAL_BOUNDARY_SCHEMA, LOCAL_BOUNDARY_SCHEMA_V2):
@@ -978,6 +990,11 @@ def local_boundary_roots(value, *, bounds):
             for source in recovery['sources']:
                 cursor(source['start_cursor'])
                 cursor(source['end_cursor'])
+    if boundary['schema'] == LOCAL_BOUNDARY_SCHEMA_V3:
+        from .dataflow import thaw_json
+        from .chunk_boundary import roots
+        for ref in roots(thaw_json(boundary['chunk_state']), bounds=bounds):
+            add(ref)
     return tuple(found[key] for key in sorted(found))
 
 
