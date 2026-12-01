@@ -53,9 +53,19 @@ def decode_document(payload):
 
 
 class DecodeDocument:
-    def __init__(self, **arguments):
+    """Bounded normalized-document row tool for ordinary Dataset.map.
+
+    Column contains verified document bytes; output receives source/blocks.
+    Max_bytes and max_blocks bound decoding. Null propagates without decoding;
+    errors stop the callback unless error_output names a separate result field.
+    """
+    def __init__(self, *, column, output, max_bytes=8 * 1024**2, max_blocks=16384,
+                 error_output=None, concurrency=1, queue_depth=None, label='decode_document'):
         from .flow_contract import normalize_document
-        self.arguments = normalize_document(arguments)
+        self.arguments = normalize_document(dict(
+            column=column, output=output, max_bytes=max_bytes,
+            max_blocks=max_blocks, error_output=error_output, concurrency=concurrency,
+            queue_depth=queue_depth, label=label))
 
     def snapshot_state(self):
         # Each row decodes its own verified bytes. Configuration is bound by

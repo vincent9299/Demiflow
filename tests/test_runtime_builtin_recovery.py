@@ -1,4 +1,7 @@
 """R5/R6: native built-ins and fixed batches on the one commit protocol."""
+from demiflow.collect.documents import DecodeDocument
+from demiflow.collect.image_resize import EncodeImage
+from demiflow.collect.wiki_syntax import ParseWikitext
 
 import asyncio
 import hashlib
@@ -30,19 +33,7 @@ def scope(directory, limits):
 
 def collect_graph(root, family):
     if family == "wiki":
-        return data.from_items(
-            [
-                {"id": i, "text": None if i == 3 else "[[A|label]] {{lang|en|word}}"}
-                for i in range(5)
-            ]
-        ).parse_wikitext(
-            column="text",
-            output="syntax",
-            max_chars=4096,
-            max_bytes=65536,
-            concurrency=1,
-            queue_depth=1,
-        )
+        return data.from_items([{'id': i, 'text': None if i == 3 else '[[A|label]] {{lang|en|word}}'} for i in range(5)]).map(ParseWikitext(column='text', output='syntax', max_chars=4096, max_bytes=65536, concurrency=1, queue_depth=1), execution='thread', concurrency=1, queue_depth=1)
     if family == "lookup":
         return data.from_items(
             [
@@ -67,24 +58,8 @@ def collect_graph(root, family):
         queue_depth=1,
     )
     if family == "document":
-        return graph.decode_document(
-            column="raw",
-            output="document",
-            max_bytes=65536,
-            concurrency=1,
-            queue_depth=1,
-        )
-    return graph.encode_image(
-        column="raw",
-        output="image",
-        max_side=17,
-        profile="oriented_white_bicubic_v1",
-        max_bytes=65536,
-        memory_bytes=268435456,
-        timeout_s=5,
-        concurrency=1,
-        queue_depth=1,
-    )
+        return graph.map(DecodeDocument(column='raw', output='document', max_bytes=65536, concurrency=1, queue_depth=1), execution='thread', concurrency=1, queue_depth=1)
+    return graph.map(EncodeImage(column='raw', output='image', max_side=17, profile='oriented_white_bicubic_v1', max_bytes=65536, memory_bytes=268435456, timeout_s=5, concurrency=1, queue_depth=1), execution='thread', concurrency=1, queue_depth=1)
 
 
 def run_collect(root, family, window=None):

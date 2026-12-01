@@ -4,6 +4,9 @@ Every entry is classified. A missing positive, missing error-boundary example,
 or environmental prerequisite is an explicit gap, never a counted pass.
 """
 from __future__ import annotations
+from demiflow.collect.documents import DecodeDocument
+from demiflow.collect.image_resize import EncodeImage
+from demiflow.collect.wiki_syntax import ParseWikitext
 
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
@@ -499,13 +502,13 @@ def _extra_cases(source):
     neg('agent-missing-config','Dataset.map_agent',lambda r:_ds().map_agent('enrich',config=None,inputs={'payload':'id'},output='answer'),'config|AgentConfig',group='models')
     pos('receipt-source','read_document_receipts',_receipts)
     neg('receipt-wrong-sha','read_document_receipts',lambda r:_receipts(r,bad=True),'SHA256')
-    pos('wiki-native','Dataset.parse_wikitext',_wiki)
-    neg('wiki-character-bound','Dataset.parse_wikitext',lambda r:data.from_items([{'text':'[[A]]'}]).parse_wikitext(column='text',output='syntax',max_chars=1).take_all(max_rows=1_000_000, max_bytes=1024**3),'max_chars|character')
-    for family,apis in [('document','Dataset.read_object,Dataset.decode_document'),('image','Dataset.read_object,Dataset.encode_image')]:
+    pos('wiki-native','Dataset.map',_wiki)
+    neg('wiki-character-bound','Dataset.map',lambda r:data.from_items([{'text': '[[A]]'}]).map(ParseWikitext(column='text', output='syntax', max_chars=1), execution='thread').take_all(max_rows=1_000_000, max_bytes=1024**3),'max_chars|character')
+    for family,apis in [('document','Dataset.read_object,Dataset.map'),('image','Dataset.read_object,Dataset.map')]:
         pos('object-'+family,apis,lambda r,f=family:_object(r,f))
     neg('object-invalid-limit','Dataset.read_object',lambda r:_ds().read_object(reference='ref',output='raw',root=str(r),max_bytes=0),'max_bytes')
-    neg('decode-invalid-limit','Dataset.decode_document',lambda r:_ds().decode_document(column='raw',output='doc',max_blocks=0),'max_blocks')
-    neg('encode-invalid-profile','Dataset.encode_image',lambda r:_ds().encode_image(column='raw',output='img',profile='unknown'),'profile')
+    neg('decode-invalid-limit','Dataset.map',lambda r:_ds().map(DecodeDocument(column='raw', output='doc', max_blocks=0), execution='thread'),'max_blocks')
+    neg('encode-invalid-profile','Dataset.map',lambda r:_ds().map(EncodeImage(column='raw', output='img', profile='unknown'), execution='thread'),'profile')
     return result
 
 
@@ -620,7 +623,7 @@ def _receipts(root,bad=False):
 
 def _wiki(root):
     from demiflow import data
-    out=data.from_items([{'text':'[[A|label]] {{lang|en|word}}'}]).parse_wikitext(column='text',output='syntax').take_all(max_rows=1_000_000, max_bytes=1024**3)
+    out=data.from_items([{'text': '[[A|label]] {{lang|en|word}}'}]).map(ParseWikitext(column='text', output='syntax'), execution='thread').take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert out[0]['text']=='[[A|label]] {{lang|en|word}}'
     assert any(n.get('name')=='A' for n in out[0]['syntax']['nodes'])
     return {'nodes':len(out[0]['syntax']['nodes'])}
@@ -634,8 +637,8 @@ def _object(root,family):
     ref={'uri':path.as_uri(),'sha256':hashlib.sha256(raw).hexdigest()}
     ds=data.from_items([{'ref':ref}]).read_object(reference='ref',output='raw',root=str(root))
     if family=='image':
-        ds=ds.encode_image(column='raw',output='image',profile='oriented_white_bicubic_v1',max_side=17,memory_bytes=268435456)
-    else: ds=ds.decode_document(column='raw',output='document')
+        ds=ds.map(EncodeImage(column='raw', output='image', profile='oriented_white_bicubic_v1', max_side=17, memory_bytes=268435456), execution='thread')
+    else: ds=ds.map(DecodeDocument(column='raw', output='document'), execution='thread')
     out=ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert out[0]['raw']==raw
     if family=='image': assert out[0]['image']['data_url'].startswith('data:image/jpeg;base64,')

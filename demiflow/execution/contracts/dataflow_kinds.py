@@ -158,9 +158,6 @@ _RECORDS = (
     _kind("read_documents", NATIVE, (), (_COMPILE, _UNARY, ("main",)), ("adapter", "journaled", "io", False)),
     _kind("pack_prompt_inputs", NATIVE, (), (_COMPILE, _UNARY, ("main",)), ("none", "pure", "cpu", True)),
     _kind("read_local_object", NATIVE, (), (_COMPILE, _UNARY, ("main",)), ("none", "pure", "io", True)),
-    _kind("decode_document", NATIVE, (), (_COMPILE, _UNARY, ("main",)), ("none", "pure", "cpu", True)),
-    _kind("encode_image", NATIVE, (), (_COMPILE, _UNARY, ("main",)), ("none", "pure", "cpu", True)),
-    _kind("parse_wikitext", NATIVE, (), (_COMPILE, _UNARY, ("main",)), ("none", "pure", "cpu", True)),
     # -- kernel kinds that are not registered operators --------------------------
     # 'fetch' and 'document' are produced only by direct callers of the model
     # factory. The relational kinds are registered as sources and 'aggregate' as

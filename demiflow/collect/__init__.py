@@ -1,8 +1,9 @@
 """Data acquisition behind the Dataset operators: web search, raw fetch, documents, images and reading.
 
-The engine reaches these modules through ``Dataset.map_search_web``, ``map_fetch``, ``decode_document``,
-``register_documents``, ``read_documents``, ``encode_image`` and ``parse_wikitext``. ``cosio`` signs and reads
-COS objects for the fetch transport. Mechanism lives here; sources, limits and prompts belong to the caller.
+The engine reaches network acquisition through Dataset.map_search_web/map_fetch;
+format and evidence tools remain ordinary callbacks used by Dataset.map and by
+Agent tools. Document publication belongs to an explicit write target. cosio
+signs and reads COS objects for fetch; caller declarations retain all limits.
 """
 
 import importlib as _il

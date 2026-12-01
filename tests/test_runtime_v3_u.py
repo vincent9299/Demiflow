@@ -10,6 +10,9 @@ admission contract, so a wiring regression fails the test rather than silently
 falling back to an old executor path.
 """
 from __future__ import annotations
+from demiflow.collect.documents import DecodeDocument
+from demiflow.collect.image_resize import EncodeImage
+from demiflow.collect.wiki_syntax import ParseWikitext
 
 import sys
 from pathlib import Path
@@ -467,9 +470,10 @@ def test_u022(tmp_path):
 # ---------------------------------------------------------------------------
 def test_u023():
     _bind()
-    result = _ds().decode_document(column="x", output="o")
+    result = _ds().map(DecodeDocument(column='x', output='o'), execution='thread')
     assert isinstance(result, Dataset)
-    assert RECORD.native_kinds() == ["decode_document"]
+    assert RECORD.native_kinds() == []
+    assert _op_names(result) == ["MapOp"]
 
 
 # ---------------------------------------------------------------------------
@@ -477,10 +481,11 @@ def test_u023():
 # ---------------------------------------------------------------------------
 def test_u024():
     _bind()
-    result = _ds().encode_image(column="x", output="o", profile="thumbnail_lanczos_v1")
+    result = _ds().map(EncodeImage(column='x', output='o', profile='thumbnail_lanczos_v1'), execution='thread')
     assert isinstance(result, Dataset)
-    assert RECORD.native_kinds() == ["encode_image"]
-    assert RECORD.native[0].configuration["max_side"] == 1536
+    assert RECORD.native_kinds() == []
+    assert _op_names(result) == ["MapOp"]
+    assert result._plan.operations[-1].callable.target.arguments["max_side"] == 1536
 
 
 # ---------------------------------------------------------------------------
@@ -488,9 +493,10 @@ def test_u024():
 # ---------------------------------------------------------------------------
 def test_u025():
     _bind()
-    result = _ds().parse_wikitext(column="x", output="o")
+    result = _ds().map(ParseWikitext(column='x', output='o'), execution='thread')
     assert isinstance(result, Dataset)
-    assert RECORD.native_kinds() == ["parse_wikitext"]
+    assert RECORD.native_kinds() == []
+    assert _op_names(result) == ["MapOp"]
 
 
 # ---------------------------------------------------------------------------

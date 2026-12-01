@@ -69,9 +69,20 @@ def parse_wikitext(text, *, max_chars=262144, max_nodes=16384, max_depth=32, max
 
 
 class ParseWikitext:
-    def __init__(self, **arguments):
+    """Bounded syntax row tool for ordinary Dataset.map, outside engine dispatch.
+
+    Column is wikitext; output is flat syntax records with no template policy.
+    Character/node/depth/output byte limits bound retained state. Null propagates;
+    error_output optionally retains parser or size failures without changing text.
+    """
+    def __init__(self, *, column, output, max_chars=262144, max_nodes=16384, max_depth=32,
+                 max_bytes=8 * 1024**2, error_output=None, concurrency=1, queue_depth=None, label='parse_wikitext'):
         from .flow_contract import normalize_wiki
-        self.arguments = normalize_wiki(arguments)
+        self.arguments = normalize_wiki(dict(
+            column=column, output=output, max_chars=max_chars,
+            max_nodes=max_nodes, max_depth=max_depth, max_bytes=max_bytes,
+            error_output=error_output, concurrency=concurrency, queue_depth=queue_depth,
+            label=label))
 
     def snapshot_state(self):
         # The parser and syntax-node counters are local to one input string.

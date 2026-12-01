@@ -532,61 +532,6 @@ class Dataset:
             bindings={"reference": reference})
         return self.map(actor, concurrency=concurrency, queue_depth=queue_depth, label=label, execution='thread')
 
-    @_flow_api('decode_document', datasets=('self',), execution='stream',
-               normalize=_collect_contract.normalize_document, analyze=_collect_contract.analyze_document)
-    def decode_document(self, *, column, output, max_bytes=8 * 1024**2, max_blocks=16384,
-                        error_output=None, concurrency=1, queue_depth=None, label='decode_document'):
-        """Decode normalized document bytes into stable source/blocks records.
-
-        No file reads or business text selection. Null bytes propagate null.
-        """
-        from ..collect.documents import DecodeDocument
-        actor = DecodeDocument(column=column, output=output, max_bytes=max_bytes, max_blocks=max_blocks,
-            error_output=error_output, concurrency=concurrency, queue_depth=queue_depth, label=label)
-        from ..planning.dataflow_declaration import validate_native_operation
-        validate_native_operation("decode_document",
-            configuration={"column": column, "output": output, "max_bytes": max_bytes,
-                           "max_blocks": max_blocks, "label": label},
-            bindings={"column": column})
-        return self.map(actor, concurrency=concurrency, queue_depth=queue_depth, label=label, execution='thread')
-
-    @_flow_api('encode_image', datasets=('self',), execution='stream',
-               normalize=_collect_contract.normalize_image, analyze=_collect_contract.analyze_image)
-    def encode_image(self, *, column, output, profile, max_side=1536, quality=90,
-                     max_source_pixels=160000000, max_bytes=32 * 1024**2, memory_bytes=1536 * 1024**2,
-                     timeout_s=45, error_output=None, concurrency=1, queue_depth=None, label='encode_image'):
-        """Encode verified bytes to JPEG data URL/SHA using an explicit profile.
-
-        Decoding runs in the existing bounded Pillow subprocess. Null inputs
-        propagate null. Original objects are never modified.
-        """
-        from ..collect.image_resize import EncodeImage
-        actor = EncodeImage(column=column, output=output, profile=profile, max_side=max_side, quality=quality,
-            max_source_pixels=max_source_pixels, max_bytes=max_bytes, memory_bytes=memory_bytes,
-            timeout_s=timeout_s, error_output=error_output, concurrency=concurrency, queue_depth=queue_depth, label=label)
-        from ..planning.dataflow_declaration import validate_native_operation
-        validate_native_operation("encode_image",
-            configuration={"column": column, "output": output, "max_side": max_side,
-                           "quality": quality, "max_bytes": max_bytes, "label": label},
-            bindings={"column": column})
-        return self.map(actor, concurrency=concurrency, queue_depth=queue_depth, label=label, execution='thread')
-
-    @_flow_api('parse_wikitext', datasets=('self',), execution='stream',
-               normalize=_collect_contract.normalize_wiki, analyze=_collect_contract.analyze_wiki)
-    def parse_wikitext(self, *, column, output, max_chars=262144, max_nodes=16384, max_depth=32,
-                       max_bytes=8 * 1024**2, error_output=None, concurrency=1, queue_depth=None, label='parse_wikitext'):
-        """Expose bounded flat syntax records; template policy remains business code."""
-        from ..collect.wiki_syntax import ParseWikitext
-        actor = ParseWikitext(column=column, output=output, max_chars=max_chars, max_nodes=max_nodes,
-            max_depth=max_depth, max_bytes=max_bytes, error_output=error_output,
-            concurrency=concurrency, queue_depth=queue_depth, label=label)
-        from ..planning.dataflow_declaration import validate_native_operation
-        validate_native_operation("parse_wikitext",
-            configuration={"column": column, "output": output, "max_chars": max_chars,
-                           "max_nodes": max_nodes, "max_depth": max_depth, "label": label},
-            bindings={"column": column})
-        return self.map(actor, concurrency=concurrency, queue_depth=queue_depth, label=label, execution='thread')
-
     @_flow_api('map_fetch', datasets=('self',), execution='stream', effects=('network',))
     def map_fetch(self, *, request='request', output='result', policy=None,
                   layout='reference', max_bytes=8 * 1024**2, concurrency=4, queue_depth=None,
