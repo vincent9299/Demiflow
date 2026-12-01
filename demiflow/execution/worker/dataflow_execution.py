@@ -691,6 +691,8 @@ class DataflowWorkerExecutor:
         if type(epoch) is not int or not 0 < epoch < 2**63 or type(command['work']) is not str:
             raise _dataflow_error('INVALID_CONTRACT', 'Work dispatch requires a bounded epoch and wire value')
         work = decode_wire(command['work'].encode(), type_name='PartitionWork', bounds=self._instance_services.bounds)
+        if work.chunk is not None:
+            raise _dataflow_error('UNSUPPORTED_CAPABILITY', 'Chunk work execution is not enabled')
         assignment = self.assignment
         expected = compute_whole_work_id(assignment.action_id, assignment.plan_revision,
                                          assignment.lease.stage_id, work.partition_id)
@@ -738,6 +740,8 @@ class DataflowWorkerExecutor:
 
     def start_work(self, work, *, assignment_epoch, restore_ref=None):
         """Occupy the original slot before constructing this work's private execution."""
+        if work.chunk is not None:
+            raise _dataflow_error('UNSUPPORTED_CAPABILITY', 'Chunk work execution is not enabled')
         epoch = assignment_epoch
         with self._work_condition:
             if self._storage_pause is not None:

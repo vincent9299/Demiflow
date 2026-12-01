@@ -1093,19 +1093,124 @@ class SealedExecution:
         _ref(self.constants_ref, "SealedExecution.constants_ref")
 
 
+CONTROL_INT_MAX = 2**63 - 1
+
+
+def _chunk_int(value, label, minimum=0):
+    return _int(value, label, minimum=minimum, maximum=CONTROL_INT_MAX)
+
+
+def _chunk_material(value, label):
+    from .transport import TransferBlock
+    if type(value) not in (ArtifactRef, TransferBlock):
+        raise _err(label + ' requires an ArtifactRef or TransferBlock')
+    return value
+
+
+@dataclass(frozen=True)
+class WorkChunk:
+    """One persisted source range, independent of any stage's output count.
+
+    Cursors name the same sealed split and delimit exactly ``row_count`` source
+    records. ``input_ref`` is real retained material, never a reservation or an
+    unsealed source tail. A live TransferBlock is valid only at runtime; recovery
+    must replace it with reliable material before confirming a cut.
+    """
+    schema: Literal['demiflow.work_chunk.v1']
+    domain_id: str
+    split_ordinal: int
+    chunk_ordinal: int
+    input_ref: ArtifactRef | TransferBlock
+    start_cursor: SourceCursor
+    end_cursor: SourceCursor
+    row_count: int
+    encoded_bytes: int
+    last_in_split: bool
+
+    def __post_init__(self):
+        if self.schema != 'demiflow.work_chunk.v1':
+            raise _err('Unsupported WorkChunk schema')
+        _sha256(self.domain_id, 'WorkChunk.domain_id')
+        for name in ('split_ordinal', 'chunk_ordinal', 'row_count', 'encoded_bytes'):
+            _chunk_int(getattr(self, name), 'WorkChunk.' + name)
+        _bool(self.last_in_split, 'WorkChunk.last_in_split')
+        _chunk_material(self.input_ref, 'WorkChunk.input_ref')
+        for cursor in (self.start_cursor, self.end_cursor):
+            _is_cursor(cursor, 'WorkChunk cursor')
+            _chunk_int(cursor.next_sequence, 'WorkChunk cursor next_sequence')
+        if (self.start_cursor.split_id != self.end_cursor.split_id
+                or self.end_cursor.next_sequence - self.start_cursor.next_sequence != self.row_count
+                or self.start_cursor.end_of_input
+                or self.last_in_split != self.end_cursor.end_of_input):
+            raise _err('WorkChunk requires one original cursor range and actual EOF')
+        if self.row_count == 0 and (not self.last_in_split or self.encoded_bytes != 0):
+            raise _err('An empty WorkChunk requires the real empty source EOF')
+        from .transport import TransferBlock
+        if type(self.input_ref) is TransferBlock and (self.input_ref.row_count != self.row_count
+                or self.input_ref.encoded_bytes != self.encoded_bytes):
+            raise _err('WorkChunk material rows/bytes differ from its source range')
+
+
+@dataclass(frozen=True)
+class ChunkPolicy:
+    """Sealed bounds for one ordered, independent source-to-terminal domain.
+
+    W counts distinct positions across building/ready/active/completed/retained,
+    not only active workers. Resident, spill and metadata limits are proofs, not
+    grants. Memory handoff has no chunk disk scope and therefore zero spill.
+    """
+    schema: Literal['demiflow.chunk-policy.v1']
+    domain_id: str
+    occurrences: tuple[str, ...]
+    source_split_ids: tuple[str, ...]
+    max_rows: int
+    max_input_bytes: int
+    max_pending_chunks: int
+    handoff_mode: Literal['memory_incremental', 'durable_incremental']
+    max_chunk_resident_bytes: int
+    max_chunk_spill_bytes: int
+    max_chunk_metadata_bytes: int
+    source_cursor_metadata_bytes: int
+    source_record_metadata_bytes: int
+    ordered: Literal[True] = True
+
+    def __post_init__(self):
+        if self.schema != 'demiflow.chunk-policy.v1' or self.ordered is not True:
+            raise _err('ChunkPolicy requires the ordered v1 contract')
+        _sha256(self.domain_id, 'ChunkPolicy.domain_id')
+        for name in ('occurrences', 'source_split_ids'):
+            items = _tuple(getattr(self, name), 'ChunkPolicy.' + name, _sha256)
+            if not items or len(set(items)) != len(items):
+                raise _err('ChunkPolicy requires nonempty unique ordered members')
+            object.__setattr__(self, name, items)
+        _enum(self.handoff_mode, 'ChunkPolicy.handoff_mode', {'memory_incremental', 'durable_incremental'})
+        for name in ('max_rows', 'max_input_bytes', 'max_pending_chunks',
+                     'max_chunk_resident_bytes', 'max_chunk_metadata_bytes',
+                     'source_cursor_metadata_bytes', 'source_record_metadata_bytes'):
+            _chunk_int(getattr(self, name), 'ChunkPolicy.' + name, 1)
+        _chunk_int(self.max_chunk_spill_bytes, 'ChunkPolicy.max_chunk_spill_bytes')
+        if ((self.handoff_mode == 'memory_incremental') != (self.max_chunk_spill_bytes == 0)):
+            raise _err('ChunkPolicy spill must match its original handoff mode')
+
+
 @dataclass(frozen=True)
 class PartitionWork:
+    """Immutable logical work, with an optional original persisted chunk range.
+
+    Constructing a chunk does not admit or execute it. Its stable identity is
+    authenticated against the sealed action/revision before any runtime access.
+    """
     schema: Literal["demiflow.partition_work.v1"]
     work_id: str
     stage_id: str
     partition_id: str
     source_split_ids: tuple[str, ...]
-    input_refs: tuple[ArtifactRef, ...]
-    chunk: None = None
+    input_refs: tuple[ArtifactRef | TransferBlock, ...]
+    chunk: WorkChunk | None = None
 
     def __post_init__(self):
-        if self.schema != "demiflow.partition_work.v1" or self.chunk is not None:
-            raise _err("invalid whole partition work schema")
+        if self.schema != "demiflow.partition_work.v1" or (self.chunk is not None and type(self.chunk) is not WorkChunk):
+            raise _err("invalid partition work schema or chunk")
         _sha256(self.work_id, "PartitionWork.work_id")
         _ident(self.stage_id, "PartitionWork.stage_id")
         _ident(self.partition_id, "PartitionWork.partition_id")
@@ -1115,7 +1220,8 @@ class PartitionWork:
         if len(splits) != len(set(splits)):
             raise _err("PartitionWork.source_split_ids must be unique")
         object.__setattr__(self, "source_split_ids", splits)
-        object.__setattr__(self, "input_refs", _ref_tuple(self.input_refs, "PartitionWork.input_refs"))
+        object.__setattr__(self, "input_refs", _tuple(self.input_refs, "PartitionWork.input_refs",
+                          _ref if self.chunk is None else _chunk_material))
 
 
 WORK_COMPLETION_MEDIA = "application/x-demiflow-work-completion-v1"
@@ -1123,7 +1229,7 @@ WORK_COMPLETION_MEDIA = "application/x-demiflow-work-completion-v1"
 
 @dataclass(frozen=True)
 class WorkCompletion:
-    """A finished whole work and its held evidence, never a commit receipt."""
+    """A finished logical work and its held evidence, never a commit receipt."""
     schema: Literal["demiflow.work_completion.v1"]
     run_id: str
     action_id: str
@@ -1144,12 +1250,12 @@ class WorkCompletion:
     buffers: tuple[ArtifactRef, ...]
     effects: tuple[ArtifactRef, ...]
     sinks: Mapping[str, ArtifactRef]
-    completion_reason: Literal["source_exhausted", "terminal_satisfied"]
-    chunk: None = None
+    completion_reason: Literal["source_exhausted", "terminal_satisfied", "chunk_exhausted"]
+    chunk: WorkChunk | None = None
 
     def __post_init__(self):
-        if self.schema != "demiflow.work_completion.v1" or self.chunk is not None:
-            raise _err("WorkCompletion requires a supported whole-work schema")
+        if self.schema != "demiflow.work_completion.v1" or (self.chunk is not None and type(self.chunk) is not WorkChunk):
+            raise _err("WorkCompletion requires a supported schema and typed chunk")
         for name in ('run_id', 'action_id', 'fence', 'stage_id', 'partition_id',
                      'allocation_id', 'boot_id', 'participant_id'):
             _ident(getattr(self, name), 'WorkCompletion.' + name)
@@ -1158,12 +1264,18 @@ class WorkCompletion:
         _int(self.attempt, 'WorkCompletion.attempt', minimum=1, maximum=2**63-1)
         _int(self.plan_revision, 'WorkCompletion.plan_revision', maximum=2**63-1)
         _int(self.assignment_epoch, 'WorkCompletion.assignment_epoch', minimum=1, maximum=2**63-1)
-        from .dataflow_codec import compute_whole_work_id, compute_participant_id
-        if self.work_id != compute_whole_work_id(self.action_id, self.plan_revision, self.stage_id, self.partition_id):
+        from .dataflow_codec import compute_whole_work_id, compute_chunk_work_id, compute_participant_id
+        expected = (compute_whole_work_id(self.action_id, self.plan_revision, self.stage_id, self.partition_id)
+                    if self.chunk is None else compute_chunk_work_id(self.action_id, self.plan_revision,
+                        self.stage_id, self.partition_id, self.chunk.domain_id,
+                        self.chunk.split_ordinal, self.chunk.chunk_ordinal))
+        if self.work_id != expected:
             raise _err('WorkCompletion.work_id differs from its stable logical identity')
-        if self.participant_id != compute_participant_id(self.stage_id, self.partition_id):
-            raise _err('WorkCompletion.participant_id differs from its stage and partition')
-        _enum(self.completion_reason, 'WorkCompletion.completion_reason', {'source_exhausted', 'terminal_satisfied'})
+        if self.participant_id != compute_participant_id(self.stage_id, self.partition_id,
+                                                        work_id=None if self.chunk is None else self.work_id):
+            raise _err('WorkCompletion.participant_id differs from its logical work')
+        _enum(self.completion_reason, 'WorkCompletion.completion_reason',
+              {'source_exhausted', 'terminal_satisfied'} if self.chunk is None else {'chunk_exhausted', 'terminal_satisfied'})
         object.__setattr__(self, 'sources', _tuple(self.sources, 'WorkCompletion.sources', _is_cursor))
         if len({c.split_id for c in self.sources}) != len(self.sources):
             raise _err('WorkCompletion has duplicate source cursors')
@@ -1178,6 +1290,9 @@ class WorkCompletion:
         channels = {}
         for channel, value in self.channels.items():
             _ident(channel, 'WorkCompletion.channels key')
+            if self.chunk is not None:
+                channels[channel] = _chunk_output(value, self.chunk)
+                continue
             if (not isinstance(value, _RuntimeMapping) or set(value) != {'kind', 'state_ref'}
                     or value['kind'] != 'whole_frontier' or not isinstance(value['state_ref'], _RuntimeMapping)
                     or set(value['state_ref']) != {'digest', 'size_bytes', 'store_id', 'key', 'media_type'}):
@@ -1188,6 +1303,105 @@ class WorkCompletion:
         object.__setattr__(self, 'buffers', _ref_tuple(self.buffers, 'WorkCompletion.buffers'))
         object.__setattr__(self, 'effects', _ref_tuple(self.effects, 'WorkCompletion.effects'))
         object.__setattr__(self, 'sinks', _ref_map(self.sinks, 'WorkCompletion.sinks'))
+
+
+def _chunk_output(value, chunk):
+    fields = {'kind', 'root_ref', 'rows', 'encoded_bytes', 'domain_id', 'split_ordinal', 'chunk_ordinal'}
+    if not isinstance(value, _RuntimeMapping) or set(value) != fields or value['kind'] != 'chunk_output':
+        raise _err('Chunk completion requires a closed chunk_output descriptor')
+    _chunk_material(value['root_ref'], 'chunk output root_ref')
+    for name in ('rows', 'encoded_bytes'):
+        _chunk_int(value[name], 'chunk output ' + name)
+    for name in ('domain_id', 'split_ordinal', 'chunk_ordinal'):
+        if type(value[name]) is not type(getattr(chunk, name)) or value[name] != getattr(chunk, name):
+            raise _err('Chunk output differs from the original source position')
+    from .transport import TransferBlock
+    if type(value['root_ref']) is TransferBlock and (value['root_ref'].row_count != value['rows']
+            or value['root_ref'].encoded_bytes != value['encoded_bytes']):
+        raise _err('Chunk output material differs from actual output rows/bytes')
+    return MappingProxyType(dict(value))
+
+
+@dataclass(frozen=True)
+class ChunkFrontier:
+    """Bounded logical window at an original chunk-domain boundary.
+
+    Active work is carried by the original CutRequest, not duplicated here.
+    Completed holes and retained deliveries may hold runtime completion values;
+    persistence must project them to reliable evidence refs. ``finished`` does
+    not claim retained output has physically exited.
+    """
+    schema: Literal['demiflow.chunk_frontier.v1']
+    domain_id: str
+    next_split_ordinal: int
+    next_chunk_ordinal: int
+    source_cursors: tuple[SourceCursor, ...]
+    ready_work: tuple[PartitionWork, ...]
+    completed: Mapping[str, ArtifactRef | WorkCompletion]
+    finished: bool
+    building_chunks: tuple[WorkChunk, ...]
+    head_output_rows: int
+    released_position: tuple[int, int]
+    retained_deliveries: Mapping[str, ArtifactRef | WorkCompletion]
+
+    def __post_init__(self):
+        if self.schema != 'demiflow.chunk_frontier.v1':
+            raise _err('Unsupported ChunkFrontier schema')
+        _sha256(self.domain_id, 'ChunkFrontier.domain_id')
+        for name in ('next_split_ordinal', 'next_chunk_ordinal', 'head_output_rows'):
+            _chunk_int(getattr(self, name), 'ChunkFrontier.' + name)
+        position = _tuple(self.released_position, 'ChunkFrontier.released_position', _chunk_int)
+        if len(position) != 2 or position > (self.next_split_ordinal, self.next_chunk_ordinal):
+            raise _err('ChunkFrontier released position exceeds its logical head')
+        object.__setattr__(self, 'released_position', position)
+        cursors = _tuple(self.source_cursors, 'ChunkFrontier.source_cursors', _is_cursor)
+        if len({c.split_id for c in cursors}) != len(cursors):
+            raise _err('ChunkFrontier requires unique original source cursors')
+        for cursor in cursors:
+            _chunk_int(cursor.next_sequence, 'ChunkFrontier source sequence')
+        object.__setattr__(self, 'source_cursors', cursors)
+        positions, works = set(), set()
+        def add_chunk(chunk):
+            if type(chunk) is not WorkChunk or chunk.domain_id != self.domain_id:
+                raise _err('ChunkFrontier member differs from its original domain')
+            coord = (chunk.split_ordinal, chunk.chunk_ordinal)
+            if coord in positions:
+                raise _err('ChunkFrontier repeats an original source position')
+            positions.add(coord)
+        ready = tuple(self.ready_work)
+        building = tuple(self.building_chunks)
+        for work in ready:
+            if type(work) is not PartitionWork or work.work_id in works:
+                raise _err('ChunkFrontier ready work must be unique typed work')
+            works.add(work.work_id)
+            add_chunk(work.chunk)
+        for chunk in building:
+            add_chunk(chunk)
+            if chunk.last_in_split or not chunk.row_count:
+                raise _err('Building chunks require real persisted nonfinal nonempty material')
+        object.__setattr__(self, 'ready_work', ready)
+        object.__setattr__(self, 'building_chunks', building)
+        for name in ('completed', 'retained_deliveries'):
+            value = getattr(self, name)
+            if not isinstance(value, _RuntimeMapping):
+                raise _err('ChunkFrontier.' + name + ' must be a typed mapping')
+            frozen = {}
+            for key, item in value.items():
+                _sha256(key, 'ChunkFrontier work id')
+                if key in works or type(item) not in (ArtifactRef, WorkCompletion):
+                    raise _err('ChunkFrontier has duplicate or untyped completed work')
+                works.add(key)
+                if type(item) is WorkCompletion:
+                    if item.work_id != key:
+                        raise _err('ChunkFrontier completion key differs from original work')
+                    add_chunk(item.chunk)
+                elif item.media_type != WORK_COMPLETION_MEDIA:
+                    raise _err('ChunkFrontier evidence must name an original WorkCompletion')
+                frozen[key] = item
+            object.__setattr__(self, name, MappingProxyType(frozen))
+        _bool(self.finished, 'ChunkFrontier.finished')
+        if self.finished and (ready or building or self.completed or self.head_output_rows):
+            raise _err('Finished frontier cannot contain unfinished delivery positions')
 
 
 @dataclass(frozen=True, init=False)

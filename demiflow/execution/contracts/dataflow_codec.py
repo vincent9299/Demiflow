@@ -40,7 +40,7 @@ from demiflow.resources.contracts import ResourceProfile
 
 from .dataflow import thaw_json as _thaw_json, AggregateState, ArtifactCommand, ArtifactRef, ArtifactReply, Bounds, CapabilityReport, CompletedControl, ControlReply, CreditLease, CutContribution, CutRequest, DataLocation, DataflowGraph, FitJobNode, FitJobStage, ValueEdge, DomainProof, EffectCommand, EffectReply, ExchangeSpec, ExecutionStatus, FiniteScope, GraphEdge, GraphNode, HistoricalBinding, HostDescriptor, InputPort, KernelSpec, NativeJournalCommand, NativeJournalReply, NodeObservation, OperatorDefinition, PhysicalDataflow, ProducerCompletion, ReadyWork, Record, BlockPartition, RecoveryImage, ResidencyPlan, RoutedRecord, RuntimePolicy, ScheduleChoice, SealedExecution, SourceCursor, SourceDefinition, SourcePoll, SourceSnapshot, SourceSplit, StageSpec, TerminalDefinition, TerminalResult, WorkerAssignment, WorkerEvent, WorkerLease, WorkerStep, _artifact_key
 from .dataflow import JOURNAL_EVENT_KINDS, NATIVE_JOURNAL_OPERATIONS, WORKER_PROVIDERS, PartitionWork, RECOVERY_IMAGE_SCHEMA, WorkCompletion, canonical_recovery_roots
-from .dataflow import RunResult, _validate_result_write_receipts
+from .dataflow import RunResult, _validate_result_write_receipts, WorkChunk, ChunkFrontier, ChunkPolicy
 from .recovery_contract import RunRef
 from .dataflow_errors import DATAFLOW_ERROR_CODES, DataflowError
 from .dataflow_kinds import REQUEST_SHARE_EVENTS, EXECUTION_SHARE_EVENTS
@@ -152,6 +152,31 @@ def _dtos(name):
 
 
 _WIRE_TYPES = {
+    "WorkChunk": (WorkChunk, (
+        ('schema', ('lit', 'demiflow.work_chunk.v1')), ('domain_id', _S),
+        ('split_ordinal', _i()), ('chunk_ordinal', _i()),
+        ('input_ref', ('union', ('ArtifactRef', 'TransferBlock'))),
+        ('start_cursor', _dto('SourceCursor')), ('end_cursor', _dto('SourceCursor')),
+        ('row_count', _i()), ('encoded_bytes', _i()), ('last_in_split', _B),
+    )),
+    "ChunkPolicy": (ChunkPolicy, (
+        ('schema', ('lit', 'demiflow.chunk-policy.v1')), ('domain_id', _S),
+        ('occurrences', _STRS), ('source_split_ids', _STRS), ('max_rows', _i(1)),
+        ('max_input_bytes', _i(1)), ('max_pending_chunks', _i(1)),
+        ('handoff_mode', _e({'memory_incremental', 'durable_incremental'})),
+        ('max_chunk_resident_bytes', _i(1)), ('max_chunk_spill_bytes', _i()),
+        ('max_chunk_metadata_bytes', _i(1)), ('source_cursor_metadata_bytes', _i(1)),
+        ('source_record_metadata_bytes', _i(1)), ('ordered', ('lit', True)),
+    )),
+    "ChunkFrontier": (ChunkFrontier, (
+        ('schema', ('lit', 'demiflow.chunk_frontier.v1')), ('domain_id', _S),
+        ('next_split_ordinal', _i()), ('next_chunk_ordinal', _i()),
+        ('source_cursors', _dtos('SourceCursor')), ('ready_work', _dtos('PartitionWork')),
+        ('completed', ('unionmap', ('ArtifactRef', 'WorkCompletion'))), ('finished', _B),
+        ('building_chunks', _dtos('WorkChunk')), ('head_output_rows', _i()),
+        ('released_position', ('position',)),
+        ('retained_deliveries', ('unionmap', ('ArtifactRef', 'WorkCompletion'))),
+    )),
     "TransportEndpoint": (TransportEndpoint, (
         ("allocation_id", _ot()), ("controller_id", _ot()), ("boot_id", _t()),
         ("host_id", _t()), ("process_key", _t()), ("sharing_domain", _ot()),
@@ -431,6 +456,31 @@ def _check_int(value, label, minimum):
 
 def _validate_field(value, spec, label):
     kind = spec[0]
+    if kind == 'union':
+        if (type(value) is not dict or set(value) != {'type', 'payload'}
+                or type(value['type']) is not str or value['type'] not in spec[1]):
+            raise _err(label + ' requires a closed tagged DTO union')
+        _validate_payload(value['payload'], value['type'])
+        return
+    if kind == 'unions':
+        _validate_list(value, label, lambda v, l: _validate_field(v, ('union', spec[1]), l))
+        return
+    if kind == 'unionmap':
+        _validate_map(value, label, lambda v, l: _validate_field(v, ('union', spec[1]), l))
+        return
+    if kind == 'position':
+        if type(value) is not list or len(value) != 2:
+            raise _err(label + ' requires an original source position pair')
+        for item in value:
+            _check_int(item, label, 0)
+        return
+    if kind == 'chunkchannels':
+        if type(value) is not dict:
+            raise _err(label + ' requires typed chunk output channels')
+        for key, item in value.items():
+            _check_ident(key, label + ' key')
+            _validate_closed_fields(item, _CHUNK_CHANNEL_FIELDS, label)
+        return
     if kind == 'dtomap':
         if type(value) is not dict:
             raise _err(label + ' must be a typed mapping')
@@ -610,8 +660,30 @@ _V4_FIELDS = {
 }
 
 
+_CHUNK_CHANNEL_FIELDS = (
+    ('kind', ('lit', 'chunk_output')),
+    ('root_ref', ('union', ('ArtifactRef', 'TransferBlock'))),
+    ('rows', _i()), ('encoded_bytes', _i()), ('domain_id', _S),
+    ('split_ordinal', _i()), ('chunk_ordinal', _i()),
+)
+
+
+def _validate_closed_fields(payload, fields, label):
+    if type(payload) is not dict or set(payload) != {name for name, _ in fields}:
+        raise _err(label + ' key set is not closed')
+    for name, spec in fields:
+        _validate_field(payload[name], spec, label + '.' + name)
+
+
 def _wire_fields(type_name, payload):
     original = _WIRE_TYPES[type_name][1]
+    if type_name in ('PartitionWork', 'WorkCompletion') and payload.get('chunk') is not None:
+        overrides = {'chunk': _dto('WorkChunk')}
+        if type_name == 'PartitionWork':
+            overrides['input_refs'] = ('unions', ('ArtifactRef', 'TransferBlock'))
+        if type_name == 'WorkCompletion':
+            overrides.update(channels=('chunkchannels',), completion_reason=_e({'chunk_exhausted', 'terminal_satisfied'}))
+        return tuple((name, overrides.get(name, spec)) for name, spec in original)
     if type_name == "TerminalResult" and "write_receipts" in payload:
         return (*original, ("write_receipts", _JMM))
     if type_name == 'WorkerAssignment' and payload.get('schema') in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8'):
@@ -662,6 +734,16 @@ def _wire_fields(type_name, payload):
 
 
 def _frame_schema(type_name, payload):
+    if type_name in ('WorkChunk', 'ChunkFrontier', 'ChunkPolicy'):
+        return 'demiflow.runtime_wire.v6'
+    if type_name in ('PartitionWork', 'WorkCompletion') and payload.get('chunk') is not None:
+        return 'demiflow.runtime_wire.v6'
+    if type_name == 'ReadyWork' and payload.get('work') is not None:
+        if _frame_schema('PartitionWork', payload['work']) == 'demiflow.runtime_wire.v6':
+            return 'demiflow.runtime_wire.v6'
+    if type_name == 'ScheduleChoice' and payload.get('work') is not None:
+        if _frame_schema('ReadyWork', payload['work']) == 'demiflow.runtime_wire.v6':
+            return 'demiflow.runtime_wire.v6'
     if type_name == "RunResult" or type_name == "TerminalResult" and "write_receipts" in payload:
         return "demiflow.runtime_wire.v5"
     if type_name in {'TransportEndpoint', 'TransferBlock'} or (type_name == 'WorkerAssignment'
@@ -718,6 +800,9 @@ def _validate_payload(payload, type_name):
     cross = _CROSS_VALIDATORS.get(type_name)
     if cross is not None:
         cross(payload)
+    if (type_name in ('WorkChunk', 'ChunkFrontier', 'ChunkPolicy', 'WorkCompletion')
+            or type_name == 'PartitionWork' and payload.get('chunk') is not None):
+        _construct_payload(payload, type_name)
 
 
 def _cross_terminalresult(p):
@@ -883,6 +968,9 @@ def _cross_finitescope(p):
 def _cross_cutrequest(p):
     from .transport import reject_runtime_transport
     reject_runtime_transport(p)
+    if (p.get('chunk_frontiers') or p.get('handoff_completions')
+            or any(work.get('chunk') is not None for work in p.get('work_specs', {}).values())):
+        raise _err('Nonempty chunk cuts require the production D14 implementation')
     if len(p["participants"]) != len(set(p["participants"])):
         raise _err("CutRequest.participants must be unique")
     if p.get('schema') == 'demiflow.dataflow_cut_request.v4' and not p['participants'] and not p['final']:
@@ -925,6 +1013,17 @@ _CROSS_VALIDATORS = {
 
 def _construct_field(value, spec, label):
     kind = spec[0]
+    if kind == 'union':
+        return _construct_payload(value['payload'], value['type'])
+    if kind == 'unions':
+        return tuple(_construct_field(item, ('union', spec[1]), label) for item in value)
+    if kind == 'unionmap':
+        return {key: _construct_field(item, ('union', spec[1]), label) for key, item in value.items()}
+    if kind == 'position':
+        return tuple(value)
+    if kind == 'chunkchannels':
+        return {key: {name: _construct_field(item[name], field, label + '.' + name)
+                      for name, field in _CHUNK_CHANNEL_FIELDS} for key, item in value.items()}
     if kind == "runref":
         return RunRef(**value)
     if kind == 'dtomap':
@@ -985,6 +1084,20 @@ def _construct_payload(payload, type_name):
 
 def _project_field(value, spec):
     kind = spec[0]
+    if kind == 'union':
+        name = type(value).__name__
+        if name not in spec[1] or type(value) is not _WIRE_TYPES[name][0]:
+            raise _err('Typed union requires an exact frozen DTO')
+        return {'type': name, 'payload': _project_payload(value, name)}
+    if kind == 'unions':
+        return [_project_field(item, ('union', spec[1])) for item in value]
+    if kind == 'unionmap':
+        return {key: _project_field(item, ('union', spec[1])) for key, item in value.items()}
+    if kind == 'position':
+        return list(value)
+    if kind == 'chunkchannels':
+        return {key: {name: _project_field(item[name], field) for name, field in _CHUNK_CHANNEL_FIELDS}
+                for key, item in value.items()}
     if kind == "runref":
         return {"directory": value.directory, "run_id": value.run_id}
     if kind == 'dtomap':
@@ -1439,7 +1552,7 @@ def compute_physical_digest(physical: PhysicalDataflow) -> str:
     return _canonical_sha(["dataflow-physical-v4" if physical.jobs else "dataflow-physical-v3", projection])
 
 
-def compute_participant_id(stage_id: str, partition_id: str) -> str:
+def compute_participant_id(stage_id: str, partition_id: str, *, work_id: str | None = None) -> str:
     """Bounded identity of one stage/partition checkpoint participant.
 
     Both source names can already be 128 characters. Concatenating them does
@@ -1448,12 +1561,60 @@ def compute_participant_id(stage_id: str, partition_id: str) -> str:
     from .dataflow import _ident
     _ident(stage_id, "participant stage")
     _ident(partition_id, "participant partition")
+    if work_id is not None:
+        _check_sha(work_id, 'participant work_id')
+        return identity(['chunk-participant-v1', stage_id, partition_id, work_id])
     return _canonical_sha(["dataflow-participant-v3", stage_id, partition_id])
 
 
 def compute_whole_work_id(action_id: str, plan_revision: int, stage_id: str, partition_id: str) -> str:
     """Stable logical work identity independent of attempt, host, and boot."""
     return identity(["partition-work-v1", action_id, plan_revision, stage_id, partition_id])
+
+
+def compute_chunk_domain_id(action_id: str, plan_revision: int, occurrences,
+                            source_split_ids) -> str:
+    """Identify one sealed ordered domain without attempt or deployment facts."""
+    _check_ident(action_id, 'chunk action')
+    _bounded_chunk_int(plan_revision, 'chunk plan revision')
+    for members in (occurrences, source_split_ids):
+        if type(members) not in (tuple, list) or not members or len(set(members)) != len(members):
+            raise _err('Chunk domain requires unique ordered members')
+        for member in members:
+            _check_sha(member, 'chunk domain member')
+    return identity(['row-chunk-domain-v1', action_id, plan_revision,
+                     list(occurrences), list(source_split_ids)])
+
+
+def _bounded_chunk_int(value, label):
+    _check_int(value, label, 0)
+    if value > 2**63 - 1:
+        raise _err(label + ' exceeds the control integer bound')
+
+
+def compute_chunk_work_id(action_id: str, plan_revision: int, stage_id: str,
+                          partition_id: str, domain_id: str, split_ordinal: int,
+                          chunk_ordinal: int) -> str:
+    """Identify one stage's original source chunk, unchanged by retries or output."""
+    for value in (action_id, stage_id, partition_id):
+        _check_ident(value, 'chunk work identity')
+    _check_sha(domain_id, 'chunk domain')
+    for value in (plan_revision, split_ordinal, chunk_ordinal):
+        _bounded_chunk_int(value, 'chunk work coordinate')
+    return identity(['chunk-work-v1', action_id, plan_revision, stage_id,
+                     partition_id, domain_id, split_ordinal, chunk_ordinal])
+
+
+def compute_chunk_allocation_scope_id(run_id: str, action_id: str, domain_id: str,
+                                      split_ordinal: int, chunk_ordinal: int) -> str:
+    """Name original durable custody; this pure identity never grants storage."""
+    _check_ident(run_id, 'chunk run')
+    _check_ident(action_id, 'chunk action')
+    _check_sha(domain_id, 'chunk domain')
+    _bounded_chunk_int(split_ordinal, 'chunk split')
+    _bounded_chunk_int(chunk_ordinal, 'chunk ordinal')
+    return identity(['chunk-allocation-scope-v1', run_id, action_id, domain_id,
+                     split_ordinal, chunk_ordinal])
 
 
 def worker_rpc_id(*, run_id, action_id, attempt, fence, allocation_id, boot_id,
