@@ -184,6 +184,29 @@ class SearchEffects:
             await self.io.aclose()
 
 
+def _row_failure(error):
+    """Detach the still-live service frame, including from chained errors."""
+    from types import TracebackType
+    pending, seen = [error], set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        frames, node = [], current.__traceback__
+        while node is not None:
+            if node.tb_frame.f_code is not SearchRuntime._serve.__code__:
+                frames.append(node)
+            node = node.tb_next
+        rebuilt = None
+        for node in reversed(frames):
+            rebuilt = TracebackType(rebuilt, node.tb_frame, node.tb_lasti, node.tb_lineno)
+        current.__traceback__ = rebuilt
+        pending.extend(value for value in (current.__cause__, current.__context__)
+                       if value is not None)
+    return error
+
+
 class SearchRuntime:
     """One bounded queue and actual service task under the original kernel owner."""
 
@@ -224,10 +247,13 @@ class SearchRuntime:
                         self.started = True
                     value = await self.effects.apply(self.actor, row)
                 except asyncio.CancelledError as exc:
-                    result.set_exception(exc)
+                    result.set_exception(_row_failure(exc))
                     raise
                 except BaseException as exc:
-                    result.set_exception(exc)
+                    # The original failure publisher clears completed traceback
+                    # frames. This service is still alive: never hand its frame
+                    # to another task as part of the row's failure ownership.
+                    result.set_exception(_row_failure(exc))
                 else:
                     result.set_result(value)
                 finally:

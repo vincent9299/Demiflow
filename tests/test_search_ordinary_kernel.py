@@ -174,3 +174,53 @@ def test_search_declares_mutable_predicate_semantic_state(tmp_path, engines):
     assert semantic_state(actor) == 'adapter'
     assert seen == []
     assert actor.session.native is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('chain', [None, '__cause__', '__context__'])
+async def test_row_failure_traceback_cleanup_cannot_close_the_live_service_task(chain):
+    import traceback
+    from demiflow.execution.operator_bindings.dataflow_search_runtime import SearchRuntime
+    closed = []
+    class Effects:
+        async def apply(self, actor, row):
+            error = ValueError('row-failure')
+            if chain is not None:
+                from types import TracebackType
+                cause = RuntimeError('retained-source-failure')
+                frame = asyncio.current_task().get_coro().cr_frame
+                cause.__traceback__ = TracebackType(None, frame, frame.f_lasti, frame.f_lineno)
+                setattr(error, chain, cause)
+            raise error
+        async def close(self):
+            closed.append(asyncio.current_task())
+    class Actor:
+        started = False
+        def bind_search_effects(self, effects):
+            self.effects = effects
+        async def astart(self):
+            self.started = True
+        async def aclose(self):
+            self.started = False
+            await self.effects.close()
+    runtime = SearchRuntime(Actor(), Effects(), maximum=1, create_task=asyncio.create_task)
+    await runtime.start()
+    set_row_scope(RowScope('failed-input'))
+    try:
+        try:
+            await runtime.call({})
+        except ValueError as error:
+            traceback.clear_frames(error.__traceback__)
+            if chain is not None:
+                cause = getattr(error, chain)
+                assert str(cause) == 'retained-source-failure'
+                traceback.clear_frames(cause.__traceback__)
+        else:
+            pytest.fail('missing row failure')
+        assert runtime.started and not runtime.task.done()
+        async with asyncio.timeout(2):
+            await runtime.close()
+        assert closed == [runtime.task] and runtime.task.done()
+    finally:
+        set_row_scope(None)
+        await runtime.close()
