@@ -319,8 +319,14 @@ def minimum_workspace_graph(graph, bounds, *, allow_measured_terminal=False, mea
             if terminal and not allow_measured_terminal and 'publication_workspace' not in config:
                 # A source that can pause may use a later phase. Prefer full
                 # row/batch and index room to an unnecessarily small codec.
-                minimum = (bounds.max_row_bytes + bounds.max_batch_bytes + terminal['metadata_bytes']
-                           if 'metadata_bytes' in terminal else kernel.profile.requests['memory_bytes'])
+                # The measured terminal owns one window: its preferred codec
+                # and index capacity is optional, just like its producers'.
+                # Treating that whole target as a floor strands codec room at
+                # the consumer before a wide input can even leave its source.
+                from demiflow.execution.contracts.dataflow import MIN_TERMINAL_INDEX
+                conventional = (bounds.max_row_bytes + bounds.max_batch_bytes
+                                + terminal.get('metadata_bytes', MIN_TERMINAL_INDEX))
+                minimum = min(kernel.profile.requests['memory_bytes'], max(minimum, conventional))
             kernel = kernel.with_memory_bytes(minimum, sealed_bounds=bounds)
         if 'publication_min_bytes' in config:
             kernel = with_publication_workspace(kernel, config['publication_min_bytes'])
