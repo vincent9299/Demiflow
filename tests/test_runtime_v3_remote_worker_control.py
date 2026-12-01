@@ -1,6 +1,7 @@
 """Original Worker bootstrap and K3 protocol over the native host sidecar."""
 
 from dataclasses import asdict, replace
+import hashlib
 import json
 import os
 import secrets
@@ -59,7 +60,7 @@ class OriginalK3:
                 return frame
         pytest.fail("No original Worker frame before the test deadline")
 
-    def command(self, kind, payload, until):
+    def exchange_command(self, kind, payload, until):
         operation = uuid.uuid4().hex
         command = {"protocol_version": WORKER_PROTOCOL_VERSION, "kind": kind, "payload": payload,
                    "scope_id": self.grant["scope_id"], "run_id": self.assignment.run_id,
@@ -68,6 +69,10 @@ class OriginalK3:
                    "boot_id": self.assignment.lease.boot_id}
         self.send(command, until)
         frame = self.wait(lambda frame: frame.get("response_to") == operation, until)
+        return command, frame
+
+    def command(self, kind, payload, until):
+        command, frame = self.exchange_command(kind, payload, until)
         assert "error" not in frame, frame
         return command, frame["receipt"]
 
@@ -182,7 +187,7 @@ raise SystemExit(remote_host.main())
         remote_session._close_process(child)
 
 
-def test_remote_sidecar_preserves_full_k3_and_large_original_frames(remote_worker):
+def test_remote_sidecar_preserves_current_physical_k3(remote_worker):
     connect, _, _ = remote_worker
     worker, started = connect()
     assignment, grant = worker.assignment, worker.grant
@@ -202,14 +207,15 @@ def test_remote_sidecar_preserves_full_k3_and_large_original_frames(remote_worke
         _, verified = worker.command("VerifyArtifactAndCapabilities", {
             "artifact_manifest_ref": manifest, "required_capabilities": ["cpu-map", "stream"]}, until)
         assert verified["kind"] == "Verified"
-        state_refs = [{"state_id": "legacy-" + str(i), "path": "reference", "bytes": 0, "sha256": pin}
-                      for i in range(420)]
-        original, restored = worker.command("Restore", {
-            "assignment_ref": assignment.action_id, "restore_point": None, "state_refs": state_refs}, until)
-        assert min(len(document(original)), len(document(restored))) > remote_session.MAX_FRAME_BYTES
-        assert restored["state_checksums"] == [pin] * len(state_refs)
+        _, restored = worker.command("Restore", {
+            "assignment_ref": assignment.action_id, "restore_point": None, "state_refs": []}, until)
+        assert restored["kind"] == "Restored" and restored["state_checksums"] == []
         ready = worker.wait(lambda frame: frame.get("kind") == "Ready", until)
         assert ready["payload"]["assignment_id"] == assignment.action_id
+        _, wrong_grant = worker.exchange_command("Activate", {
+            "grant_ref": "wrong-grant", "controller_epoch": assignment.attempt,
+            "operation_id": "k3-reject-grant"}, until)
+        assert wrong_grant["error"]["code"] == "GRANT_REVOKED"
         _, activated = worker.command("Activate", {
             "grant_ref": grant["grant_id"], "controller_epoch": assignment.attempt,
             "operation_id": "k3-activate"}, until)
@@ -217,7 +223,6 @@ def test_remote_sidecar_preserves_full_k3_and_large_original_frames(remote_worke
         _, assigned = worker.command("Assign", {"assignment": make_worker_control_assignment(
             assignment, grant=grant, manifest_ref=manifest, ready_deadline_ms=30000)}, until)
         assert assigned["kind"] == "Assigned"
-        assert "check_grant" in worker.events
         assert "work_started" not in worker.events
         worker.services.journal_service.register_worker(
             assignment.lease, assignment.stages[0].occurrences, business_enabled=False)
@@ -226,6 +231,59 @@ def test_remote_sidecar_preserves_full_k3_and_large_original_frames(remote_worke
         retired = worker.session.ensure_absent(*worker.target[:2], worker_boot_id=BOOT,
             provider_uid=started["provider_uid"], operation_id="retire-k3-worker", deadline=until)
         assert retired["cleanup"] == "CONFIRMED"
+
+
+def test_remote_physical_restore_rejects_legacy_business_refs(remote_worker):
+    connect, _, _ = remote_worker
+    worker, started = connect()
+    until = deadline()
+    with worker.session:
+        worker.wait(lambda frame: frame.get("kind") == "Register", until)
+        pin = worker.assignment.sealed.code_pin_ref.digest
+        worker.command("VerifyArtifactAndCapabilities", {
+            "artifact_manifest_ref": {"manifest_id": pin, "sha256": pin},
+            "required_capabilities": ["cpu-map", "stream"]}, until)
+        state_refs = [{"state_id": "legacy-" + str(i), "path": "reference", "bytes": 0, "sha256": pin}
+                      for i in range(420)]
+        original, refused = worker.exchange_command("Restore", {
+            "assignment_ref": worker.assignment.action_id, "restore_point": None,
+            "state_refs": state_refs}, until)
+        assert remote_session.MAX_FRAME_BYTES < len(document(original)) < remote_session.MAX_WORKER_CONTROL_BYTES
+        assert refused["error"]["code"] == "INCOMPATIBLE_HISTORY"
+        assert "work_started" not in worker.events
+        retired = worker.session.ensure_absent(*worker.target[:2], worker_boot_id=BOOT,
+            provider_uid=started["provider_uid"], operation_id="retire-refused-restore", deadline=until)
+        assert retired["cleanup"] == "CONFIRMED"
+
+
+def test_original_sidecar_framing_roundtrips_large_data(tmp_path):
+    # Transport coverage uses the original framing in a real child, separately
+    # from K3 physical Restore, which never accepts business recovery material.
+    child = launch("-c", """
+import hashlib, sys, time
+from demiflow.execution.hosts import remote_session
+raw = remote_session._encode_worker({'payload': 'z' * (2 * remote_session.MAX_FRAME_BYTES)})
+metadata = {'bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()}
+pipes = remote_session._FramedPipes(sys.stdin.fileno(), sys.stdout.fileno())
+until = time.monotonic() + 10
+received = pipes.receive_worker(metadata, until)
+assert received == raw
+pipes.send_worker(received, until)
+""")
+    raw = remote_session._encode_worker({'payload': 'z' * (2 * remote_session.MAX_FRAME_BYTES)})
+    assert remote_session.MAX_FRAME_BYTES < len(raw) < remote_session.MAX_WORKER_CONTROL_BYTES
+    metadata = {'bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()}
+    pipes = remote_session._FramedPipes(child.stdout.fileno(), child.stdin.fileno())
+    until = deadline()
+    try:
+        with pytest.raises(DataflowError) as oversized:
+            pipes.send_worker(b'z' * (remote_session.MAX_WORKER_CONTROL_BYTES + 1), until)
+        assert oversized.value.code == 'BUDGET_EXCEEDED'
+        pipes.send_worker(raw, until)
+        assert pipes.receive_worker(metadata, until) == raw
+        assert child.wait(timeout=5) == 0
+    finally:
+        remote_session._close_process(child)
 
 
 @pytest.mark.parametrize(("fault_kind", "exit_code"), [("partial", 94), ("lost_send_reply", 95)])
