@@ -150,28 +150,26 @@ async def test_lost_child_retains_unknown_usage_in_original_budget(tmp_path, eng
         assert actor.session.native is None
 
 
-def test_explicit_policy_is_rejected_until_actual_child_sender_is_bound(tmp_path, engines):
+def test_runtime_policy_must_match_the_sealed_declaration(tmp_path, engines):
     from demiflow.collect.operators import SearchWeb
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     from demiflow.execution.operator_bindings.dataflow_search import NativeSearchCall
     actor = SearchWeb('queries', 'found', session(tmp_path, engines), None, 5, 1)
     with pytest.raises(DataflowError) as caught:
         NativeSearchCall(actor).bind(None, 'node', {}, request_policy_ref='declared-policy')
-    assert caught.value.code == 'UNSUPPORTED_CAPABILITY'
+    assert caught.value.code == 'FENCED'
     assert not actor.started
     assert actor.session.native is None
 
 
-def test_search_never_claims_mutable_predicate_is_stateless(tmp_path, engines):
+def test_search_declares_mutable_predicate_semantic_state(tmp_path, engines):
     from demiflow.collect.operators import SearchWeb
-    from demiflow.execution.contracts.dataflow_errors import DataflowError
-    from demiflow.execution.operator_bindings.dataflow_search import budget_projection
+    from demiflow.execution.operator_bindings.search_state import semantic_state
     seen = []
     def predicate(row):
         seen.append(row)
         return True
     actor = SearchWeb('queries', 'found', session(tmp_path, engines), predicate, 5, 1)
-    with pytest.raises(DataflowError, match='semantic state adapter'):
-        budget_projection(actor, None)
+    assert semantic_state(actor) == 'adapter'
     assert seen == []
     assert actor.session.native is None

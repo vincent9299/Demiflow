@@ -230,6 +230,14 @@ def observe_publication(execution, elapsed):
 
 def observe_operator(execution, event, payload):
     observe_busy(execution, event, payload)
+    metrics = payload.get('operator_metrics')
+    if metrics is not None:
+        from demiflow.execution.contracts.operator_metrics import validated_operator_metrics
+        metrics = validated_operator_metrics(metrics)
+        slots = getattr(execution, '_operator_metrics', None)
+        if slots is None:
+            execution._operator_metrics = slots = {}
+        slots[(payload['occurrence_id'], payload['partition_id'])] = (event.boot_id, metrics)
     lifecycle = payload.get('actor_lifecycle')
     if lifecycle is not None:
         lifecycle = validated_lifecycle(lifecycle)
@@ -497,6 +505,9 @@ def stream_observations(execution, stats):
         'kind': 'synchronous_output_handoff', 'scope': 'attempt', **value}
         for (occurrence, partition), (_, value)
         in getattr(execution, '_operator_handoffs', {}).items()]
+    stats.metrics['operators'] = [{'stage': labels.get(occurrence, occurrence),
+        'occurrence_id': occurrence, 'partition_id': partition, 'scope': 'attempt', 'counters': value}
+        for (occurrence, partition), (_, value) in getattr(execution, '_operator_metrics', {}).items()]
     stats.metrics['call_concurrency'] = call_concurrency(execution, labels)
     stats.metrics['measured_memory'] = measured_memory(execution, labels)
     stats.metrics['stage_processing_latency'] = {name: {

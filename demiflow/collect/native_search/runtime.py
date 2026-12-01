@@ -30,11 +30,14 @@ class Worker:
         self.process = None
         self.context = None
         self.directory = None
+        self.execution_session = self.execution_process = self.execution_birth = None
+        self.http_sequence = 0
 
     async def close(self):
         proc, self.process = self.process, None
         directory, self.directory = self.directory, None
         self.context = None
+        self.execution_session = self.execution_process = self.execution_birth = None
         try:
             if proc is not None:
                 if proc.returncode is None:
@@ -109,16 +112,38 @@ class Worker:
             pass_fds=unit_fds,
             limit=config.max_bytes * 16 + 1024 * 1024)
         self.context = context
+        if self.owner.execution_control is not None:
+            from demiflow.resources.process_unit import process_identity
+            self.execution_process = self.process
+            self.execution_birth = process_identity(self.process.pid)
+            self.execution_session = os.urandom(32).hex()
+            self.http_sequence = 0
         self.owner.metrics['worker_starts'] += 1
         try:
             async with asyncio.timeout(config.startup_timeout_s):
-                await self.send({**self.owner.worker_config(context), 'worker_directory': self.directory.name})
+                config_message = {**self.owner.worker_config(context), 'worker_directory': self.directory.name}
+                if self.execution_session is not None:
+                    config_message.update(execution_session=self.execution_session,
+                        execution_policy=self.owner.execution_control.child_policy())
+                await self.send(config_message)
                 message = await self.read()
                 if message.get('event') != 'ready':
                     raise WorkerError('worker_not_ready')
+                if self.execution_session is not None:
+                    self._check_execution_child(message, ready=True)
         except BaseException:
             await self.close()
             raise
+
+    def _check_execution_child(self, message, *, ready=False):
+        from demiflow.resources.process_observation import process_birth_alive
+        if (self.process is not self.execution_process or self.process.returncode is not None
+                or not process_birth_alive(self.execution_birth)
+                or message.get('session') != self.execution_session
+                or ready and message.get('pid') != self.process.pid
+                or not ready and (type(message.get('attempt')) is not int
+                                  or message['attempt'] != self.http_sequence)):
+            raise WorkerError('unbound_execution_child')
 
     async def call(self, context, message):
         await self.start(context)
@@ -137,6 +162,9 @@ class Worker:
                     if event == 'http_open':
                         if stack is not None:
                             raise WorkerError('nested_http_admission')
+                        if self.execution_session is not None:
+                            self.http_sequence += 1
+                            self._check_execution_child(result)
                         stack = AsyncExitStack()
                         host_gate = self.owner.host_gate(result['host'])
                         # Acquire host first so paced hosts don't consume global capacity.
@@ -150,10 +178,17 @@ class Worker:
                         http_started = time.monotonic()
                         observed_http.append({'host': result['host'], 'method': result['method'],
                                               'http_status': None, 'bytes': None, 'elapsed_s': 0.0})
-                        await self.send({'event': 'http_grant'})
+                        grant = {'event': 'http_grant'}
+                        if self.execution_session is not None:
+                            self._check_execution_child(result)
+                            grant.update(session=self.execution_session, attempt=self.http_sequence,
+                                         route=execution_attempt.route_grant)
+                        await self.send(grant)
                     elif event == 'http_close':
                         if stack is None:
                             raise WorkerError('unbalanced_http_admission')
+                        if self.execution_session is not None:
+                            self._check_execution_child(result)
                         observed_http[-1] = result['receipt']
                         if execution_attempt is not None:
                             await self.owner.execution_control.finish_http(execution_attempt, result['receipt'])
@@ -259,9 +294,11 @@ class NativeSearchSession:
             if not isinstance(network, dict):
                 raise ValueError('Search network must be an outgoing configuration: ' + name)
         secret_identity = hmac.new(bytes.fromhex(salt), json.dumps([
-            self.resolved_sources, self.resolved_proxy, self.resolved_networks], sort_keys=True).encode(), hashlib.sha256).hexdigest()
+            self.resolved_sources, self.resolved_proxy, self.resolved_networks,
+            self.execution_control.cache_identity() if self.execution_control is not None else None], sort_keys=True).encode(), hashlib.sha256).hexdigest()
         self.profile = digest([runtime_id(), self.config.snapshot(), secret_identity])
-        self.redactions = []
+        self.redactions = (list(self.execution_control.secret_values())
+                           if self.execution_control is not None else [])
         def find(declaration, actual):
             from .config import Secret
             if isinstance(declaration, Secret):

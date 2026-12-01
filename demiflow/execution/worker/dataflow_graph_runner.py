@@ -1605,6 +1605,10 @@ class WorkerGraphRunner:
                    'busy_ns': self._busy_clock(occ).snapshot()}
         if occ in self._busy_groups:
             payload['busy_group'] = list(self._busy_groups[occ])
+        from demiflow.execution.operator_bindings.work import worker_operator_metrics
+        operator_metrics = worker_operator_metrics(kernel)
+        if operator_metrics is not None:
+            payload['operator_metrics'] = operator_metrics
         from demiflow.execution.operator_bindings.dataflow_models import worker_model_observations
         models = worker_model_observations(kernel)
         if models is not None:

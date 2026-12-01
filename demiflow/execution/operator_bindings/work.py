@@ -22,9 +22,34 @@ class OperatorAdapter:
     detach: Callable | None = None
     rebind: Callable | None = None
     admits: Callable | None = None
+    metrics: Callable | None = None
 
 
-_DEFAULT_ADAPTER = OperatorAdapter()
+def _trusted_metrics(target):
+    from .dataflow_search import NativeSearchCall
+    return target.metrics() if type(target) is NativeSearchCall else {}
+
+
+_DEFAULT_ADAPTER = OperatorAdapter(metrics=_trusted_metrics)
+
+
+def worker_operator_metrics(kernel, *, final=False):
+    """Read additive counters from bound trusted owners after actual calls drain."""
+    hook = getattr(getattr(kernel, '_adapter', None), 'metrics', None)
+    if hook is None:
+        return None
+    if not final and (kernel._closed or kernel.pending_calls):
+        return getattr(kernel, '_operator_metrics', None)
+    from demiflow.execution.contracts.operator_metrics import validated_operator_metrics
+    total = {}
+    for instance in kernel._instances:
+        if instance is None:
+            continue
+        for name, value in validated_operator_metrics(hook(kernel._state_owner(instance))).items():
+            total[name] = total.get(name, 0) + value
+    total = validated_operator_metrics(total)
+    kernel._operator_metrics = total or None
+    return kernel._operator_metrics
 
 
 def resolve_operator_adapter(spec: KernelSpec) -> OperatorAdapter:
@@ -78,6 +103,8 @@ def bind_work(instance, spec: KernelSpec, *, occurrence: str, services: RuntimeS
                 type(instance) is FetchCall and not spec.configuration.get('material_output')):
             raise DataflowError('FENCED', 'Sealed budget has no matching bound sender adapter')
         instance.bind(services, occurrence, budget, request_policy_ref=spec.configuration.get('request_policy_ref'))
+        if type(instance) is NativeSearchCall:
+            instance.bind_state(state_binding())
 
     from demiflow.data.result_cache import CacheCall
 

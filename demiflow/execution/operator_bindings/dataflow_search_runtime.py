@@ -1,5 +1,7 @@
 """Bounded worker-local search tasks and the original resource-budget port."""
 import asyncio
+from functools import partial
+import time
 from contextvars import ContextVar
 
 from demiflow.services.blocking_io import BlockingIOPool
@@ -36,6 +38,8 @@ class _HTTPAttempt:
         self.scope = resource_budget_scope(effects.action, effects.occurrence, record,
                                            effects.projection['declaration_digest'])
         self.sequence = 0
+        self.permit = None
+        self.route_grant = None
 
     def phase(self, step, **options):
         effects = self.effects
@@ -64,13 +68,49 @@ class _HTTPAttempt:
 class SearchEffects:
     """The bound operator uses narrow services; it never creates a run or commit."""
 
-    def __init__(self, services, occurrence, projection):
+    def __init__(self, services, occurrence, projection, *, request_policy_ref=None):
         self.action, self.occurrence = services.assignment.action_id, occurrence
         self.send, self.check_stop = services.journal.native_request, services.check_stop
         self.projection = dict(projection)
         self.control_bytes = services.bounds.max_control_bytes
         self.max_row_bytes = min(1024**2, services.bounds.max_row_bytes)
         self.io = BlockingIOPool(1, name='demiflow-search-budget')
+        self.journal = services.journal
+        self.request_policy_ref, self.route = request_policy_ref, None
+
+    async def start(self):
+        if self.request_policy_ref is None:
+            return
+        from demiflow.services.sender_requests import SenderRequestAccess
+        from .search_request_route import SearchRequestRoute
+        reference = self.request_policy_ref
+        def check_active():
+            self.check_stop()
+            self.journal.check_request_share_work(self.occurrence, reference)
+        check_active()
+        control = await self.io.run(self.journal.sender_request_control)
+        access = SenderRequestAccess(check_active, partial(self.journal.request_quota_shares, self.occurrence),
+                                     self.journal.return_quota_shares)
+        self.route = SearchRequestRoute(control, access, reference)
+        control.attach()
+
+    def child_policy(self):
+        if self.route is None:
+            return None
+        return {'credential_headers': list(self.route.credential_headers)}
+
+    def cache_identity(self):
+        if self.route is None:
+            return None
+        return [self.route.policy_ref, self.route.credentials, self.route.proxies,
+                {name: self.route.resources[name].origins for name in self.route.accounts},
+                {name: self.route.resources[name].endpoint for name in self.route.replicas}]
+
+    def secret_values(self):
+        if self.route is None:
+            return ()
+        return tuple(value for _, value in self.route.credentials.values()) + tuple(
+            value for value in self.route.proxies.values() if value is not None)
 
     async def open_http(self, request):
         exchange = _CURRENT_EXCHANGE.get()
@@ -79,7 +119,19 @@ class SearchEffects:
         exchange['ordinal'] += 1
         record = identity(['search-http-v1', exchange['scope'].occurrence, exchange['ordinal']])
         attempt = _HTTPAttempt(self, record)
-        await self.io.run(attempt.admit)
+        if self.route is not None:
+            selected, attempt.route_grant = self.route.for_request(request)
+            deadline = time.monotonic() + self.projection['total_timeout_s']
+            while attempt.permit is None:
+                await self.route.control.wait_ready(self.route.access, selected, deadline)
+                attempt.permit = self.route.control.try_start(self.route.access, selected, deadline)
+        try:
+            await self.io.run(attempt.admit)
+        except BaseException:
+            # No child grant was sent: this permit cannot have started HTTP.
+            if attempt.permit is not None:
+                self._closed(attempt)
+            raise
         return attempt
 
     async def finish_http(self, attempt, receipt):
@@ -87,7 +139,11 @@ class SearchEffects:
         if type(used) is not int or not 0 <= used <= self.projection['max_transfer_bytes']:
             self.unknown_http(attempt)
             raise DataflowError('UNKNOWN_EFFECT', 'Search HTTP has no bounded actual byte receipt')
-        await self.io.run(attempt.phase, 'finish', attempt=1, used_bytes=used)
+        try:
+            await self.io.run(attempt.phase, 'finish', attempt=1, used_bytes=used)
+        finally:
+            if attempt.permit is not None:
+                self._closed(attempt)
 
     def unknown_http(self, attempt):
         # Physical termination proves exit, not how many bytes the HTTP used.
@@ -95,6 +151,13 @@ class SearchEffects:
         exchange = _CURRENT_EXCHANGE.get()
         if exchange is not None:
             exchange['unknown'] = True
+        if attempt.permit is not None:
+            self._closed(attempt)
+
+    def _closed(self, attempt):
+        if attempt.permit is not None:
+            self.route.control.local_closed(attempt.permit)
+            attempt.permit = None
 
     async def apply(self, actor, row):
         actor.validate_row(row)
@@ -114,7 +177,11 @@ class SearchEffects:
             _CURRENT_EXCHANGE.reset(token)
 
     async def close(self):
-        await self.io.aclose()
+        try:
+            if self.route is not None:
+                await self.route.control.detach()
+        finally:
+            await self.io.aclose()
 
 
 class SearchRuntime:

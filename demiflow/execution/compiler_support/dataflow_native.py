@@ -51,6 +51,7 @@ class NativeVariant:
     """A recognised service declaration and the configuration keys it adds, in order."""
     name: str
     configuration: Mapping[str, Any]
+    state: str | None = None
 
 
 def model_variant(declaration) -> str | None:
@@ -106,15 +107,17 @@ def native_variant(operation, declaration, *, bounds=None) -> NativeVariant | No
         return NativeVariant('resource_material_output', configuration)
     if declaration is None:
         return None
-    name, configuration = None, {}
+    name, configuration, state = None, {}, None
     from demiflow.execution.operator_bindings.dataflow_search import NativeSearchCall
     if declaration.target is NativeSearchCall:
         from demiflow.execution.operator_bindings.dataflow_search import budget_projection
+        from demiflow.execution.operator_bindings.search_state import semantic_state
         name = 'resource_effect'
+        state = semantic_state(declaration.constructor_args[0])
         configuration['resource_budget'] = budget_projection(declaration.constructor_args[0], bounds)
         if declaration.constructor_args[0].request_policy_ref is not None:
             configuration['request_policy_ref'] = declaration.constructor_args[0].request_policy_ref
-    return NativeVariant(name, configuration) if name is not None else None
+    return NativeVariant(name, configuration, state) if name is not None else None
 
 
 def datasource_kind(datasource) -> str:

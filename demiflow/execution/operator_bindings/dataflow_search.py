@@ -6,13 +6,6 @@ from demiflow.execution.contracts.recovery_contract import identity
 def budget_projection(actor, bounds):
     """Passive declaration of each actual HTTP hop, without material staging."""
     from demiflow.collect.search_contract import search_facts
-    from demiflow.execution.compiler_support.operator_policy import function_residency_kind
-    if actor.when is not None and function_residency_kind(actor.when) != 'none':
-        raise DataflowError('UNSUPPORTED_CAPABILITY',
-                            'Search predicate requires its original semantic state adapter')
-    if actor.request_policy_ref is not None:
-        raise DataflowError('UNSUPPORTED_CAPABILITY',
-                            'Search request policy requires authenticated child HTTP senders')
     search_facts(actor)
     config = actor.session.search_config
     return {'declaration_digest': identity(['ordinary-search-http-v1', actor.recovery_identity()]),
@@ -31,12 +24,26 @@ class NativeSearchCall:
         self.runtime = self.services = self.create_task = None
 
     def bind(self, services, occurrence, projection, *, request_policy_ref):
-        if request_policy_ref is not None:
-            raise DataflowError('UNSUPPORTED_CAPABILITY',
-                                'Search request policy requires authenticated child HTTP senders')
-        if self.services is not None or dict(projection) != budget_projection(self.actor, services.bounds):
+        if (self.services is not None or request_policy_ref != self.actor.request_policy_ref
+                or dict(projection) != budget_projection(self.actor, services.bounds)):
             raise DataflowError('FENCED', 'Search adapter differs from its sealed resource capability')
         self.services, self.occurrence, self.projection = services, occurrence, dict(projection)
+
+    def bind_state(self, binding):
+        from .search_state import SearchPredicateState
+        self.predicate_state = SearchPredicateState(self.actor.when, binding,
+                                                    maximum=self.services.bounds.max_state_bytes)
+
+    async def snapshot_state(self):
+        return await self.predicate_state.snapshot()
+
+    async def restore_state(self, image):
+        await self.predicate_state.restore(image)
+
+    def metrics(self):
+        value = self.actor.session.snapshot_metrics().get('native_search', {})
+        return {'search.' + name: value.get(name, 0) for name in (
+            'search_requests', 'source_attempts', 'http_requests', 'reused', 'worker_starts')}
 
     def bind_tasks(self, create_task):
         if self.create_task is not None:
@@ -47,7 +54,13 @@ class NativeSearchCall:
         from .dataflow_search_runtime import SearchEffects, SearchRuntime
         if self.services is None or self.create_task is None:
             raise DataflowError('FENCED', 'Search lacks its ordinary worker binding')
-        effects = SearchEffects(self.services, self.occurrence, self.projection)
+        effects = SearchEffects(self.services, self.occurrence, self.projection,
+                                request_policy_ref=self.actor.request_policy_ref)
+        try:
+            await effects.start()
+        except BaseException:
+            await effects.close()
+            raise
         self.runtime = SearchRuntime(self.actor, effects, maximum=1, create_task=self.create_task)
         await self.runtime.start()
 

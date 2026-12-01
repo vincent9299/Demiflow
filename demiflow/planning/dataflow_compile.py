@@ -376,6 +376,8 @@ def compile_kernel_spec(
         configuration.update(variant.configuration)
         if variant.name in _VARIANT_TRAITS:
             state, effect, role, mergeable = _VARIANT_TRAITS[variant.name]
+        if variant.state is not None:
+            state = variant.state
     stream_options = getattr(operation, 'stream_options', None)
     if stream_options is not None:
         configuration.update(streaming_map=True, concurrency=stream_options.concurrency,

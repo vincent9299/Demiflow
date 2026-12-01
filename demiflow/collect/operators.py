@@ -76,8 +76,17 @@ class SearchWeb(WebOperatorLifecycle):
             if (type(value) is not dict or type(value.get('query')) is not str
                     or not 1 <= len(value['query']) <= 4096):
                 raise RecoveryContractError('Search requires bounded query records')
-        if self.when is not None and not self.when(row):
-            return row
+        if self.when is not None:
+            import inspect
+            selected = self.when(row)
+            if inspect.isawaitable(selected):
+                if inspect.iscoroutine(selected):
+                    selected.close()
+                raise TypeError('Search when must return a boolean synchronously')
+            if type(selected) is not bool:
+                raise TypeError('Search when must return a boolean synchronously')
+            if not selected:
+                return row
         results = await bounded(values, self._search, self.query_concurrency, return_exceptions=True)
         for result in results:
             if isinstance(result, BaseException):

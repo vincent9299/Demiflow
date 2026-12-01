@@ -333,7 +333,11 @@ def main():
     config = receive()
     loaded, errors = bootstrap(config)
     initialized = set()
-    send({'event': 'ready'})
+    ready = {'event': 'ready'}
+    if config.get('execution_session') is not None:
+        import os
+        ready.update(session=config['execution_session'], pid=os.getpid())
+    send(ready)
     while True:
         message = receive()
         if message['op'] == 'search':

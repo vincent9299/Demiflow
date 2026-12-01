@@ -1944,6 +1944,11 @@ class OperatorKernel:
                 worker_model_observations(self, final=True)
             except BaseException as exc:
                 errors.append(exc)
+        from demiflow.execution.operator_bindings.work import worker_operator_metrics
+        try:
+            worker_operator_metrics(self, final=True)
+        except BaseException as exc:
+            errors.append(exc)
         self._instances.clear()
         self._instance = None
         if self._recovery_rows is not None:
