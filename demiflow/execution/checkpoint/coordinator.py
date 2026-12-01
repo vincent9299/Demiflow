@@ -1100,9 +1100,21 @@ class DataflowCheckpointCoordinator:
             # The existing whole-partition combiner operates on cumulative
             # manifests. A retired worker still owns its original part.
             sink_contributions = contributions if use_cumulative else fresh
+            publication_work = self._publication_work(request, sink_contributions)
+            graph = self._boundary_graph()
+            declared = {node.occurrence_id: node.kernel.configuration.get('sink_id', node.kernel.kind)
+                        for node in graph.nodes if node.kind == 'terminal'}
+            stage_sinks = {stage.stage_id: {declared[occ] for occ in stage.occurrences if occ in declared}
+                           for stage in self._physical.stages}
+            for contribution in sink_contributions:
+                work = publication_work[contribution.work_id]
+                if set(contribution.sinks) != stage_sinks[work.stage_id]:
+                    raise DataflowError('FENCED', 'Output contribution omits or adds a sealed terminal, including empty output')
             for sink_id, sink in sinks.items():
-                members = tuple(c for c in sink_contributions if sink_id in c.sinks)
-                expected_work = self._publication_work(request, members)
+                members = tuple(c for c in sink_contributions
+                    if sink_id in stage_sinks[publication_work[c.work_id].stage_id])
+                expected_work = {key: work for key, work in publication_work.items()
+                                 if sink_id in stage_sinks[work.stage_id]}
                 refs = tuple(c.sinks[sink_id] for c in members)
                 prefix = None if self._last_image is None else self._last_image.confirmed_sinks.get(sink_id)
                 manifest = combine_prepared_sinks(refs, sink_id=sink_id, store=publication_store,
@@ -1205,11 +1217,28 @@ class DataflowCheckpointCoordinator:
             if work.work_id in result and result[work.work_id] != work:
                 raise DataflowError('FENCED', 'Output repeats a conflicting original work')
             result[work.work_id] = work
-        return dict(sorted(result.items(), key=lambda pair: (
-            '' if pair[1].chunk is None else pair[1].chunk.domain_id,
-            -1 if pair[1].chunk is None else pair[1].chunk.split_ordinal,
-            -1 if pair[1].chunk is None else pair[1].chunk.chunk_ordinal,
-            pair[1].stage_id, pair[1].partition_id)))
+        stages = {stage.stage_id: index for index, stage in enumerate(self._physical.stages)}
+        partitions = {(stage.stage_id, partition): index for stage in self._physical.stages
+                      for index, partition in enumerate(stage.partitions)}
+        occurrences = {occ: index for index, occ in enumerate(
+            occ for stage in self._physical.stages for occ in stage.occurrences)}
+        domains = {key: min(occurrences[occ] for occ in policy.occurrences)
+                   for key, policy in self._physical.chunk_policies.items()}
+        def ordinal(pair):
+            work = pair[1]
+            if (work.stage_id, work.partition_id) not in partitions:
+                raise DataflowError('FENCED', 'Output work is outside the sealed partition order')
+            stage = self._physical.stages[stages[work.stage_id]]
+            if work.chunk is None:
+                return (occurrences[stage.occurrences[0]], -1, -1,
+                        stages[work.stage_id], partitions[work.stage_id, work.partition_id])
+            policy = self._physical.chunk_policies.get(work.chunk.domain_id)
+            if (policy is None or work.chunk.split_ordinal >= len(policy.source_split_ids)
+                    or policy.source_split_ids[work.chunk.split_ordinal] != work.chunk.start_cursor.split_id):
+                raise DataflowError('FENCED', 'Output chunk is outside the sealed source split order')
+            return (domains[work.chunk.domain_id], work.chunk.split_ordinal, work.chunk.chunk_ordinal,
+                    stages[work.stage_id], partitions[work.stage_id, work.partition_id])
+        return dict(sorted(result.items(), key=ordinal))
 
     def _adopt_recovery_generation(self, image, expected_previous):
         try:
