@@ -800,7 +800,13 @@ class OperatorKernel:
                                    if self._spec.configuration.get('control_declaration_id') is not None else None)
                 if self._spec.configuration.get('control_declaration_id') is not None and execution_slots is None:
                     raise _err('INVALID_CONTRACT', 'Controlled callback has no original execution-slot owner')
-                if self._concurrency > 1 or execution_slots is not None:
+                from demiflow.execution.operator_bindings.checkpoint import pending_image_capability
+                pending = pending_image_capability(self._spec)
+                # A single live call still needs the original bounded queue
+                # when its sealed adapter permits fixing pending input. Calling
+                # it directly would block the business thread that captures it.
+                if (self._concurrency > 1 or execution_slots is not None
+                        or pending is not None and pending['snapshot_pending']):
                     from demiflow.execution.kernels.concurrent_calls import ConcurrentCalls
                     byte_limit = None
                     minimum = self._spec.configuration.get('codec_min_bytes')
@@ -815,13 +821,12 @@ class OperatorKernel:
                         # one call in its minimum; earlier plans kept one per slot.
                         grant = self._spec.profile.requests['memory_bytes']
                         byte_limit = credit + (reserve or 0) + grant - minimum
-                    from demiflow.execution.operator_bindings.checkpoint import pending_image_capability
                     self._calls = ConcurrentCalls(self._concurrency, check_stop=self._services.check_stop,
                                                   byte_limit=byte_limit, output_reserve=reserve or 0,
                                                   execution_slots=execution_slots,
                                                   occurrence_id=self._occurrence,
                                                   ordered=self._spec.configuration.get('ordered_output', False),
-                                                  snapshot_pending=bool((pending_image_capability(self._spec) or {}).get('snapshot_pending')))
+                                                  snapshot_pending=bool((pending or {}).get('snapshot_pending')))
             from demiflow.execution.contracts.dataflow_kinds import NATIVE_BATCH_KINDS as KINDS
             from demiflow.execution.kernels.batch_membership import NativeBatchMembership
             if self._spec.kind in KINDS or self._fixed_write_batch:
