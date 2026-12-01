@@ -35,6 +35,7 @@ DECLARATION = 'planning/dataflow_declaration.py'
 PREFLIGHT = ('validate_native_operation', 'make_native_operation')
 NATIVE_DECLARATION = 'execution/operator_bindings/dataflow_model_factory.py'
 PLAN_FACTS = 'execution/seal/plan_facts.py'
+OPERATOR_FACTS = 'execution/operator_bindings/passive_facts.py'
 LEGACY_TRAITS = 'planning/traits.py'
 # Files on the call chain of capture_graph(): the compile stage proper.
 COMPILE_STAGE = (COMPILER, 'planning/dataflow_shared.py', 'planning/dataflow_graph_adapter.py',
@@ -325,6 +326,8 @@ def class_dispatch():
             NATIVE_DECLARATION, {'native_model_declaration'}, follow_predicates=True),
         'execution.plan_facts': _classes_tested(
             PLAN_FACTS, {'operation_facts', 'operation_capability'}, follow_predicates=True),
+        'execution.operator_bindings.passive_facts': _classes_tested(
+            OPERATOR_FACTS, {'_operation_facts', '_operation_capability'}, follow_predicates=True),
         'planning.compiler': _classes_tested(COMPILER),
         'planning.legacy_traits': _classes_tested(LEGACY_TRAITS),
     }

@@ -45,12 +45,13 @@ def test_prompt_dispatch_is_derived_from_each_use_of_the_domain_predicate(monkey
     original_source = inventory.source
     def without_prompt_check(relative):
         text = original_source(relative)
-        if relative in (inventory.NATIVE_DECLARATION, inventory.PLAN_FACTS):
+        if relative in (inventory.NATIVE_DECLARATION, inventory.OPERATOR_FACTS):
             return text.replace('is_native_prompt_actor(', 'unrelated_check(')
         return text
 
-    owners = ('execution.native_model_declaration', 'execution.plan_facts')
+    owners = ('execution.native_model_declaration', 'execution.operator_bindings.passive_facts')
     before = inventory.class_dispatch()
+    assert before['execution.plan_facts'] == set(), '06 delegates operator facts to their 10 owner'
     assert all('PromptActor' in before[owner] for owner in owners)
     monkeypatch.setattr(inventory, 'source', without_prompt_check)
     after = inventory.class_dispatch()

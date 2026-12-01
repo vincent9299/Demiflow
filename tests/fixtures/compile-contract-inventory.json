@@ -15,7 +15,7 @@
    "VectorSearch",
    "VectorSearchOp"
   ],
-  "execution.plan_facts": [
+  "execution.operator_bindings.passive_facts": [
    "AgentMapOp",
    "BoundMapOp",
    "Count",
@@ -35,6 +35,7 @@
    "SearchWebOp",
    "VectorSearchOp"
   ],
+  "execution.plan_facts": [],
   "planning.compiler": [
    "AggregateOp",
    "BoundMapOp",
