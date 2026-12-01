@@ -73,6 +73,7 @@ class SnapshotHandle:
     completion_refs: dict = field(default_factory=dict, compare=False)
     completion_lock: object = field(default_factory=threading.Lock, compare=False)
     saved: dict = field(default_factory=dict, compare=False)  # Single saver-owned persistence progress.
+    growth_holds: dict = field(default_factory=dict, compare=False)
 
     @property
     def work_binding(self):
@@ -97,7 +98,8 @@ class SnapshotHandle:
             if charge > self.services.bounds.max_control_bytes:
                 raise DataflowError('CAPACITY_PENDING', 'Completed frontier metadata exceeds its original bound')
             if self.workspace is not None:
-                self.workspace.hold_capture(self.command.capture_id, self.retained_bytes + charge)
+                self.workspace.hold_capture(self.command.capture_id,
+                    self.retained_bytes + charge + sum(self.growth_holds.values()))
             self.completion_refs[ref] = False
         return True
 
@@ -105,7 +107,34 @@ class SnapshotHandle:
     def retained_control_bytes(self):
         from demiflow.execution.contracts.record_codec import metadata_bytes
         with self.completion_lock:
-            return metadata_bytes(tuple(self.completion_refs)) if self.completion_refs else 0
+            return ((metadata_bytes(tuple(self.completion_refs)) if self.completion_refs else 0)
+                    + sum(self.growth_holds.values()))
+
+    def admit_gap_metadata(self, key, size):
+        """Retain a bounded high-water claim until this actual handle exits.
+
+        This only claims bytes in the original physical allocation; it never
+        enlarges its grant or assumes that an outstanding business call exited.
+        Failure leaves the old claim and all original body owners intact.
+        """
+        from demiflow.execution.contracts.record_codec import metadata_bytes
+        with self.completion_lock:
+            charge = max(size, self.growth_holds.get(key, 0))
+            total = (self.retained_bytes + sum(self.growth_holds.values())
+                     - self.growth_holds.get(key, 0) + charge
+                     + (metadata_bytes(tuple(self.completion_refs)) if self.completion_refs else 0))
+            if self.workspace is not None:
+                try:
+                    self.workspace.hold_capture(self.command.capture_id, total)
+                except DataflowError as error:
+                    if error.code != 'CAPACITY_PENDING':
+                        raise
+                    # This envelope cannot be retried by dropping its real
+                    # delivery owner. Fail the candidate within its existing
+                    # resource boundary, preserving the last acknowledged cut.
+                    raise DataflowError('BUDGET_EXCEEDED',
+                        'Late checkpoint metadata cannot fit its original allocation') from error
+            self.growth_holds[key] = charge
 
     def check_deadline(self):
         if time.monotonic() >= self.deadline:
@@ -387,6 +416,8 @@ def _capture_snapshot(runner, command, *, deadline, captures):
         finite_gaps=tuple(_freeze(value) for value in finite_gaps), graph=e._graph,
         chunk_input=chunk_input, chunk_output=chunk_output, chunk_retained=chunk_retained, chunk_progress=_freeze(chunk_progress))
     from functools import partial
+    for index, gap in enumerate(gaps):
+        gap.bind_capture_admission(partial(handle.admit_gap_metadata, index))
     object.__setattr__(captured_services, 'check_stop', partial(_check_deadline, deadline))
     return handle
 

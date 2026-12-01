@@ -1197,6 +1197,11 @@ class DataflowWorkerExecutor:
             self._emit_checkpoint_released(member.command, member.work)
 
     def _pump_checkpoint(self):
+        with self._control_lock:
+            accepted = self._checkpoint_command
+            if accepted is not None and not self._checkpoint_saved and time.monotonic() >= accepted[1]:
+                raise _dataflow_error('DEADLINE_EXCEEDED',
+                    'Original checkpoint capture or save has not left its bounded resource wait')
         saver = self._checkpoint_saver
         if saver is None:
             return
@@ -1242,6 +1247,9 @@ class DataflowWorkerExecutor:
             while True:
                 slots = self._execution_slots
                 due = slots.next_wakeup() if slots is not None else None
+                accepted = self._checkpoint_command
+                if accepted is not None and not self._checkpoint_saved:
+                    due = accepted[1] if due is None else min(due, accepted[1])
                 with self._work_condition:
                     self._work_condition.wait_for(
                         lambda: (self._pending_work_command is not None and not self._cancel_event.is_set()
