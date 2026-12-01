@@ -1,7 +1,6 @@
 """Data-only worker failures; a fixed exception vocabulary, never remote imports."""
 import asyncio
 import builtins
-import traceback
 import re
 import sqlite3
 from collections.abc import Mapping
@@ -138,6 +137,64 @@ def _engine_code(value):
     return type(value) is str and value in DATAFLOW_ERROR_CODES and value != 'INTERNAL_PROTOCOL'
 
 
+def _frame_traceback(exc, *, maximum):
+    """Format a finite suffix of frame identities, without source or locals.
+
+    Walking existing traceback links creates no recursive traceback document.
+    Only 32 borrowed frames and bounded filename/function fragments coexist;
+    formatting never calls linecache, exception repr or user __str__ hooks.
+    """
+    from collections import deque
+    frames = deque(maxlen=32)
+    current = BaseException.__traceback__.__get__(exc)
+    while current is not None:
+        frames.append(current)
+        current = current.tb_next
+    parts = []
+    remaining = maximum
+    # Keep the original type readable even if its remote class is represented
+    # by the existing nearest builtin base contract.
+    name = type(exc).__module__[:128] + '.' + type(exc).__qualname__[:256]
+    tail = name[-remaining:]
+    remaining -= len(tail)
+    for item in reversed(frames):
+        code = item.tb_frame.f_code
+        line = ('  File "' + code.co_filename[-256:] + '", line ' + str(item.tb_lineno)
+                + ', in ' + code.co_name[:128] + '\n')
+        if remaining <= 0:
+            break
+        line = line[-remaining:]
+        parts.append(line)
+        remaining -= len(line)
+    return ''.join(reversed(parts)) + tail
+
+
+def failure_memory_bound(exc):
+    """Pure coexistence bound for this exception's existing data-only shape.
+
+    No message formatting, source access or exception methods execute here.
+    The original 32-node/four-depth vocabulary bounds every projected field;
+    only actual group membership changes the required workspace.
+    """
+    remaining = 32
+
+    def visit(error, depth):
+        nonlocal remaining
+        remaining -= 1
+        extra = 18432 if type(error) in _OS_ERRORS else 4120
+        trace = 8000 if not depth else 2048
+        size = 3 * (4096 + 4 * (trace + 2048 + 512 + extra))
+        if isinstance(error, BaseExceptionGroup) and depth < 4 and remaining:
+            children = BaseExceptionGroup.exceptions.__get__(error)
+            for index in range(min(16, len(children))):
+                if not remaining:
+                    break
+                size += visit(children[index], depth + 1)
+        return size
+
+    return visit(exc, 0)
+
+
 def failure_payload(exc, *, builtin_base=False, _depth=0, _budget=None):
     """The bounded, data-only description of a failure.
 
@@ -157,7 +214,7 @@ def failure_payload(exc, *, builtin_base=False, _depth=0, _budget=None):
     message = (exc._message if isinstance(exc, DataflowError) else str(exc)) or type(exc).__name__
     payload = {'code': getattr(exc, 'code', 'INTERNAL_PROTOCOL'),
             'error_type': name if name in _KNOWN or name in {_RECOVERY_TYPE, _UNRESOLVED_TYPE, _BUDGET_TYPE} else None,
-            'message': message[:2048], 'traceback': traceback.format_exc()[-8000:]}
+            'message': message[:2048], 'traceback': _frame_traceback(exc, maximum=8000 if not _depth else 2048)}
     if type(exc) in _OS_ERRORS:
         fields = _os_error_payload(exc)
         if fields is not None:
