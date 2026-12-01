@@ -378,8 +378,20 @@ def advance(ex, domain_id):
     state['finished'] = (state['source_closed'] and state['next_delivery'][0] == len(
         ex._physical.chunk_policies[domain_id].source_split_ids)
         and not state['ready'] and not state['active'] and not state['completed'])
-    # Retained output remains in W until C5 confirms the same prefix and the
-    # original body/scoped-material owners actually release its responsibility.
+    # A full original W cannot wait for a row/timer trigger larger than W.
+    # Request only genuinely new consumed progress; an ACKed prefix waiting
+    # for its last physical holder must not start another capture/release loop.
+    policy = ex._physical.chunk_policies[domain_id]
+    latest = None if ex._restore_image is None else ex._restore_image.chunk_frontiers.get(domain_id)
+    confirmed = (0, 0) if latest is None else (latest.next_split_ordinal, latest.next_chunk_ordinal)
+    # Let already-admitted work finish while it can still free its execution
+    # slot. Pressure means the entire W is now consumed but awaiting this ACK,
+    # not merely that a producer has filled W ahead of its live consumers.
+    if (len(state['retained']) >= policy.max_pending_chunks
+            and not any(state[role] for role in ('ready', 'active', 'completed'))
+            and state['next_delivery'] > confirmed):
+        ex.request_checkpoint()
+    # Retained output remains in W until the original ACK and actual body exit.
 
 
 def _retire_confirmed_memory(ex, domain_id):
