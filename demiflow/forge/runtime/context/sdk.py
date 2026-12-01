@@ -34,7 +34,7 @@ SDK_ROOT = Path(__file__).resolve().parents[3]
 DATASET = 'demiflow.data:Dataset.'
 ESSENTIAL = ('demiflow.data:read_lance', 'demiflow.data:from_items', 'demiflow.data:range', *(
     DATASET + method for method in (
-        'map', 'map_async', 'filter', 'select_columns', 'join', 'union',
+        'map', 'map_batches', 'filter', 'select_columns', 'join', 'union',
         'map_prompt', 'map_agent',
         'materialize', 'take', 'take_all', 'iter_rows', 'iter_batches', 'count', 'write', 'run', 'schema',
     )

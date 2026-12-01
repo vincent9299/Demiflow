@@ -152,3 +152,5 @@ def test_training_contract_docstrings_and_api_source_excerpt():
     # Bulk essential SDK listing stays compact without source excerpts.
     essential_rows = select_apis(reference, api=None)
     assert all('source_excerpt' not in row for row in essential_rows)
+    assert any(row['id'] == 'demiflow.data:Dataset.map_batches' for row in essential_rows)
+    assert all(row['id'] != 'demiflow.data:Dataset.map_async' for row in essential_rows)
