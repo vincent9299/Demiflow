@@ -97,7 +97,7 @@ def test_parked_original_cohort_uses_bounded_whole_cut_and_cold_resume(tmp_path,
         return data.range(8).select_columns(['id']).map(slow_identity, concurrency=1, node_concurrency=1)
     def initialized(runner, *args, **kwargs):
         initialize(runner, *args, **kwargs)
-        assert runner.e.assignment.schema == 'demiflow.dataflow_assignment.v7'
+        assert runner.e.assignment.schema == 'demiflow.dataflow_assignment.v8'
         assert runner.e.assignment.capture_cohort == ()
         assert runner._checkpoint_window is None
         assert not runner._checkpoint_exact

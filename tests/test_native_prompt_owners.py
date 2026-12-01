@@ -44,7 +44,7 @@ def test_stateful_model_predicate_resumes_from_its_snapshot(tmp_path, fixture_ht
               'max_row_bytes': 65536, 'max_batch_bytes': 262144}
 
     def graph():
-        return data.from_items([{'instruction': str(i)} for i in range(6)]).map_prompt_async(
+        return data.from_items([{'instruction': str(i)} for i in range(6)]).map_prompt(
             'answer', config=config, inputs=['instruction'], output='answer', when=FirstThree(),
             max_requests=6, concurrency=1, options={'trust_env': False, 'max_request_bytes': 8192,
                                                     'max_response_bytes': 8192, 'max_event_bytes': 8192})
@@ -105,7 +105,7 @@ def test_native_pending_input_precedes_mutating_predicate(tmp_path, fixture_http
     monkeypatch.setenv('NATIVE_MUTATING_DELAY', '1')
     config = parse_prompt_pack(json.dumps(json_definition(fixture_http['base'])))
     def graph():
-        return data.from_items([{'id': i, 'instruction': str(i)} for i in range(12)]).map_prompt_async(
+        return data.from_items([{'id': i, 'instruction': str(i)} for i in range(12)]).map_prompt(
             'answer', config=config, inputs=['instruction'], output='answer', when=mutate_input,
             max_requests=12, concurrency=2, options={'trust_env': False, 'max_request_bytes': 8192,
                                                     'max_response_bytes': 8192, 'max_event_bytes': 8192})
