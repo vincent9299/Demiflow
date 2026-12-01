@@ -79,6 +79,16 @@ class DriverControlResidency:
         del self._events[id(event)]
         return hold
 
+    def reserve_retained(self, value, *, copies=1):
+        """Before creating new dispatch/restore maps, keep their actual shape."""
+        size = copies * owned_control_memory(value, maximum=self.budget.capacity_bytes)
+        if not self._retained.grow(size):
+            raise DataflowError('BUDGET_EXCEEDED', 'Driver metadata cannot fit its original control owner')
+
+    def retained_port(self):
+        from demiflow.execution.journal.control_decode import ControlDecode
+        return ControlDecode(self._retained)
+
     def event_port(self, event):
         """Current original input pays additional control-artifact materialization."""
         from demiflow.execution.journal.control_decode import ControlDecode

@@ -968,14 +968,15 @@ class LocalHostEndpoint(_EndpointBase):
                     self._finish_control_frame(message)
             if response is not None:
                 self._accept_final_observations(response)
-                self._finish_control_frame(response)
                 if "error" in response:
                     from demiflow.execution.contracts.dataflow_failures import restore_failure
                     raise restore_failure(response["error"])
                 if kind in ("Drain", "Quiesce", "Cancel"):
                     self._record_transport_close(response['receipt'])
                     self._cleanup_completed = True
-                return response["receipt"]
+                receipt = response['receipt']
+                self._finish_control_frame(response)
+                return receipt
             if not messages:
                 self._wait_for_process_control(remaining)
 

@@ -284,14 +284,15 @@ class RayHostEndpoint(_EndpointBase):
             for event in self._pull_ready(limit=self._services.bounds.max_pending_events - len(self._events)):
                 self._early_event(event)
         self._accept_final_observations(result)
-        self._finish_control_frame(result)
         if "error" in result:
             from demiflow.execution.contracts.dataflow_failures import restore_failure
             raise restore_failure(result["error"])
         if kind in ("Drain", "Quiesce", "Cancel"):
             self._record_transport_close(result.get('receipt'))
             self._cleanup_completed = True
-        return result.get("receipt")
+        receipt = result.get('receipt')
+        self._finish_control_frame(result)
+        return receipt
 
     def poll(self, *, max_events: int, deadline_ms: int):
         if self._pending_work_send is not None:

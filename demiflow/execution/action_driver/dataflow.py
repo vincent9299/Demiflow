@@ -570,6 +570,11 @@ class DataflowExecution:
 
         endpoint = self._endpoints[lease.allocation_id]
         journal = self._services.journal_service
+        residency = getattr(self, '_control_residency', None)
+        if residency is not None:
+            # Same immutable work references enter three original driver maps.
+            # Reserve before their dictionaries/identity tuples are constructed.
+            residency.reserve_retained((work, lease.allocation_id, lease.boot_id, 2**63 - 1), copies=3)
         if work.work_id not in self._work_restore_refs:
             contribution = self._recovery_contribution(stage, work.partition_id)
             restore_ref = None
@@ -2077,10 +2082,14 @@ class DataflowExecution:
             remaining -= ref.size_bytes
             if remaining < 0:
                 raise DataflowError('BUDGET_EXCEEDED', 'Completed work recovery exceeds the control envelope')
-            completed = decode_wire(b''.join(self._store.read(ref,
+            residency = getattr(self, '_control_residency', None)
+            port = residency.retained_port() if residency is not None else None
+            if port is not None:
+                port.reserve_raw(ref.size_bytes)
+            completed = (decode_wire if port is None else port.decode_wire)(b''.join(self._store.read(ref,
                 max_bytes=self._bounds.max_control_bytes)), type_name='WorkCompletion', bounds=self._bounds)
             channels = read_completion_frontiers(completed, physical=self._physical,
-                                                  store=self._store, bounds=self._bounds)
+                store=self._store, bounds=self._bounds, frame_call=None if port is None else port.frame_call)
             if image.completed_work.get(completed.work_id) != ref:
                 raise DataflowError('FENCED', 'Completed frontier differs from its original acknowledged work')
             self._completed_frontier_coordinates[completed.work_id] = (
@@ -2158,8 +2167,7 @@ class DataflowExecution:
                 if (self._cut is not None and work.work_id in (self._cut.work_specs or {})
                         and prior['completion'].participant_id not in self._contributions
                         and not self._capture_owns(work.work_id)):
-                    contribution = self._checkpoint.contribute_completion(self._cut.cut_id, ref)
-                    self._contributions[contribution.participant_id] = contribution
+                    self._adopt_completion_contribution(ref)
                 self._send_completion_accepted(work.work_id)
             return
         if (len(self._pending_completions) >= self._bounds.max_partitions
@@ -2202,9 +2210,19 @@ class DataflowExecution:
         self._idle.add(event.allocation_id)
         if (self._cut is not None and work.work_id in (self._cut.work_specs or {})
                 and value.participant_id not in self._contributions and not self._capture_owns(work.work_id)):
-            contribution = self._checkpoint.contribute_completion(self._cut.cut_id, ref)
-            self._contributions[contribution.participant_id] = contribution
+            self._adopt_completion_contribution(ref)
         self._send_completion_accepted(work.work_id)
+
+    def _adopt_completion_contribution(self, ref):
+        # 13 already owns this immutable DTO in its original pending cut. The
+        # driver creates its own index only after admitting that additional
+        # retained view; a small release event does not pay for an entire cut.
+        contribution = self._checkpoint.contribute_completion(self._cut.cut_id, ref)
+        if self._contributions.get(contribution.participant_id) != contribution:
+            residency = getattr(self, '_control_residency', None)
+            if residency is not None:
+                residency.reserve_retained((contribution.participant_id, contribution))
+            self._contributions[contribution.participant_id] = contribution
 
     def _send_completion_accepted(self, work_id):
         capture = self._capture_round
@@ -2477,8 +2495,7 @@ class DataflowExecution:
             for work_id, owner in owners.items():
                 completed = self._pending_completions.get(work_id)
                 if completed is not None:
-                    contribution = self._checkpoint.contribute_completion(self._cut.cut_id, completed['ref'])
-                    self._contributions[contribution.participant_id] = contribution
+                    self._adopt_completion_contribution(completed['ref'])
                 else:
                     self._endpoints[owner[0]].request_cut(self._cut)
         if self._cut is not None and set(self._cut.participants) <= self._contributions.keys():

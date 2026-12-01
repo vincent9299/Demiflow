@@ -53,6 +53,7 @@ class _ThreadUnit:
                     future, name, args = item
                     if not future.set_running_or_notify_cancel():
                         continue
+                    result = None
                     try:
                         result = getattr(self.host, name)(*args)
                     except BaseException as exc:
@@ -64,6 +65,10 @@ class _ThreadUnit:
                                 and "error" in result):
                             self.cleanup_error = RuntimeError(str(result["error"]))
                         future.set_result(result)
+                    finally:
+                        # Waiting for the next command is not a consumer of
+                        # the previous command, result, or completed Future.
+                        del item, future, name, args, result
         except BaseException as exc:
             self.cleanup_error = exc
             if not self.ready.done():
@@ -249,7 +254,6 @@ class ThreadHostEndpoint(_EndpointBase):
         if self._frame_admission is not None:
             self._frame_admission.admit_owned_reply(result)
         self._accept_final_observations(result)
-        self._finish_control_frame(result)
         if 'error' in result:
             if cleanup:
                 self._cleanup_future = None
@@ -258,7 +262,10 @@ class ThreadHostEndpoint(_EndpointBase):
         if kind in ('Drain', 'Quiesce', 'Cancel'):
             self._record_transport_close(result.get('receipt'))
             self._cleanup_completed = True
-        return result.get('receipt')
+            self._cleanup_future = None
+        receipt = result.get('receipt')
+        self._finish_control_frame(result)
+        return receipt
 
     def cancel(self, reason, *, deadline_ms, progress=None):
         import uuid

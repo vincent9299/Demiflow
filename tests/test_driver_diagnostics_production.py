@@ -221,3 +221,88 @@ def test_real_completion_artifact_and_channel_frontiers_keep_original_event_hold
         assert data.range(12).repartition(2).run().committed_output_rows == 12
         assert not any(run._driver_control_budget.usage().values())
     assert 'WorkCompletion' in calls and 'decode_metadata' in calls and 'admit_workspace' in calls
+
+
+def test_original_thread_control_loop_drops_consumed_future_before_next_command(tmp_path, monkeypatch):
+    import gc
+    import weakref
+    from demiflow.execution.hosts.thread import _ThreadUnit
+    from demiflow.execution.hosts import dataflow_worker_host
+    class Payload:
+        pass
+    class Shell:
+        def __init__(self, *args):
+            pass
+        def work(self):
+            return Payload()
+        def close(self):
+            pass
+    monkeypatch.setattr(dataflow_worker_host, 'HostedDataflowWorker', Shell)
+    unit = _ThreadUnit({'boot_id':'boot','dataflow_v3':{'bounds':{'max_pending_events':2}}},
+        spec_hash='0'*64, envelope={'allocation_id':'allocation','spec_hash':'0'*64,
+            'cpu_millis':1000,'memory_bytes':1024,'resource_directory':str(tmp_path)})
+    try:
+        future = unit.submit('work')
+        payload = future.result(timeout=2)
+        previous, value = weakref.ref(future), weakref.ref(payload)
+        del future, payload
+        deadline = time.monotonic()+2
+        while (previous() is not None or value() is not None) and time.monotonic() < deadline:
+            gc.collect()
+            time.sleep(.005)
+        assert previous() is None and value() is None
+        assert unit.thread.is_alive() and unit.commands.empty()
+    finally:
+        assert unit.shutdown(timeout_ms=1000)
+
+
+def test_dispatch_maps_are_admitted_before_original_work_side_effects(tmp_path, monkeypatch):
+    from demiflow.execution.action_driver.control_residency import DriverControlResidency
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.execution.scheduler.placement import DataflowScheduler
+    admitted, dispatched = [], []
+    assign = DataflowScheduler.assign_work
+    def reserve(owner, value, **options):
+        assert not owner.execution._works
+        admitted.append(value[0].work_id)
+        raise DataflowError('BUDGET_EXCEEDED', 'No original work metadata room')
+    def work(scheduler, lease, value, **options):
+        dispatched.append(value.work_id)
+        return assign(scheduler, lease, value, **options)
+    monkeypatch.setattr(DriverControlResidency,'reserve_retained',reserve)
+    monkeypatch.setattr(DataflowScheduler,'assign_work',work)
+    with pytest.raises(DataflowError, match='metadata room'):
+        with RunContext.start(tmp_path/'run', execution=ExecutionConfig(worker_mode='thread')):
+            data.range(3).run()
+    assert len(admitted) == 1 and not dispatched
+
+
+def test_actual_cold_completed_work_metadata_borrows_original_control_owner(tmp_path, monkeypatch):
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
+    from demiflow.execution.action_driver.control_residency import DriverControlResidency
+    stopped, reads = [], []
+    publish = DataflowExecution._finish_publication
+    port = DriverControlResidency.retained_port
+    def interrupt(execution, image):
+        value = publish(execution, image)
+        if image.completed_work and not image.cut.final and not stopped:
+            stopped.append(image.commit_id)
+            raise RuntimeError('after original completed work ACK')
+        return value
+    def record(owner):
+        reads.append(owner.action_id)
+        return port(owner)
+    monkeypatch.setattr(DataflowExecution, '_finish_publication', interrupt)
+    config = ExecutionConfig(workers=4, worker_mode='thread')
+    def pipeline():
+        return data.range(12).repartition(2).run()
+    with pytest.raises(RuntimeError, match='completed work ACK'):
+        with RunContext.start(tmp_path/'run', execution=config,
+                limits={'checkpoint_rows':2,'checkpoint_unconfirmed_rows':4}) as run:
+            ref = run.ref
+            pipeline()
+    monkeypatch.setattr(DriverControlResidency,'retained_port',record)
+    with RunContext.resume(ref, execution=config) as resumed:
+        assert pipeline().committed_output_rows == 12
+        assert not any(resumed._driver_control_budget.usage().values())
+    assert stopped and reads
