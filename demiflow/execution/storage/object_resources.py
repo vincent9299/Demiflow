@@ -185,8 +185,8 @@ def stage_object(run, raw, *, root, resource, store, maximum, synced, admitted=F
     fact = dict(path=object_name(resource, target), bytes=len(raw), sha256=sha)
     # Do not adopt files created by another producer, even if they happen
     # to have the same content name inside this run's directory.
-    with run.journal.execution_guard(run.fence) as db:
-        owned = db.execute('SELECT 1 FROM runtime_artifacts WHERE path=?', (fact['path'],)).fetchone()
+    from demiflow.execution.journal.artifact_facts import artifact_registration
+    with artifact_registration(run.journal, fact['path'], fence=run.fence) as owned:
         if target.exists() and owned is None:
             raise RecoveryContractError('Object path is not owned by this run')
     run.reserve_output('object_bytes', len(raw), reservation_id='object-' + identity(fact),admitted=admitted)

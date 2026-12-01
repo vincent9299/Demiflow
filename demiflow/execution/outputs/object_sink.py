@@ -461,11 +461,11 @@ class ObjectRowsSink(Datasink):
             if path != expected:
                 raise RecoveryContractError('Object reference differs from its original root')
             name = object_name(store.resource, path)
-            with store.run.journal._connection() as db:
-                original = db.execute('SELECT bytes FROM runtime_artifacts WHERE path=?', (name,)).fetchone()
-            if original is None:
-                raise RecoveryContractError('Object reference lacks original artifact ownership')
-            fact = dict(path=name, bytes=original[0], sha256=reference.sha256)
+            from demiflow.execution.journal.artifact_facts import artifact_registration
+            with artifact_registration(store.run.journal, name) as size:
+                if size is None:
+                    raise RecoveryContractError('Object reference lacks original artifact ownership')
+            fact = dict(path=name, bytes=size, sha256=reference.sha256)
             verify_object(fact, root=store.root, resource=store.resource, store=store.store, maximum=store.maximum)
             store._record_object(reference.sha256, fact)
             return True
