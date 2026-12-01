@@ -392,3 +392,38 @@ def accept_completion(ex, event):
     ex._done.add(event.allocation_id)
     ex._idle.add(event.allocation_id)
     ex._send_completion_accepted(work.work_id)
+
+
+def capture_frontiers(ex):
+    """Freeze original domain roles, without claiming material or consumption."""
+    from demiflow.execution.contracts.dataflow import ChunkFrontier
+    result = {}
+    for domain, state in ex._chunk_domains.items():
+        result[domain] = ChunkFrontier('demiflow.chunk_frontier.v1', domain,
+            *state['next_delivery'], tuple(state['source_cursors'].values()),
+            tuple(entry['work'] for _, entry in sorted(state['ready'].items())),
+            {entry['completion'].work_id: entry['completion'] for entry in state['completed'].values()},
+            state['finished'], (), state['head_output_rows'], state['released_position'],
+            {entry['completion'].work_id: entry['completion'] for entry in state['retained'].values()})
+    return result
+
+
+def start_capture(ex):
+    """Use the one original coordinator and per-unit saver for a nonempty cut."""
+    if not ex._checkpoint_requested or ex._stopping:
+        return
+    if any(not item['released'] for key, item in ex._pending_completions.items()
+           if key in ex._phase_work_assignments):
+        return  # Complete-only capture requires the original released birth.
+    if not ex._ensure_checkpoint_capacity():
+        return
+    owners = dict(ex._phase_work_assignments)
+    works = {key: ex._works[key] for key in owners}
+    completed = {key: item['completion'] for key, item in ex._pending_completions.items() if key in owners}
+    if not owners:
+        raise DataflowError('FENCED', 'Chunk capture has no original source or compute ownership')
+    from .checkpoint_capture import CaptureRound
+    ex._capture_round = CaptureRound(ex, works, owners, completed=completed,
+                                    chunk_frontiers=capture_frontiers(ex))
+    ex._cut = ex._capture_round.cut
+    ex._capture_round.advance()

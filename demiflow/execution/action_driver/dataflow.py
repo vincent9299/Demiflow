@@ -2486,6 +2486,10 @@ class DataflowExecution:
             if set(self._cut.participants) <= self._contributions.keys():
                 self._start_publication()
             return
+        if self._chunk_domains:
+            from .chunk_domains import start_capture
+            start_capture(self)
+            return
         if (self._cut is None and self._checkpoint_requested and not self._stopping
                 and self._local_checkpoint_ready() and not phase_drained):
             from .checkpoint_capture import CaptureRound
@@ -2618,6 +2622,9 @@ class DataflowExecution:
                          and contribution.cut_id == self._cut.cut_id
                          and contribution.completion_ref is None)
             for contribution in snapshots:
+                if (self._capture_round is not None and self._capture_round.chunk
+                        and self._capture_round.anchor_by_work[contribution.work_id] != contribution.work_id):
+                    continue  # One physical handle owns all actual bundle members.
                 try:
                     extra = ({'capture_id': self._capture_round.registrations[contribution.work_id].capture_id,
                               'next_prefix': thaw_json(self._checkpoint.confirmed_prefix(image, contribution.work_id))}
@@ -2659,6 +2666,20 @@ class DataflowExecution:
         self._advance_after_publication(image)
 
     def _advance_after_publication(self, image):
+        if self._chunk_domains:
+            if not self._publication_stopping:
+                # Natural finishes that arrived after the fixed capture retain
+                # their original owner until its real saver handle is gone.
+                from .chunk_domains import observe_completion
+                for work_id, item in tuple(self._pending_completions.items()):
+                    if item['released']:
+                        continue
+                    if item['completion'].chunk is not None and not item['domain_advanced']:
+                        observe_completion(self, item)
+                        item['domain_advanced'] = True
+                    self._send_completion_accepted(work_id)
+                self._continue_after_cut()
+            return
         phase_index = self._durable_residency.active_index if self._durable_residency is not None else self._phase_index
         phase_drained = self._phase_drained(self._current_work_endpoints())
         durable = self._durable_residency
@@ -2933,7 +2954,7 @@ class DataflowExecution:
         self._checkpoint_requested = True
         self._clear_checkpoint_wait()
         self._start_checkpoint_deadline()
-        if self._local_checkpoint_ready():
+        if self._chunk_domains or self._local_checkpoint_ready():
             return
         workers = self._current_work_endpoints()
         self._idle = self._completed_allocations(workers)
