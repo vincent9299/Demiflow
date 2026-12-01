@@ -162,19 +162,15 @@ def test_public_fixed_lance_exclusion_needs_no_datafusion(tmp_path, monkeypatch)
 
     from demiflow import data
     from demiflow.execution.contracts.relational_region import KEY_BATCH_ARROW_SUFFIX
-    from demiflow.execution.hosts import datafusion as retired_host
     from demiflow.execution.pipeline.run_context import RunContext
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
     from demiflow.operators import relational
     from runtime_v3_support import assert_tree_binding
 
     assert_tree_binding()
     monkeypatch.setitem(sys.modules, 'datafusion', None)
 
-    def reject_sql(*args, **kwargs):
-        pytest.fail('fixed-key exclusion attempted to use the SQL process')
-
-    monkeypatch.setattr(retired_host, '_start_sql_worker', reject_sql)
+    monkeypatch.setitem(sys.modules, 'demiflow.execution.hosts.datafusion', None)
     membership = relational.key_membership
     probes = []
 
@@ -206,7 +202,7 @@ def test_public_fixed_lance_exclusion_needs_no_datafusion(tmp_path, monkeypatch)
     }) as run, _local_execution(workers=2, partitions=1, worker_mode='thread', memory_bytes=memory):
         dataset = data.read_lance(left, version=1).exclude_keys(data.read_lance(right, version=1), on='k')
         assert list(dataset.iter_rows()) == expected
-        physical = load_sealed_plan(run.directory, 'action-1', version='v3')['physical']
+        physical = load_execution_plan(run.directory, 'action-1')['physical']
 
     assert len(physical.stages) == 1 and physical.stages[0].stage_id.endswith(KEY_BATCH_ARROW_SUFFIX)
     assert probes and all(dtype == pa.int64() for dtype, _ in probes)
