@@ -36,10 +36,10 @@ def test_class_pin_ignores_unrelated_file_content(monkeypatch, tmp_path):
 
 
 def test_changed_result_cache_policy_always_uses_actual_source_and_code():
-    from demiflow.data.result_cache import _state_policy
-    captured = describe(_state_policy)
-    assert captured['source_hash'] == sha256(_source(_state_policy)).hexdigest()
-    assert captured['code'] == identity(code_record(_state_policy.__code__))
+    from demiflow.execution.compiler_support.operator_policy import callback_state_policy
+    captured = describe(callback_state_policy)
+    assert captured['source_hash'] == sha256(_source(callback_state_policy)).hexdigest()
+    assert captured['code'] == identity(code_record(callback_state_policy.__code__))
 
 
 def test_sdk_identity_uses_actual_module_source_and_code():

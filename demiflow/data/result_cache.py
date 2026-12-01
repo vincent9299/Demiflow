@@ -13,6 +13,7 @@ import time
 import uuid
 
 from ..kv import SQLiteKV, encode
+from demiflow.execution.compiler_support.operator_policy import callback_state_owner, callback_state_policy
 from .plan import CallableSpec, normalize_bound_inputs, normalize_outputs, validate_bound_signature
 
 
@@ -67,44 +68,6 @@ def selected(predicate, value):
     return result
 
 
-def _state_owner(value):
-    while isinstance(value, functools.partial):
-        if vars(value):
-            raise TypeError('Cached partial with mutable wrapper attributes needs an explicit adapter')
-        value = value.func
-    return value.__self__ if inspect.ismethod(value) else value
-
-
-def _state_policy(value, *, call_args=(), call_kwargs=None):
-    """Retain function bindings at the existing native function-state boundary."""
-    from demiflow.execution.compiler_support.operator_policy import classify_operator_state
-    from demiflow.execution.compiler_support.operator_policy import function_residency_kind
-    from demiflow.execution.compiler_support.operator_policy import _resident_slots
-    owner = _state_owner(value)
-    if owner is None:
-        return owner, 'none', None
-    policy = classify_operator_state(owner, phase='declaration')
-    if policy.mode == 'unsupported':
-        return owner, policy.mode, policy.reason
-    if policy.mode == 'function':
-        kind = function_residency_kind(value, call_args=call_args, call_kwargs=call_kwargs)
-        if kind == 'nonrecoverable':
-            _, _, reason = _resident_slots(value, call_args=call_args, call_kwargs=call_kwargs)
-            return owner, kind, reason
-        return owner, 'function_slots_v1' if kind == 'adapter' else 'none', None
-    # Actor hooks own the actor, not mutable values bound outside that actor.
-    # Reuse the existing function call-binding admission without serializing an
-    # actor into a new state format. Immutable partial bindings remain usable.
-    partial = value
-    while isinstance(partial, functools.partial):
-        if function_residency_kind(lambda: None, call_args=partial.args,
-                                   call_kwargs=partial.keywords) != 'none':
-            return owner, 'nonrecoverable', 'Cached partial actor has unadapted bound argument state'
-        partial = partial.func
-    if function_residency_kind(lambda: None, call_args=call_args, call_kwargs=call_kwargs) != 'none':
-        return owner, 'nonrecoverable', 'Cached actor hooks do not own mutable call arguments'
-    return owner, policy.mode, policy.reason
-
 
 def cache_state_restriction(fn, when=None, cache_when=None, *, call_args=(), call_kwargs=None, concurrency=1):
     """Inspect original callback owners and shared slots without constructing one."""
@@ -117,7 +80,7 @@ def cache_state_restriction(fn, when=None, cache_when=None, *, call_args=(), cal
     for name in ('fn', 'when', 'cache_when'):
         value = values[name]
         bindings_for_call = dict(call_args=call_args, call_kwargs=call_kwargs) if name == 'fn' else {}
-        owner, mode, reason = _state_policy(value, **bindings_for_call)
+        owner, mode, reason = callback_state_policy(value, **bindings_for_call)
         if mode == 'unsupported':
             raise RecoveryContractError('Cached callable requires snapshot_state/restore_state: ' + str(reason))
         if mode == 'auto_json' and vars(owner) and concurrency != 1:
@@ -223,7 +186,7 @@ class CacheCall:
         return dict(call_args=self.call_args, call_kwargs=self.call_kwargs) if name == 'fn' else {}
 
     def _policy(self, name):
-        return _state_policy(getattr(self, name), **self._bindings(name))
+        return callback_state_policy(getattr(self, name), **self._bindings(name))
 
     def _check_generation(self):
         if type(self._cache_generation) is not int or not 1 <= self._cache_generation < 2**63 - 1:
@@ -264,7 +227,7 @@ class CacheCall:
         return replay
 
     async def _hook(self, name):
-        hook = getattr(_state_owner(self.fn), name, None)
+        hook = getattr(callback_state_owner(self.fn), name, None)
         if hook is not None:
             result = hook()
             if inspect.isawaitable(result):
@@ -348,7 +311,7 @@ class CacheCall:
             if image is None:
                 continue
             value = getattr(self, name)
-            owner = _state_owner(value)
+            owner = callback_state_owner(value)
             if image['mode'] == 'function_slots_v1':
                 self._restore_function(value, image, max_bytes=self.max_input_bytes, **self._bindings(name))
             elif image['mode'] == 'auto_json':

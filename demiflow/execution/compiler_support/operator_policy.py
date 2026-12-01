@@ -377,6 +377,50 @@ def function_residency_kind(function, *, call_args=(), call_kwargs=None):
     fields, _, reason = _resident_slots(function, call_args=call_args, call_kwargs=call_kwargs)
     return 'nonrecoverable' if reason else 'adapter' if fields else 'none'
 
+
+def callback_state_owner(value):
+    """Return the semantic callback owner without constructing or invoking it."""
+    import functools
+    while isinstance(value, functools.partial):
+        if vars(value):
+            raise TypeError('Callback partial with mutable wrapper attributes needs an explicit adapter')
+        value = value.func
+    return value.__self__ if inspect.ismethod(value) else value
+
+
+def callback_state_policy(value, *, call_args=(), call_kwargs=None):
+    """Classify the original callback, bound arguments and semantic owner.
+
+    Returns (owner, mode, reason); partial function slots remain owned by their
+    original callback while actor hooks cannot silently own outside arguments.
+    """
+    import functools
+    owner = callback_state_owner(value)
+    if owner is None:
+        return owner, 'none', None
+    policy = classify_operator_state(owner, phase='declaration')
+    if policy.mode == 'unsupported':
+        return owner, policy.mode, policy.reason
+    if policy.mode == 'function':
+        kind = function_residency_kind(value, call_args=call_args, call_kwargs=call_kwargs)
+        if kind == 'nonrecoverable':
+            _, _, reason = _resident_slots(value, call_args=call_args, call_kwargs=call_kwargs)
+            return owner, kind, reason
+        return owner, 'function_slots_v1' if kind == 'adapter' else 'none', None
+    # Actor hooks own the actor, not mutable values bound outside that actor.
+    # Reuse the existing function call-binding admission without serializing an
+    # actor into a new state format. Immutable partial bindings remain usable.
+    partial = value
+    while isinstance(partial, functools.partial):
+        if function_residency_kind(lambda: None, call_args=partial.args,
+                                   call_kwargs=partial.keywords) != 'none':
+            return owner, 'nonrecoverable', 'Callback partial actor has unadapted bound argument state'
+        partial = partial.func
+    if function_residency_kind(lambda: None, call_args=call_args, call_kwargs=call_kwargs) != 'none':
+        return owner, 'nonrecoverable', 'Callback actor hooks do not own mutable call arguments'
+    return owner, policy.mode, policy.reason
+
+
 def task_uses_function_slots(declaration):
     """Can this task share its program and isolate state through declared slots?
 

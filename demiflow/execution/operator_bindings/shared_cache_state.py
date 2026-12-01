@@ -9,7 +9,8 @@ from __future__ import annotations
 import inspect
 from collections.abc import Mapping
 
-from demiflow.data.result_cache import CacheCall, _state_owner, _state_policy
+from demiflow.data.result_cache import CacheCall
+from demiflow.execution.compiler_support.operator_policy import callback_state_owner, callback_state_policy
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts import state_codec
 
@@ -40,7 +41,7 @@ class SharedCacheState:
         """Retain the actual platform wrapper, without copying its semantic fn."""
         if occurrence not in self.programs or occurrence in self.instances:
             raise DataflowError('INVALID_CONTRACT', 'Shared state member is absent or duplicated')
-        owner = _state_owner(instance.fn) if isinstance(instance, CacheCall) else instance
+        owner = callback_state_owner(instance.fn) if isinstance(instance, CacheCall) else instance
         if owner is not self.owner:
             raise DataflowError('CORRUPT_ARTIFACT', 'Shared adapter lost the original semantic owner')
         self.instances[occurrence] = instance
@@ -69,7 +70,7 @@ class SharedCacheState:
                     if value is None:
                         roles[name] = None
                         continue
-                    owner, mode, reason = _state_policy(value)
+                    owner, mode, reason = callback_state_policy(value)
                     if mode in ('unsupported', 'nonrecoverable'):
                         restriction = reason or 'Shared predicate has no recovery adapter'
                     # A partial function owns its explicit binding slots; actor
@@ -88,7 +89,7 @@ class SharedCacheState:
         from demiflow.execution.compiler_support.operator_policy import _resident_slots
         cells, mutable = {}, {}
         for key, (value, _port) in owners.items():
-            _owner, mode, reason = _state_policy(value)
+            _owner, mode, reason = callback_state_policy(value)
             if mode in ('unsupported', 'nonrecoverable'):
                 restriction = reason or 'Shared owner has no recovery adapter'
             if mode != 'function_slots_v1':
@@ -115,7 +116,7 @@ class SharedCacheState:
             return {'mode': 'nonrecoverable', 'reason': restriction}
         images = {}
         for key, (value, port) in owners.items():
-            owner, mode, _reason = _state_policy(value)
+            owner, mode, _reason = callback_state_policy(value)
             if mode == 'none':
                 image = None
             elif mode == 'function_slots_v1':
@@ -172,7 +173,7 @@ class SharedCacheState:
                     or not 1 <= frontier['generation'] < 2**63 - 1):
                 raise _error('Shared cache frontier identity or generation differs')
         for key, (callback, _port) in owners.items():
-            _owner, mode, _reason = _state_policy(callback)
+            _owner, mode, _reason = callback_state_policy(callback)
             image = value['owners'][key]
             if ((mode == 'none') != (image is None)
                     or image is not None and (not isinstance(image, Mapping) or image.get('mode') != mode)):
@@ -184,7 +185,7 @@ class SharedCacheState:
             image = value['owners'][key]
             if image is None:
                 continue
-            owner = _state_owner(callback)
+            owner = callback_state_owner(callback)
             if image['mode'] == 'function_slots_v1':
                 port.restore_function(callback, image, max_bytes=self.maximum)
             elif image['mode'] == 'auto_json':
