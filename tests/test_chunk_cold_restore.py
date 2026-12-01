@@ -179,6 +179,9 @@ def test_active_compute_restores_original_input_position_and_partial_output(tmp_
         ex.start()
         collect_window(ex, count)
         assert ex._works[paused[0]].input_refs == image.cut.work_specs[paused[0]].input_refs
+        work = image.cut.work_specs[paused[0]]
+        stage = next(stage for stage in ex._physical.stages if stage.stage_id == work.stage_id)
+        assert ex._node_metrics[(stage.occurrences[0], work.partition_id)]['rows_output'] == count
         state, = ex._chunk_domains.values()
         assert state['released_position'] == (0, 0)
 
