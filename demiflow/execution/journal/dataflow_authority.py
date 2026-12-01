@@ -785,7 +785,9 @@ class DriverJournalService:
             if prior is not None:
                 if prior != event:
                     raise DataflowError("INVALID_CONTRACT", "Operation id reused for a different control request")
-                return True
+                if self._control_ingress is not None:
+                    self._control_ingress.discard_event(event)
+                return True  # Only the duplicate receive copy retired; original pending/ACK still owns its hold.
             # An unread reply still consumes a slot. Never silently evict it.
             if len(self._pending_payloads) >= self._bounds.max_pending_events:
                 return False

@@ -1526,9 +1526,13 @@ class DataflowExecution:
                             blocked.add(owner)
                     elif not draining:
                         raise
+                    elif self._control_residency is not None:
+                        self._control_residency.discard_event(event)
                 except BaseException:
                     if not draining:
                         raise
+                    if self._control_residency is not None:
+                        self._control_residency.discard_event(event)
         self._update_checkpoint_wait_clock()
         processed = self._pending_events - len(events)
         self._pending_events = len(events)

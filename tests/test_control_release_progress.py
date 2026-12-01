@@ -168,3 +168,44 @@ def test_original_request_waiters_keep_one_slot_for_completion_under_slow_reply(
                 mailbox.close()
                 blocker.release();owner.close()
         assert not any(budget.usage().values())
+
+
+def test_received_identity_cannot_be_reused_while_its_original_hold_is_owned(tmp_path):
+    import gc
+    import weakref
+    with service_env(tmp_path) as env:
+        owner,budget=owner_for(env)
+        value=event(env,1)
+        assert owner.admit_event(value)
+        original=weakref.ref(value)
+        hold=owner._events[id(value)]
+        del value
+        gc.collect()
+        assert original() is not None and not hold.released
+        owner.discard_event(original())
+        gc.collect()
+        assert original() is None and hold.released
+        owner.close()
+        assert not any(budget.usage().values())
+
+
+def test_exact_transport_repeat_retires_only_new_receive_copy_before_original_ack(tmp_path):
+    with service_env(tmp_path) as env:
+        owner,budget=owner_for(env)
+        original=event(env,1)
+        assert owner.admit_event(original) and env.service.submit(original)
+        wait_dispatched(env.service)
+        held=env.service._control_holds[original.operation_id]
+        before=budget.usage()
+        from demiflow.execution.contracts.dataflow import thaw_json
+        repeated=replace(original,payload=thaw_json(original.payload))
+        assert repeated is not original and owner.admit_event(repeated)
+        copy_hold=owner._events[id(repeated)]
+        assert env.service.submit(repeated)
+        assert copy_hold.released and not held.released and budget.usage()==before
+        assert env.service._pending_payloads[original.operation_id] is original
+        reply,=env.service.poll_replies(max_replies=4)
+        env.service.acknowledge_reply(reply)
+        assert held.released and env.run.journal.budget_consumed('requests')==1
+        owner.close()
+        assert not any(budget.usage().values())

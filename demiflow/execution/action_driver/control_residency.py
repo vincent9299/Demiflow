@@ -26,6 +26,9 @@ class DriverControlResidency:
         self.action_id = execution._action.action_id
         self._serial = 0
         self._frames, self._events, self._raw, self._auxiliary = {}, {}, {}, {}
+        # id keys alone cannot own received values: a discarded event's id may
+        # be reused before cleanup and overwrite an otherwise still live hold.
+        self._received_values = {}
         # The immutable sealed graph already has its original plan owner.
         # Only this execution's additional mutable control containers live here.
         self._base = 4096
@@ -55,6 +58,7 @@ class DriverControlResidency:
         if hold is None:
             return False
         self._events[key] = hold
+        self._received_values[id(hold)] = event
         self._route_event(hold, event.kind, event.payload)
         return True
 
@@ -65,6 +69,7 @@ class DriverControlResidency:
                 raise DataflowError('BUDGET_EXCEEDED', 'Original event has no retained control room')
         else:
             self._events[id(event)] = hold
+            self._received_values[id(hold)] = event
         self._route_event(self._events[id(event)], event.kind, event.payload)
         return event
 
@@ -79,11 +84,22 @@ class DriverControlResidency:
 
     def reject_event(self, event):
         """Hand a received but unadmitted RPC to its original negative reply."""
-        return self._events.pop(id(event), None)
+        hold = self._events.pop(id(event), None)
+        if hold is not None:
+            self._received_values.pop(id(hold), None)
+        return hold
+
+    def discard_event(self, event):
+        """Drop only a consumed/refused receive copy, never an effect/exit fact."""
+        hold = self._events.pop(id(event), None)
+        if hold is not None:
+            self._received_values.pop(id(hold), None)
+            hold.release()
 
     def finish_frame(self, frame):
         hold = self._frames.pop(id(frame), None)
         if hold is not None:
+            self._received_values.pop(id(hold), None)
             hold.release()
 
     def claim_event(self, event, *, size, lane):
@@ -98,6 +114,7 @@ class DriverControlResidency:
                 raise
             return False
         del self._events[id(event)]
+        self._received_values.pop(id(hold), None)
         return hold
 
     def reserve_retained(self, value, *, copies=1):
@@ -124,12 +141,14 @@ class DriverControlResidency:
             size = self._base + self.retained_bytes()
             self.budget.settle(self._retained, hold, size=size)
             del self._events[id(event)]
+            self._received_values.pop(id(hold), None)
 
     def close(self):
         """Called after the original queues/readers are dropped, not cancellation."""
         self.execution._polled_events.clear()
         for field in _RETAINED_FIELDS:
             getattr(self.execution, field).clear()
+        self._received_values.clear()
         for values in (self._events, self._frames, self._raw, self._auxiliary):
             for hold in values.values():
                 hold.release()
@@ -157,6 +176,7 @@ class _FrameAdmission:
 
     def accept(self, value, hold):
         self.owner._frames[id(value)] = hold
+        self.owner._received_values[id(hold)] = value
         if type(value) is dict and value.get('type') == 'worker_event':
             event = value.get('event')
             if type(event) is dict:
@@ -211,6 +231,7 @@ class _FrameAdmission:
         self.owner._auxiliary[id(hold)] = hold
         event = decode(raw)
         self.owner._events[id(event)] = hold
+        self.owner._received_values[id(hold)] = event
         self.owner._route_event(hold, event.kind, event.payload)
         del self.owner._auxiliary[id(hold)]
         return event
