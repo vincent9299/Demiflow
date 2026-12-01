@@ -31,6 +31,7 @@ def discover_public_sdk_modules(*, include_unlisted: bool = False) -> tuple[str,
     """Return active public SDK modules, including `demiflow.training` whenever public."""
     candidates = (
         'demiflow.data',
+        'demiflow.lance',
         'demiflow.training',
         'demiflow.execution',
         'demiflow.operator_llm',
