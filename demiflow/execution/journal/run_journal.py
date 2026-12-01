@@ -856,7 +856,7 @@ class RunJournal:
     def claim_execution(self, configuration, fence, *, recover_resources=False, preserve_jobs=False):
         with self._publication_lease(configuration['limits'].get('admission_timeout_s', 30)):
             self._check_maintenance_deadline()
-            attempt = self._claim_execution(configuration, fence)
+            attempt = self._claim_execution(configuration, fence, recover_resources=recover_resources)
         if recover_resources:
             # Only callers holding the original runtime lease opt in. Old
             # physical workers must retire before their object leases can let
@@ -876,7 +876,7 @@ class RunJournal:
                 raise ExecutionConflict('Published artifact reconciliation is still owned or unknown: ' + result['blocked'])
         self._check_maintenance_deadline()
 
-    def _claim_execution(self, configuration, fence):
+    def _claim_execution(self, configuration, fence, *, recover_resources=False):
         from demiflow.execution.contracts.recovery_contract import document, identifier, RecoveryContractError
         raw = document(configuration).decode()
         identifier(fence)
@@ -890,7 +890,15 @@ class RunJournal:
                 db.execute('INSERT INTO runtime_identity VALUES (1,?)', (raw,))
             state = json.loads(db.execute('SELECT document FROM execution_state').fetchone()[0])
             attempt = state['attempt']
+            previous_owner = db.execute('SELECT attempt,fence FROM runtime_owner').fetchone()
             db.execute('INSERT OR REPLACE INTO runtime_owner VALUES (1,?,?)', (attempt, fence))
+            if recover_resources and previous_owner != (attempt, fence):
+                # The caller already holds the exclusive original run lease.
+                # Maintenance changes the fence without changing the attempt;
+                # the departed owner's I/O claim must not hide pending cleanup
+                # until its crash lease outlives this recovery's real deadline.
+                from demiflow.execution.hosts.run_state import RunResourceState
+                RunResourceState.handoff_cleanup_claims(db, run_id=configuration['run_id'])
         return attempt
 
     @contextmanager

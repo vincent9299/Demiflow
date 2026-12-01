@@ -143,6 +143,21 @@ class RunResourceState:
     def _tables_exist(db):
         return db.execute("SELECT 1 FROM sqlite_master WHERE name='resource_scopes'").fetchone() is not None
 
+    @staticmethod
+    def handoff_cleanup_claims(db, *, run_id):
+        """Transfer departed-owner I/O claims inside the original fence change.
+
+        Only RunJournal's exclusive-run recovery claim calls this. No physical
+        observation, charge or admission changes: each original provider must
+        still prove absence. Reclaiming the same fence never calls this method,
+        so active claims and returned-UNCONFIRMED backoff remain intact.
+        """
+        if not RunResourceState._tables_exist(db):
+            return
+        db.execute("UPDATE resource_intents SET status='pending',claimed_epoch=NULL,claimed_until_ms=NULL "
+            "WHERE kind='ensure_absent' AND status='claimed' AND scope_id IN "
+            "(SELECT scope_id FROM resource_scopes WHERE run_id=? AND state='CLOSING')", (run_id,))
+
     def _epoch(self, db):
         column = self._document_column('document')
         return self._read_document(db.execute(f"SELECT {column} FROM execution_state").fetchone()[0])["attempt"]
