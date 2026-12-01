@@ -1013,6 +1013,9 @@ class DataflowExecution:
             from .fit import FitDependencies
             self._fit = FitDependencies(action=self._action, services=self._services, graph=graph,
                     physical=physical, sealed=sealed, scheduler=self._scheduler, check_stop=self._check_stop)
+            if self._graph_write is not None:
+                self._graph_write.retain_output = self._fit.retain_graph_output
+                self._graph_write.confirm_output = self._fit.confirm_graph_output
 
         # Both selections use the same already fixed mandatory control lanes.
         # Unknown owner shapes are unavailable from the outset, never a flag
@@ -3151,6 +3154,9 @@ class DataflowExecution:
         write_receipts = confirmed_write_receipts(self._action.context.journal,
             self._action.action_id, {node.occurrence_id: node.kernel.configuration['commit_scope']
                 for node in self._graph.nodes if node.kernel.kind == 'WriteOp'}, bounds=self._bounds)
+        if self._fit:
+            for occurrence, write_receipt in write_receipts.items():
+                self._fit.confirm_graph_output(occurrence, write_receipt)
         self._terminal_result = published_result(self._request.kind, publication,
             result_ref=image.confirmed_sinks[self._request.kind], source_exhausted=self._source_exhausted,
             native_receipt=receipt, write_receipts=write_receipts,

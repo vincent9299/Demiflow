@@ -245,6 +245,8 @@ class GraphWriteBatches:
             declaration = existing
             batch = declaration['batch']
         scope, sink = self._adapter(declaration, operation)
+        if self.material is None and self.service.retain_output is not None:
+            self.service.retain_output(self.node.occurrence_id, self.target.uri)
         coordinator = CommitCoordinator(scope)
         bounds = self.bounds
         limits = dict(memory_bytes=bounds.max_resident_bytes,
@@ -302,6 +304,8 @@ class GraphWriteBatches:
                 sink.close()
         if fact['status'] != 'acked':
             raise UnresolvedCommit('Original batch write has no ACKed scope')
+        if batch['finish'] and self.material is None and self.service.confirm_output is not None:
+            self.service.confirm_output(self.node.occurrence_id, fact['receipts'][sink_id])
         return NativeJournalReply(operation, {'status': 'acked', 'receipt': fact['receipts'][sink_id]}, None)
 
     def _verify_finished_scope(self, scope, declaration, fact, *, work_id, partition, previous,

@@ -164,6 +164,44 @@ class FitDependencies:
                           'plan_id': self.physical.plan_id, 'dag_id': self.graph.dag_id}
             self.controls[occurrence].retain_table(self.action.action_id, provenance)
 
+    def _output_selections(self, occurrence):
+        node, = (node for node in self.graph.nodes if node.occurrence_id == occurrence)
+        if node.kernel.kind != 'WriteOp':
+            raise DataflowError('INVALID_CONTRACT', 'Model retention requires a sealed write occurrence')
+        if node.kernel.configuration['target_kind'] not in ('lance_whole', 'lance_schema_merge'):
+            return {}
+        parents = {}
+        for edge in self.graph.edges:
+            parents.setdefault(edge.consumer, []).append(edge.producer)
+        ancestors, pending = set(), [occurrence]
+        while pending:
+            self.check_stop()
+            current = pending.pop()
+            if current not in ancestors:
+                ancestors.add(current)
+                pending.extend(parents.get(current, ()))
+        selected = {}
+        for edge in self.graph.value_edges:
+            if edge.input_port == 'model' and edge.consumer in ancestors:
+                selected.setdefault(edge.producer, []).append(dict(step=edge.step,
+                    predictor_digest=identity(self.pins[edge.consumer]), prediction=edge.consumer))
+        return selected
+
+    def retain_graph_output(self, occurrence, uri):
+        """Keep only this sealed output's original upstream models before publication."""
+        for fit, selection in self._output_selections(occurrence).items():
+            provenance = dict(uri=uri, selection=selection, parent_action_id=self.action.action_id,
+                write_occurrence=occurrence, plan_id=self.physical.plan_id, dag_id=self.graph.dag_id,
+                sources={s.source_id: dict(identity_digest=identity(thaw_record_value(s.immutable_identity)),
+                    version=s.immutable_identity.get('version')) for s in self.physical.sources})
+            self.controls[fit].retain_table(occurrence, provenance, write_occurrence=occurrence)
+
+    def confirm_graph_output(self, occurrence, receipt):
+        """Confirm the original child-scope receipt without executing or importing a model."""
+        for fit in self._output_selections(occurrence):
+            confirm_table_consumption(self.action, fit, self.deployment.binding, receipt,
+                                      write_occurrence=occurrence)
+
     def cancel(self):
         for runtime in self.controls.values():
             runtime.cancel()

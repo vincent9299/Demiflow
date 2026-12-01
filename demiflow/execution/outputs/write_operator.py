@@ -81,6 +81,8 @@ class GraphWriteService:
         self._lock = Lock()
         self._targets = {}
         self._batches = {}
+        self.retain_output = None
+        self.confirm_output = None
         graph = execution._graph
         physical = execution._physical
         for node in nodes:
@@ -462,6 +464,8 @@ class GraphWriteService:
 
         config = thaw_json(node.kernel.configuration)
         target, sink_id, options, bounds, disk_bytes = self._whole_target(node)
+        if self.retain_output is not None and config['target_kind'] in {'lance_whole', 'lance_schema_merge'}:
+            self.retain_output(node.occurrence_id, target.uri)
         scope_id = command.operation_id
         declaration = dict(schema=_SCHEMA, node_id=node.occurrence_id,
                            request=body, target=config['target'], options=options)
@@ -513,6 +517,8 @@ class GraphWriteService:
                 raise DataflowError('UNKNOWN_EFFECT', 'Original graph write effect cannot be established') from exc
         if fact['status'] != 'acked':
             raise DataflowError('UNKNOWN_EFFECT', 'Graph write lacks its original ACK')
+        if self.confirm_output is not None and config['target_kind'] in {'lance_whole', 'lance_schema_merge'}:
+            self.confirm_output(node.occurrence_id, fact['receipts'][sink_id])
         return NativeJournalReply(command.operation_id,
             {'status': 'acked', 'receipt': fact['receipts'][sink_id]}, None)
 

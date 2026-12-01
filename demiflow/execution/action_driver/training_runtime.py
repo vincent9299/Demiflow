@@ -172,11 +172,14 @@ class FitRuntime:
     def release_active(self):
         self._change(self.index.release_active, self._consumer('active'), self.request.instance_id)
 
-    def retain_table(self, write_id, provenance, *, receipt=None):
-        if write_id != self.action.action_id or type(provenance) is not dict:
+    def retain_table(self, write_id, provenance, *, receipt=None, write_occurrence=None):
+        if (write_id != (write_occurrence or self.action.action_id) or type(provenance) is not dict
+                or write_occurrence is not None and (provenance.get('parent_action_id') != self.action.action_id
+                    or provenance.get('write_occurrence') != write_occurrence)):
             raise FitConflict("Retention requires the consuming action's original write identity")
         if receipt is not None:
-            confirm_table_consumption(self.action, self.occurrence, self.binding, receipt)
+            confirm_table_consumption(self.action, self.occurrence, self.binding, receipt,
+                                      write_occurrence=write_occurrence)
             return
         owner = self._consumer('table', write_id)
         row = self.index.read(self.request.instance_id)

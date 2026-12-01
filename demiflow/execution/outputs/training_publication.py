@@ -12,23 +12,38 @@ from demiflow.execution.storage.model_store import ModelStore
 def consumer_id(action, occurrence, kind, key=None):
     return identity([action.context.ref.run_id, action.action_id, occurrence, kind, key])
 
-def confirm_table_consumption(action, occurrence, binding, receipt):
+def confirm_table_consumption(action, occurrence, binding, receipt, *, write_occurrence=None):
     """Finish the retention transaction even if the driver died after final ACK."""
     from demiflow.execution.journal.run_reader import fit_table_prefix
     run = action.context
-    owner = consumer_id(action, occurrence, 'table', action.action_id)
+    write_id = write_occurrence or action.action_id
+    owner = consumer_id(action, occurrence, 'table', write_id)
     intent = run.journal.source_binding(owner)
     if not intent or intent.get('producer') is None:
         raise FitConflict("No original pending training reference for this scoring table")
     if type(receipt) is not dict or receipt.get('status') != 'committed':
         raise FitConflict("Scoring table lacks a committed native receipt")
     data = receipt.get('data') or {}
-    version = data.get('committed_version')
-    if type(version) is not int or version < 1 or data.get('uri') != intent['provenance']['uri']:
+    reference = data.get('reference') if write_occurrence is not None else None
+    version = reference.get('version') if type(reference) is dict else data.get('committed_version')
+    uri = reference.get('uri') if type(reference) is dict else data.get('uri')
+    if type(version) is not int or version < 1 or uri != intent['provenance']['uri']:
         raise FitConflict("Scoring table version or URI differs from its original training reference")
     fact = run.journal.execution_commit(receipt['commit_id'])
-    if not fact or fact['status'] != 'acked' or fact['action_id'] != action.action_id:
+    if not fact or fact['status'] != 'acked':
         raise FitConflict("No confirmed original action commit for scoring-table retention")
+    if write_occurrence is None:
+        if fact['action_id'] != action.action_id:
+            raise FitConflict('Scoring table belongs to another action')
+    else:
+        from demiflow.execution.journal.dataflow_stage_facts import stream_scope
+        scope = stream_scope(run.journal, action.action_id, fact['action_id'])
+        if (scope is None or scope.get('schema') != 'demiflow.write.v1'
+                or scope.get('node_id') != write_occurrence
+                or intent['provenance'].get('parent_action_id') != action.action_id
+                or intent['provenance'].get('write_occurrence') != write_occurrence
+                or scope['request']['scope'] == 'batch' and not scope['batch']['finish']):
+            raise FitConflict('Scoring table differs from its original parent and completed write occurrence')
     # A native Lance receipt may be wrapped by the dataflow or object-row sink.
     found = False
     for outer in fact['receipts'].values():
@@ -44,14 +59,16 @@ def confirm_table_consumption(action, occurrence, binding, receipt):
         index = TrainingIndex(binding)
         index.hold(owner, intent['instance'],kind='table',
                    target=dict(provenance=intent['provenance'], receipt=receipt))
-    summary = dict(action_id=action.action_id, attempt=run.attempt, occurrence=occurrence,
+    summary = dict(action_id=write_id, attempt=run.attempt, occurrence=occurrence,
                    instance=intent['instance'], fit_key=intent['fit_key'], producer=intent['producer'],
-                   uri=data['uri'], version=version, commit_id=receipt['commit_id'],
+                   uri=uri, version=version, commit_id=receipt['commit_id'],
                    manifest_digest=intent['manifest'], base_model_digest=intent['base_model'],
                    provenance_id=owner, selection_digest=identity(intent['provenance']['selection']),
                    selection_count=len(intent['provenance']['selection']),
                    selected_steps=[s['step'] for s in intent['provenance']['selection'][:8]])
-    run.journal.bind_source(run.fence, fit_table_prefix(run.attempt, action.action_id)+occurrence, summary)
+    if write_occurrence is not None:
+        summary['parent_action_id'] = action.action_id
+    run.journal.bind_source(run.fence, fit_table_prefix(run.attempt, write_id)+occurrence, summary)
 
 def model_scope(row):
     return identity(['model_manifest', row['action'], row['occurrence'], row['instance']])
