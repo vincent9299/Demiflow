@@ -675,6 +675,7 @@ class OperatorKernel:
         self._max_batch = int(spec.configuration.get("batch_size") or spec.configuration.get("max_batch") or spec.configuration.get("default_batch_size") or 256)
         self._groups: dict[str, list[dict[str, Any]]] = {}
         self._group_base: dict[str, dict[str, Any]] = {}
+        self._group_materials: dict[str, list[tuple[ArtifactRef, ...]]] = {}
         self._timer_deadline: int | None = None
         self._group_bytes = {}
         self._group_buffer_bytes = 0
@@ -1324,10 +1325,14 @@ class OperatorKernel:
         chunk=min(int(_cfg(self._spec,'chunk_bytes')),buffer)
         return chunk,buffer
 
-    def _group_row_bytes(self,row):
+    def _group_row_bytes(self, row, materials=()):
         from demiflow.operators.grouping import row_size
-        chunk,_=self._group_limits()
-        return row_size(row,chunk)
+        from demiflow.execution.contracts.record_codec import metadata_bytes
+        chunk, _ = self._group_limits()
+        size = row_size(row, chunk) + metadata_bytes(materials)
+        if size > chunk:
+            raise ValueError('Streaming group row and materials exceed chunk_bytes')
+        return size
 
     def _push_stream_group(self, record: Record) -> Iterator[Record]:
         from demiflow.operators.relational import group_key as _group_key
@@ -1336,15 +1341,20 @@ class OperatorKernel:
         max_batch=int(self._spec.configuration.get('max_batch',self._max_batch))
         row=dict(_materialize_row(record, store=self._services.store, bounds=self._services.bounds, assignment=getattr(self._services, 'assignment', None)))
         key=_group_key(row,on)
-        size=self._group_row_bytes(row)
+        size=self._group_row_bytes(row, record.material_refs)
         chunk,buffer=self._group_limits()
         from demiflow.operators.grouping import group_evictions, append_group
         for evicted in group_evictions(key, size, groups=self._groups, sizes=self._group_bytes,
                 chunk_bytes=chunk, buffer_bytes=buffer, buffered_bytes=lambda: self._group_buffer_bytes,
                 max_groups=int(_cfg(self._spec, 'max_groups'))):
             yield from self._emit_group(evicted, last=False)
+        from demiflow.execution.kernels.materials import collect_material_dependencies
+        # Admit the eventual output's complete dependency set before keeping
+        # another member. Each original per-row set travels in the same image.
+        collect_material_dependencies((*self._group_materials.get(key, ()), record.material_refs))
         added, full = append_group(row, key, size, groups=self._groups, sizes=self._group_bytes,
             bases=self._group_base, on=on, max_batch=max_batch)
+        self._group_materials.setdefault(key, []).append(record.material_refs)
         self._group_buffer_bytes += added
         self._reset_timer()
         if full:
@@ -1372,6 +1382,8 @@ class OperatorKernel:
         from demiflow.execution.kernels.dataflow import _output_record, _OutputBudget
 
         from demiflow.operators.grouping import pop_group
+        from demiflow.execution.kernels.materials import collect_material_dependencies
+        materials = collect_material_dependencies(self._group_materials.pop(key, ()))
         row, released = pop_group(key, groups=self._groups, sizes=self._group_bytes,
             bases=self._group_base, output=self._spec.configuration.get("output", "items"))
         self._group_buffer_bytes -= released
@@ -1380,7 +1392,8 @@ class OperatorKernel:
         if row is None:
             return
         record_id = _hash_id(["dataflow-record-v3", self._occurrence, "stream-group", self._emitted])
-        out = _output_record(record_id, {"group_key": key}, row, self._emitted, self._services)
+        out = _output_record(record_id, {"group_key": key}, row, self._emitted, self._services,
+                             material_refs=materials)
         _OutputBudget(self._spec, self._services, streaming=True).charge(out)
         yield out
 
@@ -1453,7 +1466,11 @@ class OperatorKernel:
         if self._batch and pure_fixed_batch_image(self._spec):
             from demiflow.execution.contracts.record_codec import retained_record_bytes
             batch_bytes = sum(retained_record_bytes(record, self._services.bounds) for record in self._batch)
-        return (self._reducer_retained_bytes + self._order_retained_bytes + batch_bytes
+        group_bytes = 0
+        if self._groups:
+            from demiflow.execution.contracts.record_codec import metadata_bytes
+            group_bytes = metadata_bytes((self._groups, self._group_materials, self._group_base, self._group_bytes))
+        return (self._reducer_retained_bytes + self._order_retained_bytes + batch_bytes + group_bytes
                 + (self._task_state_bytes() if self._measured_task else 0))
 
     def retain_reducer_peers(self, size: int) -> None:
@@ -1690,6 +1707,7 @@ class OperatorKernel:
         if self._finish_cursor is not None:
             image['finish_cursor'] = dict(self._finish_cursor)
         if self._spec.kind in _STREAM_GROUP_KINDS:
+            image['group_materials'] = {key: list(value) for key, value in self._group_materials.items()}
             image['group_remaining_ms']=(max(0,self._timer_deadline-self._services.clock_ms())
                 if self._timer_deadline is not None else None)
             image['timer_deadline']=None  # Process monotonic time is not portable history.
@@ -1881,7 +1899,20 @@ class OperatorKernel:
             if set(self._groups)!=set(self._group_base):
                 raise _err('CORRUPT_ARTIFACT','Stream group base differs from pending groups')
             self._timer_deadline=self._services.clock_ms()+remaining if remaining is not None else None
-            self._group_bytes={key:sum(self._group_row_bytes(row) for row in rows) for key,rows in self._groups.items()}
+            from demiflow.execution.kernels.materials import collect_material_dependencies
+            material_groups = image.get('group_materials')
+            if material_groups is None and self._groups:
+                raise _err('INCOMPATIBLE_HISTORY', 'Pending stream groups lack original material dependency evidence')
+            material_groups = {} if material_groups is None else material_groups
+            if (type(material_groups) is not dict or set(material_groups) != set(self._groups)
+                    or any(type(members) is not list or len(members) != len(self._groups[key])
+                           for key, members in material_groups.items())):
+                raise _err('CORRUPT_ARTIFACT', 'Stream group materials differ from original members')
+            for members in material_groups.values():
+                collect_material_dependencies(members)
+            self._group_materials = {key: list(members) for key, members in material_groups.items()}
+            self._group_bytes = {key: sum(self._group_row_bytes(row, refs)
+                for row, refs in zip(rows, self._group_materials[key])) for key, rows in self._groups.items()}
             self._group_buffer_bytes=sum(self._group_bytes.values())
             chunk,buffer=self._group_limits()
             if (self._group_buffer_bytes>buffer or any(v>chunk for v in self._group_bytes.values())
@@ -2042,6 +2073,12 @@ class OperatorKernel:
         # independent if closing an instance reported an error. Dropping this
         # buffer releases only its actual roots and never executes a callback.
         self._batch.clear()
+        self._groups.clear()
+        self._group_materials.clear()
+        self._group_base.clear()
+        self._group_bytes.clear()
+        self._group_buffer_bytes = 0
+        self._timer_deadline = None
         self._batch_deadline = None
         self._image = None
         if self._recovery_rows is not None:

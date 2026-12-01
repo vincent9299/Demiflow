@@ -349,6 +349,11 @@ def describe_operator(operation, *, bounds):
                                             call_kwargs=callable_spec.call_kwargs)
         elif model == 'cache' and getattr(operation, 'cache', None) is None and cache_runtime_state(callable_spec) is not None:
             state = 'nonrecoverable'
+    from demiflow.data.plan import StreamGroupBatchesOp
+    if type(operation) is StreamGroupBatchesOp:
+        # pack_group is only the passive row shape. The native grouping
+        # algorithm owns pending members, dependencies and its relative timer.
+        state, ownership = 'auto_json', 'partitionable'
     if model == 'cache':
         # CacheCall owns the original callbacks and authenticated frontier even
         # when the underlying business function itself has no mutable slots.

@@ -561,14 +561,8 @@ def invoke_batch(
         return
     kind = spec.kind
     cfg = spec.configuration
-    from demiflow.execution.contracts.dataflow import MAX_RECORD_MATERIAL_REFS, validate_record_material_refs
-    material_refs = {}
-    for record in records:
-        for ref in record.material_refs:
-            material_refs[ref] = None
-            if len(material_refs) > MAX_RECORD_MATERIAL_REFS:
-                raise _err("BUDGET_EXCEEDED", "business batch exceeds the material reference budget")
-    inherited_materials = validate_record_material_refs(tuple(material_refs))
+    from demiflow.execution.kernels.materials import collect_material_dependencies
+    inherited_materials = collect_material_dependencies(record.material_refs for record in records)
     input_bytes = sum(_input_row_bytes(record) for record in records)
     budget = _OutputBudget(spec, services)
     if schemas is None:
