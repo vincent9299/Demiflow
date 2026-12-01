@@ -356,6 +356,22 @@ def build_development_callbacks(
     )
 
 
+def _with_turn_sources(stored, current):
+    """The session's observed sources with this turn's edits layered on top.
+
+    A host records a turn's observed changes when the turn ends, but the turn is reviewed before that (its first
+    review and any repair round). Without this turn's edits, a file edited in an earlier turn and again now still
+    carries the earlier edit (the review then stops with "Source changed since the observed edit"), and a file first
+    edited in this turn is left out of the review. Each file keeps its earliest recorded content as ``before``.
+    """
+    merged = dict(stored or {})
+    for name, source in current.items():
+        earlier = merged.get(name)
+        merged[name] = dict(before=earlier['before'] if earlier else source['before'],
+                            after_sha256=source['after_sha256'])
+    return merged
+
+
 _PLAN_INPUTS = ('flows/', 'operators/', 'prompts/', 'configs/', 'packages/')
 
 
@@ -578,6 +594,8 @@ def assess_turn(root, *, author, goal, changes=(), prior_sources=None, selection
     if want_review:
         try:
             text, prior = goal() if callable(goal) else (goal, prior_sources)
+            if callable(goal) and prior_sources:
+                prior = _with_turn_sources(prior, prior_sources)
             if on_progress is not None:
                 on_progress({
                     'stage': 'independent_review',

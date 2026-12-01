@@ -41,6 +41,20 @@ def register_material_observer(fn):
     _MATERIAL_OBSERVER = fn
 
 
+def _sandboxed_worker(command, *, stdin, cwd, env, **options):
+    """Start the project worker directly inside an author's sandbox, with the private HOME and TMPDIR it gets outside.
+
+    Outside the sandbox ``launch_confined_python`` gives the worker a private home below its scratch directory and
+    points TMPDIR there; native libraries such as Lance write temporary files there. The capture strips the caller's
+    TMPDIR from a project worker's environment, and the author's sandbox does not let it write the default ``/tmp``.
+    """
+    import subprocess
+
+    home = Path(cwd) / 'home'
+    home.mkdir(mode=0o700, exist_ok=True)
+    return subprocess.Popen(command, stdin=stdin, cwd=cwd, env={**env, 'HOME': str(home), 'TMPDIR': str(home)}, **options)
+
+
 def material_observer():
     return _MATERIAL_OBSERVER
 
@@ -98,7 +112,9 @@ def run_operation(name, root, *, _pass_fds=(), _authority=None, _source_modules=
     in_sandbox = os.environ.get('DEMIFLOW_FORGE_SANDBOX_ACTIVE') == '1'
     if business:
         argv.append('--confined-project')
-        if not in_sandbox:
+        if in_sandbox:
+            launcher = _sandboxed_worker
+        else:
             launcher = lambda command, *, stdin, cwd, env, **_: launch_confined_python(
                 root_path, command, interpreter=interpreter, dependencies=_dependencies,
                 source_modules=_source_modules, read_paths=inspection_reads,

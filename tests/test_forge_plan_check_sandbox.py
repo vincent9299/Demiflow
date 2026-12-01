@@ -13,18 +13,27 @@ from demiflow.forge.runtime.sandbox.sandbox import backend_readiness
 from test_forge_project_dependencies_e2e import _init_pipeline_project
 
 
-def _project(root, *, dependencies):
+def _project(root, *, dependencies, table=False):
     _init_pipeline_project(root, name=root.name)
     (root / 'data').mkdir(exist_ok=True)
     (root / 'docs').mkdir(exist_ok=True)
+    parameters = {'output_table': {'kind': 'output', 'uri': 'data/g.lance'}}
+    if table:
+        # A pinned input table: binding and capture open it through Lance, which writes temporary files.
+        import lance
+        import pyarrow as pa
+        lance.write_dataset(pa.table({'id': [1, 2]}), str(root / 'data' / 'in.lance'))
+        parameters['source'] = {'uri': 'data/in.lance', 'version': 1}
+        rows = 'data.read_lance(source["uri"], version=source["version"])'
+    else:
+        rows = 'data.from_items([{"id": 1}])'
     (root / 'flows' / 'generate.py').write_text(
         'from demiflow import data\n'
-        'def run(*, output_table):\n'
+        f'def run(*, output_table{", source" if table else ""}):\n'
         '    data.require(output_table["uri"].split("/")[0] == "data", "Answers must be written under data/")\n'
-        '    return data.from_items([{"id": 1}]).write_lance(output_table["uri"], mode=output_table["mode"],'
-        ' return_receipt=True)\n', encoding='utf-8')
-    (root / 'configs' / 'generate.json').write_text(
-        json.dumps({'output_table': {'kind': 'output', 'uri': 'data/g.lance'}}), encoding='utf-8')
+        f'    return {rows}.write_lance(output_table["uri"], mode=output_table["mode"], return_receipt=True)\n',
+        encoding='utf-8')
+    (root / 'configs' / 'generate.json').write_text(json.dumps(parameters), encoding='utf-8')
     if dependencies:
         (root / 'pyproject.toml').write_text(
             '[project]\nname = "probe"\nversion = "0.1.0"\ndependencies = ["numpy"]\n', encoding='utf-8')
@@ -32,15 +41,16 @@ def _project(root, *, dependencies):
     return root
 
 
-@pytest.mark.parametrize('dependencies', [False, True], ids=['plain', 'declared'])
-def test_author_sandbox_resolves_the_plan_and_binds(tmp_path, monkeypatch, dependencies):
+@pytest.mark.parametrize('dependencies, table', [(False, False), (True, False), (True, True)],
+                         ids=['plain', 'declared', 'declared-table'])
+def test_author_sandbox_resolves_the_plan_and_binds(tmp_path, monkeypatch, dependencies, table):
     from click.testing import CliRunner
     from demiflow.cli import main as cli_main
     from demiflow.forge.development import state as development_state
 
     if not backend_readiness().get('available'):
         pytest.skip('Linux sandbox backend unavailable')
-    proj = _project(tmp_path / 'probe_proj', dependencies=dependencies)
+    proj = _project(tmp_path / 'probe_proj', dependencies=dependencies, table=table)
     state_dir = tmp_path / 'dev_state'
     state_dir.mkdir(mode=0o700)
     codex_home = tmp_path / 'fake_codex_home'
@@ -127,5 +137,8 @@ for line in sys.stdin:
     assert plan['status'] == 'failed' and plan['covered'] == 1, plan
     assert plan['diagnostics'][0]['detail'].endswith('ValueError: Answers must be written under data/'), plan
     assert probe['bind_rc'] == 0, probe['bind_stderr']
-    assert json.loads(probe['bind_stdout']) == {'output_table': {
-        'uri': str((proj / 'data' / 'g.lance').resolve()), 'mode': 'create', 'expected_version': None}}
+    expected = {'output_table': {'uri': str((proj / 'data' / 'g.lance').resolve()), 'mode': 'create',
+                                 'expected_version': None}}
+    if table:
+        expected['source'] = {'uri': str((proj / 'data' / 'in.lance').resolve()), 'version': 1}
+    assert json.loads(probe['bind_stdout']) == expected
