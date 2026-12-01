@@ -60,3 +60,36 @@ def test_actual_oversized_value_never_becomes_a_published_leaf(tmp_path):
             assert leaf.count == 0
         assert consumed(run) == 0
         assert not list((store.root / store.store_id / 'objects').iterdir())
+
+
+def test_original_inline_contract_preserves_nested_null_bytes_and_tuple(tmp_path):
+    with store_fixture(tmp_path) as (run, store, _):
+        bounds = bounds_for(store)
+        values = [b'plain bytes', (None, 'tuple'), {'null': None}]
+        with ReservedRecordLeaf(store, bounds, rows=3, payload_bytes=8192, origin='scope') as leaf:
+            with pytest.raises(DataflowError, match='non-null inline'):
+                leaf.append(None)  # Original Record uses bare None for absence.
+            assert leaf.count == 0
+            for value in values:
+                leaf.append(value)
+            ref = leaf.seal()
+        actual = list(read_record_leaf(store, bounds, ref, rows=3, origin='scope', check_stop=lambda: None))
+        assert [thaw_record_value(record.inline) for record in actual] == values
+
+
+def test_leaf_reader_refuses_a_payload_reference_in_place_of_original_inline(tmp_path):
+    from demiflow.execution.contracts.dataflow import Record
+    from demiflow.execution.contracts.record_codec import frame_parts
+    from demiflow.execution.storage.segments import RECORDS_MEDIA
+    with store_fixture(tmp_path) as (run, store, _):
+        bounds = bounds_for(store)
+        payload = store.put(iter([b'external payload']), max_bytes=16, media_type='application/octet-stream')
+        record = Record(record_id=identity(['scope', 0]), source_position={'scope': 'scope', 'ordinal': 0},
+                        inline=None, payload_ref=payload, encoded_bytes=payload.size_bytes, sequence=0)
+        _, parts = frame_parts(record, bounds)
+        try:
+            ref = store.put(parts, max_bytes=16384, media_type=RECORDS_MEDIA)
+        finally:
+            parts.close()
+        with pytest.raises(DataflowError, match='original member order'):
+            list(read_record_leaf(store, bounds, ref, rows=1, origin='scope', check_stop=lambda: None))

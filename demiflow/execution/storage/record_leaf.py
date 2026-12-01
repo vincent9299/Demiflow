@@ -16,6 +16,8 @@ class ReservedRecordLeaf:
     ``payload_bytes`` is the owner's proved per-row typed payload ceiling, not
     a sample. The original codec controls metadata/framing and resident copies.
     No row can be appended until the complete future frame extent is admitted.
+    Values follow Record's original non-null inline contract: nested nulls are
+    allowed; a bare None means absent inline payload in that existing format.
     """
     def __init__(self, store, bounds, *, rows, payload_bytes, origin, retained=0):
         identifier(origin)
@@ -53,6 +55,8 @@ class ReservedRecordLeaf:
         """Encode one actual original value, using only the approved Record codec."""
         if self._scratch is None or self._ref is not None or self.count >= self.rows:
             raise DataflowError('INVALID_CONTRACT', 'Fixed record leaf has no remaining admitted member')
+        if value is None:
+            raise DataflowError('INVALID_CONTRACT', 'Fixed record leaf requires an original non-null inline value')
         admit_row_copies(value, self.bounds, resident_bytes=self.bounds.max_resident_bytes,
                          retained=self.retained)
         size = row_bytes(value, max_bytes=self.payload_bytes)
@@ -109,7 +113,7 @@ def read_record_leaf(store, bounds, ref, *, rows, origin, check_stop, retained=0
                                      bounds=bounds, retained=retained + stream.buffered_bytes)
             del raw, item
             if (record.sequence != count or record.source_position != {'scope': origin, 'ordinal': count}
-                    or record.record_id != identity([origin, count]) or record.inline is None
+                    or record.record_id != identity([origin, count]) or record.payload_ref is not None or record.inline is None
                     or record.material_refs or record.schema_ref is not None or record.block_partition is not None):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Fixed record material changed its original member order')
             count += 1
