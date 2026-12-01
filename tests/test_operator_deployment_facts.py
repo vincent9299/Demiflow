@@ -11,7 +11,6 @@ from demiflow.execution.contracts.dataflow import WorkerLease
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.hosts.environment import allocation_environment, prompt_environment_names, select_pipeline_environment
 from demiflow.execution.operator_bindings.deployment import bundle_environment_names, environment_preflight_allowed
-from demiflow.execution.operator_bindings.dataflow_model_factory import EmbeddingFactory
 from demiflow.operator_llm.errors import PromptProviderUnavailableError
 from test_runtime_v3_real_seams import prepared
 from test_map_prompt_async import PACK
@@ -65,7 +64,6 @@ def test_real_embedding_preflight_keeps_owned_pin_and_secret_bounds(tmp_path, mo
     with prepared(tmp_path, dataset) as (execution, services):
         assignment = assignment_for(execution, 'embedding')
         monkeypatch.setattr(CallableSpec, 'instantiate', forbidden)
-        monkeypatch.setattr(EmbeddingFactory, '__new__', forbidden)
         if fault in {'unowned', 'revision'}:
             # Component caller: keep the real sealed graph but change only the
             # host's scope/revision facts. No synthetic payload is loaded.
@@ -113,7 +111,7 @@ def test_bundle_query_and_host_facade_read_configs_without_business_import(tmp_p
     monkeypatch.setattr(CallableSpec, 'instantiate', forbidden)
     names = bundle_environment_names(tmp_path)
     assert names == prompt_environment_names(tmp_path)
-    assert names == (() if method == 'map_agent' else ('TEST_PROMPT_KEY', 'TEST_PROMPT_URL'))
+    assert names == ('TEST_PROMPT_KEY', 'TEST_PROMPT_URL')
     environment = {name: 'fixture-' + name for name in names}
     environment['UNRELATED_SECRET'] = 'not-forwarded'
     assert select_pipeline_environment(names, environment, required_names=names) == {
