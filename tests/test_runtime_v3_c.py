@@ -75,7 +75,6 @@ _WIRE_OVERRIDE = {
     "WorkerEvent": {"payload": {}},
     "WorkerLease": {"partition_ids": ("p0",)},
     "ControlReply": {"status": "ok", "error_code": None},
-    "QueueCommand": {"operation": "poll"},
     "ScheduleChoice": {"retry_after_ms": 1},
     "SourceCursor": {"offset": {"next": 0}},
 }
@@ -788,20 +787,28 @@ def test_c075():
 
 
 # --- C076..C086 DTOs --------------------------------------------------------
+def _reject_retired_queue_dto(name):
+    # W17 retirement removes both construction and wire admission; old frames
+    # must not be interpreted as ordinary transport or native-request DTOs.
+    assert not hasattr(d, name)
+    raw = json.dumps({"schema": c.WIRE_SCHEMA, "type": name, "payload": {}}).encode()
+    with pytest.raises(DataflowError, match="unknown wire type") as error:
+        c.decode_wire(raw, type_name=name, bounds=bounds())
+    assert error.value.code == "INVALID_CONTRACT"
+    with pytest.raises(DataflowError, match="unknown wire type"):
+        c.encode_wire(object(), type_name=name, bounds=bounds())
+
+
 def test_c076():
-    _check_dto("QueueBinding")
-    _negative("QueueBinding")
+    _reject_retired_queue_dto("QueueBinding")
 
 
 def test_c077():
-    _check_dto("QueueCommand", operation="poll")
-    with pytest.raises(DataflowError):
-        make("QueueCommand", operation="acquire", row_ref=None)
+    _reject_retired_queue_dto("QueueCommand")
 
 
 def test_c078():
-    _check_dto("QueueReply")
-    _negative("QueueReply")
+    _reject_retired_queue_dto("QueueReply")
 
 
 def test_c079():

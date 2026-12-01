@@ -80,14 +80,14 @@ _ORDERINGS = frozenset({"none", "source_partition", "key_sequence", "global"})
 _KERNEL_STATES = frozenset({"none", "auto_json", "adapter", "nonrecoverable"})
 _KERNEL_EFFECTS = HISTORICAL_KERNEL_EFFECTS
 _RESOURCE_ROLES = frozenset({"cpu", "gpu", "remote_api", "io"})
-_REPLAYS = frozenset({"seek", "durable_spool", "lease_queue", "attempt_only"})
+_REPLAYS = frozenset({"seek", "durable_spool", "attempt_only"})
 _ROUTINGS = frozenset({"forward", "hash", "rebalance", "broadcast", "target"})
 _DURABILITIES = frozenset({"ephemeral", "durable"})
 _EFFECT_KINDS = frozenset({"lookup", "reserve", "mark_sent", "confirm", "unknown", "release_unsent"})
 _EFFECT_STATUSES = frozenset({"absent", "reserved", "sent", "confirmed", "unknown", "unsent"})
 JOURNAL_EVENT_KINDS = frozenset({
     "effect", "artifact", "reserve", "read_action", "read_configuration", "check_grant",
-    "restrict_recovery", "queue", "native_request",
+    "restrict_recovery", "native_request",
 }) | REQUEST_SHARE_EVENTS | EXECUTION_SHARE_EVENTS
 _EVENT_KINDS = JOURNAL_EVENT_KINDS | frozenset({
     "ready", "work_started", "work_finished", "work_released", "progress", "cut", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure",
@@ -103,13 +103,10 @@ _ARTIFACT_KINDS = frozenset({"pin", "unpin", "inspect", "reserve_staging", "begi
                             "grow_staging", "settle_staging", "release_staging", "retain_closure",
                             "release_closure", "retire_scope"})
 _REPLY_STATUSES = frozenset({"ok", "error", "pending"})
-_SCOPE_CONDITIONS = frozenset({"input_eoi", "terminal_limit", "queue_drain_declared"})
-_QUEUE_MODES = frozenset({"sink", "explicit", "raw_fetch", "producer", "native_search"})
-_QUEUE_OPS = frozenset({"poll", "acquire", "finalize", "status", "search"})
-_QUEUE_STATUSES = frozenset({"record", "pending", "eoi", "confirmed", "unknown"})
+_SCOPE_CONDITIONS = frozenset({"input_eoi", "terminal_limit"})
 NATIVE_JOURNAL_OPERATIONS = frozenset({
     "lookup", "reserve", "reserve_http_retry", "response", "failed",
-    "references", "media_references", "bind_membership", "stage_image", "offline_lookup", "stream_lance", "batch_membership", "write",
+    "references", "media_references", "bind_membership", "stage_image", "offline_lookup", "batch_membership", "write",
     "resource_budget",
 })
 _PROGRAM_KINDS = frozenset({"source", "callable", "aggregate", "sink", "native"})
@@ -672,7 +669,7 @@ class SourceSnapshot:
     kind: str
     immutable_identity: Mapping[str, Json]
     finite: bool
-    replay: Literal["seek", "durable_spool", "lease_queue", "attempt_only"]
+    replay: Literal["seek", "durable_spool", "attempt_only"]
     manifest_ref: ArtifactRef | None
 
     def __post_init__(self):
@@ -982,7 +979,7 @@ class FiniteScope:
     scope_id: str
     generation: int
     membership: tuple[str, ...]
-    completion_condition: Literal["input_eoi", "terminal_limit", "queue_drain_declared"]
+    completion_condition: Literal["input_eoi", "terminal_limit"]
 
     def __post_init__(self):
         _ident(self.scope_id, "FiniteScope.scope_id")
@@ -1646,7 +1643,7 @@ class EffectReply:
 @dataclass(frozen=True)
 class WorkerEvent:
     schema: Literal["demiflow.dataflow_event.v3", "demiflow.dataflow_event.v4"]
-    kind: Literal["ready", "work_started", "work_finished", "work_released", "progress", "cut", "effect", "artifact", "reserve", "read_action", "read_configuration", "restrict_recovery", "check_grant", "queue", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure", "checkpoint_captured", "checkpoint_saved", "checkpoint_gap_saved", "checkpoint_released", "checkpoint_completed", "checkpoint_storage_quiesced", "checkpoint_storage_resumed"]
+    kind: Literal["ready", "work_started", "work_finished", "work_released", "progress", "cut", "effect", "artifact", "reserve", "read_action", "read_configuration", "restrict_recovery", "check_grant", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure", "checkpoint_captured", "checkpoint_saved", "checkpoint_gap_saved", "checkpoint_released", "checkpoint_completed", "checkpoint_storage_quiesced", "checkpoint_storage_resumed"]
     operation_id: str
     run_id: str
     attempt: int
@@ -2320,7 +2317,7 @@ def _resource_budget_options(command, options):
 @dataclass(frozen=True)
 class NativeJournalCommand:
     operation_id: str
-    operation: Literal["lookup", "reserve", "reserve_http_retry", "response", "failed", "references", "media_references", "bind_membership", "stage_image", "offline_lookup", "stream_lance", "batch_membership", "write", "resource_budget"]
+    operation: Literal["lookup", "reserve", "reserve_http_retry", "response", "failed", "references", "media_references", "bind_membership", "stage_image", "offline_lookup", "batch_membership", "write", "resource_budget"]
     action_id: str
     node_id: str
     request_key: str
@@ -2428,85 +2425,6 @@ class ActionProgram:
     def __post_init__(self):
         _ident(self.name, "ActionProgram.name")
         _enum(self.kind, "ActionProgram.kind", _ACTION_PROGRAM_KINDS)
-
-
-@dataclass(frozen=True)
-class QueueBinding:
-    action_id: str
-    source_id: str | None
-    mode: Literal["sink", "explicit", "raw_fetch", "producer", "native_search"]
-    contract_digest: str
-    generation: str | None
-    pool: str | None
-    source_occurrence: str | None
-    fetch_occurrence: str
-    final_occurrence: str | None
-
-    def __post_init__(self):
-        _ident(self.action_id, "QueueBinding.action_id")
-        if self.source_id is not None:
-            _sha256(self.source_id, "QueueBinding.source_id")
-        _enum(self.mode, "QueueBinding.mode", _QUEUE_MODES)
-        _sha256(self.contract_digest, "QueueBinding.contract_digest")
-        _opt_text(self.generation, "QueueBinding.generation")
-        _opt_text(self.pool, "QueueBinding.pool")
-        if self.source_occurrence is not None:
-            _sha256(self.source_occurrence, "QueueBinding.source_occurrence")
-        _sha256(self.fetch_occurrence, "QueueBinding.fetch_occurrence")
-        if self.final_occurrence is not None:
-            _sha256(self.final_occurrence, "QueueBinding.final_occurrence")
-
-
-@dataclass(frozen=True)
-class QueueCommand:
-    operation_id: str
-    operation: Literal["poll", "acquire", "finalize", "status", "search"]
-    binding: QueueBinding
-    record_id: str | None
-    delivery_ref: ArtifactRef | None
-    row_ref: ArtifactRef | None
-    node_id: str | None = None
-
-    def __post_init__(self):
-        _sha256(self.operation_id, "QueueCommand.operation_id")
-        _enum(self.operation, "QueueCommand.operation", _QUEUE_OPS)
-        if not isinstance(self.binding, QueueBinding):
-            raise _err("QueueCommand.binding must be a QueueBinding")
-        if self.record_id is not None:
-            _sha256(self.record_id, "QueueCommand.record_id")
-        _opt_ref(self.delivery_ref, "QueueCommand.delivery_ref")
-        _opt_ref(self.row_ref, "QueueCommand.row_ref")
-        if self.node_id is not None:
-            _sha256(self.node_id, "QueueCommand.node_id")
-        if self.operation == 'search' and self.node_id is None:
-            raise _err('Native search requires an explicit owning occurrence')
-        if self.node_id is not None and not (self.operation == 'search' or
-                self.operation == 'acquire' and self.binding.mode == 'raw_fetch'):
-            raise _err('Only native search or ordinary fetch accepts an owning occurrence')
-        if self.operation in ("acquire", "finalize", "search"):
-            if self.row_ref is None:
-                raise _err("QueueCommand." + self.operation + " requires row_ref")
-        else:
-            if self.row_ref is not None or self.delivery_ref is not None:
-                raise _err("QueueCommand." + self.operation + " must not carry business payload")
-
-
-@dataclass(frozen=True)
-class QueueReply:
-    operation_id: str
-    status: Literal["record", "pending", "eoi", "confirmed", "unknown"]
-    delivery_ref: ArtifactRef | None
-    row_ref: ArtifactRef | None
-    native_fact_ref: ArtifactRef | None
-    retry_after_ms: int
-
-    def __post_init__(self):
-        _sha256(self.operation_id, "QueueReply.operation_id")
-        _enum(self.status, "QueueReply.status", _QUEUE_STATUSES)
-        _opt_ref(self.delivery_ref, "QueueReply.delivery_ref")
-        _opt_ref(self.row_ref, "QueueReply.row_ref")
-        _opt_ref(self.native_fact_ref, "QueueReply.native_fact_ref")
-        _int(self.retry_after_ms, "QueueReply.retry_after_ms")
 
 
 @dataclass(frozen=True)
@@ -2687,7 +2605,6 @@ class Kernel(Protocol):
 @runtime_checkable
 class WorkerJournalPort(Protocol):
     def native_request(self, command: NativeJournalCommand) -> NativeJournalReply: ...
-    def queue(self, command: QueueCommand) -> QueueReply: ...
     def effect(self, command: EffectCommand) -> EffectReply: ...
     def artifact(self, command: ArtifactCommand) -> ArtifactReply: ...
     def reserve(self, operation_id: str, amounts: Mapping[str, int]) -> None: ...
@@ -2789,7 +2706,6 @@ class DriverAuthority(Protocol):
     def poll_replies(self, *, max_replies: int) -> tuple[CompletedControl, ...]: ...
     def acknowledge_reply(self, completed: CompletedControl) -> None: ...
     def close(self, *, deadline_ms: int) -> None: ...
-    def bind_queue(self, service: object) -> None: ...
 
 
 EXECUTION_LIMITS = 'native_execution_limits'
@@ -2927,9 +2843,6 @@ class BoundImageWriter(ABC):
 BATCH_TARGET_BYTES = 8 * 1024**2
 MAX_NATIVE_ROW_BYTES = 128 * 1024**2
 PAYLOAD_FIELDS = ('memory_bytes', 'max_rss_bytes', 'max_row_bytes', 'max_batch_bytes', 'batch_rows')
-
-
-NATIVE_STREAM_LANCE_SCHEMA = 'demiflow.stream_lance.v3'
 
 
 REF_CARRIER = 'stored_typed_row.v1'

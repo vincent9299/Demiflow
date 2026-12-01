@@ -16,13 +16,12 @@ A row gives, for one kind name:
               direct callers produce).
 ``roles``     every role the kind has; see ``ROLES``. A registered operator
               with no kernel family is one the kernel factory does not admit:
-              the eighteen native names at the end of the operator rows.
+              the native names at the end of the operator rows.
 
 A ``NATIVE`` row is a declaration name: what a public entry preflights against
 before it appends a typed operation, which is what gets lowered and run. The
-compiler refuses a native declaration placed in a plan directly, for all
-twenty-one names, by name. So the symbols and traits of a native row describe
-no lowering that exists today; they are kept because the registry record needs
+compiler refuses every native declaration name placed in a plan directly.
+The symbols and traits of a native row describe no lowering that exists today; they are kept because the registry record needs
 them and because the names, and their order, are load-bearing (see below).
 ``operator``  compiler symbol, kernel symbol and input ports, for a registered
               operator. The symbols are strings and are resolved on use.
@@ -58,8 +57,7 @@ NATIVE = "native"
 # Authoring aliases only affect admission, not the declared operation.kind.
 # The two declaration-only names are not additional runtime kernel registrations.
 NATIVE_DECLARATION_ALIASES = MappingProxyType({
-    "embeddings": "embedding", "fetch": "raw_fetch", "enqueue": "queue_produce",
-    "ack_queue": "queue_ack", "lookup": "lance_lookup", "prepend": "stream_prepend",
+    "embeddings": "embedding", "lookup": "lance_lookup", "prepend": "stream_prepend",
     "read_object": "read_local_object", "admit": "deduplicate",
 })
 NATIVE_DECLARATION_ONLY = frozenset({"cache", "run_stream"})
@@ -143,7 +141,6 @@ _RECORDS = (
     _kind("RegisterDocumentsOp", TYPED, ("model", "instance"), (_COMPILE, _UNARY, ("main",)), ("adapter", "journaled", "io", False)),
     _kind("RegisterDocumentsBatchOp", TYPED, ("batch", "model", "instance", "batch_instance", "keeps_layout"), (_COMPILE, _BATCH, ("main",)), ("adapter", "journaled", "io", False)),
     _kind("ReadDocumentsOp", TYPED, ("model", "instance"), (_COMPILE, _UNARY, ("main",)), ("adapter", "journaled", "io", False)),
-    _kind("SaveLanceOp", TYPED, ("batch", "model", "instance", "batch_instance", "batch_membership", "keeps_layout"), (_COMPILE, _BATCH, ("main",)), ("adapter", "journaled", "io", False)),
     _kind("AggregateOp", TYPED, ("aggregate", "finite_complete", "global_ordering"),
           ("demiflow.planning.dataflow_compile:compile_aggregate",
            "demiflow.execution.kernels.aggregate:finish_aggregate", ("main",)),
@@ -157,16 +154,12 @@ _RECORDS = (
           row_local_adapters=(PROMPT_WORK_ADAPTER,), resident_adapters=(PROMPT_WORK_ADAPTER,)),
     _kind("embedding", NATIVE, ("model", "instance", "batch_instance", "batch_membership"), (_MODEL_COMPILE, _MODEL_KERNEL, ("main",)), ("adapter", "journaled", "remote_api", False)),
     _kind("agent", NATIVE, ("model", "instance"), (_MODEL_COMPILE, _MODEL_KERNEL, ("main",)), ("adapter", "journaled", "remote_api", False)),
-    _kind("raw_fetch", NATIVE, (), (_COMPILE, _UNARY, ("main",)), ("adapter", "journaled", "io", False)),
-    _kind("queue_produce", NATIVE, (), (_COMPILE, _UNARY, ("main",)), ("adapter", "journaled", "io", False)),
-    _kind("queue_ack", NATIVE, (), (_COMPILE, _UNARY, ("main",)), ("adapter", "journaled", "io", False)),
     _kind("lance_lookup", NATIVE, (), (_COMPILE, _UNARY, ("main",)), ("adapter", "journaled", "io", False)),
     _kind("search_vectors", NATIVE, (), (_COMPILE, _UNARY, ("main",)), ("adapter", "journaled", "io", False)),
-    _kind("search_web", NATIVE, (), (_COMPILE, _UNARY, ("main",)), ("adapter", "journaled", "remote_api", False)),
+    _kind("map_search_web", NATIVE, (), (_COMPILE, _UNARY, ("main",)), ("adapter", "journaled", "remote_api", False)),
     _kind("deduplicate", NATIVE, (), (_COMPILE, _UNARY, ("main",)), ("adapter", "journaled", "cpu", False)),
     _kind("group_batches", NATIVE, (), (_COMPILE, _BATCH, ("main",)), ("auto_json", "pure", "cpu", False)),
     _kind("stream_prepend", NATIVE, (), (_COMPILE, _UNARY, ("main", "prefix")), ("none", "pure", "cpu", False)),
-    _kind("save_lance", NATIVE, (), (_COMPILE, _BATCH, ("main",)), ("adapter", "journaled", "io", False)),
     _kind("register_documents", NATIVE, (), (_COMPILE, _UNARY, ("main",)), ("adapter", "journaled", "io", False)),
     _kind("register_documents_batch", NATIVE, (), (_COMPILE, _BATCH, ("main",)), ("adapter", "journaled", "io", False)),
     _kind("read_documents", NATIVE, (), (_COMPILE, _UNARY, ("main",)), ("adapter", "journaled", "io", False)),

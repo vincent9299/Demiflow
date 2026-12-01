@@ -38,7 +38,7 @@ import re
 from demiflow.data.datasink import WriteResult
 from demiflow.resources.contracts import ResourceProfile
 
-from .dataflow import thaw_json as _thaw_json, AggregateState, ArtifactCommand, ArtifactRef, ArtifactReply, Bounds, CapabilityReport, CompletedControl, ControlReply, CreditLease, CutContribution, CutRequest, DataLocation, DataflowGraph, FitJobNode, FitJobStage, ValueEdge, DomainProof, EffectCommand, EffectReply, ExchangeSpec, ExecutionStatus, FiniteScope, GraphEdge, GraphNode, HistoricalBinding, HostDescriptor, InputPort, KernelSpec, NativeJournalCommand, NativeJournalReply, NodeObservation, OperatorDefinition, PhysicalDataflow, ProducerCompletion, QueueBinding, QueueCommand, QueueReply, ReadyWork, Record, BlockPartition, RecoveryImage, ResidencyPlan, RoutedRecord, RuntimePolicy, ScheduleChoice, SealedExecution, SourceCursor, SourceDefinition, SourcePoll, SourceSnapshot, SourceSplit, StageSpec, TerminalDefinition, TerminalResult, WorkerAssignment, WorkerEvent, WorkerLease, WorkerStep, _artifact_key
+from .dataflow import thaw_json as _thaw_json, AggregateState, ArtifactCommand, ArtifactRef, ArtifactReply, Bounds, CapabilityReport, CompletedControl, ControlReply, CreditLease, CutContribution, CutRequest, DataLocation, DataflowGraph, FitJobNode, FitJobStage, ValueEdge, DomainProof, EffectCommand, EffectReply, ExchangeSpec, ExecutionStatus, FiniteScope, GraphEdge, GraphNode, HistoricalBinding, HostDescriptor, InputPort, KernelSpec, NativeJournalCommand, NativeJournalReply, NodeObservation, OperatorDefinition, PhysicalDataflow, ProducerCompletion, ReadyWork, Record, BlockPartition, RecoveryImage, ResidencyPlan, RoutedRecord, RuntimePolicy, ScheduleChoice, SealedExecution, SourceCursor, SourceDefinition, SourcePoll, SourceSnapshot, SourceSplit, StageSpec, TerminalDefinition, TerminalResult, WorkerAssignment, WorkerEvent, WorkerLease, WorkerStep, _artifact_key
 from .dataflow import JOURNAL_EVENT_KINDS, NATIVE_JOURNAL_OPERATIONS, WORKER_PROVIDERS, PartitionWork, RECOVERY_IMAGE_SCHEMA, WorkCompletion, canonical_recovery_roots
 from .dataflow_errors import DATAFLOW_ERROR_CODES, DataflowError
 from .dataflow_kinds import REQUEST_SHARE_EVENTS, EXECUTION_SHARE_EVENTS
@@ -60,14 +60,14 @@ _ORDERINGS = frozenset({"none", "source_partition", "key_sequence", "global"})
 _KERNEL_STATES = frozenset({"none", "auto_json", "adapter", "nonrecoverable"})
 from .operator_execution import HISTORICAL_KERNEL_EFFECTS as _KERNEL_EFFECTS
 _RESOURCE_ROLES = frozenset({"cpu", "gpu", "remote_api", "io"})
-_REPLAYS = frozenset({"seek", "durable_spool", "lease_queue", "attempt_only"})
+_REPLAYS = frozenset({"seek", "durable_spool", "attempt_only"})
 _ROUTINGS = frozenset({"forward", "hash", "rebalance", "broadcast", "target"})
 _DURABILITIES = frozenset({"ephemeral", "durable"})
 _EFFECT_KINDS = frozenset({"lookup", "reserve", "mark_sent", "confirm", "unknown", "release_unsent"})
 _EFFECT_STATUSES = frozenset({"absent", "reserved", "sent", "confirmed", "unknown", "unsent"})
 _EVENT_KINDS = frozenset({
     "ready", "progress", "cut", "effect", "artifact", "reserve", "read_action",
-    "read_configuration", "restrict_recovery", "check_grant", "queue", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure", "work_started", "work_finished", "work_released",
+    "read_configuration", "restrict_recovery", "check_grant", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure", "work_started", "work_finished", "work_released",
 }) | REQUEST_SHARE_EVENTS | EXECUTION_SHARE_EVENTS
 from .checkpoint_kinds import CHECKPOINT_EVENTS
 _EVENT_KINDS |= CHECKPOINT_EVENTS
@@ -80,10 +80,7 @@ _ARTIFACT_KINDS = frozenset({"pin", "unpin", "inspect", "reserve_staging", "begi
                             "grow_staging", "settle_staging", "release_staging", "retain_closure",
                             "release_closure", "retire_scope"})
 _REPLY_STATUSES = frozenset({"ok", "error", "pending"})
-_SCOPE_CONDITIONS = frozenset({"input_eoi", "terminal_limit", "queue_drain_declared"})
-_QUEUE_MODES = frozenset({"sink", "explicit", "raw_fetch", "producer", "native_search"})
-_QUEUE_OPS = frozenset({"poll", "acquire", "finalize", "status", "search"})
-_QUEUE_STATUSES = frozenset({"record", "pending", "eoi", "confirmed", "unknown"})
+_SCOPE_CONDITIONS = frozenset({"input_eoi", "terminal_limit"})
 _EXECUTION_STATES = frozenset({"preparing", "running", "draining", "succeeded", "failed", "cancelled"})
 
 
@@ -387,19 +384,6 @@ _WIRE_TYPES = {
     )),
     "NativeJournalReply": (NativeJournalReply, (
         ("operation_id", _S), ("value", _J), ("value_ref", _OR),
-    )),
-    "QueueBinding": (QueueBinding, (
-        ("action_id", _I), ("source_id", _OS), ("mode", _e(_QUEUE_MODES)), ("contract_digest", _S),
-        ("generation", _ot()), ("pool", _ot()), ("source_occurrence", _OS),
-        ("fetch_occurrence", _S), ("final_occurrence", _OS),
-    )),
-    "QueueCommand": (QueueCommand, (
-        ("operation_id", _S), ("operation", _e(_QUEUE_OPS)), ("binding", _dto("QueueBinding")),
-        ("record_id", _OS), ("delivery_ref", _OR), ("row_ref", _OR), ("node_id", _OS),
-    )),
-    "QueueReply": (QueueReply, (
-        ("operation_id", _S), ("status", _e(_QUEUE_STATUSES)), ("delivery_ref", _OR),
-        ("row_ref", _OR), ("native_fact_ref", _OR), ("retry_after_ms", _i()),
     )),
 }
 
@@ -832,20 +816,6 @@ def _cross_native_command(p):
         decode_native_command(p)
 
 
-def _cross_queuecommand(p):
-    if p['operation'] == 'search' and p['node_id'] is None:
-        raise _err('Native search requires an explicit owning occurrence')
-    if p['node_id'] is not None and not (p['operation'] == 'search' or
-            p['operation'] == 'acquire' and p['binding']['mode'] == 'raw_fetch'):
-        raise _err('Only native search or ordinary fetch accepts an owning occurrence')
-    if p["operation"] in ("acquire", "finalize", "search"):
-        if p["row_ref"] is None:
-            raise _err("QueueCommand." + p["operation"] + " requires row_ref")
-    else:
-        if p["row_ref"] is not None or p["delivery_ref"] is not None:
-            raise _err("QueueCommand." + p["operation"] + " must not carry business payload")
-
-
 def _cross_schedulechoice(p):
     if p["work"] is None and p["retry_after_ms"] <= 0:
         raise _err("ScheduleChoice.work=None must be a bounded wait (retry_after_ms>0)")
@@ -894,7 +864,6 @@ _CROSS_VALIDATORS = {
     "ControlReply": _cross_controlreply,
     "NativeJournalReply": _cross_journalreply,
     "NativeJournalCommand": _cross_native_command,
-    "QueueCommand": _cross_queuecommand,
     "ScheduleChoice": _cross_schedulechoice,
     "StageSpec": _cross_stagespec,
     "FiniteScope": _cross_finitescope,
@@ -1495,14 +1464,6 @@ def decode_artifact_command(payload, *, work_wire=False) -> ArtifactCommand:
                            ref=decode_artifact_reference(payload.get("ref")), owner=payload["owner"],
                            size_bytes=payload.get("size_bytes", 0),
                            **{name: payload.get(name) for name in _ARTIFACT_SCOPE_FIELDS})
-
-def decode_queue_command(payload) -> QueueCommand:
-    from demiflow.execution.contracts.dataflow import QueueBinding
-    binding = payload["binding"]
-    return QueueCommand(operation_id=payload["operation_id"], operation=payload["operation"],
-                        binding=QueueBinding(**binding), record_id=payload.get("record_id"),
-                        delivery_ref=decode_artifact_reference(payload.get("delivery_ref")),
-                        row_ref=decode_artifact_reference(payload.get("row_ref")), node_id=payload.get('node_id'))
 
 def decode_native_command(payload) -> NativeJournalCommand:
     if payload.get("operation") == "resource_budget" and set(payload) != {
