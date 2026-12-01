@@ -62,11 +62,11 @@ def test_lookup_is_fixed_bounded_and_does_not_share_mutable_cached_rows(tmp_path
             row['matches'][0]['value'] = 'mutated'
         return row
     (data.from_items([{'id': 'a'}, {'id': 'a'}, {'id': 'missing'}])
-        .lookup_lance({'uri': uri, 'version': 1}, on='id').map(collect).run_stream())
+        .map_lookup({'uri': uri, 'version': 1}, on='id').map(collect).run_stream())
     assert [event['value'] for event in events(path)] == ['old', 'old', None]
     lance.write_dataset(pa.Table.from_pylist([{'id': 'a', 'value': '1'}, {'id': 'a', 'value': '2'}], schema=schema), uri, mode='overwrite')
     with pytest.raises(ValueError, match='match/byte'):
-        data.from_items([{'id': 'a'}]).lookup_lance({'uri': uri, 'version': 3}, on='id').run_stream()
+        data.from_items([{'id': 'a'}]).map_lookup({'uri': uri, 'version': 3}, on='id').run_stream()
 
 
 def test_composite_stream_keys_preserve_same_sha_for_two_concepts(tmp_path):
@@ -90,7 +90,7 @@ def test_lookup_nested_list_schema_and_quoted_key(tmp_path):
             emit(path, 'seen', row=match)
         return row
     (data.from_items([{'id': rows[0]['id']}])
-        .lookup_lance({'uri': uri, 'version': 1}, on='id')
+        .map_lookup({'uri': uri, 'version': 1}, on='id')
         .map(collect).run_stream())
     assert [event['row'] for event in events(path)] == rows[:1]
 

@@ -355,7 +355,8 @@ def open_lookup_source(source, on, columns, max_matches):
     import lance
     table = lance.dataset(**source)
     names = table.schema.names
-    if on not in names:
+    keys = (on,) if isinstance(on, str) else tuple(on)
+    if any(key not in names for key in keys):
         raise ValueError('Lookup key absent from source')
     # An indexed lookup already fetches only matching rows. Keep its native
     # plan, and leave multi-match or unusual projections to that scanner:
@@ -366,18 +367,22 @@ def open_lookup_source(source, on, columns, max_matches):
         and len(set(columns)) == len(columns))
     key_scan = False
     if max_matches == 1 and direct_projection:
-        key_scan = not any(on in index.field_names for index in table.describe_indices())
+        key_scan = not any(set(keys) & set(index.field_names) for index in table.describe_indices())
     return table, key_scan
 
 
 def lookup_batches(table, on, key, columns, max_matches, *, key_scan):
     """Read the original indexed scan or bounded key-only row-ID scan."""
+    keys = (on,) if isinstance(on, str) else tuple(on)
+    values = (key,) if isinstance(on, str) else tuple(key)
+    if len(keys) != len(values) or not keys:
+        raise ValueError('Lookup key arity differs from its declared fields')
+    predicate = ' AND '.join('(' + scalar_equal(name, value) + ')' for name, value in zip(keys, values))
     if not key_scan:
-        return table.scanner(columns=columns, filter=scalar_equal(on, key),
+        return table.scanner(columns=columns, filter=predicate,
             limit=max_matches+1, batch_size=1, batch_readahead=1,
             fragment_readahead=1).to_batches()
     def unindexed():
-        predicate = scalar_equal(on, key)
         # batch_size=1 also splits an unindexed filter's *input* into individual
         # rows. Scan only keys/row IDs in finite native batches instead. The
         # result holds at most two uint64 IDs; no payload or full key index stays

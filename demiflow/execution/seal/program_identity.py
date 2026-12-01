@@ -421,8 +421,10 @@ def operation_identity(operation):
     # Native producers already own their canonical JSON declaration. Running it
     # through describe would hash long enums/lists and rewrite accepted history.
     # New domains must normalize their own non-JSON configuration at the producer.
-    return {'native': native, 'policy': {name: describe(getattr(operation, name))
-                                        for name in names if hasattr(operation, name)}}
+    policy = {name: describe(getattr(operation, name)) for name in names if hasattr(operation, name)}
+    if getattr(operation, 'stream_options', None) is not None:
+        policy['stream_options'] = describe(operation.stream_options)
+    return {'native': native, 'policy': policy}
 
 def plan_identity(kind, source, plan, spec=None, arguments=None):
     operations = []

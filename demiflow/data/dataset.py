@@ -20,7 +20,7 @@ from .training import analyze_fit as _analyze_fit, ModelSelection
 from . import flow_grouping as _flow_grouping
 from ..embeddings import authoring as _embedding_authoring
 from ..operator_llm.flow_contract import normalize_prompt as _normalize_prompt, prompt_resources as _prompt_resources, analyze_prompt as _analyze_prompt
-from ..lance.flow_contract import normalize_lookup as _normalize_lookup, lookup_resources as _lookup_resources, analyze_lookup as _analyze_lookup
+from ..operators.lookup_contract import normalize_lookup as _normalize_lookup, lookup_resources as _lookup_resources, analyze_lookup as _analyze_lookup
 from ..collect import flow_contract as _collect_contract
 from ..operator_llm import packing as _prompt_packing
 from .datasink import Datasink
@@ -244,19 +244,43 @@ class Dataset:
         )
         return Dataset(source, LogicalPlan(), self._executor)
 
-    def lookup(self, source, *, key, output='lookup', when=None, concurrency=1, queue_depth=1, node_concurrency=None, concurrency_group=None):
-        """Read one KV value per input row; missing is {hit: False, value: None}.
+    @_flow_api('lookup', datasets=('self',), execution='stream', effects=('read_table',),
+               normalize=_normalize_lookup, resource_references=_lookup_resources, analyze=_analyze_lookup,
+               callable_ports=({'name': 'when', 'role': 'predicate', 'optional': True},))
+    def map_lookup(self, source, *, on: str | Sequence[str], output: str = 'matches',
+                   columns: Sequence[str] | None = None, max_matches: int = 1,
+                   max_bytes: int = 1024**2, when=None, concurrency: int = 1,
+                   queue_depth: int = 1, node_concurrency: int | None = None,
+                   concurrency_group: str | None = None, request_policy: str | None = None) -> Dataset:
+        """Preserve each row and attach a bounded list of exact-key matches.
 
-        Source is an explicit resource with get(key). Errors propagate, reads
-        never fetch/parse/register, and one input always produces one output.
+        A fixed Lance ``{uri, version}`` declaration supports scalar or composite
+        ``on`` keys; a KV connector retains its original get(key) semantics.
+        SQLiteKV uses one original string key. A hit is one KV value or matching
+        Lance records; a miss is an empty list. Backend/shape/capacity failures
+        propagate, and ``when=False`` leaves the original row unchanged.
+        Columns project mapping values. No connector is opened at declaration;
+        a named request policy is rejected when its actual sends cannot be controlled.
         """
-        from ..kv import Lookup
+        from ..operators.lookup_contract import lookup_backend
+        arguments = _normalize_lookup(dict(source=source, on=on, output=output, columns=columns,
+            max_matches=max_matches, max_bytes=max_bytes, when=when, request_policy=request_policy))
         from ..planning.dataflow_declaration import validate_native_operation
-        validate_native_operation("lookup",
-            configuration={"key": key, "output": output, "concurrency": concurrency},
-            bindings={"key": key})
-        return self.map(Lookup(source, key, output, when), execution='thread',
-                        concurrency=concurrency, queue_depth=queue_depth, label='lookup', node_concurrency=node_concurrency, concurrency_group=concurrency_group)
+        validate_native_operation('lookup', configuration={
+            'on': arguments['on'], 'output': output, 'columns': arguments['columns'],
+            'max_matches': max_matches, 'max_bytes': max_bytes}, bindings={'output': output})
+        if lookup_backend(source) == 'lance':
+            from ..operators.lookup import LanceLookup
+            actor = LanceLookup(source, arguments['on'], arguments['columns'], output,
+                                max_matches, max_bytes, when)
+            execution = 'inline'
+        else:
+            from ..kv import Lookup
+            actor = Lookup(source, arguments['on'], output, when, arguments['columns'], max_matches, max_bytes)
+            execution = 'thread'
+        return self.map(actor, execution=execution, concurrency=concurrency, queue_depth=queue_depth,
+                        label='lookup_' + output, node_concurrency=node_concurrency,
+                        concurrency_group=concurrency_group)
 
     @_flow_api("union", datasets=("self", "others"))
     def union(self, *others: Dataset, ordered: bool = False) -> Dataset:
@@ -885,24 +909,6 @@ class Dataset:
             bindings={"key": key})
         result = Dataset(self._source, self._plan.append(typed), self._executor, declared._stages)
         return result if keep_duplicates else result.filter(lambda r: r[output]['status'] != 'duplicate')
-
-    @_flow_api('lookup', datasets=('self',), execution='stream', effects=('read_table',),
-               normalize=_normalize_lookup, resource_references=_lookup_resources, analyze=_analyze_lookup)
-    def lookup_lance(self, source, *, on, columns=None, output='matches', max_matches=1, max_bytes=1024**2, node_concurrency=None, concurrency_group=None):
-        """Attach bounded exact-key matches from a fixed Lance version per row.
-
-        Does not buffer the input stream. A single actor owns a 128-key/8MiB
-        result cache. Oversized or ambiguous matches fail explicitly. Limits
-        cover returned Arrow/Python payloads, not Lance's internal allocation.
-        """
-        from demiflow.operators.lookup import LanceLookup
-        from ..planning.dataflow_declaration import validate_native_operation
-        validate_native_operation("lookup",
-            configuration={"on": list(on) if isinstance(on, (list, tuple)) else on,
-                           "output": output, "max_matches": max_matches, "max_bytes": max_bytes},
-            bindings={"output": output})
-        return self.map_async(LanceLookup(source, on, columns, output, max_matches, max_bytes),
-            concurrency=1, queue_depth=1, label='lookup_'+output, node_concurrency=node_concurrency, concurrency_group=concurrency_group)
 
     @_flow_api("run", datasets=("self",), execution="action")
     def run(self, *, on_progress=None, on_drain=None, log_every: int = 0,

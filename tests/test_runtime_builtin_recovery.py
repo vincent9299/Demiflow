@@ -49,7 +49,7 @@ def collect_graph(root, family):
                 {"id": key, "occurrence": i}
                 for i, key in enumerate(["a", "a", "b", "missing", "a"])
             ]
-        ).lookup_lance(
+        ).map_lookup(
             {"uri": str(root / "table"), "version": 1},
             on="id",
             columns=["value"],

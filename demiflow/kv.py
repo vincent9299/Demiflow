@@ -252,17 +252,39 @@ class Lookup:
     catch = ()
     label = 'lookup'
 
-    def __init__(self, source, key, output, when):
-        if not callable(getattr(source, 'get', None)):
-            raise TypeError('lookup source must provide get(key) -> {hit,value}')
-        if not isinstance(key, str) or not key or not isinstance(output, str) or not output or key == output:
-            raise ValueError('lookup requires distinct key and output fields')
-        self.source, self.key, self.output, self.when = source, key, output, when
+    def __init__(self, source, on, output, when, columns, max_matches, max_bytes):
+        from .operators.lookup_contract import normalize_lookup
+        values = normalize_lookup(dict(source=source, on=on, output=output, when=when,
+                                       columns=columns, max_matches=max_matches, max_bytes=max_bytes))
+        self.source, self.on, self.output, self.when = source, tuple(values['on']), output, when
+        self.columns, self.max_bytes = values['columns'], max_bytes
 
     def __call__(self, row):
-        if self.when is not None and not self.when(row):
+        from .operators.lookup_contract import selected
+        from .operators.grouping import row_size
+        if not selected(self.when, row):
             return row
-        result = self.source.get(row[self.key])
+        if self.output in row:
+            raise ValueError('Lookup output would overwrite an input field')
+        # Do not concatenate or JSON-encode compound keys: the existing backend
+        # owns their equality and encoding. SQLiteKV retains its string key.
+        keys = tuple(row[name] for name in self.on)
+        key = keys[0] if len(keys) == 1 else keys
+        source = self.source
+        if type(source) is SQLiteKV:
+            from dataclasses import replace
+            source = replace(source, max_value_bytes=min(source.max_value_bytes, self.max_bytes))
+        result = source.get(key)
         if not isinstance(result, dict) or set(result) != {'hit', 'value'} or type(result['hit']) is not bool:
             raise TypeError('lookup source returned an invalid receipt')
-        return {**row, self.output: result}
+        matches = []
+        if result['hit']:
+            value = result['value']
+            row_size(value, self.max_bytes)
+            if self.columns is not None:
+                if not isinstance(value, dict):
+                    raise TypeError('Lookup columns require a mapping KV value')
+                value = {name: value[name] for name in self.columns}
+            import copy
+            matches.append(copy.deepcopy(value))
+        return {**row, self.output: matches}

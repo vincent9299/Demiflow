@@ -407,7 +407,7 @@ def test_u017():
 # ---------------------------------------------------------------------------
 def test_u018(lance_uri):
     _bind()
-    result = _ds().lookup_lance({"uri": lance_uri, "version": 1}, on="k")
+    result = _ds().map_lookup({"uri": lance_uri, "version": 1}, on="k")
     assert isinstance(result, Dataset)
     assert RECORD.native_kinds() == ["lookup"]
     assert RECORD.native[0].configuration["on"] == "k"

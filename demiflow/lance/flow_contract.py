@@ -4,12 +4,12 @@ def normalize_lookup(arguments):
     source, on, output = values['source'], values['on'], values['output']
     if not isinstance(source, dict) or set(source) != {'uri', 'version'} or type(source['version']) is not int or source['version'] < 1:
         raise ValueError('Lookup requires a fixed uri/version')
-    if not isinstance(on, str) or not on or not isinstance(output, str) or not output or on == output:
-        raise ValueError('Lookup requires distinct key and output fields')
-    if type(values['max_matches']) is not int or not 1 <= values['max_matches'] <= 64 or type(values['max_bytes']) is not int or not 1 <= values['max_bytes'] <= 16 * 1024**2:
-        raise ValueError('Invalid lookup bounds')
-    if isinstance(values.get('columns'), (list, tuple)):
-        values['columns'] = list(values['columns'])
+    from demiflow.operators.lookup_contract import lookup_fields
+    keys, _ = lookup_fields(on, None, output, values['max_matches'], values['max_bytes'])
+    # The internal Lance connector still accepts its native projections. The
+    # public map_lookup declaration independently admits only Sequence[str].
+    columns = values.get('columns')
+    values.update(on=list(keys), columns=list(columns) if isinstance(columns, (tuple, list)) else columns)
     return values
 
 
@@ -22,27 +22,31 @@ def analyze_lookup(arguments, *, inputs, callables, resources):
     schema, table = inputs[0], resources['source']['fields']
     if arguments['columns'] is not None and (type(arguments['columns']) is not list or not arguments['columns'] or any(type(c) is not str or not c for c in arguments['columns'])):
         raise ValueError('Managed lookup columns require a nonempty list of fields')
-    key = arguments['on']
-    require_fields(schema, [key])
-    require_fields(table, [key])
-    if schema[key]['type']['kind'] not in {'str', 'int', 'bool'} or schema[key]['type'].get('nullable') or not compatible(schema[key]['type'], table[key]['type']):
-        raise ValueError('Lookup requires a non-null scalar key compatible with the fixed table')
+    keys = arguments['on']
+    require_fields(schema, keys)
+    require_fields(table, keys)
+    if any(schema[key]['type']['kind'] not in {'str', 'int', 'bool'} or schema[key]['type'].get('nullable')
+           or not compatible(schema[key]['type'], table[key]['type']) for key in keys):
+        raise ValueError('Lookup requires non-null scalar keys compatible with the fixed table')
     if arguments['output'] in schema:
         raise ValueError('Lookup output would overwrite an input field')
     columns = arguments['columns'] or list(table)
     require_fields(table, columns)
-    result = {**schema, arguments['output']: field({**scalar('list'), 'item': {**scalar('record'), 'fields': {c: table[c] for c in columns}}})}
+    result = {**schema, arguments['output']: field({**scalar('list'), 'item': {**scalar('record'), 'fields': {c: table[c] for c in columns}}},
+                                                 required=arguments.get('when') is None)}
     return {'fields': result, 'cardinality': 'one', 'order': 'preserved', 'driver': 'stream',
             'kind': 'async_map', 'callable_form': 'awaitable', 'placement': 'inline', 'scope': 'stage',
             'native': {'contract': 'demiflow.lookup_lance', 'arguments': arguments},
             'resources': [{'kind': 'table', 'access': 'read', 'value': arguments['source']}],
             'reserved_bytes': 8 * 1024**2 + 2 * arguments['max_bytes'],
-            'stream_arguments': {'concurrency': 1, 'queue_depth': 1, 'catch': [], 'label': 'lookup_' + arguments['output'], 'execution': 'inline', 'hard_timeout': None}}
+            'stream_arguments': {'concurrency': arguments.get('concurrency', 1), 'queue_depth': arguments.get('queue_depth', 1), 'catch': [], 'label': 'lookup_' + arguments['output'], 'execution': 'inline', 'hard_timeout': None}}
 
 
 def lookup_facts(actor):
-    return {'contract': 'demiflow.lookup_lance', 'arguments': normalize_lookup({
-        name: getattr(actor, name) for name in ('source', 'on', 'columns', 'output', 'max_matches', 'max_bytes')})}
+    from demiflow.execution.seal.program_identity import describe
+    arguments = normalize_lookup({name: getattr(actor, name)
+        for name in ('source', 'on', 'columns', 'output', 'max_matches', 'max_bytes')})
+    return {'contract': 'demiflow.lookup_lance', 'arguments': dict(arguments, when=describe(actor.when))}
 
 
 
@@ -54,12 +58,13 @@ def lookup_facts(actor):
 def lookup_declaration(actor, target):
     from demiflow.operators.lookup import LanceLookup
     from demiflow.execution.contracts.dataflow_errors import DataflowError
-    declaration = lookup_facts(actor)['arguments']
-    if getattr(target, '__func__', None) is not LanceLookup.__call__:
+    declaration = normalize_lookup({name: getattr(actor, name)
+        for name in ('source', 'on', 'columns', 'output', 'max_matches', 'max_bytes')})
+    if target is not actor and getattr(target, '__func__', None) is not LanceLookup.__call__:
         raise DataflowError('INVALID_CONTRACT', 'Lookup must bind the native lookup callable')
     if actor.table is not None:
         raise DataflowError('INVALID_CONTRACT', 'Lookup requires an unstarted fixed-version declaration')
-    return declaration
+    return dict(declaration, when=actor.when)
 
 
 def vector_search_declaration(actor):

@@ -17,7 +17,7 @@ NATIVE_METHODS = {
     'map': ('normalize_cache_configuration', 'CacheFactory', 'CachedMap', 'CachedSyncMap'),
     'map_fetch': ('FetchFactory', 'declare_fetch'),
     'map_search_web': ('SearchWeb',),
-    'lookup_lance': ('LanceLookup',),
+    'map_lookup': ('LanceLookup', 'Lookup'),
     'admit_rows': ('StreamAdmission',),
 }
 
@@ -140,8 +140,8 @@ def test_retained_native_classes_only_have_original_construction_and_uses():
     # arguments and instance uses remain exact, including lookup forwarding.
     assert fixture['approved_native_delta'] == (
         'D15: retire queue/fetch/save_lance; ordinary map_fetch and map_search_web declarations; '
-        'lookup_lance: retain node_concurrency and concurrency_group forwarding; '
-        'D09: map retains passive cache normalization; CacheFactory only constructs in worker')
+        'D09 map_lookup: passive Lance/KV adapters and common map execution controls; '
+        'D09: common MapStreamOptions and passive ModelSelection validation; cache normalization retained; CacheFactory only constructs in worker')
     assert_native_boundary((ROOT / 'demiflow/data/dataset.py').read_text(), fixture['native_uses'])
 
 
@@ -179,9 +179,9 @@ def test_guard_rejects_lost_lookup_execution_control_forwarding(keyword):
     expected = json.loads(FIXTURE.read_text())['native_uses']
     tree = ast.parse(source)
     method = next(node for node in ast.walk(tree)
-                  if isinstance(node, ast.FunctionDef) and node.name == 'lookup_lance')
+                  if isinstance(node, ast.FunctionDef) and node.name == 'map_lookup')
     call = next(node for node in ast.walk(method) if isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute) and node.func.attr == 'map_async')
+                and isinstance(node.func, ast.Attribute) and node.func.attr == 'map')
     call.keywords = [entry for entry in call.keywords if entry.arg != keyword]
     with pytest.raises(AssertionError, match='constructor/instance use changed'):
         assert_native_boundary(ast.unparse(tree), expected)

@@ -473,14 +473,14 @@ def _extra_cases(source):
     for sync in (True,False):
         pos('cache-'+str(sync),'Dataset.map',lambda r,v=sync:_cache(r,v))
     neg('cache-invalid-capacity','Dataset.map',lambda r:_ds().map(_inc, cache={'cache_dir': r/'cache', 'version': 'v1', 'max_entries': 0}),'max_entries')
-    pos('kv-lookup','Dataset.lookup',_kv_lookup)
-    neg('lookup-invalid-concurrency','Dataset.lookup',lambda r:_ds().lookup(None,key='id',concurrency=0),'concurrency|lookup source')
+    pos('kv-lookup','Dataset.map_lookup',_kv_lookup)
+    neg('lookup-invalid-concurrency','Dataset.map_lookup',lambda r:_ds().map_lookup({'uri':'/absent','version':1},on='id',concurrency=0),'concurrency|lookup source')
     pos('durable-admission','Dataset.admit_rows',lambda r:_admission(r,False))
     pos('durable-deduplication','Dataset.deduplicate',lambda r:_admission(r,True))
     neg('admission-empty-key','Dataset.admit_rows',lambda r:_ds().admit_rows(path=r/'db',key=''),'fields must be nonempty')
     neg('dedup-empty-keys','Dataset.deduplicate',lambda r:_ds().deduplicate([],path=r/'db',key='id'),'deduplicate')
-    pos('pinned-lookup','Dataset.lookup_lance',lambda r:_lance_lookup(source))
-    neg('lookup-zero-matches','Dataset.lookup_lance',lambda r:_ds().lookup_lance({'uri':str(source/'rows.lance'),'version':1},on='id',max_matches=0),'Invalid lookup bounds')
+    pos('pinned-lookup','Dataset.map_lookup',lambda r:_lance_lookup(source))
+    neg('lookup-zero-matches','Dataset.map_lookup',lambda r:_ds().map_lookup({'uri':str(source/'rows.lance'),'version':1},on='id',max_matches=0),'Invalid lookup bounds')
     pos('ordered-union','Dataset.union',lambda r:_same([{'id':0}]+ROWS,(data.from_items([{'id':0}])).union(_ds(), ordered=True).take_all(max_rows=1_000_000, max_bytes=1024**3)))
     neg('union-invalid-order','Dataset.union',lambda r:_ds().union(_ds(),ordered=1),'bool')
     pos('native-stream-write','Dataset.save_lance,Dataset.run_stream',_save_stream)
@@ -527,8 +527,8 @@ def _kv_lookup(root):
     from demiflow.kv import SQLiteKV
     store=SQLiteKV(root/'lookup.sqlite','owned',missing='empty')
     store.put_many([('a',{'ref':'value'})])
-    rows=data.from_items([{'key':'a'},{'key':'missing'}]).lookup(store,key='key',output='found').take_all(max_rows=1_000_000, max_bytes=1024**3)
-    return _same([{'key':'a','found':{'hit':True,'value':{'ref':'value'}}},{'key':'missing','found':{'hit':False,'value':None}}],rows)
+    rows=data.from_items([{'key':'a'},{'key':'missing'}]).map_lookup(store,on='key',output='found').take_all(max_rows=1_000_000, max_bytes=1024**3)
+    return _same([{'key':'a','found':[{'ref':'value'}]},{'key':'missing','found':[]}],rows)
 
 
 def _admission(root,dedup):
@@ -545,7 +545,7 @@ def _admission(root,dedup):
 
 def _lance_lookup(source):
     from demiflow import data
-    out=data.from_items([{'id':2},{'id':9}]).lookup_lance({'uri':str(source/'rows.lance'),'version':1},on='id',max_matches=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
+    out=data.from_items([{'id':2},{'id':9}]).map_lookup({'uri':str(source/'rows.lance'),'version':1},on='id',max_matches=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
     return _same([{'id':2,'matches':[ROWS[0]]},{'id':9,'matches':[]}],out)
 
 

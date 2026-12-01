@@ -107,7 +107,7 @@ def key(row: Input) -> Output:
     flow = '''from operators.custom import key
 def run(*, source, target):
     result = data.read_lance(source['uri'], version=source['version'], columns=['case_id']).map(key)
-    result = result.lookup_lance(source, on='case_id', columns=['case_id'], max_matches=1, max_bytes=4096).materialize()
+    result = result.map_lookup(source, on='case_id', columns=['case_id'], max_matches=1, max_bytes=4096).materialize()
     return result.write_lance(target['uri'], mode='create', return_receipt=True)
 '''
     value = custom(root, flow, operators=operator)

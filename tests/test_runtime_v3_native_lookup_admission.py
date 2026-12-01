@@ -52,7 +52,7 @@ def test_public_pinned_lance_operation_runs_and_replays_original_commit(tmp_path
     uri = table(tmp_path)
     def build():
         if kind == 'lookup':
-            return data.from_items([{'id': 'a'}, {'id': 'missing'}]).lookup_lance(
+            return data.from_items([{'id': 'a'}, {'id': 'missing'}]).map_lookup(
                 {'uri': uri, 'version': 1}, on='id', columns=['value'], output='hits')
         return data.from_items([{'query': [1.0, 0.0]}]).search_vectors(query='query', output='hits',
             uri=uri, vector_column='vector', columns=['id', 'value'], version=1, top_k=1,
@@ -89,14 +89,14 @@ def test_native_query_factory_is_passive_binds_policy_and_rejects_live_handles(t
     from demiflow.operators.lookup import LanceLookup
     from demiflow.lance.search import VectorSearch
     if kind == 'lookup':
-        ds = data.from_items([{'id': 'a'}]).lookup_lance({'uri': str(tmp_path / 'absent'), 'version': 1},
+        ds = data.from_items([{'id': 'a'}]).map_lookup({'uri': str(tmp_path / 'absent'), 'version': 1},
             on='id', columns=['value'])
     else:
         ds = data.from_items([{'query': [1., 0.]}]).search_vectors(query='query', output='hits',
             uri=str(tmp_path / 'absent'), vector_column='vector', columns=['id'], version=1,
             top_k=1, concurrency=1, options={'use_index': False})
     op = ds._plan.operations[-1]
-    actor = op.callable.target.__self__
+    actor = getattr(op.callable.target, '__self__', op.callable.target)
     def must_not_construct(*args, **kwargs):
         raise AssertionError('compiler constructed a native actor')
     monkeypatch.setattr(type(actor), '__init__', must_not_construct)

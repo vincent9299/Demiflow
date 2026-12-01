@@ -117,6 +117,11 @@ def native_variant(operation, declaration, *, bounds=None) -> NativeVariant | No
         configuration['resource_budget'] = budget_projection(declaration.constructor_args[0], bounds)
         if declaration.constructor_args[0].request_policy_ref is not None:
             configuration['request_policy_ref'] = declaration.constructor_args[0].request_policy_ref
+    from demiflow.operators.lookup import LanceLookup
+    if declaration.target is LanceLookup:
+        from demiflow.execution.operator_bindings.predicate_state import predicate_policy
+        _, mode, _ = predicate_policy(declaration.constructor_kwargs.get('when'))
+        name, state = 'lookup', 'nonrecoverable' if mode == 'nonrecoverable' else 'adapter'
     return NativeVariant(name, configuration, state) if name is not None else None
 
 
@@ -172,6 +177,10 @@ def declared_output_growth(operation, *, row_bytes):
         return None
     target = declaration.target
     actor = target.__self__ if type(target) is types.MethodType else target
+    from demiflow.operators.lookup import LanceLookup
+    from demiflow.kv import Lookup
+    if type(actor) in (LanceLookup, Lookup):
+        return TYPED_ROW_EXPANSION * actor.max_bytes + OUTPUT_FIELD_BYTES
     from demiflow.collect.operators import SearchWeb
     if type(actor) is SearchWeb:
         # The bound worker adapter validates the complete ordinary output row
@@ -204,6 +213,9 @@ def collect_fixed_residency(operation, *, concurrency):
     actor = target.__self__ if type(target) is types.MethodType else target
     if actor is None or type(actor) in (types.FunctionType, types.BuiltinFunctionType):
         return 0
+    from demiflow.operators.lookup import LanceLookup
+    if type(actor) is LanceLookup:
+        return 8 * 1024**2 + 2 * concurrency * actor.max_bytes
     from demiflow.objects import ReadLocalObject
     from demiflow.collect.documents import DecodeDocument
     from demiflow.collect.image_resize import EncodeImage

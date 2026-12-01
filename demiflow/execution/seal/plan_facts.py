@@ -247,7 +247,7 @@ def operation_facts(operation):
         if operation.request_policy != target.request_policy_ref:
             raise RuntimeContractError('Search request policy differs from the sealed declaration')
         domain=search_facts(target)
-    if type(operation) is ops.AsyncMapOp:
+    if type(operation) in (ops.AsyncMapOp, ops.MapOp):
         from demiflow.operators.lookup import LanceLookup
         from demiflow.lance.flow_contract import lookup_facts
         from demiflow.operator_llm.native_actor import is_native_prompt_actor
@@ -262,11 +262,12 @@ def operation_facts(operation):
             token_bytes = 0
             if native['token_budget'] and native['token_budget']['unit'] == 'tokens':
                 token_bytes = 64 * target._runtime.token_budget.counter.encoding_bytes + 64 * 1024**2
-            domain = {'native': native, 'reserved_bytes': operation.concurrency * 8 *
+            controls = getattr(operation, 'stream_options', None) or operation
+            domain = {'native': native, 'reserved_bytes': controls.concurrency * 8 *
                       (options.get('max_request_bytes', 0) + options.get('max_response_bytes', 0)) + token_bytes}
             if native['prompt']['response_format']=='image':
                 from demiflow.operator_llm.media import reserved_media_bytes
-                domain['reserved_bytes']=reserved_media_bytes(options,operation.concurrency)
+                domain['reserved_bytes']=reserved_media_bytes(options,controls.concurrency)
         else:
             from demiflow.objects import ReadLocalObject
             from demiflow.operator_llm.packing import PackPromptInputs, packing_facts
