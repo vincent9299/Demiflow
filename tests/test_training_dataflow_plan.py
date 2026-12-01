@@ -91,7 +91,8 @@ def test_training_ports_and_finite_predict_branches(direct):
             assert next(e for e in physical.exchanges if e.edge_id == edge.edge_id).mode == "finite_sealed"
     for value, name in [(graph, "DataflowGraph"), (physical, "PhysicalDataflow")]:
         raw = encode_wire(value, type_name=name, bounds=physical.bounds)
-        assert json.loads(raw)["schema"] == "demiflow.runtime_wire.v6"
+        assert json.loads(raw)["schema"] == ("demiflow.runtime_wire.v4" if name == "DataflowGraph"
+                                            else "demiflow.runtime_wire.v6")
         assert decode_wire(raw, type_name=name, bounds=physical.bounds) == value
     with pytest.raises(DataflowError):
         validate_physical_dataflow(graph, replace(physical, value_edges=physical.value_edges[:-1]))
@@ -103,7 +104,8 @@ def test_plain_graph_roundtrips_current_wire_with_empty_training_fields():
     for value, name in [(graph, "DataflowGraph"), (physical, "PhysicalDataflow")]:
         raw = encode_wire(value, type_name=name, bounds=physical.bounds)
         frame = json.loads(raw)
-        assert frame["schema"] == "demiflow.runtime_wire.v6"
+        assert frame["schema"] == ("demiflow.runtime_wire.v3" if name == "DataflowGraph"
+                                   else "demiflow.runtime_wire.v6")
         assert not frame["payload"].get("jobs") and not frame["payload"].get("value_edges")
         assert encode_wire(decode_wire(raw, type_name=name, bounds=physical.bounds),
                            type_name=name, bounds=physical.bounds) == raw

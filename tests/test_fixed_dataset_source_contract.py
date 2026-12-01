@@ -165,6 +165,8 @@ def test_actual_snapshot_pins_version_and_direct_consumer_proves_the_original_co
     assert snapshot.immutable_identity['version'] == 2
     assert snapshot.immutable_identity['fixed_dataset_source'] == DESCRIPTOR
     validate_fixed_dataset_sources(graph, (snapshot,))
+    # A later live version cannot replace the original snapshot selected by the run.
+    lance.write_dataset(pa.table({'x': [100]}), snapshot.immutable_identity['query']['uri'], mode='append')
     fixed = direct_training_input(snapshot, {'x': 'int64'}, declaration=DESCRIPTOR, proof='a' * 64,
         bounds=BOUNDS, check_stop=lambda: None, media=(), media_roots=())
     assert fixed.rows == 3 and fixed.version == 2
@@ -235,4 +237,19 @@ def test_real_managed_training_consumes_direct_or_materialized_fixed_input(tmp_p
     assert (weight['uri'] == source) is (variant == 'complete')
     assert ('extra' in weight['columns']) is (variant != 'projection')
     assert (tmp_path / 'run/materializations/fixed-datasets').exists() is (variant != 'complete')
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
+    import demiflow.lance.storage as storage
+    with pytest.MonkeyPatch.context() as no_source_io:
+        no_source_io.setattr(storage, 'open_lance_dataset', forbidden)
+        sealed = load_execution_plan(tmp_path / 'run', 'action-1')
+    graph, physical = sealed['graph'], sealed['physical']
+    source_node, = [node for node in graph.nodes if node.kind == 'source' and node.kernel.kind == 'lance']
+    expected_descriptor = DESCRIPTOR if variant in ('complete', 'operation') else None
+    assert source_node.kernel.configuration.get('fixed_dataset_source') == expected_descriptor
+    snapshot, = [value for value in physical.sources if value.source_id == source_node.occurrence_id]
+    assert snapshot.immutable_identity.get('fixed_dataset_source') == expected_descriptor
+    assert snapshot.immutable_identity['version'] == 1
+    validate_fixed_dataset_sources(graph, physical.sources)
+    edge, = [edge for edge in graph.value_edges if edge.input_port == 'train']
+    assert (edge.producer == source_node.occurrence_id) is (variant == 'complete')
     (tmp_path / 'observed-training-input.json').write_text(json.dumps(weight, indent=2))
