@@ -19,7 +19,7 @@ from ..contracts.record_codec import STATE_MEDIA_TYPE
 from demiflow.execution.contracts.errors import UnprovenGC
 from .lease import exclusive_access, exclusive_here, journal_identity
 from .objects import RunArtifactStore, _no_symlink, _sync_directory
-from .segments import MATERIAL_RECORDS_MEDIA
+from .segments import MATERIAL_RECORDS_MEDIA, RECORDS_MEDIA
 
 
 
@@ -638,7 +638,7 @@ class _Trace:
 
     def walk(self, *, roots=None):
         from ..exchange.dataflow_channels import CHANNEL_COMPLETION_MEDIA
-        from ..contracts.record_codec import RECORD_FRAMES_MEDIA_TYPE, iter_record_frames
+        from ..contracts.record_codec import RECORD_FRAMES_MEDIA_TYPE
 
         if roots is None:
             self.roots()
@@ -692,31 +692,49 @@ class _Trace:
                 # A protected opaque leaf may be large; authenticate incrementally.
                 for chunk in store.read(ref, max_bytes=max(1, ref.size_bytes)):
                     self.check(len(chunk))
-            elif media == RECORD_FRAMES_MEDIA_TYPE:
+            elif media in (RECORD_FRAMES_MEDIA_TYPE, RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA):
+                from ..contracts.record_codec import iter_record_dependencies, read_chunk_bytes, line_limit
+                resident = self.bounds.max_resident_bytes // 4
+                chunk_bytes = read_chunk_bytes(self.bounds, resident)
+                # The original store iterator can hold its preceding chunk
+                # while reading the next one. Reserve both inside this slice.
+                decode_resident = resident - 2 * chunk_bytes
+                maximum_line = (None if media == RECORD_FRAMES_MEDIA_TYPE else
+                                min(line_limit(self.bounds), self.bounds.max_resident_bytes // 16))
                 def chunks():
-                    for chunk in store.read(ref, max_bytes=max(1, ref.size_bytes)):
+                    for chunk in store.read(ref, max_bytes=max(1, ref.size_bytes),
+                                            chunk_bytes=chunk_bytes):
                         self.check(len(chunk))
                         yield chunk
-                for record in iter_record_frames(chunks(), self.bounds,
-                        max_bytes=ref.size_bytes, max_rows=ref.size_bytes,
-                        resident_bytes=self.bounds.max_resident_bytes // 4):
-                    if record.payload_ref is not None:
-                        self.add(record.payload_ref)
-                    for material in record.material_refs:
-                        if material.store_id != ref.store_id:
-                            raise UnprovenGC('Record material is outside the original artifact store')
-                        self.add(material)
-                    del record
-            elif media in _LINES:
-                from .segments import RECORDS_MEDIA
-                from ..contracts.record_codec import line_limit
-                # Original record carriers wrap the typed payload in escaped
-                # JSON. Their frame extent is separate from the business batch
-                # bound; the collector still owns its original resident slice.
-                maximum_line = min(
-                    line_limit(self.bounds) if media in (RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA)
-                    else self.bounds.max_batch_bytes, self.bounds.max_resident_bytes // 16)
                 sidecar = False
+                frames = iter_record_dependencies(chunks(), self.bounds,
+                    max_bytes=ref.size_bytes, max_rows=ref.size_bytes,
+                    resident_bytes=decode_resident, max_line_bytes=maximum_line)
+                try:
+                    for original, materials, legacy, has_sidecar in frames:
+                        self.check()
+                        sidecar |= has_sidecar
+                        for dependency in original:
+                            self.add(dependency)
+                        if legacy is not None:
+                            if len(legacy) > self.bounds.max_control_bytes:
+                                raise _TraceBudget('Legacy queue delivery reference exceeds its bound')
+                            value = self.decode(legacy.encode())
+                            if type(value) is not dict or set(value) != _REF_FIELDS:
+                                raise UnprovenGC('Legacy queue delivery reference has an unknown shape')
+                            self.add(value)
+                            del value
+                        for material in materials:
+                            if material.store_id != ref.store_id:
+                                raise UnprovenGC('Record material is outside the original artifact store')
+                            self.add(material)
+                        del original, materials, legacy
+                finally:
+                    frames.close()
+                if media == MATERIAL_RECORDS_MEDIA and not sidecar:
+                    raise UnprovenGC('Material record carrier has no typed material sidecar')
+            elif media in _LINES:
+                maximum_line = min(self.bounds.max_batch_bytes, self.bounds.max_resident_bytes // 16)
                 pending = b''
                 for chunk in store.read(ref, max_bytes=max(1, ref.size_bytes)):
                     self.check(len(chunk))
@@ -729,19 +747,12 @@ class _Trace:
                             raise _TraceBudget('Record carrier exceeds line bound')
                         if line:
                             decoded = self.decode(line)
-                            if media == MATERIAL_RECORDS_MEDIA:
-                                sidecar |= self.record_frame(decoded, ref.store_id)
-                            else:
-                                self.value(decoded, store_id=ref.store_id)
+                            self.value(decoded, store_id=ref.store_id)
                     pending = pending[offset:]
                     if len(pending) > maximum_line:
                         raise _TraceBudget('Record carrier exceeds line bound')
                 if pending:
-                    if media == MATERIAL_RECORDS_MEDIA:
-                        raise UnprovenGC('Material record carrier ends with an incomplete frame')
                     self.value(self.decode(pending), store_id=ref.store_id)
-                if media == MATERIAL_RECORDS_MEDIA and not sidecar:
-                    raise UnprovenGC('Material record carrier has no typed material sidecar')
             elif media in _STRUCTURED:
                 maximum = max(self.bounds.max_control_bytes, self.bounds.max_state_bytes,
                               self.bounds.max_batch_bytes)

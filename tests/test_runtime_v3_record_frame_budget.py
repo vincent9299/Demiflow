@@ -184,7 +184,10 @@ def test_real_near_row_limit_scalar_uses_bounded_old_frame(tmp_path):
     with RunContext.start(tmp_path/'run', limits=record_limits([row])) as run, _local_execution(workers=2):
         saved = data.from_items([row]).materialize()
         try:
-            actual = saved.take_all(max_rows=1, max_bytes=4096)
+            # Public collection owns decoded rows AND the live read workspace.
+            # max_row_bytes remains4096; this is the separate finite collector.
+            window = record_codec.raw_workspace(encoded) + 4 * len(encoded)
+            actual = saved.take_all(max_rows=1, max_bytes=window)
             assert actual == [row] and _encode_payload(actual[0], max_bytes=4096) == encoded
             assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
         finally:

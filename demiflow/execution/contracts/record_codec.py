@@ -978,6 +978,10 @@ _JSON_TOKENS = re.compile(rb'["{}\[\],:]')
 
 def raw_workspace(raw, *, typed=True):
     """Bound JSON parse/reconstruction before loading any attacker-sized tree."""
+    return _raw_workspace(raw, typed=typed, max_depth=128)
+
+
+def _raw_workspace(raw, *, typed, max_depth):
     # Object/list headers dominate tiny numeric containers; strings dominate
     # wide rows. Scan bytes without a text copy and count structural tokens only
     # outside strings. Escapes may shrink, never expand beyond four-byte Unicode.
@@ -1042,7 +1046,7 @@ def raw_workspace(raw, *, typed=True):
         elif byte in (123, 91):
             objects += byte == 123
             arrays += byte == 91
-            if depth >= 128: _frame_budget_error('record frame exceeds codec depth bound')
+            if depth >= max_depth: _frame_budget_error('record frame exceeds codec depth bound')
             flags[depth] = 17 if byte == 123 else 0
             binary_spans[depth] = 0
             depth += 1
@@ -2203,6 +2207,54 @@ def iter_record_frames(chunks, bounds, *, max_bytes, max_rows, resident_bytes=No
     it must merge that local retained amount with other live owners. The caller
     still owns admission of the incoming chunks themselves.
     """
+    yield from _iter_record_frame_values(chunks, bounds, max_bytes=max_bytes, max_rows=max_rows,
+        resident_bytes=resident_bytes, frame_call=frame_call, decode=decode_document,
+        maximum_line=line_limit(bounds))
+
+
+def _decode_record_dependencies(raw, *, record_id, sequence, bounds, resident_bytes=None, retained=0):
+    """Read only closed envelope edges; leave the business codec tree opaque."""
+    if type(raw) is not bytes or len(raw) > document_limit(bounds):
+        _frame_budget_error('record document exceeds its frame bound')
+    workspace = _raw_workspace(raw, typed=False, max_depth=min(64, bounds.max_depth))
+    _admit(retained + workspace, resident_limit(bounds, resident_bytes), retained=retained)
+    try:
+        doc = json.loads(raw)
+    except (ValueError, UnicodeError) as exc:
+        raise DataflowError('CORRUPT_ARTIFACT', 'invalid record dependency JSON') from exc
+    original, materials = record_dependency_refs(doc)
+    if (type(doc['sp']) is not dict or type(doc['eb']) is not int or doc['eb'] < 0
+            or type(sequence) is not int or sequence < 0 or type(record_id) is not str):
+        _fail('CORRUPT_ARTIFACT', 'record dependency provenance is malformed')
+    _digest(record_id, 'record_id')
+    _nonneg_int(sequence, 'record sequence')
+    if doc['eb'] > bounds.max_row_bytes:
+        _frame_budget_error('record dependency payload exceeds row bound')
+    _json_shape({key:value for key,value in doc.items() if key != 'p'}, bounds.max_control_bytes)
+    legacy = doc['sp'].get('queue_delivery_ref')
+    if legacy is not None and type(legacy) is not str:
+        _fail('CORRUPT_ARTIFACT', 'legacy delivery reference is malformed')
+    return original, materials, legacy, 'mr' in doc
+
+
+def iter_record_dependencies(chunks, bounds, *, max_bytes, max_rows, resident_bytes=None,
+                             max_line_bytes=None):
+    """Yield original references and explicit sidecar facts from bounded frames.
+
+    Shares the exact Record framing and pre-parse accounting. Business bytes,
+    arrays and scalars are never reconstructed. The caller must consume through
+    EOF so its store can authenticate the complete enclosing artifact.
+    """
+    maximum = line_limit(bounds) if max_line_bytes is None else max_line_bytes
+    if type(maximum) is not int or not 0 < maximum <= line_limit(bounds):
+        _fail('INVALID_CONTRACT', 'record dependencies require an original finite line bound')
+    yield from _iter_record_frame_values(chunks, bounds, max_bytes=max_bytes, max_rows=max_rows,
+        resident_bytes=resident_bytes, frame_call=None, decode=_decode_record_dependencies,
+        maximum_line=maximum)
+
+
+def _iter_record_frame_values(chunks, bounds, *, max_bytes, max_rows, resident_bytes,
+                              frame_call, decode, maximum_line):
     if (type(max_bytes) is not int or max_bytes < 0 or type(max_rows) is not int
             or max_rows < 0):
         raise DataflowError('INVALID_CONTRACT', 'record stream needs bounded byte/row ceilings')
@@ -2222,8 +2274,8 @@ def iter_record_frames(chunks, bounds, *, max_bytes, max_rows, resident_bytes=No
             while offset < len(chunk):
                 end = chunk.find(b'\n', offset)
                 stop = len(chunk) if end < 0 else end + 1
-                if len(pending) + stop - offset > line_limit(bounds):
-                    _frame_budget_error('record stream frame exceeds row ceiling')
+                if len(pending) + stop - offset > maximum_line:
+                    _frame_budget_error('record stream frame exceeds line bound')
                 call(admit_workspace, len(chunk) + 3 * (len(pending) + stop - offset) + 512, bounds)
                 pending.extend(memoryview(chunk)[offset:stop])
                 offset = stop
@@ -2237,9 +2289,9 @@ def iter_record_frames(chunks, bounds, *, max_bytes, max_rows, resident_bytes=No
                     # JSONL carrier before allocating its typed row; the next
                     # source chunk is still physically held and remains charged.
                     del line
-                    record = call(decode_document, raw, record_id=metadata['record_id'],
+                    record = call(decode, raw, record_id=metadata['record_id'],
                         sequence=metadata['sequence'], bounds=bounds,
-                        retained=len(chunk))
+                        retained=len(chunk) + metadata_bytes(metadata) + sys.getsizeof(pending))
                     rows += 1
                     del raw, metadata
                     yield record
