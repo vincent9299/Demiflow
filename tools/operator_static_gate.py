@@ -22,15 +22,19 @@ _DIAG_SPEC = importlib.util.spec_from_file_location(
 diag = importlib.util.module_from_spec(_DIAG_SPEC)
 sys.modules[_DIAG_SPEC.name] = diag
 _DIAG_SPEC.loader.exec_module(diag)
+_PRODUCTION_SPEC = importlib.util.spec_from_file_location(
+    "_demiflow_protected_production_proofs", Path(__file__).resolve().with_name("operator_production_proofs.py"))
+production = importlib.util.module_from_spec(_PRODUCTION_SPEC)
+_PRODUCTION_SPEC.loader.exec_module(production)
 
 POLICY_PATH = "operator-static-policy.json"
 POLICY_SCHEMA = "demiflow.operator-static-policy.v2"
 EVIDENCE_SCHEMA = "demiflow.operator-static-evidence.v1"
-_ROLES = {"common", "operator", "contract", "assembly", "authority", "domain", "other"}
+_ROLES = {"common", "operator", "contract", "assembly", "authority", "domain", "other", "application"}
 _DIRECTORY_FILE = re.compile(r"demiflow/(?:[A-Za-z_][A-Za-z_0-9]*/)*[A-Za-z_][A-Za-z_0-9]*\.py\Z")
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z_0-9]*\Z")
 _REFERENCE = re.compile(r"demiflow(?:\.[A-Za-z_][A-Za-z_0-9]*)*(?::[A-Za-z_][A-Za-z_0-9.]*)?\Z")
-_DEFINITION = re.compile(r"demiflow(?:\.[A-Za-z_][A-Za-z_0-9]*)*:(?:<module>|[A-Za-z_][A-Za-z_0-9]*(?:\.[A-Za-z_][A-Za-z_0-9]*)*)\Z")
+_DEFINITION = re.compile(r"demiflow(?:\.[A-Za-z_][A-Za-z_0-9]*)*:(?:<module>|(?:[A-Za-z_][A-Za-z_0-9]*|<lambda@[0-9]+:[0-9]+>)(?:\.(?:[A-Za-z_][A-Za-z_0-9]*|<setter>|<overload@[0-9]+>|<lambda@[0-9]+:[0-9]+>))*)\Z")
 _DYNAMIC = {"importlib:import_module", "builtins:__import__"}
 _SOURCE_LOADERS = {"builtins:eval", "builtins:exec", "builtins:compile", "runpy:run_path", "runpy:run_module",
                    "importlib.util:spec_from_file_location", "importlib.util:spec_from_loader",
@@ -93,9 +97,11 @@ def _owner(value, *, default=False):
     keys = ("module_id", "role", "phase") if type(value) is dict and "phase" in value else ("module_id", "role")
     _fields(value, keys, "Invalid definition ownership")
     if (type(value["module_id"]) is not str or type(value["role"]) is not str
-            or value["module_id"] not in {f"{n:02}" for n in range(1, 17)}
+            or value["module_id"] not in {*(f"{n:02}" for n in range(1, 17)), "application"}
             or value["role"] not in _ROLES):
         _policy_error("Unknown module or role in definition ownership")
+    if (value["module_id"] == "application") != (value["role"] == "application"):
+        _policy_error("Application scope cannot acquire an engine role")
     if default and value["role"] == "assembly":
         _policy_error("Assembly ownership requires an exact function definition")
     if "phase" in value and (default or type(value["phase"]) is not str or value["phase"] not in _PHASES):
@@ -125,6 +131,19 @@ def _shape(value, budget, depth=0):
             _shape(child, budget, depth + 1)
     elif kind == "callback":
         _fields(value, ("kind", "result"), "Invalid callback shape")
+        _shape(value["result"], budget, depth + 1)
+    elif kind == "partial":
+        _fields(value, ("kind", "target", "arguments", "captures", "result"), "Invalid bounded partial shape")
+        if type(value["target"]) is not str or not _DEFINITION.fullmatch(value["target"]):
+            _policy_error("Partial requires an original exact target")
+        for key in ("arguments", "captures"):
+            if type(value[key]) is not dict or any(not _IDENTIFIER.fullmatch(k) for k in value[key]):
+                _policy_error("Partial requires finite named invocation arguments and captures")
+            budget.admit("rows", len(value[key]))
+            for shape in value[key].values():
+                _shape(shape, budget, depth + 1)
+        if value["arguments"].keys() & value["captures"].keys():
+            _policy_error("Partial invocation cannot replace a bound capture")
         _shape(value["result"], budget, depth + 1)
     else:
         _policy_error("Unknown capability proof shape")
@@ -250,9 +269,17 @@ def _protected_policy(repository, commit, budget, record):
         policy["allowed_edges"] = combined
     if type(policy) is not dict or policy.get("schema") != POLICY_SCHEMA:
         _policy_error("Static policy v2 is required; v1 is not function-level evidence")
-    _fields(policy, ("schema", "owners", "definitions", "allowed_edges", "identity_fields", "identity_symbols",
+    fields = ("schema", "owners", "definitions", "allowed_edges", "identity_fields", "identity_symbols",
                      "authority_fields", "operator_calls", "narrow_ports", "ports", "capabilities",
-                     "build_profile", "optional_imports"), "Protected static policy has unexpected fields")
+                     "build_profile", "optional_imports")
+    _fields(policy, (*fields, *(key for key in ("application_interfaces", "production", "optional_closure") if key in policy)),
+            "Protected static policy has unexpected fields")
+    application = _bounded_entries(policy.get("application_interfaces", []), (_REFERENCE, _DEFINITION))
+    try:
+        certificates = production.parse(policy.get("production"))
+        optional_closure = production.parse_optional(policy.get("optional_closure"))
+    except (ValueError, TypeError, KeyError) as exc:
+        _policy_error(str(exc))
     if type(policy["owners"]) is not dict:
         _policy_error("Unknown static policy schema or missing owner map")
     owners = policy["owners"]
@@ -260,6 +287,11 @@ def _protected_policy(repository, commit, budget, record):
             not _DIRECTORY_FILE.fullmatch(path) for path in owners):
         _policy_error("Protected owners must identify exact source paths and known roles")
     owners = {path: _owner(value, default=True) for path, value in owners.items()}
+    for path, owner in owners.items():
+        if owner["module_id"] == "application" and not (
+                path.startswith(("demiflow/forge/", "demiflow/workbench/", "demiflow/data_tools/"))
+                or path in {"demiflow/cli.py", "demiflow/__main__.py"}):
+            _policy_error("Application scope is limited to the original product/CLI paths")
     definitions = policy["definitions"]
     if (type(definitions) is not dict or len(definitions) > budget.limits.rows
             or any(not _DEFINITION.fullmatch(key) for key in definitions)):
@@ -268,7 +300,9 @@ def _protected_policy(repository, commit, budget, record):
     ports, capabilities = _port_policy(policy["ports"], policy["capabilities"], budget)
     profile, optional = _optional_policy(policy["build_profile"], policy["optional_imports"], budget)
     edges = _bounded_entries(policy["allowed_edges"], (_DEFINITION, _REFERENCE), maximum=budget.limits.rows)
-    return {"owners": owners, "definitions": definitions, "edges": edges,
+    return {"owners": owners, "definitions": definitions, "edges": edges, "application": application,
+            "certificates": certificates,
+            "optional_closure": optional_closure,
             "ports": ports, "capabilities": capabilities, "calls": [], "approved_calls": set(),
             "approved_imports": set(), "port_callers": {caller for caller, _ in ports},
             "profile": profile, "optional": optional, "dynamic_calls": [], "alias_calls": [],
@@ -604,7 +638,60 @@ def _member_names(expr, scope, budget, *, sequence=False, depth=0):
     return None
 
 
+def _definition_forms(tree, budget):
+    """Name real descriptors and typing stubs without last-definition wins.
+
+    Synthetic members identify syntax only. They do not grant reflection,
+    construction, a port phase, or any capability to a decorated function.
+    """
+    if getattr(tree, "_gate_forms", False):
+        return
+    tree._gate_forms = True
+    candidates = []
+    for holder in ast.walk(tree):
+        if isinstance(holder, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            groups = defaultdict(list)
+            for node in holder.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    groups[node.name].append(node)
+            repeated = {name: nodes for name, nodes in groups.items() if len(nodes) > 1}
+            if repeated:
+                candidates.append((holder, repeated))
+    if not candidates:
+        return
+    overloads = {alias.asname or alias.name for node in tree.body
+                 if isinstance(node, ast.ImportFrom) and node.module == "typing" and node.level == 0
+                 for alias in node.names if alias.name == "overload"}
+    # A local/global rebind can replace the decorator before a class is built.
+    stores = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del))}
+    stores |= {n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.ClassDef))}
+    overloads -= stores
+    property_safe = "property" not in stores and not any(
+        (a.asname or a.name.split(".")[0]) == "property"
+        for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names)
+    for holder, groups in candidates:
+        budget.check()
+        for name, nodes in groups.items():
+            def decorator(node, expected):
+                return len(node.decorator_list) == 1 and ast.dump(node.decorator_list[0]) == ast.dump(ast.parse(expected, mode="eval").body)
+            if (property_safe and isinstance(holder, ast.ClassDef) and len(nodes) == 2
+                    and decorator(nodes[0], "property") and decorator(nodes[1], name + ".setter")):
+                nodes[1]._gate_name = name + ".<setter>"
+                nodes[1]._gate_no_binding = True
+                nodes[1].decorator_list[0]._gate_descriptor = True
+            elif (not nodes[-1].decorator_list and all(
+                    len(n.decorator_list) == 1 and isinstance(n.decorator_list[0], ast.Name)
+                    and n.decorator_list[0].id in overloads
+                    and len(n.body) == 1 and (isinstance(n.body[0], ast.Pass) or
+                        isinstance(n.body[0], ast.Expr) and isinstance(n.body[0].value, ast.Constant)
+                        and n.body[0].value.value is Ellipsis) for n in nodes[:-1])):
+                for i, node in enumerate(nodes[:-1]):
+                    node._gate_name = name + f".<overload@{i}>"
+                    node._gate_no_binding = True
+
+
 def _scopes(tree, package, modules, budget, *, module):
+    _definition_forms(tree, budget)
     root = Scope(module=module)
     scopes = [root]
     remaining = [(tree, root)]
@@ -641,9 +728,9 @@ def _scopes(tree, package, modules, budget, *, module):
                 if isinstance(target, ast.Name):
                     scope.bindings[target.id].append(None)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
-            name = getattr(node, "name", f"<lambda@{node.lineno}:{node.col_offset}>")
+            name = getattr(node, "_gate_name", getattr(node, "name", f"<lambda@{node.lineno}:{node.col_offset}>"))
             qualified = ".".join(filter(None, (scope.qualified, name)))
-            if hasattr(node, "name"):
+            if hasattr(node, "name") and not getattr(node, "_gate_no_binding", False):
                 scope.bindings[node.name].append(Ref(module, qualified))
             inner = Scope(scope, module=module, qualified=qualified)
             scopes.append(inner)
@@ -665,6 +752,7 @@ def _scopes(tree, package, modules, budget, *, module):
 
 def _index_definitions(tree, module, budget, ambiguous=None):
     """Index actual lexical definitions, including class members, without execution."""
+    _definition_forms(tree, budget)
     result = {"<module>": {"kind": "module", "line": 1}}
     pending = [(tree, "")]
     function_scopes = set()
@@ -672,7 +760,7 @@ def _index_definitions(tree, module, budget, ambiguous=None):
         node, parent = pending.pop()
         budget.check()
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-            name = getattr(node, "name", f"<lambda@{node.lineno}:{node.col_offset}>")
+            name = getattr(node, "_gate_name", getattr(node, "name", f"<lambda@{node.lineno}:{node.col_offset}>"))
             qualified = ".".join(filter(None, (parent, name)))
             if not isinstance(node, ast.ClassDef):
                 function_scopes.add(qualified)
@@ -847,7 +935,8 @@ def _caller(meta, line):
 def _external_kind(reference):
     name = reference.replace(":", ".")
     if name == "ray" or name.startswith("ray."):
-        if any(name == prefix or name.startswith(prefix + ".") for prefix in ("ray.data", "ray.util.queue")):
+        if any(name == prefix or name.startswith(prefix + ".") for prefix in
+               ("ray.data", "ray.util.queue", "ray.job_submission", "ray.dashboard", "ray.job_config")):
             return "forbidden-ray-execution"
         return "ray-core"
     if name == "datafusion" or name.startswith("datafusion."):
@@ -881,7 +970,10 @@ def _validate_optional_proofs(modules, exports, policy, findings, budget):
                     for actual, _ in _trace(Ref(module, name), modules, exports, budget)):
                 raise _Unproved("optional entry is an alias")
             feature = _external_kind(target)
-            if (feature != proof["feature"] or feature not in policy["profile"]
+            closure = policy.get("optional_closure")
+            dormant_entry = bool(feature == "ray-core" and closure and closure.get("valid") and (
+                production.in_closure(closure, caller) or (caller, target) in closure["sites"]))
+            if (feature != proof["feature"] or feature not in policy["profile"] and not dormant_entry
                     or not _optional_owner(caller, meta["path"], _ownership(caller, meta["path"], policy), feature)):
                 raise _Unproved("optional feature, exact adapter owner or opt-in profile differs")
             if (meta["source_sha256"] != proof["module_sha256"] or
@@ -900,7 +992,8 @@ def _check_external(source, line, target, caller, policy, findings, chain):
     origin = _ownership(caller, source, policy)
     if feature == "workbench-sql":
         policy["sql_entries"].add(caller)
-    if (feature not in policy["profile"] or not _optional_owner(caller, source, origin, feature)
+    dormant_entry = feature == "ray-core" and production.dormant(policy.get("optional_closure"), caller, target.text, line)
+    if (feature not in policy["profile"] and not dormant_entry or not _optional_owner(caller, source, origin, feature)
             or proof is None or not proof["valid"]):
         findings.add("external_execution_dependency", source, line, target.text,
                      "exact reviewed optional 08 Ray Core or explicit workbench SQL entry; no engine DataFusion, Ray Data or queue",
@@ -910,6 +1003,12 @@ def _check_external(source, line, target, caller, policy, findings, chain):
 def _check_edge(source, line, ref, modules, exports, policy, findings, budget, *, caller, use_id=None, imported=False):
     for target, trace in _trace(ref, modules, exports, budget):
         chain = tuple(item.text for item in trace)
+        entry_owner = _ownership(caller, source, policy)
+        if entry_owner and entry_owner["module_id"] != "application" and any(
+                item.module in modules and policy["owners"].get(modules[item.module]["path"], {}).get("module_id") == "application"
+                for item in trace):
+            findings.add("engine_application_dependency", source, line, ref.text,
+                         "engine cannot load application modules, including neutral reexports", chain, caller=caller)
         if target is None:
             findings.add("unresolved_export", source, line, ref.text,
                          "resolvable original runtime definition", chain, caller=caller)
@@ -918,6 +1017,11 @@ def _check_edge(source, line, ref, modules, exports, policy, findings, budget, *
             _check_external(source, line, target, caller, policy, findings, chain)
             continue
         destination = modules[target.module]["path"]
+        if not production.optional_incoming(policy.get("optional_closure"), caller, target.text, line):
+            findings.add("unproved_optional_activation", source, line, target.text,
+                         "only the original guarded 08 selector may activate the complete RayCore closure", chain, caller=caller)
+        production.check_consumer(policy.get("certificates", ()), caller, target.text,
+            lambda kind, detail: findings.add("invalid_production_consumer", source, line, kind, detail, caller=caller))
         dependency = (caller, target.module + ":" + (target.symbol or "<module>"))
         policy["dependency_uses"].setdefault(dependency, (source, line))
         budget.admit("rows", len(policy["dependency_uses"]))
@@ -931,7 +1035,14 @@ def _check_edge(source, line, ref, modules, exports, policy, findings, budget, *
         common = origin["module_id"] in {"03", "04", "06", "07", "08", "09", "11", "13", "14", "15"}
         domain = owner["module_id"] == "10" or target_role in {"operator", "domain"}
         context = "caller=" + caller + "; "
-        if (origin["module_id"] == "16" or role == "contract") and (
+        if owner["module_id"] == "application" and origin["module_id"] != "application":
+            findings.add("engine_application_dependency", source, line, target.text,
+                         "engine cannot acquire product/CLI implementations", chain, caller=caller)
+        elif origin["module_id"] == "application" and owner["module_id"] != "application" and (
+                ref.text, target.text) not in policy.get("valid_application", set()):
+            findings.add("application_private_dependency", source, line, target.text,
+                         "application must enter an exact original public interface", chain, caller=caller)
+        elif (origin["module_id"] == "16" or role == "contract") and (
                 owner["module_id"] != "16" or target_role != "contract"):
             findings.add("contract_runtime_dependency", source, line, target.text,
                          context + "neutral contracts cannot acquire runtime or domain implementations", chain, caller=caller)
@@ -1064,7 +1175,7 @@ def _behavior_facts(meta, node, scope, called, modules, package, policy, behavio
         if parts:
             fields, refs = _provenance(parts, scope, modules, package, policy["identity_fields"], budget)
             if fields or refs:
-                behavior.append(("identity", path, node.lineno, fields, refs, (), scope.definition))
+                behavior.append(("identity", path, node.lineno, fields, refs, (), scope.definition, None))
     if ((common or role in ("common", "authority", "assembly")) and policy["operator_calls"]
             and isinstance(node, ast.Call) and any(target.text in policy["operator_calls"]
                 for target, _ in _definition_targets(called, modules, exports, budget))):
@@ -1072,7 +1183,7 @@ def _behavior_facts(meta, node, scope, called, modules, package, policy, behavio
                                    modules, package, policy["authority_fields"], budget,
                                    narrow_ports=policy["narrow_ports"])
         if fields or refs:
-            behavior.append(("authority", path, node.lineno, fields, refs, called, scope.definition))
+            behavior.append(("authority", path, node.lineno, fields, refs, called, scope.definition, id(node.func)))
 
 
 def _definition_targets(refs, modules, exports, budget):
@@ -1083,7 +1194,7 @@ def _definition_targets(refs, modules, exports, budget):
 
 
 def _check_behavior(behavior, modules, exports, policy, findings, budget):
-    for kind, path, line, fields, refs, called, caller in behavior:
+    for kind, path, line, fields, refs, called, caller, use_id in behavior:
         budget.check()
         if kind == "identity":
             expected = "generic control dispatches on common capabilities, not concrete domain identity"
@@ -1094,6 +1205,14 @@ def _check_behavior(behavior, modules, exports, policy, findings, budget):
                     findings.add("common_identity_dispatch", path, line, target.text, expected, chain, caller=caller)
         elif any(target.text in policy["operator_calls"] for target, _ in
                  _definition_targets(called, modules, exports, budget)):
+            # An exact, fully proved port may carry a bounded prebound callback
+            # whose protected creator retains authority. A field-name alarm
+            # is not stronger evidence than the complete source certificate.
+            # The particular AST call is required; another call on the same
+            # line, or an ordinary allowed edge, cannot inherit this result.
+            if any((caller, use_id, target.text) in policy["approved_calls"] for target, _ in
+                   _definition_targets(called, modules, exports, budget)):
+                continue
             expected = "operator call receives only its narrow capability port"
             for name in sorted(fields):
                 findings.add("operator_authority", path, line, "field:" + name, expected, caller=caller)
@@ -1171,7 +1290,8 @@ def _collect_module(meta, tree, modules, budget, rows, exports, uses, behavior, 
                                 for alias in node.names if alias.name != "*")
             if isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names):
                 findings.add("unresolved_export", path, node.lineno, "*", "explicit runtime import identities")
-            if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load) and node not in prefixes:
+            if (isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load)
+                    and node not in prefixes and not getattr(node, "_gate_descriptor", False)):
                 for ref in _expression(node, scope, modules, package, budget):
                     uses.append((path, node.lineno, ref, scope.definition, id(node)))
             called = ()
@@ -1194,7 +1314,8 @@ def _collect_module(meta, tree, modules, budget, rows, exports, uses, behavior, 
                     policy["dynamic_calls"].append((meta, node, scope, "attribute"))
                     uses.extend((path, node.lineno, ref, scope.definition, id(node)) for ref in
                                 _expression(node, scope, modules, package, budget))
-                if any(ref.text.replace(":", ".") in _SOURCE_LOADER_PATHS for ref in called):
+                if (any(ref.text.replace(":", ".") in _SOURCE_LOADER_PATHS for ref in called)
+                        and not production.loader_site(policy.get("certificates", ()), scope.definition, node)):
                     findings.add("unresolved_dynamic", path, node.lineno, "runtime source execution",
                                  "a mechanically verified closed route, not arbitrary source execution", caller=scope.definition)
                 if not called and isinstance(node.func, (ast.Call, ast.Subscript)):
@@ -1218,6 +1339,11 @@ def _validate_policy_definitions(modules, exports, policy, findings, budget):
 
     for reference, owner in policy["definitions"].items():
         declared(reference, assembly=owner["role"] == "assembly")
+        module = reference.partition(":")[0]
+        if owner["module_id"] == "application" and modules.get(module, {}).get("path") not in {
+                path for path, value in policy["owners"].items() if value["module_id"] == "application"}:
+            findings.add("invalid_policy_definition", POLICY_PATH, 1, reference,
+                         "engine definitions cannot be reclassified as applications")
     for caller, _ in policy["edges"]:
         declared(caller)
 
@@ -1238,20 +1364,35 @@ def _validate_policy_definitions(modules, exports, policy, findings, budget):
     policy["edges"] = {(caller, resolved(target)) for caller, target in sorted(policy["edges"])}
     for key in ("identity_symbols", "operator_calls", "narrow_ports"):
         policy[key] = {resolved(reference) for reference in sorted(policy[key])}
+    policy["valid_application"] = set()
+    for public, original in policy.get("application", ()):
+        mod, _, name = public.partition(":")
+        meta = modules.get(mod)
+        # Published facades or individually declared public SDK definitions;
+        # a private engine module is not made public by writing it in policy.
+        public_module = mod in {"demiflow", "demiflow.data", "demiflow.pipeline", "demiflow.objects",
+                               "demiflow.errors", "demiflow.agent", "demiflow.operator_llm", "demiflow.execution"}
+        public_name = bool(name) and all(part and not part.startswith("_") for part in name.split("."))
+        if (not meta or not public_module or not public_name or resolved(public) != original
+                or not declared(original)):
+            findings.add("invalid_application_interface", POLICY_PATH, 1, public,
+                         "exact published facade and its original public definition")
+        else:
+            policy["valid_application"].add((public, original))
 
 
 class _Unproved(ValueError):
     pass
 
 
-def _function(reference, modules):
+def _function(reference, modules, *, allow_lambda=False):
     module, _, name = reference.partition(":")
     meta = modules.get(module)
     found = meta and meta["definitions"].get(name)
-    if not found or not isinstance(found.get("node"), ast.FunctionDef):
+    if not found or not isinstance(found.get("node"), (ast.FunctionDef, ast.Lambda) if allow_lambda else ast.FunctionDef):
         raise _Unproved("proof target is not an original synchronous function")
     node = found["node"]
-    if node.decorator_list or node.args.vararg or node.args.kwarg:
+    if getattr(node, "decorator_list", ()) or node.args.vararg or node.args.kwarg:
         raise _Unproved("decorated or variadic proof targets are not supported")
     return meta, node
 
@@ -1281,7 +1422,7 @@ def _validate_port_proofs(modules, exports, policy, findings, budget):
             if set(proof["arguments"]) != set((*positional, *keyword)):
                 raise _Unproved("argument proof does not match every original parameter")
             if "caller" in proof:
-                _function(proof["caller"], modules)
+                _function(proof["caller"], modules, allow_lambda=True)
                 owner = policy["definitions"].get(proof["caller"])
                 if owner is None or owner.get("phase") != proof["phase"]:
                     raise _Unproved("phase is not the exact protected caller phase")
@@ -1399,6 +1540,11 @@ class _ArgumentProof:
 
     def match(self, expr, expected, scope, before, depth=0):
         self.admit(depth)
+        fact = production.source_fact(self.policy.get("certificates", ()), scope.definition, expr)
+        if fact is not None:
+            if fact != expected:
+                raise _Unproved("actual lifecycle source has a different capability")
+            return
         if isinstance(expr, ast.Name):
             holder, aliases = scope.lookup(expr.id)
             if len(aliases) != 1 or aliases[0] is None:
@@ -1410,6 +1556,8 @@ class _ArgumentProof:
             return self.match(value, expected, holder, before, depth + 1)
         if expected["kind"] == "callback":
             return self.callback(expr, expected["result"], scope, before, depth + 1)
+        if expected["kind"] == "partial":
+            return self.partial(expr, expected, scope, before, depth + 1)
         if isinstance(expr, ast.Constant) and (expr.value is None or type(expr.value) in (str, int, float, bool)):
             actual = {"kind": "literal"}
         elif isinstance(expr, ast.Dict):
@@ -1431,6 +1579,9 @@ class _ArgumentProof:
 
     def origin(self, expr, scope, before, depth):
         self.admit(depth)
+        fact = production.source_fact(self.policy.get("certificates", ()), scope.definition, expr)
+        if fact is not None:
+            return fact
         if isinstance(expr, ast.Name):
             holder, aliases = scope.lookup(expr.id)
             if len(aliases) != 1 or aliases[0] is None:
@@ -1458,6 +1609,35 @@ class _ArgumentProof:
                 raise _Unproved("projection is not a proved finite field")
             return parent["fields"][key]
         raise _Unproved("expression has no established capability origin")
+
+    def partial(self, expr, expected, scope, before, depth):
+        """Actual functools.partial; no arbitrary callable wrappers or kwargs."""
+        self.admit(depth)
+        if (not isinstance(expr, ast.Call) or self.target(expr.func, scope) != "functools:partial"
+                or not expr.args or any(isinstance(arg, ast.Starred) for arg in expr.args)
+                or any(kw.arg is None for kw in expr.keywords)):
+            raise _Unproved("callback is not an actual fixed functools.partial")
+        target = self.target(expr.args[0], scope)
+        if target != expected["target"]:
+            raise _Unproved("partial has a different original target")
+        proof = self.policy["capabilities"].get(target)
+        if proof is None or not proof["valid"] or proof["result"] != expected["result"]:
+            raise _Unproved("partial target has no complete reviewed result contract")
+        meta, node = _function(target, self.modules)
+        positional, keyword, defaults = _signature(node)
+        if len(expr.args) - 1 > len(positional):
+            raise _Unproved("partial captures unexpected positional arguments")
+        captures = dict(zip(positional, expr.args[1:]))
+        for kw in expr.keywords:
+            if kw.arg in captures or kw.arg not in (*positional, *keyword):
+                raise _Unproved("partial has duplicate or unknown captures")
+            captures[kw.arg] = kw.value
+        if set(captures) != set(expected["captures"]):
+            raise _Unproved("partial capture set differs from its finite contract")
+        if {**expected["arguments"], **expected["captures"]} != proof["arguments"]:
+            raise _Unproved("partial does not cover the complete original signature")
+        for name, value in captures.items():
+            self.match(value, expected["captures"][name], scope, before, depth + 1)
 
     def callback(self, expr, result, scope, before, depth):
         self.admit(depth)
@@ -1610,7 +1790,8 @@ def _check_dynamic(modules, exports, policy, uses, findings, budget):
             policy["dynamic_calls"].append((meta, node, scope, "import"))
         if Ref("builtins", "getattr") in called:
             policy["dynamic_calls"].append((meta, node, scope, "attribute"))
-        if any(ref.text.replace(":", ".") in _SOURCE_LOADER_PATHS for ref in called):
+        if (any(ref.text.replace(":", ".") in _SOURCE_LOADER_PATHS for ref in called)
+                and not production.loader_site(policy.get("certificates", ()), scope.definition, node)):
             findings.add("unresolved_dynamic", meta["path"], node.lineno, "reexported runtime source execution",
                          "a mechanically verified closed route, not arbitrary source execution", caller=scope.definition)
     for meta, node, scope, kind in policy["dynamic_calls"]:
@@ -1734,6 +1915,12 @@ def _scan(repository, fixed, policy, findings, budget):
             meta["source_sha256"] = hashlib.sha256(raw).hexdigest()
             meta["syntax_nodes"] = nodes
             _index_module(meta, tree, modules, budget, exports, findings, load_literal)
+            production.observe(policy.get("certificates", ()), meta,
+                lambda reference, path: _ownership(reference, path, policy),
+                lambda kind, detail: findings.add("invalid_production_certificate", meta["path"], 1, kind, detail))
+            production.observe_optional(policy.get("optional_closure"), meta,
+                lambda reference, path: _ownership(reference, path, policy),
+                lambda kind, detail: findings.add("invalid_optional_closure", meta["path"], 1, kind, detail))
             definition_count += len(meta["definitions"])
             budget.admit("rows", definition_count)
             if module in policy["proof_modules"]:
@@ -1741,6 +1928,10 @@ def _scan(repository, fixed, policy, findings, budget):
             else:
                 _release_module(meta)
         del tree, raw
+        production.finish(policy.get("certificates", ()),
+            lambda kind, detail: findings.add("invalid_production_certificate", POLICY_PATH, 1, kind, detail))
+        production.finish_optional(policy.get("optional_closure"),
+            lambda kind, detail: findings.add("invalid_optional_closure", POLICY_PATH, 1, kind, detail))
         _validate_policy_definitions(modules, exports, policy, findings, budget)
         _validate_port_proofs(modules, exports, policy, findings, budget)
         _validate_optional_proofs(modules, exports, policy, findings, budget)
