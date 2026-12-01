@@ -6,14 +6,12 @@ import inspect
 import json
 from collections.abc import Mapping
 from demiflow.data.datasink import Datasink, WriteContext
-from demiflow.execution.contracts.dataflow import FIXED_SCAN_BATCHES, ArtifactRef, DriverServices, KernelSpec, Record, RuntimeServices, stage_resident_bytes
+from demiflow.execution.contracts.dataflow import FIXED_SCAN_BATCHES, ArtifactRef, DriverServices, KernelSpec
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, UnresolvedCommit, document, identifier, identity
 from demiflow.execution.storage.state_artifacts import atomic_bytes
-from demiflow.execution.contracts.record_codec import encode_record as _encode_record
-from demiflow.execution.storage.reading import read_sink_json as _read_json
-from demiflow.execution.contracts.dataflow_codec import artifact_reference_fields as _artifact_json, decode_sink_reference as _artifact_from_json, sink_non_mapping_values as _manifest_non_mapping_values
-from demiflow.execution.contracts.dataflow_codec import RECORDS_MEDIA, MANIFEST_MEDIA, PUBLICATION_MEDIA, _MANIFEST_SCHEMA, _COMBINED_SCHEMA, _PUBLICATION_SCHEMA
+from demiflow.execution.contracts.dataflow_codec import artifact_reference_fields as _artifact_json, decode_sink_reference as _artifact_from_json
+from demiflow.execution.contracts.dataflow_codec import _COMBINED_SCHEMA, _PUBLICATION_SCHEMA
 _DURABLE_METHODS = ("prepare", "commit", "inspect", "abort")
 
 
@@ -430,22 +428,6 @@ class _DataflowArtifactSink(Datasink):
         if reply.present is not None or reply.charged_bytes != 0:
             raise DataflowError('UNKNOWN_EFFECT', 'Publication material release is not confirmed')
 
-def _partition_id(spec: KernelSpec, services: RuntimeServices) -> str:
-    lease = services.assignment.lease
-    configured = spec.configuration.get("partition_id")
-    if services.work is not None:
-        current = services.work.partition_id
-        if configured is not None and configured != current:
-            raise DataflowError("FENCED", "Sink partition is not the active work")
-        return current
-    if configured is not None:
-        if configured not in lease.partition_ids:
-            raise DataflowError("FENCED", "Sink partition is not in the worker lease")
-        return configured
-    if len(lease.partition_ids) == 1:
-        return lease.partition_ids[0]
-    raise DataflowError("INVALID_CONTRACT", "Sink partition id is ambiguous for this lease")
-
 def chunk_terminal_supported(graph):
     """Prove that the existing consumer can accept ordered chunk row output.
 
@@ -517,118 +499,6 @@ def completion_business_minimum(*, bounds):
     """
     return min(bounds.max_spill_bytes, 65536)
 
-
-def prepare_sink_partition(records, *, spec: KernelSpec, services: RuntimeServices) -> ArtifactRef:
-    if not isinstance(spec, KernelSpec):
-        raise DataflowError("INVALID_CONTRACT", "prepare_sink_partition requires a KernelSpec")
-    bounds = services.bounds
-    store = services.store
-    partition_id = _partition_id(spec, services)
-    sink_id = spec.configuration.get("sink_id") or spec.kind
-    identifier(sink_id)
-    rows, total, columns = 0, 0, None
-    non_mapping_values = has_materials = False
-    chunks = []
-    for record in records:
-        services.check_stop()
-        if not isinstance(record, Record):
-            raise DataflowError("INVALID_CONTRACT", "Sink staging requires Record values")
-        encoded = _encode_record(record, bounds, resident_bytes=stage_resident_bytes(getattr(services, 'assignment', None)), retained=total + 64 * len(chunks))
-        has_materials |= bool(record.material_refs)
-        rows += 1
-        total += len(encoded) + 1
-        if rows > bounds.max_output_rows:
-            raise DataflowError("BUDGET_EXCEEDED", "Sink partition row count exceeds budget")
-        if total > bounds.max_batch_bytes:
-            raise DataflowError("BUDGET_EXCEEDED", "Sink partition byte count exceeds budget")
-        if record.inline is not None and not isinstance(record.inline, Mapping):
-            non_mapping_values = True
-            columns = None
-        elif not non_mapping_values and columns is None and isinstance(record.inline, Mapping):
-            columns = sorted(record.inline)
-        chunks.append(encoded + b"\n")
-    from demiflow.execution.storage.segments import MATERIAL_RECORDS_MEDIA
-    media = MATERIAL_RECORDS_MEDIA if has_materials else RECORDS_MEDIA
-    data_ref = store.put(iter(chunks), max_bytes=bounds.max_batch_bytes, media_type=media)
-    manifest = {"schema": _MANIFEST_SCHEMA, "sink_id": sink_id, "partition_id": partition_id,
-                "rows": rows, "bytes": total, "columns": columns,
-                "data_ref": _artifact_json(data_ref)}
-    if non_mapping_values:
-        manifest['non_mapping_values'] = True
-    raw = document(manifest, bounds.max_control_bytes)
-    return store.put(iter([raw]), max_bytes=bounds.max_control_bytes, media_type=MANIFEST_MEDIA)
-
-def combine_prepared_sinks(refs, *, sink_id: str, store, bounds):
-    identifier(sink_id)
-    if len(refs) > bounds.max_partitions:
-        raise DataflowError("BUDGET_EXCEEDED", "Prepared sink partition count exceeds budget")
-    partitions, seen = {}, set()
-    total_rows, total_bytes, columns = 0, 0, None
-    from demiflow.execution.storage.record_schema import RecordSchemas
-    schemas = RecordSchemas(store=store, bounds=bounds)
-    schema_ref, declared_schema = None, None
-    non_mapping_values = column_drift = schema_drift = False
-    for ref in refs:
-        manifest = _read_json(store, ref, max_bytes=bounds.max_control_bytes, media_type=MANIFEST_MEDIA)
-        if type(manifest) is not dict or manifest.get("schema") != _MANIFEST_SCHEMA:
-            raise DataflowError("CORRUPT_ARTIFACT", "Invalid prepared sink manifest")
-        if manifest.get("sink_id") != sink_id:
-            raise DataflowError("INVALID_CONTRACT", "Prepared manifest belongs to a different sink")
-        non_mapping_values |= _manifest_non_mapping_values(manifest)
-        partition_id = manifest["partition_id"]
-        if partition_id in seen:
-            raise DataflowError("INVALID_CONTRACT",
-                                "Duplicate prepared partition; two workers submitted one partition")
-        seen.add(partition_id)
-        if manifest.get('schema_ref') is not None:
-            current_ref = _artifact_from_json(manifest['schema_ref'])
-            current = schemas.read(current_ref)
-            if declared_schema is not None and not declared_schema.equals(current, check_metadata=True):
-                schema_drift = True
-            schema_ref, declared_schema = current_ref, current
-        manifest_columns = manifest["columns"]
-        if manifest_columns is not None:
-            if columns is None:
-                columns = manifest_columns
-            elif manifest_columns != columns:
-                column_drift = True
-        entries = manifest.get('partitions', [manifest])
-        if not isinstance(entries, list) or len(entries) + len(partitions) > bounds.max_partitions:
-            raise DataflowError('BUDGET_EXCEEDED', 'logical sink partition count exceeds bound')
-        if sum(p['rows'] for p in entries) != manifest['rows'] or sum(p['bytes'] for p in entries) != manifest['bytes']:
-            raise DataflowError('CORRUPT_ARTIFACT', 'logical sink partition totals disagree')
-        for part in entries:
-            pid = part['partition_id']
-            if pid in partitions:
-                raise DataflowError('INVALID_CONTRACT', 'duplicate logical sink partition')
-            _artifact_from_json(part['data_ref'])
-            entry = {'partition_id': pid, 'rows': part['rows'], 'bytes': part['bytes'],
-                     'data_ref': part['data_ref'], 'scalar': manifest.get('scalar')}
-            if 'block_partition' in part:
-                from demiflow.execution.contracts.dataflow import BlockPartition
-                tag = BlockPartition(**part['block_partition'])
-                if tag.count > bounds.max_partitions:
-                    raise DataflowError('BUDGET_EXCEEDED', 'logical partition count exceeds bound')
-                entry['block_partition'] = dict(part['block_partition'])
-            partitions[pid] = entry
-        total_rows += manifest["rows"]
-        total_bytes += manifest["bytes"]
-    if non_mapping_values:
-        columns = schema_ref = None
-    elif schema_drift:
-        raise DataflowError('SOURCE_CHANGED', 'Prepared partition Arrow schema drifted')
-    elif column_drift:
-        raise DataflowError('SOURCE_CHANGED', 'Prepared partition schema drifted')
-    def order(part):
-        tag = part.get('block_partition')
-        return (tag['occurrence_id'], tag['index']) if tag else (part['partition_id'], -1)
-    combined = {"schema": _COMBINED_SCHEMA, "sink_id": sink_id,
-                "partitions": sorted(partitions.values(), key=order),
-                "total_rows": total_rows, "total_bytes": total_bytes, "columns": columns}
-    if schema_ref is not None:
-        combined['schema_ref'] = _artifact_json(schema_ref)
-    document(combined, bounds.max_control_bytes)
-    return combined
 
 def publication_blocks(manifest, *, store, bounds, batch_rows, publication_workspace,
                        publication_metadata, declared_schema=None, fixed_scan_batches=False, finite=False):

@@ -130,33 +130,29 @@ def test_schema_metadata_is_bounded_and_corruption_is_not_inferred():
         decode('x' * 1000, bounds=bounds)
 
 
-def test_combined_schema_conflict_rejected_and_legacy_missing_field_preserved():
-    # Component check for the original sink-combine authority. No alternate
-    # publication or row execution is introduced by this store-boundary fixture.
-    from test_runtime_v3_k import services
-    from demiflow.execution.storage.record_schema import RecordSchemas
-    from demiflow.execution.outputs.sinks import combine_prepared_sinks
-    from demiflow.execution.contracts.dataflow_codec import artifact_reference_fields as _artifact_json, RECORDS_MEDIA, MANIFEST_MEDIA
-    from demiflow.execution.contracts.recovery_contract import document
+def test_combined_schema_conflict_rejected_and_missing_field_preserved(tmp_path):
+    from test_runtime_v3_artifact_accounting import store_fixture
     from demiflow.execution.contracts.dataflow_errors import DataflowError
-    svc = services()
-    schemas = RecordSchemas(svc)
-    data_ref = svc.store.put(iter([b'']), max_bytes=1, media_type=RECORDS_MEDIA)
-    def manifest(index, schema):
-        value = {'schema': 'demiflow.dataflow_sink_manifest.v3', 'sink_id': 'materialize',
-            'partition_id': 'p' + str(index), 'rows': 0, 'bytes': 0, 'columns': ['k'],
-            'data_ref': _artifact_json(data_ref)}
-        if schema is not None:
-            value['schema_ref'] = _artifact_json(schemas.put(schema))
-        raw = document(value)
-        return svc.store.put(iter([raw]), max_bytes=len(raw), media_type=MANIFEST_MEDIA)
-    left = manifest(0, pa.schema([('k', pa.int32())]))
-    right = manifest(1, pa.schema([('k', pa.large_string())]))
-    with pytest.raises(DataflowError, match='schema drifted'):
-        combine_prepared_sinks([left, right], sink_id='materialize', store=svc.store, bounds=svc.bounds)
-    old = manifest(0, None)
-    combined = combine_prepared_sinks([old], sink_id='materialize', store=svc.store, bounds=svc.bounds)
-    assert 'schema_ref' not in combined
+    from demiflow.execution.storage.record_schema import RecordSchemas
+    from demiflow.execution.contracts.dataflow import ArtifactRef
+    from output_v4_fixtures import whole_work, write_rows, combine
+    with store_fixture(tmp_path) as (_, store, port):
+        bounds, action = port._bounds, port._action.action_id
+        works = [whole_work(action, partition='p' + str(i)) for i in range(3)]
+        def staged(index, schema):
+            return write_rows([], action_id=action, sink_id='materialize', work=works[index],
+                              store=store, bounds=bounds, schema=schema)
+        left = staged(0, pa.schema([('k', pa.int32())]))
+        right = staged(1, pa.schema([('k', pa.large_string())]))
+        with pytest.raises(DataflowError, match='type, nullability or metadata'):
+            combine([left, right], works[:2], sink_id='materialize', store=store, bounds=bounds)
+        empty = staged(1, None)
+        combined = combine([left, empty], works[:2], sink_id='materialize', store=store, bounds=bounds)
+        assert RecordSchemas(store=store, bounds=bounds).read(ArtifactRef(**combined['schema_ref'])).equals(
+            pa.schema([('k', pa.int32())]), check_metadata=True)
+        typed_addition = staged(2, pa.schema([('extra', pa.string())]))
+        grown = combine([left, empty, typed_addition], works, sink_id='materialize', store=store, bounds=bounds)
+        assert grown['columns'] == ['extra', 'k']
 
 
 @pytest.mark.parametrize('composition', ['blocks', 'union'])

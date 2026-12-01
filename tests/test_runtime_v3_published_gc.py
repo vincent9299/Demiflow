@@ -75,17 +75,21 @@ def test_old_and_pending_native_state_roots_keep_nested_record_payload_schema_an
         from demiflow.execution.outputs.sinks import _DataflowArtifactSink
         sink=_DataflowArtifactSink(sink_id='test',store=store,action=port._action,
                                    bounds=port._bounds,configuration={})
-        old = CommitCoordinator(port._action).commit(1,outputs={'test':(sink,{
-            'schema':'demiflow.dataflow_sink_combined.v3','sink_id':'test','partitions':[],
-            'total_rows':0,'total_bytes':0})},position=SourcePosition('fixture',0),
-            states={'dataflow-cut-v3':{'contributions':[{'operator_states':{'node':asdict(image)}}]}})
+        from output_v4_fixtures import whole_work, write_rows, combine
+        work = whole_work(port._action.action_id)
+        output = write_rows([], action_id=port._action.action_id, sink_id='test', work=work,
+                            store=store, bounds=port._bounds)
+        publication_manifest = combine([output], [work], sink_id='test', store=store, bounds=port._bounds)
+        old = CommitCoordinator(port._action).commit(1, outputs={'test': (sink, publication_manifest)},
+            position=SourcePosition('fixture', 0),
+            states={'dataflow-cut-v3': {'contributions': [{'operator_states': {'node': asdict(image)}}]}})
         assert old['status']=='acked'
         native = StateArtifacts(run).put('pending-state',{'contributions':[{'operator_states':{'node':asdict(image)}}]})
         run.journal.begin_commit(run.fence,port._action.action_id,2,
             {'position':SourcePosition('fixture',0).to_dict(),'states':{'dataflow-cut-v3':native},'sinks':[]})
         garbage = put(store,b'never-referenced')
         result=collect(store,port)
-        assert result['blocked'] is None and result['bytes'] == garbage.size_bytes
+        assert result['blocked'] is None and result['bytes'] == garbage.size_bytes + output.size_bytes
         assert not store.inspect(garbage)
         for ref in (payload,schema,leaf,manifest,seal,image):
             assert store.inspect(ref)

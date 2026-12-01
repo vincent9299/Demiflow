@@ -31,11 +31,11 @@ def make_physical(action_id, graph, store, **kwargs):
     return replace(value, plan_id=compute_physical_digest(value))
 
 
-def _sealed_coordinator(env, physical):
+def _sealed_coordinator(env, physical, graph=None):
     from demiflow.execution.seal.plan import seal_dataflow
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     if env.ctx.journal.source_binding(env.action.action_id + '-dataflow-sealed') is None:
-        seal_dataflow(env.action, make_graph(env.action.action_id), physical, store=env.store)
+        seal_dataflow(env.action, make_graph(env.action.action_id) if graph is None else graph, physical, store=env.store)
     return DataflowCheckpointCoordinator(env.action, physical, store=env.store)
 
 
@@ -266,6 +266,17 @@ def _actual_completion(env, physical, work, *, buffers=(), sinks=None, boot='boo
     return env.store.put(iter((raw,)), max_bytes=len(raw), media_type=WORK_COMPLETION_MEDIA)
 
 
+def _two_terminal_graph(action_id):
+    # Both residency phases really own a terminal; a source/transform stage
+    # cannot attach a fabricated output to its completion.
+    from demiflow.execution.contracts.dataflow_codec import compute_graph_digest
+    graph = make_graph(action_id)
+    nodes = tuple(replace(node, kind='terminal', kernel=replace(node.kernel, kind='take_all'))
+                  for node in (graph.nodes[0], graph.nodes[-1]))
+    graph = replace(graph, nodes=nodes, edges=(), sources=(), terminals=tuple(node.occurrence_id for node in nodes))
+    return replace(graph, dag_id=compute_graph_digest(graph))
+
+
 def test_whole_checkpoint_inherits_only_acked_completion_and_reads_only_current_carrier(monkeypatch):
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     from demiflow.execution.checkpoint.residency import finite_metadata
@@ -274,7 +285,7 @@ def test_whole_checkpoint_inherits_only_acked_completion_and_reads_only_current_
     from test_runtime_v3_h import driver_env
 
     with driver_env('whole-recovery-projection') as env:
-        graph = make_graph(env.action.action_id)
+        graph = _two_terminal_graph(env.action.action_id)
         physical = make_physical(env.action.action_id, graph, env.store)
         base = physical.stages[0]
         stages = (replace(base, partitions=('p0',), occurrences=base.occurrences[:1]),
@@ -288,7 +299,7 @@ def test_whole_checkpoint_inherits_only_acked_completion_and_reads_only_current_
         ref = _actual_completion(env, physical, finished, buffers=(leaf,), sinks={SINK_ID: original_output})
         sink = make_adapter(env.action, physical, env.store)
         sinks = {SINK_ID: sink}
-        coord = _sealed_coordinator(env, physical)
+        coord = _sealed_coordinator(env, physical, graph)
         try:
             first = finite_metadata(active_stages=('stage-0',), completed_stages=(), phase_done=True,
                                     satisfied_splits=(), finite_seals={})
@@ -336,7 +347,7 @@ def test_whole_checkpoint_inherits_only_acked_completion_and_reads_only_current_
         monkeypatch.setattr(type(sink), 'commit', no_recompute)
         older = env.ctx.journal.execution_commit(previous.commit_id)['prepared']['state']['dataflow-cut-v3']
         (env.ctx.directory / older['path']).unlink()
-        reopened = _sealed_coordinator(env, physical)
+        reopened = _sealed_coordinator(env, physical, graph)
         try:
             assert reopened.recover(sinks=sinks) == current
             # The current carrier still owns this descendant of WorkCompletion.
@@ -489,7 +500,7 @@ def test_live_resume_releases_prepared_candidate_holds_only_after_original_exit(
 def test_current_whole_cut_omits_only_work_completed_by_previous_ack(phase_kind):
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     from demiflow.execution.checkpoint.residency import DURABLE_SCHEMA, durable_metadata, finite_metadata
-    from test_runtime_v3_d import SINK_ID, make_adapter
+    from test_runtime_v3_d import SINK_ID, make_adapter, prepare_partition
     from test_runtime_v3_h import driver_env
 
     with driver_env('whole-current-membership') as env:
@@ -509,7 +520,9 @@ def test_current_whole_cut_omits_only_work_completed_by_previous_ack(phase_kind)
         coord = _sealed_coordinator(env, physical)
         sinks = {SINK_ID: make_adapter(env.action, physical, env.store)}
         finished, running = works
-        ref = _actual_completion(env, physical, finished)
+        finished_output = prepare_partition(env.action, physical, env.store, finished.partition_id, [])
+        running_output = prepare_partition(env.action, physical, env.store, running.partition_id, [])
+        ref = _actual_completion(env, physical, finished, sinks={SINK_ID: finished_output})
 
         def begin(selected, *, complete=None):
             ids = tuple(compute_participant_id(work.stage_id, work.partition_id) for work in selected)
@@ -520,7 +533,7 @@ def test_current_whole_cut_omits_only_work_completed_by_previous_ack(phase_kind)
 
         def ordinary(cut):
             return CutContribution(cut.cut_id, compute_participant_id(running.stage_id, running.partition_id),
-                'boot', (), {}, {}, (), (), {}, False, schema='demiflow.dataflow_cut_contribution.v4',
+                'boot', (), {}, {}, (), (), {SINK_ID: running_output}, False, schema='demiflow.dataflow_cut_contribution.v4',
                 work_id=running.work_id, allocation_id='allocation', assignment_epoch=3)
 
         try:
