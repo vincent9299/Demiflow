@@ -198,3 +198,27 @@ def test_retry_reserves_archived_bytes_before_second_sql_fetch_and_does_not_char
     assert journal.reserve_http_retry(request, expected_attempt=1, expected_status=503, max_attempts=2)
     journal.response(request, {'status_code': 200})
     journal.close()
+
+
+def test_exact_history_reader_admits_original_bytes_before_fetch_and_never_falls_forward(tmp_path):
+    from demiflow.execution.journal.request_history import HistoryPosition
+    from demiflow.execution.journal.request_history_read import read_attempt_component
+    path, evidence = old_history(tmp_path)
+    request = evidence['requests'][0]
+    key = request_key(request)
+    before = path.read_bytes()
+    queries = []
+    with sqlite3.connect(path.as_uri() + '?mode=ro', uri=True) as db:
+        db.execute('BEGIN')
+        db.set_trace_callback(queries.append)
+        class RefuseRaw:
+            def reserve_raw(self, size):
+                assert size > 0
+                raise MemoryError('original owner refuses stored bytes')
+        with pytest.raises(MemoryError, match='original owner'):
+            read_attempt_component(db, HistoryPosition(str(path), key, 1), 'response',
+                                   max_bytes=1024**2, memory_admission=RefuseRaw())
+        assert not any(query.startswith('SELECT response_json FROM') for query in queries)
+        with pytest.raises(KeyError):
+            read_attempt_component(db, HistoryPosition(str(path), key, 99), 'response', max_bytes=1024**2)
+    assert path.read_bytes() == before

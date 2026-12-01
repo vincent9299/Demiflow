@@ -158,7 +158,10 @@ def read_run_call_evidence(directory, run_id, reference, *, deadline=None):
     with read_run(root, deadline=cutoff if deadline is None else min(deadline, cutoff)) as reader:
         if reader.manifest_identity()['run_id'] != run_id:
             raise RunReadError('Evidence belongs to a different run', code='invalid_request')
-        return ref.stored_document(reader.db, max_bytes=1024**2)
+        from .request_history import HistoryPosition
+        from .request_history_read import read_attempt_component
+        return json.loads(read_attempt_component(reader.db,
+            HistoryPosition(ref.journal_path, ref.request_id, ref.attempt), ref.kind, max_bytes=1024**2))
 
 
 def fit_table_prefix(attempt, action_id):

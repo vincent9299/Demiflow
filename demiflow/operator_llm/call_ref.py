@@ -32,56 +32,19 @@ class PromptRecordRef:
         return cls(**value)
 
     def read(self, root=None, *, max_bytes=None, restore_inputs=True, resolve_locations=True):
-        if max_bytes is not None and (type(max_bytes) is not int or not 1 <= max_bytes <= 16 * 1024**2):
-            raise ValueError('Invalid call evidence byte budget')
+        """Read this original attempt through the history owner's closed port."""
+        from demiflow.execution.journal.request_history import HistoryPosition
+        from demiflow.execution.journal.request_history_read import read_history_component
         path = Path(self.journal_path)
         if not path.is_absolute():
             path = Path(root or '.') / path
-        path = resolve_local_artifact(path) if resolve_locations else path.absolute()
-        db = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5)
-        try:
-            if max_bytes is not None:
-                import time
-                deadline = time.monotonic() + 5
-                db.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
-                db.execute('PRAGMA cache_size=-2048')
-                db.execute('PRAGMA mmap_size=0')
-                db.execute('PRAGMA trusted_schema=OFF')
-            db.execute('BEGIN')
-            value = self.stored_document(db, max_bytes=max_bytes)
-            if restore_inputs:
-                from .sqlite_offline import restore
-                return restore(value)
-            return value
-        finally:
-            db.close()
-
-    def stored_document(self, db, *, max_bytes):
-        """Read one stored attempt through an already-open read transaction."""
-        column = {'request': 'request_json', 'response': 'response_json', 'error': 'error_json'}[self.kind]
-        if type(self.attempt) is not int or self.attempt < 1:
-            raise ValueError('A call reference attempt must be positive')
-        archives = db.execute("SELECT 1 FROM sqlite_master WHERE name='recovery_events'").fetchone()
-        archived = (db.execute('SELECT 1 FROM recovery_events WHERE request_key=? AND attempt=?',
-                              (self.request_id, self.attempt)).fetchone() if archives else None)
-        if archived is not None:
-            selected = _archived_response_column(db) if self.kind == 'response' else column
-            query = ' FROM recovery_events WHERE request_key=? AND attempt=?'
-            parameters = (self.request_id, self.attempt)
-        else:
-            current = (db.execute('SELECT COALESCE(MAX(attempt),0)+1 FROM recovery_events '
-                'WHERE request_key=?', (self.request_id,)).fetchone()[0] if archives else 1)
-            if current != self.attempt:
-                raise KeyError(self.request_id + '/' + self.kind)
-            selected, query, parameters = column, ' FROM calls WHERE request_key=?', (self.request_id,)
-        if max_bytes is not None:
-            size = db.execute('SELECT length(CAST(' + selected + ' AS BLOB))' + query, parameters).fetchone()
-            if size and size[0] is not None and size[0] > max_bytes:
-                raise ValueError('Call evidence exceeds byte budget')
-        row = db.execute('SELECT ' + selected + query, parameters).fetchone()
-        if row is None or row[0] is None:
-            raise KeyError(self.request_id + '/' + self.kind)
-        return json.loads(row[0])
+        raw = read_history_component(HistoryPosition(str(path), self.request_id, self.attempt),
+            self.kind, max_bytes=max_bytes, resolve_locations=resolve_locations)
+        value = json.loads(raw)
+        if restore_inputs:
+            from .sqlite_offline import restore
+            return restore(value)
+        return value
 
 
 def read_call(ref, root=None):
