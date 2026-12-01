@@ -235,9 +235,15 @@ class RemotePrivateEmbeddingJournal(RemotePromptJournal):
         if scope is None or reservation is not None:
             raise DataflowError('INVALID_CONTRACT', 'Private embedding lost its original batch/request scope')
         occurrence, part = scope
-        command = super()._command(operation, request, value_ref=value_ref,
+        # This original protocol binds admission to a batch/part, while the
+        # run-native protocol binds a CALL_RESERVATION. Neither may manufacture
+        # the other's permission merely to derive its RPC id.
+        from types import SimpleNamespace
+        fields = dict(operation=operation, action_id=self._action.action_id,
+            node_id=self._node_id, request_key=request_key(request),
             options={**(options or {}), 'row_scope': occurrence, 'request_part': part})
-        return replace(command, operation_id=_private_embedding_rpc_id(command))
+        return NativeJournalCommand(operation_id=_private_embedding_rpc_id(SimpleNamespace(**fields)),
+            request_ref=self._stage(request), value_ref=value_ref, reservation=None, **fields)
 
     def reserve(self, request):
         # The driver derives ceilings and the stable action/node/key admission.
