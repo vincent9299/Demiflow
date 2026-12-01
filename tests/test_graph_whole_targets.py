@@ -74,7 +74,7 @@ def test_create_file_and_two_whole_targets_preserve_input(tmp_path):
 def test_target_changed_after_admission_is_not_adopted(tmp_path, kind):
     path = tmp_path / 'target'
     if kind == 'file':
-        path.write_text('original\n')
+        path.write_text('{"id":99}\n')
         target = data.FileWriteTarget('json', str(path))
     else:
         lance.write_dataset(pa.table({'id': [99]}), str(path))
@@ -82,7 +82,7 @@ def test_target_changed_after_admission_is_not_adopted(tmp_path, kind):
     def foreign_publish(row):
         if row['id'] == 0:
             if kind == 'file':
-                path.write_text('foreign\n')
+                path.write_text('{"id":77}\n')
             else:
                 lance.write_dataset(pa.table({'id': [77]}), str(path), mode='overwrite')
         return row
@@ -90,7 +90,7 @@ def test_target_changed_after_admission_is_not_adopted(tmp_path, kind):
             data.local_execution(workers=3, worker_mode='thread'):
         data.range(3).map(foreign_publish).write(target, mode='overwrite').take(1)
     if kind == 'file':
-        assert path.read_text() == 'foreign\n'
+        assert path.read_text() == '{"id":77}\n'
     else:
         assert lance.dataset(str(path)).to_table()['id'].to_pylist() == [77]
 

@@ -33,6 +33,9 @@ def bind_lance_target(run, scope_id, spec):
             raise LanceWriteConflict('Create target already exists')
         if spec.expected_version is not None and base != spec.expected_version:
             raise LanceWriteConflict('Lance CAS baseline changed before source execution')
+        if base is not None and spec.mode == 'overwrite' and spec.schema is not None:
+            from .write_schema import overwrite_schema
+            overwrite_schema(current.schema, spec.schema, run.limits)
         if base is not None and spec.mode == 'append' and spec.schema is not None:
             from demiflow.lance.storage import require_compatible_schema
             from demiflow.errors import InvalidLanceRequest
@@ -81,6 +84,7 @@ class LanceSink(Datasink):
             from demiflow.lance.schema_merge import added_columns
             added_columns(self.spec, current.schema)
         append_schema = current.schema if self.spec.mode == 'append' and base is not None else None
+        overwrite_target = current.schema if self.spec.mode == 'overwrite' and base is not None else None
         if append_schema is not None and self.spec.schema is not None:
             from demiflow.lance.storage import require_compatible_schema
             require_compatible_schema(self.spec.schema, append_schema)
@@ -91,6 +95,9 @@ class LanceSink(Datasink):
         writer = None
         rows = logical_bytes = 0
         schema = self.spec.schema
+        if overwrite_target is not None and schema is not None:
+            from .write_schema import overwrite_schema
+            schema = overwrite_schema(overwrite_target, schema, self.run.limits)
         try:
             with path.open("xb") as stream:
                 from demiflow.lance.arrow_batches import arrow_batches
@@ -98,6 +105,11 @@ class LanceSink(Datasink):
                     self.run.check_stop()
                     if not isinstance(block, (pa.Table, pa.RecordBatch)):
                         raise RecoveryContractError("Lance staging requires native Arrow batches")
+                    if overwrite_target is not None:
+                        from .write_schema import overwrite_schema, complete_overwrite
+                        if schema is None:
+                            schema = overwrite_schema(overwrite_target, block.schema, self.run.limits)
+                        block = complete_overwrite(block, schema, self.run.limits)
                     rows += block.num_rows
                     logical_bytes += block.nbytes
                     if rows > self.run.limits["max_output_rows"]:
@@ -108,7 +120,7 @@ class LanceSink(Datasink):
                     # remain covered by the driver isolation, not by this estimate.
                     self.run.reserve_artifact_bytes(path, stream.tell() + 2 * block.get_total_buffer_size() + 65536)
                     schema = schema or block.schema
-                    block_schema = self.spec.schema or block.schema
+                    block_schema = schema if overwrite_target is not None else self.spec.schema or block.schema
                     if block.schema != block_schema:
                         if set(block.schema.names) == set(block_schema.names):
                             # Column order is supplied by the declared schema;
@@ -135,6 +147,8 @@ class LanceSink(Datasink):
                     stream.flush()
                     self.run.reserve_artifact_bytes(path, stream.tell())
                 if writer is None:
+                    if schema is None and overwrite_target is not None:
+                        schema = overwrite_target
                     if schema is None and self.spec.mode == 'merge' and base is not None:
                         schema = current.schema
                     if schema is None:
@@ -343,6 +357,11 @@ class LanceSink(Datasink):
                 schema_hash=prepared['schema_hash'], status='committed')
         else:
             with path.open("rb") as stream:
+                if self.spec.mode == 'overwrite' and prepared['base_version'] is not None:
+                    # The prepared input includes target-owned nullable columns.
+                    # The public declaration remains the original request identity.
+                    effective = replace(effective, schema=pa.ipc.open_stream(stream).schema)
+                    stream.seek(0)
                 def original_batches():
                     while stream.tell() < prepared['bytes']:
                         reader = pa.ipc.open_stream(stream)

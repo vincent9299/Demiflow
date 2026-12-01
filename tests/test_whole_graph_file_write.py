@@ -81,7 +81,7 @@ def test_process_worker_uses_the_same_whole_write_and_downstream_path(tmp_path, 
         assert _read(target) == [{'old': 1}]
         assert rows.rename_columns({'id': 'seen'}).take_all(max_rows=4, max_bytes=65536) == [
             {'seen': i} for i in range(4)]
-        assert _read(target) == [{'id': i} for i in range(4)]
+        assert _read(target) == [{'old': None, 'id': i} for i in range(4)]
         scope, = _scoped_commits(run)
         assert scope['status'] == 'acked' and run.position == 1
     assert len(seen) == 1

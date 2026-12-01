@@ -95,6 +95,11 @@ def bind_file_target(run, scope_id, target, *, mode):
         binding = {**declaration, 'baseline': _info(path)}
         if mode == 'create' and binding['baseline'] is not None:
             raise DataflowError('SOURCE_CHANGED', 'Create file target already exists')
+        if binding['baseline'] is not None:
+            from .file_schema import read_file_schema
+            binding['schema'] = read_file_schema(path, target.format, binding['baseline'], run)
+        else:
+            binding['schema'] = None
         run.journal.bind_source(run.fence, key, binding)
     if any(binding.get(k) != v for k, v in declaration.items()):
         raise RecoveryContractError('File output target binding changed')
@@ -110,6 +115,11 @@ class FileSink(Datasink):
         self.options = dict(target.options)
         binding = bind_file_target(self.run, action.action_id, target, mode=mode)
         self.baseline = binding['baseline']
+        self.target_schema = None
+        if binding.get('schema') is not None:
+            from .write_schema import schema_bounds
+            from demiflow.execution.contracts.record_schema import decode
+            self.target_schema = decode(binding['schema'], bounds=schema_bounds(self.run.limits))
         self.root = self.run.object_namespace(self.target.parent) / 'files' / action.action_id
         self.root.mkdir(parents=True, exist_ok=True)
 
@@ -144,7 +154,7 @@ class FileSink(Datasink):
         with self._lock():
             if _info(self.target) != self.baseline:
                 raise UnresolvedCommit('File output target changed before preparation')
-        rows, writer, fields = 0, None, None
+        rows, writer, fields, schema = 0, None, None, None
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
         try:
             with os.fdopen(fd, 'wb') as raw:
@@ -152,6 +162,12 @@ class FileSink(Datasink):
                 try:
                     for block in blocks:
                         self.run.check_stop()
+                        if self.target_schema is not None:
+                            from .write_schema import overwrite_schema, complete_overwrite
+                            if schema is None:
+                                schema = overwrite_schema(self.target_schema, block.schema, self.run.limits,
+                                                          names_only=self.format == 'csv')
+                            block = complete_overwrite(block, schema, self.run.limits)
                         rows += block.num_rows
                         if rows > self.run.limits['max_output_rows']:
                             raise DataflowError('BUDGET_EXCEEDED', 'File output exceeds row budget')
@@ -172,9 +188,11 @@ class FileSink(Datasink):
                                     encoded = text.getvalue().encode()
                                 stream.write(encoded)
                     if self.format == 'parquet' and writer is None:
-                        writer = pq.ParquetWriter(stream, pa.schema([]), **self.options)
+                        writer = pq.ParquetWriter(stream, self.target_schema or pa.schema([]), **self.options)
                     elif self.format == 'csv' and fields is None:
-                        stream.write(b'\r\n')
+                        text = io.StringIO(newline='')
+                        csv.writer(text).writerow(self.target_schema.names if self.target_schema is not None else [])
+                        stream.write(text.getvalue().encode())
                 finally:
                     if writer is not None:
                         writer.close()

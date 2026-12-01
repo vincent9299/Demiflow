@@ -1,0 +1,103 @@
+"""Target-owned overwrite structure and bounded, nullable column completion.
+
+Existing typed fields keep their physical types and metadata. Text CSV has only
+column names; JSON has observable value types but no stored nonnull constraint.
+No source rows, progress or publication authority are stored here.
+"""
+from types import SimpleNamespace
+
+import pyarrow as pa
+
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.record_schema import encode_schema
+
+
+def schema_bounds(limits):
+    return SimpleNamespace(max_control_bytes=limits['max_control_bytes'],
+        max_batch_bytes=limits['max_batch_bytes'], max_nodes=limits.get('max_nodes', 2048),
+        max_depth=limits.get('max_depth', 16))
+
+
+def check_schema(schema, limits):
+    if len(schema.names) != len(set(schema.names)):
+        raise DataflowError('INVALID_CONTRACT', 'Write schema has duplicate field names')
+    encode_schema(schema, bounds=schema_bounds(limits))
+    return schema
+
+
+def overwrite_schema(target, incoming, limits, *, names_only=False):
+    """Keep old columns, rejecting type changes and absent nonnullable fields."""
+    check_schema(target, limits)
+    check_schema(incoming, limits)
+    fields = []
+    for field in target:
+        index = incoming.get_field_index(field.name)
+        if index < 0:
+            if not field.nullable:
+                raise DataflowError('INVALID_CONTRACT', 'Overwrite omits nonnullable field: ' + field.name)
+        else:
+            offered = incoming.field(index)
+            if names_only:
+                field = offered.with_nullable(True)
+            elif offered.type != field.type and not pa.types.is_null(offered.type):
+                raise DataflowError('INVALID_CONTRACT', 'Overwrite changes existing field type: ' + field.name)
+        fields.append(field)
+    for field in incoming:
+        if field.name not in target.names:
+            if not field.nullable or pa.types.is_null(field.type):
+                raise DataflowError('INVALID_CONTRACT', 'New overwrite fields require a nullable, explicit type')
+            fields.append(field)
+    return check_schema(pa.schema(fields, metadata=target.metadata), limits)
+
+
+def _null_allocation(dtype, rows, depth=0):
+    if depth > 16:
+        raise DataflowError('BUDGET_EXCEEDED', 'Nullable padding exceeds type depth')
+    align = lambda n: 64 * ((n + 63) // 64)
+    validity = align((rows + 7) // 8)
+    if pa.types.is_null(dtype):
+        return 0
+    if pa.types.is_struct(dtype):
+        return validity + sum(_null_allocation(f.type, rows, depth + 1) for f in dtype)
+    if pa.types.is_fixed_size_list(dtype):
+        return validity + _null_allocation(dtype.value_type, rows * dtype.list_size, depth + 1)
+    if pa.types.is_list(dtype) or pa.types.is_large_list(dtype) or pa.types.is_map(dtype):
+        width = 8 if pa.types.is_large_list(dtype) else 4
+        return validity + align((rows + 1) * width) + _null_allocation(dtype.field(0).type, 0, depth + 1)
+    if pa.types.is_string(dtype) or pa.types.is_binary(dtype):
+        return validity + align((rows + 1) * 4)
+    if pa.types.is_large_string(dtype) or pa.types.is_large_binary(dtype):
+        return validity + align((rows + 1) * 8)
+    try:
+        return validity + align((rows * dtype.bit_width + 7) // 8)
+    except (ValueError, AttributeError):
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'No bounded null padding for ' + str(dtype)) from None
+
+
+def complete_overwrite(block, schema, limits):
+    """Borrow matching columns and allocate only pre-admitted null buffers."""
+    if set(block.schema.names) - set(schema.names):
+        raise DataflowError('INVALID_CONTRACT', 'Overwrite input structure changed after the first batch')
+    allocation, columns = 0, []
+    for field in schema:
+        index = block.schema.get_field_index(field.name)
+        column = block.column(index) if index >= 0 else None
+        if column is None or pa.types.is_null(column.type):
+            if not field.nullable and block.num_rows:
+                raise DataflowError('INVALID_CONTRACT', 'Overwrite needs a nonnull value: ' + field.name)
+            allocation += _null_allocation(field.type, block.num_rows)
+            columns.append(None)
+        else:
+            if column.type != field.type:
+                raise DataflowError('INVALID_CONTRACT', 'Overwrite changes existing field type: ' + field.name)
+            if not field.nullable and column.null_count:
+                raise DataflowError('INVALID_CONTRACT', 'Overwrite has null in nonnullable field: ' + field.name)
+            columns.append(column)
+    # All missing fields coexist with the original input; admit the sum before
+    # allocating even the first array. Existing columns keep their backing owner.
+    if block.get_total_buffer_size() + allocation > min(limits['max_batch_bytes'], limits['memory_bytes']):
+        raise DataflowError('BUDGET_EXCEEDED', 'Overwrite nullable padding exceeds batch workspace')
+    columns = [pa.nulls(block.num_rows, type=field.type) if column is None else column
+               for field, column in zip(schema, columns)]
+    constructor = pa.RecordBatch.from_arrays if isinstance(block, pa.RecordBatch) else pa.Table.from_arrays
+    return constructor(columns, schema=schema)
