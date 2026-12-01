@@ -49,6 +49,7 @@ def test_late_reply_drain_preserves_other_worker_boot_and_original_notify(tmp_pa
             host=ThreadHostEndpoint if transport=='thread' else LocalHostEndpoint
             endpoint=host.__new__(host)
             endpoint._transport_endpoint = None
+            endpoint._control_residency = endpoint._frame_admission = None
             endpoint._allocation_id,endpoint._boot_id=lease.allocation_id,lease.boot_id
             endpoint._services=SimpleNamespace(journal_service=authority,bounds=authority._bounds,
                 policy=SimpleNamespace(control_timeout_ms=1000))
@@ -137,6 +138,7 @@ def test_rpc_after_failed_event_in_same_poll_still_receives_its_reply():
     returned = []
     release_attempts = []
     driver._polled_events = deque()
+    driver._control_residency = None
     driver._bounds = SimpleNamespace(max_pending_events=4)
     driver._services = SimpleNamespace(execution_shares=None, journal_service=SimpleNamespace(
         poll_replies=lambda **kwargs: (), dispatch_reply=lambda event: ('reply', event),

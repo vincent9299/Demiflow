@@ -111,6 +111,7 @@ class RayHostEndpoint(_EndpointBase):
         super().__init__(lease, services=services)
         self._argv = (sys.executable, "-B", "-m", 'demiflow.execution.hosts.dataflow_worker_host')
         self._pending_pull = None
+        self._pending_control_bytes = None
         self._pull_limit = 0
         self._pull_started = 0.0
 
@@ -140,6 +141,8 @@ class RayHostEndpoint(_EndpointBase):
         a round trip. The outstanding read owns the drained events until this
         endpoint consumes them; it is never replaced by a second reader.
         """
+        if getattr(self, '_pending_control_bytes', None) is not None:
+            return self._decode_control_pull(limit)
         if self._pending_pull is None:
             if not start:
                 return ()
@@ -174,27 +177,39 @@ class RayHostEndpoint(_EndpointBase):
             raise DataflowError('UNKNOWN_EFFECT', 'Ray worker became unreachable') from exc
         if getattr(self, '_frame_admission', None) is not None:
             from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES
-            from demiflow.execution.contracts.dataflow_codec import decode_wire
             if type(events) is not bytes or len(events) > MAX_DOCUMENT_BYTES:
                 raise DataflowError('INVALID_CONTRACT', 'Ray control pull exceeded its aggregate raw reservation')
-            decoded, offset = [], 0
-            while offset < len(events):
-                if offset + 4 > len(events):
-                    raise DataflowError('INVALID_CONTRACT', 'Truncated Ray control frame')
-                size = int.from_bytes(events[offset:offset + 4], 'big')
-                offset += 4
-                if size < 1 or offset + size > len(events) or len(decoded) >= self._pull_limit:
-                    raise DataflowError('INVALID_CONTRACT', 'Ray control frame exceeds its original event credit')
-                raw = events[offset:offset + size]
-                decoded.append(self._frame_admission.decode_event(raw,
-                    lambda value: decode_wire(value, type_name='WorkerEvent', bounds=self._services.bounds)))
-                offset += size
-            del events
-            events = tuple(decoded)
-            self._frame_admission.drained(0)
+            self._pending_control_bytes = (events, 0, self._pull_limit)
+            return self._decode_control_pull(limit)
         if type(events) not in (tuple, list) or len(events) > self._pull_limit:
             raise DataflowError('INVALID_CONTRACT', 'Ray mailbox exceeded its requested event credit')
         return tuple(events)
+
+    def _decode_control_pull(self, limit):
+        """Consume the same already charged bounded pull, never a new queue."""
+        from demiflow.execution.contracts.dataflow_codec import decode_wire
+        events, offset, remaining = self._pending_control_bytes
+        decoded = []
+        while offset < len(events) and len(decoded) < limit:
+            if offset + 4 > len(events):
+                raise DataflowError('INVALID_CONTRACT', 'Truncated Ray control frame')
+            size = int.from_bytes(events[offset:offset + 4], 'big')
+            if size < 1 or offset + 4 + size > len(events) or remaining < 1:
+                raise DataflowError('INVALID_CONTRACT', 'Ray control frame exceeds its original event credit')
+            raw = events[offset + 4:offset + 4 + size]
+            decoded.append(self._frame_admission.decode_event(raw,
+                lambda value: decode_wire(value, type_name='WorkerEvent', bounds=self._services.bounds)))
+            del raw
+            offset += 4 + size
+            remaining -= 1
+            self._pending_control_bytes = (events, offset, remaining)
+            if not self._frame_admission.more_frames():
+                break  # Deliver original refusal/ACK before another ordinary input.
+        if offset == len(events):
+            self._pending_control_bytes = None
+            del events
+            self._frame_admission.drained(0)
+        return tuple(decoded)
 
     def _send_business_frames(self, frames, *, batch):
         actor = self._connector._actor(self._allocation_id)
@@ -276,6 +291,14 @@ class RayHostEndpoint(_EndpointBase):
                 for event in self._pull_ready(limit=self._services.bounds.max_pending_events,
                         wait_s=max(0.0, deadline - time.monotonic()), start=False):
                     self._early_event(event)
+                while getattr(self, '_pending_control_bytes', None) is not None:
+                    self.deliver_pending_journal_replies()
+                    if progress is not None:
+                        progress(self, deadline)
+                    if time.monotonic() >= deadline:
+                        raise DataflowError('UNKNOWN_EFFECT', 'Original Ray received frames did not settle before cleanup')
+                    for event in self._pull_ready(limit=self._services.bounds.max_pending_events, start=False):
+                        self._early_event(event)
                 if self._pending_pull is not None:
                     raise DataflowError('UNKNOWN_EFFECT', 'Ray mailbox read did not settle before control completion')
                 break

@@ -104,6 +104,27 @@ FAILURE_REPLY_BYTES = 32 * (4096 + 4 * (16384 + 8000 + 4096 + 2048)) * 3
 SMALL_REPLY_BYTES = 64 << 10
 
 
+def control_completion(kind, payload):
+    """Classify existing return/cleanup representations, never grant authority.
+
+    Only closed platform commands borrow the protected return lane. Business
+    ordering notifications (including work_finished/work_released) stay FIFO.
+    Their real owners still authenticate the original scope and effect facts.
+    """
+    if kind in {'request_share_return', 'execution_share_return'}:
+        return True
+    if type(payload) not in (dict, MappingProxyType):
+        return False
+    if kind == 'artifact':
+        from .dataflow_kinds import ARTIFACT_CLEANUP_KINDS
+        return payload.get('kind') in ARTIFACT_CLEANUP_KINDS
+    if kind == 'effect':
+        return payload.get('kind') in {'confirm', 'unknown', 'release_unsent'}
+    if kind == 'ack':
+        return payload.get('phase') in {'consumer', 'producer_released'}
+    return False
+
+
 def journal_request_memory(event, *, maximum, shared_failures=False):
     """Query proven small-reply journal commands; None means unproven shape.
 
@@ -130,14 +151,14 @@ def journal_request_memory(event, *, maximum, shared_failures=False):
         if (not required <= payload.keys() <= allowed or type(payload['kind']) is not str
                 or payload['kind'] not in _ARTIFACT_KINDS):
             return None
-        completion = payload['kind'] in ARTIFACT_CLEANUP_KINDS
+        completion = control_completion(event.kind, payload)
     elif event.kind == 'effect':
         from .dataflow import _EFFECT_KINDS
         required = {'operation_id', 'kind', 'effect_id', 'actor_id', 'request_digest'}
         if (not required <= payload.keys() <= required | {'payload_ref', 'budget'}
                 or type(payload['kind']) is not str or payload['kind'] not in _EFFECT_KINDS):
             return None
-        completion = payload['kind'] in {'confirm', 'unknown', 'release_unsent'}
+        completion = control_completion(event.kind, payload)
     else:
         return None
     body = json_memory(payload, maximum=maximum)

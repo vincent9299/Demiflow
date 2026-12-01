@@ -140,6 +140,9 @@ class ControlFrameReader:
                 del raw
                 decoded_bytes += frame_bytes
                 self._partial_at = None
+                more_frames = getattr(admission, 'more_frames', None)
+                if more_frames is not None and not more_frames():
+                    break
                 continue
             if self._eof:
                 if self._buffer:

@@ -239,7 +239,7 @@ def test_reserved_slot_rejection_keeps_original_ingress_owner(tmp_path):
         def claim(value, **options):
             calls.append(value)
             pytest.fail('Reserved-slot rejection must not transfer and refund queued input')
-        env.service._control_ingress = SimpleNamespace(claim_event=claim)
+        env.service._control_ingress = SimpleNamespace(claim_event=claim, reject_event=lambda value: None)
         assert not env.service.submit(two) and not calls
         reply, = env.service.poll_replies(max_replies=4)
         env.service.acknowledge_reply(reply)

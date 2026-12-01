@@ -1115,6 +1115,8 @@ class NativeHostEndpoint(LocalHostEndpoint):
             if result['status'] == 'eof':
                 return messages or None
             messages.append(result['message'])
+            if admission is not None and not admission.more_frames():
+                break
         return messages
 
     def _write_process_control(self, message, *, deadline):

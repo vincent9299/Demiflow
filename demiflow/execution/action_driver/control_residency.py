@@ -5,7 +5,7 @@ or an event log. A frame's hold follows the same received object into the
 original journal service, or is folded into the driver's retained metadata.
 """
 from demiflow.execution.contracts.control_memory import (
-    SMALL_REPLY_BYTES, control_frame_memory, owned_control_memory,
+    SMALL_REPLY_BYTES, control_completion, control_frame_memory, owned_control_memory,
 )
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
@@ -50,10 +50,12 @@ class DriverControlResidency:
         if key in self._events:
             return True
         size = 5 * owned_control_memory(event, maximum=self.budget.capacity_bytes) + SMALL_REPLY_BYTES
-        hold = self.acquire(size)
+        lane = 'completion' if control_completion(event.kind, event.payload) else 'ingress'
+        hold = self.acquire(size, lane=lane)
         if hold is None:
             return False
         self._events[key] = hold
+        self._route_event(hold, event.kind, event.payload)
         return True
 
     def event_from_frame(self, frame, event):
@@ -63,7 +65,21 @@ class DriverControlResidency:
                 raise DataflowError('BUDGET_EXCEEDED', 'Original event has no retained control room')
         else:
             self._events[id(event)] = hold
+        self._route_event(self._events[id(event)], event.kind, event.payload)
         return event
+
+    def _route_event(self, hold, kind, payload):
+        lane = 'completion' if control_completion(kind, payload) else 'control'
+        try:
+            return self.budget.transfer(hold, lane=lane, size=hold.size)
+        except DataflowError as error:
+            if error.code != 'BUDGET_EXCEEDED':
+                raise
+            return False  # Original received owner stays until explicit reply/cleanup.
+
+    def reject_event(self, event):
+        """Hand a received but unadmitted RPC to its original negative reply."""
+        return self._events.pop(id(event), None)
 
     def finish_frame(self, frame):
         hold = self._frames.pop(id(frame), None)
@@ -74,7 +90,12 @@ class DriverControlResidency:
         hold = self._events.get(id(event))
         if hold is None:
             return None
-        if not self.budget.transfer(hold, lane=lane, size=size):
+        try:
+            if not self.budget.transfer(hold, lane=lane, size=size):
+                return False
+        except DataflowError as error:
+            if error.code != 'BUDGET_EXCEEDED':
+                raise
             return False
         del self._events[id(event)]
         return hold
@@ -136,6 +157,16 @@ class _FrameAdmission:
 
     def accept(self, value, hold):
         self.owner._frames[id(value)] = hold
+        if type(value) is dict and value.get('type') == 'worker_event':
+            event = value.get('event')
+            if type(event) is dict:
+                self.owner._route_event(hold, event.get('kind'), event.get('payload'))
+
+    def more_frames(self):
+        # A refused ordinary frame must reach its original negative-reply
+        # handoff before another batch fills this same receive workspace.
+        return not any(hold.lane == 'ingress' for values in
+                       (self.owner._frames, self.owner._events) for hold in values.values())
 
     def before_read(self, current, additional):
         """Reserve actual raw/read-ahead growth before recv/bytearray growth."""
@@ -180,6 +211,7 @@ class _FrameAdmission:
         self.owner._auxiliary[id(hold)] = hold
         event = decode(raw)
         self.owner._events[id(event)] = hold
+        self.owner._route_event(hold, event.kind, event.payload)
         del self.owner._auxiliary[id(hold)]
         return event
 

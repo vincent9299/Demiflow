@@ -199,9 +199,9 @@ class DriverJournalService:
             # request plus failure reply; original decoders grow this SAME hold
             # before reading raw values or allocating their decoded trees.
             self._control_shapes_known = False
-            from demiflow.execution.contracts.control_memory import ControlMemory, FAILURE_REPLY_BYTES, SMALL_REPLY_BYTES, json_memory
+            from demiflow.execution.contracts.control_memory import ControlMemory, FAILURE_REPLY_BYTES, SMALL_REPLY_BYTES, control_completion, json_memory
             body = json_memory(event.payload, maximum=self._control_budget.capacity_bytes)
-            completion = event.kind in {'request_share_return', 'execution_share_return'}
+            completion = control_completion(event.kind, event.payload)
             reply = SMALL_REPLY_BYTES if shared else FAILURE_REPLY_BYTES
             demand = ControlMemory(body + 8192, 4 * body, reply, completion)
         lane = 'completion' if demand.completion else 'control'
@@ -790,7 +790,7 @@ class DriverJournalService:
             if len(self._pending_payloads) >= self._bounds.max_pending_events:
                 return False
             if not self._reserve_control_locked(event):
-                return False
+                return self._reject_received_locked(event)
             try:
                 _payload_bytes(event, self._bounds)
                 if event.work_id is not None or event.kind in REQUEST_SHARE_EVENTS or event.kind == 'artifact':
@@ -812,6 +812,28 @@ class DriverJournalService:
             self._inflight[event.operation_id] = event
             self._pending_payloads[event.operation_id] = event
             self._control_pending_execution.add(event.operation_id)
+        return True
+
+    def _reject_received_locked(self, event):
+        # No new queue or dispatch: the already charged received input remains
+        # in the original pending/completed reply chain until real delivery.
+        # This says nothing about earlier HTTP/external effects: UNKNOWN keeps
+        # their original authority and forbids inferring a safe retransmission.
+        ingress = self._control_ingress
+        if ingress is None:
+            return False
+        hold = ingress.reject_event(event)
+        if hold is None:
+            return False
+        self._control_holds[event.operation_id] = hold
+        self._pending_payloads[event.operation_id] = event
+        completed = CompletedControl(allocation_id=event.allocation_id, boot_id=event.boot_id,
+            reply=ControlReply(operation_id=event.operation_id, status='error', payload=None,
+                               payload_ref=None, error_code='UNKNOWN_EFFECT'))
+        was_empty = not self._completed
+        self._completed.append(completed)
+        if was_empty:
+            self._notify_reply_locked()
         return True
 
     def poll_replies(self, *, max_replies: int) -> tuple[CompletedControl, ...]:

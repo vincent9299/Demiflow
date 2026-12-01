@@ -6,6 +6,7 @@ import time
 from collections import deque
 from typing import Callable, TYPE_CHECKING
 from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.control_memory import control_completion
 from demiflow.execution.contracts.dataflow_codec import wire_digest as _wire_digest
 if TYPE_CHECKING:
     from demiflow.execution.contracts.dataflow import Bounds, ControlReply, WorkerEvent
@@ -33,6 +34,17 @@ class ControlMailbox:
         self._max = bounds.max_pending_events
         self._on_outbox = on_outbox
 
+    def _room(self, event, *, pending=False):
+        # Same finite window, one original slot reserved for actual returns.
+        maximum = self._max if control_completion(event.kind, event.payload) else max(1, self._max - 1)
+        return len(self._outbox) < maximum and (not pending or len(self._pending) < maximum)
+
+    def _next_index(self):
+        # Only closed cleanup/return commands can pass ordinary traffic.
+        # The relative order of all business notifications remains unchanged.
+        return next((i for i, value in enumerate(self._outbox)
+                     if control_completion(value.kind, value.payload)), 0)
+
     def request(self, event: "WorkerEvent", *, deadline_ms: int) -> "ControlReply":
         self._check_stop()
         digest = _wire_digest(event, "WorkerEvent", self._bounds)
@@ -46,7 +58,7 @@ class ControlMailbox:
                 if waiter.digest != digest:
                     raise DataflowError("INVALID_CONTRACT", "operation id reused with a different payload")
             else:
-                while len(self._pending) >= self._max or len(self._outbox) >= self._max:
+                while not self._room(event, pending=True):
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise DataflowError("BUDGET_EXCEEDED", "control mailbox pending ceiling reached")
@@ -82,7 +94,7 @@ class ControlMailbox:
         # Notifications share the bounded outbox but never wait for a journal RPC.
         deadline = time.monotonic() + self._bounds.timeout_ms / 1000
         with self._condition:
-            while len(self._outbox) >= self._max:
+            while not self._room(event):
                 self._check_stop()
                 remaining = deadline - time.monotonic()
                 if self._closed or remaining <= 0:
@@ -103,9 +115,12 @@ class ControlMailbox:
         with self._condition:
             batch = []
             while self._outbox and len(batch) < limit:
-                if admission is not None and not admission(self._outbox[0]):
+                index = self._next_index()
+                event = self._outbox[index]
+                if admission is not None and not admission(event):
                     break
-                batch.append(self._outbox.popleft())
+                batch.append(event)
+                del self._outbox[index]
             self._condition.notify_all()
             return tuple(batch)
 
@@ -116,14 +131,15 @@ class ControlMailbox:
         with self._condition:
             result, count = bytearray(), 0
             while self._outbox and count < min(max_events, self._max):
-                raw = encode(self._outbox[0])
+                index = self._next_index()
+                raw = encode(self._outbox[index])
                 if type(raw) is not bytes or len(raw) + 4 > maximum:
                     raise DataflowError('BUDGET_EXCEEDED', 'Original event cannot fit its aggregate carrier frame')
                 if len(result) + len(raw) + 4 > maximum:
                     break
                 result.extend(len(raw).to_bytes(4, 'big'))
                 result.extend(raw)
-                self._outbox.popleft()
+                del self._outbox[index]
                 count += 1
             self._condition.notify_all()
             return bytes(result)
@@ -137,7 +153,7 @@ class ControlMailbox:
         with self._condition:
             if self._closed:
                 raise DataflowError('CANCELLED', 'control mailbox closed')
-            if len(self._outbox) >= self._max:
+            if not self._room(event):
                 return False
             was_empty = not self._outbox
             self._outbox.append(event)

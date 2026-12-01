@@ -3237,6 +3237,8 @@ class DataflowExecution:
         if physical_closed and stopped:
             for endpoint in self._endpoints.values():
                 endpoint._events.clear()
+                if hasattr(endpoint, '_pending_control_bytes'):
+                    endpoint._pending_control_bytes = None
                 reader = getattr(endpoint, '_control_reader', None)
                 if reader is not None:
                     reader._buffer.clear()
