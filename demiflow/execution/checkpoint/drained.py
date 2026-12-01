@@ -11,8 +11,8 @@ def _fail(message):
 def members(coordinator, cut, completions, domain, sink):
     policy = coordinator._physical.chunk_policies.get(domain)
     frontier = cut.chunk_frontiers.get(domain)
-    if policy is None or policy.handoff_mode != 'memory_incremental' or frontier is None:
-        _fail('Drained output lacks its original memory domain')
+    if policy is None or policy.handoff_mode not in ('memory_incremental', 'durable_incremental') or frontier is None:
+        _fail('Drained output lacks its original memory domain or durable domain')
     graph = coordinator._boundary_graph()
     terminals = {node.occurrence_id for node in graph.nodes if node.kind == 'terminal'
                  and node.kernel.configuration.get('sink_id', node.kernel.kind) == sink}
