@@ -30,6 +30,10 @@ class ControlHold:
         """Keep additional actual decode/retained bytes on this same hold."""
         return self._budget.grow(self, amount)
 
+    def shrink_to(self, size):
+        """Keep measured resident bytes after this owner's temporaries die."""
+        self._budget.shrink_to(self, size)
+
 
 class ControlBudget:
     """A byte account inside one already reserved driver-control envelope.
@@ -204,6 +208,25 @@ class ControlBudget:
         """Return current charged bytes, including completed but unread replies."""
         with self._lock:
             return dict(self._used)
+
+    def shrink_to(self, hold, size):
+        """Return only bytes the original owner has already stopped retaining.
+
+        This cannot grow, transfer or revive a hold. The owner must measure
+        actual retained allocations, including container capacity, and drop
+        all temporary copies before shrinking its existing reservation.
+        """
+        if (type(hold) is not ControlHold or hold._budget is not self
+                or type(size) is not int or size <= 0):
+            raise DataflowError('FENCED', 'Control shrink requires its original owner')
+        with self._lock:
+            if hold._released or self._holds.get(hold.key) is not hold:
+                raise DataflowError('FENCED', 'Retired control owner cannot shrink')
+            if size > hold.size:
+                raise DataflowError('FENCED', 'Control shrink cannot allocate new bytes')
+            self._used[hold.lane] -= hold.size - size
+            hold.size = size
+            self._changed.notify_all()
 
     def available(self, lane='control'):
         with self._lock:

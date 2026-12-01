@@ -298,7 +298,7 @@ class DriverJournalService:
         raise queue.Empty
 
     def _discard_closed_control_queue_locked(self):
-        if not self._closed or not self.physically_stopped():
+        if not self._closed or not self._physically_stopped_locked():
             return
         while True:
             try:
@@ -541,7 +541,7 @@ class DriverJournalService:
                       if (event.allocation_id, event.boot_id) == owner]
             if not replies and not inline:
                 return
-            if self._closed and not self.physically_stopped():
+            if self._closed and not self._physically_stopped_locked():
                 raise DataflowError('CAPACITY_PENDING', 'Journal still owns the original RPC work', retryable=True)
             self._discard_closed_control_queue_locked()
             registered = self._leases.get(lease.allocation_id)
@@ -974,6 +974,10 @@ class DriverJournalService:
 
     def physically_stopped(self):
         """A stop request or empty inflight dictionary is not thread exit proof."""
+        with self._lock:
+            return self._physically_stopped_locked()
+
+    def _physically_stopped_locked(self):
         stopped = (self._closed and all(not worker.is_alive() for worker in self._workers)
                 and not (getattr(self, '_private_close_thread', None) is not None
                          and self._private_close_thread.is_alive())
@@ -981,21 +985,20 @@ class DriverJournalService:
                 and (getattr(self, '_operator_bindings', None) is None
                      or self._operator_bindings.physically_stopped()))
         if stopped:
-            with self._lock:
-                if self._control_inline_executing or self._request_budget_workspace is not None:
-                    return False
-                self._request_budget_declarations.clear()
-                self._request_budget_scope = None
-                self._operator_bindings = None
-                for name in ('_operator_history_declarations', '_operator_histories'):
-                    value = getattr(self, name, None)
-                    if value is not None:
-                        value.clear()
-                self._operator_fact_slots = frozenset()
-                self._operator_fact_namespaces = frozenset()
-                hold, self._request_budget_hold = self._request_budget_hold, None
-                if hold is not None:
-                    hold.release()
+            if self._control_inline_executing or self._request_budget_workspace is not None:
+                return False
+            self._request_budget_declarations.clear()
+            self._request_budget_scope = None
+            self._operator_bindings = None
+            for name in ('_operator_history_declarations', '_operator_histories'):
+                value = getattr(self, name, None)
+                if value is not None:
+                    value.clear()
+            self._operator_fact_slots = frozenset()
+            self._operator_fact_namespaces = frozenset()
+            hold, self._request_budget_hold = self._request_budget_hold, None
+            if hold is not None:
+                hold.release()
         return stopped
 
     def _serve(self, worker_index=0) -> None:

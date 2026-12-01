@@ -208,7 +208,13 @@ class _FrameAdmission:
         self._host_holds = []
 
     def acquire(self, raw):
-        return self.owner.acquire(control_frame_memory(raw) * 3 + SMALL_REPLY_BYTES)
+        size = control_frame_memory(raw) * 3 + SMALL_REPLY_BYTES
+        original = self.owner._raw.get(id(self.endpoint))
+        if original is not None and original.size + size > self.owner.budget.capacities['ingress']:
+            # This reader cannot drop its own raw input before decoding it.
+            # Other owners may drain; these two simultaneous copies cannot.
+            raise DataflowError('BUDGET_EXCEEDED', 'Control frame and original raw input exceed their resident lane')
+        return self.owner.acquire(size)
 
     def admit_owned_reply(self, value):
         # Thread Future transfers an existing immutable platform result. It
@@ -289,9 +295,16 @@ class _FrameAdmission:
         return event
 
     def drained(self, retained):
-        # Keep a partial raw frame charged between nonblocking polls. A fully
-        # drained original reader has no remaining raw owner after decode.
-        if not retained:
+        # The socket owner calls only after recv/slice temporaries are gone,
+        # supplying actual bytearray allocation size (not just its length).
+        # Preserve up to three raw-copy allowances. Capacity growth itself
+        # fits the earlier recv/reallocation peak, but another slice/scan must
+        # first re-admit three copies of the actual current allocation.
+        if retained:
+            hold = self.owner._raw.get(id(self.endpoint))
+            if hold is not None:
+                hold.shrink_to(min(hold.size, 4096 + 3 * retained))
+        else:
             for hold in self._host_holds:
                 self.owner._auxiliary.pop(id(hold), None)
                 hold.release()
