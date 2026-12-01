@@ -17,13 +17,21 @@ from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.execution.storage.staging import StagingLease, staging_paths, apply_artifact_command
 from test_checkpoint_work_window import prepared
 from test_chunk_physical_candidate import LIMITS
+from demiflow.execution.hosts.capacity import local_capacity_domain
+from test_host_domain_proofs import declaration
 
 
 @contextmanager
 def original_source(tmp_path, monkeypatch):
-    with prepared(tmp_path, data.range(8).select_columns(['id']), limits=LIMITS,
-                  options={'max_active_workers': 1, 'default_partitions': 1}) as execution:
+    # The finite durable domain needs the provider declaration AND the real
+    # bidirectional filesystem/lock probe performed by ordinary preparation.
+    with local_capacity_domain(str(tmp_path/'capacity'), store_capabilities=declaration(tmp_path)), \
+            prepared(tmp_path, data.range(8).select_columns(['id']), limits=LIMITS,
+                  options={'max_active_workers': 1, 'default_partitions': 1, 'durability': 'durable'}) as execution:
         p = execution._physical
+        assert execution.services.store.reclamation_binding is not None
+        assert all(host.online_reclamation_domains == (p.policy.store_id,)
+                   for host in execution.services.hosts)
         cp, = p.chunk_policies.values()
         assert cp.handoff_mode == 'durable_incremental'
         source = next(stage for stage in p.stages if execution._graph.sources[0] in stage.occurrences)

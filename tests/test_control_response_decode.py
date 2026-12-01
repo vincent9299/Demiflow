@@ -7,7 +7,7 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.execution.journal.control_decode import ControlDecode
 from demiflow.execution.scheduler.control_budget import ControlBudget
-from demiflow.operator_llm.sqlite_journal import SQLitePromptJournal
+from demiflow.operator_llm.sqlite_journal import SQLitePromptJournal, _envelope
 
 
 def account(capacity=1 << 20):
@@ -27,7 +27,7 @@ def saved(tmp_path, response):
 def test_sql_length_admission_precedes_materializing_wide_text(tmp_path):
     journal, request = saved(tmp_path, {'body': 'x' * 200000})
     budget, hold, port = account()
-    shard = journal._for_request(request)
+    shard = journal._history._for_request(_envelope(request))
     queries = []
     shard._connect().set_trace_callback(queries.append)
     try:
@@ -69,7 +69,7 @@ def test_actual_json_structure_is_admitted_before_parse(tmp_path, monkeypatch):
 def test_sql_growth_between_probe_and_read_cannot_escape_original_size(tmp_path):
     journal, request = saved(tmp_path, {'body': 'small'})
     budget, hold, port = account()
-    shard = journal._for_request(request)
+    shard = journal._history._for_request(_envelope(request))
 
     class GrowingHistory:
         def reserve_raw(self, size):
@@ -92,30 +92,62 @@ def test_sql_growth_between_probe_and_read_cannot_escape_original_size(tmp_path)
 
 
 def test_real_native_unknown_reply_holds_read_copies_until_original_ack(tmp_path):
-    from test_runtime_v3_native_rpc_replay import interrupted_run, service, event, altered, charged
+    from dataclasses import fields, replace
+    from functools import partial
+    from types import SimpleNamespace
+    from test_release_work_authority import _bound_worker
+    from test_native_request_budget import _command
+    from test_driver_operator_bindings import optional_command
     from test_runtime_v3_journal_wakeup import wait_dispatched
-    from demiflow.execution.contracts.dataflow_codec import encode_artifact_reference
-    with interrupted_run(tmp_path / 'run') as run, service(run) as (authority, store, _):
-        original = event(run, store)
-        assert authority.dispatch(original).status == 'ok'
-        response = {'status_code': 200, 'body': {'text': 'saved original'}}
-        raw = json.dumps(response).encode()
-        ref = store.put(iter((raw,)), max_bytes=len(raw), media_type='application/json')
-        save = altered(original, operation_id=identity(['response']), operation='response',
-                       value_ref=encode_artifact_reference(ref), reservation=None)
-        assert authority.dispatch(save).status == 'ok'
-        budget = ControlBudget(capacity_bytes=32 << 20, completion_bytes=13 << 20, optional_bytes=65536)
+    from demiflow.execution.contracts.dataflow_codec import _thaw_json
+    from demiflow.execution.journal.driver_operator_ports import operator_ports, bind_operator_bindings
+    from demiflow.execution.operator_bindings.work import bind_driver_services
+    budget = ControlBudget(capacity_bytes=32 << 20, completion_bytes=13 << 20, optional_bytes=65536)
+    def configure(authority):
         authority.bind_control_budget(budget)
-        lookup = altered(original, operation_id=identity(['lookup']), operation='lookup', reservation=None)
+        node = SimpleNamespace(occurrence_id='occurrence', program_ref=SimpleNamespace(digest='a'*64),
+            kernel=SimpleNamespace(kind='prompt', configuration={
+                'options': {'response_records': {'reuse': True}}, 'max_requests': 2,
+                'request_budgets': [{'route': None, 'group_max_requests': None, 'max_requests': 2,
+                                     'http_error_retry': None, 'image': False}]}))
+        bind_driver_services((node,), action_id=authority._action.action_id, action_kind='take_all',
+            replaying=False, managed=False, bounds=authority._bounds,
+            limits={'max_requests': authority._action.context.limits['max_requests']}, ports=operator_ports(authority),
+            bind_request_budgets=lambda values: authority.bind_request_budget_declarations(
+                values, scope_id='scope-1', plan_revision=0),
+            request_workspace=authority.request_declaration_workspace,
+            bind_operator_bindings=partial(bind_operator_bindings, authority))
+    with _bound_worker(tmp_path/'run', configure=configure) as (_, authority, _, _, client, _):
+        transport = client._root._transport
+        dispatch = transport.request
+        def delivered(event, *, deadline_ms):
+            reply = dispatch(event, deadline_ms=deadline_ms)
+            authority.acknowledge_inline_reply(event)
+            return reply
+        transport.request = delivered
+        assert client.native_request(_command(authority, key=optional_command(authority).request_key)).value is True
+        response = {'status_code': 200, 'body': {'text': 'saved original'}}
+        command = optional_command(authority)
+        saved = replace(command, options={**_thaw_json(command.options), 'value_document': json.dumps(response)})
+        assert client.native_request(saved).value is True
+        before = budget.usage()['control']  # Cold bindings remain owned through physical close.
+        command = optional_command(authority, read=True)
+        lookup = client._event('native_request', command.operation_id,
+            {field.name: _thaw_json(getattr(command, field.name)) for field in fields(command)})
         assert authority.submit(lookup)
         wait_dispatched(authority)
         completed, = authority.poll_replies(max_replies=4)
         assert completed.reply.status == 'ok'
         assert completed.reply.payload['value']['body']['text'] == 'saved original'
-        assert not authority._control_shapes_known  # No false graph proof.
-        assert budget.usage()['control'] > 0 and charged(run) == (1, 1)
+        assert not authority._control_shapes_known
+        assert budget.usage()['control'] > before
+        assert authority._journal.budget_consumed('requests') == 1
+        with authority._journal._connection() as db:
+            assert db.execute("SELECT count(*) FROM runtime_reservations WHERE name='requests'").fetchone()[0] == 1
+            assert db.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone() is None
         authority.acknowledge_reply(completed)
-        assert budget.usage()['control'] == 0
+        assert budget.usage()['control'] == before
+    assert budget.usage()['control'] == 0
 
 
 def test_growth_is_same_hold_and_cannot_take_optional_or_completion_room():

@@ -7,6 +7,7 @@ import pytest
 from demiflow import data
 from demiflow.execution.contracts.dataflow import SourceSnapshot, SourceSplit
 from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.execution.scheduler.residency import partition_phases
 from demiflow.planning import dataflow_place as place
 from demiflow.planning.dataflow_compile import lower_action
@@ -24,7 +25,9 @@ def original_source(max_replicas):
     graph = lower_action(request(data.range(8).select_columns(['id'])), bounds=bounds).graph
     snapshot = SourceSnapshot(graph.sources[0], 'range', {'count': 8, 'independent_completion': True},
                               True, 'seek', None)
-    splits = tuple(SourceSplit(str(index) * 64, graph.sources[0], {}, {}, None, 'range') for index in range(4))
+    locators = tuple({'start': 2*index, 'end': 2*(index+1)} for index in range(4))
+    splits = tuple(SourceSplit(identity([graph.sources[0], locator]), graph.sources[0],
+        locator, {'next': locator['start']}, None, 'range') for locator in locators)
     return graph, (snapshot,), splits, policy, bounds
 
 

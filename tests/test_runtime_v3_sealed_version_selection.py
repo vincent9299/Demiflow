@@ -20,7 +20,7 @@ import demiflow
 from types import SimpleNamespace
 
 from demiflow import data
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
+from demiflow.execution.local_kernel import local_execution as _local_execution
 from demiflow.execution.action_driver.dataflow import DataflowExecution
 from demiflow.execution.dataflow_api import make_action_request
 from demiflow.execution.dataflow_services import make_driver_services

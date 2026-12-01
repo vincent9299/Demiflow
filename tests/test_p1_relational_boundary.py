@@ -31,13 +31,19 @@ def test_keyed_source_retains_exact_plan_inputs_without_sort_or_normalizing_rows
 
 
 @pytest.mark.parametrize('kind', [PlanInput, KeyedSource, UnionSource])
-def test_relational_declarations_use_their_actual_pickle_names_and_code_pins(kind):
+def test_relational_declarations_use_their_actual_pickle_names_and_code_pins(kind, tmp_path):
     from demiflow.execution.seal.program_identity import describe
     from demiflow.execution.seal.program_pickle import load_payload
     from demiflow.execution.contracts.recovery_contract import code_record, identity
 
     assert kind.__module__ == 'demiflow.data.sources'
-    assert load_payload([pickle.dumps(kind)]) is kind
+    from test_runtime_v3_artifact_accounting import store_fixture
+    def verified(raw):
+        with store_fixture(tmp_path/kind.__name__/str(len(raw))) as (_, store, _):
+            ref = store.put(iter((raw,)), max_bytes=len(raw), media_type='application/octet-stream')
+            return load_payload(store.read(ref, max_bytes=ref.size_bytes),
+                store=store, payload_ref=ref, bounds=store._bounds)
+    assert verified(pickle.dumps(kind)) is kind
     assert describe(kind)['module'] == kind.__module__
     for method in (kind.__init__, kind.__repr__):
         assert describe(method)['module'] == method.__module__
@@ -45,7 +51,7 @@ def test_relational_declarations_use_their_actual_pickle_names_and_code_pins(kin
     # Deleted owners do not silently resolve to a new definition.
     old_reference = f'cdemiflow.execution.local_kernel\n{kind.__name__}\n.'.encode('ascii')
     with pytest.raises(DataflowError, match='Program payload failed to load'):
-        load_payload([old_reference])
+        verified(old_reference)
 
 
 def test_relational_instance_seal_retains_tags_and_fields():
