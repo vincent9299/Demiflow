@@ -202,6 +202,7 @@ class ConcurrentCalls:
         """Keep only executing factory/next/close in the finite slot observation."""
         with self._business_step(slot):
             iterator = iter(compute(slot))
+        primary = None
         try:
             while True:
                 with self._business_step(slot):
@@ -210,11 +211,19 @@ class ConcurrentCalls:
                     except StopIteration:
                         return
                 yield result
+        except BaseException as exc:
+            primary = exc
+            raise
         finally:
             with self._business_step(slot):
                 close = getattr(iterator, 'close', None)
                 if close is not None:
-                    close()
+                    try:
+                        close()
+                    except BaseException as exc:
+                        if primary is None or isinstance(primary, GeneratorExit):
+                            raise
+                        primary.add_note('Business iterator close also failed: ' + str(exc))
 
     def _charge(self, input):
         return input.encoded_bytes + self.output_reserve if self.byte_limit is not None else 0

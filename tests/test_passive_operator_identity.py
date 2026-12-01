@@ -84,17 +84,6 @@ def test_original_fixed_identity_and_kernel_bytes(name, cold):
         output_rows=expected_shape[0], concurrent_calls=expected_shape[1], material_refs=64,
         snapshot_pending=True))
     actual = _record(lambda: encoded)
-    pending = {'map_prompt:0': (1, 1), 'map_prompt_async_options:0': (2, 1),
-               'map_embeddings:0': (1, 16), 'map_embeddings_options:0': (2, 4)}
-    if name in pending:
-        # The original adapter now declares complete invocation-image bounds.
-        # These are physical capture capabilities, not changed business identity.
-        calls, members = pending[name]
-        encoded = json.loads(actual['ok']['canonical'])
-        assert encoded['payload']['configuration']['execution_contract'].pop('pending_image') == {
-            'concurrent_calls': calls, 'input_rows': members, 'output_rows': members,
-            'material_refs': 64, 'snapshot_pending': True}
-        actual = _record(lambda: encoded)
     assert actual == before['kernel']
     if 'nested' in before:
         assert _record(lambda: describe(actor(operation))) == before['nested']

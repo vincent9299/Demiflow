@@ -238,3 +238,23 @@ def test_cancel_does_not_hide_an_original_iterator_that_failed_to_close():
     with pytest.raises(RuntimeError, match='still physically open'):
         result.close()
     assert not runner._checkpoint_business_calls
+
+
+def test_concurrent_business_failure_keeps_cause_when_iterator_close_also_fails():
+    from demiflow.execution.kernels.concurrent_calls import ConcurrentCalls
+    failure = ValueError('original concurrent business failure')
+    class Broken:
+        def __iter__(self): return self
+        def __next__(self): raise failure
+        def close(self): raise RuntimeError('concurrent iterator close failed')
+    calls = ConcurrentCalls(1, check_stop=lambda: None)
+    try:
+        list(calls.submit(lambda slot: Broken(), scope=lambda slot: 'scope'))
+        with pytest.raises(ValueError) as caught:
+            while calls.pending:
+                list(calls.poll(wait_for=True))
+        assert caught.value is failure
+        assert any('concurrent iterator close failed' in note for note in failure.__notes__)
+        assert not calls.business_active
+    finally:
+        calls.close(timeout=3)
