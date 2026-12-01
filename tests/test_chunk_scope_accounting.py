@@ -90,6 +90,10 @@ def test_first_begin_and_growth_transfer_original_L_to_U_and_protect_it_from_nat
         run = execution._action.context
         before = run.journal.storage_usage()
         with held_source_staging(execution, binding, scope, proposal) as (reservation, command, apply):
+            pending, = run.journal.pending_dataflow_staging(run.fence)
+            assert set(pending) == {'reservation_id', 'store_id', 'device', 'inode', 'publication', 'physical_proof'}
+            assert pending['reservation_id'] == reservation and pending['publication'] is None
+            assert pending['physical_proof']['schema'] == 'demiflow.staging_owner_proof.v1'
             used, row, producers = amounts(execution, scope)
             assert used == before + 64
             assert row == (cp.max_chunk_spill_bytes, cp.max_chunk_spill_bytes - 64, 'building')

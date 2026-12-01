@@ -2100,11 +2100,14 @@ class RunJournal:
             params = (after, json.dumps(released_work, separators=(',', ':')), limit)
         with self.execution_guard(fence) as db:
             rows = db.execute(
-                'SELECT s.reservation_id,s.store_id,s.device,s.inode,s.publication FROM runtime_dataflow_staging s '
+                'SELECT s.reservation_id,s.store_id,s.device,s.inode,s.publication,s.physical_proof FROM runtime_dataflow_staging s '
                 'LEFT JOIN runtime_dataflow_settlements d ON d.reservation_id=s.reservation_id '
                 'WHERE d.reservation_id IS NULL AND s.reservation_id>?' + work_where +
                 ' ORDER BY s.reservation_id LIMIT ?', params).fetchall()
-        return [(r, s, d, i, json.loads(p) if p else None) for r, s, d, i, p in rows]
+        return [dict(reservation_id=r, store_id=s, device=d, inode=i,
+                     publication=json.loads(p) if p else None,
+                     physical_proof=json.loads(proof) if proof else None)
+                for r, s, d, i, p, proof in rows]
 
     def grow_dataflow_staging(self, fence, reservation_id, size, *, ceiling, binding=None, checkpoint=None,
                              driver_action_id=None, allocation_scope_id=None):
