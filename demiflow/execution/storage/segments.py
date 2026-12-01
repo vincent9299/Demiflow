@@ -748,7 +748,7 @@ class RecordBlocks:
 
     def close(self):
         if self._tail is not None:
-            self._tail.close()
+            self._tail.close(reconcile=self._reconcile_tail)
             self._tail = None
 
     def prepare_blocks(self):

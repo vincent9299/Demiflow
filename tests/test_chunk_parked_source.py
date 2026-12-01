@@ -1,5 +1,6 @@
 """The original source ACK survives actual durable phase retirement."""
 import time
+import json
 
 from test_checkpoint_work_window import prepared
 from test_chunk_driver_handoff import candidate_compile
@@ -17,6 +18,25 @@ def test_durable_compute_cut_inherits_source_without_a_new_capture(tmp_path, mon
         registrations.append((cut_id, frozenset(kwargs['works'])))
         return value
     monkeypatch.setattr(DataflowCheckpointCoordinator, 'register_capture', observe)
+    from demiflow.execution.journal import chunk_custody
+    original_retire = chunk_custody.retire
+    retired_stages = set()
+    def retired(journal, fence, scope_id, **kwargs):
+        result = original_retire(journal, fence, scope_id, **kwargs)
+        with journal._connection() as db:
+            stage, status, origin = db.execute(
+                'SELECT stage_id,status,worker_origin FROM runtime_artifact_scope_producers '
+                'WHERE scope_id=? AND owner=?', (scope_id, kwargs['owner'])).fetchone()
+            assert status == 'retired'
+            if kwargs['binding'] is not None:
+                assert json.loads(origin) == list(kwargs['binding'][:4])
+            assert db.execute('SELECT 1 FROM runtime_dataflow_staging s '
+                'LEFT JOIN runtime_dataflow_settlements d USING(reservation_id) '
+                'WHERE s.allocation_scope_id=? AND s.worker_origin=? '
+                'AND d.reservation_id IS NULL LIMIT 1', (scope_id, origin)).fetchone() is None
+        retired_stages.add(stage)
+        return result
+    monkeypatch.setattr(chunk_custody, 'retire', retired)
     candidate_compile(monkeypatch)
     with prepared(tmp_path, items(),
             limits={**LIMITS, 'checkpoint_rows': 1000, 'checkpoint_interval_ms': 60000},
@@ -61,3 +81,5 @@ def test_durable_compute_cut_inherits_source_without_a_new_capture(tmp_path, mon
                 ex._terminal.mark_consumed(len(rows))
                 rows = ()
         assert values == list(range(count))
+        domain, = ex._chunk_domains.values()
+        assert domain['stages'][-1] in retired_stages
