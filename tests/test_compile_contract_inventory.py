@@ -77,7 +77,7 @@ def test_registry_and_runtime_disagree_only_in_these_known_ways():
     assert DIFFERENCES['registered_operators_not_admitted_by_runtime'] == {
         'PredictOp',  # lowered to one model-bound MapBatchesOp per selected step
         'deduplicate', 'group_batches', 'lance_lookup',
-        'read_documents', 'read_local_object', 'register_documents', 'register_documents_batch',
+        'read_local_object', 'register_documents', 'register_documents_batch',
         'search_vectors', 'map_search_web'}
     # Historical read-only kinds remain in runtime, but no new registry entry emits them.
     assert DIFFERENCES['runtime_kinds_not_registered_anywhere'] == {'aggregate', 'document', 'fetch'}
@@ -93,7 +93,7 @@ def test_registry_and_runtime_disagree_only_in_these_known_ways():
 
 def test_each_admitted_kind_is_pushed_in_at_most_one_way():
     admitted = [kind for kind, row in PREDICATES.items() if row['admitted']]
-    assert len(admitted) == 36
+    assert len(admitted) == 35
     assert not set(admitted) & {'AsyncMapOp', 'BatchMapOp', 'AddColumnOp'}
     for kind in admitted:
         row = PREDICATES[kind]
@@ -118,7 +118,7 @@ def test_sdk_native_entries_only_preflight_their_declaration():
     # discards it; the plan carries a typed operation. Using the result would be
     # a new entry path with its own capability, not a refactor.
     assert ENTRIES['preflight_result_used'] == []
-    assert len(ENTRIES['preflight_result_discarded']) == 12
+    assert len(ENTRIES['preflight_result_discarded']) == 11
     registered = set(TABLES['registry.operators'])
     for method, name in ENTRIES['preflight_result_discarded']:
         assert ENTRIES['aliases'].get(name, name) in registered or name in ENTRIES['names_exempt_from_registry'], (
