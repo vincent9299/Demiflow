@@ -807,12 +807,15 @@ def _s_no_ray_data(fx: RuntimeV3Fixture, fault: str | None) -> dict[str, Any]:
 
 def _s_api_matrix(fx: RuntimeV3Fixture, fault: str | None) -> dict[str, Any]:
     from runtime_v3_api_scenarios import api_matrix
+    from runtime_v3_api_catalog import api_symbols
+    expected = api_symbols()
     if fx.provider == 'ray_core':
         from runtime_v3_ray_matrix_process import run_ray_api_matrix
         evidence = run_ray_api_matrix(fx, fault)
     else:
         evidence = api_matrix(fx, fault)
-    assert evidence['api_count'] == 98 and len(evidence['api']) == 98
+    assert type(evidence['api_count']) is int and evidence['api_count'] == len(expected)
+    assert set(evidence['api']) == expected, 'API evidence identity set differs from reviewed target census'
     if evidence['failed']:
         # Fixture cleanup removes its owned directory even on failure. Export
         # the original case details through the same evidence hook used by
@@ -823,7 +826,7 @@ def _s_api_matrix(fx: RuntimeV3Fixture, fault: str | None) -> dict[str, Any]:
         detail = {'unverified_api': evidence['not_run'], 'executed': evidence['executed']}
         fx._record_not_run('api_matrix', detail)
         raise NotRunError('api_matrix', detail)
-    assert evidence['complete'] and len(evidence['tested']) == 98
+    assert evidence['complete'] and set(evidence['tested']) == expected
     assert set(evidence['executed']) == set(evidence['tested']) == set(evidence['api'])
     assert evidence['cases'] and all(case['status'] == 'passed' for case in evidence['cases'])
     return evidence
