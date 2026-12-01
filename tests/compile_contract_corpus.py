@@ -35,6 +35,8 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 
+from demiflow.collect import DecodeDocument, EncodeImage, ParseWikitext
+
 from compile_contract_functions import (
     Counter, FixedDatasource, FixedSink, Session, batch, batch_async, build_inputs, connection, double, fold,
     identity, identity_async, keep, many, route, rows_factory,
@@ -462,10 +464,10 @@ CASES = {
     'read_documents': lambda c: case(c.rows([{'request': 'r'}]).read_documents(
         request='request', output='o', context=c.reading())),
     'read_object': lambda c: case(c.rows().read_object(reference='ref', output='o', root=c.path('objroot'))),
-    'decode_document': lambda c: case(c.rows().decode_document(column='x', output='o')),
-    'encode_image': lambda c: case(c.rows().encode_image(column='x', output='o', profile='thumbnail_lanczos_v1'),
+    'decode_document': lambda c: case(c.rows().map(DecodeDocument(column='x', output='o'))),
+    'encode_image': lambda c: case(c.rows().map(EncodeImage(column='x', output='o', profile='thumbnail_lanczos_v1'), execution='thread'),
                                  bounds='image_4g'),
-    'parse_wikitext': lambda c: case(c.rows().parse_wikitext(column='x', output='o')),
+    'parse_wikitext': lambda c: case(c.rows().map(ParseWikitext(column='x', output='o'))),
     # -- worker resources ---------------------------------------------------
     'resources_memory_cpu': lambda c: case(c.rows().map(identity, backend_options=_resources(memory_bytes=512 * 1024**2, cpu=0.5))),
     'resources_gpu': lambda c: case(c.rows().map(identity, backend_options=_resources(gpu=1))),

@@ -76,8 +76,8 @@ def test_registry_and_runtime_disagree_only_in_these_known_ways():
     # same features through typed operations instead (see the entries test).
     assert DIFFERENCES['registered_operators_not_admitted_by_runtime'] == {
         'PredictOp',  # lowered to one model-bound MapBatchesOp per selected step
-        'decode_document', 'deduplicate', 'encode_image', 'group_batches', 'lance_lookup',
-        'pack_prompt_inputs', 'parse_wikitext',
+        'deduplicate', 'group_batches', 'lance_lookup',
+        'pack_prompt_inputs',
         'read_documents', 'read_local_object', 'register_documents', 'register_documents_batch',
         'search_vectors', 'map_search_web'}
     # Historical read-only kinds remain in runtime, but no new registry entry emits them.
@@ -119,7 +119,7 @@ def test_sdk_native_entries_only_preflight_their_declaration():
     # discards it; the plan carries a typed operation. Using the result would be
     # a new entry path with its own capability, not a refactor.
     assert ENTRIES['preflight_result_used'] == []
-    assert len(ENTRIES['preflight_result_discarded']) == 15
+    assert len(ENTRIES['preflight_result_discarded']) == 12
     registered = set(TABLES['registry.operators'])
     for method, name in ENTRIES['preflight_result_discarded']:
         assert ENTRIES['aliases'].get(name, name) in registered or name in ENTRIES['names_exempt_from_registry'], (
