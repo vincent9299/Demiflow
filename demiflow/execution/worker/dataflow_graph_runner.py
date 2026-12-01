@@ -1425,7 +1425,8 @@ class WorkerGraphRunner:
         head_blocked = False
         if reserve_data:
             edge = next(edge for edge in self.e._graph.edges if edge.edge_id == head['edge_id'])
-            if head['delivery_id'] in self._checkpoint_ingress:
+            if (head['delivery_id'] in self._checkpoint_ingress
+                    or self._checkpoint_window.spec.capture_limits is not None):
                 reservation = self._reserve_checkpoint_entry((edge.consumer, edge.input_port))
             head_blocked = reservation is None
         with self._condition:
@@ -1755,7 +1756,8 @@ class WorkerGraphRunner:
                               route_sequence=route_sequence, validated_raw=raw)
 
     def _frame_call(self, function, *args, _frame_retained=0, _frame_reader_growth=False,
-                    _frame_source_reader_growth=None, _frame_check_stop=None, _frame_checkpoint_reader=None, **kwargs):
+                    _frame_source_reader_growth=None, _frame_check_stop=None, _frame_checkpoint_reader=None,
+                    _frame_optional_capture=False, **kwargs):
         """Original peer ACKs release codec room; never add another grant."""
         deadline = time.monotonic() + self.bounds.timeout_ms / 1000
         while True:
@@ -1815,6 +1817,9 @@ class WorkerGraphRunner:
                 with codec_workspace_scope(lambda peak, held, maximum: workspace.claim('business', peak, held, maximum)):
                     return function(*args, resident_bytes=stage_resident_bytes(getattr(self.services, 'assignment', None)), retained=retained, **kwargs)
             except DataflowError as exc:
+                if _frame_optional_capture and exc.code in ('BUDGET_EXCEEDED', 'CAPACITY_PENDING'):
+                    raise DataflowError('CAPACITY_PENDING',
+                        'Optional capture awaits its original physical workspace') from exc
                 peak = exc.context.get('codec_workspace_bytes')
                 limit = exc.context.get('resident_limit_bytes')
                 checkpoint_bytes = exc.context.get('checkpoint_workspace_bytes', 0)
@@ -2097,10 +2102,7 @@ class WorkerGraphRunner:
         metadata = metadata_bytes(payload) + 256
         wire = block.peer['bytes'] if block.peer is not None else block.artifact.size_bytes
         dynamic = self._checkpoint_window.spec.capture_limits is not None
-        proposed_body = 64 * wire + 4096 if dynamic else limit.body_bytes // limit.rows
-        if dynamic and (wire > limit.frame_bytes
-                or proposed_body > limit.body_bytes or metadata > limit.metadata_bytes):
-            return 0  # Legal business data can proceed without optional eager gap adoption.
+        proposed_body = limit.body_bytes // limit.rows
         if not dynamic and (wire > limit.frame_bytes // limit.rows
                 or metadata > limit.metadata_bytes // limit.rows):
             raise DataflowError('INVALID_CONTRACT', 'Original transfer exceeds its sealed material admission bound')

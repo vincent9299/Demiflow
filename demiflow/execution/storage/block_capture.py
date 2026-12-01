@@ -78,7 +78,7 @@ def forest_seal_storage_bound(*, bounds):
     return seals + merges * min(bounds.max_control_bytes, encoded(header) + 2 * (encoded(entry) + 1))
 
 
-def capture_record_blocks(blocks, *, bounds):
+def capture_record_blocks(blocks, *, bounds, capture_limit=None):
     """Freeze sealed roots and one bounded complete scratch prefix without I/O."""
     if not isinstance(blocks, RecordBlocks) or blocks.bounds != bounds:
         raise DataflowError('INVALID_CONTRACT', 'Block capture requires its original bounds and owner')
@@ -101,6 +101,11 @@ def capture_record_blocks(blocks, *, bounds):
                 + (512 if blocks._tail is not None else 0))
     if retained > bounds.max_state_bytes:
         raise DataflowError('BUDGET_EXCEEDED', 'Block capture exceeds its original state window')
+    if capture_limit is not None:
+        if type(capture_limit) is not int or not 0 < capture_limit <= bounds.max_state_bytes:
+            raise DataflowError('INVALID_CONTRACT', 'Capture subwindow exceeds its original state limit')
+        if retained > capture_limit:
+            raise DataflowError('CAPACITY_PENDING', 'Block capture exceeds its optional retained subwindow')
     blocks._index_call(admit_workspace, retained, bounds)
     forests = tuple(FrozenForest(tag,
         tuple((ArtifactRef(**entry['ref']), entry['rows'], entry['bytes'], entry['height'])

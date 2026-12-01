@@ -311,7 +311,7 @@ def pending_capture_limits(graph, stages, bounds):
     if quota < 65536:
         return None
     return MappingProxyType(dict(image=quota, metadata=quota, forest=quota,
-        ingress=quota, codec=8 * quota))
+        ingress=quota, codec=16 * quota))
 
 
 def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds, chunk_policy=None):
@@ -503,13 +503,16 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
             # original gap coexist. This is a hard aggregate ingress cap, not
             # an allowance refreshed on each ACK. Runtime must keep old use.
             from demiflow.execution.exchange.streams import exchange_stream_producers
-            count *= 2 * max(len(exchange_stream_producers(ex[key], target))
-                             for target in stage.partitions)
+            peers = 2 * max(len(exchange_stream_producers(ex[key], target))
+                            for target in stage.partitions)
+            count *= peers
+            payload = max(sum(value.payload_bytes for value in entry.outputs if value.edge_id == key)
+                          for entry in entries[producer.stage_id].values()) * units[producer.stage_id] * peers
             descriptor = _block_description(output=False, spec=ex[key], partition=max(stage.partitions, key=len))
             from demiflow.execution.exchange.gap_capture import checkpoint_transfer_metadata_bound
             _, payload_metadata = checkpoint_transfer_metadata_bound(spec=ex[key], store_id=policy.store_id,
                 layout_bytes=layout.encoded_bytes, layout_memory=layout.metadata_bytes)
-            incoming[key] = CheckpointIngressBound(count, count * bounds.max_row_bytes,
+            incoming[key] = CheckpointIngressBound(count, payload,
                 count * max(frame, layout.encoded_bytes + layout.backing_bytes)
                     if ex[key].mode == 'memory_incremental' else count * frame,
                 count * body, count, count * (metadata_bytes(descriptor) + payload_metadata))
@@ -526,11 +529,6 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
                     spec=ex[key], partition=max(stage.partitions, key=len)))
         if metadata > bounds.max_control_bytes or sum(v.descriptor_limit for v in incoming.values()) > bounds.max_pending_events:
             return None
-        if dynamic is not None:
-            share = max(1, len(incoming))
-            incoming = {key: replace(value, frame_bytes=dynamic['ingress'] // share,
-                body_bytes=dynamic['ingress'] // share,
-                metadata_bytes=dynamic['metadata'] // share) for key, value in incoming.items()}
         result[stage.stage_id] = WorkCheckpointWindow(stage.stage_id, units[stage.stage_id],
             entries[stage.stage_id], descriptors[stage.stage_id], metadata, MappingProxyType(incoming), dynamic)
         # Partial batch membership may retain original peer roots. A batch
@@ -814,10 +812,14 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds, ch
                 {edge.edge_id: [maximum, maximum, maximum] for edge in outgoing}))
             if dynamic is not None:
                 gap_metadata = dynamic['metadata']
-                codec = dynamic['codec']
-                frame = dynamic['ingress']
-                local_memory = dynamic['metadata']
-                channel_memory = dynamic['metadata']
+                # Body roots stay in the original transport allocation. Only
+                # new fixed metadata is reserved a second time. The saver
+                # pre-admits each actual codec peak against FrameWorkspace;
+                # it can wait for real business exit, never presume a refund.
+                ingress_memory = dynamic['metadata']
+                # Encoding is temporary and pre-admitted in the existing
+                # allocation. Only stable bytes coexist for the whole save.
+                encoding = 0
             captured = (restored_metadata + images + frontier_wire + forest + source_bytes + local_memory
                         + channel_memory + ingress_memory + gap_metadata + encoding)
             index_bytes = min(bounds.max_control_bytes,
@@ -832,10 +834,22 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds, ch
                 metadata_bytes(frontier) + 2 * frontier_wire,
                 # Original finite-manifest verification reads one bounded frame
                 # and one bounded forest index; material bodies are never copied.
-                (bounds.max_state_bytes + codec + 2 * frame + 4 * metadata_bytes(finite_reads))
-                    if finite_reads else 0)
-            gap_bytes = sum(window.ingress[edge.edge_id].rows * frame for edge in incoming
-                            if specs[edge.edge_id].mode == 'memory_incremental')
+                0)
+            if dynamic is not None:
+                # This is the guaranteed extra save subwindow, NOT a claim
+                # that arbitrary future records encode within it. Every real
+                # operation still claims its complete peak in the unchanged
+                # physical allocation, with the original finite deadline.
+                saving = max(4 * local_memory + refs_memory,
+                    4 * channel_memory + 65536 + refs_memory,
+                    _IMAGE_WORKSPACE + 4 * _MAX_MEMBERS * _HEADER_BYTES + refs_memory)
+            # Each invocation's complete payload budget is shared by all of
+            # its rows. The existing frame grammar adds closed metadata per
+            # row; a business batch does not duplicate its byte limit per row.
+            frame_overhead = max(0, frame - 2 * bounds.max_row_bytes)
+            gap_bytes = sum(2 * window.ingress[edge.edge_id].payload_bytes
+                + window.ingress[edge.edge_id].rows * frame_overhead for edge in incoming
+                if specs[edge.edge_id].mode == 'memory_incremental')
             members[stage.stage_id, partition] = WorkSnapshotBound(packed + frontier_wire, local_wire,
                 channel_wire, gap_bytes, CheckpointMemory(captured, saving))
     result = {}

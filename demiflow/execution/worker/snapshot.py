@@ -187,15 +187,13 @@ def _capture_snapshot(runner, command, *, deadline, captures):
     if runner._checkpoint_finishes:
         raise DataflowError('CAPACITY_PENDING', 'Capture awaits original finite invocation safe point')
     dynamic = None if window is None else window.spec.capture_limits
-    if dynamic is not None:
-        from dataclasses import replace
-        bounds = replace(bounds, max_state_bytes=dynamic['forest'])
-    terminal = capture_record_blocks(runner._terminal_blocks, bounds=bounds)
+    forest_limit = None if dynamic is None else dynamic['forest']
+    terminal = capture_record_blocks(runner._terminal_blocks, bounds=bounds, capture_limit=forest_limit)
     captures.append(terminal)
     finite = []
     for spec in e._output_specs:
         if spec.channel_id in runner._finite:
-            frozen = capture_record_blocks(runner._finite[spec.channel_id], bounds=bounds)
+            frozen = capture_record_blocks(runner._finite[spec.channel_id], bounds=bounds, capture_limit=forest_limit)
             captures.append(frozen)
             finite.append((spec, frozen))
     finite = tuple(finite)
@@ -215,7 +213,7 @@ def _capture_snapshot(runner, command, *, deadline, captures):
             exchanges=physical.exchanges, policy=physical.policy, bounds=physical.bounds, stages=physical.stages)
     maximum = sum(image_bounds.values()) + encoding_workspace
     maximum += terminal.retained_bytes + sum(value.retained_bytes for _, value in finite)
-    runner._frame_call(admit_workspace, maximum, bounds)
+    runner._frame_call(admit_workspace, maximum, bounds, _frame_optional_capture=dynamic is not None)
     images = {key[0]: kernel.snapshot(capture_bytes=image_bounds[key[0]],
         capture_workspace=encoding_workspace) if dynamic is not None else kernel.snapshot()
         for key, kernel in e._kernels.items()}
@@ -464,8 +462,12 @@ def _apply_completed_frontiers(handle):
         def call(function, *args, retained=0, **kwargs):
             return handle.frame_call(function, *args,
                 retained=completion_workspace + retained, **kwargs)
+        streams = tuple(gap.stream for gap in handle.gaps
+                        if gap.stream['producer_partition'] == completion.partition_id)
+        if not streams:
+            raise DataflowError('FENCED', 'Completed frontier has no original receiver input stream')
         projected = project_completed_streams(completion, physical=handle.physical,
-            store=handle.services.store, bounds=bounds, frame_call=call)
+            store=handle.services.store, bounds=bounds, frame_call=call, output_streams=streams)
         matched = [gap for gap in handle.gaps if any(item['stream'] == gap.stream
                                                     for item in projected['outputs'])]
         if not matched:
