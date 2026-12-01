@@ -282,6 +282,8 @@ def begin(journal, db, context, *, allocation_scope_id, reservation_id, store_id
                    "WHERE scope_id=? AND stage_id=? AND status='unassigned'",
                    (origin, owner, allocation_scope_id, stage.stage_id))
     elif producer != (origin, owner, 'live'):
+        if producer is not None and producer[:2] == (origin, owner):
+            raise DataflowError('FENCED', 'Original producer is retiring or has already retired')
         from .chunk_recovery import adopt_resume
         adopt_resume(journal, db, context, scope_id=allocation_scope_id,
                      stage_id=stage.stage_id, origin=origin, owner=owner)

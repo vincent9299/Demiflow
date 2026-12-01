@@ -11,6 +11,13 @@ from demiflow.execution.contracts.errors import ExecutionBudgetExceeded
 from demiflow.execution.contracts.recovery_contract import document
 
 
+def _cursor_document(cursor):
+    from demiflow.execution.contracts.dataflow import thaw_json
+    return dict(split_id=cursor.split_id, offset=thaw_json(cursor.offset), next_sequence=cursor.next_sequence,
+        end_of_input=cursor.end_of_input, lease_ref=None if cursor.lease_ref is None else asdict(cursor.lease_ref),
+        pending_refs=[asdict(ref) for ref in cursor.pending_refs])
+
+
 def prepare_resume(journal, action, scope, physical, binding, proposal):
     """Read the current ACK only when the original stage has another birth."""
     from .recovery_generations import current, _read_image
@@ -61,7 +68,7 @@ def prepare_resume(journal, action, scope, physical, binding, proposal):
             (v.split_ordinal, v.chunk_ordinal) == (split, chunk)
             and v.start_cursor.split_id in work.source_split_ids), None)
     if (original is None or (original.domain_id, original.split_ordinal, original.chunk_ordinal) != (domain, split, chunk)
-            or document(asdict(original.start_cursor)) != document(proposal['start'])
+            or document(_cursor_document(original.start_cursor)) != document(proposal['start'])
             or json.loads(previous[0])[2] != work.work_id):
         return None
     # An interrupted active producer is retired by its existing cleanup owner,
