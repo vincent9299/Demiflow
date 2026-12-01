@@ -219,6 +219,23 @@ def staging_growth_step(spill_budget):
     return 1 << 20 if spill_budget is None else max(1 << 20, min(8 << 20, spill_budget // 64))
 
 
+def staging_reservation_bound(required, *, maximum, spill_budget):
+    """Bound grow_staging's original charged extent, without acquiring it.
+
+    A positive file starts with at most 64 KiB; later growth can overshoot the
+    needed extent by less than one original growth step. Zero creates no inode.
+    This bounds reserved credit, not only the bytes already written.
+    """
+    values = (required, maximum, spill_budget)
+    if any(type(value) is not int or not 0 <= value < 2**63 for value in values) or not maximum or not spill_budget:
+        raise DataflowError('INVALID_CONTRACT', 'Staging bound requires bounded original sizes')
+    if required > maximum or maximum > spill_budget:
+        raise DataflowError('BUDGET_EXCEEDED', 'Staging bound exceeds the original storage share')
+    if required == 0:
+        return 0
+    return min(maximum, max(65536, required + staging_growth_step(spill_budget) - 1))
+
+
 def grow_staging(journal, operation, *, reserved, required, maximum, spill_budget=None):
     # Disk reservation only: this does not allocate a resident byte buffer.
     # Start small and grow geometrically. Large disk grants amortize control

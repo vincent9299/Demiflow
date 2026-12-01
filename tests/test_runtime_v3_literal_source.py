@@ -121,7 +121,10 @@ def test_literal_reader_uses_real_worker_credit_and_releases_buffer_on_failure(t
         runner.e=NS(_readers={'source':reader},_kernels={'held':held})
         runner.services,runner.bounds=services,bounds
         runner._condition=threading.Condition();runner._wake_generation=0
-        runner._peer=NS(_bytes=0);runner._finite_input=None
+        runner._peer=NS(_bytes=0, retained_bytes=0);runner._finite_input=None
+        runner._checkpoint_metadata_bytes=0
+        from demiflow.execution.worker.frame_workspace import FrameWorkspace
+        runner.e._frame_workspace=FrameWorkspace(bounds.max_resident_bytes, lambda _: None)
         reader._shared_frame_call=runner._frame_call
         assert reader.next_record().status=='record'
         assert reader.retained_bytes>0
@@ -277,7 +280,10 @@ def test_other_finished_split_pending_record_shares_original_worker_grant(tmp_pa
         held=HeldState();runner.e=NS(_readers=dict(enumerate(readers)),_kernels={'held':held})
         runner.services,runner.bounds=services,bounds
         runner._condition=threading.Condition();runner._wake_generation=0
-        runner._peer=NS(_bytes=0);runner._finite_input=None
+        runner._peer=NS(_bytes=0, retained_bytes=0);runner._finite_input=None
+        runner._checkpoint_metadata_bytes=0
+        from demiflow.execution.worker.frame_workspace import FrameWorkspace
+        runner.e._frame_workspace=FrameWorkspace(bounds.max_resident_bytes, lambda _: None)
         for reader in readers:reader._shared_frame_call=runner._frame_call
         try:
             assert readers[0].next_record().status=='record'
@@ -387,7 +393,10 @@ def test_literal_root_authentication_failure_releases_manifest_workspace(tmp_pat
         held=HeldState();runner.e=NS(_readers={'source':reader},_kernels={'held':held})
         runner.services,runner.bounds=services,bounds
         runner._condition=threading.Condition();runner._wake_generation=0
-        runner._peer=NS(_bytes=0);runner._finite_input=None
+        runner._peer=NS(_bytes=0, retained_bytes=0);runner._finite_input=None
+        runner._checkpoint_metadata_bytes=0
+        from demiflow.execution.worker.frame_workspace import FrameWorkspace
+        runner.e._frame_workspace=FrameWorkspace(bounds.max_resident_bytes, lambda _: None)
         observed=[]
         def shared(function,*args,**kwargs):
             if function is read_document and args[0]!=snapshot.manifest_ref:

@@ -25,6 +25,11 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.dataflow import thaw_record_value
 from demiflow.execution.contracts.recovery_contract import identity
 
+from .chunk_metadata import (
+    source_chunk_metadata_bounds, validate_source_chunk_metadata,
+    validate_source_control, source_control_integer,
+)
+
 _RECORD_MEDIA_TYPE = "application/vnd.demiflow.record.v3"
 
 
@@ -47,6 +52,7 @@ def capture_source_state(reader, *, bounds) -> SourceCapture:
     if not isinstance(reader, _BaseReader):
         raise DataflowError('INVALID_CONTRACT', 'Source does not provide a stable capture adapter')
     reader._check_open()
+    validate_source_control(reader._snapshot, reader._offset, reader._next_sequence)
     cursor = SourceCursor(reader._split.split_id, reader._offset, reader._next_sequence,
                           reader._eoi, reader._lease_ref, tuple(reader._pending))
     pending = () if reader._pending_record is None else (reader._pending_record,)
@@ -145,8 +151,10 @@ class _BaseReader:
             self._eoi = False
             self._pending = ()
             self._lease_ref = None
+        validate_source_control(self._snapshot, self._offset, self._next_sequence)
         self._split = split
         self._setup(split)
+        validate_source_control(self._snapshot, self._offset, self._next_sequence)
         self._opened = True
 
     def next_record(self) -> SourcePoll:
@@ -181,7 +189,9 @@ class _BaseReader:
         # Pulling again confirms the previous record reached the ordered output.
         self._pending = ()
         self._pending_record = None
+        validate_source_control(self._snapshot, self._offset, self._next_sequence, advance=1)
         result = self._advance()
+        validate_source_control(self._snapshot, self._offset, self._next_sequence)
         if result is None:
             self._eoi = True
             return SourcePoll("eoi", None, 0)
@@ -888,6 +898,8 @@ class LanceReader(_BaseReader):
                     _encoded_size(fallback_row(piece, index), max_bytes=bounds.max_row_bytes)
         self._batch_remainder = ((fragment, offset + size, batch.slice(size))
                                  if size < batch.num_rows else None)
+        source_control_integer(self._next_sequence, 'Source next_sequence', advance=size)
+        source_control_integer(offset, 'Lance row_offset', advance=size)
         self._fragment_id, self._row_offset = fragment, offset + size
         self._offset = {'version': self._version, 'fragment_id': fragment, 'row_offset': offset + size}
         self._next_sequence += size
@@ -1428,6 +1440,8 @@ class PinnedKeyScan:
             if not n:
                 raise DataflowError('BUDGET_EXCEEDED', 'a projected key row exceeds its credit')
             charged, size = n, batch.slice(consumed, n).nbytes
+            source_control_integer(self.reader._next_sequence, 'Source next_sequence', advance=n)
+            source_control_integer(start + consumed, 'Lance row_offset', advance=n)
             self.reader._next_sequence += n
             self.reader._fragment_id, self.reader._row_offset = frag, start + consumed + n
             self.reader._offset = {'version': self.reader._version, 'fragment_id': frag,

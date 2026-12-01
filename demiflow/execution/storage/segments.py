@@ -52,6 +52,54 @@ def finite_spool_storage_bound(rows, producers, bounds):
     return frames_and_staging + metadata
 
 
+def chunk_storage_bound(*, payload_bytes: int, record_count: int, bounds) -> int:
+    """Bound existing segment and staging formats for all coexisting chunk frames.
+
+    ``payload_bytes`` is the already-proved *encoded frame* total across source
+    and stage outputs; this function never guesses user payload expansion.
+    At most one nonempty leaf/tail exists per record. Count old sealed roots,
+    binary merge indexes, new leaves and still-charged scratch concurrently.
+    With only aggregate inputs this conservatively allows one tail per record;
+    the planner may separately use owner-proved smaller writer concurrency.
+    Memory handoff must not call this durable-storage query.
+    """
+    from .staging import staging_reservation_bound
+    if any(type(value) is not int or not 0 <= value < 2**63 for value in (payload_bytes, record_count)):
+        raise DataflowError('INVALID_CONTRACT', 'Chunk storage requires bounded encoded totals')
+    if bool(payload_bytes) != bool(record_count):
+        raise DataflowError('INVALID_CONTRACT', 'Chunk empty frames and record count disagree')
+    if not record_count:
+        return 0  # SegmentForest seals its actual empty leaf without an index.
+    if record_count.bit_length() > bounds.max_depth:
+        raise DataflowError('BUDGET_EXCEEDED', 'Chunk segment tree exceeds its original depth')
+    if payload_bytes > bounds.max_spill_bytes:
+        raise DataflowError('BUDGET_EXCEEDED', 'Chunk frames exceed original spill storage')
+    # Every locally produced leaf/index has its content-addressed key. Native
+    # external materials are dependencies, not rewritten segment payloads.
+    ref = dict(digest='f' * 64, size_bytes=2**63 - 1, store_id='s' * 128,
+               key='f' * 64, media_type=max((RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA,
+                   ARROW_STREAM_MEDIA, FINITE_RECORDS_MEDIA, SEGMENTS_MEDIA), key=len))
+    entry = dict(ref=ref, rows=record_count, bytes=payload_bytes, height=bounds.max_depth)
+    children = min(record_count, bounds.max_depth + 1)
+    template = dict(schema=SCHEMA, height=bounds.max_depth, rows=record_count,
+                    bytes=payload_bytes, children=[entry] * max(2, children))
+    from demiflow.execution.contracts.record_codec import _json_shape
+    index_bytes = _json_shape(template, bounds.max_control_bytes)[0]
+    # Fewer than N merge nodes and at most N published intermediate roots.
+    # Keep all of them while their original production scope still owns them.
+    retained = payload_bytes + 2 * record_count * index_bytes
+    # For positive tails sum S(T) <= sum T + N*(g-1). Include the original
+    # per-tail maximum and 64KiB seed; no unconfirmed settlement is subtracted.
+    per_tail = staging_reservation_bound(payload_bytes, maximum=bounds.max_spill_bytes,
+                                         spill_budget=bounds.max_spill_bytes)
+    scratch = min(record_count * per_tail,
+                  payload_bytes + record_count * (staging_growth_step(bounds.max_spill_bytes) - 1))
+    total = retained + scratch
+    if total >= 2**63 or total > bounds.max_spill_bytes:
+        raise DataflowError('BUDGET_EXCEEDED', 'Chunk segment/staging peak exceeds original spill storage')
+    return total
+
+
 def _fail(message):
     raise DataflowError('CORRUPT_ARTIFACT', message)
 
@@ -242,8 +290,14 @@ class SegmentForest:
                     if self._metadata_context is not None:
                         resident = 0  # Count the joint tree, including aliased roots, once.
                     self._frame_call(admit_workspace, resident + 2 * size + 512, self.bounds)
+                # Admit the real closed index before encoding even when this
+                # owner has no shared FrameWorkspace, then reserve exact bytes.
+                from demiflow.execution.contracts.record_codec import _json_shape
+                _json_shape(value, self.bounds.max_control_bytes)
                 raw = json.dumps(value, sort_keys=True, separators=(',', ':')).encode()
-                ref = self.store.put(iter([raw]), max_bytes=self.bounds.max_control_bytes, media_type=SEGMENTS_MEDIA)
+                if len(raw) > self.bounds.max_control_bytes:
+                    raise DataflowError('BUDGET_EXCEEDED', 'Segment index exceeds its original control bound')
+                ref = self.store.put(iter([raw]), max_bytes=len(raw), media_type=SEGMENTS_MEDIA)
                 del raw
                 if self._metadata_context is not None:
                     self._frame_call(admit_workspace, 1024, self.bounds)
