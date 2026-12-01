@@ -320,16 +320,49 @@ def test_large_historical_cache_is_rejected_before_http_and_not_rewritten(tmp_pa
         assert db.execute('SELECT ' + column + ' FROM calls').fetchone()[0] == large
 
 
-@pytest.mark.parametrize('kind', ['acquisition', 'writer'])
-def test_private_stream_rejects_native_acquisition_and_writes(tmp_path, kind):
+@pytest.mark.parametrize('worker_mode', ['thread', 'process'])
+def test_private_embedding_after_ordinary_fetch_is_attempt_only(tmp_path, server, worker_mode):
+    from demiflow.execution.pipeline.execution_config import ExecutionConfig
+    from demiflow.objects import ObjectRef
+    from test_raw_fetch import BODY, origin_server, policy
+
+    path = tmp_path / 'private.sqlite'
+    with origin_server() as (url, calls), RunContext.start(tmp_path / 'run',
+            limits={'max_row_bytes': 8192, 'max_batch_bytes': 65536},
+            execution=ExecutionConfig(workers=4, worker_mode=worker_mode, resource_root=tmp_path)) as run:
+        rows = (data.from_items([{'request': {'uri': url + '/file'}, 'text': 'a'}])
+            .map_fetch(policy=policy(), concurrency=1)
+            .map_embeddings(model=server['model'], inputs={'text': 'text'}, batch_size=1,
+                options={'sqlite_journal': {'path': str(path)}})
+            .take_all(max_rows=1, max_bytes=65536))
+        assert rows[0]['text'] == 'a' and len(rows[0]['embedding']) == 3
+        assert ObjectRef(**rows[0]['result']['raw_ref']).read(max_bytes=len(BODY)) == BODY
+        assert calls['/file'] == 1 and len(server['bodies']) == 1
+        assert run.journal.source_binding('action-1-state-recovery-restriction')['recovery'] == 'attempt_only'
+        no_native_calls(run)
+
+
+def test_private_embedding_cannot_claim_reliable_write_recovery(tmp_path, server, monkeypatch):
+    from demiflow.execution.pipeline.execution_config import ExecutionConfig
+    from demiflow.execution.scheduler import native_limits
+    resolve = native_limits.resolve_runtime_policy
+    def require_checkpoint(*args, **kwargs):
+        policy, bounds = resolve(*args, **kwargs)
+        return replace(policy, required_recovery='checkpoint'), bounds
+    monkeypatch.setattr(native_limits, 'resolve_runtime_policy', require_checkpoint)
+    path, target = tmp_path / 'private.sqlite', tmp_path / 'output' / 'rows.json'
+    with pytest.raises(DataflowError, match='required recovery is not provable') as failure:
+        with RunContext.start(tmp_path / 'run',
+                limits={'max_row_bytes': 8192, 'max_batch_bytes': 65536},
+                execution=ExecutionConfig(workers=4, worker_mode='thread', resource_root=tmp_path)):
+            dataset(server, path).write(data.FileWriteTarget('json', str(target)), mode='create').run()
+    assert failure.value.code == 'UNSUPPORTED_CAPABILITY'
+    assert not server['bodies'] and not path.exists() and not target.parent.exists()
+
+
+def test_retired_stream_terminal_cannot_bind_private_delivery(tmp_path):
     with interrupted_run(tmp_path / 'run') as run, service(run) as (authority, _, _):
         authority._action.declaration['kind'] = 'run_stream'
-        graph = private_graph(tmp_path / 'private.sqlite')
-        if kind == 'acquisition':
-            authority._native = SimpleNamespace()
-        else:
-            graph.nodes.append(SimpleNamespace(occurrence_id='writer', kernel=SimpleNamespace(
-                kind='SaveLanceOp', configuration={})))
-        with pytest.raises(RecoveryContractError, match='acquisition/writes'):
-            bind_private_embedding_contracts(authority, graph)
+        with pytest.raises(RecoveryContractError, match='delivery-only terminal'):
+            bind_private_embedding_contracts(authority, private_graph(tmp_path / 'private.sqlite'))
     assert not (tmp_path / 'private.sqlite').exists()
