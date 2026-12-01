@@ -7,6 +7,7 @@ average or an allocation based on the current queue being empty.
 """
 from dataclasses import dataclass
 import math
+import sys
 from types import MappingProxyType
 
 from .dataflow import WorkerEvent
@@ -190,6 +191,8 @@ def owned_control_memory(value, *, maximum, unique=False):
     from .request_budget import RequestBudgetDeclaration
     allowed = {entry[0] for entry in _WIRE_TYPES.values()} | {ResourceProfile, RequestBudgetDeclaration}
     nodes = 0
+    if type(unique) is not bool:
+        raise ValueError('Control residency mode must be explicit')
     seen = {} if unique else None
 
     def visit(item, depth):
@@ -206,38 +209,55 @@ def owned_control_memory(value, *, maximum, unique=False):
                 raise DataflowError('BUDGET_EXCEEDED', 'Control identity walk exceeds original resident room')
             seen[id(item)] = None
         kind = type(item)
-        size = 256 + (128 if seen is not None else 0)
+        size = sys.getsizeof(item) + 128 if seen is not None else 256
         if kind is str:
-            size += 4 * len(item)
+            if seen is None:
+                size += 4 * len(item)
         elif kind is bytes:
-            size += len(item)
+            if seen is None:
+                size += len(item)
         elif kind is int:
-            size += 2 * ((item.bit_length() + 7) // 8)
+            if seen is None:
+                size += 2 * ((item.bit_length() + 7) // 8)
         elif kind in (bool, type(None)):
             pass
         elif kind is float:
             if not math.isfinite(item):
                 raise DataflowError('INVALID_CONTRACT', 'Control metadata requires finite numbers')
         elif kind in (dict, MappingProxyType):
-            size += 128 * len(item)
+            if seen is None:
+                size += 128 * len(item)
+            elif kind is MappingProxyType:
+                # Frozen platform documents own a fresh immutable backing dict.
+                # Its allocation is hidden by the proxy, so retain its closed
+                # table bound rather than the proxy shell alone.
+                size += 256 + 128 * len(item)
             if kind is dict:
-                import sys
                 size = max(size, sys.getsizeof(item) + (128 if seen is not None else 0))
             for key, child in item.items():
                 size += visit(key, depth + 1) + visit(child, depth + 1)
                 if size > maximum:
                     break
         elif kind in (tuple, list, set, frozenset):
-            size += 128 * len(item)
-            import sys
+            if seen is None:
+                size += 128 * len(item)
             size = max(size, sys.getsizeof(item) + (128 if seen is not None else 0))
             for child in item:
                 size += visit(child, depth + 1)
                 if size > maximum:
                     break
         elif kind in allowed:
+            if seen is not None:
+                try:
+                    attributes = object.__getattribute__(item, '__dict__')
+                except AttributeError:
+                    pass  # Slotted DTO storage is already part of its shell.
+                else:
+                    if type(attributes) is not dict:
+                        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Control DTO has unknown attribute storage')
+                    size += sys.getsizeof(attributes)
             for field in fields(kind):
-                size += 128 + visit(object.__getattribute__(item, field.name), depth + 1)
+                size += (128 if seen is None else 0) + visit(object.__getattribute__(item, field.name), depth + 1)
                 if size > maximum:
                     break
         else:
