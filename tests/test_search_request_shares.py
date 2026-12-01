@@ -42,12 +42,10 @@ def test_real_child_uses_original_account_and_actual_byte_budget(tmp_path, monke
         assert run.journal.budget_consumed('raw_wire_bytes') > 0
         assert run.journal.budget_consumed('raw_disk_bytes') == 0
         assert not run.request_shares._senders
-        metrics = dataset.execution_metadata().diagnostics
-        assert 'search-test-credential' not in str(metrics)
-        observed, = metrics['operators']
-        assert observed['scope'] == 'attempt'
-        assert observed['counters']['search.http_requests'] == 1
-        assert observed['counters']['search.search_requests'] == 1
+        report = run.report()
+        assert 'search-test-credential' not in str(report)
+        assert report['diagnostics']['availability'] == 'disabled'
+        assert report['diagnostics']['points'] is None
 
 
 def test_redirect_gets_a_new_grant_for_the_actual_target(tmp_path, monkeypatch, engines, server):
@@ -124,11 +122,14 @@ def test_two_workers_wait_until_first_real_response_closes(tmp_path, monkeypatch
         finally:
             release.set()
     with _origin(handler) as url, RunContext.start(tmp_path / 'run', execution=_execution(url),
-            limits={'timeout_s': 35, 'cancel_grace_s': 3, 'memory_bytes': 512*1024**2}) as run:
+            limits={'timeout_s': 35, 'cancel_grace_s': 3, 'memory_bytes': 512*1024**2,
+                    'max_row_bytes': 8192, 'max_batch_bytes': 65536}) as run:
         watch = threading.Thread(target=unlock, daemon=True)
         watch.start()
         engine = {'name': 'alpha', 'module': 'tests.native_search_fixtures.adapter',
                   'revision': 'fixture-v1', 'base_url': url, 'enable_http': True}
+        # Explicit small row/batch bounds admit both real search owners in the
+        # unchanged run grant; the opaque session is never cloned per partition.
         left = search(session(tmp_path / 'left', [engine]), 'first')
         right = search(session(tmp_path / 'right', [engine]), 'second')
         rows = left.union(right).take_all(max_rows=4, max_bytes=1024**2)

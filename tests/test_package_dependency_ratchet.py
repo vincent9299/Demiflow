@@ -75,6 +75,8 @@ PLANNING_MAY_IMPORT = {
     'demiflow.execution.contracts.dataflow_codec',
     'demiflow.execution.contracts.dataflow_errors',
     'demiflow.execution.contracts.dataflow_kinds',
+    'demiflow.execution.contracts.distribution',  # 16 pure sealed layout vocabulary
+    'demiflow.execution.contracts.transport_requirements',  # 16 pure pair/placement predicates
     'demiflow.execution.contracts.errors',
     'demiflow.execution.contracts.relational_region',  # sealed data and pure grant arithmetic
     'demiflow.execution.compiler_support.dataflow_compile_inputs',
