@@ -43,6 +43,19 @@ _PHASES = {"declare", "assemble", "bind", "invoke", "finish", "snapshot", "resto
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 _EXTERNAL_REFERENCE = re.compile(r"(?:ray|datafusion)(?:\.[A-Za-z_][A-Za-z_0-9]*)*(?::[A-Za-z_][A-Za-z_0-9.]*)?\Z")
 _OPTIONAL_FEATURES = {"ray-core", "workbench-sql"}
+# Separate syntax retention from evidence/edge rows. Source is parsed one module
+# at a time; only exact policy proof targets survive the indexing pass.
+_MAX_SOURCE_NODES = 4 * 1024**2
+_MAX_PROOF_NODES = 256 * 1024
+_MAX_POLICY_BYTES = 4 * 1024**2
+_BUNDLE_SCHEMA = "demiflow.operator-static-policy-bundle.v1"
+_SHARD_PATH = re.compile(r"edges/[a-z0-9_-]{1,64}\.json\Z")
+
+
+def _syntax_budget(count, maximum, kind, budget):
+    budget.check()
+    if count > maximum:
+        raise diag.DiagnosticError("budget_" + kind, f"{kind}: {count} exceeds {maximum}")
 
 
 def _policy_error(message):
@@ -61,8 +74,8 @@ def _unique_object(pairs):
     return result
 
 
-def _bounded_entries(value, patterns):
-    if type(value) is not list or len(value) > 20000:
+def _bounded_entries(value, patterns, *, maximum=20000):
+    if type(value) is not list or len(value) > maximum:
         _policy_error("Invalid protected policy list")
     entries = set()
     for entry in value:
@@ -199,6 +212,42 @@ def _protected_policy(repository, commit, budget, record):
         _policy_error("Protected static policy object differs")
     record.update(blob_sha=oid, sha256=hashlib.sha256(raw).hexdigest())
     policy = json.loads(raw, object_pairs_hook=_unique_object)
+    if type(policy) is dict and policy.get("schema") == _BUNDLE_SCHEMA:
+        _fields(policy, ("schema", "policy", "edge_shards"), "Invalid fixed policy bundle")
+        parts, policy = policy["edge_shards"], policy["policy"]
+        if (type(parts) is not list or not 1 <= len(parts) <= 16 or type(policy) is not dict
+                or policy.get("allowed_edges") != []):
+            _policy_error("Bundle requires bounded shards and no inline edges")
+        seen, combined, total = set(), [], len(raw)
+        record["edge_shards"] = []
+        for part in parts:
+            _fields(part, ("path", "sha256"), "Invalid fixed edge shard")
+            path, digest = part["path"], part["sha256"]
+            if (type(path) is not str or not _SHARD_PATH.fullmatch(path) or path in seen
+                    or type(digest) is not str or not _DIGEST.fullmatch(digest)):
+                _policy_error("Edge shards require distinct exact paths and digests")
+            seen.add(path)
+            listing = _metadata(repository, ["ls-tree", "-z", "-l", identity["tree_sha"], "--", path], budget)
+            items = list(filter(None, listing.split(b"\0")))
+            if len(items) != 1:
+                _policy_error("Missing fixed edge shard")
+            header, name = items[0].split(b"\t", 1)
+            mode, kind, object_id, size = header.decode("ascii").split()
+            if mode not in ("100644", "100755") or kind != "blob" or name.decode() != path:
+                _policy_error("Edge shard must be a regular fixed Git blob")
+            total += int(size)
+            _syntax_budget(total, _MAX_POLICY_BYTES, "policy_bytes", budget)
+            with diag.GitReader(repository, ["cat-file", "--batch"], budget) as reader:
+                observed, contents = reader.object(object_id, min(1 << 20, budget.limits.blob_bytes))
+            if observed != "blob" or hashlib.sha256(contents).hexdigest() != digest:
+                _policy_error("Fixed edge shard digest differs")
+            entries = json.loads(contents, object_pairs_hook=_unique_object)
+            _bounded_entries(entries, (_DEFINITION, _REFERENCE), maximum=budget.limits.rows)
+            if len(combined) + len(entries) > budget.limits.rows:
+                _policy_error("Combined edges exceed the fixed dependency row bound")
+            combined.extend(entries)
+            record["edge_shards"].append({"path": path, "blob_sha": object_id, "sha256": digest})
+        policy["allowed_edges"] = combined
     if type(policy) is not dict or policy.get("schema") != POLICY_SCHEMA:
         _policy_error("Static policy v2 is required; v1 is not function-level evidence")
     _fields(policy, ("schema", "owners", "definitions", "allowed_edges", "identity_fields", "identity_symbols",
@@ -218,12 +267,12 @@ def _protected_policy(repository, commit, budget, record):
     definitions = {key: _owner(value) for key, value in definitions.items()}
     ports, capabilities = _port_policy(policy["ports"], policy["capabilities"], budget)
     profile, optional = _optional_policy(policy["build_profile"], policy["optional_imports"], budget)
-    edges = _bounded_entries(policy["allowed_edges"], (_DEFINITION, _REFERENCE))
+    edges = _bounded_entries(policy["allowed_edges"], (_DEFINITION, _REFERENCE), maximum=budget.limits.rows)
     return {"owners": owners, "definitions": definitions, "edges": edges,
             "ports": ports, "capabilities": capabilities, "calls": [], "approved_calls": set(),
             "approved_imports": set(), "port_callers": {caller for caller, _ in ports},
             "profile": profile, "optional": optional, "dynamic_calls": [], "alias_calls": [],
-            "dependency_uses": [], "sql_entries": set(),
+            "dependency_uses": {}, "sql_entries": set(),
             "proof_modules": {reference.partition(":")[0] for reference, _ in optional} |
                              {reference.partition(":")[0] for reference in capabilities} |
                              {reference.partition(":")[0] for pair in ports for reference in pair},
@@ -614,18 +663,23 @@ def _scopes(tree, package, modules, budget, *, module):
     return scopes
 
 
-def _index_definitions(tree, module, budget):
+def _index_definitions(tree, module, budget, ambiguous=None):
     """Index actual lexical definitions, including class members, without execution."""
     result = {"<module>": {"kind": "module", "line": 1}}
     pending = [(tree, "")]
+    function_scopes = set()
     while pending:
         node, parent = pending.pop()
         budget.check()
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
             name = getattr(node, "name", f"<lambda@{node.lineno}:{node.col_offset}>")
             qualified = ".".join(filter(None, (parent, name)))
+            if not isinstance(node, ast.ClassDef):
+                function_scopes.add(qualified)
             if qualified in result:
-                raise diag.DiagnosticError("static_definition", "Ambiguous definition: " + module + ":" + qualified)
+                if ambiguous is None:
+                    raise diag.DiagnosticError("static_definition", "Ambiguous definition: " + module + ":" + qualified)
+                ambiguous.add(qualified)
             result[qualified] = {"kind": "class" if isinstance(node, ast.ClassDef) else "function", "line": node.lineno, "node": node}
             # Defaults/decorators execute in the enclosing scope, not the body.
             body = node.body if isinstance(node.body, list) else [node.body]
@@ -640,10 +694,18 @@ def _index_definitions(tree, module, budget):
                         qualified = ".".join(filter(None, (parent, part.id)))
                         previous = result.get(qualified)
                         if previous and previous["kind"] != "value":
-                            raise diag.DiagnosticError("static_definition", "Shadowed definition: " + module + ":" + qualified)
+                            if ambiguous is None:
+                                raise diag.DiagnosticError("static_definition", "Shadowed definition: " + module + ":" + qualified)
+                            ambiguous.add(qualified)
                         result[qualified] = {"kind": "value", "line": part.lineno}
         pending.extend((child, parent) for child in ast.iter_child_nodes(node))
         budget.admit("rows", len(result))
+    # Function locals are lexical bindings, not resolvable module attributes.
+    # They remain in Scope for alias/escape proof and collision detection above.
+    result = {name: value for name, value in result.items()
+              if name in (ambiguous or ()) or value["kind"] != "value" or name.rpartition(".")[0] not in function_scopes}
+    for name in ambiguous or ():
+        result[name] = {"kind": "ambiguous", "line": result[name]["line"]}
     return result
 
 
@@ -719,7 +781,8 @@ def _trace(ref, modules, exports, budget):
             continue
         aliases = known.get(symbol, ())
         if not aliases:
-            if not candidate.symbol or candidate.symbol in modules[candidate.module]["definitions"]:
+            definition = modules[candidate.module]["definitions"].get(candidate.symbol)
+            if not candidate.symbol or definition and definition["kind"] != "ambiguous":
                 yield candidate, path
             else:
                 yield None, path
@@ -796,7 +859,8 @@ def _optional_owner(caller, path, owner, feature):
     if not owner or owner["module_id"] in {"10", "16"} or owner["role"] in {"domain", "operator", "contract"}:
         return False
     if feature == "ray-core":
-        return owner["module_id"] == "08" and path.startswith(("demiflow/execution/hosts/", "demiflow/execution/host/"))
+        return owner["module_id"] == "08" and (path == "demiflow/resources/ray.py" or
+            path.startswith(("demiflow/execution/hosts/", "demiflow/execution/host/")))
     return (feature == "workbench-sql" and path == "demiflow/workbench/analysis/query.py"
             and caller == "demiflow.workbench.analysis.query:_execute")
 
@@ -854,7 +918,8 @@ def _check_edge(source, line, ref, modules, exports, policy, findings, budget, *
             _check_external(source, line, target, caller, policy, findings, chain)
             continue
         destination = modules[target.module]["path"]
-        policy["dependency_uses"].append((caller, target.module + ":" + (target.symbol or "<module>"), source, line))
+        dependency = (caller, target.module + ":" + (target.symbol or "<module>"))
+        policy["dependency_uses"].setdefault(dependency, (source, line))
         budget.admit("rows", len(policy["dependency_uses"]))
         if target.module + ":" + (target.symbol or "<module>") == caller:
             continue
@@ -1038,20 +1103,16 @@ def _check_behavior(behavior, modules, exports, policy, findings, budget):
                     findings.add("operator_authority", path, line, target.text, expected, chain, caller=caller)
 
 
-def _collect_module(meta, tree, modules, budget, rows, exports, uses, behavior, policy, findings, load_literal):
-    module = meta["module"]
-    path = meta["path"]
+def _index_module(meta, tree, modules, budget, exports, findings, load_literal):
+    module, path = meta["module"], meta["path"]
     package = module if meta["is_package"] else module.rpartition(".")[0]
-    retained = module in policy["proof_modules"]
-    dynamic_start = len(policy["dynamic_calls"])
-    alias_start = len(policy["alias_calls"])
-    if retained:
-        for _ in ast.walk(tree):
-            policy["proof_nodes"] += 1
-            budget.admit("rows", policy["proof_nodes"])
     scopes = _scopes(tree, package, modules, budget, module=module)
     root = scopes[0]
-    meta["definitions"] = _index_definitions(tree, module, budget)
+    ambiguous = set()
+    meta["definitions"] = _index_definitions(tree, module, budget, ambiguous)
+    for name in sorted(ambiguous):
+        findings.add("ambiguous_definition", path, meta["definitions"][name]["line"], module + ":" + name,
+                     "one original definition; decorators/overloads/rebindings require an explicit finite model")
     meta["scopes"] = {scope.qualified or "<module>": scope for scope in scopes}
     for scope in scopes:
         for node in scope.nodes:
@@ -1081,7 +1142,20 @@ def _collect_module(meta, tree, modules, budget, rows, exports, uses, behavior, 
     # eagerly bound implementation as a harmless lazy contract.
     for name, targets in lazy.items():
         exports[module].setdefault(name, targets)
-    uses.extend((path, 1, ref, root.definition, None) for targets in lazy.values() for ref in targets)
+    meta["lazy_uses"] = tuple(ref for targets in lazy.values() for ref in targets)
+    meta["proved_lazy"] = proved
+    meta["tree"] = tree
+    return scopes
+
+
+def _collect_module(meta, tree, modules, budget, rows, exports, uses, behavior, policy, findings, load_literal):
+    module, path = meta["module"], meta["path"]
+    if "scopes" not in meta:
+        scopes = _index_module(meta, tree, modules, budget, exports, findings, load_literal)
+    else:
+        scopes = list(meta["scopes"].values())
+    package, proved = meta["package"], meta["proved_lazy"]
+    uses.extend((path, 1, ref, module + ":<module>", None) for ref in meta["lazy_uses"])
     prefixes = {node.value for scope in scopes for node in scope.nodes if isinstance(node, ast.Attribute)}
     for scope in scopes:
         for node in scope.nodes:
@@ -1126,18 +1200,6 @@ def _collect_module(meta, tree, modules, budget, rows, exports, uses, behavior, 
                     policy["dynamic_calls"].append((meta, node, scope, "computed-call"))
             _behavior_facts(meta, node, scope, called, modules, package, policy, behavior, budget)
             budget.admit("rows", len(uses) + len(behavior) + sum(map(len, rows.values())))
-    if len(policy["dynamic_calls"]) != dynamic_start or len(policy["alias_calls"]) != alias_start:
-        policy["proof_modules"].add(module)
-    if module in policy["proof_modules"]:
-        meta["tree"] = tree
-        if not retained:
-            for _ in ast.walk(tree):
-                policy["proof_nodes"] += 1
-                budget.admit("rows", policy["proof_nodes"])
-    if module not in policy["proof_modules"]:
-        meta.pop("scopes")
-        for definition in meta["definitions"].values():
-            definition.pop("node", None)
     return {(path, line) for line in proved}
 
 
@@ -1147,7 +1209,7 @@ def _validate_policy_definitions(modules, exports, policy, findings, budget):
         module, _, name = reference.partition(":")
         meta = modules.get(module)
         found = meta and meta["definitions"].get(name)
-        if not found or assembly and found["kind"] != "function":
+        if not found or found["kind"] == "ambiguous" or assembly and found["kind"] != "function":
             findings.add("invalid_policy_definition", meta["path"] if meta else POLICY_PATH, 1,
                          reference, "an existing original qualified function/definition in the fixed candidate")
             return False
@@ -1450,8 +1512,9 @@ class _ArgumentProof:
                 raise _Unproved("missing required parameter: " + name)
 
 
-def _check_ports(modules, exports, policy, findings, budget):
-    _validate_port_proofs(modules, exports, policy, findings, budget)
+def _check_ports(modules, exports, policy, findings, budget, *, validate=True):
+    if validate:
+        _validate_port_proofs(modules, exports, policy, findings, budget)
     for meta, node, scope in policy["calls"]:
         engine = _ArgumentProof(modules, exports, policy, budget)
         try:
@@ -1605,7 +1668,7 @@ def _check_dynamic(modules, exports, policy, uses, findings, budget):
 def _check_sql_closure(policy, findings, budget):
     """An opt-in workbench entry cannot be a hidden engine execution backend."""
     reverse = defaultdict(set)
-    for caller, target, _, _ in policy["dependency_uses"]:
+    for caller, target in policy["dependency_uses"]:
         reverse[target].add(caller)
     reachable = set(policy["sql_entries"])
     pending = list(reachable)
@@ -1616,18 +1679,25 @@ def _check_sql_closure(policy, findings, budget):
                 reachable.add(caller)
                 pending.append(caller)
                 budget.admit("rows", len(reachable))
-    for caller, target, path, line in policy["dependency_uses"]:
+    for (caller, target), (path, line) in policy["dependency_uses"].items():
         if target in reachable and path.startswith(("demiflow/execution/", "demiflow/planning/", "demiflow/data/")):
             findings.add("external_execution_dependency", path, line, target,
                          "engine definitions cannot delegate execution to optional workbench DataFusion",
                          (caller, target), caller=caller)
 
 
+def _release_module(meta):
+    meta.pop("scopes", None)
+    meta.pop("tree", None)
+    meta.pop("callers", None)
+    for definition in meta["definitions"].values():
+        definition.pop("node", None)
+
+
 def _scan(repository, fixed, policy, findings, budget):
     modules, counts = diag.modules_at(repository, fixed, budget, include_vendor=True)
-    rows = {kind: [] for kind in ("static", "literal_dynamic", "symbols", "unresolved_dynamic")}
-    exports, uses, behavior, proved_lazy = {}, [], [], set()
-    definition_count = 0
+    exports = {}
+    definition_count = source_nodes = retained_nodes = peak_nodes = 0
     with diag.GitReader(repository, ["cat-file", "--batch"], budget) as reader:
         def load_literal(module, symbol):
             meta = modules.get(module)
@@ -1645,7 +1715,9 @@ def _scan(repository, fixed, policy, findings, budget):
                     raise ValueError('Imported export table is not a closed passive declaration')
                 bindings[node.targets[0].id] = _closed_export_value(node.value, bindings, budget)
             return bindings[symbol]
-        for meta in modules.values():
+        # First pass retains original identity/export metadata, plus only ASTs
+        # explicitly needed by reviewed producer/port/optional proofs.
+        for module, meta in modules.items():
             if meta["path"] not in policy["owners"]:
                 findings.add("unclassified_file", meta["path"], 1, "no protected owner",
                              "exact source ownership in the protected policy")
@@ -1653,46 +1725,82 @@ def _scan(repository, fixed, policy, findings, budget):
             if kind != "blob" or len(raw) != meta["bytes"]:
                 raise diag.DiagnosticError("git_protocol", "Source object does not match fixed tree")
             tree = diag.source_ast(meta, raw)
+            nodes = sum(1 for _ in ast.walk(tree))
+            source_nodes += nodes
+            _syntax_budget(source_nodes, _MAX_SOURCE_NODES, "source_nodes", budget)
+            _syntax_budget(retained_nodes + nodes, _MAX_PROOF_NODES, "proof_nodes", budget)
+            peak_nodes = max(peak_nodes, retained_nodes + nodes)
             meta["source_sha256"] = hashlib.sha256(raw).hexdigest()
-            diag.scan_source(meta, raw, modules, rows, budget, tree=tree, include_vendor=True)
-            proved_lazy.update(_collect_module(meta, tree, modules, budget, rows, exports, uses, behavior, policy, findings, load_literal))
+            meta["syntax_nodes"] = nodes
+            _index_module(meta, tree, modules, budget, exports, findings, load_literal)
             definition_count += len(meta["definitions"])
             budget.admit("rows", definition_count)
-    _validate_policy_definitions(modules, exports, policy, findings, budget)
-    _check_ports(modules, exports, policy, findings, budget)
-    _validate_optional_proofs(modules, exports, policy, findings, budget)
-    _check_dynamic(modules, exports, policy, uses, findings, budget)
-    for category in ("static", "literal_dynamic", "symbols", "unresolved_dynamic"):
-        for row in rows[category]:
-            # A guard spelled TYPE_CHECKING can be rebound by candidate source.
-            # Scan these declared dependencies conservatively as well.
-            if category == "unresolved_dynamic":
-                if (row['path'], row['line']) in proved_lazy:
-                    continue
-                findings.add("unresolved_dynamic", row["path"], row["line"], row["reason"],
-                             "literal runtime import with a resolvable identity")
+            if module in policy["proof_modules"]:
+                retained_nodes += nodes
             else:
-                if category == "symbols":
-                    name, separator, symbol = row["raw"].partition(":")
-                    # A plain dotted data identifier (for example a wire schema)
-                    # is not a code reference. Explicit module:symbol values
-                    # and actual module names still resolve through the same
-                    # boundary. Imports/getattr above remain fail-closed even
-                    # when the missing target happens to resemble a schema.
-                    if not separator and name not in modules:
-                        continue
-                else:
-                    name = row["raw"] if _internal(row["raw"]) else row["dst"] or row["raw"]
-                    symbol = next(iter(row.get("names", ())), "")
-                if _internal(name) and symbol != "*":
-                    _check_edge(row["path"], row["line"], Ref(name, symbol), modules, exports, policy, findings, budget,
-                                caller=_caller(modules[row["src"]], row["line"]),
-                                imported=category == "static" and row["line"] in modules[row["src"]]["import_lines"])
-    for path, line, ref, caller, use_id in uses:
-        _check_edge(path, line, ref, modules, exports, policy, findings, budget, caller=caller, use_id=use_id)
+                _release_module(meta)
+        del tree, raw
+        _validate_policy_definitions(modules, exports, policy, findings, budget)
+        _validate_port_proofs(modules, exports, policy, findings, budget)
+        _validate_optional_proofs(modules, exports, policy, findings, budget)
+        for module, meta in modules.items():
+            rows = {kind: [] for kind in ("static", "literal_dynamic", "symbols", "unresolved_dynamic")}
+            uses, behavior = [], []
+            kind, raw = reader.object(meta["oid"], budget.limits.blob_bytes)
+            if kind != "blob" or len(raw) != meta["bytes"]:
+                raise diag.DiagnosticError("git_protocol", "Source object does not match fixed tree")
+            tree = meta.get("tree")
+            if tree is None:
+                _syntax_budget(retained_nodes + meta["syntax_nodes"], _MAX_PROOF_NODES, "proof_nodes", budget)
+                peak_nodes = max(peak_nodes, retained_nodes + meta["syntax_nodes"])
+                tree = diag.source_ast(meta, raw)
+            diag.scan_source(meta, raw, modules, rows, budget, tree=tree, include_vendor=True)
+            proved_lazy = _collect_module(meta, tree, modules, budget, rows, exports, uses, behavior, policy, findings, load_literal)
+            _check_ports(modules, exports, policy, findings, budget, validate=False)
+            _check_dynamic(modules, exports, policy, uses, findings, budget)
+            for category in ("static", "literal_dynamic", "symbols", "unresolved_dynamic"):
+                for row in rows[category]:
+                    # A guard spelled TYPE_CHECKING can be rebound by candidate source.
+                    # Scan these declared dependencies conservatively as well.
+                    if category == "unresolved_dynamic":
+                        if (row['path'], row['line']) in proved_lazy:
+                            continue
+                        findings.add("unresolved_dynamic", row["path"], row["line"], row["reason"],
+                                     "literal runtime import with a resolvable identity")
+                    else:
+                        if category == "symbols":
+                            name, separator, symbol = row["raw"].partition(":")
+                            # A plain dotted data identifier (for example a wire schema)
+                            # is not a code reference. Explicit module:symbol values
+                            # and actual module names still resolve through the same
+                            # boundary. Imports/getattr above remain fail-closed even
+                            # when the missing target happens to resemble a schema.
+                            if not separator and name not in modules:
+                                continue
+                        else:
+                            name = row["raw"] if _internal(row["raw"]) else row["dst"] or row["raw"]
+                            symbol = next(iter(row.get("names", ())), "")
+                        if _internal(name) and symbol != "*":
+                            _check_edge(row["path"], row["line"], Ref(name, symbol), modules, exports, policy, findings, budget,
+                                        caller=_caller(modules[row["src"]], row["line"]),
+                                        imported=category == "static" and row["line"] in modules[row["src"]]["import_lines"])
+            for path, line, ref, caller, use_id in uses:
+                _check_edge(path, line, ref, modules, exports, policy, findings, budget, caller=caller, use_id=use_id)
+            _check_behavior(behavior, modules, exports, policy, findings, budget)
+            # No AST-backed list or approval id outlives its module. SQL closure
+            # retains one location for each distinct caller->original target.
+            policy["calls"].clear()
+            policy["dynamic_calls"].clear()
+            policy["alias_calls"].clear()
+            policy["approved_calls"].clear()
+            policy["approved_imports"].clear()
+            if module not in policy["proof_modules"]:
+                _release_module(meta)
+            del tree, raw, uses, behavior, rows
     _check_sql_closure(policy, findings, budget)
-    _check_behavior(behavior, modules, exports, policy, findings, budget)
-    return {**counts, "modules": len(modules)}
+    return {**counts, "modules": len(modules), "source_ast_nodes": source_nodes,
+            "peak_resident_ast_nodes": peak_nodes, "retained_proof_ast_nodes": retained_nodes,
+            "definitions": definition_count, "distinct_dependency_edges": len(policy["dependency_uses"])}
 
 
 def check_static(repository, base, candidate, policy_repository, policy_commit, *, limits=diag.Limits()):
@@ -1709,9 +1817,13 @@ def check_static(repository, base, candidate, policy_repository, policy_commit, 
         policy = _protected_policy(trusted, policy_commit, budget, result["policy"])
         result["scan"] = _scan(repo, result["inputs"]["candidate"], policy, findings, budget)
         result["status"] = "failed" if findings.items else "passed"
-    except (diag.DiagnosticError, OSError, ValueError, RecursionError) as exc:
+    except (diag.DiagnosticError, OSError, ValueError, RecursionError, MemoryError) as exc:
         result["error"] = diag.error_record(exc)
     result["violation_count"] = len(findings.items)
+    counts = defaultdict(int)
+    for item in findings.items.values():
+        counts[item["rule"]] += 1
+    result["violation_counts_by_rule"] = dict(sorted(counts.items()))
     result["violations"] = findings.ordered()
     return result
 
@@ -1727,6 +1839,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.output.resolve().is_relative_to(args.repository.resolve()):
         parser.error("Raw evidence output must be outside the candidate repository")
+    diag.apply_backups()
     result = check_static(args.repository, args.base, args.candidate, args.policy_repository, args.policy_commit)
     diag.write_json(args.output, result, diag.Limits().report_bytes, diag.Budget())
     return 0 if result["status"] == "passed" else 1
