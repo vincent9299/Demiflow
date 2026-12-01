@@ -17,6 +17,7 @@ from typing import Mapping
 from demiflow.execution.contracts.dataflow import (
     ArtifactRef,
     Bounds,
+    ChunkPolicy,
     CapabilityReport,
     DataflowGraph,
     ExchangeSpec,
@@ -486,6 +487,10 @@ def solve_residency(
     max_cpu_millis: int | None = None,
     publication_workspace_bytes: int = 0,
     publication_reservation=None,
+    source_domains: Mapping[str, str] | None = None,
+    chunk_policies: Mapping[str, ChunkPolicy] | None = None,
+    progress_spill_bytes: int = 0,
+    checkpoint_workspace_bytes: int = 0,
 ) -> ResidencyPlan:
     if not stages:
         raise _error("INVALID_CONTRACT", "physical plan has no stages")
@@ -498,6 +503,23 @@ def solve_residency(
     control_reserved += publication_workspace_bytes
     if publication_reservation is not None:
         control_reserved = publication_reservation.maximum
+    for name, amount in (('progress spill', progress_spill_bytes), ('checkpoint workspace', checkpoint_workspace_bytes)):
+        if type(amount) is not int or not 0 <= amount <= 2**63 - 1:
+            raise _error('INVALID_CONTRACT', name + ' must be a bounded nonnegative integer')
+    chunk_policies = chunk_policies or {}
+    for key, chunk in chunk_policies.items():
+        if not isinstance(chunk, ChunkPolicy) or key != chunk.domain_id:
+            raise _error('INVALID_CONTRACT', 'Residency chunk policy must bind its original domain')
+    for exchange in exchanges:
+        if exchange.chunk_domain_id is not None:
+            chunk = chunk_policies.get(exchange.chunk_domain_id)
+            if chunk is None or chunk.handoff_mode != exchange.mode:
+                raise _error('INVALID_CONTRACT', 'Residency chunk exchange lacks its original domain policy')
+    # Chunk input/output/retained bodies belong to the original stage grants.
+    # The caller supplies only the separately proved coordinator capture and
+    # metadata workspace here, once; never charge those bodies a second time.
+    domain_reserved = checkpoint_workspace_bytes
+    control_reserved += domain_reserved
     available = bounds.max_resident_bytes - control_reserved
     if available <= 0:
         raise _error("RESOURCE_INFEASIBLE", "control reservation leaves no working memory",
@@ -550,7 +572,7 @@ def solve_residency(
                          max_active_workers=max_active_workers)
         footprint = sum(max(stage.resident_bytes, stage.profile.requests['memory_bytes'])
                         * count(stage) for stage in group)
-        group_available = (bounds.max_resident_bytes - publication_reservation.reserved(s.stage_id for s in group)
+        group_available = (bounds.max_resident_bytes - domain_reserved - publication_reservation.reserved(s.stage_id for s in group)
                            if publication_reservation is not None else available)
         if footprint > group_available:
             raise _error(
@@ -564,13 +586,15 @@ def solve_residency(
     leaf_stages = consumer_ids - producer_ids
     consumer_slots = max(1, len(leaf_stages))
     smallest = min(stage.resident_bytes for stage in stages)
-    if smallest > (bounds.max_resident_bytes - publication_reservation.base
+    if smallest > (bounds.max_resident_bytes - domain_reserved - publication_reservation.base
                    if publication_reservation is not None else available):
         raise _error("RESOURCE_INFEASIBLE", "even the smallest stage cannot start within the resident budget",
                      resource="memory_bytes", required=smallest, available=(
-                         bounds.max_resident_bytes - publication_reservation.base if publication_reservation else available))
+                         bounds.max_resident_bytes - domain_reserved - publication_reservation.base if publication_reservation else available))
 
-    required_spill = sum(ex.storage_bytes for ex in exchanges if ex.mode in _DURABLE_MODES)
+    required_spill = (sum(ex.storage_bytes for ex in exchanges if ex.mode in _DURABLE_MODES)
+                      + sum(chunk.max_pending_chunks * chunk.max_chunk_spill_bytes for chunk in chunk_policies.values())
+                      + progress_spill_bytes)
     if required_spill > bounds.max_spill_bytes:
         raise _error("BUDGET_EXCEEDED", "durable channel storage exceeds the spill budget",
                      resource="max_spill_bytes", required=required_spill, spill_bytes=required_spill, available=bounds.max_spill_bytes)
@@ -606,6 +630,37 @@ def solve_residency(
     missing = isolation - supported_isolation
     if missing:
         raise _error("RESOURCE_INFEASIBLE", "provider lacks required isolation", isolation=sorted(missing)[0])
+
+    # A cluster sum cannot prove that one real instance fits on any real host,
+    # nor that all fused source capabilities coexist on that host. This is a
+    # conservative deterministic packing witness, not a placement authority.
+    source_domains = {} if source_domains is None else source_domains
+    if any(type(source) is not str or type(domain) is not str or not domain
+           for source, domain in source_domains.items()):
+        raise _error('INVALID_CONTRACT', 'Source access domains must be original source-to-domain facts')
+    for group in ordered_components:
+        available_hosts = {host.host_id: [host.logical_resources.get('cpu_millis',
+                host.logical_resources.get('cpu', 0.0) * 1000),
+                host.logical_resources.get('memory_bytes', 0.0), host.logical_resources.get('gpu', 0.0)]
+                for host in hosts}
+        demands = []
+        for stage in group:
+            required_domains = {source_domains[occ] for occ in stage.occurrences if occ in source_domains}
+            eligible = tuple(sorted(host.host_id for host in hosts
+                if required_domains <= set(host.source_domains)
+                and set(_isolation_tokens(stage.profile)) <= set(host.isolation_capabilities)))
+            need = (stage.profile.requests['cpu_millis'],
+                    max(stage.resident_bytes, stage.profile.requests['memory_bytes']), gpu_count(stage.profile))
+            count = min(len(stage.partitions), stage.replica_target) if len(group) == 1 else len(stage.partitions)
+            demands.extend((eligible, need, stage.stage_id, index, required_domains) for index in range(count))
+        for eligible, need, stage_id, _, required_domains in sorted(demands, key=lambda item: (
+                len(item[0]), -item[1][2], -item[1][1], -item[1][0], item[2], item[3])):
+            chosen = next((host_id for host_id in eligible
+                           if all(used <= capacity for used, capacity in zip(need, available_hosts[host_id]))), None)
+            if chosen is None:
+                raise _error('RESOURCE_INFEASIBLE', 'No host fits the original source/isolation and resource demand',
+                             stage_id=stage_id, required_source_domains=sorted(required_domains))
+            available_hosts[chosen] = [capacity - used for used, capacity in zip(need, available_hosts[chosen])]
 
     return ResidencyPlan(
         simultaneous_groups=tuple(simultaneous),

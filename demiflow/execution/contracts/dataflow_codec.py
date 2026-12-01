@@ -677,6 +677,10 @@ def _validate_closed_fields(payload, fields, label):
 
 def _wire_fields(type_name, payload):
     original = _WIRE_TYPES[type_name][1]
+    if type_name == 'HostDescriptor' and ('source_domains' in payload or 'online_reclamation_domains' in payload):
+        return (*original, ('source_domains', _STRS), ('online_reclamation_domains', _STRS))
+    if type_name == 'ExchangeSpec' and 'chunk_domain_id' in payload:
+        return (*original, ('chunk_domain_id', _S))
     if type_name in ('PartitionWork', 'WorkCompletion') and payload.get('chunk') is not None:
         overrides = {'chunk': _dto('WorkChunk')}
         if type_name == 'PartitionWork':
@@ -695,10 +699,11 @@ def _wire_fields(type_name, payload):
                              (('track_input_progress', _B),) if payload['schema'] == 'demiflow.dataflow_assignment.v8' else ())
     if type_name == 'ResidencyPlan' and (payload.get('execution_progress') or payload.get('execution_group_progress')):
         return (*original, ('execution_progress', _JMM), ('execution_group_progress', _JMM))
-    if type_name == 'PhysicalDataflow' and payload.get('schema') in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6'):
+    if type_name == 'PhysicalDataflow' and payload.get('schema') in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7'):
         fields = (('schema', ('lit', payload['schema'])), *original[1:],
-                  ('jobs', _dtos('FitJobStage')), ('value_edges', _dtos('ValueEdge')), ('chunk_policies', _JM))
-        return fields + ((('checkpoint_storage_bytes', _i(1)),) if payload['schema'] == 'demiflow.physical_dataflow.v6' else ())
+                  ('jobs', _dtos('FitJobStage')), ('value_edges', _dtos('ValueEdge')),
+                  ('chunk_policies', ('dtomap', 'ChunkPolicy') if payload['schema'] == 'demiflow.physical_dataflow.v7' else _JM))
+        return fields + ((('checkpoint_storage_bytes', _i(1)),) if payload['schema'] in ('demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7') else ())
     if type_name == 'ReadyWork' and 'work' in payload:
         if payload['work'] is None:
             return (("work", ("lit", None)), *original)
@@ -734,6 +739,10 @@ def _wire_fields(type_name, payload):
 
 
 def _frame_schema(type_name, payload):
+    if (type_name == 'PhysicalDataflow' and payload.get('schema') == 'demiflow.physical_dataflow.v7'
+            or type_name == 'HostDescriptor' and ('source_domains' in payload or 'online_reclamation_domains' in payload)
+            or type_name == 'ExchangeSpec' and 'chunk_domain_id' in payload):
+        return 'demiflow.runtime_wire.v6'
     if type_name in ('WorkChunk', 'ChunkFrontier', 'ChunkPolicy'):
         return 'demiflow.runtime_wire.v6'
     if type_name in ('PartitionWork', 'WorkCompletion') and payload.get('chunk') is not None:
@@ -800,7 +809,7 @@ def _validate_payload(payload, type_name):
     cross = _CROSS_VALIDATORS.get(type_name)
     if cross is not None:
         cross(payload)
-    if (type_name in ('WorkChunk', 'ChunkFrontier', 'ChunkPolicy', 'WorkCompletion')
+    if (type_name in ('WorkChunk', 'ChunkFrontier', 'ChunkPolicy', 'WorkCompletion', 'PhysicalDataflow', 'HostDescriptor', 'ExchangeSpec')
             or type_name == 'PartitionWork' and payload.get('chunk') is not None):
         _construct_payload(payload, type_name)
 
@@ -839,6 +848,8 @@ def _cross_transferblock(payload):
 
 
 def _cross_transport_assignment(payload):
+    if any(item.get('chunk_domain_id') is not None for item in (*payload['inputs'], *payload['outputs'])):
+        raise _err('Chunk exchange assignment requires the complete D14 activation protocol')
     if payload.get('schema') in ('demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8'):
         cohort = payload['capture_cohort']
         if cohort != sorted(set(cohort)) or len(cohort) > payload['bounds']['max_partitions']:
@@ -1154,7 +1165,13 @@ def _project_payload(value, type_name):
         from .buffer_layout import BufferRowRef
         if type(value.inline) is BufferRowRef:
             raise _err('native row views require an explicit buffer layout or record document')
-    fields = _wire_fields(type_name, vars(value))
+    shape = vars(value)
+    if type_name == 'ExchangeSpec' and value.chunk_domain_id is None:
+        shape = {key: item for key, item in shape.items() if key != 'chunk_domain_id'}
+    if type_name == 'HostDescriptor' and not value.source_domains and not value.online_reclamation_domains:
+        shape = {key: item for key, item in shape.items()
+                 if key not in ('source_domains', 'online_reclamation_domains')}
+    fields = _wire_fields(type_name, shape)
     payload = {}
     for name, spec in fields:
         if type_name == "Record" and name in ("schema_ref", "block_partition") and getattr(value, name) is None:
@@ -1491,15 +1508,19 @@ def _identity_project(value):
             and not (isinstance(value, (WorkerAssignment, RecoveryImage)) and field.name == "model_bindings"
                      and value.model_bindings is None)
             and not (isinstance(value, (PhysicalDataflow, DataflowGraph)) and field.name in {"jobs", "value_edges"}
-                     and not value.jobs and value.schema not in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6'))
+                     and not value.jobs and value.schema not in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7'))
             and not (isinstance(value, PhysicalDataflow) and field.name == 'chunk_policies'
-                     and value.schema not in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6'))
+                     and value.schema not in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7'))
             and not (isinstance(value, PhysicalDataflow) and field.name == 'checkpoint_storage_bytes'
                      and value.checkpoint_storage_bytes is None)
             and not (isinstance(value, ResidencyPlan) and field.name in {'execution_progress', 'execution_group_progress'}
                      and not value.execution_progress and not value.execution_group_progress)
             and not (isinstance(value, Record) and field.name == "block_partition"
                      and value.block_partition is None)
+            and not (isinstance(value, ExchangeSpec) and field.name == 'chunk_domain_id'
+                     and value.chunk_domain_id is None)
+            and not (isinstance(value, HostDescriptor) and field.name in {'source_domains', 'online_reclamation_domains'}
+                     and not value.source_domains and not value.online_reclamation_domains)
         }
     if isinstance(value, Mapping):
         return {key: _identity_project(item) for key, item in value.items()}

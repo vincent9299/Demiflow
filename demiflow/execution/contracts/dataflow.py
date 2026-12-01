@@ -619,7 +619,7 @@ def _value_ports(owner, job_type, schema_name):
             raise _err(name + " has incorrect member type")
         object.__setattr__(owner, name, tuple(value))
     expected_schema = schema_name + (".v4" if owner.jobs else ".v3")
-    current_physical = schema_name == 'demiflow.physical_dataflow' and owner.schema in (schema_name + '.v5', schema_name + '.v6')
+    current_physical = schema_name == 'demiflow.physical_dataflow' and owner.schema in (schema_name + '.v5', schema_name + '.v6', schema_name + '.v7')
     if (owner.schema != expected_schema and not current_physical) or bool(owner.jobs) != bool(owner.value_edges):
         raise _err("value ports require a training graph and its original format")
 
@@ -880,6 +880,7 @@ class ExchangeSpec:
     storage_bytes: int
     read_domain: str
     reason: str
+    chunk_domain_id: str | None = None
 
     def __post_init__(self):
         _ident(self.channel_id, "ExchangeSpec.channel_id")
@@ -896,6 +897,10 @@ class ExchangeSpec:
         _int(self.storage_bytes, "ExchangeSpec.storage_bytes")
         _ident(self.read_domain, "ExchangeSpec.read_domain")
         _text(self.reason, "ExchangeSpec.reason", max_len=1024)
+        if self.chunk_domain_id is not None:
+            _sha256(self.chunk_domain_id, 'ExchangeSpec.chunk_domain_id')
+            if self.mode == 'finite_sealed' or self.scope_id is not None or self.storage_bytes:
+                raise _err('Chunk exchanges use their domain budget, without a finite scope or edge storage')
 
 
 def _native_limits(value):
@@ -988,7 +993,7 @@ class FiniteScope:
 
 @dataclass(frozen=True)
 class PhysicalDataflow:
-    schema: Literal["demiflow.physical_dataflow.v3", "demiflow.physical_dataflow.v4", "demiflow.physical_dataflow.v5", "demiflow.physical_dataflow.v6"]
+    schema: Literal["demiflow.physical_dataflow.v3", "demiflow.physical_dataflow.v4", "demiflow.physical_dataflow.v5", "demiflow.physical_dataflow.v6", "demiflow.physical_dataflow.v7"]
     dag_id: str
     plan_id: str
     plan_revision: int
@@ -1006,16 +1011,19 @@ class PhysicalDataflow:
 
     jobs: tuple[FitJobStage, ...] = ()
     value_edges: tuple[ValueEdge, ...] = ()
-    chunk_policies: Mapping[str, Json] = field(default_factory=dict)
+    chunk_policies: Mapping[str, ChunkPolicy] = field(default_factory=dict)
     checkpoint_storage_bytes: int | None = None
 
     def __post_init__(self):
         _value_ports(self, FitJobStage, "demiflow.physical_dataflow")
         if not isinstance(self.chunk_policies, _RuntimeMapping):
             raise _err('PhysicalDataflow.chunk_policies must be a mapping')
-        if self.chunk_policies:
+        if self.chunk_policies and self.schema != 'demiflow.physical_dataflow.v7':
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Chunk policies require the D14 execution chain')
-        object.__setattr__(self, 'chunk_policies', MappingProxyType({}))
+        for key, policy in self.chunk_policies.items():
+            if not isinstance(policy, ChunkPolicy) or key != policy.domain_id:
+                raise _err('Physical chunk policies must bind their typed original domain')
+        object.__setattr__(self, 'chunk_policies', MappingProxyType(dict(self.chunk_policies)))
         _sha256(self.dag_id, "PhysicalDataflow.dag_id")
         _sha256(self.plan_id, "PhysicalDataflow.plan_id")
         _int(self.plan_revision, "PhysicalDataflow.plan_revision")
@@ -1024,7 +1032,7 @@ class PhysicalDataflow:
         if not isinstance(self.residency, ResidencyPlan):
             raise _err("PhysicalDataflow.residency must be a ResidencyPlan")
         if ((self.residency.execution_progress or self.residency.execution_group_progress)
-                and self.schema not in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6')):
+                and self.schema not in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7')):
             raise _err('Execution progress requires the current physical schema')
         object.__setattr__(self, "scopes", _tuple(self.scopes, "PhysicalDataflow.scopes", lambda v, l: _is_scope(v, l)))
         object.__setattr__(self, "sources", _tuple(self.sources, "PhysicalDataflow.sources", lambda v, l: _is_snapshot(v, l)))
@@ -1033,11 +1041,24 @@ class PhysicalDataflow:
             raise _err("PhysicalDataflow.policy must be a RuntimePolicy")
         if not isinstance(self.bounds, Bounds):
             raise _err("PhysicalDataflow.bounds must be a Bounds")
-        if self.schema == 'demiflow.physical_dataflow.v6':
+        if self.schema in ('demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7'):
             _int(self.checkpoint_storage_bytes, 'PhysicalDataflow.checkpoint_storage_bytes',
                  minimum=1, maximum=self.bounds.max_spill_bytes)
         elif self.checkpoint_storage_bytes is not None:
             raise _err('Checkpoint storage proof requires its explicit physical schema')
+        occurrences = {occ for stage in self.stages for occ in stage.occurrences}
+        split_ids = {split.split_id for split in self.splits}
+        assigned = set()
+        for policy in self.chunk_policies.values():
+            if (not set(policy.occurrences) <= occurrences or not set(policy.source_split_ids) <= split_ids
+                    or assigned.intersection(policy.occurrences)):
+                raise _err('Chunk domains must have disjoint original occurrences and source splits')
+            assigned.update(policy.occurrences)
+        for exchange in self.exchanges:
+            if exchange.chunk_domain_id is not None:
+                policy = self.chunk_policies.get(exchange.chunk_domain_id)
+                if policy is None or policy.handoff_mode != exchange.mode:
+                    raise _err('Chunk exchange must name its original physical policy and mode')
         _enum(self.recovery, "PhysicalDataflow.recovery", _RECOVERIES)
         object.__setattr__(self, "limitations", _tuple(self.limitations, "PhysicalDataflow.limitations", lambda v, l: _text(v, l, max_len=1024)))
         _ref(self.constants_ref, "PhysicalDataflow.constants_ref")
@@ -1565,6 +1586,8 @@ class WorkerAssignment:
         object.__setattr__(self, "stages", _tuple(self.stages, "WorkerAssignment.stages", _is_stage))
         object.__setattr__(self, "inputs", _tuple(self.inputs, "WorkerAssignment.inputs", _is_exchange))
         object.__setattr__(self, "outputs", _tuple(self.outputs, "WorkerAssignment.outputs", _is_exchange))
+        if any(item.chunk_domain_id is not None for item in (*self.inputs, *self.outputs)):
+            raise _err('Chunk exchange assignment requires the complete D14 activation protocol')
         object.__setattr__(self, "source_splits", _tuple(self.source_splits, "WorkerAssignment.source_splits", _is_split))
         object.__setattr__(self, "restore_refs", _ref_tuple(self.restore_refs, "WorkerAssignment.restore_refs"))
         if not isinstance(self.bounds, Bounds):
@@ -2035,6 +2058,8 @@ class HostDescriptor:
     store_domains: tuple[str, ...]
     logical_resources: Mapping[str, float]
     isolation_capabilities: tuple[str, ...]
+    source_domains: tuple[str, ...] = ()
+    online_reclamation_domains: tuple[str, ...] = ()
 
     def __post_init__(self):
         _ident(self.host_id, "HostDescriptor.host_id")
@@ -2043,6 +2068,13 @@ class HostDescriptor:
         object.__setattr__(self, "store_domains", _str_tuple(self.store_domains, "HostDescriptor.store_domains"))
         object.__setattr__(self, "logical_resources", _float_map(self.logical_resources, "HostDescriptor.logical_resources"))
         object.__setattr__(self, "isolation_capabilities", _str_tuple(self.isolation_capabilities, "HostDescriptor.isolation_capabilities"))
+        for name in ('source_domains', 'online_reclamation_domains'):
+            value = _str_tuple(getattr(self, name), 'HostDescriptor.' + name)
+            if len(value) != len(set(value)):
+                raise _err('Host capability domains must be unique')
+            object.__setattr__(self, name, value)
+        if not set(self.online_reclamation_domains) <= set(self.store_domains):
+            raise _err('Online reclamation requires the same host store domain')
 
 
 @dataclass(frozen=True)
