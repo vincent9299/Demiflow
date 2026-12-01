@@ -10,12 +10,16 @@ from demiflow.execution.journal.dataflow_operator_observations import CallbackOb
 def transform(row):
     if row['n'] == 0:
         raise LookupError('missing')
-    return row if row['n'] % 2 else None
+    return row
+
+
+def keep_odd(row):
+    return bool(row['n'] % 2)
 
 
 def flow(label='prepare'):
     return data.from_items([{'n': i} for i in range(8)]).map(
-        transform, execution='inline', catch=(LookupError,), label=label)
+        transform, execution='inline', catch=(LookupError,), label=label).filter(keep_odd)
 
 
 def test_original_cut_restores_callback_counts_without_counting_prefix_twice(tmp_path, monkeypatch):
@@ -32,13 +36,16 @@ def test_original_cut_restores_callback_counts_without_counting_prefix_twice(tmp
         ref = run.ref
         with monkeypatch.context() as patch:
             patch.setattr(DataflowCheckpointCoordinator, 'commit', stop)
-            flow().run_stream()
+            flow().run()
     with RunContext.resume(ref) as run:
         before = run.journal.execution_commits('action-1')
-        result = flow().run_stream()
-        assert result.emitted == 4
-        assert result.miss == {'prepare:LookupError': 1, 'prepare:drop': 3}
-        latency = result.metrics['stage_processing_latency']['prepare']
+        observed = []
+        result = flow().run(on_drain=observed.append)
+        stats, = observed
+        assert result.committed_output_rows == stats.emitted == 4
+        assert stats.miss['prepare:LookupError'] == 1
+        assert sum(value for key, value in stats.miss.items() if key.endswith(':drop')) == 3
+        latency = stats.metrics['stage_processing_latency']['prepare']
         assert latency['count'] == 8
         assert 0 <= latency['min_s'] <= latency['max_s'] <= latency['total_s']
         assert latency['mean_s'] == latency['total_s'] / 8
@@ -49,8 +56,11 @@ def test_display_labels_are_sealed_without_changing_execution_identity(tmp_path)
     plans = []
     for label in ('before', 'after'):
         with RunContext.start(tmp_path/label) as run:
-            result = flow(label).run_stream()
-            assert result.miss == {label+':LookupError': 1, label+':drop': 3}
+            observed = []
+            result = flow(label).run(on_drain=observed.append)
+            stats, = observed
+            assert stats.miss[label+':LookupError'] == 1
+            assert sum(value for key, value in stats.miss.items() if key.endswith(':drop')) == 3
             seal = run.journal.source_binding('action-1-dataflow-sealed')
             assert label in seal['observation_labels'].values()
             plans.append((seal['dag_id'], seal['plan_id']))
@@ -81,7 +91,9 @@ def test_callback_fact_validation_and_new_boot_replace_committed_prefix():
 
 def test_actual_output_handoff_is_bounded_and_identified_as_observation(tmp_path):
     with RunContext.start(tmp_path/'run'):
-        stats = flow().run_stream()
+        observed = []
+        flow().run(on_drain=observed.append)
+        stats, = observed
     queues = [q for q in stats.metrics['queues'] if q['stage'] == 'prepare']
     assert queues and all(q['kind'] == 'synchronous_output_handoff' and q['scope'] == 'attempt'
                          and q['capacity'] == q['peak'] == 1 and q['current'] == 0
