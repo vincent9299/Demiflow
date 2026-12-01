@@ -1,3 +1,4 @@
+from training_capacity import managed_training_capacity
 """One passive source contract through schema, capture, fixed facts and real training."""
 from dataclasses import replace
 import json
@@ -206,7 +207,7 @@ def test_false_snapshot_capability_is_rejected_before_source_open(tmp_path, monk
 
 
 @pytest.mark.parametrize('variant', ['complete', 'filter', 'projection', 'operation'])
-def test_real_managed_training_consumes_direct_or_materialized_fixed_input(tmp_path, variant):
+def test_real_managed_training_consumes_direct_or_materialized_fixed_input(tmp_path, variant, managed_training_capacity):
     from demiflow.data.training import PredictorSpec, TrainingRecipe
     source = str(tmp_path / 'training.lance')
     values = list(range(12)) if variant == 'complete' else [-1, 0, 1, 2]

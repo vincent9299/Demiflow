@@ -344,7 +344,8 @@ def stage_dataflow_programs(compiled: CompiledDataflow, *, action: RunAction,
 
 
 # -- D016 -----------------------------------------------------------------
-def verify_dataflow_program(ref: ArtifactRef, *, expected_pin, store, bounds: Bounds, cache=None, live_binding=None, shared_cache=None) -> LoadedProgram:
+def _verified_program_manifest(ref, *, expected_pin, store, bounds):
+    """Read and pin the original manifest without loading its business payload."""
     manifest = _read_json(store, ref, max_bytes=bounds.max_control_bytes, media_type=PROGRAM_MEDIA)
     if type(manifest) is not dict or manifest.get("schema") != PROGRAM_SCHEMA:
         raise DataflowError("INVALID_CONTRACT", "Unsupported program artifact schema")
@@ -355,6 +356,30 @@ def verify_dataflow_program(ref: ArtifactRef, *, expected_pin, store, bounds: Bo
     shared_sources = manifest.get('shared_sources')
     if 'shared_actor' in manifest and (type(shared_sources) is not dict or set(shared_sources) != {'refs', 'imports'}):
         raise DataflowError('CORRUPT_ARTIFACT', 'Shared actor program has no complete source bundle')
+    return manifest
+
+
+def program_load_scratch_bytes(ref: ArtifactRef, *, expected_pin, store, bounds: Bounds) -> int:
+    """Return the exact pinned payload extent needed by the ordinary loader.
+
+    This is a passive requirement, not an allocation. It reads only bounded
+    manifest metadata; no source mounting, business imports or unpickling occur.
+    """
+    manifest = _verified_program_manifest(ref, expected_pin=expected_pin, store=store, bounds=bounds)
+    if 'thread_attempt' in manifest:
+        if 'payload_ref' in manifest:
+            raise DataflowError('CORRUPT_ARTIFACT', 'live program cannot also claim a pickle payload')
+        return 0
+    payload = artifact_reference_from_fields(manifest['payload_ref'])
+    if payload.media_type != PAYLOAD_MEDIA or payload.size_bytes <= 0:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Program payload lacks its original finite extent')
+    return payload.size_bytes
+
+
+def verify_dataflow_program(ref: ArtifactRef, *, expected_pin, store, bounds: Bounds, cache=None, live_binding=None, shared_cache=None) -> LoadedProgram:
+    manifest = _verified_program_manifest(ref, expected_pin=expected_pin, store=store, bounds=bounds)
+    kind, code_identity = manifest['kind'], manifest['code_identity']
+    shared_sources = manifest.get('shared_sources')
     if cache is not None:
         from .business_sources import mount_sources
         if shared_sources is not None:

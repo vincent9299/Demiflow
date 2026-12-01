@@ -788,6 +788,12 @@ def test_quota_raise_preserves_published_training_and_scoring_table_hold(tmp_pat
 
 
 def _quota_lance_action(root, resume):
+    from training_capacity import managed_training_domain
+    with managed_training_domain(root):
+        return _quota_lance_action_in_domain(root, resume)
+
+
+def _quota_lance_action_in_domain(root, resume):
     from demiflow import data
     from demiflow.execution.contracts.recovery_contract import RunRef
     from demiflow.execution.journal.run_journal import RunJournal

@@ -1,3 +1,4 @@
+from training_capacity import managed_training_capacity
 """End-to-end and contract tests for the zero-internal-import public trainer API."""
 from __future__ import annotations
 
@@ -181,7 +182,7 @@ def test_zero_internal_import_trainer_passes_forge_check_and_predictor_reads_sea
     ]
 
 
-def test_public_return_only_without_report_snapshot_and_interrupted_resume_chains(tmp_path):
+def test_public_return_only_without_report_snapshot_and_interrupted_resume_chains(tmp_path, managed_training_capacity):
     """Acceptance chain #2:
     (a) return-only trainer without report_snapshot works end-to-end;
     (b) interrupted launch 1 reports step 1 -> launch 2 delivers ONLY step 3 -> both steps predict;
@@ -236,7 +237,7 @@ def test_public_return_only_without_report_snapshot_and_interrupted_resume_chain
     ]
 
 
-def test_final_step_outside_save_steps_requires_explicit_return_and_succeeds_when_returned(tmp_path):
+def test_final_step_outside_save_steps_requires_explicit_return_and_succeeds_when_returned(tmp_path, managed_training_capacity):
     """When save_steps=(1,) and optimizer_updates=3, reporting step 1 and returning None must fail,
     while returning {3: ...} succeeds and allows selecting step 1."""
     source = tmp_path / 'train.lance'

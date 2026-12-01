@@ -21,6 +21,12 @@ from training_action_programs import waiting_trainer
 
 
 def execute(root, resume, stopped_at):
+    from training_capacity import managed_training_domain
+    with managed_training_domain(root):
+        return execute_in_domain(root, resume, stopped_at)
+
+
+def execute_in_domain(root, resume, stopped_at):
     if stopped_at == 'ready' and not resume:
         from demiflow.execution.hosts.training_host import ManagedFitHost
         activate = ManagedFitHost._activate

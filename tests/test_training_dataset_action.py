@@ -1,3 +1,4 @@
+from training_capacity import managed_training_capacity
 """Exercise job value edges through public Dataset actions and real Lance writes."""
 import pyarrow as pa
 import pytest
@@ -49,7 +50,7 @@ def test_two_model_steps_share_one_fit_across_dataset_actions(tmp_path, derived)
     assert sorted((r['step'], r['x']) for r in observed) == [(1,7), (1,8), (3,7), (3,8)]
 
 
-def test_managed_trainer_runs_in_an_allocated_process(tmp_path):
+def test_managed_trainer_runs_in_an_allocated_process(tmp_path, managed_training_capacity):
     from dataclasses import replace
     import lance
     from pathlib import Path
@@ -117,7 +118,7 @@ def test_unreachable_budget_is_rejected_before_managed_allocation(tmp_path):
     assert not list((tmp_path / 'run-driver-resources' / 'units').glob('fit-*'))
 
 
-def test_managed_native_checkpoint_reconciliation_runs_in_cpu_unit(tmp_path):
+def test_managed_native_checkpoint_reconciliation_runs_in_cpu_unit(tmp_path, managed_training_capacity):
     from dataclasses import replace
     import json
     import os

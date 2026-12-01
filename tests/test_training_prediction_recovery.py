@@ -109,6 +109,12 @@ def _install_driver_crash(run, location):
 
 
 def _execute(root, mode):
+    from training_capacity import managed_training_domain
+    with managed_training_domain(root):
+        return _execute_in_domain(root, mode)
+
+
+def _execute_in_domain(root, mode):
     _, binding = setup_request(root, managed=True)
     binding = replace(binding, provider_options={'cpu_millis':100, 'memory_bytes':16 << 20})
     deployment = TrainingDeployment('project', binding)

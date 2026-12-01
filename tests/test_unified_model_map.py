@@ -93,7 +93,10 @@ def test_explicit_one_to_one_is_checked_against_actual_model_results(tmp_path, m
             holdout.map(model).take_all(max_rows=4, max_bytes=65536)
 
 
-def test_managed_training_process_and_multi_step_batch_share_original_value_edges(tmp_path):
+from training_capacity import managed_training_capacity
+
+
+def test_managed_training_process_and_multi_step_batch_share_original_value_edges(tmp_path, managed_training_capacity):
     _, binding = setup_request(tmp_path, managed=True)
     binding = replace(binding, provider_options={'cpu_millis': 100, 'memory_bytes': 16 << 20})
     with RunContext.start(tmp_path / 'run', training=TrainingDeployment('project', binding)) as run:
