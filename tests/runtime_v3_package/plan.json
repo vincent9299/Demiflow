@@ -4434,15 +4434,15 @@
     },
     {
       "lane": "D",
-      "file": "demiflow/execution/dataflow_sinks.py",
+      "file": "demiflow/execution/outputs/manifests.py",
       "contract": "C08",
       "intents": [
         "I07",
         "I09"
       ],
-      "symbol": "prepare_sink_partition",
-      "signature": "(records: Iterator[Record], *, spec: KernelSpec, services: RuntimeServices) -> ArtifactRef",
-      "behavior": "worker有界写owned staging，返prepared descriptor；没有全局publish权",
+      "symbol": "build_work_manifest",
+      "signature": "(*, action_id, sink_id, work, partitions, columns, schema_ref, non_mapping_values, bounds)",
+      "behavior": "TerminalBlocks在原Worker额度内写正文；build_work_manifest只用真实PartitionWork封存v4材料元数据，不猜partition/chunk身份。",
       "counterexample": "crash staging留可对账引用；行数/字节/原schema不漂移",
       "id": "D009",
       "mode": "add",
@@ -4464,19 +4464,25 @@
       ],
       "ownership": "Only this symbol and its necessary imports/type references; no adjacent implementation edits.",
       "type_consumers": [],
-      "public_boundary": false
+      "public_boundary": false,
+      "retired_interface": {
+        "file": "demiflow/execution/dataflow_sinks.py",
+        "symbol": "prepare_sink_partition",
+        "signature": "(records: Iterator[Record], *, spec: KernelSpec, services: RuntimeServices) -> ArtifactRef",
+        "behavior": "worker有界写owned staging，返prepared descriptor；没有全局publish权"
+      }
     },
     {
       "lane": "D",
-      "file": "demiflow/execution/dataflow_sinks.py",
+      "file": "demiflow/execution/outputs/combine.py",
       "contract": "C08",
       "intents": [
         "I07",
         "I09"
       ],
       "symbol": "combine_prepared_sinks",
-      "signature": "(refs: tuple[ArtifactRef, ...], *, sink_id: str, services: DriverServices) -> Mapping[str, Json]",
-      "behavior": "组合有界manifest引用而非把全数据拉driver；校验分区完整且唯一",
+      "signature": "(refs, *, sink_id, store, bounds, expected_work, confirmed_prefix, drained_outputs=())",
+      "behavior": "按原authenticated expected_work和已ACK confirmed_prefix组合v4工作manifest；空输入/重复与累计范围逐项验证，不从旧v3分区字段猜身份。",
       "counterexample": "两worker重复提交同partition拒绝；空分区仍记完成",
       "id": "D010",
       "mode": "add",
@@ -4496,7 +4502,13 @@
       ],
       "ownership": "Only this symbol and its necessary imports/type references; no adjacent implementation edits.",
       "type_consumers": [],
-      "public_boundary": false
+      "public_boundary": false,
+      "retired_interface": {
+        "file": "demiflow/execution/dataflow_sinks.py",
+        "symbol": "combine_prepared_sinks",
+        "signature": "(refs: tuple[ArtifactRef, ...], *, sink_id: str, services: DriverServices) -> Mapping[str, Json]",
+        "behavior": "组合有界manifest引用而非把全数据拉driver；校验分区完整且唯一"
+      }
     },
     {
       "lane": "D",
@@ -23712,5 +23724,29 @@
     "read_lance",
     "vector_search_lance"
   ],
-  "api_scope": "ENGINE-DESIGN §1.3: Dataset/read_api operations, RunContext start/resume/cancel/report, FitRef.select and explicit retired public aliases. Supporting value types are covered by contract tests, not treated as execution entries."
+  "api_scope": "ENGINE-DESIGN §1.3: Dataset/read_api operations, RunContext start/resume/cancel/report, FitRef.select and explicit retired public aliases. Supporting value types are covered by contract tests, not treated as execution entries.",
+  "retired_output_implementations": {
+    "source_commit": "89bec8bc998c7ecfe31bd136adb5b516f488f95c",
+    "symbols": [
+      {
+        "file": "demiflow/execution/outputs/sinks.py",
+        "symbol": "prepare_sink_partition",
+        "sdk_census": "D009",
+        "replacement": "TerminalBlocks + outputs.manifests.build_work_manifest + real authenticated PartitionWork"
+      },
+      {
+        "file": "demiflow/execution/outputs/sinks.py",
+        "symbol": "combine_prepared_sinks",
+        "sdk_census": "D010",
+        "replacement": "outputs.combine.combine_prepared_sinks(expected_work=original work, confirmed_prefix=original ACK)"
+      },
+      {
+        "file": "demiflow/execution/outputs/sinks.py",
+        "symbol": "_partition_id",
+        "sdk_census": null,
+        "replacement": "No inference; original work.partition_id"
+      }
+    ],
+    "historical_read_only": "Legacy _COMBINED_SCHEMA/_PUBLICATION_SCHEMA remain only for historical publication-byte reconstruction; prepare rejects legacy before put."
+  }
 }
