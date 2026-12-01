@@ -22,7 +22,7 @@ from .schema import ForgeError
 PUBLIC_MODULES = (
     "demiflow", "demiflow.data", "demiflow.lance", "demiflow.execution", "demiflow.operator_llm", "demiflow.agent",
     "demiflow.inference", "demiflow.services", "demiflow.objects", "demiflow.embeddings",
-    "demiflow.collect.raw_contract", "demiflow.secrets", "demiflow.queue",
+    "demiflow.collect.raw_contract", "demiflow.secrets",
 )
 _SDK_ROOT = Path(__file__).resolve().parents[1]
 

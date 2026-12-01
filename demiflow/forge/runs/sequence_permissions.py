@@ -80,8 +80,7 @@ def inspect_permissions(root, entry, arguments, tables, targets, *, control):
     from pathlib import Path
     # Queue compatibility is not a current Dataset composition surface. Its
     # historical reader must not become a second action protocol here.
-    modules = tuple(name for name in PUBLIC_MODULES if name != 'demiflow.queue')
-    catalog = inspect_modules(modules, Path(__file__).resolve().parents[2], LIMITS)
+    catalog = inspect_modules(PUBLIC_MODULES, Path(__file__).resolve().parents[2], LIMITS)
     report = FlowChecker(root, catalog, tables, targets,
         resource_resolver=lambda tree, refs, bindings: resolve_flow_resources(
             root, tree, refs, bindings, control=control)).inspect(entry, arguments)
