@@ -2566,7 +2566,7 @@ class ArtifactCommand:
             if self.kind not in {"begin_staging", "prepare_staging", "grow_staging", "settle_staging", "release_staging"}:
                 raise _err("Artifact checkpoints are limited to registered staging commands")
         if self.scope_proposal is not None:
-            proposal = _json_map(self.scope_proposal, "ArtifactCommand.scope_proposal")
+            proposal = _json_map(thaw_json(self.scope_proposal), "ArtifactCommand.scope_proposal")
             if (self.kind != "begin_staging" or self.allocation_scope_id is None
                     or set(proposal) != {"domain_id", "split_ordinal", "chunk_ordinal", "start"}):
                 raise _err("Invalid artifact scope proposal fields")
@@ -2575,7 +2575,7 @@ class ArtifactCommand:
             _int(proposal["chunk_ordinal"], "ArtifactCommand.scope_proposal.chunk_ordinal")
             from .dataflow_codec import decode_artifact_reference
 
-            start = thaw_record_value(proposal["start"])
+            start = thaw_json(proposal["start"])
             if type(start) is not dict or set(start) != {
                     "split_id", "offset", "next_sequence", "end_of_input", "lease_ref", "pending_refs"} \
                     or type(start["pending_refs"]) is not list:

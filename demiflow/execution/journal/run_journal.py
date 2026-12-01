@@ -315,6 +315,8 @@ class RunJournal:
             db.execute('ALTER TABLE runtime_sources ADD COLUMN checkpoint_cut_key TEXT')
         from demiflow.execution.journal.checkpoint_plans import migrate as migrate_checkpoint_plans
         migrate_checkpoint_plans(db)
+        from demiflow.execution.journal.chunk_scopes import migrate as migrate_chunk_scopes
+        migrate_chunk_scopes(db)
         from demiflow.execution.journal.checkpoint_gc import migrate as migrate_checkpoint_gc
         migrate_checkpoint_gc(db)
         owner_columns = {r[1] for r in db.execute('PRAGMA table_info(artifact_owner)')}
@@ -953,6 +955,9 @@ class RunJournal:
                     (origin,)).fetchone():
                 raise DataflowError('CAPACITY_PENDING', 'Work still owns unsettled artifact staging', retryable=True,
                                     context={'ownership': 'staging'})
+            if db.execute("SELECT 1 FROM runtime_artifact_scope_producers WHERE worker_origin=? "
+                          "AND status IN ('live','retiring') LIMIT 1", (origin,)).fetchone():
+                raise DataflowError('CAPACITY_PENDING', 'Work still owns an original chunk producer responsibility', retryable=True)
             if db.execute('SELECT 1 FROM artifact_owner WHERE worker_origin=? AND direct=1', (origin,)).fetchone():
                 raise DataflowError('CAPACITY_PENDING', 'Work still owns a direct artifact pin', retryable=True)
             if db.execute("SELECT 1 FROM runtime_artifact_closures WHERE worker_origin=? AND status!='released'",
@@ -1062,8 +1067,9 @@ class RunJournal:
     @staticmethod
     def _release_direct_artifact_pin(db, key):
         from demiflow.execution.contracts.recovery_contract import identity
-        if db.execute('SELECT 1 FROM runtime_artifact_closure_members WHERE digest=? AND store_id=? AND key=? AND owner=?',
-                      key).fetchone():
+        from demiflow.execution.journal.chunk_scopes import has_owner
+        if (db.execute('SELECT 1 FROM runtime_artifact_closure_members WHERE digest=? AND store_id=? AND key=? AND owner=?',
+                      key).fetchone() or has_owner(db, key)):
             db.execute('UPDATE artifact_owner SET direct=0,worker_origin=NULL,operation_id=? '
                        'WHERE digest=? AND store_id=? AND key=? AND owner=?',
                        (identity(['closure-member-owner', *key]), *key))
@@ -1226,9 +1232,11 @@ class RunJournal:
                 for member in page:
                     db.execute('DELETE FROM runtime_artifact_closure_members WHERE operation_id=? '
                                'AND digest=? AND store_id=? AND key=? AND owner=?', (closure_id, *member))
-                    db.execute('DELETE FROM artifact_owner WHERE digest=? AND store_id=? AND key=? AND owner=? AND direct=0 '
-                               'AND NOT EXISTS (SELECT 1 FROM runtime_artifact_closure_members '
-                               'WHERE digest=? AND store_id=? AND key=? AND owner=?)', (*member, *member))
+                    from demiflow.execution.journal.chunk_scopes import has_owner
+                    if not has_owner(db, member):
+                        db.execute('DELETE FROM artifact_owner WHERE digest=? AND store_id=? AND key=? AND owner=? AND direct=0 '
+                                   'AND NOT EXISTS (SELECT 1 FROM runtime_artifact_closure_members '
+                                   'WHERE digest=? AND store_id=? AND key=? AND owner=?)', (*member, *member))
 
     def release_materialized_owner(self, ref, *, owner, pin_operation_id):
         """Drop one driver's handle pin after its execution scope has ended.
@@ -1963,6 +1971,15 @@ class RunJournal:
         if row is not None and row != expected and not (reconcile and binding is None and checkpoint is None):
             raise DataflowError('FENCED', 'Staging reservation belongs to a different checkpoint capture')
 
+    @staticmethod
+    def _check_staging_scope(db, reservation_id, allocation_scope_id, binding, *, reconcile=False):
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        row = db.execute('SELECT allocation_scope_id FROM runtime_dataflow_staging WHERE reservation_id=?',
+                         (reservation_id,)).fetchone()
+        if (row is not None and row[0] != allocation_scope_id
+                and not (reconcile and binding is None and allocation_scope_id is None)):
+            raise DataflowError('FENCED', 'Staging command changed its original chunk scope')
+
     def inspect_dataflow_staging(self, fence, reservation_id, *, binding):
         with self.execution_guard(fence) as db:
             origin = self._artifact_worker_origin(db, binding, cleanup=True, program_scratch=True)
@@ -1973,22 +1990,28 @@ class RunJournal:
                 (reservation_id, reservation_id)).fetchone() is not None
 
     def begin_dataflow_staging(self, fence, reservation_id, store_id, inode, size, *, ceiling, binding=None, checkpoint=None,
-                              driver_action_id=None):
+                              driver_action_id=None, allocation_scope_id=None, scope_proposal=None, physical_proof=None):
         """Atomically bind byte admission to an already locked physical owner."""
-        from demiflow.execution.contracts.recovery_contract import identifier, RecoveryContractError
+        from demiflow.execution.contracts.recovery_contract import identifier, RecoveryContractError, document
         identifier(reservation_id)
         identifier(store_id)
         if (type(inode) is not tuple or len(inode) != 2
                 or any(type(v) is not int or not 0 <= v < 2**63 for v in inode)
                 or type(size) is not int or size <= 0):
             raise RecoveryContractError('Invalid staging owner or size')
+        from demiflow.execution.journal import chunk_scopes
+        scope_context = chunk_scopes.prepare(self, allocation_scope_id=allocation_scope_id,
+            scope_proposal=scope_proposal, binding=binding, physical_proof=physical_proof,
+            reservation_id=reservation_id, store_id=store_id)
         with self.execution_guard(fence) as db:
             from demiflow.execution.journal.checkpoint_gc import require_publication_open
             require_publication_open(db, binding, driver_action_id=driver_action_id)
             origin, cut_key = self._staging_authority(db, fence, binding, checkpoint, program_scratch=True)
             self._check_staging_checkpoint(db, reservation_id, cut_key, checkpoint, binding)
-            old = db.execute('SELECT store_id,device,inode,initial_bytes FROM runtime_dataflow_staging WHERE reservation_id=?', (reservation_id,)).fetchone()
-            expected = (store_id, *inode, size)
+            old = db.execute('SELECT store_id,device,inode,initial_bytes,allocation_scope_id,physical_proof '
+                             'FROM runtime_dataflow_staging WHERE reservation_id=?', (reservation_id,)).fetchone()
+            proof_raw = document(scope_context.proof, 65536).decode() if scope_context is not None else None
+            expected = (store_id, *inode, size, allocation_scope_id, proof_raw)
             if old is not None:
                 self._check_staging_worker(db, reservation_id, origin)
                 if old != expected:
@@ -1999,18 +2022,23 @@ class RunJournal:
                 return size
             if db.execute("SELECT 1 FROM runtime_reservations WHERE name='artifact_staging_bytes' AND reservation_id=?", (reservation_id,)).fetchone():
                 raise RecoveryContractError('Cannot attach new ownership to a legacy reservation')
+            if scope_context is not None:
+                proof_raw = chunk_scopes.begin(self, db, scope_context, allocation_scope_id=allocation_scope_id,
+                    reservation_id=reservation_id, store_id=store_id, inode=inode, binding=binding,
+                    origin=origin, size=size, ceiling=ceiling, checkpoint=checkpoint)
             if cut_key is None:
                 self.reserve_budgets_in_transaction(db, reservation_id, {'artifact_staging_bytes': (size, ceiling)})
             else:
                 if db.execute("SELECT 1 FROM runtime_reservations WHERE name='artifact_staging_bytes' AND reservation_id=?", (reservation_id,)).fetchone():
                     raise RecoveryContractError('Checkpoint staging cannot reuse another original reservation')
                 self._borrow_checkpoint_storage(db, cut_key, reservation_id, size)
-            db.execute('INSERT INTO runtime_dataflow_staging(reservation_id,store_id,device,inode,initial_bytes,publication,worker_origin,checkpoint_cut_key,checkpoint_capture_id) VALUES (?,?,?,?,?,NULL,?,?,?)',
+            db.execute('INSERT INTO runtime_dataflow_staging(reservation_id,store_id,device,inode,initial_bytes,publication,worker_origin,checkpoint_cut_key,checkpoint_capture_id,allocation_scope_id,physical_proof) VALUES (?,?,?,?,?,NULL,?,?,?,?,?)',
                        (reservation_id, store_id, inode[0], inode[1], size, origin, cut_key,
-                        checkpoint.get('checkpoint_capture_id') if checkpoint else None))
+                        checkpoint.get('checkpoint_capture_id') if checkpoint else None, allocation_scope_id, proof_raw))
             return size
 
-    def prepare_dataflow_staging(self, fence, reservation_id, ref, *, binding=None, checkpoint=None):
+    def prepare_dataflow_staging(self, fence, reservation_id, ref, *, binding=None, checkpoint=None,
+                                 allocation_scope_id=None):
         """Record the exact future object before the worker may publish it."""
         from dataclasses import asdict
         from demiflow.execution.contracts.recovery_contract import document, RecoveryContractError
@@ -2019,6 +2047,7 @@ class RunJournal:
             origin, cut_key = self._staging_authority(db, fence, binding, checkpoint, cleanup=checkpoint is not None)
             self._check_staging_checkpoint(db, reservation_id, cut_key, checkpoint, binding)
             self._check_staging_worker(db, reservation_id, origin)
+            self._check_staging_scope(db, reservation_id, allocation_scope_id, binding)
             self._require_artifact_not_reclaiming(db, ref.store_id, ref.digest)
             row = db.execute('SELECT store_id,publication FROM runtime_dataflow_staging WHERE reservation_id=?', (reservation_id,)).fetchone()
             amount = db.execute("SELECT amount FROM runtime_reservations WHERE name='artifact_staging_bytes' AND reservation_id=?", (reservation_id,)).fetchone()
@@ -2078,7 +2107,7 @@ class RunJournal:
         return [(r, s, d, i, json.loads(p) if p else None) for r, s, d, i, p in rows]
 
     def grow_dataflow_staging(self, fence, reservation_id, size, *, ceiling, binding=None, checkpoint=None,
-                             driver_action_id=None):
+                             driver_action_id=None, allocation_scope_id=None):
         """Admit an increase before writing, in the same fenced byte ledger.
 
         Retransmission and stale smaller requests do not charge twice. A settled
@@ -2094,6 +2123,7 @@ class RunJournal:
             origin, cut_key = self._staging_authority(db, fence, binding, checkpoint, program_scratch=True)
             self._check_staging_checkpoint(db, reservation_id, cut_key, checkpoint, binding)
             self._check_staging_worker(db, reservation_id, origin)
+            self._check_staging_scope(db, reservation_id, allocation_scope_id, binding)
             if db.execute('SELECT 1 FROM runtime_dataflow_settlements WHERE reservation_id=?',
                           (reservation_id,)).fetchone():
                 raise RecoveryContractError('Settled staging cannot grow')
@@ -2103,6 +2133,11 @@ class RunJournal:
             if old is None or budget is None or budget[1] != ceiling:
                 raise RecoveryContractError('Unknown staging reservation or changed ceiling')
             delta = max(0, size - old[0])
+            scope_id = db.execute('SELECT allocation_scope_id FROM runtime_dataflow_staging WHERE reservation_id=?',
+                                  (reservation_id,)).fetchone()[0]
+            if scope_id is not None and cut_key is None:
+                from demiflow.execution.journal.chunk_scopes import consume
+                consume(db, scope_id, delta)
             if cut_key is not None:
                 self._borrow_checkpoint_storage(db, cut_key, reservation_id, delta)
             else:
@@ -2114,7 +2149,8 @@ class RunJournal:
             self._storage_usage(db)
             return old[0] + delta
 
-    def settle_dataflow_staging(self, fence, reservation_id, ref, *, binding=None, checkpoint=None):
+    def settle_dataflow_staging(self, fence, reservation_id, ref, *, binding=None, checkpoint=None,
+                                allocation_scope_id=None):
         """Replace the staging maximum with unique durable bytes, atomically.
 
         No refund for an unknown publication: callers release only after deleting
@@ -2128,6 +2164,7 @@ class RunJournal:
             origin, cut_key = self._staging_authority(db, fence, binding, checkpoint, cleanup=True, program_scratch=ref is None)
             self._check_staging_checkpoint(db, reservation_id, cut_key, checkpoint, binding, reconcile=True)
             self._check_staging_worker(db, reservation_id, origin)
+            self._check_staging_scope(db, reservation_id, allocation_scope_id, binding, reconcile=True)
             old = db.execute('SELECT store_id,digest,bytes,charged FROM runtime_dataflow_settlements WHERE reservation_id=?',
                              (reservation_id,)).fetchone()
             if old:
@@ -2151,7 +2188,16 @@ class RunJournal:
             if digest:
                 db.execute('INSERT OR IGNORE INTO runtime_dataflow_objects(store_id,digest,bytes,charge_id) VALUES (?,?,?,?)', (store_id, digest, size, reservation_id))
             returned = reservation[0] - charged
-            original = db.execute('SELECT checkpoint_cut_key FROM runtime_dataflow_staging WHERE reservation_id=?', (reservation_id,)).fetchone()
+            original = db.execute('SELECT checkpoint_cut_key,allocation_scope_id,worker_origin FROM runtime_dataflow_staging WHERE reservation_id=?', (reservation_id,)).fetchone()
+            if original is not None and original[1] is not None:
+                from demiflow.execution.journal.chunk_scopes import restore_unused
+                if original[0] is None:
+                    restore_unused(db, original[1], returned)
+                if ref is not None:
+                    charge_id = db.execute('SELECT charge_id FROM runtime_dataflow_objects WHERE store_id=? AND digest=?',
+                                           (store_id, digest)).fetchone()[0]
+                    from demiflow.execution.journal.chunk_scopes import retain_produced
+                    retain_produced(self, db, original[1], original[2], ref, charge_id)
             if original is not None and original[0] is not None:
                 # A closed live cut returns unused bytes to its original plan;
                 # stale physical reconciliation cannot revive spendable capacity.
@@ -2442,8 +2488,9 @@ class RunJournal:
         if dataflow is not None:
             total += dataflow[0]
             limit = min(limit, dataflow[1])
-        if total > limit:
-            raise ExecutionBudgetExceeded('max_scratch_bytes', 'Runtime storage exceeds scratch admission budget')
+        from demiflow.execution.journal.chunk_scopes import unused
+        if total + unused(db) > limit:
+            raise ExecutionBudgetExceeded('max_scratch_bytes', 'Runtime storage and chunk responsibility exceed scratch admission budget')
         return total
 
     def storage_usage(self):

@@ -191,6 +191,34 @@ def inspect_held_owner(path, *, original_program_owner=None):
         os.close(fd)
 
 
+def inspect_chunk_staging_owner(action, *, store_id, reservation_id):
+    """Observe the actual held writer in the original authenticated lock domain.
+
+    This local provider path does not borrow an arbitrary worker's host name.
+    Additional providers must bind their actual driver verification host first.
+    The returned proof stays inside 14→15 and is never accepted from wire.
+    """
+    from .lease import validate_reclamation_binding, shared_access
+    binding = action.context.journal.source_binding(identity(['artifact-reclamation-binding-v1', store_id]))
+    binding = validate_reclamation_binding(binding, store_id=store_id)
+    if (binding is None or binding['root_identity']['provider_id'] != 'local'
+            or tuple(binding['root_identity']['host_ids']) != ('local',)):
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Chunk staging lacks an actual verified local registration host')
+    root = action.context.directory / '.dataflow-store'
+    original = binding['root_identity']['root_v2']
+    with shared_access(root, expected=original, require_protocol=True) as lease:
+        owner, _ = staging_paths(root, store_id, reservation_id)
+        inode = inspect_held_owner(owner)
+        if os.statvfs(owner).f_fsid != original[1]:
+            raise DataflowError('FENCED', 'Chunk owner is outside its original lock filesystem')
+        lease.check()
+        lock_domain = identity(['artifact-lock-domain-v1', binding['reclamation_protocol'], list(original)])
+        proof = dict(schema='demiflow.staging_owner_proof.v1', capability_digest=binding['capability_digest'],
+                     lock_domain=lock_domain, owner_inode=inode[1], creator_host='local',
+                     owner_version=identity(['staging-owner-v1', lock_domain, store_id, reservation_id, inode[1]]))
+        return inode, proof
+
+
 def recover_staging(action, *, bounds, max_items=1024, released_work=None):
     """Bounded journal-driven reconciliation; immutable objects are preserved.
 
@@ -328,9 +356,10 @@ def apply_artifact_command(action: "RunAction", command: ArtifactCommand, *, bou
                            binding=None, checkpoint_cut_key=None) -> ArtifactReply:
     """Apply driver and worker artifact operations to the original run journal."""
     from demiflow.execution.storage.objects import ARTIFACT_STAGING_BUDGET
-    if (command.scope_proposal is not None or command.transfer_operation_id is not None
-            or command.allocation_scope_id is not None and command.checkpoint_id is None):
-        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Scoped chunk or cut artifact authority is not admitted here')
+    if (command.transfer_operation_id is not None
+            or command.allocation_scope_id is not None and command.checkpoint_id is None
+            and command.kind not in {'begin_staging', 'prepare_staging', 'grow_staging', 'settle_staging', 'release_staging'}):
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Chunk closure/retirement requires its complete custody transaction')
     identifier(command.operation_id)
     identifier(command.owner)
     journal = action.context.journal
@@ -363,23 +392,31 @@ def apply_artifact_command(action: "RunAction", command: ArtifactCommand, *, bou
         owner, _ = staging_paths(action.context.directory / '.dataflow-store', command.owner, command.operation_id)
         original = ((action.context.ref.run_id, action.action_id, *binding[:2])
                     if binding is not None and binding[2] is None else None)
-        inode = inspect_held_owner(owner, original_program_owner=original)
+        proof = None
+        if command.allocation_scope_id is not None and command.checkpoint_id is None:
+            inode, proof = inspect_chunk_staging_owner(action, store_id=command.owner, reservation_id=command.operation_id)
+        else:
+            inode = inspect_held_owner(owner, original_program_owner=original)
         charged = journal.begin_dataflow_staging(fence, command.operation_id, command.owner,
             inode, command.size_bytes, ceiling=bounds.max_spill_bytes, binding=binding, checkpoint=checkpoint,
-            driver_action_id=action.action_id if binding is None else None)
+            driver_action_id=action.action_id if binding is None else None,
+            allocation_scope_id=command.allocation_scope_id if proof is not None else None,
+            scope_proposal=command.scope_proposal, physical_proof=proof)
         return ArtifactReply(command.operation_id, None, charged)
+    original_scope = command.allocation_scope_id if command.checkpoint_id is None else None
     if command.kind == 'prepare_staging':
         # owner is the original reservation; ref is the exact upcoming object.
         if command.ref is None or command.size_bytes != command.ref.size_bytes:
             raise DataflowError('INVALID_CONTRACT', 'Prepare requires its exact publication ref')
-        journal.prepare_dataflow_staging(fence, command.owner, command.ref, binding=binding, checkpoint=checkpoint)
+        journal.prepare_dataflow_staging(fence, command.owner, command.ref, binding=binding, checkpoint=checkpoint,
+                                         allocation_scope_id=original_scope)
         return ArtifactReply(command.operation_id, None, command.size_bytes)
     if command.kind == 'grow_staging':
         if command.ref is not None or command.size_bytes <= 0:
             raise DataflowError('INVALID_CONTRACT', 'Growth requires a positive staging size without a ref')
         charged = journal.grow_dataflow_staging(fence, command.owner, command.size_bytes,
             ceiling=bounds.max_spill_bytes, binding=binding, checkpoint=checkpoint,
-            driver_action_id=action.action_id if binding is None else None)
+            driver_action_id=action.action_id if binding is None else None, allocation_scope_id=original_scope)
         return ArtifactReply(operation_id=command.operation_id, present=None, charged_bytes=charged)
     if command.kind in {'settle_staging', 'release_staging'}:
         ref = command.ref
@@ -421,7 +458,8 @@ def apply_artifact_command(action: "RunAction", command: ArtifactCommand, *, bou
                     raise DataflowError('CORRUPT_ARTIFACT', 'Settlement object is not durable')
             finally:
                 store.close()
-        charged = journal.settle_dataflow_staging(fence, command.owner, ref, binding=binding, checkpoint=checkpoint)
+        charged = journal.settle_dataflow_staging(fence, command.owner, ref, binding=binding, checkpoint=checkpoint,
+                                        allocation_scope_id=original_scope)
         return ArtifactReply(operation_id=command.operation_id, present=ref is not None, charged_bytes=charged)
     if command.kind == "reserve_staging":
         if binding is not None:
