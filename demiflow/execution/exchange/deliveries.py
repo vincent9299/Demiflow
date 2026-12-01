@@ -22,20 +22,29 @@ class _Delivery:
     admitted: bool = False
     released: bool = False
     physical_output: bool = False
+    chunk_position: tuple | None = None
+    producer_work: tuple | None = None
+    receiver_work: tuple | None = None
     producer_identity: tuple | None = field(init=False)
     receiver_identity: tuple | None = field(init=False)
 
     def __post_init__(self):
-        self.producer_identity = _logical_identity(self.producer)
-        self.receiver_identity = _logical_identity(self.receiver)
+        self.producer_identity = _logical_identity(self.producer, self.producer_work)
+        self.receiver_identity = _logical_identity(self.receiver, self.receiver_work)
 
 
-def _logical_identity(endpoint):
+def _logical_identity(endpoint, work=None):
     if endpoint is None:
         return None
     if type(endpoint) is tuple:  # Neutral controller physical identity.
         return endpoint, None
     identity_value = endpoint.logical_worker_identity
+    if work is not None:
+        from ..contracts.dataflow import _sha256
+        if type(work) is not tuple or len(work) != 2 or type(work[1]) is not int or not 0 < work[1] < 2**63:
+            raise DataflowError('FENCED', 'Delivery requires the original work and assignment epoch')
+        _sha256(work[0], 'Delivery original work')
+        return identity_value[0], work
     if identity_value[1] is None:
         raise DataflowError('FENCED', 'Delivery requires the original active logical work')
     return identity_value
@@ -115,9 +124,13 @@ class DeliveryExchange:
                 raise DataflowError('INVALID_CONTRACT', 'Delivery admission needs original PartitionWork values')
             stage = stages.get(work.stage_id)
             if (stage is None or work.partition_id not in stage.partitions or work.partition_id in by_partition
-                    or work.work_id != compute_whole_work_id(graph.action_id, physical.plan_revision,
-                                                           work.stage_id, work.partition_id)):
+                    or work.chunk is None and work.work_id != compute_whole_work_id(graph.action_id,
+                        physical.plan_revision, work.stage_id, work.partition_id)):
                 raise DataflowError('FENCED', 'Delivery work differs from its original sealed stage')
+            if work.chunk is not None:
+                from ..contracts.chunk_work import validate_chunk_work
+                validate_chunk_work(work, action_id=graph.action_id, plan_revision=physical.plan_revision,
+                    stages=physical.stages, splits=physical.splits, policies=physical.chunk_policies)
             by_partition[work.partition_id] = stage
             if set(stage.occurrences) & set(graph.terminals):
                 lanes.add(('terminal', work.partition_id))
@@ -163,9 +176,10 @@ class DeliveryExchange:
         return len(document([key, dict(producer=entry.producer_identity, receiver=entry.receiver_identity,
             edge=entry.edge, peer=entry.peer, payload=entry.payload, row_count=entry.row_count,
             consumed_rows=entry.row_count, admitted=False, released=False, pending_release=False,
-            physical_output=entry.physical_output)]))
+            physical_output=entry.physical_output, chunk_position=entry.chunk_position)]))
 
-    def _admit_delivery(self, payload, *, producer, receiver, edge, rows, peer):
+    def _admit_delivery(self, payload, *, producer, receiver, edge, rows, peer,
+                        producer_work=None, receiver_work=None, chunk_position=None):
         lane = self._lane(payload)
         live = self._inflight.keys() | self._parked.keys()
         occupied = self._live_lanes()
@@ -176,7 +190,8 @@ class DeliveryExchange:
         # The immutable payload is also bounded by the existing control state
         # ceiling. No per-stream copy of the run budget is added.
         if self._bounds is not None:
-            candidate = _Delivery(producer, receiver, edge, peer, payload=dict(payload), row_count=rows)
+            candidate = _Delivery(producer, receiver, edge, peer, payload=dict(payload), row_count=rows,
+                producer_work=producer_work, receiver_work=receiver_work, chunk_position=chunk_position)
             amount = self._delivery_metadata(payload['delivery_id'], candidate)
             minimum = self._bounds.max_state_bytes // max(1, len(reserved))
             if amount > minimum:
@@ -220,7 +235,14 @@ class DeliveryExchange:
         if rows:
             self._target_last[tail_key] = last
 
-    def route(self, payload, spec, producer, by_partition, *, parking, bounds, dispatch=True):
+    def route(self, payload, spec, producer, by_partition, *, parking, bounds, dispatch=True,
+              producer_work=None, receiver_work=None, chunk_position=None):
+        """Register the original delivery before dispatching its input.
+
+        A chunk registers already authenticated producer and reserved receiver
+        bindings before assign_work. These small facts survive logical reuse;
+        the existing physical endpoints and body table remain the owners.
+        """
         key = payload['delivery_id']
         self._require_new(key)
         block = validate_transfer_payload(payload)
@@ -232,10 +254,27 @@ class DeliveryExchange:
             raise DataflowError('FENCED', 'delivery is outside physical channel membership')
         self._peer_history_limit = bounds.max_pending_events
         target = by_partition.get(payload['target_partition'])
+        if chunk_position is not None:
+            from ..contracts.dataflow import _sha256
+            if (dispatch or parking or target is None or spec.mode != 'memory_incremental'
+                    or type(chunk_position) is not tuple or len(chunk_position) != 3
+                    or chunk_position[0] != getattr(spec, 'chunk_domain_id', None)
+                    or any(type(n) is not int or not 0 <= n < 2**63 for n in chunk_position[1:])
+                    or producer_work is None or receiver_work is None
+                    or target.logical_worker_identity[1] not in (None, receiver_work)):
+                raise DataflowError('FENCED', 'Chunk route differs from its original reserved binding')
+            _sha256(chunk_position[0], 'Delivery chunk domain')
+        elif producer_work is not None or receiver_work is not None:
+            raise DataflowError('FENCED', 'Ordinary delivery cannot replace its live logical binding')
         self._admit_delivery(payload, producer=producer if target is not None else None,
-                             receiver=target, edge=spec.edge_id, rows=block.row_count, peer=block.peer is not None)
+            receiver=target, edge=spec.edge_id, rows=block.row_count, peer=block.peer is not None,
+            producer_work=producer_work, receiver_work=receiver_work, chunk_position=chunk_position)
         output = (spec.edge_id, payload['producer_partition'])
         tail_key = (*output, payload['target_partition'])
+        if chunk_position is not None:
+            # Each full output is one original work-local range, not a new
+            # whole-stream sequence. Its tail lives exactly as long as its body.
+            tail_key = ('chunk', key)
         if tail_key in self._target_eoi or output in self._output_stops:
             raise DataflowError('FENCED', 'delivery follows the original target tail')
         previous_tail = self._target_last.get(tail_key)
@@ -260,7 +299,8 @@ class DeliveryExchange:
             raise DataflowError('INVALID_CONTRACT', 'durable edge cannot retain a live peer')
         self._peer_history_limit = bounds.max_pending_events
         entry = _Delivery(producer if target is not None else None, target, spec.edge_id,
-                          block.peer is not None, payload=dict(payload), row_count=block.row_count)
+            block.peer is not None, payload=dict(payload), row_count=block.row_count,
+            producer_work=producer_work, receiver_work=receiver_work, chunk_position=chunk_position)
         # A proved local window retains actual durable output independently of
         # its channel credit, using the same original physical delivery table.
         # Ordinary parked material and its committed custody are unchanged.
@@ -368,9 +408,24 @@ class DeliveryExchange:
             raise DataflowError('INVALID_CONTRACT', 'producer release precedes real reader release')
         self._released_peers[key] = entry.producer_identity, entry.receiver_identity, (entry.payload['producer_partition'] if entry.payload is not None else None)
         del self._inflight[key]
+        if entry.chunk_position is not None:
+            self._target_last.pop(('chunk', key), None)
         self._trim_recent()
 
-    def can_cut(self):
+    def can_cut(self, *, domain_id=None, position=None):
+        """Query actual delivery release, never eligibility for active capture.
+
+        The domain query covers dispatched bodies only. Its caller separately
+        owns building/ready/active/output responsibilities before returning W.
+        A checkpoint may still capture a nonempty memory domain.
+        """
+        if domain_id is not None or position is not None:
+            from ..contracts.dataflow import _sha256
+            _sha256(domain_id, 'Delivery chunk domain')
+            if (type(position) is not tuple or len(position) != 2
+                    or any(type(n) is not int or not 0 <= n < 2**63 for n in position)):
+                raise DataflowError('INVALID_CONTRACT', 'Delivery release requires its exact source position')
+            return not any(entry.chunk_position == (domain_id, *position) for entry in self._inflight.values())
         return self._inflight.keys() <= self._parked.keys()
 
     def snapshot_acks(self):
