@@ -58,6 +58,8 @@ GUARDS = (
     'tests/test_driver_diagnostics_owner.py',
     'tests/test_artifact_object_leases.py',
     'tests/test_chunk_object_reconciliation.py',
+    'tests/test_chunk_scope_accounting.py',
+    'tests/test_ordered_union.py',
     'tests/test_control_response_decode.py',
     'tests/test_write_selection_projection.py',
     'tests/test_forge_release_boundaries.py',

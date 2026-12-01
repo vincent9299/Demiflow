@@ -219,7 +219,7 @@ def inspect_chunk_staging_owner(action, *, store_id, reservation_id):
         return inode, proof
 
 
-def recover_staging(action, *, bounds, max_items=1024, released_work=None):
+def recover_staging(action, *, bounds, max_items=1024, released_work=None, deadline=None):
     """Bounded journal-driven reconciliation; immutable objects are preserved.
 
     Unpublished files are removed before refund. Published bytes are verified and
@@ -230,6 +230,8 @@ def recover_staging(action, *, bounds, max_items=1024, released_work=None):
     """
     from demiflow.execution.contracts.dataflow import ArtifactRef
     from demiflow.execution.storage.objects import RunArtifactStore, _no_symlink, _sync_directory
+    from contextlib import closing
+    import time
     if type(max_items) is not int or not 0 < max_items <= 4096:
         raise ValueError('Recovery item limit must be in 1..4096')
     journal, fence = action.context.journal, action.context.fence
@@ -237,7 +239,16 @@ def recover_staging(action, *, bounds, max_items=1024, released_work=None):
     cursor = journal.dataflow_recovery_cursor(fence) if released_work is None else ''
     scanned, reclaimed, unknown, inspected_bytes = 0, 0, 0, 0
     wrapped = not bool(cursor)
-    while scanned < max_items:
+    expired = False
+
+    def check_time():
+        if deadline is not None and time.monotonic() >= deadline:
+            raise DataflowError('DEADLINE_EXCEEDED', 'Staging recovery exhausted its original maintenance deadline')
+
+    while scanned < max_items and not expired:
+        if deadline is not None and time.monotonic() >= deadline:
+            expired = True
+            break
         rows = journal.pending_dataflow_staging(fence, after=cursor, limit=min(128, max_items - scanned),
                                                released_work=released_work)
         if not rows:
@@ -247,41 +258,60 @@ def recover_staging(action, *, bounds, max_items=1024, released_work=None):
                 continue
             break
         for row in rows:
-            reservation, store_id, device, inode, publication = row
+            reservation, store_id = row['reservation_id'], row['store_id']
+            device, inode, publication = row['device'], row['inode'], row['publication']
+            proof = row['physical_proof']
             cursor, scanned = reservation, scanned + 1
             try:
                 owner, pending = staging_paths(root, store_id, reservation)
             except (OSError, DataflowError):
                 unknown += 1
                 continue
-            lease = StagingLease.claim(owner, (device, inode))
-            if lease is None:
-                unknown += 1
-                continue
+            binding = (None if proof is None else journal.source_binding(
+                identity(['artifact-reclamation-binding-v1', store_id])))
             try:
-                ref = ArtifactRef(**publication) if publication else None
-                if ref is not None:
-                    if inspected_bytes + ref.size_bytes > bounds.max_spill_bytes:
+                check_time()
+                with closing(RunArtifactStore(root=root, store_id=store_id, journal=None,
+                        bounds=bounds, readonly=True, reclamation_binding=binding)) as store, store.file_slots(2):
+                    # Root SH + owner EX (or legacy owner + transient directory
+                    # sync) are charged to the same account as this view's reads.
+                    lease = StagingLease.claim(owner, (device, inode), physical_proof=proof,
+                                               reclamation_binding=binding)
+                    if lease is None:
                         unknown += 1
                         continue
-                    store = RunArtifactStore(root=root, store_id=store_id, journal=None, bounds=bounds, readonly=True)
-                    inspected_bytes += ref.size_bytes
-                    if not store.inspect(ref):
-                        ref = None
-                # Only the registered reservation's fixed path is eligible.
-                # No glob, directory-age scan, or immutable object deletion.
-                _no_symlink(pending)
-                pending.unlink(missing_ok=True)
-                _sync_directory(pending.parent)
-                journal.settle_dataflow_staging(fence, reservation, ref)
-                lease.remove()
-                reclaimed += 1
-            finally:
-                lease.close()
+                    try:
+                        ref = ArtifactRef(**publication) if publication else None
+                        if ref is not None:
+                            if inspected_bytes + ref.size_bytes > bounds.max_spill_bytes:
+                                unknown += 1
+                                continue
+                            inspected_bytes += ref.size_bytes
+                            if not store.inspect(ref, deadline=deadline):
+                                ref = None
+                        # Only the original reservation's fixed pending path.
+                        # Actual immutable objects are never removed here.
+                        check_time()
+                        _no_symlink(pending)
+                        pending.unlink(missing_ok=True)
+                        with store.file_slots(1):
+                            _sync_directory(pending.parent)
+                        check_time()
+                        journal.settle_dataflow_staging(fence, reservation, ref)
+                        with store.file_slots(1):
+                            lease.remove()
+                        reclaimed += 1
+                    finally:
+                        lease.close()
+            except DataflowError as exc:
+                if exc.code != 'DEADLINE_EXCEEDED':
+                    raise
+                expired = True
+                break
     if released_work is None:
-        journal.dataflow_recovery_cursor(fence, value=cursor if scanned == max_items else '')
+        journal.dataflow_recovery_cursor(fence, value=cursor if scanned == max_items or expired else '')
     return {'scanned': scanned, 'reconciled': reclaimed, 'unknown': unknown,
-            'inspected_bytes': inspected_bytes, 'limit_reached': scanned == max_items}
+            'inspected_bytes': inspected_bytes, 'limit_reached': scanned == max_items or expired}
 
 
 def staging_growth_step(spill_budget):

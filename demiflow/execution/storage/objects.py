@@ -674,18 +674,18 @@ class RunArtifactStore:
             raise DataflowError('UNKNOWN_EFFECT', 'artifact cannot be inspected: ' + type(exc).__name__) from exc
 
     @store_operation
-    def inspect(self, ref: ArtifactRef) -> bool:
+    def inspect(self, ref: ArtifactRef, *, deadline=None) -> bool:
         from .lease import shared_access
         with self.file_slots(self.READ_FILES), shared_access(self._root, self._lease_identity, require_protocol=self._protocol_required) as root_lease:
-            return self._inspect(ref, root_lease=root_lease)
+            return self._inspect(ref, root_lease=root_lease, deadline=deadline)
 
-    def _inspect(self, ref, *, object_lease=None, root_lease=None):
+    def _inspect(self, ref, *, object_lease=None, root_lease=None, deadline=None):
         path = self._object_path(ref)
         try:
             with self._object_access(ref, object_lease=object_lease, root_lease=root_lease) as lease:
                 if path.stat().st_size != ref.size_bytes:
                     raise DataflowError('INVALID_CONTRACT', 'artifact size differs from its reference')
-                if _file_digest(path, max_bytes=ref.size_bytes, object_lease=lease) != ref.digest:
+                if _file_digest(path, max_bytes=ref.size_bytes, object_lease=lease, deadline=deadline) != ref.digest:
                     raise DataflowError('INVALID_CONTRACT', 'artifact bytes do not match its reference')
         except FileNotFoundError:
             return False
@@ -845,8 +845,9 @@ def _pin_identity(ref: ArtifactRef, owner: str) -> str:
     return identity({"digest": ref.digest, "store_id": ref.store_id, "key": ref.key, "owner": owner})
 
 
-def _file_digest(path: Path, *, max_bytes: int, object_lease=None) -> str:
+def _file_digest(path: Path, *, max_bytes: int, object_lease=None, deadline=None) -> str:
     from .lease import ObjectFileLease
+    import time
     digest, total = hashlib.sha256(), 0
     own = object_lease is None
     if own:
@@ -857,7 +858,9 @@ def _file_digest(path: Path, *, max_bytes: int, object_lease=None) -> str:
         os.lseek(fd, 0, os.SEEK_SET)
         with os.fdopen(fd, 'rb', closefd=False) as stream:
             while True:
-                chunk = stream.read(min(_MAX_CHUNK_BYTES, max_bytes - total + 1))
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise DataflowError('DEADLINE_EXCEEDED', 'Artifact inspection exceeded its original maintenance deadline')
+                chunk = stream.read(min(65536 if deadline is not None else _MAX_CHUNK_BYTES, max_bytes - total + 1))
                 if not chunk:
                     break
                 total += len(chunk)

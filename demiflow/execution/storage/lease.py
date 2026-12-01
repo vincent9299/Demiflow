@@ -453,9 +453,24 @@ def shared_access(root, expected=None, *, require_protocol=False, wait_ms=0):
                                   and current == lease.identity)
             if current != physical and not first_registration:
                 raise DataflowError('FENCED', 'Published object protocol changed while waiting')
-        yield lease
+        previous = getattr(_LOCAL, 'shared', {})
+        _LOCAL.shared = {**previous, str(root): lease}
+        try:
+            yield lease
+        finally:
+            _LOCAL.shared = previous
     finally:
         lease.close()
+
+
+def shared_here(root, expected):
+    """Observe this thread's actual root SH/EX, never a caller's claim."""
+    key = str(Path(root))
+    lease = getattr(_LOCAL, 'exclusive', {}).get(key) or getattr(_LOCAL, 'shared', {}).get(key)
+    if lease is None or lease.fd is None or lease.identity != tuple(expected):
+        return False
+    lease.check()
+    return True
 
 
 @contextmanager

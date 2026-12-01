@@ -166,3 +166,36 @@ def test_staging_claim_needs_original_binding_and_actual_writer_release(tmp_path
             lease.close()
         with exclusive_access(store.root, store._lease_identity):
             pass
+
+
+def test_root_sh_witness_is_current_thread_actual_lifetime_and_restores_nested_owner(tmp_path):
+    import threading
+    from demiflow.execution.storage.lease import shared_here
+    with store_fixture(tmp_path) as (run, store, port):
+        expected = store._lease_identity
+        assert not shared_here(store.root, expected)
+        with shared_access(store.root, expected):
+            assert shared_here(store.root, expected)
+            observed = []
+            thread = threading.Thread(target=lambda: observed.append(shared_here(store.root, expected)))
+            thread.start()
+            thread.join(2)
+            assert observed == [False]
+            with shared_access(store.root, expected) as inner:
+                assert shared_here(store.root, expected)
+                assert not shared_here(store.root, (*expected[:-1], '0' * 32))
+            assert inner.fd is None and shared_here(store.root, expected)
+        assert not shared_here(store.root, expected)
+
+
+def test_expired_staging_maintenance_never_returns_unverified_credit(tmp_path):
+    from demiflow.execution.storage.staging import recover_staging
+    with store_fixture(tmp_path) as (run, store, port):
+        ref = put(store, b'bounded maintenance inspection')
+        before, slots = consumed(run), store.open_file_slots
+        result = recover_staging(port._action, bounds=store._bounds, deadline=time.monotonic() - 1)
+        assert result['limit_reached'] and result['scanned'] == result['reconciled'] == 0
+        with pytest.raises(DataflowError, match='original maintenance deadline'):
+            store.inspect(ref, deadline=time.monotonic() - 1)
+        assert store.open_file_slots == slots and consumed(run) == before
+        assert store.inspect(ref)
