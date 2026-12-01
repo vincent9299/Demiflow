@@ -143,7 +143,7 @@ def _execute(root, run_id, run, attempt=None):
             context_options['contract'] = report['native_contract']
         context = context_type(**context_options, nodes=report['nodes'], edges=report['edges'], actions=report['actions'],
             operators=report['operators'], source_root=source, resource_root=target, work_root=work, limits=limits,
-            record=record, check_stop=check_stop, observe=run.observe_nodes,
+            record=record, check_stop=check_stop, observe=None,
             targets=report['binding']['targets'], report_digest=manifest['report_digest'])
         from demiflow.forge.pipeline_policy import native_limits
         # Use the unified bounded host default; the manifest still owns all resource ceilings.

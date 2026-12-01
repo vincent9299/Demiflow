@@ -181,9 +181,9 @@ SURFACE = {'constructor_keywords': {'RunJournal': ['directory', 'attempt'],
                                                 'no new coupling.'},
              'control.RunJournal': {'conditional': 'connection_scope is process-local bounded connection reuse; '
                                                    'transactions and attempt fencing remain per operation. '
-                                                   'reserve_nodes/reserve_actions only initial '
+                                                   'reserve_actions only initial '
                                                    'prepare; resumed managed attempts must pass '
-                                                   'both to begin_attempt. Remove listed read '
+                                                   'actions to begin_attempt. Remove listed read '
                                                    'members that final facts migration leaves '
                                                    'unused; never expand to arbitrary class '
                                                    'members.',
@@ -207,13 +207,11 @@ SURFACE = {'constructor_keywords': {'RunJournal': ['directory', 'attempt'],
                                                 'transition',
                                                 'record_usage',
                                                 'begin_attempt',
-                                                'reserve_nodes',
                                                 'reserve_actions',
                                                 'execution_view',
                                                 'action_event',
                                                 'recovery_identity',
-                                                'finish',
-                                                'observe_nodes']},
+                                                'finish']},
              'inspection.capture_pipeline.return': {'currently_consumed': ['compiled',
                                                                            'kind',
                                                                            'provider',
@@ -320,13 +318,11 @@ SURFACE = {'constructor_keywords': {'RunJournal': ['directory', 'attempt'],
                             'transition',
                             'record_usage',
                             'begin_attempt',
-                            'reserve_nodes',
                             'reserve_actions',
                             'execution_view',
                             'action_event',
                             'recovery_identity',
-                            'finish',
-                            'observe_nodes'],
+                            'finish'],
              'RunReader': ['training_provenance', 'training_outputs', 'published_models',
                            'state',
                            'attempt_state',

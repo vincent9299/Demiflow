@@ -262,7 +262,7 @@ def test_legacy_managed_provenance_uses_recorded_identity_on_resume(tmp_path, or
     with RunContext.attach(journal, limits=DEFAULT_LIMITS, explicit_limits=original_keys) as run:
         assert run.explicit_limits == expected
     journal.transition({'running'}, 'failed', execution_stopped=True, cleanup='complete')
-    journal.begin_attempt(expected_attempt=1, expected_revision=journal.execution_status()['revision'], nodes=[], actions=[])
+    journal.begin_attempt(expected_attempt=1, expected_revision=journal.execution_status()['revision'], actions=[])
     resumed = RunJournal(target, attempt=2)
     resumed.transition({'prepared'}, 'running')
     with RunContext.attach(resumed, limits=DEFAULT_LIMITS) as run:

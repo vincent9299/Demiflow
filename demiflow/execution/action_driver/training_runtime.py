@@ -43,12 +43,6 @@ class FitRuntime:
         self._completed = None
         self._copies = None
         self._capability_checked = False
-        self._last_observation = None
-        self._sequence = 0
-        seal = self.run.journal.source_binding(self.action.action_id+'-dataflow-sealed')
-        self._scope_fields = dict(plan_id=seal['plan_id'], dag_id=seal['dag_id'],
-                                  plan_revision=seal['plan_revision'], occurrence_id=occurrence)
-        self.run.journal.reserve_nodes([(self.action.action_id, occurrence, 0)])
 
     def _call(self, method, *args, before_start=None):
         if self._transport is None:
@@ -57,26 +51,6 @@ class FitRuntime:
             return getattr(self.provider, method)(*args)
         deadline = time.monotonic() + max(0.0,self.run.deadline-time.time())
         return (yield from self._transport.call(method,args,deadline,before_start=before_start))
-
-    def _observe(self, row, state, detail):
-        refs = dict(instance=row['instance'], fit_key=row['fit_key'], producer_run=row['run_id'],
-                    producer_action=row['action'], request_key=row['request_key'])
-        if row['job']:
-            refs['job_identity'] = identity(json.loads(row['job']))
-        if row['manifest']:
-            refs['manifest'] = json.loads(row['manifest'])['sha256']
-            refs['producer_commit'] = row['commit_id']
-        if row['snapshot']:
-            refs['resumed_from_step'] = str(json.loads(row['snapshot'])['step'])
-        latest = (state, detail, refs)
-        if self._last_observation == latest:
-            return
-        self._sequence += 1
-        evidence = [dict(kind='training', resource=name, id=value) for name, value in refs.items()]
-        self.run.journal.observe_nodes([dict(action_id=self.action.action_id, node_id=self.occurrence,
-            occurrence=0, document=dict(self._scope_fields, sequence=self._sequence, state=state,
-                                        detail=detail, evidence=evidence))])
-        self._last_observation = latest
 
     def _claim(self):
         run = self.run
@@ -140,7 +114,6 @@ class FitRuntime:
             fit_key=row['fit_key'], instance=row['instance'], producer_run=row['run_id'],
             producer_action=row['action'], producer_commit=row['commit_id'], manifest=ref.to_dict()))
         self._manifest = ref
-        self._observe(row, 'succeeded' if self._owner(row) else 'reused', 'confirmed_model_manifest')
         return self._completed
 
     def selected_model(self, result, step, predictor_digest):
@@ -406,15 +379,11 @@ class FitRuntime:
         if row['state'] == 'published':
             return self._reuse(row)
         if row['state'] in ('failed','cancelled'):
-            self._observe(row, 'failed' if row['state'] == 'failed' else 'incomplete', row['state'])
             raise FitConflict(row['reason'] or row['state'])
         if not self._owner(row):
-            self._observe(row, 'pending', 'waiting_for_original_producer')
             return None
         coordinates = row['instance'], row['epoch'], row['request_key']
         fact = self._control(row)
-        if fact['state'] != 'confirmed':
-            self._observe(row, 'running', 'submission_' + fact['state'])
         if row['state'] != 'cancelling':
             if not self._capability_checked:
                 if self.binding.input_destinations and not all(
@@ -452,7 +421,6 @@ class FitRuntime:
         status = yield from self._inspect_job(row, job)
         if status not in ('pending','running','unknown','succeeded','failed','cancelled','interrupted'):
             raise FitConflict("Invalid provider job state")
-        self._observe(row, 'running', ('cancel_requested_' if row['state'] == 'cancelling' else 'job_') + status)
         if status in ('pending','running','unknown'):
             return None
         if self.binding.max_charge:
@@ -528,6 +496,5 @@ class FitRuntime:
             self.advance()
         final = self.index.read(row['instance'])
         if final['state'] in ('failed','cancelled'):
-            self._observe(final, 'failed' if final['state'] == 'failed' else 'incomplete', final['state'])
             return True
         return final['state'] == 'published'

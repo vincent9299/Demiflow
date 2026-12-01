@@ -686,7 +686,6 @@ def _prepare(root, entry, *, params, outputs=None, new_outputs=True, limits=None
                 run = RunJournal(target)
                 run.initialize(manifest, attempts=True)
                 run = RunJournal(target, attempt=1)
-                run.reserve_nodes([(item['action_id'], item['node_id'], item['occurrence']) for item in observation_instances])
                 run.reserve_actions(_fact_actions(report,output_specs))
                 run.transition({None}, 'prepared', prepared_at=time.time())
                 run.record_usage(elapsed_ms=0, output_bytes=0, complete=True)
@@ -1316,8 +1315,6 @@ def _resume(root, run_id, *, expected, expected_attempt, authority=None):
                 with authority.guard(root, 'run_submit'):
                     control.begin_attempt(expected_attempt=expected_attempt,
                         expected_revision=value['state']['revision'],
-                        nodes=[(item['action_id'], item['node_id'], item['occurrence'])
-                               for item in manifest['observation_instances']],
                         actions=_fact_actions(report, manifest['outputs']))
             except BaseException as exc:
                 interrupted = not isinstance(exc, Exception)

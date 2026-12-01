@@ -504,16 +504,15 @@ class RunJournal:
                 db.execute('UPDATE attempts SET document=? WHERE attempt=?', (raw, value['attempt']))
             return True
 
-    def begin_attempt(self, *, expected_attempt, expected_revision, nodes=None, actions=None):
+    def begin_attempt(self, *, expected_attempt, expected_revision, actions=None):
         """CAS a new prepared attempt; callers additionally own the execution lease.
 
         This does not authorize a particular failure for retry, change the
         immutable manifest, reset usage, or reconcile external writes. Managed
-        attempts reserve their complete node/action set in this same transaction.
+        attempts reserve their real action set in this same transaction.
         """
         if type(expected_attempt) is not int or type(expected_revision) is not int:
             raise ValueError('Attempt and revision must be exact integers')
-        node_keys = None if nodes is None else self._node_reservation_keys(nodes)
         action_keys = None if actions is None else self._action_reservation_keys(actions)
         with self._transaction() as db:
             if not self._modern(db):
@@ -523,8 +522,8 @@ class RunJournal:
                 raise ExecutionConflict('Attempt or execution revision changed')
             if old['status'] not in {'cancelled', 'interrupted', 'failed'} or expected_attempt >= 32:
                 raise ValueError('Execution status or attempt budget forbids resume')
-            if self._managed(db) and (node_keys is None or action_keys is None):
-                raise ValueError('Managed attempts require node and action reservations')
+            if self._managed(db) and action_keys is None:
+                raise ValueError('Managed attempts require action reservations')
             if self._managed(db) and (
                     db.execute('SELECT 1 FROM runtime_owner LIMIT 1').fetchone() is not None
                     or db.execute("SELECT 1 FROM runtime_dataflow_gc WHERE status!='done' LIMIT 1").fetchone() is not None):
@@ -536,8 +535,6 @@ class RunJournal:
             raw = encoded(value).decode()
             db.execute('INSERT INTO attempts VALUES (?,?)', (value['attempt'], raw))
             db.execute('UPDATE execution_state SET document=? WHERE singleton=1', (raw,))
-            if node_keys is not None:
-                self._reserve_nodes_in(db, node_keys, attempt=value['attempt'])
             if action_keys is not None:
                 self._reserve_actions_in(db, action_keys, attempt=value['attempt'])
             return value
@@ -677,64 +674,6 @@ class RunJournal:
                     'observations': observations,
                     'events': [dict(sequence=seq, action_id=aid, kind=kind, value=json.loads(raw))
                                for seq, aid, kind, raw in rows]}
-
-    @staticmethod
-    def _node_reservation_keys(identities):
-        if type(identities) is not list or len(identities) > OBSERVATION_COUNT:
-            raise ValueError('Node observation reservation exceeds count/byte budget')
-        keys = [_node_key(*identity) for identity in identities]
-        if len(set(keys)) != len(keys):
-            raise ValueError('Duplicate node execution identity')
-        return keys
-
-    @classmethod
-    def _reserve_nodes_in(cls, db, keys, *, attempt):
-        scope, parameters = (' WHERE attempt=?', (attempt,)) if attempt is not None else ('', ())
-        existing = set(db.execute('SELECT action_id,node_id,occurrence FROM node_observations' + scope + ' LIMIT ?', (*parameters, OBSERVATION_COUNT + 1)))
-        if len(existing | set(keys)) > OBSERVATION_COUNT:
-            raise ValueError('Node observation reservation exceeds total byte budget')
-        cls._reserve_capacity(db, nodes=len(set(keys)-existing))
-        total = db.execute('SELECT count(*) FROM node_observations').fetchone()[0]
-        if total + len(set(keys) - existing) > OBSERVATION_COUNT * 4:
-            raise ValueError('Cumulative node reservation exceeds 32 MiB')
-        raw = _node_document({'sequence': 0, 'state': 'pending'})
-        db.executemany('INSERT OR IGNORE INTO node_observations VALUES (' + ('?,' if scope else '') + '?,?,?,0,0,?)', [(*parameters, *key, raw) for key in keys])
-
-    def reserve_nodes(self, identities):
-        """Reserve every terminal document before any execution or side effect."""
-        keys = self._node_reservation_keys(identities)
-        with self._transaction() as db:
-            _, parameters = self._scope(db)
-            self._reserve_nodes_in(db, keys, attempt=parameters[0] if parameters else None)
-
-    def observe_nodes(self, updates):
-        """Batch latest snapshots; stale progress can never overwrite a terminal."""
-        if type(updates) is not list or len(updates) > OBSERVATION_COUNT:
-            raise ValueError('Node update batch exceeds budget')
-        values = []
-        for update in updates:
-            if type(update) is not dict or set(update) != {'action_id', 'node_id', 'occurrence', 'document'}:
-                raise ValueError('Invalid node update')
-            key = _node_key(update['action_id'], update['node_id'], update['occurrence'])
-            raw = _node_document(update['document'])
-            values.append((key, update['document']['sequence'], update['document']['state'] in _TERMINAL_NODE_STATES, raw))
-        with self._transaction() as db:
-            scope, parameters = self._scope(db)
-            where = scope + (' AND ' if scope else ' WHERE ') + 'action_id=? AND node_id=? AND occurrence=?'
-            for key, sequence, terminal, raw in values:
-                old = db.execute('SELECT sequence,terminal,document FROM node_observations' + where, (*parameters, *key)).fetchone()
-                if old is None:
-                    raise ValueError('Node observation was not reserved before execution')
-                if old[1] or sequence <= old[0]:
-                    continue
-                previous = json.loads(old[2])
-                incoming = json.loads(raw)
-                if 'plan_id' in previous and any(
-                        previous[name] != incoming.get(name)
-                        for name in ('plan_id', 'dag_id', 'plan_revision', 'occurrence_id')):
-                    raise ValueError('Native observation execution scope changed')
-                db.execute('UPDATE node_observations SET sequence=?,terminal=?,document=?' + where,
-                           (sequence, int(terminal), raw, *parameters, *key))
 
     def execution_status(self):
         """Small read-only control poll; do not reload source identities/events."""
