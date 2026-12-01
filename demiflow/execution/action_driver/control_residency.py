@@ -187,7 +187,17 @@ class DriverControlResidency:
         if hold is None:
             return True  # Final ACKs borrow their still-live original frame.
         lane = 'completion' if control_completion(event.kind, event.payload) else 'control'
-        return self.budget.transfer(hold, lane=lane, size=hold.size)
+        from demiflow.execution.contracts.control_memory import json_memory
+        # The transport's JSON/frame temporaries are gone. The handler retains
+        # one original event, while payload thaw/validation/encoding/state can
+        # coexist. Identity fields are not cloned with each payload copy.
+        # Referenced artifact/SQL decode is separately admitted by ControlDecode.
+        size = (owned_control_memory(event, maximum=self.budget.capacity_bytes)
+                + 4 * json_memory(event.payload, maximum=self.budget.capacity_bytes)
+                + 8192 + _reply_workspace(event.kind))
+        if size < hold.size:
+            hold.shrink_to(size)
+        return self.budget.transfer(hold, lane=lane, size=size)
 
     def reserve_retained(self, value, *, copies=1):
         """Before creating new dispatch/restore maps, keep their actual shape."""
