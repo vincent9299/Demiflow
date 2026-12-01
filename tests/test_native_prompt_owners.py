@@ -2,7 +2,7 @@
 import json
 
 from demiflow import data
-from demiflow.execution.pipeline.run_context import RunContext
+from demiflow.execution.pipeline.run_context import ExecutionConfig, RunContext
 from demiflow.execution.journal.run_journal import RunJournal
 from demiflow.execution.storage.state_artifacts import StateArtifacts
 from demiflow.operator_llm import parse_prompt_pack
@@ -90,7 +90,7 @@ def test_native_pending_input_precedes_mutating_predicate(tmp_path, fixture_http
     async def delayed(actor, row):
         result = await original(actor, row)
         if os.getenv('NATIVE_MUTATING_DELAY') == '1':
-            if row['id'] == 7:
+            if row['id'] == 1:
                 reached.set()
             if row['id'] == 0:
                 for _ in range(500):
@@ -116,15 +116,16 @@ def test_native_pending_input_precedes_mutating_predicate(tmp_path, fixture_http
             raise RuntimeError('known mutated input cut')
     monkeypatch.setattr(protocol, 'fault_point', fail)
     with pytest.raises(RuntimeError, match='known mutated input cut'):
-        with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 2, 'checkpoint_interval_ms': 60000,
-                                                    'max_row_bytes': 65536, 'max_batch_bytes': 262144}) as run:
+        with RunContext.start(tmp_path/'run', execution=ExecutionConfig(worker_mode='thread'),
+                              limits={'checkpoint_rows': 2, 'checkpoint_interval_ms': 60000,
+                                      'max_row_bytes': 65536, 'max_batch_bytes': 262144}) as run:
             reference = run.ref
-            # Thread workers run the patched actor in this process.
-            with data.local_execution(worker_mode='thread'):
-                graph().materialize()
+            # Seal thread execution before starting; the second callback is
+            # inside the original finite window and releases the first one.
+            graph().materialize()
     monkeypatch.delenv('NATIVE_MUTATING_DELAY')
     monkeypatch.setattr(protocol, 'fault_point', lambda *args: None)
-    with RunContext.resume(reference), data.local_execution(worker_mode='thread'):
+    with RunContext.resume(reference, execution=ExecutionConfig(worker_mode='thread')):
         rows = graph().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(row['instruction'] for row in rows) == sorted(str(i)+'!' for i in range(12))
     assert len(fixture_http['requests']) == 12

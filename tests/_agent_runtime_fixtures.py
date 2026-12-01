@@ -85,7 +85,9 @@ def collect_actor_component(declaration):
     assert isinstance(actor, PromptActor)
 
     async def invoke():
-        await actor.astart()
+        start = getattr(actor, 'astart', None)
+        if start is not None:
+            await start()
         try:
             return [await actor(row) for row in rows]
         finally:
