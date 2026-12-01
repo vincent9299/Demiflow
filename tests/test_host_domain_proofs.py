@@ -43,6 +43,43 @@ def test_real_local_declaration_and_bidirectional_object_lock_challenge(tmp_path
             assert not list((store.root / 'local' / 'staging').iterdir())
 
 
+def test_recorded_provider_binding_refuses_reopened_service_authority_change(tmp_path):
+    from demiflow.execution.action_driver.services import make_driver_services
+    from demiflow.execution.contracts.recovery_contract import identity
+    path = declaration(tmp_path)
+    with local_capacity_domain(str(tmp_path / 'capacity'), store_capabilities=path):
+        with prepared(tmp_path, data.range(1)) as execution:
+            journal = execution._action.context.journal
+            key = identity(['artifact-reclamation-binding-v1', 'local'])
+            original = journal.source_binding(key)
+            value = json.loads(open(path).read())
+            value['host_ids'].append('other-host')
+            open(path, 'w').write(json.dumps(value))
+            with pytest.raises(DataflowError, match='Original store provider capability declaration changed'):
+                make_driver_services(execution._action, policy=execution._policy, bounds=execution._bounds)
+            assert journal.source_binding(key) == original
+
+
+def test_file_manifest_raw_extent_is_admitted_before_actual_read(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from demiflow.execution.sources.snapshots import snapshot_source
+    from demiflow.execution.sources.access import source_access_scope
+    path = tmp_path / 'input.csv'
+    path.write_text('id\n1\n')
+    with store_fixture(tmp_path) as (_, store, _):
+        snapshot = snapshot_source(data.read_csv(str(path))._source, action=SimpleNamespace(action_id='source'),
+                                   store=store, bounds=store._bounds)
+        read, called = store.read_into, []
+        def observed(*args):
+            called.append(True)
+            return read(*args)
+        monkeypatch.setattr(store, 'read_into', observed)
+        small = replace(store._bounds, max_resident_bytes=snapshot.manifest_ref.size_bytes)
+        with pytest.raises(DataflowError, match='raw workspace'):
+            source_access_scope(snapshot, store=store, bounds=small)
+        assert not called
+
+
 @pytest.mark.parametrize('change', ['provider_id', 'filesystem_id', 'semantics', 'unknown'])
 def test_deployment_conflict_is_explicit_and_not_downgraded(tmp_path, change):
     path = declaration(tmp_path)

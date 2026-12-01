@@ -33,7 +33,12 @@ def store_reclamation_binding(store, *, provider):
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
                 raise DataflowError('INVALID_CONTRACT', 'Store capability declaration exceeds its file bound')
-            raw = os.read(fd, 65537)
+            maximum = min(65536, store._bounds.max_resident_bytes // 2)
+            if info.st_size > maximum:
+                raise DataflowError('BUDGET_EXCEEDED', 'Store capability declaration has no original raw workspace')
+            raw = os.read(fd, maximum + 1)
+            if len(raw) > maximum:
+                raise DataflowError('BUDGET_EXCEEDED', 'Store capability declaration grew beyond its original allowance')
         finally:
             os.close(fd)
     if len(raw) > 65536 or len(raw) + raw_workspace(raw, typed=False) > store._bounds.max_resident_bytes:

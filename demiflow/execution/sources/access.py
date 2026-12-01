@@ -23,7 +23,10 @@ def _file_manifest(snapshot, store, bounds):
     if (ref is None or ref.digest != snapshot.immutable_identity.get('manifest_digest')
             or ref.size_bytes > bounds.max_control_bytes):
         raise DataflowError('SOURCE_CHANGED', 'Source access lacks its original file manifest')
-    raw = b''.join(store.read(ref, max_bytes=bounds.max_control_bytes))
+    if ref.size_bytes > bounds.max_resident_bytes // 2:
+        raise DataflowError('BUDGET_EXCEEDED', 'Source access manifest has no original raw workspace')
+    raw = bytearray(ref.size_bytes)
+    store.read_into(ref, raw)
     if len(raw) + raw_workspace(raw, typed=False) > bounds.max_resident_bytes:
         raise DataflowError('BUDGET_EXCEEDED', 'Source access manifest exceeds resident allowance')
     value = json.loads(raw, object_pairs_hook=_no_duplicate_keys, parse_constant=_reject_constant)
