@@ -77,7 +77,7 @@ def run_stream_action(request, *, on_progress=None, on_drain=None, log_every=0,
                 raise ServiceStopped('operator_stop_file')
             if cancellation is not None and cancellation.requested:
                 execution.satisfy_terminal(completion='cancelled' if request.kind == 'run' else 'terminal_satisfied')
-            status = execution.pump(deadline_ms=50)
+            status = handle._pump(50)
             total = observe()
             if total != previous:
                 tick, previous = time.monotonic(), total

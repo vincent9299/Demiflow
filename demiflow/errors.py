@@ -54,6 +54,7 @@ class LanceResourceNotFound(DemiflowError):
 
 class LanceWriteConflict(DemiflowError):
     """The exact expected Lance version is no longer current."""
+    __operator_failure_spec__ = ('demiflow.errors.LanceWriteConflict', 'business')
 
 
 class LanceExecutionError(DemiflowError):
@@ -62,6 +63,7 @@ class LanceExecutionError(DemiflowError):
 
 class LanceWriteError(DemiflowError):
     """A Lance write may have taken effect but cannot be proven committed."""
+    __operator_failure_spec__ = ('demiflow.errors.LanceWriteError', 'unknown_effect')
 
     def __init__(self, receipt) -> None:
         if receipt.status != "indeterminate" or receipt.error is None:
@@ -69,6 +71,17 @@ class LanceWriteError(DemiflowError):
         self.receipt = receipt
         self.error = validate_error(receipt.error)
         self.reconciliation_required = True
+        # The domain owns the receipt schema. Common transport only carries
+        # finite text and never imports or instantiates this domain class.
+        from demiflow.execution.contracts.recovery_contract import document, RecoveryContractError
+        from demiflow.execution.contracts.operator_errors import MAX_OPERATOR_FAILURE_DATA_CHARS
+        try:
+            self.__operator_failure_data__ = document(receipt.to_dict(),
+                MAX_OPERATOR_FAILURE_DATA_CHARS).decode('utf-8')
+        except RecoveryContractError:
+            # The original local receipt remains available. A remote boundary
+            # carries UNKNOWN_EFFECT without fabricating a truncated receipt.
+            pass
         super().__init__(self.error["message"])
 
 

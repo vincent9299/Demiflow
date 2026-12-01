@@ -9,7 +9,7 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError, Dataflow
 from demiflow.execution.contracts.recovery_contract import UnresolvedCommit
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError
 from demiflow.execution.contracts.errors import ExecutionBudgetExceeded
-from .operator_errors import OperatorFailureSpec, OperatorFailure, operator_failure_spec, is_unknown_operator_failure
+from .operator_errors import OperatorFailureSpec, OperatorFailure, operator_failure_spec, operator_failure_data, is_unknown_operator_failure
 from .control_errors import RuntimeContractError, ServiceStopped, ModelServiceError, ModelServiceConfigurationError
 
 _BUILTINS = {name: getattr(builtins, name) for name in (
@@ -20,6 +20,10 @@ _KNOWN = {cls.__module__ + '.' + cls.__qualname__: cls for cls in _BUILTINS.valu
 _BUILTIN_BASES = frozenset(_BUILTINS.values())
 _OS_ERRORS = frozenset(cls for cls in _BUILTINS.values() if issubclass(cls, OSError))
 _KNOWN['sqlite3.OperationalError'] = sqlite3.OperationalError
+# Arrow is the shared value codec; this is its fixed invalid-value exception,
+# never a domain class resolved from an incoming name.
+from pyarrow import ArrowInvalid
+_KNOWN[ArrowInvalid.__module__ + '.' + ArrowInvalid.__qualname__] = ArrowInvalid
 # Located JSON readers historically expose these parse errors to their callers.
 # Admit only the two fixed library classes, never import a remote type name.
 try:
@@ -230,6 +234,10 @@ def failure_memory_bound(exc):
         extra = 18432 if isinstance(error, OSError) else 4120
         trace = 8000 if not depth else 2048
         size = 3 * (4096 + 4 * (trace + 2048 + 512 + extra))
+        data = operator_failure_data(error)
+        if data is not None:
+            # Retained text, worst-case JSON escapes/UTF-8 and frame copies.
+            size += 3 * (256 + 24 * len(data))
         if isinstance(error, BaseExceptionGroup) and depth < 4 and remaining:
             children = BaseExceptionGroup.exceptions.__get__(error)
             for index in range(min(16, len(children))):
@@ -299,6 +307,9 @@ def failure_payload(exc, *, builtin_base=False, _depth=0, _budget=None):
             and not (code == 'UNKNOWN_EFFECT' and spec.kind != 'unknown_effect')):
         payload.update(error_type=spec.tag, operator_error={'kind': spec.kind},
                        code='UNKNOWN_EFFECT' if spec.kind == 'unknown_effect' else 'INTERNAL_PROTOCOL')
+        data = operator_failure_data(exc)
+        if data is not None:
+            payload['operator_error']['data'] = data
     if type(exc) in _OS_ERRORS:
         fields = _os_error_payload(exc)
         if fields is not None:
@@ -369,13 +380,13 @@ def restore_failure(payload, *, _depth=0, _budget=None):
     cls = _KNOWN.get(payload.get('error_type'))
     if 'operator_error' in payload:
         declaration = payload['operator_error']
-        if not isinstance(declaration, Mapping) or set(declaration) != {'kind'}:
+        if not isinstance(declaration, Mapping) or set(declaration) not in ({'kind'}, {'kind', 'data'}):
             raise DataflowError('INVALID_CONTRACT', 'Invalid operator error projection')
         spec = OperatorFailureSpec(payload.get('error_type'), declaration['kind'])
         required = 'UNKNOWN_EFFECT' if spec.kind == 'unknown_effect' else 'INTERNAL_PROTOCOL'
         if code != required:
             raise DataflowError('INVALID_CONTRACT', 'Operator error must retain ' + required)
-        error = OperatorFailure(spec, message)
+        error = OperatorFailure(spec, message, data=declaration.get('data'))
     elif payload.get('error_type') == 'builtins.BaseExceptionGroup':
         children = payload.get('children')
         if _depth >= 4 or type(children) not in (list, tuple) or not 1 <= len(children) <= 16:

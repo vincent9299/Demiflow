@@ -4,7 +4,7 @@ Only these exact built-in operator types are reconstructed. The engine neither
 imports a supplied class name nor interprets domain tags when making decisions.
 """
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-from demiflow.execution.contracts.operator_errors import OperatorFailureSpec, OperatorFailure, operator_failure_spec
+from demiflow.execution.contracts.operator_errors import OperatorFailureSpec, OperatorFailure, operator_failure_spec, operator_failure_data
 
 
 def _error_types():
@@ -13,10 +13,10 @@ def _error_types():
         PromptProviderCapabilityError, PromptResponseParseError, PromptResponseContractError, PromptStreamError)
     from demiflow.operator_llm.journal import UncertainPromptCall
     from demiflow.embeddings.payload import EmbeddingProtocolError
-    from demiflow.errors import InvalidLanceRequest
+    from demiflow.errors import InvalidLanceRequest, LanceWriteConflict, LanceWriteError
     return (PromptBudgetExceededError, PromptReplayMissError, PromptProviderUnavailableError,
         PromptProviderCapabilityError, PromptResponseParseError, PromptResponseContractError, PromptStreamError,
-        UncertainPromptCall, EmbeddingProtocolError, InvalidLanceRequest)
+        UncertainPromptCall, EmbeddingProtocolError, InvalidLanceRequest, LanceWriteConflict, LanceWriteError)
 
 
 def restore_operator_failure(error):
@@ -41,7 +41,20 @@ def restore_operator_failure(error):
                 if spec != expected:
                     raise DataflowError('INVALID_CONTRACT', 'Operator error changed its declared classification')
                 fields = BaseException.__dict__['__dict__'].__get__(value)
-                result = cls(fields['_message'])
+                from demiflow.errors import LanceWriteError
+                if cls is LanceWriteError:
+                    data = operator_failure_data(value)
+                    if data is None:
+                        break  # Unknown stays fatal when a receipt cannot be carried.
+                    import json
+                    from demiflow.lance.model import LanceWriteReceipt
+                    try:
+                        receipt = LanceWriteReceipt.from_dict(json.loads(data))
+                        result = cls(receipt)
+                    except (ValueError, TypeError, KeyError, RecursionError):
+                        break  # Malformed domain data grants no public receipt.
+                else:
+                    result = cls(fields['_message'])
                 break
         elif isinstance(value, BaseExceptionGroup) and depth < 4:
             children = BaseExceptionGroup.exceptions.__get__(value)
