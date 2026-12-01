@@ -329,6 +329,8 @@ class DataflowWorkerExecutor:
     def _drain_transport(self):
         if self._peer is not None:
             completed = self._peer.drain_releases(limit=64)
+            if self._transport is not None:
+                self._transport.drain_confirmations()
             if completed == 64:
                 self._wake_transport()
             runner = getattr(self, '_runner', None)

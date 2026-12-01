@@ -60,6 +60,96 @@ def test_local_view_blocks_release_and_retirement_until_last_child_dies(bounds):
     a.close(); b.close()
 
 
+def test_nonblocking_retirement_keeps_existing_reader_and_wakes_on_its_real_exit(bounds):
+    a, b = pair(bounds, shared=True)
+    first = second = None
+    try:
+        row = record({'value': 7})
+        locator = a.put((row,), format='records', row_count=1, encoded_bytes=row.encoded_bytes,
+                        carriers=('local_channel',), deadline_ms=500)
+        wakes, released = [], []
+        a.set_wakeup(lambda: wakes.append('original physical exit'))
+        first = read_peer(locator, bounds=bounds, receiver=b.endpoint, transport=b,
+            deadline_ms=500, on_released=lambda: released.append('first'))
+        second = read_peer(locator, bounds=bounds, receiver=b.endpoint, transport=b,
+            deadline_ms=500, on_released=lambda: released.append('second'))
+        first.close()
+        b.drain_releases()
+        held = a.retained_bytes
+        assert held > 0 and not a.try_release(locator['key']) and a.retained_bytes == held
+        with pytest.raises(DataflowError, match='no longer accepts local readers'):
+            read_peer(locator, bounds=bounds, receiver=b.endpoint, transport=b,
+                deadline_ms=500, on_released=lambda: None)
+        assert second.body[0].inline['value'] == 7  # Existing owner remains usable.
+        second.close()
+        b.drain_releases()
+        assert released == ['first', 'second'] and wakes
+        assert a.try_release(locator['key']) and a.retained_bytes == 0
+    finally:
+        for borrowed in (first, second):
+            if borrowed is not None:
+                borrowed.close()
+        b.drain_releases()
+        a.release(locator['key'])
+        b.close(); a.close()
+
+
+@pytest.mark.parametrize('retry_ack', [False, True])
+def test_concurrent_original_drains_release_one_physical_borrow_once(bounds, retry_ack):
+    import threading
+    a, b = pair(bounds, shared=True)
+    entered, proceed = threading.Event(), threading.Event()
+    calls, acknowledgements, results = [], [], []
+    row = record({'value': 7})
+    locator = a.put((row,), format='records', row_count=1, encoded_bytes=row.encoded_bytes,
+                    carriers=('local_channel',), deadline_ms=500)
+    def acknowledge():
+        acknowledgements.append('actual exit')
+        if retry_ack and len(acknowledgements) == 1:
+            raise RuntimeError('original ACK temporarily unavailable')
+    borrowed = read_peer(locator, bounds=bounds, receiver=b.endpoint, transport=b,
+                         deadline_ms=500, on_released=acknowledge)
+    entry = b._borrows[borrowed._token]
+    cleanup = entry.cleanup
+    def held_cleanup():
+        calls.append('physical exit')
+        entered.set()
+        assert proceed.wait(3)
+        cleanup()
+    entry.cleanup = held_cleanup
+    def service():
+        try: results.append(b.drain_releases())
+        except RuntimeError as error: results.append(str(error))
+    borrowed.close()
+    thread = threading.Thread(target=service)
+    thread.start()
+    try:
+        assert entered.wait(3)
+        assert b.drain_releases() == 0
+        assert a._buffers[locator['key']].sending == 1
+        assert not a.try_release(locator['key'])
+        proceed.set()
+        thread.join(3)
+        assert not thread.is_alive() and calls == ['physical exit']
+        assert a._buffers[locator['key']].sending == 0
+        if retry_ack:
+            assert results == ['original ACK temporarily unavailable']
+            assert entry.closed and not entry.draining
+            assert b.drain_releases() == 1
+        else:
+            assert results == [1]
+        assert b.drain_releases() == 0 and calls == ['physical exit']
+        assert len(acknowledgements) == 1 + retry_ack
+        assert a.try_release(locator['key']) and a.retained_bytes == b.retained_bytes == 0
+    finally:
+        proceed.set()
+        thread.join(3)
+        borrowed.close()
+        b.drain_releases()
+        a.release(locator['key'])
+        b.close(); a.close()
+
+
 def test_native_tcp_uses_real_socket_and_extracted_view_retains_owner(bounds):
     a, b = pair(bounds, same_process=False)
     row = record({'array':np.arange(300,dtype=np.int32)})

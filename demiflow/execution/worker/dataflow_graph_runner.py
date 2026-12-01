@@ -116,9 +116,12 @@ class WorkerGraphRunner:
         self._checkpoint_metadata_bytes = 0
         self._checkpoint_replay = None
         boundary = getattr(executor, '_restored_boundary', None)
-        # A legacy whole contribution has route counters, not the exact
-        # descriptor certificate required for a mixed local candidate.
-        self._checkpoint_exact = self._restore_contribution is None or boundary is not None
+        # Ordinary whole work keeps its original v2 channel proof. Only a
+        # sealed local-capture plan or an existing LocalBoundary needs the
+        # exact block table; without a local ACK that table cannot retire.
+        # A legacy whole contribution still cannot be promoted to exact proof.
+        self._checkpoint_exact = (boundary is not None or
+            executor._physical.checkpoint_storage_bytes is not None and self._restore_contribution is None)
         self._restored_finite_boundary = boundary
         if boundary is not None:
             from demiflow.execution.exchange.boundary_prefix import next_boundary_prefix
@@ -2155,6 +2158,8 @@ class WorkerGraphRunner:
         A route tail is not evidence for the records inside a block. This table
         is bounded control metadata, with no body/peer/native-array retention.
         """
+        if not self._checkpoint_exact:
+            return
         block = payload['block']
         if not block['row_count']:
             return

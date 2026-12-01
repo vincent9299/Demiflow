@@ -63,7 +63,8 @@ class _Executor:
     def __init__(self):
         self._instance_services = SimpleNamespace(bounds=SimpleNamespace(max_pending_events=4))
         self.events = []
-        self._mailbox = SimpleNamespace(send=self.events.append)
+        self._mailbox = SimpleNamespace(send=self.events.append,
+            try_send=lambda event: (self.events.append(event), True)[1])
 
     def _identity(self):
         return {'run_id': 'run', 'attempt': 1, 'fence': 'fence',
@@ -83,6 +84,10 @@ class _Peer:
         if self.fail:
             raise DataflowError('UNKNOWN_EFFECT', 'sender still holds the body')
         self.released.append(key)
+
+    def try_release(self, key):
+        self.release(key)
+        return True
 
 
 class _Runner:
@@ -168,6 +173,38 @@ def test_durable_window_returns_actual_consumer_hold_without_deleting_stored_art
     manager.acknowledge(dict(command, phase='release_body'))
     assert released == ['actual material consumer'] and peer.released == []
     assert executor.events[-1].payload['phase'] == 'producer_released'
+
+
+def test_full_original_outbox_retains_release_confirmation_without_blocking_controller():
+    import time
+    from dataclasses import replace
+    from demiflow.execution.worker.mailbox import ControlMailbox
+    from demiflow.planning.dataflow_policy import resolve_runtime_policy
+    executor, peer, runner, manager, credits, command = _published()
+    bounds = replace(resolve_runtime_policy({}, {}, provider='local')[1], max_pending_events=4)
+    executor._mailbox = mailbox = ControlMailbox(bounds=bounds, check_stop=lambda: None)
+    manager.acknowledge(dict(command, phase='input_admitted'))
+    for index in range(4):
+        manager.send_ack(('a' * 64, 1), {'phase': 'consumer', 'delivery_id': f'{index:064x}',
+            'producer_partition': 'partition', 'consumed_rows': 1, 'admitted': True, 'released': True})
+    manager.acknowledge(dict(command, phase='release_body'))
+    assert peer.released == ['body'] and len(mailbox._outbox) == 4
+    assert command['delivery_id'] in manager._published and not manager._settled
+    service = threading.Thread(target=manager.drain_confirmations)
+    service.start()
+    deadline = time.monotonic() + 2
+    while not manager._published[command['delivery_id']].ack_sending and time.monotonic() < deadline:
+        time.sleep(.001)
+    # The original service may wait on its outbox, but it holds no transport
+    # lock and a duplicate synchronous controller message still returns.
+    manager.acknowledge(dict(command, phase='release_body'))
+    assert peer.released == ['body'] and len(mailbox._outbox) == 4
+    mailbox.drain(max_events=1)
+    service.join(2)
+    assert not service.is_alive() and not manager._published
+    events = mailbox.drain(max_events=4)
+    assert len(events) == 4 and events[-1].payload['phase'] == 'producer_released'
+    assert events[-1].work_id == command['work_id']
 
 
 def test_consumer_release_keeps_original_work_and_monotonic_real_facts():
@@ -318,7 +355,7 @@ def test_real_native_alias_releases_original_input_after_old_work_and_runner_are
         if event.kind == 'ack' and event.payload.get('phase') == 'consumer' and event.payload['released']:
             released_original.set()
 
-    executor._mailbox = SimpleNamespace(send=emit)
+    executor._mailbox = SimpleNamespace(send=emit, try_send=lambda event: (emit(event), True)[1])
     executor._control_lock = threading.RLock()
     executor._work_condition = threading.Condition(executor._control_lock)
     executor._cancel_event = threading.Event()

@@ -62,6 +62,9 @@ class _Published:
     admitted: bool = False
     released: bool = False
     on_released: object = None
+    ack_sending: bool = False
+    release_requested: bool = False
+    releasing: bool = False
 
 
 class _ConsumerRelease:
@@ -181,29 +184,78 @@ class WorkerTransport:
                     return
                 if not entry.admitted:
                     raise DataflowError('INVALID_CONTRACT', 'Body release precedes input admission')
+                entry.release_requested = True
         if phase == 'input_admitted':
             return
-        # Sending may still own the body. No work-switch lock is held while
-        # Exchange proves actual release; failure preserves this entry/charge.
-        if entry is not None and not entry.released:
-            if entry.key is not None:
-                self.peer.release(entry.key)
-            entry.released = True
-            callback, entry.on_released = entry.on_released, None
-            if callback is not None:
-                callback()
-        self.send_ack(owner, {'phase': 'producer_released', 'delivery_id': delivery,
-                              'producer_partition': partition})
-        with self._lock:
-            self._published.pop(delivery, None)
-            self._settled[delivery] = (*owner, partition)
-            while len(self._settled) > self._maximum:
-                del self._settled[next(iter(self._settled))]
+        if entry is None:
+            # Its original confirmation has already entered the sole reliable
+            # outbox. A duplicate command adds no new physical responsibility.
+            self.send_ack(owner, {'phase': 'producer_released', 'delivery_id': delivery,
+                'producer_partition': partition}, wait=False)
+        elif self._release_physical(entry):
+            self._confirm_released(delivery, entry, wait=False)
         executor = self._executor()
         if executor is not None:
             executor._wake_transport()
 
-    def send_ack(self, owner, payload):
+    def _release_physical(self, entry):
+        with self._lock:
+            if entry.released:
+                return True
+            if entry.releasing:
+                return False
+            entry.releasing = True
+        try:
+            ready = entry.key is None or self.peer.try_release(entry.key)
+        except BaseException:
+            with self._lock:
+                entry.releasing = False
+            raise
+        with self._lock:
+            entry.releasing = False
+            if not ready:
+                return False
+            entry.released = True
+            callback, entry.on_released = entry.on_released, None
+        if callback is not None:
+            callback()
+        return True
+
+    def _confirm_released(self, delivery, entry, *, wait):
+        with self._lock:
+            if self._published.get(delivery) is not entry or entry.ack_sending:
+                return
+            if not entry.released:
+                raise DataflowError('INVALID_CONTRACT', 'Unreleased original output cannot confirm')
+            entry.ack_sending = True
+        try:
+            sent = self.send_ack(entry.owner, {'phase': 'producer_released', 'delivery_id': delivery,
+                'producer_partition': entry.partition}, wait=wait)
+        except BaseException:
+            with self._lock:
+                entry.ack_sending = False
+            raise
+        with self._lock:
+            entry.ack_sending = False
+            if not sent:
+                return  # Retained in this same bounded original published table.
+            self._published.pop(delivery, None)
+            self._settled[delivery] = (*entry.owner, entry.partition)
+            while len(self._settled) > self._maximum:
+                del self._settled[next(iter(self._settled))]
+
+    def drain_confirmations(self):
+        """Original instance service sends real releases after controller return."""
+        with self._lock:
+            pending = tuple((delivery, entry) for delivery, entry in self._published.items()
+                            if entry.release_requested)
+        for delivery, entry in pending:
+            # This is the original service/close thread, never the synchronous
+            # controller caller. No transport lock spans a bounded mailbox wait.
+            if self._release_physical(entry):
+                self._confirm_released(delivery, entry, wait=True)
+
+    def send_ack(self, owner, payload, *, wait=True):
         executor = self._executor()
         if executor is None:
             raise DataflowError('UNKNOWN_EFFECT', 'Physical Worker is unavailable')
@@ -211,7 +263,11 @@ class WorkerTransport:
         from demiflow.execution.contracts.recovery_contract import identity
         ident = executor._identity()
         operation = identity(['transport-ack-v1', ident, owner, payload])
-        executor._mailbox.send(WorkerEvent(schema='demiflow.dataflow_event.v4',
+        event = WorkerEvent(schema='demiflow.dataflow_event.v4',
             kind='ack', operation_id=operation, **ident, payload=payload, payload_ref=None,
-            work_id=owner[0], assignment_epoch=owner[1]))
+            work_id=owner[0], assignment_epoch=owner[1])
+        if not wait:
+            return executor._mailbox.try_send(event)
+        executor._mailbox.send(event)
+        return True
 

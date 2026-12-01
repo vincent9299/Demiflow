@@ -223,6 +223,7 @@ class _Borrow:
     cleanup: object
     ready: bool = False
     closed: bool = False
+    draining: bool = False
 
 
 class _BorrowOwner:
@@ -540,6 +541,7 @@ class PeerBuffers:
                 with self._lock:
                     entry.sending -= 1
                     self._lock.notify_all()
+                self._wake()
 
     def put(self, data, *, format, row_count, encoded_bytes, carriers, deadline_ms):
         _deadline(deadline_ms)
@@ -712,6 +714,7 @@ class PeerBuffers:
                 entry.sending -= 1
                 entry.readers.discard(reader.identity)
                 self._lock.notify_all()
+            self._wake()
         try:
             with receiver._lock:
                 receiver._authorize(self.endpoint, shared=True)
@@ -748,14 +751,25 @@ class PeerBuffers:
         with self._lock:
             ready = tuple((key, entry) for key, entry in self._borrows.items() if entry.ready)[:limit]
         for key, entry in ready:
-            if not entry.closed:
-                entry.core = None
-                entry.views = ()
-                entry.cleanup()
-                entry.closed = True
-            if entry.callback is not None: entry.callback()
-            with self._lock: self._borrows.pop(key, None)
-            completed += 1
+            with self._lock:
+                if self._borrows.get(key) is not entry or entry.draining:
+                    continue
+                entry.draining = True
+            try:
+                # The original service and close paths may both drain. Only
+                # one owns this physical exit; no peer lock spans a callback
+                # or the producer's separate lock. A failed ACK retries the
+                # callback without decrementing the producer's borrow again.
+                if not entry.closed:
+                    entry.core = None
+                    entry.views = ()
+                    entry.cleanup()
+                    entry.closed = True
+                if entry.callback is not None: entry.callback()
+                with self._lock: self._borrows.pop(key)
+                completed += 1
+            finally:
+                with self._lock: entry.draining = False
         return completed
 
     def release(self, key, *, deadline_ms=None):
@@ -766,18 +780,39 @@ class PeerBuffers:
             entry.retiring = True
             while entry.sending:
                 self._lock.wait(min(.02, _remaining(deadline)))
-            entry.body = None
-            entry.views = ()
-            if entry.mapping is not None:
-                entry.mapping.close(); entry.mapping = None
-            if entry.fd is not None:
-                os.close(entry.fd); entry.fd = None
-            if entry.file_grant is not None:
-                entry.file_grant.__exit__(None, None, None); entry.file_grant = None
-            if entry.adopted_output is not None:
-                entry.adopted_output.adopted -= 1
-                entry.adopted_output = None
-            self._buffers.pop(key)
+            self._release_stored(key, entry)
+
+    def try_release(self, key):
+        """Retire an original producer only after its real sends/borrows exit.
+
+        A synchronous controller call must not wait for another reader whose
+        exit requires that same controller. The unchanged stored entry retains
+        every physical resource until a real owner exit wakes the Worker.
+        """
+        with self._lock:
+            entry = self._buffers.get(key)
+            if entry is None:
+                return True
+            entry.retiring = True
+            if entry.sending:
+                return False
+            self._release_stored(key, entry)
+            return True
+
+    def _release_stored(self, key, entry):
+        # Caller holds the original transport lock and has proved sending=0.
+        entry.body = None
+        entry.views = ()
+        if entry.mapping is not None:
+            entry.mapping.close(); entry.mapping = None
+        if entry.fd is not None:
+            os.close(entry.fd); entry.fd = None
+        if entry.file_grant is not None:
+            entry.file_grant.__exit__(None, None, None); entry.file_grant = None
+        if entry.adopted_output is not None:
+            entry.adopted_output.adopted -= 1
+            entry.adopted_output = None
+        self._buffers.pop(key)
 
     def _close_listeners(self):
         for listener in self._listeners: listener.close()

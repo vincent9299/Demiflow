@@ -107,6 +107,24 @@ class ControlMailbox:
             self._condition.notify_all()
             return tuple(batch)
 
+    def try_send(self, event):
+        """Keep a synchronous control caller out of its own outbox wait.
+
+        False transfers no responsibility: the original bounded sender must
+        retain the event's facts and retry from its existing service thread.
+        """
+        with self._condition:
+            if self._closed:
+                raise DataflowError('CANCELLED', 'control mailbox closed')
+            if len(self._outbox) >= self._max:
+                return False
+            was_empty = not self._outbox
+            self._outbox.append(event)
+            if was_empty and self._on_outbox is not None:
+                self._on_outbox()
+            self._condition.notify_all()
+            return True
+
     def take_transport_acks(self, *, max_bytes: int) -> tuple[dict, ...]:
         """Transfer only unsent cleanup ACKs into the original close receipt.
 
