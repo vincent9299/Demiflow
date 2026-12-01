@@ -164,6 +164,9 @@ def cleanup(journal, fence, action_id, *, physical_digest, closed_cut_ids=()):
                 db.execute("UPDATE runtime_budgets SET consumed=consumed-? WHERE name='artifact_staging_bytes'", (remaining,))
             db.execute("DELETE FROM runtime_reservations WHERE name='artifact_staging_bytes' AND reservation_id=?", (cut_key,))
             db.execute('DELETE FROM runtime_sources WHERE checkpoint_cut_key=?', (cut_key,))
+            if db.execute('SELECT 1 FROM runtime_actions WHERE action_id=? AND result IS NOT NULL', (action_id,)).fetchone():
+                from demiflow.execution.journal.checkpoint_plans import release
+                release(journal, db, action_id)
             retired.append(root['cut_id'])
         journal._storage_usage(db)
     return {'retired': tuple(retired), 'blocked': tuple(blocked)}

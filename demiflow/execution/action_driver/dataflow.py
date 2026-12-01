@@ -610,7 +610,15 @@ class DataflowExecution:
             elif contribution is not None:
                 if contribution.local_boundary_ref is not None and self._physical.checkpoint_storage_bytes is not None:
                     prefix = self._checkpoint.confirmed_prefix(self._restore_image, work.work_id)
-                    self._restored_window_frontiers[work.work_id] = (contribution.cut_id, prefix['outputs'])
+                    from ..worker.checkpoint_budget import checkpoint_work_windows
+                    physical = self._physical
+                    windows = checkpoint_work_windows(self._graph, physical.stages,
+                        exchanges=physical.exchanges, splits=physical.splits,
+                        policy=physical.policy, bounds=physical.bounds)
+                    if windows is not None and work.stage_id in windows:
+                        self._restored_window_frontiers[work.work_id] = (contribution.cut_id, prefix['outputs'])
+                    elif prefix['outputs']:
+                        raise DataflowError('FENCED', 'Restored output occupancy has no original bounded work window')
                 raw = encode_wire(contribution, type_name='CutContribution', bounds=self._bounds)
                 # The existing driver writer protects this launch carrier.
                 # Its dependencies remain held by the original ACKed image.
