@@ -1,7 +1,7 @@
-"""Real private sealed candidate through the original source/work/output owners.
+"""Original source/work/output owners under the sealed chunk contract.
 
-The ordinary planner stays closed until C5 recovery is complete. This seam
-runs actual prepare/load/assign/services/peers, then stops at partial delivery.
+The public planner selects proved durable plans that need phase parking. This
+seam additionally selects co-resident memory candidates for capability tests.
 """
 import time
 
