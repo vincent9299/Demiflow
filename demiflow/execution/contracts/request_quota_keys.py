@@ -116,26 +116,42 @@ class RequestQuotaKeys:
                 items.add(name)
         return frozenset(items)
 
+    def _role_absent_at_target(self, role, members, target_origins):
+        # A public cross-origin download has no model account/service only if
+        # every original candidate proves it is inapplicable. Empty account
+        # origins are unknown, never evidence authorizing an absent identity.
+        if role not in {'account', 'replica'}:
+            return False
+        for name in members:
+            item = self._resource(name, role)
+            origins = item.origins if role == 'account' else (request_origin(item.endpoint, endpoint=True),)
+            if not origins or set(origins).intersection(target_origins):
+                return False
+        return True
+
     def matching(self, request):
         if type(request) is not RequestIdentity or request.policy_ref not in self._policy_members:
             raise _invalid('Request identity has no declared request policy')
-        selected = {'account': request.account, 'egress': request.egress, 'replica': request.replica}
-        members = self._policy_members[request.policy_ref]
-        for role, resource_id in selected.items():
-            if (resource_id is not None and resource_id not in members[role]
-                    or resource_id is None and members[role]):
-                raise _invalid('Request identity is outside the policy member selection')
-        selected = {role: resource_id for role, resource_id in selected.items() if resource_id is not None}
-
         target_origins = ()
+        target_name = None
         if '://' in request.target:
             if request.target in self._target_origins:
                 raise _invalid('Request identity must name its declared target')
             target_origins = (request.target,)
         else:
             target = self._resource(request.target, 'target')
-            selected['target'] = request.target
+            target_name = request.target
             target_origins = target.origins
+        selected = {'account': request.account, 'egress': request.egress, 'replica': request.replica}
+        members = self._policy_members[request.policy_ref]
+        for role, resource_id in selected.items():
+            if (resource_id is not None and resource_id not in members[role]
+                    or resource_id is None and members[role]
+                    and not self._role_absent_at_target(role, members[role], target_origins)):
+                raise _invalid('Request identity is outside the policy member selection')
+        selected = {role: resource_id for role, resource_id in selected.items() if resource_id is not None}
+        if target_name is not None:
+            selected['target'] = target_name
         if request.replica is not None:
             replica_origin = request_origin(self._resource(request.replica, 'replica').endpoint, endpoint=True)
             if replica_origin not in target_origins:

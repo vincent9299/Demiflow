@@ -83,7 +83,9 @@ class HttpRequestRoute:
             raise _unsupported('HTTP cannot use an undeclared proxy egress')
         replicas = [name for name in self.replicas if self._endpoint(self.resources[name].endpoint, origin, path)]
         if self.replicas and len(replicas) != 1:
-            raise _unsupported('HTTP origin has no unambiguous declared service replica')
+            relevant = any(request_origin(self.resources[name].endpoint, endpoint=True) == origin for name in self.replicas)
+            if self.select_resources or relevant or replicas:
+                raise _unsupported('HTTP origin has no unambiguous declared service replica')
         replica = replicas[0] if replicas else None
         targets = sorted(name for name, item in self.resources.items()
                          if item.kind == 'target' and origin in item.origins)
