@@ -136,10 +136,12 @@ def analyze_embedding(arguments, *, inputs, callables, resources):
         reserved += workers*a['options']['prepare_workers']*(
             32*a['options']['max_document_bytes']+4*a['options']['max_document_text_bytes'])
         reserved += workers*a['options']['document_cache_bytes']
-    return {'fields':result,'driver':'stream','input_driver':'either','kind':'batch_map',
+    return {'fields':result,'driver':'stream','input_driver':'either','kind':'map_batches',
         'cardinality':'one','order':'unspecified',
         'native':{'contract':'demiflow.embeddings.v2','arguments':native},
-        'stream_arguments':dict(max_batch=a['batch_size'],concurrency=workers,
+        'stream_arguments':dict(batch_size=a['batch_size'],batch_format='rows',zero_copy_batch=False,
+            batch_semantics='batch_dependent',request_policy=None,concurrency=workers,
+            node_concurrency=a.get('node_concurrency'),concurrency_group=a.get('concurrency_group'),
             queue_depth=a['queue_depth'] or workers,flush_interval=a['flush_interval'],
             catch=[],label=a['label'],hard_timeout=None),
         'resources':[{'kind':'network','endpoint':model.base_url},

@@ -56,7 +56,8 @@ def test_unified_prompt_declares_without_requests_and_validates_original_binding
     actor = ds._stages[-1]
     assert actor._operation.native_options == operation.native_options
     assert actor._runtime.concurrency == 2 and actor._runtime._clients == {}
-    assert operation.node_concurrency is None
+    assert operation.stream_options.node_concurrency is None
+    assert operation.stream_options.row_result == 'mapping'
     from demiflow.execution.compiler_support.dataflow_native import native_operator_declaration
     from demiflow.planning.dataflow_models import lower_prompt_declaration
     from demiflow.planning.dataflow_policy import PREFLIGHT_BOUNDS

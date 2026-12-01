@@ -300,8 +300,8 @@ class DeduplicateOp(AsyncMapOp):
 
 
 @dataclass(frozen=True)
-class AgentMapOp(AsyncMapOp):
-    """One outer async node, with a declared row-local operator environment."""
+class AgentMapOp(MapOp):
+    """One ordinary map with a declared row-local operator environment."""
     environment: Any = None
 
 
@@ -334,8 +334,8 @@ class BatchMapOp(LogicalOp):
 
 
 @dataclass(frozen=True)
-class EmbeddingMapOp(BatchMapOp):
-    """Native batched embedding node using the shared local streaming substrate."""
+class EmbeddingMapOp(MapBatchesOp):
+    """Native embeddings using the ordinary fixed-batch declaration and lifecycle."""
     model_contract: Mapping[str, Any] = field(default_factory=dict)
     inputs: Mapping[str, str] = field(default_factory=dict)
     output: str = 'embedding'

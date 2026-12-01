@@ -417,7 +417,7 @@ def operation_identity(operation):
     names = ('concurrency', 'queue_depth', 'catch', 'hard_timeout', 'execution',
              'node_concurrency', 'concurrency_group')
     if specialized:
-        names += ('max_batch', 'flush_interval')
+        names += ('max_batch', 'batch_size', 'batch_format', 'batch_semantics', 'flush_interval')
     # Native producers already own their canonical JSON declaration. Running it
     # through describe would hash long enums/lists and rewrite accepted history.
     # New domains must normalize their own non-JSON configuration at the producer.

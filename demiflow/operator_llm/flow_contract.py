@@ -244,10 +244,14 @@ def analyze_prompt(arguments, *, inputs, callables, resources):
             if image:
                 typ=dict(_trace_type(),nullable=True) if name=='call_output' else scalar('str',nullable=True)
             result[target] = field(typ, required=False)
-    return {'fields': result, 'cardinality': 'one', 'order': 'unspecified', 'driver': 'stream', 'kind': 'async_map',
+    return {'fields': result, 'cardinality': 'one', 'order': 'unspecified', 'driver': 'stream', 'kind': 'map',
             'callable_form': 'awaitable', 'placement': 'inline', 'scope': 'stage',
             'native': _native(prompt, a['inputs'], a['output'], a['outputs'], options, a['max_requests'], when, a['call_output'], a['error_output'], budget, a.get('request_policy')),
-            'stream_arguments': dict(concurrency=a['concurrency'], queue_depth=a['queue_depth'], catch=[], label=a['label'] or a['prompt'], hard_timeout=None, execution='inline'),
+            'stream_arguments': dict(inputs=None, output=None, outputs=None,
+                concurrency=a['concurrency'], queue_depth=a['queue_depth'], catch=a.get('catch') or [],
+                label=a['label'] or a['prompt'], hard_timeout=None, execution='inline',
+                callable_scope='stage', row_result='mapping', node_concurrency=a.get('node_concurrency'),
+                concurrency_group=a.get('concurrency_group')),
             'reserved_bytes': (reserved_media_bytes(options,a['concurrency']) if image else a['concurrency'] * 8 * (options['max_request_bytes'] + options['max_response_bytes']))
                               + (64 * resources['tokenizer']['size'] + 64 * 1024**2 if 'tokenizer' in resources else 0),
             'resources': [{'kind': 'network', 'endpoint': model.base_url}, {'kind': 'credential', 'name': model.api_key_env}]

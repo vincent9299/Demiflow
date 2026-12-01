@@ -53,7 +53,7 @@ def build_model_factory(operation: LogicalOp | PromptCallSpec, *, program_ref: A
         ports = _input_ports(('main',))
     elif isinstance(operation, EmbeddingMapOp):
         config = {'inputs': _json_config(operation.inputs), 'output': operation.output,
-                  'max_batch': operation.max_batch, 'flush_interval': operation.flush_interval,
+                  'max_batch': operation.batch_size, 'flush_interval': operation.flush_interval,
                   'concurrency': operation.concurrency, 'model_contract': _json_config(operation.model_contract)}
         kind, state, effect, role = 'embedding', 'none', 'journaled', 'remote_api'
         actor = getattr(operation.callable.target, '__self__', None)
@@ -79,8 +79,9 @@ def build_model_factory(operation: LogicalOp | PromptCallSpec, *, program_ref: A
     elif isinstance(operation, AgentMapOp):
         environment = operation.environment
         runtime_kind = getattr(environment, 'runtime', 'demiflow') if environment is not None else 'demiflow'
-        config = {'concurrency': operation.concurrency, 'queue_depth': operation.queue_depth,
-                  'label': operation.label, 'runtime': runtime_kind,
+        controls = operation.stream_options
+        config = {'concurrency': controls.concurrency, 'queue_depth': controls.queue_depth,
+                  'label': controls.label, 'runtime': runtime_kind,
                   'resources': getattr(environment, 'resources', None)}
         kind, state = 'agent', 'nonrecoverable' if runtime_kind == 'codex' else 'none'
         effect = 'unknown_replay_forbidden' if runtime_kind == 'codex' else 'journaled'
@@ -129,8 +130,9 @@ def lower_prompt_declaration(operation: LogicalOp, declaration, *, program_ref: 
                                 program_ref=program_ref, bounds=bounds)
     # A KernelSpec configuration is frozen strict Json, for which _json_config is the plain copy.
     configuration = _json_config(model.configuration)
+    controls = getattr(operation, 'stream_options', None) or operation
     configuration.update(concurrency=settings.get('concurrency', 1),
-                         catch=[c.__module__ + '.' + c.__qualname__ for c in getattr(operation, 'catch', ())])
+                         catch=[c.__module__ + '.' + c.__qualname__ for c in getattr(controls, 'catch', ())])
     policy_ref = settings.get('request_policy')
     if policy_ref is not None:
         configuration['request_policy_ref'] = policy_ref
@@ -180,6 +182,7 @@ def compile_routed_prompt(operation, declaration, *, program_ref, bounds):
 
     from demiflow.planning.dataflow_budget import _model_profile
     from demiflow.execution.contracts.dataflow_codec import _json_config
+    controls = getattr(operation, 'stream_options', None) or operation
     children, limits, route, isolate, max_requests = declaration.constructor_args
     if any(child.constructor_args[1].get('service') is not None for child in children.values()):
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Owned Prompt route services require independent service placement')
@@ -188,9 +191,9 @@ def compile_routed_prompt(operation, declaration, *, program_ref, bounds):
     first = next(iter(models.values()))
     configuration = {'route': route, 'routes': {name: _json_config(model.configuration)
         for name, model in models.items()}, 'route_limits': limits,
-        'isolate_route_failures': isolate, 'concurrency': operation.concurrency,
+        'isolate_route_failures': isolate, 'concurrency': controls.concurrency,
         'max_requests': max_requests,
-        'catch': [c.__module__ + '.' + c.__qualname__ for c in operation.catch]}
+        'catch': [c.__module__ + '.' + c.__qualname__ for c in controls.catch]}
     refs = sorted({model.configuration['request_policy_ref'] for model in models.values()
                    if 'request_policy_ref' in model.configuration})
     if refs:
@@ -205,5 +208,5 @@ def compile_routed_prompt(operation, declaration, *, program_ref, bounds):
             # state. Retain the runtime's existing attempt-only restriction.
             state = 'nonrecoverable'
     return replace(first, implementation_ref=program_ref, configuration=configuration, state=state,
-        profile=_model_profile(first.resource_role, bounds, operation.concurrency, state,
+        profile=_model_profile(first.resource_role, bounds, controls.concurrency, state,
                                operation=operation))

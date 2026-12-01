@@ -1168,7 +1168,7 @@ class Dataset:
         # Callback slots can prepare bounded future batches while the single
         # original actor's request gate still caps actual HTTP concurrency.
         workers = concurrency + prefetch_batches
-        declared = self.batch_map(actor.__call__, max_batch=batch_size,
+        declared = self.map_batches(actor.__call__, batch_size=batch_size, batch_format='rows',
             concurrency=workers, queue_depth=queue_depth,
             flush_interval=flush_interval, label=actor.label, node_concurrency=node_concurrency, concurrency_group=concurrency_group)
         operation = declared._plan.operations[-1]
@@ -1329,7 +1329,7 @@ class Dataset:
                 raise ValueError('Routed prompt total concurrency must be 1..512')
             actor = RoutedPromptActor(actors, limits, route, isolate_failures=isolate_route_failures,
                                       max_requests=max_requests)
-            declared = self.map_async(actor, concurrency=concurrency, queue_depth=queue_depth,
+            declared = self.map(actor, concurrency=concurrency, queue_depth=queue_depth,
                 catch=catch, label=label, node_concurrency=node_concurrency, concurrency_group=concurrency_group)
             from dataclasses import replace
             native_options = parse_native_options(backend_options, family='row_transform')
@@ -1389,7 +1389,7 @@ class Dataset:
                            "outputs": dict(operation.outputs) if operation.outputs else None,
                            "concurrency": concurrency, "queue_depth": queue_depth, "label": label},
             bindings=dict(operation.inputs))
-        declared = self.map_async(actor, concurrency=concurrency, queue_depth=queue_depth,
+        declared = self.map(actor, concurrency=concurrency, queue_depth=queue_depth,
             catch=catch, label=label, node_concurrency=node_concurrency, concurrency_group=concurrency_group)
         from dataclasses import replace
         bound = replace(declared._plan.operations[-1], native_options=operation.native_options)
@@ -1448,7 +1448,9 @@ class Dataset:
         actor.label = kwargs.get('label') or 'agent:' + prompt
         from .plan import AgentMapOp
         operation = declared._plan.operations[-1]
-        agent_op = AgentMapOp(**{**vars(operation), 'label': actor.label}, environment=environment)
+        from dataclasses import replace
+        agent_op = AgentMapOp(**{**vars(operation), 'stream_options':
+            replace(operation.stream_options, label=actor.label)}, environment=environment)
         from ..planning.dataflow_declaration import validate_native_operation
         validate_native_operation("agent",
             configuration={"concurrency": kwargs.get('concurrency', 1),
